@@ -1,0 +1,1091 @@
+//! The folder Source: the folders `fri add` asked this Device to watch.
+//!
+//! One thread owns the Vault and the file system watcher (FSEvents on macOS,
+//! inotify on Linux). It waits until a burst of changes goes quiet, then
+//! looks at each changed path: a File it has not seen gets an identity and a
+//! first Version, a File whose contents changed gets a new Version, and a
+//! File that turns up at a new path is a rename or move and keeps its
+//! identity.
+//!
+//! ```text
+//! <home>/folders.sqlite   watched folders, and what each File looked like
+//!                         on disk when it was last looked at
+//! <home>/vault/           the Vault (see the fridrive-vault crate)
+//! ```
+//!
+//! # Identity
+//!
+//! A path the Catalog gives to a File stays that File's while it is there:
+//! whatever is saved there, even a temporary file renamed over it, is its
+//! next Version. Otherwise a File follows its inode: a file at a new path
+//! (or at one whose File was seen deleted) with the inode of a File whose
+//! old path is gone is that File, moved (and, if it was also edited, given a
+//! new Version). Within one burst of changes, moved Files claim their new
+//! paths before anything else is looked at. After the Agent was stopped,
+//! when an inode may have been reused, a move also needs the size and
+//! modified time it had.
+//!
+//! # Reading only what changed
+//!
+//! A file is read only when its size, modified time or change time (ctime)
+//! differ from when it was last looked at, and reading it records a Version
+//! only when its contents differ from its last one. A file that changed in
+//! the last `QUIET` is still being written; it is read once it stops, so a
+//! long download is stored once, not again every few seconds. Watching
+//! resumes when the Agent restarts; the first scan reads nothing that is
+//! unchanged.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Origin, VersionId, Versions};
+use fridrive_vault::{FileKey, Vault};
+use notify::event::ModifyKind;
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use rusqlite::{Connection, OptionalExtension, params};
+use tokio::sync::oneshot;
+
+/// Folders never looked into, wherever they are below a watched folder:
+/// caches, temporary folders, and package and build folders. FriDrive's own
+/// storage is skipped too, by its path.
+const EXCLUDED_FOLDERS: &[&str] = &[
+    ".cache",
+    "Caches",
+    "__pycache__",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    ".next",
+    ".gradle",
+    "DerivedData",
+    "tmp",
+    ".tmp",
+];
+
+/// Files never recorded: editors' temporary, swap and lock files (JetBrains
+/// IDEs save through `___jb_tmp___` and `___jb_old___` files), downloads
+/// still in progress, and the folder settings Finder leaves everywhere.
+fn excluded_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == ".DS_Store"
+        || name.starts_with(".#")
+        || (name.starts_with(".~lock.") && name.ends_with('#'))
+        || name.starts_with("~$")
+        || name.ends_with('~')
+        || name.ends_with("___jb_old___")
+        || name.ends_with("___jb_tmp___")
+        || [
+            ".swp",
+            ".swo",
+            ".swx",
+            ".tmp",
+            ".part",
+            ".crdownload",
+            ".download",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+/// How long changes must stop before they are recorded, so a save made of
+/// several writes, or through a temporary file renamed into place, becomes
+/// one Version.
+const QUIET: Duration = Duration::from_millis(300);
+/// Changes that never stop are looked at least this often. A file still
+/// being written is read only once it pauses (see `being_written`), or
+/// after `LONGEST_WAIT`.
+const MOST_DELAY: Duration = Duration::from_secs(3);
+/// A file that keeps changing for this long is read anyway; the read is
+/// recorded if the file did not change while it was read, and otherwise
+/// tried again after twice as long, up to `LONGEST_BACKOFF`, with the file
+/// shown in `fri status`.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait before trying again a folder that could not be listed,
+/// a file that could not be recorded, or a file that never stops changing.
+/// Waits start at `RETRY` (`LONGEST_WAIT` for changing files) and double.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// How often an added folder that is missing is looked for.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// inotify watches one folder at a time, so on Linux each folder is watched
+/// on its own and excluded folders are never watched. FSEvents watches a
+/// whole tree in one go.
+const FOLDER_BY_FOLDER: bool = cfg!(target_os = "linux");
+
+/// What is wrong at a path. A folder can be both unwatchable and
+/// unlistable, so each kind is kept, and cleared, on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Problem {
+    Missing,
+    Watch,
+    List,
+    Record,
+    KeepsChanging,
+}
+
+type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
+
+/// A handle to the folder Source's thread.
+#[derive(Clone)]
+pub struct Folders {
+    tx: Sender<Msg>,
+    problems: Problems,
+    thread: Arc<std::thread::JoinHandle<()>>,
+}
+
+enum Msg {
+    /// Paths the watcher reported; `renamed` when they were renamed or moved.
+    Changed {
+        paths: Vec<PathBuf>,
+        renamed: bool,
+    },
+    /// The watcher lost events; look at every watched folder again.
+    Rescan,
+    Add(PathBuf, oneshot::Sender<Result<(), String>>),
+}
+
+impl Folders {
+    /// Opens the Vault, then starts watching the folders already added and
+    /// scanning them for changes made while the Agent was stopped.
+    pub fn start(
+        home: &Path,
+        catalog: Arc<Catalog>,
+        library_key: &[u8; 32],
+    ) -> Result<Folders, String> {
+        let home = std::fs::canonicalize(home)
+            .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
+        let vault = Vault::open(&home.join("vault"), library_key).map_err(|e| e.to_string())?;
+        let index = open_index(&home.join("folders.sqlite"))?;
+        let (tx, rx) = mpsc::channel();
+        let events = tx.clone();
+        let handler = move |event: notify::Result<Event>| {
+            let msg = match event {
+                Ok(event) if event.need_rescan() => Msg::Rescan,
+                Ok(event) => Msg::Changed {
+                    renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    paths: event.paths,
+                },
+                Err(e) => {
+                    eprintln!("fridrive-agent: watching failed: {e}");
+                    Msg::Rescan
+                }
+            };
+            let _ = events.send(msg);
+        };
+        // Opening a file is not a change, and the Agent's own reads would
+        // otherwise report themselves; finishing a write is.
+        let config =
+            Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+        let watcher = RecommendedWatcher::new(handler, config)
+            .map_err(|e| format!("cannot watch folders: {e}"))?;
+        let problems = Arc::new(Mutex::new(BTreeMap::new()));
+        let source = Source {
+            home,
+            catalog,
+            vault,
+            index,
+            watcher,
+            folders: Vec::new(),
+            watched: BTreeSet::new(),
+            problems: problems.clone(),
+            missing: BTreeSet::new(),
+            later: BTreeSet::new(),
+            new_keys: HashMap::new(),
+            deferred: HashMap::new(),
+            retry: BTreeMap::new(),
+            renamed: BTreeSet::new(),
+            after_a_gap: false,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("folders".into())
+            .spawn(move || source.run(rx))
+            .map_err(|e| format!("cannot start watching folders: {e}"))?;
+        Ok(Folders {
+            tx,
+            problems,
+            thread: Arc::new(thread),
+        })
+    }
+
+    /// Watches `folder` (absolute, resolved, a directory) and returns once
+    /// the Files in it are recorded, except files still being written,
+    /// which are recorded once they stop. Adding a folder again scans it
+    /// again.
+    pub async fn add(&self, folder: PathBuf) -> Result<(), String> {
+        let stopped = || "the folder watcher has stopped".to_string();
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Msg::Add(folder, reply))
+            .map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
+    }
+
+    /// What is not being watched or recorded, and why.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems: Vec<String> = lock(&self.problems).values().cloned().collect();
+        if self.thread.is_finished() {
+            problems.insert(0, "the folder watcher has stopped".into());
+        }
+        problems
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn open_index(path: &Path) -> Result<Connection, String> {
+    let index = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    index
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS folders (path BLOB PRIMARY KEY);
+             -- What each File looked like on disk when last looked at.
+             -- dev and ino are cleared once its path is seen gone.
+             CREATE TABLE IF NOT EXISTS seen (
+                 file        BLOB PRIMARY KEY,
+                 path        BLOB UNIQUE,
+                 dev         INTEGER,
+                 ino         INTEGER,
+                 size        INTEGER NOT NULL,
+                 modified_ms INTEGER NOT NULL,
+                 changed_ns  INTEGER NOT NULL,
+                 UNIQUE (dev, ino)
+             );",
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(index)
+}
+
+/// What the file system says about a file, enough to tell whether it
+/// changed or moved without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stat {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified_ms: u64,
+    /// The ctime, which every write and rename moves on and nothing can set
+    /// back, unlike the modified time (`cp -p`, `touch -r`).
+    changed_ns: i64,
+}
+
+impl Stat {
+    fn of(meta: &Metadata) -> Stat {
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        Stat {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            modified_ms,
+            changed_ns: meta.ctime().saturating_mul(1_000_000_000) + meta.ctime_nsec(),
+        }
+    }
+}
+
+/// Whether the file changed within `QUIET` of now, so is likely still being
+/// written. The ctime is the kernel's clock, never set from outside.
+fn being_written(stat: Stat) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
+}
+
+/// A regular file found by a look.
+struct Found {
+    path: PathBuf,
+    stat: Stat,
+    /// Whether the watcher reported it, or a folder it is in, renamed.
+    renamed: bool,
+}
+
+/// Whether a look settled a file, or left it to look at again.
+enum Settled {
+    Yes,
+    Later,
+}
+
+/// Which names folders hold, read once per folder. A lookup of `foo.txt`
+/// on a case-insensitive volume (most Macs) finds `Foo.txt`; the folder's
+/// listing tells them apart.
+#[derive(Default)]
+struct Names(HashMap<PathBuf, HashSet<OsString>>);
+
+impl Names {
+    /// Whether `path` exists under exactly this name.
+    fn has(&mut self, path: &Path) -> bool {
+        if std::fs::symlink_metadata(path).is_err() {
+            return false;
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return true;
+        };
+        self.0
+            .entry(parent.to_owned())
+            .or_insert_with(|| {
+                std::fs::read_dir(parent)
+                    .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default()
+            })
+            .contains(name)
+    }
+}
+
+/// A File as it was last seen, from `folders.sqlite`.
+struct Seen {
+    file: FileId,
+    path: Option<PathBuf>,
+    size: u64,
+    modified_ms: u64,
+    changed_ns: i64,
+    /// False once its path was seen gone and no look found it elsewhere.
+    present: bool,
+}
+
+impl Seen {
+    fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
+        let file: Vec<u8> = r.get(0)?;
+        Ok(Seen {
+            file: FileId(file.try_into().unwrap_or([0; 16])),
+            path: r
+                .get::<_, Option<Vec<u8>>>(1)?
+                .map(|b| PathBuf::from(OsStr::from_bytes(&b))),
+            size: r.get::<_, i64>(2)? as u64,
+            modified_ms: r.get::<_, i64>(3)? as u64,
+            changed_ns: r.get(4)?,
+            present: r.get(5)?,
+        })
+    }
+
+    fn same_size_and_time(&self, stat: Stat) -> bool {
+        (self.size, self.modified_ms) == (stat.size, stat.modified_ms)
+    }
+}
+
+const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL";
+
+struct Source {
+    /// Resolved, so it compares with the paths the watcher reports.
+    home: PathBuf,
+    catalog: Arc<Catalog>,
+    vault: Vault,
+    index: Connection,
+    watcher: RecommendedWatcher,
+    folders: Vec<PathBuf>,
+    /// With `FOLDER_BY_FOLDER`, every folder being watched.
+    watched: BTreeSet<PathBuf>,
+    problems: Problems,
+    /// Added folders that are gone.
+    missing: BTreeSet<PathBuf>,
+    /// Files still being written, to look at again once they stop.
+    later: BTreeSet<PathBuf>,
+    /// Keys of new files whose read went stale, for their next try.
+    new_keys: HashMap<PathBuf, FileKey>,
+    /// Files being written: since when they were put off, and for how long
+    /// at most before they are read anyway.
+    deferred: HashMap<PathBuf, (Instant, Duration)>,
+    /// Paths to look at again after a failure: when, and the wait so far.
+    retry: BTreeMap<PathBuf, (Instant, Duration)>,
+    /// Paths in the current burst that the watcher reported renamed.
+    renamed: BTreeSet<PathBuf>,
+    /// Whether the changes being looked at may have happened unwatched:
+    /// while the Agent was stopped, or when the watcher lost events.
+    after_a_gap: bool,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Source {
+    fn run(mut self, rx: Receiver<Msg>) {
+        match self.saved_folders() {
+            Ok(folders) => self.folders = folders,
+            Err(e) => eprintln!("fridrive-agent: {e}"),
+        }
+        self.look_at_folders(self.folders.clone());
+
+        let mut changed = BTreeSet::new();
+        let mut since = Instant::now();
+        loop {
+            if !self.later.is_empty() {
+                if changed.is_empty() {
+                    since = Instant::now();
+                }
+                changed.append(&mut self.later);
+            }
+            let msg = if !changed.is_empty() {
+                rx.recv_timeout(QUIET)
+            } else if let Some(wait) = self.next_retry() {
+                rx.recv_timeout(wait)
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match msg {
+                Ok(Msg::Changed { mut paths, renamed }) => {
+                    // Excluded paths, such as a build writing into
+                    // `target`, never start or prolong a burst.
+                    paths.retain(|p| {
+                        let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+                        !self.excluded(p, is_dir)
+                    });
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    if changed.is_empty() {
+                        since = Instant::now();
+                    }
+                    if renamed {
+                        self.renamed.extend(paths.iter().cloned());
+                    }
+                    changed.extend(paths);
+                    if since.elapsed() >= MOST_DELAY {
+                        self.look_at_changes(&mut changed);
+                    }
+                }
+                Ok(Msg::Rescan) => {
+                    self.look_at_changes(&mut changed);
+                    self.look_at_folders(self.folders.clone());
+                }
+                Ok(Msg::Add(folder, reply)) => {
+                    self.look_at_changes(&mut changed);
+                    let _ = reply.send(self.add(folder));
+                }
+                Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
+                    if !self.missing.is_empty() {
+                        self.look_at_folders(self.missing.iter().cloned().collect());
+                    }
+                    let now = Instant::now();
+                    let mut due: BTreeSet<PathBuf> = self
+                        .retry
+                        .iter()
+                        .filter(|(_, (at, _))| *at <= now)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    if !due.is_empty() {
+                        // Kept until the look settles or fails them again.
+                        for p in &due {
+                            if let Some((at, _)) = self.retry.get_mut(p) {
+                                *at = now + LONGEST_BACKOFF;
+                            }
+                        }
+                        self.look_at_changes(&mut due);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => self.look_at_changes(&mut changed),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn add(&mut self, folder: PathBuf) -> Result<(), String> {
+        if !self.folders.contains(&folder) {
+            self.index
+                .execute(
+                    "INSERT OR IGNORE INTO folders (path) VALUES (?1)",
+                    [folder.as_os_str().as_bytes()],
+                )
+                .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
+            self.folders.push(folder.clone());
+        }
+        self.look_at_folders(vec![folder.clone()]);
+        // Files written moments ago are recorded too, unless they keep
+        // changing; those are recorded once they stop.
+        let deadline = Instant::now() + MOST_DELAY;
+        loop {
+            let mut pending: BTreeSet<PathBuf> = self
+                .later
+                .range(folder.clone()..)
+                .take_while(|p| p.starts_with(&folder))
+                .cloned()
+                .collect();
+            if pending.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            self.later.retain(|p| !pending.contains(p));
+            std::thread::sleep(QUIET);
+            self.look_at_changes(&mut pending);
+        }
+        let problems = lock(&self.problems);
+        let mut below = problems.iter().filter(|((p, _), _)| p.starts_with(&folder));
+        match below.next() {
+            None => Ok(()),
+            Some((_, first)) => Err(format!(
+                "its Files are recorded, except for {} problem(s): {first}",
+                1 + below.count()
+            )),
+        }
+    }
+
+    fn saved_folders(&self) -> Result<Vec<PathBuf>, String> {
+        let mut stmt = self
+            .index
+            .prepare("SELECT path FROM folders ORDER BY path")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .and_then(|rows| {
+                rows.map(|r| r.map(|b| PathBuf::from(OsStr::from_bytes(&b))))
+                    .collect()
+            })
+            .map_err(|e| format!("cannot read the watched folders: {e}"))
+    }
+
+    /// Looks at whole watched folders, which may have changed unwatched.
+    fn look_at_folders(&mut self, folders: Vec<PathBuf>) {
+        self.after_a_gap = true;
+        let mut files = Vec::new();
+        let mut present = Vec::new();
+        for folder in folders {
+            if !folder.is_dir() {
+                self.missing(&folder);
+                continue;
+            }
+            self.missing.remove(&folder);
+            lock(&self.problems).remove(&(folder.clone(), Problem::Missing));
+            if !FOLDER_BY_FOLDER && !self.watched.contains(&folder) {
+                self.watch(&folder, RecursiveMode::Recursive);
+            }
+            self.collect(&folder, false, &mut files);
+            present.push(folder);
+        }
+        self.record_all(files);
+        // Files deleted unwatched give up their inodes, which new files may
+        // reuse; done last, so Files moved unwatched have claimed theirs.
+        for folder in present {
+            if let Err(e) = self.forget_inodes_gone_below(&folder) {
+                eprintln!("fridrive-agent: {e}");
+            }
+        }
+        self.after_a_gap = false;
+    }
+
+    fn look_at_changes(&mut self, changed: &mut BTreeSet<PathBuf>) {
+        let renamed = std::mem::take(&mut self.renamed);
+        let mut names = Names::default();
+        let (here, gone): (Vec<_>, Vec<_>) = std::mem::take(changed)
+            .into_iter()
+            .partition(|p| names.has(p));
+        for path in &gone {
+            self.unwatch_below(path);
+            self.new_keys.retain(|p, _| !p.starts_with(path));
+            self.deferred.retain(|p, _| !p.starts_with(path));
+            self.retry.retain(|p, _| !p.starts_with(path));
+            for folder in self.folders.clone() {
+                if folder.starts_with(path) {
+                    self.missing(&folder);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        for path in &here {
+            self.collect(path, renamed.contains(path), &mut files);
+        }
+        self.record_all(files);
+        // Done last, so a File moved away has already claimed its inode.
+        for path in &gone {
+            if let Err(e) = self.forget_inodes_below(path) {
+                eprintln!("fridrive-agent: {e}");
+            }
+        }
+    }
+
+    /// Notes that an added folder is gone; it is looked for again every
+    /// `RETRY`, since nothing watches the folder it was in.
+    fn missing(&mut self, folder: &Path) {
+        self.missing.insert(folder.to_owned());
+        lock(&self.problems).insert(
+            (folder.to_owned(), Problem::Missing),
+            format!("{} is missing", folder.display()),
+        );
+    }
+
+    /// Notes a problem at `path`, and looks at it again later, waiting twice
+    /// as long each time it fails again.
+    fn failed(&mut self, path: &Path, kind: Problem, why: String) {
+        eprintln!("fridrive-agent: {why}");
+        lock(&self.problems).insert((path.to_owned(), kind), why);
+        let wait = match self.retry.get(path) {
+            Some((_, wait)) => (*wait * 2).min(LONGEST_BACKOFF),
+            None => RETRY,
+        };
+        self.retry
+            .insert(path.to_owned(), (Instant::now() + wait, wait));
+    }
+
+    /// Clears a problem at `path` once it is resolved.
+    fn settled(&mut self, path: &Path, kind: Problem) {
+        if lock(&self.problems)
+            .remove(&(path.to_owned(), kind))
+            .is_some()
+        {
+            self.retry.remove(path);
+        }
+    }
+
+    /// How long until something must be looked at again.
+    fn next_retry(&self) -> Option<Duration> {
+        let due = self
+            .retry
+            .values()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            .min();
+        let missing = (!self.missing.is_empty()).then_some(RETRY);
+        due.into_iter().chain(missing).min()
+    }
+
+    /// Whether a File was last seen with this inode at another path.
+    fn carries_a_known_inode(&self, path: &Path, stat: Stat) -> bool {
+        self.index
+            .query_row(
+                "SELECT path IS NOT ?3 FROM seen WHERE dev = ?1 AND ino = ?2",
+                params![
+                    stat.dev as i64,
+                    stat.ino as i64,
+                    path.as_os_str().as_bytes()
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    /// Whether `path` is outside every watched folder, inside FriDrive's
+    /// own storage, or excluded by its name or a folder it is in.
+    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        if path.starts_with(&self.home) {
+            return true;
+        }
+        let Some(root) = self
+            .folders
+            .iter()
+            .filter(|f| path.starts_with(f))
+            .max_by_key(|f| f.as_os_str().len())
+        else {
+            return true;
+        };
+        let below = path.strip_prefix(root).expect("checked above");
+        let excluded_folder = |name: &OsStr| EXCLUDED_FOLDERS.iter().any(|f| OsStr::new(f) == name);
+        let mut names: Vec<&OsStr> = below.iter().collect();
+        let Some(last) = names.pop() else {
+            return false; // the watched folder itself
+        };
+        names.into_iter().any(excluded_folder)
+            || if is_dir {
+                excluded_folder(last)
+            } else {
+                excluded_file(last)
+            }
+    }
+
+    /// Adds the file at `path`, or every file below it if it is a folder,
+    /// to `files`, and watches the folders it finds. A path that is gone,
+    /// excluded, a symbolic link or a special file adds nothing.
+    fn collect(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if self.excluded(path, meta.is_dir()) {
+            return;
+        }
+        if meta.is_file() {
+            files.push(Found {
+                path: path.to_owned(),
+                stat: Stat::of(&meta),
+                renamed,
+            });
+            return;
+        }
+        if !meta.is_dir() {
+            return;
+        }
+        if FOLDER_BY_FOLDER && !self.watched.contains(path) {
+            self.watch(path, RecursiveMode::NonRecursive);
+        }
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                self.settled(path, Problem::List);
+                for entry in entries.flatten() {
+                    self.collect(&entry.path(), renamed, files);
+                }
+            }
+            Err(e) => self.failed(
+                path,
+                Problem::List,
+                format!("cannot list {}: {e}", path.display()),
+            ),
+        }
+    }
+
+    /// Records `files`. Files that moved claim their new paths first, so a
+    /// new file saved at a moved File's old path cannot take its place,
+    /// whatever the names sort as or the order folders list them in.
+    fn record_all(&mut self, files: Vec<Found>) {
+        let (movers, rest): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|f| self.carries_a_known_inode(&f.path, f.stat));
+        for Found {
+            path,
+            stat,
+            renamed,
+        } in movers.into_iter().chain(rest)
+        {
+            match self.record_file(&path, stat, renamed) {
+                Ok(Settled::Yes) => {
+                    self.settled(&path, Problem::Record);
+                    lock(&self.problems).remove(&(path, Problem::KeepsChanging));
+                }
+                Ok(Settled::Later) => {}
+                Err(e) => {
+                    let why = format!("cannot record {}: {e}", path.display());
+                    self.failed(&path, Problem::Record, why);
+                }
+            }
+        }
+    }
+
+    fn watch(&mut self, dir: &Path, mode: RecursiveMode) {
+        match self.watcher.watch(dir, mode) {
+            Ok(()) => {
+                self.watched.insert(dir.to_owned());
+                lock(&self.problems).remove(&(dir.to_owned(), Problem::Watch));
+            }
+            Err(e) => {
+                let why = format!("cannot watch {}: {e}", dir.display());
+                eprintln!("fridrive-agent: {why}");
+                lock(&self.problems).insert((dir.to_owned(), Problem::Watch), why);
+            }
+        }
+    }
+
+    /// Stops watching folders that are gone: the folder at `path` and every
+    /// folder below it.
+    fn unwatch_below(&mut self, path: &Path) {
+        let below: Vec<PathBuf> = self
+            .watched
+            .range(path.to_owned()..)
+            .take_while(|p| p.starts_with(path))
+            .cloned()
+            .collect();
+        for dir in below {
+            let _ = self.watcher.unwatch(&dir);
+            self.watched.remove(&dir);
+        }
+        lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
+        self.retry.retain(|p, _| !p.starts_with(path));
+    }
+
+    fn record_file(&mut self, path: &Path, stat: Stat, renamed: bool) -> Result<Settled, String> {
+        let mut facts = Vec::new();
+        let held = self
+            .catalog
+            .read(FileAt(path.to_owned()))
+            .map_err(|e| e.to_string())?;
+        // A path keeps the File it holds while that File is there; only a
+        // free path, or one whose File was seen gone, can be a File's new
+        // place. A file renamed over a path never reports that path gone.
+        let held_here = match held {
+            Some(file) => self.seen(file)?.is_none_or(|seen| seen.present),
+            None => false,
+        };
+        let moved_file = match held_here {
+            true => None,
+            false => self.moved_here(path, stat, renamed)?,
+        };
+        let (file, moved) = match moved_file {
+            Some(file) => {
+                facts.push(Fact::FileMoved {
+                    file,
+                    path: path.to_owned(),
+                });
+                (Some(file), true)
+            }
+            None => (held, false),
+        };
+
+        let seen = match file {
+            Some(file) => self.seen(file)?,
+            None => None,
+        };
+        // A rename moves the ctime on but leaves the contents be.
+        let unchanged = seen.as_ref().is_some_and(|seen| {
+            seen.same_size_and_time(stat)
+                && (moved
+                    || (seen.path.as_deref() == Some(path) && seen.changed_ns == stat.changed_ns))
+        });
+        if unchanged {
+            self.record(facts)?;
+            self.deferred.remove(path);
+            self.remember(file.expect("seen"), path, stat)?;
+            return Ok(Settled::Yes);
+        }
+
+        let (since, wait) = *self
+            .deferred
+            .entry(path.to_owned())
+            .or_insert_with(|| (Instant::now(), LONGEST_WAIT));
+        if being_written(stat) && since.elapsed() < wait {
+            // Read once it stops changing, not on every burst while a
+            // download or a copy is still writing it. Its move, if any, is
+            // recorded now, with a change time that makes the next look
+            // read it.
+            self.record(facts)?;
+            if let (Some(file), true) = (file, moved) {
+                let unread = Stat {
+                    changed_ns: -1,
+                    ..stat
+                };
+                self.remember(file, path, unread)?;
+            }
+            self.later.insert(path.to_owned());
+            return Ok(Settled::Later);
+        }
+
+        let last = match file {
+            Some(file) => self.last(file)?,
+            None => None,
+        };
+        // A new file read while it changed keeps its key for the next try,
+        // so the tries share their chunks.
+        let key = match (&last, self.new_keys.remove(path)) {
+            (Some(last), _) => last.key().clone(),
+            (None, Some(key)) => key,
+            (None, None) => self.vault.new_file_key().map_err(|e| e.to_string())?,
+        };
+        let content = match std::fs::File::open(path) {
+            Ok(content) => content,
+            // Gone since it was found, such as a temporary file; the watcher
+            // reports that, and there is nothing to record.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.record(facts)?;
+                self.deferred.remove(path);
+                return Ok(Settled::Yes);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        // Chunks of a read that turns out to be stale, or that a crash
+        // leaves unrecorded, stay in the Vault unreferenced until the Vault
+        // learns to drop chunks no Version uses.
+        let stored = self.vault.write(&key, content).map_err(|e| e.to_string())?;
+        let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
+        if after.ok() != Some(stat) {
+            // Changed while it was read, so the read may be torn; the next
+            // look records it whole.
+            if file.is_none() {
+                self.new_keys.insert(path.to_owned(), key);
+            }
+            self.record(facts)?;
+            if since.elapsed() >= wait {
+                // Read anyway and torn again: wait twice as long next time.
+                let longer = (wait * 2).min(LONGEST_BACKOFF);
+                self.deferred
+                    .insert(path.to_owned(), (Instant::now(), longer));
+                lock(&self.problems).insert(
+                    (path.to_owned(), Problem::KeepsChanging),
+                    format!(
+                        "{} keeps changing; it is recorded once it stops long enough \
+                         to be read whole",
+                        path.display()
+                    ),
+                );
+            }
+            self.later.insert(path.to_owned());
+            return Ok(Settled::Later);
+        }
+        self.deferred.remove(path);
+
+        let file = file.unwrap_or_else(|| {
+            let file = FileId::new();
+            facts.push(Fact::FileAdded {
+                file,
+                path: path.to_owned(),
+            });
+            file
+        });
+        if last.as_ref() != Some(&stored) {
+            facts.push(Fact::VersionAdded {
+                file,
+                version: VersionId::new(),
+                path: path.to_owned(),
+                content: serde_json::to_vec(&stored).expect("a Version always serialises"),
+                size: stat.size,
+                modified_ms: stat.modified_ms,
+            });
+        }
+        self.record(facts)?;
+        self.remember(file, path, stat)?;
+        Ok(Settled::Yes)
+    }
+
+    /// The File last seen elsewhere with this inode, whose old path is gone.
+    /// Unless the watcher reported this path renamed, its size and modified
+    /// time must match too: the inode may have been freed and reused, by a
+    /// file deleted and another created, or while the Agent was stopped.
+    fn moved_here(&self, path: &Path, stat: Stat, renamed: bool) -> Result<Option<FileId>, String> {
+        let seen = self
+            .index
+            .query_row(
+                &format!("SELECT {SEEN_COLUMNS} FROM seen WHERE dev = ?1 AND ino = ?2"),
+                params![stat.dev as i64, stat.ino as i64],
+                Seen::read,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(seen) = seen else {
+            return Ok(None);
+        };
+        if let Some(was) = &seen.path {
+            if was == path {
+                return Ok(None);
+            }
+            let still_there = Names::default().has(was)
+                && std::fs::symlink_metadata(was)
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (stat.dev, stat.ino));
+            if still_there {
+                return Ok(None);
+            }
+        }
+        if (self.after_a_gap || !renamed) && !seen.same_size_and_time(stat) {
+            return Ok(None);
+        }
+        Ok(Some(seen.file))
+    }
+
+    fn seen(&self, file: FileId) -> Result<Option<Seen>, String> {
+        self.index
+            .query_row(
+                &format!("SELECT {SEEN_COLUMNS} FROM seen WHERE file = ?1"),
+                [file.0.as_slice()],
+                Seen::read,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// The Vault's record of a File's newest Version, as the Catalog holds it.
+    fn last(&self, file: FileId) -> Result<Option<fridrive_vault::Version>, String> {
+        let versions = self
+            .catalog
+            .read(Versions(file))
+            .map_err(|e| e.to_string())?;
+        let Some(version) = versions.last() else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&version.content)
+            .map(Some)
+            .map_err(|e| format!("a Version of File {file} cannot be read: {e}"))
+    }
+
+    fn record(&self, facts: Vec<Fact>) -> Result<(), String> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        self.runtime
+            .block_on(self.catalog.record(Origin::User, facts))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Notes that `file` is at `path` and looks like `stat`.
+    fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
+        let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
+        let (dev, ino) = (stat.dev as i64, stat.ino as i64);
+        let tx = self.index.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE seen SET path = NULL WHERE path = ?2 AND file != ?1",
+            params![file, path],
+        )
+        .and_then(|_| {
+            tx.execute(
+                "UPDATE seen SET dev = NULL, ino = NULL
+                 WHERE dev = ?2 AND ino = ?3 AND file != ?1",
+                params![file, dev, ino],
+            )
+        })
+        .and_then(|_| {
+            tx.execute(
+                "INSERT INTO seen (file, path, dev, ino, size, modified_ms, changed_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (file) DO UPDATE
+                 SET path = excluded.path, dev = excluded.dev, ino = excluded.ino,
+                     size = excluded.size, modified_ms = excluded.modified_ms,
+                     changed_ns = excluded.changed_ns",
+                params![
+                    file,
+                    path,
+                    dev,
+                    ino,
+                    stat.size as i64,
+                    stat.modified_ms as i64,
+                    stat.changed_ns
+                ],
+            )
+        })
+        .and_then(|_| tx.commit())
+        .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+    }
+
+    /// Files last seen at or below `folder` whose path no longer holds
+    /// their inode give it up: they were deleted or moved unwatched.
+    fn forget_inodes_gone_below(&self, folder: &Path) -> Result<(), String> {
+        let exact = folder.as_os_str().as_bytes();
+        let mut prefix = exact.to_vec();
+        prefix.push(b'/');
+        let fail = |e: rusqlite::Error| format!("cannot update folders.sqlite: {e}");
+        let mut stmt = self
+            .index
+            .prepare(
+                "SELECT file, path, dev, ino FROM seen
+                 WHERE dev IS NOT NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
+            )
+            .map_err(fail)?;
+        let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = stmt
+            .query_map(params![exact, prefix.len() as i64, prefix], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .and_then(|rows| rows.collect())
+            .map_err(fail)?;
+        for (file, path, dev, ino) in rows {
+            let there = std::fs::symlink_metadata(OsStr::from_bytes(&path))
+                .is_ok_and(|m| (m.dev() as i64, m.ino() as i64) == (dev, ino));
+            if !there {
+                self.index
+                    .execute(
+                        "UPDATE seen SET dev = NULL, ino = NULL WHERE file = ?1",
+                        [file],
+                    )
+                    .map_err(fail)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Files whose path at or below `path` is gone, and that no look has
+    /// found elsewhere, give up their inode: a new file may reuse it.
+    fn forget_inodes_below(&self, path: &Path) -> Result<(), String> {
+        let exact = path.as_os_str().as_bytes();
+        let mut prefix = exact.to_vec();
+        prefix.push(b'/');
+        self.index
+            .execute(
+                "UPDATE seen SET dev = NULL, ino = NULL
+                 WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
+                params![exact, prefix.len() as i64, prefix],
+            )
+            .map(drop)
+            .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+    }
+}

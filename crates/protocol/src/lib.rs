@@ -1,0 +1,340 @@
+//! The protocol between the Agent and its clients (ADR 0002, ADR 0007):
+//! JSON-RPC 2.0 over a local Unix socket, one JSON message per line.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+/// Version of the socket protocol. `Client::connect` checks it with `hello`
+/// and refuses to talk to an Agent that speaks another version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The longest request or reply line either side accepts.
+pub const MAX_LINE: usize = 1 << 20;
+
+/// The folder where the Agent keeps everything it owns on this Device.
+/// `FRIDRIVE_HOME` overrides the platform default. Always absolute, so
+/// `fri` and the Agent find the same folder whatever their working directory.
+pub fn home() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("FRIDRIVE_HOME") {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(format!(
+                "FRIDRIVE_HOME must be an absolute path, not {}",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
+    }
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or("HOME is not set to an absolute path; set FRIDRIVE_HOME instead")?;
+    if cfg!(target_os = "macos") {
+        return Ok(user_home.join("Library/Application Support/FriDrive"));
+    }
+    // The XDG spec says to ignore a relative XDG_DATA_HOME.
+    match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(data) if data.is_absolute() => Ok(data.join("fridrive")),
+        _ => Ok(user_home.join(".local/share/fridrive")),
+    }
+}
+
+/// Unix sockets need short paths (104 bytes on macOS, 108 on Linux).
+pub fn check_socket_path(socket: &Path) -> Result<(), String> {
+    if socket.as_os_str().len() >= 104 {
+        return Err(format!(
+            "the socket path {} is too long; set FRIDRIVE_HOME to a shorter folder",
+            socket.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The Agent's socket inside `home`.
+pub fn socket_path(home: &Path) -> PathBuf {
+    home.join("agent.sock")
+}
+
+pub mod method {
+    pub const HELLO: &str = "hello";
+    pub const STATUS: &str = "status";
+    pub const INIT: &str = "init";
+    pub const CONFIRM_PHRASE: &str = "confirm_phrase";
+    pub const ADD: &str = "add";
+}
+
+/// Parameters of the `add` call: the folder to watch, as an absolute path.
+/// The Agent replies once the Files already in the folder are recorded;
+/// from then on it records every saved change as a new Version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Add {
+    pub folder: PathBuf,
+}
+
+/// Result of the `init` call: the Recovery phrase. `init` keeps returning it
+/// until the client calls `confirm_phrase` after showing it; from then on
+/// `init` refuses with `LIBRARY_EXISTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Init {
+    pub recovery_phrase: Vec<String>,
+}
+
+/// Result of the `hello` call, made once per connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
+}
+
+/// Result of the `status` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub protocol: u32,
+    pub devices: u64,
+    pub files: u64,
+    pub versions: u64,
+    pub health: Health,
+    /// With `Health::Incomplete`, what is wrong, one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    /// No Library on this Device yet; `fri init` creates one.
+    NoLibrary,
+    Ok,
+    /// Something added is not fully watched; see `Status::problems`.
+    Incomplete,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub jsonrpc: String,
+    pub id: Value,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl Response {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Response {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, error: RpcError) -> Self {
+        Response {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    /// `init` on a Device that already has a Library.
+    pub const LIBRARY_EXISTS: i64 = -32001;
+    /// A call that needs a Library, on a Device without one.
+    pub const NO_LIBRARY: i64 = -32002;
+}
+
+#[derive(Debug)]
+pub enum ClientError {
+    /// No Agent is listening at this socket.
+    NotRunning(PathBuf),
+    Io(std::io::Error),
+    Rpc(RpcError),
+    BadReply(String),
+    /// The socket path cannot be used.
+    BadSocket(String),
+    /// The Agent speaks another protocol version than this client.
+    WrongProtocol {
+        agent: u32,
+    },
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientError::NotRunning(path) => {
+                write!(
+                    f,
+                    "the FriDrive Agent is not running (no socket at {})",
+                    path.display()
+                )
+            }
+            ClientError::BadSocket(why) => write!(f, "{why}"),
+            ClientError::Io(e) => write!(f, "talking to the Agent failed: {e}"),
+            ClientError::Rpc(e) => write!(f, "{} (code {})", e.message, e.code),
+            ClientError::WrongProtocol { agent } => write!(
+                f,
+                "the Agent speaks protocol {agent} but this client speaks {PROTOCOL_VERSION}; \
+                 update both to the same release"
+            ),
+            ClientError::BadReply(why) => write!(f, "the Agent sent a reply we cannot read: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// A connection to the Agent.
+pub struct Client {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl Client {
+    pub async fn connect(socket: &Path) -> Result<Client, ClientError> {
+        check_socket_path(socket).map_err(ClientError::BadSocket)?;
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    ClientError::NotRunning(socket.to_owned())
+                }
+                _ => ClientError::Io(e),
+            })?;
+        let (read, writer) = stream.into_split();
+        let mut client = Client {
+            reader: BufReader::new(read),
+            writer,
+            next_id: 1,
+        };
+        let hello: Hello = client.call(method::HELLO, Value::Null).await?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(ClientError::WrongProtocol {
+                agent: hello.protocol,
+            });
+        }
+        Ok(client)
+    }
+
+    pub async fn call<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        };
+        let mut line = serde_json::to_string(&request).expect("a request always serialises");
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(ClientError::Io)?;
+
+        let reply = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
+            Line::Text(reply) => reply,
+            Line::Closed => {
+                return Err(ClientError::BadReply(
+                    "the Agent closed the connection".into(),
+                ));
+            }
+            Line::TooLong => return Err(ClientError::BadReply("the reply is too long".into())),
+        };
+        let response: Response =
+            serde_json::from_slice(&reply).map_err(|e| ClientError::BadReply(e.to_string()))?;
+        if let Some(error) = response.error {
+            return Err(ClientError::Rpc(error));
+        }
+        serde_json::from_value(response.result.unwrap_or(Value::Null))
+            .map_err(|e| ClientError::BadReply(e.to_string()))
+    }
+
+    pub async fn status(&mut self) -> Result<Status, ClientError> {
+        self.call(method::STATUS, Value::Null).await
+    }
+
+    pub async fn init(&mut self) -> Result<Init, ClientError> {
+        self.call(method::INIT, Value::Null).await
+    }
+
+    pub async fn add(&mut self, folder: &Path) -> Result<(), ClientError> {
+        let params = Add {
+            folder: folder.to_owned(),
+        };
+        self.call::<Value>(
+            method::ADD,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {
+        self.call::<Value>(method::CONFIRM_PHRASE, Value::Null)
+            .await
+            .map(drop)
+    }
+}
+
+/// One line read from the socket.
+pub enum Line {
+    Text(Vec<u8>),
+    Closed,
+    TooLong,
+}
+
+/// Reads one newline-terminated line of at most `MAX_LINE` bytes.
+pub async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Line> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let read = (&mut *reader)
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if read == 0 {
+        return Ok(Line::Closed);
+    }
+    if buf.last() != Some(&b'\n') {
+        return Ok(if buf.len() > MAX_LINE {
+            Line::TooLong
+        } else {
+            Line::Closed
+        });
+    }
+    buf.pop();
+    Ok(Line::Text(buf))
+}

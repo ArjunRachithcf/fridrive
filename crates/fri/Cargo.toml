@@ -1,0 +1,19 @@
+[package]
+name = "fri"
+description = "The FriDrive command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fri"
+path = "src/main.rs"
+
+[dependencies]
+fridrive-protocol = { path = "../protocol" }
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

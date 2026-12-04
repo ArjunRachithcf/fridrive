@@ -1,0 +1,595 @@
+//! The Vault: this Device's encrypted store of Version contents.
+//!
+//! `write` cuts a File's bytes into content-defined chunks (about 1 MiB on
+//! average, at most 4 MiB), encrypts each with XChaCha20-Poly1305 under the File's own key,
+//! and appends the new ones to packs of at most 16 MB (ADR 0005): a
+//! Version's new chunks go whole into the current pack when they fit there,
+//! and otherwise into fresh packs of their own. `read` streams the bytes
+//! back.
+//!
+//! ```text
+//! <dir>/lock                held while a Vault is open on this directory
+//! <dir>/index.sqlite        which pack, offset and length holds each chunk,
+//!                           and the tail before a write still in progress
+//! <dir>/packs/00000001.pack encrypted chunks, each a 24-byte nonce + ciphertext
+//! ```
+//!
+//! # Keys, and chunks stored once
+//!
+//! Every File has its own random content key, kept only wrapped (encrypted)
+//! inside a [`FileKey`] by a subkey of the Library root key. Separate
+//! subkeys of the File key name, encrypt, cut and list its chunks: a chunk's
+//! id is its BLAKE3 hash keyed by the File's id subkey, and chunk boundaries
+//! come from a gear table seeded by the File's cut subkey. That seed is
+//! only 64 bits mixed into FastCDC's gear table, and attacks on keyed
+//! content-defined chunking can still learn about the content from chunk
+//! lengths; hiding those (padding) is left to the Store design. The Versions of one File share its key, so a
+//! chunk they have in common is stored once; the same chunk in two Files is
+//! stored once per File, each stored chunk readable with that File's key
+//! alone. Neither a [`Version`] nor the Vault directory holds a plain hash
+//! of the content, so seeing them does not confirm whether a known file is
+//! inside.
+//!
+//! Nothing in the Vault directory is plaintext File content.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use fastcdc::v2020::{Normalization, StreamCDC};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+/// The most a pack holds.
+const PACK_LIMIT: i64 = 16_000_000;
+const MIN_CHUNK: usize = 256 * 1024;
+const AVG_CHUNK: usize = 1024 * 1024;
+const MAX_CHUNK: usize = 4 * 1024 * 1024;
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+const MAX_STORED: i64 = (MAX_CHUNK + NONCE_LEN + TAG_LEN) as i64;
+const _: () = assert!(MAX_STORED <= PACK_LIMIT, "every chunk fits in a fresh pack");
+
+const WRAP_CONTEXT: &str = "fridrive vault 2026 file key wrapping";
+const ID_CONTEXT: &str = "fridrive vault 2026 chunk id";
+const SEAL_CONTEXT: &str = "fridrive vault 2026 chunk encryption";
+const LIST_CONTEXT: &str = "fridrive vault 2026 chunk list";
+const CUT_CONTEXT: &str = "fridrive vault 2026 chunk boundaries";
+
+/// A File's content key, wrapped by the Library root key. Every Version of
+/// a File is written with the same `FileKey`, so their unchanged chunks are
+/// stored once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileKey(Vec<u8>);
+
+/// What the Vault needs to read one Version's contents back: the File's
+/// wrapped key, its chunk ids in order, its length, and a keyed hash over
+/// both so a reordered or truncated list is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    key: FileKey,
+    chunks: Vec<[u8; 32]>,
+    len: u64,
+    tag: [u8; 32],
+}
+
+impl Version {
+    /// The key of the File this Version belongs to; write the File's next
+    /// Version with it, so their unchanged chunks are stored once.
+    pub fn key(&self) -> &FileKey {
+        &self.key
+    }
+}
+
+#[derive(Debug)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Error {
+        Error(format!("vault index: {e}"))
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Error {
+        Error(format!("vault: {e}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn corrupt(what: &str) -> Error {
+    Error(format!("the Vault is corrupt: {what}"))
+}
+
+/// The pack new chunks are appended to, and where its indexed data ends.
+type Tail = Option<(u32, i64)>;
+
+/// A stored chunk's place: id, pack, offset, length.
+type Placed = ([u8; 32], u32, i64, i64);
+
+pub struct Vault {
+    index: Connection,
+    packs: PathBuf,
+    wrap: XChaCha20Poly1305,
+    tail: Tail,
+    /// Held for the Vault's life, so one directory has one writer.
+    _lock: File,
+}
+
+/// The subkeys of one File's content key.
+struct FileKeys {
+    id: [u8; 32],
+    seal: XChaCha20Poly1305,
+    list: [u8; 32],
+    cut: u64,
+}
+
+impl Vault {
+    /// Opens the Vault in `dir`, creating it if needed, and cuts away what
+    /// a write interrupted by a crash left in the packs. Fails while another
+    /// Vault is open on the same directory, and when the packs hold anything
+    /// else the index does not know about (a missing or stale index):
+    /// packs are never deleted on a guess.
+    pub fn open(dir: &Path, library_key: &[u8; 32]) -> Result<Vault> {
+        let packs = dir.join("packs");
+        std::fs::create_dir_all(&packs)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("lock"))?;
+        lock.try_lock()
+            .map_err(|e| Error(format!("the Vault in {} is in use: {e}", dir.display())))?;
+
+        let index = Connection::open(dir.join("index.sqlite"))?;
+        index.execute_batch(
+            "PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
+             CREATE TABLE IF NOT EXISTS chunks (
+                 id     BLOB PRIMARY KEY,
+                 pack   INTEGER NOT NULL,
+                 offset INTEGER NOT NULL,
+                 len    INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS pending (
+                 one       INTEGER PRIMARY KEY CHECK (one = 1),
+                 tail_pack INTEGER NOT NULL,
+                 tail_end  INTEGER NOT NULL
+             );",
+        )?;
+        let tail: Option<(i64, i64)> = index
+            .query_row(
+                "SELECT pack, MAX(offset + len) FROM chunks
+                 WHERE pack = (SELECT MAX(pack) FROM chunks) GROUP BY pack",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let tail = match tail {
+            None => None,
+            Some((n, end))
+                if (1..u32::MAX as i64).contains(&n) && (0..=PACK_LIMIT).contains(&end) =>
+            {
+                Some((n as u32, end))
+            }
+            Some(_) => return Err(corrupt("the index points outside any pack")),
+        };
+        let pending: Option<(i64, i64)> = index
+            .query_row("SELECT tail_pack, tail_end FROM pending", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+
+        let vault = Vault {
+            index,
+            packs,
+            wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
+            tail,
+            _lock: lock,
+        };
+        if let Some(pending) = pending {
+            let (n, end) = vault.tail.unwrap_or((0, 0));
+            if pending != (i64::from(n), end) {
+                return Err(corrupt("an unfinished write does not match the index"));
+            }
+            vault.cut_to_tail()?;
+            vault.index.execute("DELETE FROM pending", [])?;
+        }
+        vault.check_packs()?;
+        Ok(vault)
+    }
+
+    /// A new random content key for a new File.
+    pub fn new_file_key(&self) -> Result<FileKey> {
+        let mut key = [0; 32];
+        random(&mut key)?;
+        Ok(FileKey(seal(&self.wrap, &key, WRAP_CONTEXT.as_bytes())?))
+    }
+
+    /// Stores `content` as a Version of the File whose key is `key`. Only
+    /// chunks the Vault does not already hold for that File are stored.
+    /// Once this returns, the Version survives a crash; if it fails, the
+    /// packs are cut back to what the index holds.
+    pub fn write(&mut self, key: &FileKey, content: impl Read) -> Result<Version> {
+        let keys = self.file_keys(key)?;
+        let stored = match self.store(&keys, content) {
+            Ok((chunks, len, packed)) => self
+                .commit(&packed.added)
+                .map(|()| (chunks, len, packed.tail)),
+            Err(e) => Err(e),
+        };
+        let (chunks, len, tail) = match stored {
+            Ok(stored) => stored,
+            Err(e) => {
+                if self.cut_to_tail().is_ok() {
+                    let _ = self.index.execute("DELETE FROM pending", []);
+                }
+                return Err(e);
+            }
+        };
+        self.tail = tail;
+        let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
+        Ok(Version {
+            key: key.clone(),
+            chunks,
+            len,
+            tag,
+        })
+    }
+
+    /// Writes the contents of `version` to `out`, exactly as written, one
+    /// chunk at a time. Fails before writing anything if the Version's chunk
+    /// list has been altered.
+    pub fn read(&self, version: &Version, mut out: impl Write) -> Result<()> {
+        let keys = self.file_keys(&version.key)?;
+        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+            return Err(Error("this Version has been altered".into()));
+        }
+        let mut pack: Option<(u32, File)> = None;
+        let mut len = 0u64;
+        for id in &version.chunks {
+            let (n, offset, size): (u32, i64, i64) = self
+                .index
+                .query_row(
+                    "SELECT pack, offset, len FROM chunks WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
+            let inside = offset
+                .checked_add(size)
+                .is_some_and(|end| end <= PACK_LIMIT);
+            if !(0..=MAX_STORED).contains(&size) || offset < 0 || !inside {
+                return Err(corrupt("an index entry points outside its pack"));
+            }
+            if pack.as_ref().is_none_or(|(open, _)| *open != n) {
+                pack = Some((n, File::open(self.pack_path(n))?));
+            }
+            let (_, file) = pack.as_ref().expect("opened above");
+            let mut blob = vec![0; size as usize];
+            file.read_exact_at(&mut blob, offset as u64)?;
+            let data = unseal(&keys.seal, &blob, id)
+                .ok_or_else(|| Error("a chunk of this Version cannot be decrypted".into()))?;
+            if blake3::keyed_hash(&keys.id, &data) != *id {
+                return Err(corrupt("a stored chunk does not match its id"));
+            }
+            len += data.len() as u64;
+            out.write_all(&data)?;
+        }
+        if len != version.len {
+            return Err(Error(
+                "this Version is not the length it was written".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cuts `content` into chunks and appends the new ones to packs, without
+    /// touching the index. Returns the chunk ids, the length, the new tail
+    /// and where each new chunk went.
+    fn store(&self, keys: &FileKeys, content: impl Read) -> Result<(Vec<[u8; 32]>, u64, Packed)> {
+        let space = PACK_LIMIT - self.tail.map_or(0, |(_, end)| end);
+        let mut packer = Packer::new(self, self.tail);
+        let mut chunks = Vec::new();
+        let mut len = 0u64;
+        let mut seen = HashSet::new();
+        // New chunks wait here until it is clear whether the whole Version
+        // fits in the current pack; once it cannot, they go to fresh packs.
+        let mut waiting: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        let mut waiting_size = 0i64;
+        let mut own_packs = false;
+
+        let cuts = StreamCDC::with_level_and_seed(
+            content,
+            MIN_CHUNK,
+            AVG_CHUNK,
+            MAX_CHUNK,
+            Normalization::Level1,
+            keys.cut,
+        );
+        for chunk in cuts {
+            let data = chunk
+                .map_err(|e| Error(format!("cannot read the content: {e}")))?
+                .data;
+            len += data.len() as u64;
+            let id = *blake3::keyed_hash(&keys.id, &data).as_bytes();
+            chunks.push(id);
+            if !seen.insert(id) {
+                continue;
+            }
+            let size = (data.len() + NONCE_LEN + TAG_LEN) as i64;
+            match self.stored_size(&id)? {
+                Some(stored) if stored == size => continue,
+                Some(_) => return Err(corrupt("a stored chunk has the wrong length")),
+                None => {}
+            }
+            let blob = seal(&keys.seal, &data, &id)?;
+            if own_packs {
+                packer.put(id, &blob, true)?;
+                continue;
+            }
+            waiting_size += size;
+            waiting.push((id, blob));
+            if waiting_size > space {
+                own_packs = true;
+                for (id, blob) in waiting.drain(..) {
+                    packer.put(id, &blob, true)?;
+                }
+            }
+        }
+        for (id, blob) in waiting {
+            packer.put(id, &blob, false)?;
+        }
+        Ok((chunks, len, packer.finish()?))
+    }
+
+    /// Records new chunks in the index; their packs are already on disk.
+    fn commit(&mut self, added: &[Placed]) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for (id, n, offset, size) in added {
+            tx.execute(
+                "INSERT INTO chunks (id, pack, offset, len) VALUES (?1, ?2, ?3, ?4)",
+                params![id, n, offset, size],
+            )?;
+        }
+        tx.execute("DELETE FROM pending", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn file_keys(&self, key: &FileKey) -> Result<FileKeys> {
+        let file_key: [u8; 32] = unseal(&self.wrap, &key.0, WRAP_CONTEXT.as_bytes())
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| Error("this File's key does not open with the Library key".into()))?;
+        let cut = blake3::derive_key(CUT_CONTEXT, &file_key);
+        Ok(FileKeys {
+            id: blake3::derive_key(ID_CONTEXT, &file_key),
+            seal: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(SEAL_CONTEXT, &file_key))),
+            list: blake3::derive_key(LIST_CONTEXT, &file_key),
+            cut: u64::from_le_bytes(cut[..8].try_into().expect("8 bytes")),
+        })
+    }
+
+    /// The stored length of the chunk `id`, if the Vault holds it.
+    fn stored_size(&self, id: &[u8; 32]) -> Result<Option<i64>> {
+        Ok(self
+            .index
+            .query_row("SELECT len FROM chunks WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Cuts what an unfinished write left past the last indexed chunk: the
+    /// tail pack's unindexed end, and any later pack. Called only while the
+    /// index records that write as pending. Packs are only ever shortened;
+    /// a tail pack shorter than the index says is corrupt.
+    fn cut_to_tail(&self) -> Result<()> {
+        let (last, end) = self.tail.unwrap_or((0, 0));
+        if last > 0 {
+            let path = self.pack_path(last);
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|e| corrupt(&format!("{} cannot be opened: {e}", path.display())))?;
+            let on_disk = file.metadata()?.len();
+            if on_disk < end as u64 {
+                return Err(corrupt(&format!(
+                    "{} is shorter than its index",
+                    path.display()
+                )));
+            }
+            if on_disk > end as u64 {
+                file.set_len(end as u64)?;
+                file.sync_all()?;
+            }
+        }
+        for (n, path) in self.pack_files()? {
+            if n > last {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the packs hold exactly what the index knows about.
+    fn check_packs(&self) -> Result<()> {
+        let (last, end) = self.tail.unwrap_or((0, 0));
+        for (n, path) in self.pack_files()? {
+            let len = path.metadata()?.len();
+            if n > last || (n == last && len > end as u64) {
+                return Err(Error(format!(
+                    "the Vault index is missing or stale: it does not know all of {}",
+                    path.display()
+                )));
+            }
+            if n == last && len < end as u64 {
+                return Err(corrupt(&format!(
+                    "{} is shorter than its index",
+                    path.display()
+                )));
+            }
+        }
+        if last > 0 && !self.pack_path(last).exists() {
+            return Err(corrupt(&format!(
+                "{} is missing",
+                self.pack_path(last).display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn pack_files(&self) -> Result<Vec<(u32, PathBuf)>> {
+        let mut packs = Vec::new();
+        for entry in std::fs::read_dir(&self.packs)? {
+            let path = entry?.path();
+            let n = path
+                .file_name()
+                .and_then(|name| name.to_str()?.strip_suffix(".pack")?.parse::<u32>().ok());
+            if let Some(n) = n {
+                packs.push((n, path));
+            }
+        }
+        Ok(packs)
+    }
+
+    fn pack_path(&self, n: u32) -> PathBuf {
+        self.packs.join(format!("{n:08}.pack"))
+    }
+}
+
+/// Where a Version's new chunks went, and the tail after them.
+struct Packed {
+    tail: Tail,
+    added: Vec<Placed>,
+}
+
+/// Appends one Version's new chunks to packs.
+struct Packer<'a> {
+    vault: &'a Vault,
+    tail: Tail,
+    /// The first pack this Version started, when it has packs of its own.
+    own_from: Option<u32>,
+    file: Option<(u32, File)>,
+    added: Vec<Placed>,
+    /// Whether the index records this write as pending yet.
+    marked: bool,
+}
+
+impl<'a> Packer<'a> {
+    fn new(vault: &'a Vault, tail: Tail) -> Packer<'a> {
+        Packer {
+            vault,
+            tail,
+            own_from: None,
+            file: None,
+            added: Vec::new(),
+            marked: false,
+        }
+    }
+
+    /// Appends `blob` to the current pack, or, with `own`, to a pack this
+    /// Version started, starting a fresh one when it does not fit.
+    fn put(&mut self, id: [u8; 32], blob: &[u8], own: bool) -> Result<()> {
+        if !self.marked {
+            // Before any pack changes, so a crash from here on is cut away
+            // on the next open, and nothing else ever is.
+            let (n, end) = self.vault.tail.unwrap_or((0, 0));
+            self.vault.index.execute(
+                "INSERT OR REPLACE INTO pending (one, tail_pack, tail_end) VALUES (1, ?1, ?2)",
+                params![n, end],
+            )?;
+            self.marked = true;
+        }
+        let size = blob.len() as i64;
+        let fits = |end: i64| end.checked_add(size).is_some_and(|e| e <= PACK_LIMIT);
+        let ours = |n: u32| self.own_from.is_some_and(|from| n >= from);
+        let (n, end) = match self.tail {
+            Some((n, end)) if (!own || ours(n)) && fits(end) => (n, end),
+            Some((n, _)) => (
+                n.checked_add(1)
+                    .filter(|n| *n < u32::MAX)
+                    .ok_or_else(|| Error("the Vault has no pack numbers left".into()))?,
+                0,
+            ),
+            None => (1, 0),
+        };
+        if own {
+            self.own_from.get_or_insert(n);
+        }
+        if self.file.as_ref().is_none_or(|(open, _)| *open != n) {
+            if let Some((_, full)) = self.file.take() {
+                full.sync_all()?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(end == 0)
+                .open(self.vault.pack_path(n))?;
+            if end == 0 {
+                File::open(&self.vault.packs)?.sync_all()?;
+            }
+            self.file = Some((n, file));
+        }
+        let (_, file) = self.file.as_ref().expect("opened above");
+        file.write_all_at(blob, end as u64)?;
+        self.tail = Some((n, end + size));
+        self.added.push((id, n, end, size));
+        Ok(())
+    }
+
+    /// Flushes the packs to disk, before the index may point into them.
+    fn finish(self) -> Result<Packed> {
+        if let Some((_, last)) = self.file {
+            last.sync_all()?;
+        }
+        Ok(Packed {
+            tail: self.tail,
+            added: self.added,
+        })
+    }
+}
+
+/// A keyed hash over a Version's length and chunk ids, in order.
+fn list_tag(key: &[u8; 32], chunks: &[[u8; 32]], len: u64) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(&len.to_le_bytes());
+    for id in chunks {
+        hasher.update(id);
+    }
+    hasher.finalize()
+}
+
+/// Encrypts `msg` under a fresh random nonce: nonce, then ciphertext.
+fn seal(cipher: &XChaCha20Poly1305, msg: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce = [0; NONCE_LEN];
+    random(&mut nonce)?;
+    let sealed = cipher
+        .encrypt(&XNonce::from(nonce), Payload { msg, aad })
+        .map_err(|_| Error("encryption failed".into()))?;
+    Ok([&nonce[..], &sealed].concat())
+}
+
+fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    let (nonce, msg) = blob.split_at_checked(NONCE_LEN)?;
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+    cipher
+        .decrypt(&XNonce::from(nonce), Payload { msg, aad })
+        .ok()
+}
+
+fn random(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|e| Error(format!("no randomness: {e}")))
+}
