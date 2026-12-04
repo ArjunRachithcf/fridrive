@@ -399,3 +399,97 @@ async fn a_temporary_file_left_by_a_restore_is_removed() {
     let _agent = watching(&home, &folder).await;
     assert!(!leftover.exists());
 }
+
+/// Sets the device the Agent keeps for `folder`, while it is stopped. A
+/// device number can change across reboots and with plug order; this is
+/// the only way to make that happen in a test.
+fn set_folder_device(home: &Path, folder: &Path, dev: Option<i64>) {
+    use std::os::unix::ffi::OsStrExt;
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    let changed = index
+        .execute(
+            "UPDATE folders SET dev = ?2 WHERE path = ?1",
+            rusqlite::params![folder.as_os_str().as_bytes(), dev],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn folder_device(home: &Path, folder: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    index
+        .query_row(
+            "SELECT dev FROM folders WHERE path = ?1",
+            [folder.as_os_str().as_bytes()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_folder_whose_device_number_changed_is_still_watched() {
+    let (_root, home, folder) = dirs();
+    let folder = std::fs::canonicalize(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    std::fs::write(folder.join("b.txt"), "b").unwrap();
+    let real = {
+        let _agent = watching(&home, &folder).await;
+        folder_device(&home, &folder).expect("kept when added")
+    };
+    set_folder_device(&home, &folder, Some(real + 1));
+
+    let agent = start(&home).await;
+    agent.wait_until_ok().await;
+    assert_eq!(folder_device(&home, &folder), Some(real));
+    // Deleting is noticed, and restoring works.
+    let a_ms = agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms;
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    agent
+        .wait_for(&folder.join("a.txt"), |v| v.trashed_ms.is_some())
+        .await;
+    agent
+        .client()
+        .await
+        .restore(&folder.join("a.txt"), a_ms)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "a");
+}
+
+#[tokio::test]
+async fn an_empty_folder_in_place_of_known_files_does_not_take_their_device() {
+    let (root, home, folder) = dirs();
+    let folder = std::fs::canonicalize(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    let real = {
+        let _agent = watching(&home, &folder).await;
+        folder_device(&home, &folder).unwrap()
+    };
+    // Kept by an Agent from before devices were, and started while the
+    // disk is unmounted: an empty mountpoint in its place.
+    set_folder_device(&home, &folder, None);
+    let away = root.path().join("unmounted");
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+
+    let agent = start(&home).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = agent.client().await.status().await.unwrap();
+        if status.health == Health::Incomplete && status.problems[0].contains("missing") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never missing: {status:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(folder_device(&home, &folder), None);
+    assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
+
+    // Mounted again.
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    agent.wait_until_ok().await;
+    assert_eq!(folder_device(&home, &folder), Some(real));
+    assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
+}
