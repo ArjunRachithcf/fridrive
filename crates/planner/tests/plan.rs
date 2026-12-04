@@ -45,6 +45,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
         unreachable: Vec::new(),
+        refused: Vec::new(),
     }
 }
 
@@ -157,4 +158,15 @@ fn a_store_out_of_reach_is_skipped_for_the_next_one() {
     snapshot.unreachable = vec![unplugged.store];
 
     assert_eq!(plan(&snapshot), vec![to(&short, &plugged)]);
+}
+
+#[test]
+fn a_store_that_refused_a_version_is_skipped_for_that_version_alone() {
+    let vault = vault(ME);
+    let (a, b) = (disk(ME, "/media/a"), disk(ME, "/media/b"));
+    let (refused, fine) = (held_by(&[&vault]), held_by(&[&vault]));
+    let mut snapshot = snapshot(2, &[&vault, &a, &b], &[refused.clone(), fine.clone()]);
+    snapshot.refused = vec![(refused.version, a.store)];
+
+    assert_eq!(plan(&snapshot), vec![to(&refused, &b), to(&fine, &a)]);
 }

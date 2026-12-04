@@ -209,3 +209,30 @@ async fn a_disk_that_is_not_connected_is_passed_over_for_one_that_is() {
     assert_eq!(files(&plugged, ".pack").len(), 1);
     assert!(files(&unplugged, ".pack").is_empty());
 }
+
+#[tokio::test]
+async fn a_store_holding_a_different_pack_is_passed_over_for_that_version() {
+    let (_root, home, watched, a) = dirs();
+    let b = a.with_file_name("b");
+    std::fs::create_dir(&b).unwrap();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&a, true).await.unwrap();
+    client.add_store(&b, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 2).await;
+    let packs: Vec<String> = files(&a, ".pack").into_keys().collect();
+    assert_eq!(packs.len(), 1, "one pack in the first Store");
+
+    // The next pack's name already holds something else in the first Store.
+    let next = packs[0].replace("-00000001.pack", "-00000002.pack");
+    std::fs::write(a.join(&next), b"not that pack").unwrap();
+    std::fs::write(watched.join("photo.jpg"), b"second").unwrap();
+
+    every_version_has(&home, 2, 2).await;
+    assert!(files(&b, ".pack").contains_key(&next));
+    assert_eq!(std::fs::read(a.join(&next)).unwrap(), b"not that pack");
+}

@@ -14,8 +14,9 @@
 //!
 //! A Store that fails, such as a disk that is not connected, is left out
 //! of the plan for `RETRY`, so its moves go to the next Store at once. A
-//! pack the Store holds differently is that pack's problem, not the
-//! Store's (repair is ticket 04c).
+//! Store that holds a different pack under a name a Version needs is left
+//! out for that Version alone, for `RETRY`, so it goes to the next Store;
+//! repairing the pack is ticket 04c.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -30,15 +31,16 @@
 //! Unix epoch after a move first needs it, on a schedule no save moves, so
 //! when a pack closes says nothing about when a File in it was saved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, LibraryRule, Origin, Placements, StoreId, StoreKind, Stores, Versions,
+    Catalog, DeviceId, Fact, LibraryRule, Origin, Placements, StoreId, StoreKind, Stores,
+    VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
-use fridrive_store::{LocalDisk, Store};
+use fridrive_store::{LocalDisk, PackName, Store};
 use fridrive_vault::Vault;
 
 /// The schedule the pack being filled is closed on.
@@ -64,9 +66,11 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
             library: library.clone(),
             pack_wait,
             waiting: None,
-            put: HashSet::new(),
+            put: HashMap::new(),
+            carried: HashMap::new(),
             cut_short: false,
             unreachable: HashMap::new(),
+            refused: HashMap::new(),
             failed: Vec::new(),
         }
     };
@@ -75,7 +79,8 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
         loop {
-            let again = match snapshot(&catalog, device, mover.unreachable()) {
+            let (unreachable, refused) = mover.left_out();
+            let again = match snapshot(&catalog, device, unreachable, refused) {
                 Ok(snapshot) => {
                     let moves = plan(&snapshot);
                     let ran = tokio::task::spawn_blocking(move || {
@@ -111,8 +116,9 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
                     None => std::future::pending().await,
                 }
             };
+            // The task holds the Catalog, so it lasts as long as the Agent.
             tokio::select! {
-                open = changes.next() => if !open { return },
+                _ = changes.next() => {}
                 () = wait => {}
             }
         }
@@ -123,6 +129,7 @@ fn snapshot(
     catalog: &Catalog,
     device: DeviceId,
     unreachable: Vec<StoreId>,
+    refused: Vec<(VersionId, StoreId)>,
 ) -> fridrive_catalog::Result<Snapshot> {
     // Three reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -133,6 +140,7 @@ fn snapshot(
         stores: catalog.read(Stores)?,
         placements: catalog.read(Placements)?,
         unreachable,
+        refused,
     })
 }
 
@@ -146,14 +154,20 @@ struct Mover {
     /// closes. Kept until that pack closes, so no run puts its close off.
     /// An `Instant`, so a wall clock set back does not hold it open.
     waiting: Option<(u32, Instant)>,
-    /// The packs put to each Store, kept across runs only while a run was
-    /// cut short part-way through a Version, so the next run goes on from
-    /// there instead of comparing each pack put already.
-    put: HashSet<(StoreId, u32)>,
+    /// The packs this run put to each Store, and their names.
+    put: HashMap<(StoreId, u32), PackName>,
+    /// What the last run put, when it was cut short part-way through a
+    /// Version, so this run goes on from there instead of comparing each
+    /// pack put already. The Store is listed before a Copy counts on them,
+    /// as it may have moved or lost them since.
+    carried: HashMap<(StoreId, u32), PackName>,
     /// Whether the last run stopped part-way through a Version.
     cut_short: bool,
     /// Stores that failed, and when.
     unreachable: HashMap<StoreId, Instant>,
+    /// Stores that hold a different pack under a name a Version needs, and
+    /// when that was found.
+    refused: HashMap<(VersionId, StoreId), Instant>,
     /// What else went wrong in the last run, so each problem is logged once.
     failed: Vec<String>,
 }
@@ -171,6 +185,9 @@ enum Done {
 enum Failed {
     /// The Store failed; it is left out for a while.
     Store(String),
+    /// The Store holds a different pack under a name the Version needs; it
+    /// is left out for that Version for a while.
+    Differs(String),
     Other(String),
 }
 
@@ -182,16 +199,16 @@ impl Mover {
         let mut again: Option<Duration> = None;
         let mut soon = |after: Duration| again = Some(again.map_or(after, |a| a.min(after)));
         let mut failed = Vec::new();
-        if !self.cut_short {
-            self.put.clear();
-        }
+        let put = std::mem::take(&mut self.put);
+        self.carried = if self.cut_short { put } else { HashMap::new() };
         self.cut_short = false;
         for m in moves {
             if Instant::now() >= ends {
                 soon(Duration::ZERO);
                 break;
             }
-            if self.unreachable.contains_key(&m.to) {
+            if self.unreachable.contains_key(&m.to) || self.refused.contains_key(&(m.version, m.to))
+            {
                 continue;
             }
             match self.carry_out(m, ends) {
@@ -211,6 +228,15 @@ impl Mover {
                     // Planned again at once, without it.
                     soon(Duration::ZERO);
                 }
+                Err(Failed::Differs(e)) => {
+                    eprintln!(
+                        "fridrive-agent: Store {} holds a different pack for Version {}, \
+                         trying others: {e}",
+                        m.to, m.version
+                    );
+                    self.refused.insert((m.version, m.to), Instant::now());
+                    soon(Duration::ZERO);
+                }
                 Err(Failed::Other(e)) => {
                     let why = format!("cannot copy a Version to Store {}: {e}", m.to);
                     if !failed.contains(&why) {
@@ -227,15 +253,23 @@ impl Mover {
         again
     }
 
-    /// The Stores left out of the plan for now.
-    fn unreachable(&mut self) -> Vec<StoreId> {
+    /// The Stores left out of the plan for now, and those left out for
+    /// one Version.
+    fn left_out(&mut self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         self.unreachable.retain(|_, at| at.elapsed() < RETRY);
-        self.unreachable.keys().copied().collect()
+        self.refused.retain(|_, at| at.elapsed() < RETRY);
+        (
+            self.unreachable.keys().copied().collect(),
+            self.refused.keys().copied().collect(),
+        )
     }
 
     /// When the first Store left out is planned for again.
     fn back_in_reach(&self) -> Option<Duration> {
-        let since = self.unreachable.values().map(Instant::elapsed).max()?;
+        let since = (self.unreachable.values())
+            .chain(self.refused.values())
+            .map(Instant::elapsed)
+            .max()?;
         Some(RETRY.saturating_sub(since))
     }
 
@@ -270,23 +304,50 @@ impl Mover {
             }
             packs
         };
-        for n in packs {
-            if self.put.contains(&(m.to, n)) {
-                continue;
+        let mut remembered = Vec::new();
+        let mut packs: VecDeque<u32> = packs.into();
+        loop {
+            while let Some(n) = packs.pop_front() {
+                if self.put.contains_key(&(m.to, n)) {
+                    continue;
+                }
+                if let Some(name) = self.carried.remove(&(m.to, n)) {
+                    remembered.push((n, name));
+                    continue;
+                }
+                if Instant::now() >= ends {
+                    // Kept for the next run, with what this one put.
+                    self.put
+                        .extend(remembered.drain(..).map(|(n, name)| ((m.to, n), name)));
+                    return Ok(Done::CutShort);
+                }
+                // Not held while the Store writes, so the Vault takes new
+                // Versions meanwhile.
+                let pack = lock(&self.vault).pack(n).map_err(|e| other(&e))?;
+                store.put(&pack).map_err(|e| match e {
+                    fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
+                    fridrive_store::Error::Failed(why) => Failed::Store(why),
+                })?;
+                let name = PackName::of(&pack).map_err(|e| other(&e))?;
+                self.put.insert((m.to, n), name);
             }
-            if Instant::now() >= ends {
-                return Ok(Done::CutShort);
+            if remembered.is_empty() {
+                break;
             }
-            // Not held while the Store writes, so the Vault takes new
-            // Versions meanwhile.
-            let pack = lock(&self.vault).pack(n).map_err(|e| other(&e))?;
-            store.put(&pack).map_err(|e| match e {
-                // That pack, not the Store: damaged, or another pack under
-                // its name. Other Versions still go there.
-                fridrive_store::Error::Differs(_) => other(&e),
-                fridrive_store::Error::Failed(why) => Failed::Store(why),
-            })?;
-            self.put.insert((m.to, n));
+            // What an earlier run put must still be there: the Store may
+            // have moved, or lost packs, since.
+            let held: HashSet<PackName> = store
+                .list()
+                .map_err(|e| Failed::Store(e.to_string()))?
+                .into_iter()
+                .collect();
+            for (n, name) in remembered.drain(..) {
+                if held.contains(&name) {
+                    self.put.insert((m.to, n), name);
+                } else {
+                    packs.push_back(n);
+                }
+            }
         }
         let copy = Fact::CopyAdded {
             version: m.version,

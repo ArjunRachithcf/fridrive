@@ -4,8 +4,8 @@
 //!
 //! This cut meets the Library's Rule from this Device: a Version short of
 //! Copies gets one in each Store this Device reaches that lacks it, in the
-//! order the Stores were added, skipping those it cannot reach now, until
-//! the Rule is met. The Copy comes from
+//! order the Stores were added, skipping those it cannot reach now and
+//! those that refused that Version, until the Rule is met. The Copy comes from
 //! this Device's Vault, the only place its packs can be made; a Version the
 //! Vault does not hold waits for a Device that does.
 
@@ -26,6 +26,9 @@ pub struct Snapshot {
     /// Stores the Device could not reach lately, such as a disk that is
     /// not connected; no move goes to them, so the next Store is used.
     pub unreachable: Vec<StoreId>,
+    /// Stores that lately held a different pack under a name a Version
+    /// needs; that Version goes to the next Store instead.
+    pub refused: Vec<(VersionId, StoreId)>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -72,6 +75,7 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             targets
                 .iter()
                 .filter(|to| !placement.stores.contains(to))
+                .filter(|to| !snapshot.refused.contains(&(placement.version, **to)))
                 .take(missing)
                 .map(|&to| Move {
                     file: placement.file,
