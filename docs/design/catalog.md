@@ -10,7 +10,8 @@ impl Catalog {
     fn changes(&self) -> Changes;                         // coalesced stream; Lagged means re-read
     async fn claim(&self, kinds: &[JobKind]) -> Result<Option<Lease>>;
     async fn undo(&self, action: ActionId) -> Result<UndoReport>;
-    fn ops_after(&self, theirs: &Frontier) -> OpBatch;
+    fn frontier(&self) -> Result<Frontier>;               // what this Catalog holds, sent to a peer
+    fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch>;
     async fn merge(&self, batch: OpBatch) -> Result<MergeReport>;
 }
 ```

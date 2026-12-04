@@ -1,0 +1,787 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fridrive_catalog::{
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryRule, MergeReport,
+    OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+};
+use proptest::prelude::*;
+
+struct ManualClock(AtomicU64);
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct Device {
+    catalog: Catalog,
+    clock: Arc<ManualClock>,
+    key: DeviceKey,
+}
+
+fn device(n: u8) -> Device {
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000 * u64::from(n))));
+    let catalog =
+        Catalog::open(Db::Memory, DeviceKey::from_bytes(&[n; 32]), clock.clone()).unwrap();
+    Device {
+        catalog,
+        clock,
+        key: DeviceKey::from_bytes(&[n; 32]),
+    }
+}
+
+/// Sends `to` every change `from` holds that `to` lacks.
+async fn send(from: &Device, to: &Device) -> MergeReport {
+    let batch = from
+        .catalog
+        .ops_after(&to.catalog.frontier().unwrap())
+        .unwrap();
+    to.catalog.merge(batch).await.unwrap()
+}
+
+fn held_back(device: &Device, reason: Reason) -> Vec<HeldBack> {
+    vec![HeldBack {
+        device: device.key.device(),
+        reason,
+    }]
+}
+
+/// A first Device that approved the others, each of which approved it, as
+/// when they joined, and that now hold its changes.
+async fn library(n: u8) -> Vec<Device> {
+    let devices: Vec<Device> = (1..=n).map(device).collect();
+    let all = devices
+        .iter()
+        .map(|d| Fact::DeviceApproved {
+            device: d.key.device(),
+        })
+        .collect();
+    devices[0].catalog.record(Origin::User, all).await.unwrap();
+    for joined in &devices[1..] {
+        let first = Fact::DeviceApproved {
+            device: devices[0].key.device(),
+        };
+        joined
+            .catalog
+            .record(Origin::User, vec![first])
+            .await
+            .unwrap();
+        send(&devices[0], joined).await;
+    }
+    devices
+}
+
+const PATHS: [&str; 3] = ["/l/a", "/l/b", "/l/c"];
+const DISKS: [&str; 2] = ["/mnt/x", "/mnt/y"];
+
+/// Everything a Catalog answers about the records written in a run.
+fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
+    let mut out = format!(
+        "{:?}\n{:?}\n{:?}\n{:?}\n",
+        catalog.read(Summary).unwrap(),
+        catalog.read(Stores).unwrap(),
+        catalog.read(LibraryRule).unwrap(),
+        catalog.read(Placements).unwrap(),
+    );
+    for file in &ids.files {
+        out += &format!(
+            "{:?} {:?}\n",
+            catalog.read(Get(*file)).unwrap(),
+            catalog.read(Versions(*file)).unwrap()
+        );
+    }
+    for path in PATHS {
+        out += &format!("{:?}\n", catalog.read(FileAt(PathBuf::from(path))).unwrap());
+    }
+    out
+}
+
+#[derive(Default)]
+struct Ids {
+    files: Vec<FileId>,
+    versions: Vec<VersionId>,
+    stores: Vec<StoreId>,
+}
+
+#[derive(Debug, Clone)]
+enum Write {
+    AddFile(usize),
+    Move(usize, usize),
+    AddVersion(usize, u8),
+    Trash(usize),
+    PutBack(usize),
+    AddVault,
+    ReplaceVault(usize),
+    AddDisk(usize),
+    MoveDisk(usize, usize),
+    CopyAdded(usize, usize),
+    CopyLost(usize, usize),
+    Rule(u32),
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Write(usize, Write),
+    /// Wall clocks drift, and sometimes go backwards.
+    Clock(usize, u64),
+    /// `from` sends `to` its changes, shuffled by `seed`, some twice, cut
+    /// into batches; changes after one not yet delivered wait for later.
+    Send {
+        from: usize,
+        to: usize,
+        seed: u64,
+    },
+}
+
+fn write() -> impl Strategy<Value = Write> {
+    let i = || 0..8usize;
+    prop_oneof![
+        (0..PATHS.len()).prop_map(Write::AddFile),
+        (i(), 0..PATHS.len()).prop_map(|(f, p)| Write::Move(f, p)),
+        (i(), any::<u8>()).prop_map(|(f, b)| Write::AddVersion(f, b)),
+        i().prop_map(Write::Trash),
+        i().prop_map(Write::PutBack),
+        Just(Write::AddVault),
+        i().prop_map(Write::ReplaceVault),
+        (0..DISKS.len()).prop_map(Write::AddDisk),
+        (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::MoveDisk(s, p)),
+        (i(), i()).prop_map(|(v, s)| Write::CopyAdded(v, s)),
+        (i(), i()).prop_map(|(v, s)| Write::CopyLost(v, s)),
+        (1..4u32).prop_map(Write::Rule),
+    ]
+}
+
+fn step(devices: usize) -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => (0..devices, write()).prop_map(|(d, w)| Step::Write(d, w)),
+        1 => (0..devices, 0..6_000u64).prop_map(|(d, ms)| Step::Clock(d, ms)),
+        2 => (0..devices, 0..devices, any::<u64>())
+            .prop_map(|(from, to, seed)| Step::Send { from, to, seed }),
+    ]
+}
+
+/// Picks the `i`th of `ids`, wrapping, if there are any.
+fn pick<T: Copy>(ids: &[T], i: usize) -> Option<T> {
+    (!ids.is_empty()).then(|| ids[i % ids.len()])
+}
+
+fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
+    let me = device.key.device();
+    Some(match write {
+        Write::AddFile(p) => {
+            let file = FileId::new();
+            ids.files.push(file);
+            Fact::FileAdded {
+                file,
+                path: PATHS[*p].into(),
+            }
+        }
+        Write::Move(f, p) => Fact::FileMoved {
+            file: pick(&ids.files, *f)?,
+            path: PATHS[*p].into(),
+        },
+        Write::AddVersion(f, b) => {
+            let version = VersionId::new();
+            ids.versions.push(version);
+            Fact::VersionAdded {
+                file: pick(&ids.files, *f)?,
+                version,
+                path: PATHS[usize::from(*b) % PATHS.len()].into(),
+                content: vec![*b],
+                size: 1,
+                modified_ms: u64::from(*b),
+            }
+        }
+        Write::Trash(f) => Fact::FileTrashed {
+            file: pick(&ids.files, *f)?,
+        },
+        Write::PutBack(f) => Fact::FilePutBack {
+            file: pick(&ids.files, *f)?,
+        },
+        Write::AddVault => {
+            let store = StoreId::new();
+            ids.stores.push(store);
+            Fact::StoreAdded {
+                store,
+                kind: StoreKind::Vault {
+                    device: me,
+                    vault: [1; 16],
+                },
+            }
+        }
+        Write::ReplaceVault(s) => Fact::VaultReplaced {
+            store: pick(&ids.stores, *s)?,
+            vault: FileId::new().0,
+        },
+        Write::AddDisk(p) => {
+            let store = StoreId::new();
+            ids.stores.push(store);
+            Fact::StoreAdded {
+                store,
+                kind: StoreKind::LocalDisk {
+                    device: me,
+                    path: DISKS[*p].into(),
+                },
+            }
+        }
+        Write::MoveDisk(s, p) => Fact::StoreMoved {
+            store: pick(&ids.stores, *s)?,
+            path: DISKS[*p].into(),
+        },
+        Write::CopyAdded(v, s) => Fact::CopyAdded {
+            version: pick(&ids.versions, *v)?,
+            store: pick(&ids.stores, *s)?,
+        },
+        Write::CopyLost(v, s) => Fact::CopyLost {
+            version: pick(&ids.versions, *v)?,
+            store: pick(&ids.stores, *s)?,
+        },
+        Write::Rule(n) => Fact::RuleSet { min_copies: *n },
+    })
+}
+
+/// A small deterministic shuffle, so a failing case replays exactly.
+fn shuffled<T: Clone>(items: &[T], mut seed: u64) -> Vec<T> {
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut out = items.to_vec();
+    for i in (1..out.len()).rev() {
+        out.swap(i, (next() % (i as u64 + 1)) as usize);
+    }
+    // Some changes arrive twice.
+    let twice: Vec<T> = out.iter().step_by(3).cloned().collect();
+    out.extend(twice);
+    out
+}
+
+async fn run(steps: Vec<Step>) {
+    let devices = library(3).await;
+    let mut ids = Ids::default();
+    for step in steps {
+        match step {
+            Step::Write(d, write) => {
+                if let Some(fact) = fact(&devices[d], &write, &mut ids) {
+                    // A Fact this Device may not record is refused whole.
+                    let _ = devices[d].catalog.record(Origin::User, vec![fact]).await;
+                }
+            }
+            Step::Clock(d, ms) => devices[d].clock.0.store(ms, Ordering::SeqCst),
+            Step::Send { from, to, seed } => {
+                let (from, to) = (&devices[from], &devices[to]);
+                let batch = from
+                    .catalog
+                    .ops_after(&to.catalog.frontier().unwrap())
+                    .unwrap();
+                let ops = shuffled(&batch.0, seed | 1);
+                for part in ops.chunks(ops.len().div_ceil(3).max(1)) {
+                    let report = to.catalog.merge(OpBatch(part.to_vec())).await.unwrap();
+                    assert_eq!(report.held_back, vec![]);
+                }
+            }
+        }
+    }
+    // Everyone sends everyone what they lack until nothing is new.
+    loop {
+        let mut added = 0;
+        for from in &devices {
+            for to in &devices {
+                let report = send(from, to).await;
+                assert_eq!(report.held_back, vec![]);
+                added += report.added;
+            }
+        }
+        if added == 0 {
+            break;
+        }
+    }
+    let first = snapshot(&devices[0].catalog, &ids);
+    for other in &devices[1..] {
+        assert_eq!(snapshot(&other.catalog, &ids), first);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn catalogs_that_exchange_changes_in_any_order_converge(
+        steps in prop::collection::vec(step(3), 1..60)
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(run(steps));
+    }
+}
+
+#[tokio::test]
+async fn the_newest_change_wins() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    a.clock.0.store(5_000, Ordering::SeqCst);
+    b.clock.0.store(9_000, Ordering::SeqCst);
+    b.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .await
+        .unwrap();
+    a.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+        .await
+        .unwrap();
+    send(a, b).await;
+    send(b, a).await;
+    for d in &devices {
+        assert_eq!(d.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 3);
+    }
+}
+
+#[tokio::test]
+async fn a_change_made_after_another_wins_even_by_a_slower_clock() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    a.clock.0.store(9_000, Ordering::SeqCst);
+    a.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .await
+        .unwrap();
+    send(a, b).await;
+    // B's clock is behind A's, but B saw A's change before making its own.
+    b.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 1 }])
+        .await
+        .unwrap();
+    send(b, a).await;
+    for d in &devices {
+        assert_eq!(d.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 1);
+    }
+}
+
+#[tokio::test]
+async fn changes_from_a_device_not_approved_are_refused() {
+    let devices = library(1).await;
+    let a = &devices[0];
+    let stranger = device(9);
+    stranger
+        .catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .await
+        .unwrap();
+    let report = send(&stranger, a).await;
+    assert_eq!(report.held_back, held_back(&stranger, Reason::NotApproved));
+    assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_device_approved_by_an_approved_device_is_approved() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let c = device(3);
+    let approve_c = Fact::DeviceApproved {
+        device: c.key.device(),
+    };
+    b.catalog
+        .record(Origin::User, vec![approve_c])
+        .await
+        .unwrap();
+    let approve_b = Fact::DeviceApproved {
+        device: b.key.device(),
+    };
+    c.catalog
+        .record(Origin::User, vec![approve_b])
+        .await
+        .unwrap();
+    send(b, &c).await;
+    c.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+        .await
+        .unwrap();
+    // A has not approved C itself, but C's changes come with B's approval.
+    send(&c, a).await;
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
+}
+
+#[tokio::test]
+async fn a_change_not_signed_by_the_device_it_names_is_refused() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    b.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .await
+        .unwrap();
+    let mut bytes = b
+        .catalog
+        .ops_after(&a.catalog.frontier().unwrap())
+        .unwrap()
+        .to_bytes();
+    *bytes.last_mut().unwrap() ^= 1; // the last change's signature
+    let forged = OpBatch::from_bytes(&bytes).unwrap();
+    let report = a.catalog.merge(forged).await.unwrap();
+    assert_eq!((report.held_back, report.forged), (vec![], 1));
+    assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+    // The genuine change still comes in, and a forged copy of a change
+    // already held does not make B look like it reused a number.
+    let genuine = send(b, a).await;
+    assert_eq!((genuine.held_back, genuine.forged), (vec![], 0));
+    let report = a
+        .catalog
+        .merge(OpBatch::from_bytes(&bytes).unwrap())
+        .await
+        .unwrap();
+    assert_eq!((report.held_back, report.forged), (vec![], 1));
+}
+
+#[tokio::test]
+async fn a_batch_survives_being_carried_as_bytes() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let file = FileId::new();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![
+                Fact::FileAdded {
+                    file,
+                    path: "/l/a".into(),
+                },
+                Fact::VersionAdded {
+                    file,
+                    version: VersionId::new(),
+                    path: "/l/a".into(),
+                    content: b"sealed".to_vec(),
+                    size: 6,
+                    modified_ms: 1,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let batch = b.catalog.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    let carried = OpBatch::from_bytes(&batch.to_bytes()).unwrap();
+    a.catalog.merge(carried).await.unwrap();
+    assert_eq!(
+        a.catalog.read(Versions(file)).unwrap(),
+        b.catalog.read(Versions(file)).unwrap()
+    );
+}
+
+/// A Library's Catalog as written before Catalogs kept a change log.
+fn catalog_from_before_the_log(path: &std::path::Path, me: &DeviceKey, ids: &Ids) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE devices (id BLOB PRIMARY KEY, approved_at_ms INTEGER NOT NULL);
+         CREATE TABLE files (id BLOB PRIMARY KEY, path BLOB UNIQUE, added_at_ms INTEGER NOT NULL);
+         CREATE TABLE versions (seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE,
+             file BLOB NOT NULL REFERENCES files (id), path BLOB NOT NULL, content BLOB NOT NULL,
+             size INTEGER NOT NULL, modified_ms INTEGER NOT NULL, recorded_ms INTEGER NOT NULL);
+         CREATE TABLE trash (file BLOB PRIMARY KEY REFERENCES files (id), trashed_ms INTEGER NOT NULL);
+         CREATE TABLE stores (id BLOB PRIMARY KEY, kind TEXT NOT NULL, device BLOB NOT NULL,
+             path BLOB, vault BLOB, added_at_ms INTEGER NOT NULL);
+         CREATE TABLE rule (one INTEGER PRIMARY KEY CHECK (one = 1), min_copies INTEGER NOT NULL);
+         CREATE TABLE copies (version BLOB NOT NULL REFERENCES versions (id),
+             store BLOB NOT NULL REFERENCES stores (id), recorded_ms INTEGER NOT NULL,
+             held INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (version, store));",
+    )
+    .unwrap();
+    let me = me.device().0;
+    let [kept, moved_onto] = [ids.files[0].0, ids.files[1].0];
+    let [v1, v2] = [ids.versions[0].0, ids.versions[1].0];
+    let [vault, disk] = [ids.stores[0].0, ids.stores[1].0];
+    db.execute("INSERT INTO devices VALUES (?1, 100)", [me.as_slice()])
+        .unwrap();
+    db.execute(
+        "INSERT INTO stores VALUES (?1, 'vault', ?2, NULL, ?3, 110), (?4, 'local_disk', ?2, CAST('/mnt/x' AS BLOB), NULL, 120)",
+        rusqlite::params![vault.as_slice(), me.as_slice(), [5u8; 16].as_slice(), disk.as_slice()],
+    )
+    .unwrap();
+    // A File another was moved onto, so it is at no path, and the File now there.
+    db.execute(
+        "INSERT INTO files VALUES (?1, NULL, 200), (?2, CAST('/l/a' AS BLOB), 210)",
+        [kept.as_slice(), moved_onto.as_slice()],
+    )
+    .unwrap();
+    // Its Versions were recorded while the clock went backwards.
+    db.execute(
+        "INSERT INTO versions (id, file, path, content, size, modified_ms, recorded_ms)
+         VALUES (?1, ?3, CAST('/l/a' AS BLOB), X'01', 1, 1, 300), (?2, ?3, CAST('/l/a' AS BLOB), X'02', 1, 2, 250)",
+        [v1.as_slice(), v2.as_slice(), kept.as_slice()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO trash VALUES (?1, 400)", [kept.as_slice()])
+        .unwrap();
+    db.execute(
+        "INSERT INTO copies VALUES (?1, ?3, 500, 1), (?2, ?3, 510, 0), (?2, ?4, 520, 1)",
+        [
+            v1.as_slice(),
+            v2.as_slice(),
+            vault.as_slice(),
+            disk.as_slice(),
+        ],
+    )
+    .unwrap();
+    db.execute("INSERT INTO rule VALUES (1, 2)", []).unwrap();
+}
+
+#[tokio::test]
+async fn a_catalog_from_before_the_log_shares_all_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let key = DeviceKey::from_bytes(&[1; 32]);
+    let ids = Ids {
+        files: vec![FileId::new(), FileId::new()],
+        versions: vec![VersionId::new(), VersionId::new()],
+        stores: vec![StoreId::new(), StoreId::new()],
+    };
+    catalog_from_before_the_log(&path, &key, &ids);
+    let clock = Arc::new(ManualClock(AtomicU64::new(9_000)));
+    let old = Device {
+        catalog: Catalog::open(
+            Db::File(path),
+            DeviceKey::from_bytes(&[1; 32]),
+            clock.clone(),
+        )
+        .unwrap(),
+        clock,
+        key,
+    };
+    let before = snapshot(&old.catalog, &ids);
+    assert_eq!(
+        old.catalog.read(Get(ids.files[0])).unwrap().unwrap().path,
+        None
+    );
+
+    let new = device(2);
+    let approve_old = Fact::DeviceApproved {
+        device: old.key.device(),
+    };
+    new.catalog
+        .record(Origin::User, vec![approve_old])
+        .await
+        .unwrap();
+    let approve_new = Fact::DeviceApproved {
+        device: new.key.device(),
+    };
+    old.catalog
+        .record(Origin::User, vec![approve_new])
+        .await
+        .unwrap();
+    send(&old, &new).await;
+    // A change older than the new Device's own makes it apply the whole log again.
+    send(&new, &old).await;
+    assert_eq!(
+        snapshot(&old.catalog, &ids),
+        before.replace("devices: 1", "devices: 2")
+    );
+    assert_eq!(snapshot(&new.catalog, &ids), snapshot(&old.catalog, &ids));
+}
+
+#[tokio::test]
+async fn files_added_at_one_path_on_two_devices_are_both_kept() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (older, newer) = (FileId::new(), FileId::new());
+    a.clock.0.store(5_000, Ordering::SeqCst);
+    b.clock.0.store(6_000, Ordering::SeqCst);
+    for (d, file) in [(a, older), (b, newer)] {
+        let added = Fact::FileAdded {
+            file,
+            path: "/l/notes.txt".into(),
+        };
+        d.catalog.record(Origin::User, vec![added]).await.unwrap();
+    }
+    send(a, b).await;
+    send(b, a).await;
+    for d in &devices {
+        let at = |path: &str| d.catalog.read(FileAt(PathBuf::from(path))).unwrap();
+        assert_eq!(at("/l/notes.txt"), Some(newer));
+        assert_eq!(at("/l/notes (conflict).txt"), Some(older));
+    }
+}
+
+#[tokio::test]
+async fn a_device_reusing_its_change_numbers_is_refused() {
+    let devices = library(1).await;
+    let a = &devices[0];
+    // B's Catalog is rolled back after A took in its change; its key survives.
+    let first = device(2);
+    let again = device(2);
+    for d in [&first, &again] {
+        let approve_a = Fact::DeviceApproved {
+            device: a.key.device(),
+        };
+        d.catalog
+            .record(Origin::User, vec![approve_a])
+            .await
+            .unwrap();
+    }
+    let rule = |min_copies| vec![Fact::RuleSet { min_copies }];
+    first.catalog.record(Origin::User, rule(2)).await.unwrap();
+    again.catalog.record(Origin::User, rule(3)).await.unwrap();
+    let approve_b = Fact::DeviceApproved {
+        device: first.key.device(),
+    };
+    a.catalog
+        .record(Origin::User, vec![approve_b])
+        .await
+        .unwrap();
+    send(&first, a).await;
+    let rolled_back = again.catalog.ops_after(&Default::default()).unwrap();
+    let report = a.catalog.merge(rolled_back).await.unwrap();
+    assert_eq!(report.held_back, held_back(&again, Reason::Reused));
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
+}
+
+#[tokio::test]
+async fn a_change_stamped_far_ahead_waits_for_the_clock() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let year = 365 * 24 * 60 * 60 * 1000;
+    b.clock.0.store(year, Ordering::SeqCst);
+    b.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .await
+        .unwrap();
+    let report = send(b, a).await;
+    assert_eq!(report.added, 1, "only B's approval of A");
+    assert_eq!(report.held_back, held_back(b, Reason::Ahead));
+    assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+    a.clock.0.store(year, Ordering::SeqCst);
+    assert_eq!(send(b, a).await.added, 1);
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 4);
+}
+
+#[tokio::test]
+async fn two_devices_given_different_changes_with_one_number_find_out() {
+    let devices = library(3).await;
+    let (b, c) = (&devices[1], &devices[2]);
+    // A's Catalog is rolled back after B took in its change; its key survives.
+    let first = device(1);
+    let again = device(1);
+    for (a, to, min_copies) in [(&first, b, 2), (&again, c, 4)] {
+        for d in &devices {
+            let approve = Fact::DeviceApproved {
+                device: d.key.device(),
+            };
+            a.catalog.record(Origin::User, vec![approve]).await.unwrap();
+        }
+        a.catalog
+            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .await
+            .unwrap();
+        send(a, to).await;
+    }
+    // B holds more of A's changes than C does.
+    first
+        .catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 5 }])
+        .await
+        .unwrap();
+    send(&first, b).await;
+    c.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .await
+        .unwrap();
+    // B's and C's Frontiers match, yet each learns A's changes differ, and
+    // still takes in the other's.
+    let report = send(c, b).await;
+    assert_eq!(report.held_back, held_back(&first, Reason::Reused));
+    assert_eq!(b.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 3);
+    let report = send(b, c).await;
+    assert_eq!(report.held_back, held_back(&first, Reason::Reused));
+}
+
+#[tokio::test]
+async fn a_file_added_where_another_was_moved_meanwhile_is_kept() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (moved, added) = (FileId::new(), FileId::new());
+    let at = |path: &str| Fact::FileAdded {
+        file: moved,
+        path: path.into(),
+    };
+    a.catalog
+        .record(Origin::User, vec![at("/l/old.txt")])
+        .await
+        .unwrap();
+    send(a, b).await;
+    b.clock.0.store(5_000, Ordering::SeqCst);
+    let add = Fact::FileAdded {
+        file: added,
+        path: "/l/notes.txt".into(),
+    };
+    b.catalog.record(Origin::User, vec![add]).await.unwrap();
+    a.clock.0.store(6_000, Ordering::SeqCst);
+    let mv = Fact::FileMoved {
+        file: moved,
+        path: "/l/notes.txt".into(),
+    };
+    a.catalog.record(Origin::User, vec![mv]).await.unwrap();
+    send(a, b).await;
+    send(b, a).await;
+    for d in &devices {
+        let at = |path: &str| d.catalog.read(FileAt(PathBuf::from(path))).unwrap();
+        assert_eq!(at("/l/notes.txt"), Some(moved));
+        assert_eq!(at("/l/notes (conflict).txt"), Some(added));
+    }
+}
+
+#[tokio::test]
+async fn a_move_over_a_file_this_device_knew_replaces_it_everywhere() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (moved, replaced) = (FileId::new(), FileId::new());
+    let added = |file, path: &str| Fact::FileAdded {
+        file,
+        path: path.into(),
+    };
+    a.catalog
+        .record(
+            Origin::User,
+            vec![added(moved, "/l/a.tar.gz"), added(replaced, "/l/b.tar.gz")],
+        )
+        .await
+        .unwrap();
+    let mv = Fact::FileMoved {
+        file: moved,
+        path: "/l/b.tar.gz".into(),
+    };
+    a.catalog.record(Origin::User, vec![mv]).await.unwrap();
+    send(a, b).await;
+    for d in &devices {
+        assert_eq!(d.catalog.read(Get(replaced)).unwrap().unwrap().path, None);
+        let aside = FileAt(PathBuf::from("/l/b (conflict).tar.gz"));
+        assert_eq!(d.catalog.read(aside).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_name_keeps_the_extension() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    for (path, aside) in [
+        (
+            "/l/Shot at 10.15.32.png",
+            "/l/Shot at 10.15.32 (conflict).png",
+        ),
+        ("/l/a.tar.gz", "/l/a (conflict).tar.gz"),
+        ("/l/.profile", "/l/.profile (conflict)"),
+    ] {
+        let (older, newer) = (FileId::new(), FileId::new());
+        for (d, file) in [(a, older), (b, newer)] {
+            let added = Fact::FileAdded {
+                file,
+                path: path.into(),
+            };
+            d.catalog.record(Origin::User, vec![added]).await.unwrap();
+        }
+        send(a, b).await;
+        let at = FileAt(PathBuf::from(aside));
+        assert_eq!(b.catalog.read(at).unwrap(), Some(older), "{path}");
+    }
+}

@@ -8,3 +8,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ArjunRachithcf/fridrive"
 publish = false
+
+# Signing and checking the Catalog's changes is slow unoptimised.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
