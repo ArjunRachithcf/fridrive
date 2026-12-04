@@ -70,14 +70,64 @@ fn after(out: &str, command: &str) -> String {
 fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
-    assert!(fri(a.path(), &["init"]).status.success());
+    join(a.path(), b.path());
 
-    let invite = fri(a.path(), &["invite"]);
+    let status = text(fri(b.path(), &["status"]).stdout);
+    assert!(status.contains("Devices:  2"), "{status}");
+}
+
+#[test]
+fn a_file_saved_on_one_device_is_a_placeholder_on_the_other_until_got() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
+    join(a.path(), b.path());
+    let folder = tempfile::tempdir().unwrap();
+    let watched = std::fs::canonicalize(folder.path()).unwrap();
+    let saved = watched.join("note.txt");
+    std::fs::write(&saved, b"written on A").unwrap();
+    assert!(
+        fri(a.path(), &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let listed = loop {
+        let listed = text(fri(b.path(), &["files"]).stdout);
+        if listed.contains("note.txt") {
+            break listed;
+        }
+        assert!(Instant::now() < deadline, "B never listed A's File");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        listed.contains(&format!("{}  (Placeholder)", saved.display())),
+        "{listed}"
+    );
+
+    // Into the folder `fri` runs in, under its own name.
+    let into = tempfile::tempdir().unwrap();
+    let got = fri_command(b.path(), &["get", saved.to_str().unwrap()])
+        .current_dir(into.path())
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{}", text(got.stderr));
+    assert!(text(got.stdout).contains("Downloaded 12 bytes from Device"));
+    let written = std::fs::read(into.path().join("note.txt")).unwrap();
+    assert_eq!(written, b"written on A");
+    let listed = text(fri(b.path(), &["files"]).stdout);
+    assert!(!listed.contains("Placeholder"), "{listed}");
+}
+
+/// Joins the Device with home `b` to a new Library made on `a`.
+fn join(a: &Path, b: &Path) {
+    assert!(fri(a, &["init"]).status.success());
+    let invite = fri(a, &["invite"]);
     assert!(invite.status.success());
     let ticket = after(&text(invite.stdout), "fri join ");
 
     let mut join = Running(
-        fri_command(b.path(), &["join", &ticket])
+        fri_command(b, &["join", &ticket])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -90,16 +140,13 @@ fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
     }
     let code = after(&shown, "fri approve ");
 
-    let approve = fri(a.path(), &["approve", &code]);
+    let approve = fri(a, &["approve", &code]);
     assert!(approve.status.success(), "{}", text(approve.stderr));
     assert!(text(approve.stdout).contains("joined the Library"));
     let joined = join.0.wait().unwrap();
     assert!(joined.success());
     let rest: Vec<String> = lines.map(Result::unwrap).collect();
     assert!(rest.concat().contains("Joined the Library"), "{rest:?}");
-
-    let status = text(fri(b.path(), &["status"]).stdout);
-    assert!(status.contains("Devices:  2"), "{status}");
 }
 
 #[test]

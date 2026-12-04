@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryId, LibraryRule,
-    MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary,
-    VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack, LibraryId,
+    LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores,
+    Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -446,7 +446,7 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
 }
 
 #[tokio::test]
-async fn a_batch_survives_being_carried_as_bytes() {
+async fn a_frontier_and_a_batch_survive_being_carried_as_bytes() {
     let devices = library(2).await;
     let (a, b) = (&devices[0], &devices[1]);
     let file = FileId::new();
@@ -470,7 +470,10 @@ async fn a_batch_survives_being_carried_as_bytes() {
         )
         .await
         .unwrap();
-    let batch = b.catalog.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    let frontier = a.catalog.frontier().unwrap();
+    let carried = Frontier::from_bytes(&frontier.to_bytes()).unwrap();
+    assert_eq!(carried, frontier);
+    let batch = b.catalog.ops_after(&carried).unwrap();
     let carried = OpBatch::from_bytes(&batch.to_bytes()).unwrap();
     a.catalog.merge(carried).await.unwrap();
     assert_eq!(

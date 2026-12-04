@@ -196,6 +196,31 @@ impl OpBatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frontier(BTreeMap<DeviceId, u64>);
 
+impl Frontier {
+    /// The Frontier as bytes, to carry over a Link.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Vec::new();
+        put_u64(&mut w, self.0.len() as u64);
+        for (device, held) in &self.0 {
+            w.extend_from_slice(&device.0);
+            put_u64(&mut w, *held);
+        }
+        w
+    }
+
+    /// Reads a Frontier made by `to_bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Frontier> {
+        let mut r = Reader(bytes);
+        let n = r.u64()?;
+        let mut held = BTreeMap::new();
+        for _ in 0..n {
+            held.insert(DeviceId(r.array()?), r.u64()?);
+        }
+        r.end()?;
+        Ok(Frontier(held))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeReport {
     /// How many ops were new here. Duplicates are left out, and so are ops

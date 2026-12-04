@@ -6,7 +6,7 @@
 //! post-quantum key exchange X25519MLKEM768; any other is closed before a
 //! byte is read or written (ADR 0008).
 //!
-//! Two protocols run over a Link:
+//! Three protocols run over a Link:
 //!
 //! - `fridrive/join/1`: a Device without a Library asks to join (`join`
 //!   and the invite secret from the ticket; a request without an open
@@ -17,13 +17,39 @@
 //!   root key and its Catalog's changes; the new Device answers `ok` once
 //!   it holds the Library. A Device approved that never takes the Library
 //!   holds nothing: its random Device key is gone with the request.
-//! - `fridrive/ops/1`: an approved Device sends Catalog changes. A Device
-//!   not approved in the Library is refused before it sends any.
+//! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
+//!   Each sends its address and Frontier, then the changes the other
+//!   lacks; the Device asked answers last with how many were new to it,
+//!   once it has taken them in.
+//! - `fridrive/get/1`: an approved Device asks for one Version's contents
+//!   (its File's id and its own id) and the Device asked sends them from
+//!   its Vault. The asker writes them into its own Vault and checks they
+//!   make the very Version the Catalog records.
+//!
+//! A Device not approved in the Library is refused on either before it
+//! sends or is sent anything.
+//!
+//! # Keeping in sync
+//!
+//! Each other approved Device has its own worker, so one that cannot be
+//! reached never holds up the others. It syncs when the Agent starts, after
+//! every change to the Catalog, and every `SYNC_EVERY` (to catch a Device
+//! that comes back). Every sync tells both ends the other's addresses, and
+//! each Device keeps the last ones it heard in `<home>/addresses.json`, so
+//! a Device restarted on a new port is found again as soon as it syncs.
+//! Without address lookup (`FRIDRIVE_LINKS=direct`) those are the only way
+//! to reach a Device; with it, iroh also finds a Device by its key.
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fridrive_catalog::{Catalog, DeviceId, Devices, Fact, Frontier, OpBatch, Origin};
+use fridrive_catalog::{
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, VersionId, Versions,
+};
+use fridrive_vault::Vault;
 use iroh::endpoint::{
     AfterHandshakeOutcome, ConnectError, ConnectingError, Connection, EndpointHooks, RecvStream,
     SendStream, presets::Empty,
@@ -34,13 +60,15 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::oneshot;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/1";
-const OPS_ALPN: &[u8] = b"fridrive/ops/1";
+const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
+const GET_ALPN: &[u8] = b"fridrive/get/1";
 
 /// Why a connection was closed, as its close code.
 const NOT_POST_QUANTUM: u32 = 1;
 const NOT_APPROVED: u32 = 2;
 const TOO_MANY_REQUESTS: u32 = 3;
 const NO_INVITE: u32 = 4;
+const NOT_HELD: u32 = 5;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -57,6 +85,14 @@ const MAX_WAITING: usize = 8;
 const MAX_JOIN_CONNECTIONS: usize = 32;
 /// The most bytes of Catalog changes one batch may hold.
 const MAX_OPS: usize = 1 << 30;
+/// The most bytes a Device's address or Frontier may take.
+const MAX_SMALL: usize = 1 << 20;
+/// How often each other Device is synced with when nothing changed.
+const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How long reaching another Device may take.
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
+/// How long a Device that was answered has to close the connection.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Keeps every connection to the hybrid post-quantum key exchange.
 #[derive(Debug)]
@@ -115,7 +151,11 @@ async fn bind(device_key: &[u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, St
 }
 
 async fn connect(endpoint: &Endpoint, to: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
-    endpoint.connect(to, alpn).await.map_err(|e| match e {
+    let connecting = tokio::time::timeout(CONNECT_WAIT, endpoint.connect(to, alpn));
+    let Ok(connected) = connecting.await else {
+        return Err("cannot reach the other Device: it did not answer in time".to_owned());
+    };
+    connected.map_err(|e| match e {
         ConnectError::Connecting {
             source: ConnectingError::LocallyRejected { .. },
             ..
@@ -234,29 +274,263 @@ struct Waiting {
     approve: oneshot::Sender<oneshot::Sender<Result<(), String>>>,
 }
 
+/// The addresses each other Device was last heard at, kept in a file.
+struct Addresses {
+    path: PathBuf,
+    known: Mutex<HashMap<DeviceId, EndpointAddr>>,
+}
+
+impl Addresses {
+    /// The addresses kept in `path`; a missing or unreadable file is an
+    /// empty book, since every sync fills it again.
+    fn open(path: PathBuf) -> Addresses {
+        let known: Vec<EndpointAddr> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let known = known
+            .into_iter()
+            .map(|addr| (DeviceId(*addr.id.as_bytes()), addr))
+            .collect();
+        Addresses {
+            path,
+            known: Mutex::new(known),
+        }
+    }
+
+    /// How to reach `device`: the addresses last heard, or only its key.
+    fn of(&self, device: DeviceId) -> Result<EndpointAddr, String> {
+        if let Some(addr) = self.known.lock().expect("never poisoned").get(&device) {
+            return Ok(addr.clone());
+        }
+        let id = iroh::PublicKey::from_bytes(&device.0)
+            .map_err(|e| format!("Device {device} has no usable key: {e}"))?;
+        Ok(EndpointAddr::new(id))
+    }
+
+    /// Keeps `addr` as where `device` is now; any other Device's address is
+    /// ignored, so one Device never says where another one is.
+    fn learn(&self, device: DeviceId, addr: EndpointAddr) {
+        if addr.id.as_bytes() != &device.0 || addr.addrs.is_empty() {
+            return;
+        }
+        let mut known = self.known.lock().expect("never poisoned");
+        if known.get(&device) == Some(&addr) {
+            return;
+        }
+        known.insert(device, addr);
+        let all: Vec<&EndpointAddr> = known.values().collect();
+        let json = serde_json::to_vec(&all).expect("addresses serialise");
+        let aside = self.path.with_extension("json.new");
+        let written = std::fs::File::create(&aside)
+            .and_then(|mut f| f.write_all(&json))
+            .and_then(|()| std::fs::rename(&aside, &self.path));
+        if let Err(e) = written {
+            eprintln!(
+                "fridrive-agent: cannot keep Devices' addresses in {}: {e}",
+                self.path.display()
+            );
+        }
+    }
+}
+
 /// This Device's Links, while it has a Library.
 #[derive(Clone)]
 pub struct Links {
     endpoint: Endpoint,
     shared: Arc<Shared>,
+    catalog: Arc<Catalog>,
+    addresses: Arc<Addresses>,
 }
 
 impl Links {
-    /// Binds this Device's endpoint and answers other Devices.
+    /// Binds this Device's endpoint, answers other Devices and keeps this
+    /// Catalog in sync with theirs. Addresses are kept in `home`.
     pub async fn start(
+        home: &Path,
         device_key: &[u8; 32],
         library_key: [u8; 32],
         catalog: Arc<Catalog>,
+        vault: Arc<Mutex<Vault>>,
     ) -> Result<Links, String> {
-        let endpoint = bind(device_key, vec![JOIN_ALPN.to_vec(), OPS_ALPN.to_vec()]).await?;
+        let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
+        let endpoint = bind(device_key, alpns).await?;
         let shared: Arc<Shared> = Arc::default();
+        let links = Links {
+            endpoint: endpoint.clone(),
+            shared: shared.clone(),
+            catalog: catalog.clone(),
+            addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+        };
         let serving = Serving {
             catalog,
+            vault,
             library_key,
-            shared: shared.clone(),
+            shared,
+            links: links.clone(),
         };
-        tokio::spawn(serving.run(endpoint.clone()));
-        Ok(Links { endpoint, shared })
+        tokio::spawn(serving.run(endpoint));
+        tokio::spawn(links.clone().keep_in_sync());
+        Ok(links)
+    }
+
+    fn device(&self) -> DeviceId {
+        DeviceId(*self.endpoint.id().as_bytes())
+    }
+
+    /// Wakes a worker for each other approved Device after every change to
+    /// the Catalog and every `SYNC_EVERY`, starting one for each Device
+    /// approved since.
+    async fn keep_in_sync(self) {
+        let every = crate::mover::ms_from_env("FRIDRIVE_SYNC_MS", SYNC_EVERY);
+        // Taken before the first read, so no change is missed.
+        let mut changes = self.catalog.changes();
+        let mut workers: HashMap<DeviceId, tokio::sync::watch::Sender<()>> = HashMap::new();
+        loop {
+            match self.catalog.read(Devices) {
+                Ok(devices) => {
+                    for device in devices {
+                        if device == self.device() || workers.contains_key(&device) {
+                            continue;
+                        }
+                        let (wake, woken) = tokio::sync::watch::channel(());
+                        tokio::spawn(self.clone().sync_worker(device, woken));
+                        workers.insert(device, wake);
+                    }
+                }
+                Err(e) => eprintln!("fridrive-agent: cannot read the Devices to sync with: {e}"),
+            }
+            for wake in workers.values() {
+                wake.send_replace(());
+            }
+            tokio::select! {
+                open = changes.next() => if !open { return },
+                () = tokio::time::sleep(every) => {}
+            }
+        }
+    }
+
+    /// Syncs with `device` each time it is woken, one sync at a time; a
+    /// wake during a sync makes one more. Says when `device` stops or
+    /// starts being reached, not at every try.
+    async fn sync_worker(self, device: DeviceId, mut woken: tokio::sync::watch::Receiver<()>) {
+        let mut failing = false;
+        loop {
+            woken.borrow_and_update();
+            match self.sync(device).await {
+                Ok(()) if failing => {
+                    failing = false;
+                    eprintln!("fridrive-agent: in sync with Device {device} again");
+                }
+                Ok(()) => {}
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("fridrive-agent: cannot sync with Device {device}: {e}");
+                }
+                Err(_) => {}
+            }
+            if woken.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Keeps `to` as where its Device is, and syncs with it.
+    pub async fn sync_with(&self, to: EndpointAddr) -> Result<(), String> {
+        let device = DeviceId(*to.id.as_bytes());
+        self.addresses.learn(device, to);
+        self.sync(device).await
+    }
+
+    /// Brings this Catalog and `device`'s level (`fridrive/sync/1`).
+    async fn sync(&self, device: DeviceId) -> Result<(), String> {
+        let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
+        let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
+        let synced = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
+            self.exchange(&conn, &mut send, &mut recv).await?;
+            send.finish().map_err(|e| failed(&e))?;
+            // Once the Device asked has taken in this one's changes.
+            let mut added = [0; 8];
+            recv.read_exact(&mut added).await.map_err(|e| failed(&e))?;
+            Ok(())
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        synced.map_err(|e: String| match conn.close_reason() {
+            Some(reason) => format!("{e} ({reason})"),
+            None => e,
+        })
+    }
+
+    /// Both ends of a sync run this: send this Device's address and
+    /// Frontier, hear the other's, then send the changes it lacks while
+    /// taking in the ones it sends. Returns how many were new here.
+    async fn exchange(
+        &self,
+        conn: &Connection,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<usize, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
+        let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
+        let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
+        write_blob(send, &addr).await.map_err(|e| failed(&e))?;
+        write_blob(send, &ours.to_bytes())
+            .await
+            .map_err(|e| failed(&e))?;
+        let addr = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
+        if let Ok(addr) = serde_json::from_slice(&addr) {
+            self.addresses.learn(device_of(conn), addr);
+        }
+        let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
+        let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
+        let lacking = self.catalog.ops_after(&theirs).map_err(|e| failed(&e))?;
+        let lacking = lacking.to_bytes();
+        let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
+        sent.map_err(|e| failed(&e))?;
+        let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+        let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
+        if report.forged > 0 || !report.held_back.is_empty() {
+            eprintln!(
+                "fridrive-agent: changes from Device {} not taken in: {report:?}",
+                device_of(conn)
+            );
+        }
+        Ok(report.added)
+    }
+
+    /// Writes the contents of `version`, a Version of `file`, as `device`'s
+    /// Vault holds them, to `out` (`fridrive/get/1`). The caller checks
+    /// them: whatever arrives is only what that Device sent.
+    pub async fn fetch(
+        &self,
+        device: DeviceId,
+        file: FileId,
+        version: VersionId,
+        out: &mut tokio::fs::File,
+    ) -> Result<(), String> {
+        let conn = connect(&self.endpoint, self.addresses.of(device)?, GET_ALPN).await?;
+        let failed = |e: &dyn std::fmt::Display| format!("downloading failed: {e}");
+        let fetched = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
+            send.write_all(&[file.0, version.0].concat())
+                .await
+                .map_err(|e| failed(&e))?;
+            send.finish().map_err(|e| failed(&e))?;
+            tokio::io::copy(&mut recv, out)
+                .await
+                .map_err(|e| failed(&e))?;
+            tokio::io::AsyncWriteExt::flush(out)
+                .await
+                .map_err(|e| failed(&e))
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        fetched.map_err(|e| match conn.close_reason() {
+            Some(reason) => format!("{e} ({reason})"),
+            None => e,
+        })
     }
 
     /// Opens an invite, for `JOIN_WAIT` or until a Device joins with it,
@@ -319,25 +593,6 @@ impl Links {
             .map_err(Refusal::Failed)?;
         Ok(request.device)
     }
-
-    /// Sends `to` every change this Device's Catalog holds. Returns how
-    /// many were new there.
-    pub async fn push(&self, catalog: &Catalog, to: EndpointAddr) -> Result<u64, String> {
-        let conn = connect(&self.endpoint, to, OPS_ALPN).await?;
-        let failed = |e: &dyn std::fmt::Display| format!("sending changes failed: {e}");
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-        let ops = catalog
-            .ops_after(&Frontier::default())
-            .map_err(|e| failed(&e))?;
-        send.write_all(&ops.to_bytes())
-            .await
-            .map_err(|e| failed(&e))?;
-        send.finish().map_err(|e| failed(&e))?;
-        let mut added = [0; 8];
-        recv.read_exact(&mut added).await.map_err(|e| failed(&e))?;
-        conn.close(0u32.into(), b"done");
-        Ok(u64::from_le_bytes(added))
-    }
 }
 
 pub enum Refusal {
@@ -349,8 +604,10 @@ pub enum Refusal {
 #[derive(Clone)]
 struct Serving {
     catalog: Arc<Catalog>,
+    vault: Arc<Mutex<Vault>>,
     library_key: [u8; 32],
     shared: Arc<Shared>,
+    links: Links,
 }
 
 impl Serving {
@@ -368,7 +625,8 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    OPS_ALPN => serving.ops(&conn).await,
+                    SYNC_ALPN => serving.sync(&conn).await,
+                    GET_ALPN => serving.get(&conn).await,
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -484,29 +742,133 @@ impl Serving {
         })
     }
 
-    /// Takes in the changes an approved Device sends.
-    async fn ops(&self, conn: &Connection) -> Result<(), String> {
-        let device = device_of(conn);
+    /// Whether the Device at the other end of `conn` is approved in the
+    /// Library; one that is not is told so and the connection closed.
+    fn approved(&self, conn: &Connection) -> Result<bool, String> {
         let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
-        if !devices.contains(&device) {
-            conn.close(
-                NOT_APPROVED.into(),
-                b"this Device is not approved in the Library",
-            );
+        if devices.contains(&device_of(conn)) {
+            return Ok(true);
+        }
+        conn.close(
+            NOT_APPROVED.into(),
+            b"this Device is not approved in the Library",
+        );
+        Ok(false)
+    }
+
+    /// Syncs with an approved Device that asked to.
+    async fn sync(&self, conn: &Connection) -> Result<(), String> {
+        if !self.approved(conn)? {
             return Ok(());
         }
         let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-        let bytes = recv.read_to_end(MAX_OPS).await.map_err(|e| e.to_string())?;
-        let batch = OpBatch::from_bytes(&bytes).map_err(|e| e.to_string())?;
-        let report = self.catalog.merge(batch).await.map_err(|e| e.to_string())?;
-        send.write_all(&(report.added as u64).to_le_bytes())
+        let added = self.links.exchange(conn, &mut send, &mut recv).await?;
+        send.write_all(&(added as u64).to_le_bytes())
             .await
             .map_err(|e| e.to_string())?;
         send.finish().map_err(|e| e.to_string())?;
-        // Until the sender has read the answer and closes.
-        conn.closed().await;
+        // Until the asker has read the answer and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())
     }
+
+    /// Sends an approved Device the contents of the Version it asks for,
+    /// from this Device's Vault.
+    async fn get(&self, conn: &Connection) -> Result<(), String> {
+        if !self.approved(conn)? {
+            return Ok(());
+        }
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
+        let mut asked = [0; 32];
+        recv.read_exact(&mut asked)
+            .await
+            .map_err(|e| e.to_string())?;
+        let file = FileId(asked[..16].try_into().expect("16 bytes"));
+        let version = VersionId(asked[16..].try_into().expect("16 bytes"));
+        let recorded = self
+            .catalog
+            .read(Versions(file))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|v| v.version == version);
+        let Some(stored) = recorded.and_then(|v| serde_json::from_slice(&v.content).ok()) else {
+            conn.close(NOT_HELD.into(), b"this Device knows no such Version");
+            return Ok(());
+        };
+        // Read in a thread of its own, a little ahead of the network.
+        // The Vault stays locked while the contents are sent, so a slow
+        // Device holds up this one's recording; reading a Version without
+        // holding the lock throughout needs the Vault to hand out chunks.
+        let (chunks, mut ready) = tokio::sync::mpsc::channel(4);
+        let vault = self.vault.clone();
+        let reading = tokio::task::spawn_blocking(move || {
+            let vault = vault.lock().unwrap_or_else(|p| p.into_inner());
+            vault
+                .read(&stored, Sender(chunks))
+                .map_err(|e| e.to_string())
+        });
+        let sent = async {
+            while let Some(chunk) = ready.recv().await {
+                send.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        drop(ready); // stops the reading if sending failed
+        let read = reading.await.map_err(|e| e.to_string())?;
+        // A failed send stops the reading too; the send is what went wrong.
+        sent?;
+        if let Err(e) = read {
+            conn.close(
+                NOT_HELD.into(),
+                b"this Device's Vault cannot give that Version",
+            );
+            return Err(format!("cannot send a Version: {e}"));
+        }
+        send.finish().map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+        Ok(())
+    }
+}
+
+/// Hands what the Vault reads to the task sending it.
+struct Sender(tokio::sync::mpsc::Sender<Vec<u8>>);
+
+impl Write for Sender {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .blocking_send(buf.to_vec())
+            .map_err(|_| std::io::Error::other("the other Device is gone"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes `bytes` with its length in front.
+async fn write_blob(send: &mut SendStream, bytes: &[u8]) -> Result<(), String> {
+    let failed = |e: noq::WriteError| e.to_string();
+    send.write_all(&(bytes.len() as u64).to_le_bytes())
+        .await
+        .map_err(failed)?;
+    send.write_all(bytes).await.map_err(failed)
+}
+
+/// Reads what `write_blob` wrote, refusing more than `max` bytes.
+async fn read_blob(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, String> {
+    let mut len = [0; 8];
+    recv.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+    let len = usize::try_from(u64::from_le_bytes(len))
+        .ok()
+        .filter(|len| *len <= max)
+        .ok_or("the other Device sent too much")?;
+    let mut bytes = vec![0; len];
+    recv.read_exact(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// A request to join another Device's Library, made from a Device without

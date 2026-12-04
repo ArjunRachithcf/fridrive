@@ -1646,7 +1646,7 @@ impl Source {
 /// exFAT on macOS) an empty file claims `to` (created only if nothing is
 /// there) and `from` is renamed over it, if the claim is still the one
 /// made: the contents appear whole, never half-copied.
-fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     let unsupported = |e: &std::io::Error, also: &[i32]| {
         e.kind() == std::io::ErrorKind::Unsupported
             || e.raw_os_error().is_some_and(|code| {

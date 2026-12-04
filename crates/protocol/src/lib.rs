@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
@@ -111,6 +111,8 @@ pub mod method {
     pub const JOIN: &str = "join";
     pub const JOIN_FINISH: &str = "join_finish";
     pub const APPROVE: &str = "approve";
+    pub const FILES: &str = "files";
+    pub const GET: &str = "get";
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -153,6 +155,45 @@ pub struct Approve {
 pub struct Approved {
     /// The Device now in the Library, by its key.
     pub device: String,
+}
+
+/// Result of the `files` call: every File at a path and not in the Trash,
+/// by path, whichever Device saved it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileList {
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: PathBuf,
+    /// Its newest Version's size, in bytes.
+    pub size: u64,
+    /// Whether it is a Placeholder here: its newest Version is not in this
+    /// Device's Vault, so `get` downloads it from another Device first.
+    pub placeholder: bool,
+}
+
+/// Parameters of the `get` call: write the newest Version of the File at
+/// `file`, a path as `files` lists it, to `to`, an absolute path where
+/// nothing is yet. A Placeholder is downloaded first, from a Device whose
+/// Vault holds it, into this Device's Vault, so it is a Placeholder no
+/// more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetFile {
+    pub file: PathBuf,
+    pub to: PathBuf,
+}
+
+/// Result of the `get` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Got {
+    pub to: PathBuf,
+    pub size: u64,
+    /// The Device it was downloaded from, by its key; `None` when this
+    /// Device's Vault held it already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
@@ -386,6 +427,8 @@ impl RpcError {
     /// A join that did not go through: the other Device could not be
     /// reached, refused the connection, or the request was not approved.
     pub const JOIN_FAILED: i64 = -32005;
+    /// No Device that holds what was asked for could be reached.
+    pub const UNREACHABLE: i64 = -32006;
 }
 
 #[derive(Debug)]
@@ -593,6 +636,22 @@ impl Client {
         };
         self.call(
             method::APPROVE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn files(&mut self) -> Result<FileList, ClientError> {
+        self.call(method::FILES, Value::Null).await
+    }
+
+    pub async fn get(&mut self, file: &Path, to: &Path) -> Result<Got, ClientError> {
+        let params = GetFile {
+            file: file.to_owned(),
+            to: to.to_owned(),
+        };
+        self.call(
+            method::GET,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

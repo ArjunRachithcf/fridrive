@@ -74,7 +74,7 @@ const CHECK: Duration = Duration::from_secs(10 * 60);
 
 /// A duration in milliseconds from the environment variable `var`, or
 /// `default`.
-fn ms_from_env(var: &str, default: Duration) -> Duration {
+pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
     std::env::var(var)
         .ok()
         .and_then(|ms| ms.parse().ok())

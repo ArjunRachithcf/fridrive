@@ -5,8 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Rule, Status, StoreEntry, home,
-    shown_time, socket_path,
+    Client, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Rule, Status,
+    StoreEntry, home, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -35,6 +35,13 @@ commands:
                  keep at least n Copies of every Version; only Copies held
                  encrypted in a Store count, never the original in a
                  watched folder
+  files          list every File in the Library, whichever Device saved
+                 it; a Placeholder's contents are not on this Device yet
+  get <file> [<to>]
+                 write the newest Version of a File, as `fri files` lists
+                 it, to <to> (by default its name in this folder), never
+                 over anything there; a Placeholder is downloaded first
+                 from a Device that holds it, and stays on this Device
   versions <file>
                  list a File's Versions, oldest first
   restore <file> --at <time>
@@ -81,6 +88,10 @@ fn main() {
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("rules") if args.len() == 3 && args[1] == "--copies" => {
             runtime.block_on(set_rule(&args[2]))
+        }
+        Some("files") if args.len() == 1 => runtime.block_on(files()),
+        Some("get") if args.len() == 2 || args.len() == 3 => {
+            runtime.block_on(get(&args[1], args.get(2).map(String::as_str)))
         }
         Some("versions") if args.len() == 2 => runtime.block_on(versions(&args[1])),
         Some("restore") if args.len() == 4 && args[2] == "--at" => {
@@ -203,6 +214,56 @@ fn render_rule(rule: Option<Rule>) -> String {
         None => "No Rule set (`fri rules --copies <n>` sets one)".into(),
         Some(Rule { min_copies: 1 }) => "Every Version keeps at least 1 Copy".into(),
         Some(Rule { min_copies }) => format!("Every Version keeps at least {min_copies} Copies"),
+    }
+}
+
+async fn files() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    print!("{}", render_files(&agent.files().await?));
+    Ok(())
+}
+
+fn render_files(list: &FileList) -> String {
+    if list.files.is_empty() {
+        return "No Files yet\n".into();
+    }
+    let mut out = String::new();
+    for file in &list.files {
+        out.push_str(&format!("{:>12} bytes  {}", file.size, file.path.display()));
+        if file.placeholder {
+            out.push_str("  (Placeholder)");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn get(file: &str, to: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    // A Library path as `fri files` lists it, kept as given: it may be
+    // another Device's.
+    let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+    let to = match to {
+        Some(to) => PathBuf::from(to),
+        None => PathBuf::from(
+            path.file_name()
+                .ok_or_else(|| format!("{file} names no file"))?,
+        ),
+    };
+    // Resolved here: the Agent runs in another working directory.
+    let to = std::path::absolute(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    println!("{}", render_got(&agent.get(&path, &to).await?));
+    Ok(())
+}
+
+fn render_got(got: &Got) -> String {
+    let to = got.to.display();
+    match &got.from {
+        Some(device) => format!(
+            "Downloaded {} bytes from Device {device} to {to}; it stays on this Device",
+            got.size
+        ),
+        None => format!("Wrote {} bytes to {to}", got.size),
     }
 }
 

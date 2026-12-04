@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Get, LibraryId, Origin,
-    Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Files, Get, LibraryId, Listed,
+    Origin, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -604,4 +604,35 @@ async fn trashing_an_unknown_file_is_refused_and_get_finds_nothing() {
         );
     }
     assert_eq!(catalog.read(Get(unknown)).unwrap(), None);
+}
+
+#[tokio::test]
+async fn files_lists_every_file_at_a_path_and_out_of_the_trash_by_path() {
+    let (catalog, _) = catalog();
+    let (a, b, trashed, moved_off) = (FileId::new(), FileId::new(), FileId::new(), FileId::new());
+    catalog
+        .record(
+            Origin::User,
+            vec![
+                added(b, "/docs/b"),
+                added(a, "/docs/a"),
+                added(trashed, "/docs/t"),
+                added(moved_off, "/docs/m"),
+                Fact::FileTrashed { file: trashed },
+                Fact::FileMoved {
+                    file: b,
+                    path: "/docs/m".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let listed = |file, path: &str| Listed {
+        file,
+        path: path.into(),
+    };
+    assert_eq!(
+        catalog.read(Files).unwrap(),
+        vec![listed(a, "/docs/a"), listed(b, "/docs/m")]
+    );
 }

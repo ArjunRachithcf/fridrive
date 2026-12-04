@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddStore, Approve, Approved, FileVersions, Health, Hello, Init, Invite, Join, JoinCode,
-    Line, PROTOCOL_VERSION, Response, Restore, RpcError, Rule, SHORT_LISTED, ShortFile, Status,
-    StoreEntry, VersionEntry, VersionsOf, home, method, read_line, socket_path,
+    Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
+    Join, JoinCode, Line, PROTOCOL_VERSION, Response, Restore, RpcError, Rule, SHORT_LISTED,
+    ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -18,6 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 mod disk;
 mod folders;
+mod get;
 mod library;
 mod link;
 mod mover;
@@ -56,6 +57,8 @@ impl Agent {
             method::JOIN => self.join(params).await,
             method::JOIN_FINISH => self.join_finish().await,
             method::APPROVE => self.approve(params).await,
+            method::FILES => self.files().await,
+            method::GET => self.get(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -376,7 +379,7 @@ impl Agent {
         let (home, slot) = (self.home.clone(), self.library.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
-            let (catalog, links) = asked
+            let links = asked
                 .finish(async |handed: link::Handed| {
                     // Its own task, so a new `join` aborting this one never
                     // stops it between making the Library and filling `slot`.
@@ -393,15 +396,14 @@ impl Agent {
                             handed.ops,
                         )
                         .await?;
-                        let library = slot.insert(library);
-                        Ok((library.catalog.clone(), library.links.clone()))
+                        Ok(slot.insert(library).links.clone())
                     });
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
             // The Device asked learns of this one's own records, such as
-            // its Vault, now rather than at the next sync.
-            if let Err(e) = links.push(&catalog, to).await {
+            // its Vault, and where to reach it, now.
+            if let Err(e) = links.sync_with(to).await {
                 eprintln!("fridrive-agent: {e}");
             }
             Ok(())
@@ -442,6 +444,38 @@ impl Agent {
             )),
             Err(link::Refusal::Failed(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
         }
+    }
+
+    async fn files(&self) -> Result<Value, RpcError> {
+        let here = self.here().await?;
+        Ok(to_value(FileList {
+            files: get::files(&here).map_err(internal)?,
+        }))
+    }
+
+    async fn get(&self, params: Value) -> Result<Value, RpcError> {
+        let GetFile { file, to } = parse(params)?;
+        // Not holding the Library while downloading, so other calls are
+        // answered.
+        let here = self.here().await?;
+        match get::get(here, file, to).await {
+            Ok(got) => Ok(to_value(got)),
+            Err(get::GetError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
+            Err(get::GetError::Invalid(why)) => Err(rpc_error(RpcError::INVALID_PARAMS, why)),
+            Err(get::GetError::Unreachable(why)) => Err(rpc_error(RpcError::UNREACHABLE, why)),
+            Err(get::GetError::Failed(why)) => Err(internal(why)),
+        }
+    }
+
+    async fn here(&self) -> Result<get::Here, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        Ok(get::Here {
+            catalog: library.catalog.clone(),
+            links: library.links.clone(),
+            vault: library.vault.clone(),
+            vault_store: library.vault_store,
+        })
     }
 
     async fn folders(&self) -> Result<Folders, RpcError> {
