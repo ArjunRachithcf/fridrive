@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod catalog_copies;
 mod disk;
 mod folders;
 mod get;

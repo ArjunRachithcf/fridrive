@@ -102,12 +102,20 @@ async fn every_version_has(home: &Path, versions: usize, n: usize) {
     }
 }
 
-/// The files in `dir` ending in `ext`, by name.
+/// The files in `dir` ending in `ext`, by name, leaving out the Catalog's
+/// Copies.
 fn files(dir: &Path, ext: &str) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.to_str().unwrap().ends_with(ext))
+        .filter(|p| {
+            !p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("catalog-")
+        })
         .map(|p| {
             let name = p.file_name().unwrap().to_str().unwrap().to_owned();
             (name, std::fs::read(&p).unwrap())
