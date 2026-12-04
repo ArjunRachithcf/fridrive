@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, LibraryRule, OpBatch, Origin,
-    Placements, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryRule, MergeReport,
+    OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
 };
 use proptest::prelude::*;
 
@@ -34,9 +34,19 @@ fn device(n: u8) -> Device {
 }
 
 /// Sends `to` every change `from` holds that `to` lacks.
-async fn send(from: &Device, to: &Device) -> fridrive_catalog::Result<usize> {
-    let batch = from.catalog.ops_after(&to.catalog.frontier()?)?;
-    Ok(to.catalog.merge(batch).await?.added)
+async fn send(from: &Device, to: &Device) -> MergeReport {
+    let batch = from
+        .catalog
+        .ops_after(&to.catalog.frontier().unwrap())
+        .unwrap();
+    to.catalog.merge(batch).await.unwrap()
+}
+
+fn held_back(device: &Device, reason: Reason) -> Vec<HeldBack> {
+    vec![HeldBack {
+        device: device.key.device(),
+        reason,
+    }]
 }
 
 /// A first Device that approved the others, each of which approved it, as
@@ -59,7 +69,7 @@ async fn library(n: u8) -> Vec<Device> {
             .record(Origin::User, vec![first])
             .await
             .unwrap();
-        send(&devices[0], joined).await.unwrap();
+        send(&devices[0], joined).await;
     }
     devices
 }
@@ -271,7 +281,8 @@ async fn run(steps: Vec<Step>) {
                     .unwrap();
                 let ops = shuffled(&batch.0, seed | 1);
                 for part in ops.chunks(ops.len().div_ceil(3).max(1)) {
-                    to.catalog.merge(OpBatch(part.to_vec())).await.unwrap();
+                    let report = to.catalog.merge(OpBatch(part.to_vec())).await.unwrap();
+                    assert_eq!(report.held_back, vec![]);
                 }
             }
         }
@@ -281,7 +292,9 @@ async fn run(steps: Vec<Step>) {
         let mut added = 0;
         for from in &devices {
             for to in &devices {
-                added += send(from, to).await.unwrap();
+                let report = send(from, to).await;
+                assert_eq!(report.held_back, vec![]);
+                added += report.added;
             }
         }
         if added == 0 {
@@ -322,8 +335,8 @@ async fn the_newest_change_wins() {
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
         .await
         .unwrap();
-    send(a, b).await.unwrap();
-    send(b, a).await.unwrap();
+    send(a, b).await;
+    send(b, a).await;
     for d in &devices {
         assert_eq!(d.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 3);
     }
@@ -338,13 +351,13 @@ async fn a_change_made_after_another_wins_even_by_a_slower_clock() {
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
         .await
         .unwrap();
-    send(a, b).await.unwrap();
+    send(a, b).await;
     // B's clock is behind A's, but B saw A's change before making its own.
     b.catalog
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 1 }])
         .await
         .unwrap();
-    send(b, a).await.unwrap();
+    send(b, a).await;
     for d in &devices {
         assert_eq!(d.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 1);
     }
@@ -360,7 +373,8 @@ async fn changes_from_a_device_not_approved_are_refused() {
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
         .await
         .unwrap();
-    assert!(send(&stranger, a).await.is_err());
+    let report = send(&stranger, a).await;
+    assert_eq!(report.held_back, held_back(&stranger, Reason::NotApproved));
     assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
 }
 
@@ -383,13 +397,13 @@ async fn a_device_approved_by_an_approved_device_is_approved() {
         .record(Origin::User, vec![approve_b])
         .await
         .unwrap();
-    send(b, &c).await.unwrap();
+    send(b, &c).await;
     c.catalog
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
         .await
         .unwrap();
     // A has not approved C itself, but C's changes come with B's approval.
-    send(&c, a).await.unwrap();
+    send(&c, a).await;
     assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
 }
 
@@ -408,7 +422,8 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
         .to_bytes();
     *bytes.last_mut().unwrap() ^= 1; // the last change's signature
     let forged = OpBatch::from_bytes(&bytes).unwrap();
-    assert!(a.catalog.merge(forged).await.is_err());
+    let report = a.catalog.merge(forged).await.unwrap();
+    assert_eq!(report.held_back, held_back(b, Reason::Unsigned));
     assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
 }
 
@@ -546,9 +561,9 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
         .record(Origin::User, vec![approve_new])
         .await
         .unwrap();
-    send(&old, &new).await.unwrap();
+    send(&old, &new).await;
     // A change older than the new Device's own makes it apply the whole log again.
-    send(&new, &old).await.unwrap();
+    send(&new, &old).await;
     assert_eq!(
         snapshot(&old.catalog, &ids),
         before.replace("devices: 1", "devices: 2")
@@ -570,8 +585,8 @@ async fn files_added_at_one_path_on_two_devices_are_both_kept() {
         };
         d.catalog.record(Origin::User, vec![added]).await.unwrap();
     }
-    send(a, b).await.unwrap();
-    send(b, a).await.unwrap();
+    send(a, b).await;
+    send(b, a).await;
     for d in &devices {
         let at = |path: &str| d.catalog.read(FileAt(PathBuf::from(path))).unwrap();
         assert_eq!(at("/l/notes.txt"), Some(newer));
@@ -605,9 +620,10 @@ async fn a_device_reusing_its_change_numbers_is_refused() {
         .record(Origin::User, vec![approve_b])
         .await
         .unwrap();
-    send(&first, a).await.unwrap();
+    send(&first, a).await;
     let rolled_back = again.catalog.ops_after(&Default::default()).unwrap();
-    assert!(a.catalog.merge(rolled_back).await.is_err());
+    let report = a.catalog.merge(rolled_back).await.unwrap();
+    assert_eq!(report.held_back, held_back(&again, Reason::Reused));
     assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
 }
 
@@ -621,9 +637,108 @@ async fn a_change_stamped_far_ahead_waits_for_the_clock() {
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
         .await
         .unwrap();
-    assert_eq!(send(b, a).await.unwrap(), 1, "only B's approval of A");
+    let report = send(b, a).await;
+    assert_eq!(report.added, 1, "only B's approval of A");
+    assert_eq!(report.held_back, held_back(b, Reason::Ahead));
     assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
     a.clock.0.store(year, Ordering::SeqCst);
-    assert_eq!(send(b, a).await.unwrap(), 1);
+    assert_eq!(send(b, a).await.added, 1);
     assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 4);
+}
+
+#[tokio::test]
+async fn two_devices_given_different_changes_with_one_number_find_out() {
+    let devices = library(3).await;
+    let (b, c) = (&devices[1], &devices[2]);
+    // A's Catalog is rolled back after B took in its change; its key survives.
+    let first = device(1);
+    let again = device(1);
+    for (a, to, min_copies) in [(&first, b, 2), (&again, c, 4)] {
+        for d in &devices {
+            let approve = Fact::DeviceApproved {
+                device: d.key.device(),
+            };
+            a.catalog.record(Origin::User, vec![approve]).await.unwrap();
+        }
+        a.catalog
+            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .await
+            .unwrap();
+        send(a, to).await;
+    }
+    c.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .await
+        .unwrap();
+    // B's and C's Frontiers match, yet each learns A's changes differ, and
+    // still takes in the other's.
+    let report = send(c, b).await;
+    assert_eq!(report.held_back, held_back(&first, Reason::Reused));
+    assert_eq!(b.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 3);
+    let report = send(b, c).await;
+    assert_eq!(report.held_back, held_back(&first, Reason::Reused));
+}
+
+#[tokio::test]
+async fn a_file_added_where_another_was_moved_meanwhile_is_kept() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (moved, added) = (FileId::new(), FileId::new());
+    let at = |path: &str| Fact::FileAdded {
+        file: moved,
+        path: path.into(),
+    };
+    a.catalog
+        .record(Origin::User, vec![at("/l/old.txt")])
+        .await
+        .unwrap();
+    send(a, b).await;
+    b.clock.0.store(5_000, Ordering::SeqCst);
+    let add = Fact::FileAdded {
+        file: added,
+        path: "/l/notes.txt".into(),
+    };
+    b.catalog.record(Origin::User, vec![add]).await.unwrap();
+    a.clock.0.store(6_000, Ordering::SeqCst);
+    let mv = Fact::FileMoved {
+        file: moved,
+        path: "/l/notes.txt".into(),
+    };
+    a.catalog.record(Origin::User, vec![mv]).await.unwrap();
+    send(a, b).await;
+    send(b, a).await;
+    for d in &devices {
+        let at = |path: &str| d.catalog.read(FileAt(PathBuf::from(path))).unwrap();
+        assert_eq!(at("/l/notes.txt"), Some(moved));
+        assert_eq!(at("/l/notes (conflict).txt"), Some(added));
+    }
+}
+
+#[tokio::test]
+async fn a_move_over_a_file_this_device_knew_replaces_it_everywhere() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (moved, replaced) = (FileId::new(), FileId::new());
+    let added = |file, path: &str| Fact::FileAdded {
+        file,
+        path: path.into(),
+    };
+    a.catalog
+        .record(
+            Origin::User,
+            vec![added(moved, "/l/a.tar.gz"), added(replaced, "/l/b.tar.gz")],
+        )
+        .await
+        .unwrap();
+    let mv = Fact::FileMoved {
+        file: moved,
+        path: "/l/b.tar.gz".into(),
+    };
+    a.catalog.record(Origin::User, vec![mv]).await.unwrap();
+    send(a, b).await;
+    for d in &devices {
+        assert_eq!(d.catalog.read(Get(replaced)).unwrap().unwrap().path, None);
+        let aside = FileAt(PathBuf::from("/l/b (conflict).tar.gz"));
+        assert_eq!(d.catalog.read(aside).unwrap(), None);
+    }
 }

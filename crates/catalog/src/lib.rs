@@ -11,7 +11,7 @@
 mod apply;
 mod log;
 
-pub use log::{Frontier, MergeReport, OpBatch, SignedOp};
+pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -730,7 +730,7 @@ impl Catalog {
         for fact in &facts {
             let fact = canonical_fact(fact)?;
             apply::check(&tx, &fact)?;
-            let body = log::Body::Fact(fact);
+            let body = apply::body(&tx, fact)?;
             if apply::apply(&tx, &body, now)? {
                 log.append(&tx, &body, now, now)?;
                 changed = true;
@@ -759,28 +759,17 @@ impl Catalog {
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.
     ///
-    /// The whole batch is refused if any change in it is not signed by the
-    /// Device it names, or a new one comes from a Device not approved here
-    /// or by an approval taken in with it. This Device is always approved
-    /// here. A change stamped more than an hour ahead of this Device's
-    /// clock waits until the clock catches up.
+    /// A Device's changes are held back, from the first that cannot be
+    /// taken in, when one is not signed by it, it gave this Catalog and
+    /// another different changes with the same number, it is not approved
+    /// here (nor by an approval taken in with it), or a change is stamped
+    /// more than an hour ahead of this Device's clock; the report says
+    /// which. The other Devices' changes are taken in. This Device is
+    /// always approved here.
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
-        for op in &batch.0 {
-            if !op.verified() {
-                return Err(Error(format!(
-                    "a change is not signed by Device {}",
-                    op.device()
-                )));
-            }
-            op.body()?;
-        }
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let fresh = log::fresh(&tx, batch, self.clock.now_ms())?;
-        let bodies = fresh
-            .iter()
-            .map(SignedOp::body)
-            .collect::<Result<Vec<_>>>()?;
+        let (mut fresh, mut held_back) = log::fresh(&tx, batch, self.clock.now_ms())?;
         let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
         {
             let mut stmt = tx.prepare("SELECT id FROM devices")?;
@@ -788,15 +777,15 @@ impl Catalog {
                 approved.insert(id?);
             }
         }
-        let mut waiting: Vec<_> = fresh.iter().zip(&bodies).collect();
+        let mut waiting: Vec<&SignedOp> = fresh.iter().collect();
         loop {
             let before = waiting.len();
-            waiting.retain(|(op, body)| {
+            waiting.retain(|op| {
                 if !approved.contains(&op.device()) {
                     return true;
                 }
-                if let log::Body::Fact(Fact::DeviceApproved { device }) = body {
-                    approved.insert(*device);
+                if let Ok(log::Body::Fact(Fact::DeviceApproved { device })) = op.body() {
+                    approved.insert(device);
                 }
                 false
             });
@@ -804,12 +793,12 @@ impl Catalog {
                 break;
             }
         }
-        if let Some((op, _)) = waiting.first() {
-            return Err(Error(format!(
-                "changes from Device {} are refused: it is not approved",
-                op.device()
-            )));
-        }
+        let refused: BTreeSet<DeviceId> = waiting.iter().map(|op| op.device()).collect();
+        fresh.retain(|op| !refused.contains(&op.device()));
+        held_back.extend(refused.into_iter().map(|device| HeldBack {
+            device,
+            reason: Reason::NotApproved,
+        }));
         if log::keep(&tx, &fresh)? {
             apply::apply_all(&tx, &fresh)?;
         } else {
@@ -820,7 +809,10 @@ impl Catalog {
         if !fresh.is_empty() {
             self.changed.send_replace(());
         }
-        Ok(MergeReport { added: fresh.len() })
+        Ok(MergeReport {
+            added: fresh.len(),
+            held_back,
+        })
     }
 
     /// Every write from now on, as a coalesced stream.

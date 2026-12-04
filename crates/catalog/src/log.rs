@@ -46,12 +46,21 @@ impl Hlc {
     }
 }
 
-/// What an op says. Every op but one carries a Fact; `FileKept` only comes
-/// from logging a Catalog made before the log (`log_existing`).
+/// What an op says: a Fact, or one of two changes only the Catalog makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
+    /// Any Fact but `FileMoved`, which is logged as `Moved`.
     Fact(Fact),
-    /// A File known but at no path.
+    /// A `FileMoved`, naming the File it replaced at `path` when it was
+    /// recorded, if any. Another File found there when it is applied got
+    /// there concurrently, and moves aside instead of being replaced.
+    Moved {
+        file: FileId,
+        path: PathBuf,
+        replaces: Option<FileId>,
+    },
+    /// A File known but at no path; only from logging a Catalog made
+    /// before the log (`log_existing`).
     FileKept(FileId),
 }
 
@@ -76,10 +85,6 @@ impl SignedOp {
         (self.hlc, self.device, self.seq)
     }
 
-    fn signed_bytes(&self) -> Vec<u8> {
-        signed_bytes(self.device, self.seq, self.hlc, self.at_ms, &self.body)
-    }
-
     pub(crate) fn device(&self) -> DeviceId {
         self.device
     }
@@ -92,20 +97,40 @@ impl SignedOp {
         decode(&self.body)
     }
 
-    /// Whether the Device it names signed it, unchanged.
-    pub(crate) fn verified(&self) -> bool {
+    /// Whether the Device it names signed it, unchanged, following the op
+    /// whose signature is `prev`.
+    fn verified(&self, prev: &[u8; 64]) -> bool {
         let Ok(key) = VerifyingKey::from_bytes(&self.device.0) else {
             return false;
         };
-        key.verify_strict(&self.signed_bytes(), &Signature::from_bytes(&self.sig))
+        let signed = signed_bytes(
+            self.device,
+            prev,
+            self.seq,
+            self.hlc,
+            self.at_ms,
+            &self.body,
+        );
+        key.verify_strict(&signed, &Signature::from_bytes(&self.sig))
             .is_ok()
     }
 }
 
-fn signed_bytes(device: DeviceId, seq: u64, hlc: Hlc, at_ms: u64, body: &[u8]) -> Vec<u8> {
-    let mut w = Vec::with_capacity(70 + body.len());
+/// What a Device signs. Each op names the signature of the Device's op
+/// before it (`prev`, zeros for the first), so two Catalogs whose newest op
+/// of a Device is the same hold the same ops of it.
+fn signed_bytes(
+    device: DeviceId,
+    prev: &[u8; 64],
+    seq: u64,
+    hlc: Hlc,
+    at_ms: u64,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut w = Vec::with_capacity(140 + body.len());
     w.extend_from_slice(b"fridrive op 1");
     w.extend_from_slice(&device.0);
+    w.extend_from_slice(prev);
     w.extend_from_slice(&seq.to_le_bytes());
     w.extend_from_slice(&hlc.ms.to_le_bytes());
     w.extend_from_slice(&hlc.count.to_le_bytes());
@@ -168,6 +193,33 @@ pub struct MergeReport {
     /// How many ops were new here. Duplicates are left out, and so are ops
     /// that follow one not received yet: they come again in a later batch.
     pub added: usize,
+    /// Devices whose ops in the batch were not taken in, from the first
+    /// one that could not be. The rest of the batch was.
+    pub held_back: Vec<HeldBack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBack {
+    pub device: DeviceId,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The Device made two different ops with the same number, as when its
+    /// Catalog was rolled back while its key survived. Its ops stay held
+    /// back until it is repaired.
+    Reused,
+    /// The op is not signed by the Device it names, or not after the op of
+    /// it this Catalog holds.
+    Unsigned,
+    /// The op cannot be read, as when a newer Agent made it.
+    Unreadable,
+    /// The op is stamped more than an hour ahead of this Device's clock;
+    /// it is taken in once the clock catches up.
+    Ahead,
+    /// The Device is not approved here, nor by an op taken in with it.
+    NotApproved,
 }
 
 pub(crate) const SCHEMA: &str = "
@@ -247,9 +299,11 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
     Ok(Frontier(held))
 }
 
+/// Every op `theirs` lacks, and the newest of each Device it holds, so it
+/// can tell if that Device gave the two Catalogs different ops.
 pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
     let mut stmt = db.prepare(&format!(
-        "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq > ?2 {ORDER}"
+        "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq >= ?2 {ORDER}"
     ))?;
     let mut ops = Vec::new();
     for device in frontier(db)?.0.keys() {
@@ -280,46 +334,69 @@ pub(crate) fn empty(db: &Connection) -> Result<bool> {
 const MAX_AHEAD_MS: u64 = 60 * 60 * 1000;
 
 /// The ops of `batch` the log lacks and that follow on from what it holds
-/// of each Device, in the order they are applied. `now` is this Device's
-/// wall clock.
-///
-/// Refuses the batch if it holds an op numbered like one already held or
-/// sent alongside it, but different: the Device that signed both reused
-/// its numbers (its Catalog rolled back while its key survived), and the
-/// Catalogs holding one or the other would never converge.
-pub(crate) fn fresh(db: &Connection, batch: OpBatch, now: u64) -> Result<Vec<SignedOp>> {
+/// of each Device, in the order they are applied, and the Devices whose
+/// ops are held back. `now` is this Device's wall clock.
+pub(crate) fn fresh(
+    db: &Connection,
+    batch: OpBatch,
+    now: u64,
+) -> Result<(Vec<SignedOp>, Vec<HeldBack>)> {
     let limit = now.saturating_add(MAX_AHEAD_MS);
     let mut ops = batch.0;
     ops.sort_by_key(|op| (op.device, op.seq));
     let mut fresh: Vec<SignedOp> = Vec::new();
-    let mut next = BTreeMap::new();
-    let mut seen: BTreeMap<(DeviceId, u64), [u8; 64]> = BTreeMap::new();
+    let mut held_back: Vec<HeldBack> = Vec::new();
+    // Per Device: the number wanted next, and the signature of the op before.
+    let mut next: BTreeMap<DeviceId, (u64, [u8; 64])> = BTreeMap::new();
+    let mut taken: BTreeMap<(DeviceId, u64), [u8; 64]> = BTreeMap::new();
     for op in ops {
-        let numbered = match seen.get(&(op.device, op.seq)) {
-            Some(sig) => Some(*sig),
-            None => stored_sig(db, op.device, op.seq)?,
-        };
-        if numbered.is_some_and(|sig| sig != op.sig) {
-            return Err(Error(format!(
-                "Device {} made two different changes numbered {}",
-                op.device, op.seq
-            )));
+        let device = op.device;
+        if held_back.iter().any(|h| h.device == device) {
+            continue;
         }
-        seen.insert((op.device, op.seq), op.sig);
-        let want = match next.get(&op.device) {
-            Some(want) => *want,
-            None => held(db, op.device)? + 1,
+        let (want, prev) = match next.get(&device) {
+            Some(next) => *next,
+            None => {
+                let held = held(db, device)?;
+                let prev = stored_sig(db, device, held)?.unwrap_or([0; 64]);
+                (held + 1, prev)
+            }
         };
-        let ahead = op.hlc.ms > limit || op.at_ms > limit;
-        if op.seq == want && !ahead {
-            next.insert(op.device, want + 1);
-            fresh.push(op);
+        next.insert(device, (want, prev));
+        let reason = if op.seq < want {
+            let same = match taken.get(&(device, op.seq)) {
+                Some(sig) => Some(*sig),
+                None => stored_sig(db, device, op.seq)?,
+            };
+            match same {
+                Some(sig) if sig != op.sig => Some(Reason::Reused),
+                _ => continue,
+            }
+        } else if op.seq > want {
+            continue; // the ops between come in a later batch
+        } else if !op.verified(&prev) {
+            Some(Reason::Unsigned)
+        } else if op.body().is_err() {
+            Some(Reason::Unreadable)
+        } else if op.hlc.ms > limit || op.at_ms > limit {
+            Some(Reason::Ahead)
         } else {
-            next.insert(op.device, want);
+            None
+        };
+        match reason {
+            Some(reason) => {
+                fresh.retain(|f| f.device != device || reason != Reason::Reused);
+                held_back.push(HeldBack { device, reason });
+            }
+            None => {
+                next.insert(device, (want + 1, op.sig));
+                taken.insert((device, op.seq), op.sig);
+                fresh.push(op);
+            }
         }
     }
     fresh.sort_by_key(SignedOp::key);
-    Ok(fresh)
+    Ok((fresh, held_back))
 }
 
 fn stored_sig(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<[u8; 64]>> {
@@ -350,14 +427,17 @@ pub(crate) struct Writer<'k> {
     key: &'k DeviceKey,
     last: Hlc,
     seq: u64,
+    prev: [u8; 64],
 }
 
 impl<'k> Writer<'k> {
     pub(crate) fn new(db: &Connection, key: &'k DeviceKey) -> Result<Writer<'k>> {
+        let seq = held(db, key.device())?;
         Ok(Writer {
             key,
             last: newest(db)?.map_or(Hlc { ms: 0, count: 0 }, |op| op.hlc),
-            seq: held(db, key.device())?,
+            seq,
+            prev: stored_sig(db, key.device(), seq)?.unwrap_or([0; 64]),
         })
     }
 
@@ -376,7 +456,7 @@ impl<'k> Writer<'k> {
         let body = encode(body);
         let signing: &SigningKey = &self.key.0;
         let sig = signing
-            .sign(&signed_bytes(device, seq, hlc, at_ms, &body))
+            .sign(&signed_bytes(device, &self.prev, seq, hlc, at_ms, &body))
             .to_bytes();
         insert(
             db,
@@ -391,6 +471,7 @@ impl<'k> Writer<'k> {
         )?;
         self.last = hlc;
         self.seq = seq;
+        self.prev = sig;
         Ok(())
     }
 }
@@ -401,6 +482,19 @@ fn encode(body: &Body) -> Vec<u8> {
         Body::FileKept(file) => {
             w.push(12);
             w.extend_from_slice(&file.0);
+            return w;
+        }
+        Body::Moved {
+            file,
+            path,
+            replaces,
+        } => {
+            w.push(2);
+            w.extend_from_slice(&file.0);
+            put_bytes(&mut w, path.as_os_str().as_bytes());
+            if let Some(replaces) = replaces {
+                w.extend_from_slice(&replaces.0);
+            }
             return w;
         }
         Body::Fact(fact) => fact,
@@ -416,9 +510,11 @@ fn encode(body: &Body) -> Vec<u8> {
             put_bytes(&mut w, path.as_os_str().as_bytes());
         }
         Fact::FileMoved { file, path } => {
-            w.push(2);
-            w.extend_from_slice(&file.0);
-            put_bytes(&mut w, path.as_os_str().as_bytes());
+            return encode(&Body::Moved {
+                file: *file,
+                path: path.clone(),
+                replaces: None,
+            });
         }
         Fact::VersionAdded {
             file,
@@ -498,10 +594,19 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             file: FileId(r.array()?),
             path: r.path()?,
         },
-        2 => Fact::FileMoved {
-            file: FileId(r.array()?),
-            path: r.path()?,
-        },
+        2 => {
+            let (file, path) = (FileId(r.array()?), r.path()?);
+            let replaces = match r.0.is_empty() {
+                true => None,
+                false => Some(FileId(r.array()?)),
+            };
+            r.end()?;
+            return Ok(Body::Moved {
+                file,
+                path,
+                replaces,
+            });
+        }
         3 => Fact::VersionAdded {
             file: FileId(r.array()?),
             version: VersionId(r.array()?),

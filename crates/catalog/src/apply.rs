@@ -160,6 +160,18 @@ pub(crate) fn check(db: &Connection, fact: &Fact) -> Result<()> {
     Ok(())
 }
 
+/// How this Device logs `fact`, which `check` accepted.
+pub(crate) fn body(db: &Connection, fact: Fact) -> Result<Body> {
+    Ok(match fact {
+        Fact::FileMoved { file, path } => Body::Moved {
+            replaces: holder(db, bytes(&path))?.filter(|other| *other != file),
+            file,
+            path,
+        },
+        fact => Body::Fact(fact),
+    })
+}
+
 /// Makes the change `body` says, which happened at `at_ms`. Returns
 /// whether anything changed.
 pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
@@ -170,6 +182,17 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
                 "INSERT OR IGNORE INTO files (id, path, added_at_ms) VALUES (?1, NULL, ?2)",
                 params![file.0.as_slice(), at],
             )?;
+            return Ok(n > 0);
+        }
+        Body::Moved {
+            file,
+            path,
+            replaces,
+        } => {
+            let n = match place(db, *file)? {
+                None => 0,
+                Some(at) => put(db, *file, at, bytes(path), *replaces)?,
+            };
             return Ok(n > 0);
         }
         Body::Fact(fact) => fact,
@@ -198,12 +221,13 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
                         params![file.0.as_slice(), path, at],
                     )?
                 }
-                Some(at) => put(db, *file, at, path)?,
+                Some(at) => put(db, *file, at, path, None)?,
             }
         }
+        // Logged as `Body::Moved`, which says what it replaced.
         Fact::FileMoved { file, path } => match place(db, *file)? {
             None => 0,
-            Some(at) => put(db, *file, at, bytes(path))?,
+            Some(at) => put(db, *file, at, bytes(path), None)?,
         },
         Fact::VersionAdded {
             file,
@@ -415,17 +439,30 @@ pub(crate) fn log_existing(db: &Connection, key: &DeviceKey, now: u64) -> Result
     Ok(())
 }
 
-/// Puts a known File at `path`, where `at` is where it is now. A File
-/// already at `path` is no longer at any path. Returns how many Files
-/// changed.
-fn put(db: &Connection, file: FileId, at: Option<Vec<u8>>, path: &[u8]) -> Result<usize> {
+/// Puts a known File at `path`, where `at` is where it is now. The File
+/// at `path` is no longer at any path if it is `replaces`, the one the move
+/// overwrote where it was made; any other got there concurrently and moves
+/// aside, still reachable. Returns how many Files changed.
+fn put(
+    db: &Connection,
+    file: FileId,
+    at: Option<Vec<u8>>,
+    path: &[u8],
+    replaces: Option<FileId>,
+) -> Result<usize> {
     if at.as_deref() == Some(path) {
         return Ok(0);
     }
-    db.execute(
-        "UPDATE files SET path = NULL WHERE path = ?2 AND id != ?1",
-        params![file.0.as_slice(), path],
-    )?;
+    if let Some(other) = holder(db, path)?.filter(|other| *other != file) {
+        let to = match replaces == Some(other) {
+            true => None,
+            false => Some(aside(db, path)?),
+        };
+        db.execute(
+            "UPDATE files SET path = ?2 WHERE id = ?1",
+            params![other.0.as_slice(), to],
+        )?;
+    }
     Ok(db.execute(
         "UPDATE files SET path = ?2 WHERE id = ?1",
         params![file.0.as_slice(), path],
@@ -437,11 +474,13 @@ fn put(db: &Connection, file: FileId, at: Option<Vec<u8>>, path: &[u8]) -> Resul
 fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
     let slash = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
     let (dir, name) = path.split_at(slash);
+    // After the first dot, so `a.tar.gz` gives `a (conflict).tar.gz`; a
+    // leading dot, as in `.profile`, starts no extension.
     let dot = name
         .iter()
-        .rposition(|&b| b == b'.')
-        .filter(|&i| i > 0)
-        .unwrap_or(name.len());
+        .skip(1)
+        .position(|&b| b == b'.')
+        .map_or(name.len(), |i| i + 1);
     let (stem, ext) = name.split_at(dot);
     for n in 1u64.. {
         let label = match n {
