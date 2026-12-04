@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, RpcError, Status, socket_path};
+use fridrive_protocol::{Client, ClientError, Health, RpcError, Status, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -62,6 +62,19 @@ impl RunningAgent {
                 status.files,
                 status.versions
             );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Waits until `status` satisfies `ok`, and fails if it does not.
+    async fn wait_until(&self, ok: impl Fn(&Status) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.status().await;
+            if ok(&status) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never got there: {status:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -309,6 +322,57 @@ async fn watching_resumes_after_a_restart_without_rereading_unchanged_files() {
     // And it is still watching.
     std::fs::write(folder.join("c.txt"), "c.txt, edited").unwrap();
     agent.wait_for(4, 6).await;
+}
+
+#[tokio::test]
+async fn a_file_moved_onto_a_deleted_files_path_keeps_its_identity() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("report.pdf"), "the report").unwrap();
+    std::fs::write(folder.join("draft.pdf"), "the draft").unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    std::fs::remove_file(folder.join("report.pdf")).unwrap();
+    std::fs::write(folder.join("one.txt"), "settles the deletion").unwrap();
+    agent.wait_for(3, 3).await;
+
+    std::fs::rename(folder.join("draft.pdf"), folder.join("report.pdf")).unwrap();
+    std::fs::write(folder.join("two.txt"), "settles the move").unwrap();
+    // The draft moved; the deleted report gets no Version of the draft.
+    agent.wait_for(4, 4).await;
+}
+
+#[tokio::test]
+async fn a_new_file_at_a_moved_files_old_path_does_not_take_its_place() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "the original").unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    // In one burst, and the new name sorts after the old one.
+    std::fs::rename(folder.join("a.txt"), folder.join("z.txt")).unwrap();
+    std::fs::write(folder.join("a.txt"), "someone new").unwrap();
+    // The original moved without a new Version; a.txt is a new File.
+    agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn a_missing_folder_is_reported_and_watched_again_when_it_returns() {
+    let (_root, home, folder) = dirs();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    std::fs::remove_dir(&folder).unwrap();
+    agent
+        .wait_until(|s| s.health == Health::Incomplete && s.problems[0].contains("missing"))
+        .await;
+
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("back.txt"), "back").unwrap();
+    agent.wait_for(1, 1).await;
+    agent.wait_until(|s| s.health == Health::Ok).await;
+    std::fs::write(folder.join("back.txt"), "back, and watched").unwrap();
+    agent.wait_for(1, 2).await;
 }
 
 #[tokio::test]

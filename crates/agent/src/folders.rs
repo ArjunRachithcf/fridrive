@@ -15,11 +15,13 @@
 //!
 //! # Identity
 //!
-//! A path the Catalog already gives to a File stays that File's: whatever
-//! is saved there, even a temporary file renamed over it, is its next
-//! Version. Otherwise a File follows its inode: a file at a new path with
-//! the inode of a File whose old path is gone is that File, moved (and, if
-//! it was also edited, given a new Version). After the Agent was stopped,
+//! A path the Catalog gives to a File stays that File's while it is there:
+//! whatever is saved there, even a temporary file renamed over it, is its
+//! next Version. Otherwise a File follows its inode: a file at a new path
+//! (or at one whose File was seen deleted) with the inode of a File whose
+//! old path is gone is that File, moved (and, if it was also edited, given a
+//! new Version). Within one burst of changes, moved Files claim their new
+//! paths before anything else is looked at. After the Agent was stopped,
 //! when an inode may have been reused, a move also needs the size and
 //! modified time it had.
 //!
@@ -81,6 +83,8 @@ fn excluded_file(name: &OsStr) -> bool {
 const QUIET: Duration = Duration::from_millis(300);
 /// Changes that never stop are recorded at least this often.
 const MOST_DELAY: Duration = Duration::from_secs(3);
+/// How often an added folder that is missing is looked for.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// inotify watches one folder at a time, so on Linux each folder is watched
 /// on its own and excluded folders are never watched. FSEvents watches a
@@ -92,6 +96,7 @@ const FOLDER_BY_FOLDER: bool = cfg!(target_os = "linux");
 pub struct Folders {
     tx: Sender<Msg>,
     problems: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    thread: Arc<std::thread::JoinHandle<()>>,
 }
 
 enum Msg {
@@ -142,14 +147,19 @@ impl Folders {
             folders: Vec::new(),
             watched: BTreeSet::new(),
             problems: problems.clone(),
+            missing: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("folders".into())
             .spawn(move || source.run(rx))
             .map_err(|e| format!("cannot start watching folders: {e}"))?;
-        Ok(Folders { tx, problems })
+        Ok(Folders {
+            tx,
+            problems,
+            thread: Arc::new(thread),
+        })
     }
 
     /// Watches `folder` (absolute, resolved, a directory) and returns once
@@ -163,9 +173,13 @@ impl Folders {
         answer.await.map_err(|_| stopped())?
     }
 
-    /// The folders that are not being watched, and why.
+    /// What is not being watched or recorded, and why.
     pub fn problems(&self) -> Vec<String> {
-        lock(&self.problems).values().cloned().collect()
+        let mut problems: Vec<String> = lock(&self.problems).values().cloned().collect();
+        if self.thread.is_finished() {
+            problems.insert(0, "the folder watcher has stopped".into());
+        }
+        problems
     }
 }
 
@@ -232,6 +246,8 @@ struct Seen {
     size: u64,
     modified_ms: u64,
     changed_ns: i64,
+    /// False once its path was seen gone and no look found it elsewhere.
+    present: bool,
 }
 
 impl Seen {
@@ -245,6 +261,7 @@ impl Seen {
             size: r.get::<_, i64>(2)? as u64,
             modified_ms: r.get::<_, i64>(3)? as u64,
             changed_ns: r.get(4)?,
+            present: r.get(5)?,
         })
     }
 
@@ -253,7 +270,7 @@ impl Seen {
     }
 }
 
-const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns";
+const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL";
 
 struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
@@ -266,6 +283,8 @@ struct Source {
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
     watched: BTreeSet<PathBuf>,
     problems: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    /// Added folders that are gone.
+    missing: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -285,10 +304,12 @@ impl Source {
         let mut changed = BTreeSet::new();
         let mut since = Instant::now();
         loop {
-            let msg = if changed.is_empty() {
-                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
+            let msg = if !changed.is_empty() {
                 rx.recv_timeout(QUIET)
+            } else if !self.missing.is_empty() {
+                rx.recv_timeout(RETRY)
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             match msg {
                 Ok(Msg::Changed(paths)) => {
@@ -309,6 +330,11 @@ impl Source {
                 Ok(Msg::Add(folder, reply)) => {
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.add(folder));
+                }
+                Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
+                    for folder in self.missing.clone() {
+                        self.look_at_folder(&folder);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => self.look_at_changes(&mut changed),
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -334,7 +360,7 @@ impl Source {
         match below.next() {
             None => Ok(()),
             Some((_, first)) => Err(format!(
-                "its Files are recorded, but {} folder(s) in it cannot be watched: {first}",
+                "its Files are recorded, except for {} problem(s): {first}",
                 1 + below.count()
             )),
         }
@@ -356,12 +382,10 @@ impl Source {
     /// Looks at a whole watched folder, which may have changed unwatched.
     fn look_at_folder(&mut self, folder: &Path) {
         if !folder.is_dir() {
-            lock(&self.problems).insert(
-                folder.to_owned(),
-                format!("{} is missing", folder.display()),
-            );
+            self.missing(folder);
             return;
         }
+        self.missing.remove(folder);
         lock(&self.problems).remove(folder);
         if !FOLDER_BY_FOLDER && !self.watched.contains(folder) {
             self.watch(folder, RecursiveMode::Recursive);
@@ -377,8 +401,19 @@ impl Source {
             .partition(|p| std::fs::symlink_metadata(p).is_ok());
         for path in &gone {
             self.unwatch_below(path);
+            for folder in self.folders.clone() {
+                if folder.starts_with(path) {
+                    self.missing(&folder);
+                }
+            }
         }
-        for path in &here {
+        // Files that moved claim their new paths first, so a new file
+        // saved at a moved File's old path cannot take its inode's place,
+        // whichever name sorts first.
+        let (movers, rest): (Vec<_>, Vec<_>) = here
+            .into_iter()
+            .partition(|p| self.carries_a_known_inode(p));
+        for path in movers.iter().chain(&rest) {
             self.look(path);
         }
         // Done last, so a File moved away has already claimed its inode.
@@ -387,6 +422,40 @@ impl Source {
                 eprintln!("fridrive-agent: {e}");
             }
         }
+    }
+
+    /// Notes that an added folder is gone; it is looked for again every
+    /// `RETRY`, since nothing watches the folder it was in.
+    fn missing(&mut self, folder: &Path) {
+        self.missing.insert(folder.to_owned());
+        lock(&self.problems).insert(
+            folder.to_owned(),
+            format!("{} is missing", folder.display()),
+        );
+    }
+
+    /// Whether `path` is a file whose inode a File was last seen with at
+    /// another path.
+    fn carries_a_known_inode(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.is_file()
+            && self
+                .index
+                .query_row(
+                    "SELECT path IS NOT ?3 FROM seen WHERE dev = ?1 AND ino = ?2",
+                    params![
+                        meta.dev() as i64,
+                        meta.ino() as i64,
+                        path.as_os_str().as_bytes()
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false)
     }
 
     /// Whether `path` is outside every watched folder, inside FriDrive's
@@ -429,10 +498,17 @@ impl Source {
         }
         if meta.is_dir() {
             self.walk(path);
-        } else if meta.is_file()
-            && let Err(e) = self.record_file(path, Stat::of(&meta))
-        {
-            eprintln!("fridrive-agent: cannot record {}: {e}", path.display());
+        } else if meta.is_file() {
+            match self.record_file(path, Stat::of(&meta)) {
+                Ok(()) => {
+                    lock(&self.problems).remove(path);
+                }
+                Err(e) => {
+                    let why = format!("cannot record {}: {e}", path.display());
+                    eprintln!("fridrive-agent: {why}");
+                    lock(&self.problems).insert(path.to_owned(), why);
+                }
+            }
         }
     }
 
@@ -488,20 +564,26 @@ impl Source {
             .catalog
             .read(FileAt(path.to_owned()))
             .map_err(|e| e.to_string())?;
-        // A path that holds a File keeps it; only a free path can be a
-        // File's new place.
-        let (file, moved) = match held {
-            Some(file) => (Some(file), false),
-            None => match self.moved_here(path, stat)? {
-                Some(file) => {
-                    facts.push(Fact::FileMoved {
-                        file,
-                        path: path.to_owned(),
-                    });
-                    (Some(file), true)
-                }
-                None => (None, false),
-            },
+        // A path keeps the File it holds while that File is there; only a
+        // free path, or one whose File was seen gone, can be a File's new
+        // place. A file renamed over a path never reports that path gone.
+        let held_here = match held {
+            Some(file) => self.seen(file)?.is_none_or(|seen| seen.present),
+            None => false,
+        };
+        let moved_file = match held_here {
+            true => None,
+            false => self.moved_here(path, stat)?,
+        };
+        let (file, moved) = match moved_file {
+            Some(file) => {
+                facts.push(Fact::FileMoved {
+                    file,
+                    path: path.to_owned(),
+                });
+                (Some(file), true)
+            }
+            None => (held, false),
         };
 
         let seen = match file {
