@@ -24,7 +24,7 @@ commands:
                  it has now stays in history. A File in the Trash is put
                  back first.
 
-times are local, as `fri versions` shows them (2026-12-04 14:30:05), or
+times are local, as `fri versions` shows them (2026-12-04 14:30:05.123), or
 shorter (2026-12-04 14:30, 2026-12-04), or RFC 3339 (2026-12-04T13:30:05Z);
 a time covers all of its last unit, so 14:30 means up to 14:30:59.";
 
@@ -217,7 +217,7 @@ fn shown_time(ms: u64) -> String {
     match Timestamp::from_millisecond(ms as i64) {
         Ok(t) => t
             .to_zoned(TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M:%S")
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
             .to_string(),
         Err(_) => format!("{ms} ms after 1970"),
     }

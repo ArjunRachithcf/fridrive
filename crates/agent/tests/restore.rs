@@ -252,3 +252,57 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
     assert_eq!(e.code, RpcError::NOT_FOUND);
     assert!(e.message.contains("no File at"), "{}", e.message);
 }
+
+#[tokio::test]
+async fn restoring_into_a_missing_watched_folder_is_refused_and_trashes_nothing() {
+    let (root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    std::fs::write(folder.join("b.txt"), "b").unwrap();
+    let agent = watching(&home, &folder).await;
+    let a_ms = agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms;
+
+    // As if its disk were unplugged.
+    let away = root.path().join("unplugged");
+    std::fs::rename(&folder, &away).unwrap();
+    agent
+        .wait_for(&folder.join("a.txt"), |_| !folder.exists())
+        .await;
+    let refused = agent
+        .client()
+        .await
+        .restore(&folder.join("a.txt"), a_ms)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.code, RpcError::BUSY);
+    assert!(e.message.contains("is missing"), "{}", e.message);
+    assert!(!folder.exists(), "the watched folder was recreated");
+
+    std::fs::rename(&away, &folder).unwrap();
+    std::fs::write(folder.join("c.txt"), "settles the return").unwrap();
+    agent
+        .wait_for(&folder.join("c.txt"), |v| v.versions.len() == 1)
+        .await;
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(agent.versions(&folder.join(name)).await.trashed_ms, None);
+    }
+}
+
+#[tokio::test]
+async fn restoring_a_path_that_is_now_a_folder_is_refused() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("notes");
+    std::fs::write(&file, "notes").unwrap();
+    let agent = watching(&home, &folder).await;
+    let first_ms = agent.versions(&file).await.versions[0].recorded_ms;
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let refused = agent.client().await.restore(&file, first_ms).await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert!(e.message.contains("no longer a file"), "{}", e.message);
+    assert!(file.is_dir());
+}

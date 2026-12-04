@@ -68,7 +68,7 @@ fn listed_times(home: &Path, file: &Path) -> Vec<String> {
     ok(fri(home, &["versions", file.to_str().unwrap()]))
         .lines()
         .skip(1)
-        .map(|line| line.trim_start()[..19].to_string())
+        .map(|line| line.trim_start()[..23].to_string())
         .collect()
 }
 
@@ -93,8 +93,6 @@ fn restore_at_a_listed_time_brings_that_version_back() {
     std::fs::write(&file, "Dear landlord,").unwrap();
     let _agent = watching(&home, &folder);
 
-    // Listed to the second: the next edit is a second later.
-    std::thread::sleep(Duration::from_millis(1_100));
     std::fs::write(&file, "Dear landlord, about the heating").unwrap();
     let times = wait_for_versions(&home, &file, 2);
 

@@ -225,7 +225,8 @@ impl RpcError {
     pub const NO_LIBRARY: i64 = -32002;
     /// No File at the path asked for, or no Version of it at the time asked for.
     pub const NOT_FOUND: i64 = -32003;
-    /// The File is being written right now; try again once it stops.
+    /// Not possible right now: the File is being written, or its watched
+    /// folder is missing; try again later.
     pub const BUSY: i64 = -32004;
 }
 
