@@ -40,23 +40,24 @@
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
 //! it goes to the Trash. Anything saved at its path again puts it back.
 //!
-//! A disk that is not connected is missing, not deleted, so nothing on it
-//! goes to the Trash. A device number is not a stable identity (it can
-//! change across reboots and with plug order), so it is only a shortcut:
+//! A disk that is not connected is missing, not deleted, and when unsure,
+//! nothing goes to the Trash. Disks are told apart by their volume id (see
+//! `volume_of`), never by device numbers, which change across reboots and
+//! with plug order:
 //!
-//! - A watched folder is there when it is a folder on the device it was
-//!   last seen on, or, if that changed, when it still holds one of the
-//!   Files known in it (by inode, or by size and modified time) or none
-//!   are known; the new device is then kept. Otherwise, such as an empty
-//!   mountpoint, it is missing.
-//! - A File that was on another device than its watched folder (a disk
-//!   mounted inside it) is missing, not deleted, while the nearest folder
-//!   still there is on the watched folder's device.
+//! - A gone File goes to the Trash only if it was seen on a known volume
+//!   and the nearest folder still there is on that same volume. An empty
+//!   mountpoint, another disk mounted in its place, or a volume without a
+//!   known id (FAT and exFAT on Linux) never trashes anything.
+//! - A watched folder is missing when it is gone, or when a known volume
+//!   id was kept for it and it is now on another volume; `fri add` again
+//!   accepts the volume it is on now.
 //!
 //! `restore` writes an earlier Version back to the File's path. It never
 //! loses anything: what is there is recorded first, the restored contents
 //! become the newest Version, and nothing saved meanwhile is replaced. It
-//! never writes onto a disk the File was not on. The restored file is the
+//! never writes onto another volume than the one the File was seen on, when
+//! that volume's id is known. The restored file is the
 //! Agent's: it keeps the permissions of the file it replaces, but not its
 //! owner, extended attributes or ACLs. A temporary file a restore leaves
 //! behind when the Agent stops is removed by the next look at its folder.
@@ -244,7 +245,7 @@ impl Folders {
             index,
             watcher,
             folders: Vec::new(),
-            folder_devs: HashMap::new(),
+            folder_volumes: HashMap::new(),
             watched: BTreeSet::new(),
             problems: problems.clone(),
             missing: BTreeSet::new(),
@@ -309,11 +310,11 @@ fn open_index(path: &Path) -> Result<Connection, String> {
     let index = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     index
         .execute_batch(
-            "-- dev: the device the folder was on when it was added.
-             CREATE TABLE IF NOT EXISTS folders (path BLOB PRIMARY KEY, dev INTEGER);
+            "-- volume: the id of the volume the folder was on when added.
+             CREATE TABLE IF NOT EXISTS folders (path BLOB PRIMARY KEY, volume BLOB);
              -- What each File looked like on disk when last looked at.
-             -- dev and ino are cleared once its path is seen gone. nested:
-             -- whether it was on another device than its watched folder.
+             -- dev and ino are cleared once its path is seen gone; volume,
+             -- the id of the volume it was on (NULL when unknown), is kept.
              CREATE TABLE IF NOT EXISTS seen (
                  file        BLOB PRIMARY KEY,
                  path        BLOB UNIQUE,
@@ -322,17 +323,18 @@ fn open_index(path: &Path) -> Result<Connection, String> {
                  size        INTEGER NOT NULL,
                  modified_ms INTEGER NOT NULL,
                  changed_ns  INTEGER NOT NULL,
-                 nested      INTEGER,
+                 volume      BLOB,
                  UNIQUE (dev, ino)
              );",
         )
-        .and_then(|()| add_column(&index, "folders", "dev"))
-        .and_then(|()| add_column(&index, "seen", "nested"))
+        .and_then(|()| add_column(&index, "folders", "volume"))
+        .and_then(|()| add_column(&index, "seen", "volume"))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(index)
 }
 
-/// Adds an INTEGER column to a table made before it existed.
+/// Adds a BLOB column to a table made before it existed. Rows from
+/// before it hold NULL: unknown.
 fn add_column(index: &Connection, table: &str, column: &str) -> rusqlite::Result<()> {
     let has: bool = index.query_row(
         &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -340,16 +342,94 @@ fn add_column(index: &Connection, table: &str, column: &str) -> rusqlite::Result
         |r| r.get(0),
     )?;
     if !has {
-        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER"))?;
+        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} BLOB"))?;
     }
     Ok(())
 }
 
-/// The device of the nearest of `path` and the folders above it that is
-/// there.
-fn device_of_nearest(path: &Path) -> Option<u64> {
+/// The id of the volume (mounted file system) `path` is on, if it has a
+/// stable one: on Linux the file system id, which ext4, btrfs, xfs and
+/// tmpfs derive from the volume's UUID (unknown when it is zero or made
+/// from the device number, as on FAT, exFAT and some network file systems);
+/// on macOS the volume UUID.
+#[cfg(target_os = "linux")]
+fn volume_of(path: &Path) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs is plain data; zero is a valid value of it.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid NUL-terminated path and a buffer of the right type.
+    if unsafe { libc::statfs(c.as_ptr(), &mut fs) } != 0 {
+        return None;
+    }
+    // SAFETY: fsid_t is two C ints; its fields are private in libc.
+    let [low, high]: [u32; 2] = unsafe { std::mem::transmute(fs.f_fsid) };
+    let id = u64::from(low) | (u64::from(high) << 32);
+    let dev = std::fs::metadata(path).ok()?.dev();
+    if id == 0 || id == dev {
+        return None;
+    }
+    let mut volume = id.to_le_bytes().to_vec();
+    volume.extend_from_slice(&(fs.f_type as i64).to_le_bytes());
+    Some(volume)
+}
+
+#[cfg(target_os = "macos")]
+fn volume_of(path: &Path) -> Option<Vec<u8>> {
+    use std::ffi::{CStr, CString};
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs is plain data; zero is a valid value of it.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid NUL-terminated path and a buffer of the right type.
+    if unsafe { libc::statfs(c.as_ptr(), &mut fs) } != 0 {
+        return None;
+    }
+    // Volume attributes are read at the volume's root.
+    // SAFETY: statfs fills f_mntonname with a NUL-terminated path.
+    let root = unsafe { CStr::from_ptr(fs.f_mntonname.as_ptr()) };
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    #[repr(C, packed(4))]
+    struct Answer {
+        length: u32,
+        uuid: [u8; 16],
+    }
+    let mut answer = Answer {
+        length: 0,
+        uuid: [0; 16],
+    };
+    // SAFETY: valid path, attribute list and buffer, with its true size.
+    let done = unsafe {
+        libc::getattrlist(
+            root.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut answer).cast(),
+            std::mem::size_of::<Answer>(),
+            0,
+        )
+    };
+    let uuid = answer.uuid;
+    (done == 0 && uuid != [0; 16]).then(|| uuid.to_vec())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn volume_of(_path: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+/// The volume id of the nearest of `path` and the folders above it that
+/// is there.
+fn volume_of_nearest(path: &Path) -> Option<Vec<u8>> {
     path.ancestors()
-        .find_map(|p| std::fs::metadata(p).ok().map(|m| m.dev()))
+        .find(|p| std::fs::metadata(p).is_ok())
+        .and_then(volume_of)
 }
 
 /// Whether `path` is a temporary file a restore left behind.
@@ -360,6 +440,9 @@ fn restore_leftover(path: &Path) -> bool {
 }
 
 const RESTORE_SUFFIX: &str = ".fridrive-restore.tmp";
+
+/// A volume id; see `volume_of`.
+type Volume = Vec<u8>;
 
 /// What the file system says about a file, enough to tell whether it
 /// changed or moved without reading it.
@@ -449,8 +532,8 @@ struct Seen {
     changed_ns: i64,
     /// False once its path was seen gone and no look found it elsewhere.
     present: bool,
-    /// Whether it was on another device than its watched folder.
-    nested: bool,
+    /// The id of the volume it was last seen on, if known.
+    volume: Option<Vec<u8>>,
 }
 
 impl Seen {
@@ -465,7 +548,7 @@ impl Seen {
             modified_ms: r.get::<_, i64>(3)? as u64,
             changed_ns: r.get(4)?,
             present: r.get(5)?,
-            nested: r.get::<_, Option<bool>>(6)?.unwrap_or(false),
+            volume: r.get(6)?,
         })
     }
 
@@ -474,7 +557,7 @@ impl Seen {
     }
 }
 
-const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, nested";
+const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume";
 
 struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
@@ -484,8 +567,8 @@ struct Source {
     index: Connection,
     watcher: RecommendedWatcher,
     folders: Vec<PathBuf>,
-    /// The device each watched folder was last seen on, if known.
-    folder_devs: HashMap<PathBuf, u64>,
+    /// The volume id kept for each watched folder, where one is known.
+    folder_volumes: HashMap<PathBuf, Vec<u8>>,
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
     watched: BTreeSet<PathBuf>,
     problems: Problems,
@@ -512,9 +595,9 @@ impl Source {
     fn run(mut self, rx: Receiver<Msg>) {
         match self.saved_folders() {
             Ok(folders) => {
-                for (folder, dev) in folders {
-                    if let Some(dev) = dev {
-                        self.folder_devs.insert(folder.clone(), dev);
+                for (folder, volume) in folders {
+                    if let Some(volume) = volume {
+                        self.folder_volumes.insert(folder.clone(), volume);
                     }
                     self.folders.push(folder);
                 }
@@ -601,13 +684,20 @@ impl Source {
     }
 
     fn add(&mut self, folder: PathBuf) -> Result<(), String> {
+        // Adding a folder again accepts the volume it is on now.
+        let volume = volume_of(&folder);
+        self.index
+            .execute(
+                "INSERT INTO folders (path, volume) VALUES (?1, ?2)
+                 ON CONFLICT (path) DO UPDATE SET volume = excluded.volume",
+                params![folder.as_os_str().as_bytes(), volume],
+            )
+            .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
+        match volume {
+            Some(volume) => self.folder_volumes.insert(folder.clone(), volume),
+            None => self.folder_volumes.remove(&folder),
+        };
         if !self.folders.contains(&folder) {
-            self.index
-                .execute(
-                    "INSERT OR IGNORE INTO folders (path) VALUES (?1)",
-                    [folder.as_os_str().as_bytes()],
-                )
-                .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
             self.folders.push(folder.clone());
         }
         self.look_at_folders(vec![folder.clone()]);
@@ -639,81 +729,28 @@ impl Source {
         }
     }
 
-    fn saved_folders(&self) -> Result<Vec<(PathBuf, Option<u64>)>, String> {
+    fn saved_folders(&self) -> Result<Vec<(PathBuf, Option<Volume>)>, String> {
         let mut stmt = self
             .index
-            .prepare("SELECT path, dev FROM folders ORDER BY path")
+            .prepare("SELECT path, volume FROM folders ORDER BY path")
             .map_err(|e| e.to_string())?;
         stmt.query_map([], |r| {
             Ok((
                 PathBuf::from(OsStr::from_bytes(&r.get::<_, Vec<u8>>(0)?)),
-                r.get::<_, Option<i64>>(1)?.map(|d| d as u64),
+                r.get(1)?,
             ))
         })
         .and_then(|rows| rows.collect())
         .map_err(|e| format!("cannot read the watched folders: {e}"))
     }
 
-    /// Keeps the device a watched folder, found there, is on now.
-    fn remember_device(&mut self, folder: &Path) -> Result<(), String> {
-        let dev = std::fs::metadata(folder)
-            .map_err(|e| format!("cannot open {}: {e}", folder.display()))?
-            .dev();
-        if self.folder_devs.get(folder) == Some(&dev) {
-            return Ok(());
-        }
-        self.index
-            .execute(
-                "UPDATE folders SET dev = ?2 WHERE path = ?1",
-                params![folder.as_os_str().as_bytes(), dev as i64],
-            )
-            .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
-        self.folder_devs.insert(folder.to_owned(), dev);
-        Ok(())
-    }
-
     /// Whether a watched folder is there; see the module docs.
     fn present(&self, folder: &Path) -> bool {
-        match std::fs::metadata(folder) {
-            Ok(meta) if meta.is_dir() => {
-                self.folder_devs.get(folder) == Some(&meta.dev()) || self.holds_known_files(folder)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether `folder` holds one of the Files known in it, or none are
-    /// known. Up to `SAMPLE` of them are looked at.
-    fn holds_known_files(&self, folder: &Path) -> bool {
-        const SAMPLE: i64 = 100;
-        let mut prefix = folder.as_os_str().as_bytes().to_vec();
-        prefix.push(b'/');
-        type Known = (Vec<u8>, Option<i64>, i64, i64); // path, inode, size, modified
-        let rows: rusqlite::Result<Vec<Known>> = self
-            .index
-            .prepare(
-                "SELECT path, ino, size, modified_ms FROM seen
-                 WHERE substr(path, 1, ?1) = ?2 AND NOT coalesce(nested, 0)
-                 ORDER BY random() LIMIT ?3",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map(params![prefix.len() as i64, prefix, SAMPLE], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect()
-            });
-        let Ok(rows) = rows else {
-            return false; // unsure: missing, never trashed
-        };
-        rows.is_empty()
-            || rows.into_iter().any(|(path, ino, size, modified_ms)| {
-                std::fs::symlink_metadata(OsStr::from_bytes(&path)).is_ok_and(|m| {
-                    let stat = Stat::of(&m);
-                    m.is_file()
-                        && (ino == Some(stat.ino as i64)
-                            || (size, modified_ms) == (stat.size as i64, stat.modified_ms as i64))
-                })
-            })
+        folder.is_dir()
+            && self
+                .folder_volumes
+                .get(folder)
+                .is_none_or(|kept| volume_of(folder).as_ref() == Some(kept))
     }
 
     /// Looks at whole watched folders, which may have changed unwatched.
@@ -725,9 +762,6 @@ impl Source {
             if !self.present(&folder) {
                 self.missing(&folder);
                 continue;
-            }
-            if let Err(e) = self.remember_device(&folder) {
-                eprintln!("fridrive-agent: {e}");
             }
             self.missing.remove(&folder);
             lock(&self.problems).remove(&(folder.clone(), Problem::Missing));
@@ -793,7 +827,11 @@ impl Source {
         self.missing.insert(folder.to_owned());
         lock(&self.problems).insert(
             (folder.to_owned(), Problem::Missing),
-            format!("{} is missing", folder.display()),
+            format!(
+                "{0} is missing, or another disk is there; if it is the right one, \
+                 run `fri add {0}` again",
+                folder.display()
+            ),
         );
     }
 
@@ -1199,7 +1237,7 @@ impl Source {
 
     /// Notes that `file` is at `path` and looks like `stat`.
     fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
-        let nested = self.root_dev(path).is_some_and(|root| root != stat.dev);
+        let volume = volume_of(path);
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
         let (dev, ino) = (stat.dev as i64, stat.ino as i64);
         let tx = self.index.transaction().map_err(|e| e.to_string())?;
@@ -1217,12 +1255,12 @@ impl Source {
         .and_then(|_| {
             tx.execute(
                 "INSERT INTO seen
-                     (file, path, dev, ino, size, modified_ms, changed_ns, nested)
+                     (file, path, dev, ino, size, modified_ms, changed_ns, volume)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (file) DO UPDATE
                  SET path = excluded.path, dev = excluded.dev, ino = excluded.ino,
                      size = excluded.size, modified_ms = excluded.modified_ms,
-                     changed_ns = excluded.changed_ns, nested = excluded.nested",
+                     changed_ns = excluded.changed_ns, volume = excluded.volume",
                 params![
                     file,
                     path,
@@ -1231,7 +1269,7 @@ impl Source {
                     stat.size as i64,
                     stat.modified_ms as i64,
                     stat.changed_ns,
-                    nested
+                    volume
                 ],
             )
         })
@@ -1291,11 +1329,12 @@ impl Source {
     }
 
     /// Files last seen at or below `path` whose path is now gone go to the
-    /// Trash, unless they are missing rather than deleted (see the module
-    /// docs): a watched folder at, above or below `path` is missing, or the
-    /// nearest folder still there is on another device than the File was.
-    /// A path that cannot be looked at (in a folder without permission) is
-    /// not taken for gone. Files already in the Trash stay there unchanged.
+    /// Trash, unless they may be missing rather than deleted (see the module
+    /// docs): a watched folder at, above or below `path` is missing, the
+    /// File's volume is unknown, or the nearest folder still there is on
+    /// another volume. A path that cannot be looked at (in a folder without
+    /// permission) is not taken for gone. Files already in the Trash stay
+    /// there unchanged.
     fn trash_gone_below(&self, path: &Path) -> Result<(), String> {
         if self
             .folders
@@ -1311,27 +1350,36 @@ impl Source {
         let mut stmt = self
             .index
             .prepare(
-                "SELECT file, path, coalesce(nested, 0) FROM seen
+                "SELECT file, path, volume FROM seen
                  WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
             )
             .map_err(fail)?;
-        let rows: Vec<(Vec<u8>, Vec<u8>, bool)> = stmt
+        let rows: Vec<(Vec<u8>, Vec<u8>, Option<Volume>)> = stmt
             .query_map(params![exact, prefix.len() as i64, prefix], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .and_then(|rows| rows.collect())
             .map_err(fail)?;
         let mut names = Names::default();
+        let mut volumes: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
         let facts = rows
             .into_iter()
-            .filter(|(_, path, nested)| {
+            .filter(|(_, path, volume)| {
                 let path = Path::new(OsStr::from_bytes(path));
                 let gone = match std::fs::symlink_metadata(path) {
                     // On a case-insensitive volume, another spelling.
                     Ok(_) => !names.has(path),
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 };
-                gone && !(*nested && self.nested_disk_missing(path))
+                let Some(volume) = volume else {
+                    return false; // unsure
+                };
+                let dir = path.parent().unwrap_or(path).to_owned();
+                gone && volumes
+                    .entry(dir)
+                    .or_insert_with_key(|dir| volume_of_nearest(dir))
+                    .as_ref()
+                    == Some(volume)
             })
             .map(|(file, _, _)| Fact::FileTrashed {
                 file: FileId(file.try_into().unwrap_or([0; 16])),
@@ -1356,8 +1404,10 @@ impl Source {
             .ok_or_else(|| {
                 RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
             })?;
-        let disk_missing =
-            self.seen(file)?.is_some_and(|seen| seen.nested) && self.nested_disk_missing(&path);
+        let disk_missing = self
+            .seen(file)?
+            .and_then(|seen| seen.volume)
+            .is_some_and(|volume| volume_of_nearest(&path) != Some(volume));
         if disk_missing {
             return Err(RestoreError::Busy(format!(
                 "the disk {} was on is not connected; connect it and try again",
@@ -1467,23 +1517,6 @@ impl Source {
         Ok(root)
     }
 
-    /// The device of the watched folder `path` is in, now.
-    fn root_dev(&self, path: &Path) -> Option<u64> {
-        let root = self
-            .folders
-            .iter()
-            .filter(|f| path.starts_with(f))
-            .max_by_key(|f| f.as_os_str().len())?;
-        std::fs::metadata(root).ok().map(|m| m.dev())
-    }
-
-    /// For a File that was on another device than its watched folder:
-    /// whether that disk is not connected, the nearest folder still there
-    /// being on the watched folder's device.
-    fn nested_disk_missing(&self, path: &Path) -> bool {
-        device_of_nearest(path) == self.root_dev(path)
-    }
-
     /// Writes a Version's contents to `path` through a temporary file moved
     /// into place, keeping the permissions of the file it replaces. Only if
     /// `path` still looks like `expected` (`None`: nothing there) when the
@@ -1566,46 +1599,40 @@ impl Source {
 
 /// Moves `from` to `to`, failing with `AlreadyExists` if anything is at `to`:
 /// an atomic rename that refuses to replace where the system has one,
-/// otherwise a hard link (which also refuses), otherwise (FAT, exFAT) a
-/// copy into a file created only if none is there; then removes `from`.
+/// otherwise a hard link (which also refuses). Where neither exists (FAT,
+/// exFAT on macOS) an empty file claims `to` (created only if nothing is
+/// there) and `from` is renamed over it, if the claim is still the one
+/// made: the contents appear whole, never half-copied.
 fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    let unsupported = |e: &std::io::Error| {
+    let unsupported = |e: &std::io::Error, also: &[i32]| {
         e.kind() == std::io::ErrorKind::Unsupported
             || e.raw_os_error().is_some_and(|code| {
-                [
-                    libc::EINVAL,
-                    libc::ENOSYS,
-                    libc::ENOTSUP,
-                    libc::EOPNOTSUPP,
-                    libc::EPERM,
-                ]
-                .contains(&code)
+                [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+                    || also.contains(&code)
             })
     };
     match rename_exclusive(from, to) {
-        Err(e) if unsupported(&e) => {}
+        Err(e) if unsupported(&e, &[]) => {}
         done => return done,
     }
+    // Linux refuses hard links on FAT with EPERM.
     match std::fs::hard_link(from, to) {
         Ok(()) => return std::fs::remove_file(from),
-        Err(e) if unsupported(&e) => {}
+        Err(e) if unsupported(&e, &[libc::EPERM]) => {}
         Err(e) => return Err(e),
     }
-    let mut out = std::fs::File::options()
+    let claim = std::fs::File::options()
         .write(true)
         .create_new(true)
         .open(to)?;
-    let copied = std::fs::File::open(from)
-        .and_then(|mut source| {
-            out.set_permissions(source.metadata()?.permissions())?;
-            std::io::copy(&mut source, &mut out)
-        })
-        .and_then(|_| out.sync_all());
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(to);
-        return Err(e);
+    let claimed = claim.metadata()?;
+    drop(claim);
+    let still = std::fs::symlink_metadata(to)
+        .is_ok_and(|m| (m.dev(), m.ino(), m.len()) == (claimed.dev(), claimed.ino(), 0));
+    if !still {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
     }
-    std::fs::remove_file(from)
+    std::fs::rename(from, to)
 }
 
 #[cfg(target_os = "linux")]
