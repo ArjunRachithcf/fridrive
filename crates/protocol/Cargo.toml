@@ -1,0 +1,8 @@
+[package]
+name = "fridrive-protocol"
+description = "The JSON-RPC protocol spoken between the FriDrive Agent and its clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

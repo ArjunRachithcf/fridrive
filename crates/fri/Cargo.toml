@@ -1,0 +1,15 @@
+[package]
+name = "fri"
+description = "The FriDrive command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fri"
+path = "src/main.rs"
+
+[dependencies]
+fridrive-protocol = { path = "../protocol" }

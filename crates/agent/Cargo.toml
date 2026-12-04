@@ -1,0 +1,15 @@
+[package]
+name = "fridrive-agent"
+description = "The FriDrive Agent: the one program on a Device that owns all state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fridrive-agent"
+path = "src/main.rs"
+
+[dependencies]
+fridrive-protocol = { path = "../protocol" }
