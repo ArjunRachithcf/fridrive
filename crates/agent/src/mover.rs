@@ -3,15 +3,19 @@
 //! in the Catalog.
 //!
 //! The Planner reruns after every change to the Catalog, after each batch
-//! of moves (`BATCH`), so a new Version or a changed Rule is taken up while
-//! a long job runs, and after a wait when a move could not be done yet. A
+//! of moves (`BATCH`, checked between packs, so a large Version is copied
+//! over several batches), so a new Version or a changed Rule is taken up
+//! while a long job runs, and after a wait when a move could not be done
+//! yet. A
 //! Copy is recorded only once every pack it needs is in the Store, and
 //! putting a pack the Store already holds changes nothing: when the Agent
 //! is killed mid-copy, nothing is recorded that is not there, and the next
 //! run puts what is missing and records the Copy.
 //!
 //! A Store that fails, such as a disk that is not connected, is left out
-//! of the plan for `RETRY`, so its moves go to the next Store at once.
+//! of the plan for `RETRY`, so its moves go to the next Store at once. A
+//! pack the Store holds differently is that pack's problem, not the
+//! Store's (repair is ticket 04c).
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -60,6 +64,8 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
             library: library.clone(),
             pack_wait,
             waiting: None,
+            put: HashSet::new(),
+            cut_short: false,
             unreachable: HashMap::new(),
             failed: Vec::new(),
         }
@@ -82,12 +88,14 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
                             mover = back;
                             again
                         }
-                        // A bug, not the Store: start over, after a wait so
-                        // a bug that repeats does not spin.
+                        // A bug, not the Store: start over after a wait.
+                        // Catalog writes are not waited for, so a bug that
+                        // repeats does not run at the rate of writes.
                         Err(e) => {
                             eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
                             mover = fresh();
-                            Some(RETRY)
+                            tokio::time::sleep(RETRY).await;
+                            continue;
                         }
                     }
                 }
@@ -134,8 +142,16 @@ struct Mover {
     /// The Library's id, which every Store's marker starts with.
     library: String,
     pack_wait: Duration,
-    /// The pack being filled that a move is waiting for, and when it closes.
-    waiting: Option<(u32, SystemTime)>,
+    /// The pack being filled that a move is waiting for, and when it
+    /// closes. Kept until that pack closes, so no run puts its close off.
+    /// An `Instant`, so a wall clock set back does not hold it open.
+    waiting: Option<(u32, Instant)>,
+    /// The packs put to each Store, kept across runs only while a run was
+    /// cut short part-way through a Version, so the next run goes on from
+    /// there instead of comparing each pack put already.
+    put: HashSet<(StoreId, u32)>,
+    /// Whether the last run stopped part-way through a Version.
+    cut_short: bool,
     /// Stores that failed, and when.
     unreachable: HashMap<StoreId, Instant>,
     /// What else went wrong in the last run, so each problem is logged once.
@@ -147,6 +163,8 @@ enum Done {
     Yes,
     /// For the pack being filled, this much longer.
     Wait(Duration),
+    /// The batch ran out part-way through the Version's packs.
+    CutShort,
 }
 
 /// Why a move failed.
@@ -160,25 +178,29 @@ impl Mover {
     /// Carries out `moves`, for at most about `BATCH`, and records each
     /// finished Copy. Returns when to plan again, if before the next change.
     fn run(&mut self, moves: &[Move]) -> Option<Duration> {
-        let started = Instant::now();
+        let ends = Instant::now() + BATCH;
         let mut again: Option<Duration> = None;
         let mut soon = |after: Duration| again = Some(again.map_or(after, |a| a.min(after)));
         let mut failed = Vec::new();
-        let mut put = HashSet::new();
-        let mut waits = false;
+        if !self.cut_short {
+            self.put.clear();
+        }
+        self.cut_short = false;
         for m in moves {
-            if started.elapsed() >= BATCH {
+            if Instant::now() >= ends {
                 soon(Duration::ZERO);
                 break;
             }
             if self.unreachable.contains_key(&m.to) {
                 continue;
             }
-            match self.carry_out(m, &mut put) {
+            match self.carry_out(m, ends) {
                 Ok(Done::Yes) => {}
-                Ok(Done::Wait(wait)) => {
-                    waits = true;
-                    soon(wait);
+                Ok(Done::Wait(wait)) => soon(wait),
+                Ok(Done::CutShort) => {
+                    self.cut_short = true;
+                    soon(Duration::ZERO);
+                    break;
                 }
                 Err(Failed::Store(e)) => {
                     eprintln!(
@@ -202,9 +224,6 @@ impl Mover {
             eprintln!("fridrive-agent: {why}");
         }
         self.failed = failed;
-        if !waits {
-            self.waiting = None;
-        }
         again
     }
 
@@ -221,8 +240,8 @@ impl Mover {
     }
 
     /// Puts every pack `m`'s Version needs into its Store, then records the
-    /// Copy. `put` lists the packs this run already put, by Store.
-    fn carry_out(&mut self, m: &Move, put: &mut HashSet<(StoreId, u32)>) -> Result<Done, Failed> {
+    /// Copy; stops part-way once `ends` has passed.
+    fn carry_out(&mut self, m: &Move, ends: Instant) -> Result<Done, Failed> {
         let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
         let store = self.store(m.to).map_err(|e| other(&e))?;
         let version = self
@@ -242,24 +261,32 @@ impl Mover {
                     Some((n, closes)) if n == filling => closes,
                     _ => self.waiting.insert((filling, next_close(self.pack_wait))).1,
                 };
-                if let Ok(left) = closes.duration_since(SystemTime::now())
-                    && !left.is_zero()
-                {
+                let left = closes.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
                     return Ok(Done::Wait(left));
                 }
                 vault.close().map_err(|e| other(&e))?;
+                self.waiting = None;
             }
             packs
         };
         for n in packs {
-            if put.contains(&(m.to, n)) {
+            if self.put.contains(&(m.to, n)) {
                 continue;
+            }
+            if Instant::now() >= ends {
+                return Ok(Done::CutShort);
             }
             // Not held while the Store writes, so the Vault takes new
             // Versions meanwhile.
             let pack = lock(&self.vault).pack(n).map_err(|e| other(&e))?;
-            store.put(&pack).map_err(|e| Failed::Store(e.to_string()))?;
-            put.insert((m.to, n));
+            store.put(&pack).map_err(|e| match e {
+                // That pack, not the Store: damaged, or another pack under
+                // its name. Other Versions still go there.
+                fridrive_store::Error::Differs(_) => other(&e),
+                fridrive_store::Error::Failed(why) => Failed::Store(why),
+            })?;
+            self.put.insert((m.to, n));
         }
         let copy = Fact::CopyAdded {
             version: m.version,
@@ -288,19 +315,19 @@ impl Mover {
 }
 
 /// The next multiple of `every` since the Unix epoch: when the pack being
-/// filled closes. Now, when `every` is zero.
-fn next_close(every: Duration) -> SystemTime {
-    let now = SystemTime::now();
+/// filled closes. Now, when `every` is zero. Never more than `every` away,
+/// whatever the wall clock says.
+fn next_close(every: Duration) -> Instant {
     let every_ms = every.as_millis();
     if every_ms == 0 {
-        return now;
+        return Instant::now();
     }
-    let since = now
+    let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let next = (since / every_ms + 1) * every_ms;
-    UNIX_EPOCH + Duration::from_millis(next as u64)
+    let left = every_ms - since % every_ms;
+    Instant::now() + Duration::from_millis(left as u64)
 }
 
 fn lock(vault: &Mutex<Vault>) -> MutexGuard<'_, Vault> {

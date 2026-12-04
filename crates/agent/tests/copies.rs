@@ -112,8 +112,8 @@ fn files(dir: &Path, ext: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// Every pack in the Store is whole: byte for byte the Vault's pack of
-/// that number, and the Store holds every pack the Vault has.
-fn store_holds_the_vaults_packs(home: &Path, disk: &Path) {
+/// that number. With `all`, the Store holds every pack the Vault has.
+fn store_packs_are_whole(home: &Path, disk: &Path, all: bool) {
     let vault: BTreeMap<String, Vec<u8>> = files(&home.join("vault/packs"), ".pack")
         .into_iter()
         .map(|(name, bytes)| (name.trim_end_matches(".pack").to_owned(), bytes))
@@ -125,10 +125,12 @@ fn store_holds_the_vaults_packs(home: &Path, disk: &Path) {
             (n.to_owned(), bytes)
         })
         .collect();
-    assert_eq!(
-        store.keys().collect::<Vec<_>>(),
-        vault.keys().collect::<Vec<_>>()
-    );
+    if all {
+        assert_eq!(
+            store.keys().collect::<Vec<_>>(),
+            vault.keys().collect::<Vec<_>>()
+        );
+    }
     for (n, bytes) in &store {
         assert!(bytes == &vault[n], "pack {n} in the Store is not whole");
     }
@@ -151,7 +153,7 @@ async fn with_two_stores_and_a_rule_of_two_every_version_ends_up_with_two_copies
     // A Version made later is copied too.
     std::fs::write(watched.join("tax.pdf"), b"second").unwrap();
     every_version_has(&home, 3, 2).await;
-    store_holds_the_vaults_packs(&home, &disk);
+    store_packs_are_whole(&home, &disk, true);
 }
 
 #[tokio::test]
@@ -175,16 +177,14 @@ async fn killing_the_agent_mid_copy_loses_nothing_and_the_next_run_finishes() {
     }
     drop(client);
     drop(agent);
-    // Each Version has two packs of its own, and every Copy the Catalog
-    // records is there. On most disks the kill lands before any Copy is
-    // recorded; on a very fast one copying may get further, and the rest
-    // of the test still holds.
-    let recorded = copies(&home).iter().filter(|&&c| c == 2).count();
-    assert!(files(&disk, ".pack").len() >= recorded * 2);
+    // A pack cut off mid-write is never there under its own name. On most
+    // disks the kill lands before any Copy is recorded; on a very fast one
+    // copying may get further, and the rest of the test still holds.
+    store_packs_are_whole(&home, &disk, false);
 
     let _agent = start(&home).await;
     every_version_has(&home, 2, 2).await;
-    store_holds_the_vaults_packs(&home, &disk);
+    store_packs_are_whole(&home, &disk, true);
 }
 
 #[tokio::test]
