@@ -8,8 +8,11 @@
 //! Vault under the File's own key, which makes the same chunks and the same
 //! Version on every Device; anything else that arrives is refused.
 //!
-//! The contents reach `to` through a file beside it, renamed into place
-//! once whole, and never over anything already at `to`.
+//! A download goes into `<home>/downloads/`, the Agent's own, and from
+//! there into the Vault; it is removed whatever happens, and anything left
+//! there when the Agent stopped is removed when it starts. Only contents
+//! the Vault gives back, so checked, reach `to`: through a file beside it,
+//! renamed into place once whole, and never over anything already at `to`.
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -17,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileAt, FileId, Files, Origin, Placement, Placements, StoreId,
-    StoreKind, Stores, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Origin, Placement, Placements,
+    StoreId, StoreKind, Stores, Versions,
 };
 use fridrive_protocol::{FileEntry, Got};
 use fridrive_vault::Vault;
@@ -31,6 +34,8 @@ pub struct Here {
     pub links: Links,
     pub vault: Arc<Mutex<Vault>>,
     pub vault_store: StoreId,
+    /// Where downloads wait to be written into the Vault.
+    pub downloads: PathBuf,
 }
 
 pub enum GetError {
@@ -92,31 +97,14 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
             .find(|p| p.version == newest.version)
             .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
         let from = if placement.stores.contains(&here.vault_store) {
-            let (vault, stored, aside) = (here.vault.clone(), stored.clone(), aside.clone());
-            blocking(move || {
-                let out = std::fs::OpenOptions::new().write(true).open(&aside)?;
-                lock(&vault).read(&stored, &out).map_err(other)?;
-                out.sync_all()
-            })
-            .await
-            .map_err(|e| failed(&e))?;
             None
         } else {
-            let device = download(&here, &placement, file, &aside).await?;
-            let (vault, aside, key) = (here.vault.clone(), aside.clone(), stored.key().clone());
-            let written = blocking(move || {
-                let content = std::fs::File::open(&aside)?;
-                lock(&vault).write(&key, content).map_err(other)
-            })
-            .await
-            .map_err(|e| failed(&e))?;
-            if written != stored {
-                return Err(GetError::Failed(format!(
-                    "Device {device} sent other contents than the Version recorded; \
-                     nothing was written to {}",
-                    to.display()
-                )));
-            }
+            let download = here
+                .downloads
+                .join(hex(&random::<8>().map_err(|e| failed(&e))?));
+            let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
+            let _ = std::fs::remove_file(&download);
+            let device = downloaded?;
             here.catalog
                 .record(
                     Origin::User,
@@ -129,6 +117,14 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
                 .map_err(|e| failed(&e))?;
             Some(device.to_string())
         };
+        let (vault, aside_now) = (here.vault.clone(), aside.clone());
+        blocking(move || {
+            let out = std::fs::OpenOptions::new().write(true).open(&aside_now)?;
+            lock(&vault).read(&stored, &out).map_err(other)?;
+            out.sync_all()
+        })
+        .await
+        .map_err(|e| failed(&e))?;
         crate::folders::move_without_replacing(&aside, &to)
             .map_err(|e| GetError::Invalid(format!("cannot write {}: {e}", to.display())))?;
         Ok(Got {
@@ -158,18 +154,61 @@ fn find(catalog: &Catalog, path: &Path) -> Result<Option<FileId>, String> {
     catalog.read(FileAt(resolved)).map_err(|e| e.to_string())
 }
 
-/// Downloads `placement`'s Version into `aside` from the first Device
-/// whose Vault holds it and can be reached; returns that Device.
-async fn download(
+/// Downloads `placement`'s Version, which the Vault stores as `stored`,
+/// into `download` from the first approved Device whose Vault holds it and
+/// can be reached, then into this Device's Vault, checking it makes
+/// `stored`. Returns that Device.
+async fn download_into_vault(
     here: &Here,
     placement: &Placement,
     file: FileId,
-    aside: &Path,
+    stored: &fridrive_vault::Version,
+    download: &Path,
 ) -> Result<DeviceId, GetError> {
-    let stores = here
+    let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
+    let device = fetch(here, placement, file, download).await?;
+    let (vault, download, key) = (
+        here.vault.clone(),
+        download.to_owned(),
+        stored.key().clone(),
+    );
+    let written = blocking(move || {
+        let content = std::fs::File::open(&download)?;
+        lock(&vault).write(&key, content).map_err(other)
+    })
+    .await
+    .map_err(|e| failed(&e))?;
+    // What the Vault wrote for other contents stays there unreferenced,
+    // as for a read that turned out stale, until the Vault learns to drop
+    // chunks no Version uses.
+    if written != *stored {
+        return Err(GetError::Failed(format!(
+            "Device {device} sent other contents than the Version recorded; \
+             nothing was written"
+        )));
+    }
+    Ok(device)
+}
+
+/// Downloads `placement`'s Version into `download`, from the first approved
+/// Device whose Vault holds it and can be reached; returns that Device.
+async fn fetch(
+    here: &Here,
+    placement: &Placement,
+    file: FileId,
+    download: &Path,
+) -> Result<DeviceId, GetError> {
+    let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
+    let stores = here.catalog.read(Stores).map_err(|e| failed(&e))?;
+    let approved = here.catalog.read(Devices).map_err(|e| failed(&e))?;
+    let size = here
         .catalog
-        .read(Stores)
-        .map_err(|e| GetError::Failed(e.to_string()))?;
+        .read(Versions(file))
+        .map_err(|e| failed(&e))?
+        .into_iter()
+        .find(|v| v.version == placement.version)
+        .map(|v| v.size)
+        .ok_or_else(|| failed(&"the Catalog has no such Version"))?;
     let holders: Vec<DeviceId> = stores
         .into_iter()
         .filter(|s| placement.stores.contains(&s.store))
@@ -177,6 +216,7 @@ async fn download(
             StoreKind::Vault { device, .. } => Some(device),
             StoreKind::LocalDisk { .. } => None,
         })
+        .filter(|device| approved.contains(device))
         .collect();
     if holders.is_empty() {
         return Err(GetError::Unreachable(
@@ -187,13 +227,15 @@ async fn download(
     for device in holders {
         let out = tokio::fs::OpenOptions::new()
             .write(true)
+            .create(true)
             .truncate(true)
-            .open(aside)
+            .mode(0o600)
+            .open(download)
             .await;
         let mut out = out.map_err(|e| GetError::Failed(e.to_string()))?;
         let fetched = here
             .links
-            .fetch(device, file, placement.version, &mut out)
+            .fetch(device, file, placement.version, size, &mut out)
             .await;
         let synced = out.sync_all().await;
         match (fetched, synced) {
@@ -226,8 +268,7 @@ fn aside(to: &Path) -> Result<PathBuf, GetError> {
     if !folder.is_dir() {
         return Err(invalid(format!("{} is not a folder", folder.display())));
     }
-    let mut random = [0; 8];
-    getrandom::fill(&mut random).map_err(|e| GetError::Failed(e.to_string()))?;
+    let random = random::<8>().map_err(GetError::Failed)?;
     let mut aside = b".".to_vec();
     aside.extend_from_slice(name.as_bytes());
     aside.extend_from_slice(format!(".fridrive-get-{}", hex(&random)).as_bytes());
@@ -238,6 +279,12 @@ fn aside(to: &Path) -> Result<PathBuf, GetError> {
         .open(&aside)
         .map_err(|e| invalid(format!("cannot write in {}: {e}", folder.display())))?;
     Ok(aside)
+}
+
+fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
+    Ok(bytes)
 }
 
 fn hex(bytes: &[u8]) -> String {

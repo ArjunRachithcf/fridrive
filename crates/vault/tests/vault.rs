@@ -443,3 +443,25 @@ fn pack_names_differ_between_vaults_and_last_across_restarts() {
     // Known without reading the pack.
     assert_eq!(vault.pack_name(1), first);
 }
+
+#[test]
+fn chunk_by_chunk_reads_the_same_contents_and_refuses_an_altered_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(5 * MIB, 21);
+    let version = vault.write(&key, content.as_slice()).unwrap();
+    let mut joined = Vec::new();
+    let mut n = 0;
+    while let Some(chunk) = vault.read_chunk(&version, n).unwrap() {
+        joined.extend(chunk);
+        n += 1;
+    }
+    assert!(n > 1, "several chunks");
+    assert_eq!(joined, content);
+
+    let mut json: serde_json::Value = serde_json::to_value(&version).unwrap();
+    json["chunks"].as_array_mut().unwrap().pop();
+    let truncated: Version = serde_json::from_value(json).unwrap();
+    assert!(vault.read_chunk(&truncated, 0).is_err());
+}

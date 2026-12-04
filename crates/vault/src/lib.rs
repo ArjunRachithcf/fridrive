@@ -326,39 +326,10 @@ impl Vault {
     /// chunk at a time. Fails before writing anything if the Version's chunk
     /// list has been altered.
     pub fn read(&self, version: &Version, mut out: impl Write) -> Result<()> {
-        let keys = self.file_keys(&version.key)?;
-        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
-            return Err(Error("this Version has been altered".into()));
-        }
-        let mut pack: Option<(u32, File)> = None;
+        let keys = self.checked_keys(version)?;
         let mut len = 0u64;
         for id in &version.chunks {
-            let (n, offset, size): (u32, i64, i64) = self
-                .index
-                .query_row(
-                    "SELECT pack, offset, len FROM chunks WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?
-                .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
-            let inside = offset
-                .checked_add(size)
-                .is_some_and(|end| end <= PACK_LIMIT_I64);
-            if !(0..=MAX_STORED).contains(&size) || offset < 0 || !inside {
-                return Err(corrupt("an index entry points outside its pack"));
-            }
-            if pack.as_ref().is_none_or(|(open, _)| *open != n) {
-                pack = Some((n, File::open(self.pack_path(n))?));
-            }
-            let (_, file) = pack.as_ref().expect("opened above");
-            let mut blob = vec![0; size as usize];
-            file.read_exact_at(&mut blob, offset as u64)?;
-            let data = unseal(&keys.seal, &blob, id)
-                .ok_or_else(|| Error("a chunk of this Version cannot be decrypted".into()))?;
-            if blake3::keyed_hash(&keys.id, &data) != *id {
-                return Err(corrupt("a stored chunk does not match its id"));
-            }
+            let data = self.chunk(&keys, id)?;
             len += data.len() as u64;
             out.write_all(&data)?;
         }
@@ -368,6 +339,55 @@ impl Vault {
             ));
         }
         Ok(())
+    }
+
+    /// Chunk `n` of `version`'s contents, counting from 0, or `None` past
+    /// the last: `read`, one chunk at a time, so a caller can let go of the
+    /// Vault between chunks. Joined in order they are the Version's
+    /// contents; the caller checks the length.
+    pub fn read_chunk(&self, version: &Version, n: usize) -> Result<Option<Vec<u8>>> {
+        let keys = self.checked_keys(version)?;
+        version
+            .chunks
+            .get(n)
+            .map(|id| self.chunk(&keys, id))
+            .transpose()
+    }
+
+    /// The keys of `version`'s File, once its chunk list is checked.
+    fn checked_keys(&self, version: &Version) -> Result<FileKeys> {
+        let keys = self.file_keys(&version.key)?;
+        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+            return Err(Error("this Version has been altered".into()));
+        }
+        Ok(keys)
+    }
+
+    /// One stored chunk, decrypted and checked against its id.
+    fn chunk(&self, keys: &FileKeys, id: &[u8; 32]) -> Result<Vec<u8>> {
+        let (n, offset, size): (u32, i64, i64) = self
+            .index
+            .query_row(
+                "SELECT pack, offset, len FROM chunks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
+        let inside = offset
+            .checked_add(size)
+            .is_some_and(|end| end <= PACK_LIMIT_I64);
+        if !(0..=MAX_STORED).contains(&size) || offset < 0 || !inside {
+            return Err(corrupt("an index entry points outside its pack"));
+        }
+        let mut blob = vec![0; size as usize];
+        File::open(self.pack_path(n))?.read_exact_at(&mut blob, offset as u64)?;
+        let data = unseal(&keys.seal, &blob, id)
+            .ok_or_else(|| Error("a chunk of this Version cannot be decrypted".into()))?;
+        if blake3::keyed_hash(&keys.id, &data) != *id {
+            return Err(corrupt("a stored chunk does not match its id"));
+        }
+        Ok(data)
     }
 
     /// The numbers of the packs that hold `version`'s chunks, in the order

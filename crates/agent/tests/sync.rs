@@ -137,6 +137,8 @@ async fn a_file_is_a_placeholder_until_get_downloads_it() {
         got.from,
         Some(data_encoding::HEXLOWER.encode(a_device.as_bytes()))
     );
+    let downloads = std::fs::read_dir(b.home.join("downloads")).unwrap().count();
+    assert_eq!(downloads, 0, "the download was cleared once in the Vault");
     // Fetched, it is on B now, so B no longer needs A for it.
     assert!(!files(&mut b_client).await[0].placeholder);
     drop(a_agent);

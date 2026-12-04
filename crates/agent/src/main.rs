@@ -475,6 +475,7 @@ impl Agent {
             links: library.links.clone(),
             vault: library.vault.clone(),
             vault_store: library.vault_store,
+            downloads: library.downloads.clone(),
         })
     }
 

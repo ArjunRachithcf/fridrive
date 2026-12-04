@@ -42,9 +42,11 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, VersionId, Versions,
@@ -69,6 +71,7 @@ const NOT_APPROVED: u32 = 2;
 const TOO_MANY_REQUESTS: u32 = 3;
 const NO_INVITE: u32 = 4;
 const NOT_HELD: u32 = 5;
+const TOO_SLOW: u32 = 6;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -91,6 +94,10 @@ const MAX_SMALL: usize = 1 << 20;
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// How long reaching another Device may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
+/// How long one write or read of a download may wait for the other Device.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+/// The most syncs and downloads served at once, for all Devices together.
+const MAX_SERVED: usize = 16;
 /// How long a Device that was answered has to close the connection.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
@@ -229,6 +236,13 @@ struct Shared {
     invites: Mutex<Vec<Invite>>,
     waiting: Mutex<Vec<Waiting>>,
     joins: Arc<tokio::sync::Semaphore>,
+    /// Syncs and downloads being served.
+    served: Arc<tokio::sync::Semaphore>,
+    /// The Devices a sync is being served to: one each at a time.
+    syncing: Mutex<std::collections::HashSet<DeviceId>>,
+    /// The last report of changes not taken in, per Device, so it is told
+    /// once rather than at every sync.
+    refused: Mutex<HashMap<DeviceId, String>>,
 }
 
 impl Default for Shared {
@@ -237,7 +251,23 @@ impl Default for Shared {
             invites: Mutex::default(),
             waiting: Mutex::default(),
             joins: Arc::new(tokio::sync::Semaphore::new(MAX_JOIN_CONNECTIONS)),
+            served: Arc::new(tokio::sync::Semaphore::new(MAX_SERVED)),
+            syncing: Mutex::default(),
+            refused: Mutex::default(),
         }
+    }
+}
+
+/// Marks a sync being served to a Device until dropped.
+struct Syncing<'a>(&'a Shared, DeviceId);
+
+impl Drop for Syncing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .syncing
+            .lock()
+            .expect("never poisoned")
+            .remove(&self.1);
     }
 }
 
@@ -491,11 +521,19 @@ impl Links {
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
-        if report.forged > 0 || !report.held_back.is_empty() {
-            eprintln!(
-                "fridrive-agent: changes from Device {} not taken in: {report:?}",
-                device_of(conn)
-            );
+        // Told once while it stays the same, not at every sync.
+        let refused = (report.forged > 0 || !report.held_back.is_empty())
+            .then(|| format!("{:?} {}", report.held_back, report.forged));
+        let mut told = self.shared.refused.lock().expect("never poisoned");
+        let device = device_of(conn);
+        if refused.as_ref() != told.get(&device) {
+            if refused.is_some() {
+                eprintln!("fridrive-agent: changes from Device {device} not taken in: {report:?}");
+            }
+            match refused {
+                Some(refused) => told.insert(device, refused),
+                None => told.remove(&device),
+            };
         }
         Ok(report.added)
     }
@@ -508,6 +546,7 @@ impl Links {
         device: DeviceId,
         file: FileId,
         version: VersionId,
+        size: u64,
         out: &mut tokio::fs::File,
     ) -> Result<(), String> {
         let conn = connect(&self.endpoint, self.addresses.of(device)?, GET_ALPN).await?;
@@ -518,9 +557,27 @@ impl Links {
                 .await
                 .map_err(|e| failed(&e))?;
             send.finish().map_err(|e| failed(&e))?;
-            tokio::io::copy(&mut recv, out)
-                .await
-                .map_err(|e| failed(&e))?;
+            // Never more than the Version's size, and never waiting on a
+            // Device that stopped sending for longer than `WRITE_WAIT`.
+            let mut got = 0u64;
+            let mut buf = vec![0; 1 << 16];
+            loop {
+                let read = tokio::time::timeout(WRITE_WAIT, recv.read(&mut buf)).await;
+                let read = read.map_err(|_| failed(&"the other Device stopped sending"))?;
+                let Some(n) = read.map_err(|e| failed(&e))? else {
+                    break;
+                };
+                got += n as u64;
+                if got > size {
+                    return Err(failed(&"the other Device sent more than the Version holds"));
+                }
+                tokio::io::AsyncWriteExt::write_all(out, &buf[..n])
+                    .await
+                    .map_err(|e| failed(&e))?;
+            }
+            if got != size {
+                return Err(failed(&"the other Device sent less than the Version holds"));
+            }
             tokio::io::AsyncWriteExt::flush(out)
                 .await
                 .map_err(|e| failed(&e))
@@ -625,8 +682,18 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    SYNC_ALPN => serving.sync(&conn).await,
-                    GET_ALPN => serving.get(&conn).await,
+                    SYNC_ALPN | GET_ALPN => {
+                        match serving.shared.served.clone().try_acquire_owned() {
+                            Ok(_serving_one) if conn.alpn() == SYNC_ALPN => {
+                                serving.sync(&conn).await
+                            }
+                            Ok(_serving_one) => serving.get(&conn).await,
+                            Err(_) => {
+                                conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                                Ok(())
+                            }
+                        }
+                    }
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -761,6 +828,21 @@ impl Serving {
         if !self.approved(conn)? {
             return Ok(());
         }
+        let device = device_of(conn);
+        if !self
+            .shared
+            .syncing
+            .lock()
+            .expect("never poisoned")
+            .insert(device)
+        {
+            conn.close(
+                TOO_MANY_REQUESTS.into(),
+                b"a sync with this Device is running",
+            );
+            return Ok(());
+        }
+        let _syncing = Syncing(&self.shared, device);
         let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
         send.write_all(&(added as u64).to_le_bytes())
@@ -791,58 +873,54 @@ impl Serving {
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|v| v.version == version);
-        let Some(stored) = recorded.and_then(|v| serde_json::from_slice(&v.content).ok()) else {
+        let Some((stored, size)) = recorded.and_then(|v| {
+            let stored: fridrive_vault::Version = serde_json::from_slice(&v.content).ok()?;
+            Some((stored, v.size))
+        }) else {
             conn.close(NOT_HELD.into(), b"this Device knows no such Version");
             return Ok(());
         };
-        // Read in a thread of its own, a little ahead of the network.
-        // The Vault stays locked while the contents are sent, so a slow
-        // Device holds up this one's recording; reading a Version without
-        // holding the lock throughout needs the Vault to hand out chunks.
-        let (chunks, mut ready) = tokio::sync::mpsc::channel(4);
-        let vault = self.vault.clone();
-        let reading = tokio::task::spawn_blocking(move || {
-            let vault = vault.lock().unwrap_or_else(|p| p.into_inner());
-            vault
-                .read(&stored, Sender(chunks))
-                .map_err(|e| e.to_string())
-        });
-        let sent = async {
-            while let Some(chunk) = ready.recv().await {
-                send.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        // The Vault is locked for one chunk at a time, never while sending,
+        // so a slow Device never holds up this one's recording; and a
+        // Device that stops reading is dropped after `WRITE_WAIT`.
+        let mut sent = 0u64;
+        for n in 0.. {
+            let (vault, stored) = (self.vault.clone(), stored.clone());
+            let chunk = tokio::task::spawn_blocking(move || {
+                let vault = vault.lock().unwrap_or_else(|p| p.into_inner());
+                vault.read_chunk(&stored, n).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let chunk = match chunk {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(e) => {
+                    conn.close(
+                        NOT_HELD.into(),
+                        b"this Device's Vault cannot give that Version",
+                    );
+                    return Err(format!("cannot send a Version: {e}"));
+                }
+            };
+            match tokio::time::timeout(WRITE_WAIT, send.write_all(&chunk)).await {
+                Ok(written) => written.map_err(|e| e.to_string())?,
+                Err(_) => {
+                    conn.close(TOO_SLOW.into(), b"the download stopped moving");
+                    return Err("the Device downloading stopped reading".into());
+                }
             }
-            Ok::<_, String>(())
+            sent += chunk.len() as u64;
         }
-        .await;
-        drop(ready); // stops the reading if sending failed
-        let read = reading.await.map_err(|e| e.to_string())?;
-        // A failed send stops the reading too; the send is what went wrong.
-        sent?;
-        if let Err(e) = read {
+        if sent != size {
             conn.close(
                 NOT_HELD.into(),
                 b"this Device's Vault cannot give that Version",
             );
-            return Err(format!("cannot send a Version: {e}"));
+            return Err("a Version in the Vault is not the size recorded".into());
         }
         send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
-        Ok(())
-    }
-}
-
-/// Hands what the Vault reads to the task sending it.
-struct Sender(tokio::sync::mpsc::Sender<Vec<u8>>);
-
-impl Write for Sender {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .blocking_send(buf.to_vec())
-            .map_err(|_| std::io::Error::other("the other Device is gone"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -864,10 +942,17 @@ async fn read_blob(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, String>
         .ok()
         .filter(|len| *len <= max)
         .ok_or("the other Device sent too much")?;
-    let mut bytes = vec![0; len];
-    recv.read_exact(&mut bytes)
+    // Grown as the bytes arrive, never allocated up front from what the
+    // other Device says.
+    let mut bytes = Vec::new();
+    (&mut *recv)
+        .take(len as u64)
+        .read_to_end(&mut bytes)
         .await
         .map_err(|e| e.to_string())?;
+    if bytes.len() != len {
+        return Err("the other Device stopped sending early".into());
+    }
     Ok(bytes)
 }
 
