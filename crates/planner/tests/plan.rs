@@ -44,6 +44,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         rule: Some(Rule { min_copies }),
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
+        unreachable: Vec::new(),
     }
 }
 
@@ -141,4 +142,19 @@ fn copies_on_other_devices_count_toward_the_rule() {
         plan(&snapshot(2, &[&vault, &theirs, &disk], &placements)),
         vec![]
     );
+}
+
+#[test]
+fn a_store_out_of_reach_is_skipped_for_the_next_one() {
+    let vault = vault(ME);
+    let (unplugged, plugged) = (disk(ME, "/media/a"), disk(ME, "/media/b"));
+    let short = held_by(&[&vault]);
+    let mut snapshot = snapshot(
+        2,
+        &[&vault, &unplugged, &plugged],
+        std::slice::from_ref(&short),
+    );
+    snapshot.unreachable = vec![unplugged.store];
+
+    assert_eq!(plan(&snapshot), vec![to(&short, &plugged)]);
 }
