@@ -170,6 +170,10 @@ async fn built_in_exclusions_are_skipped() {
         "node_modules/left-pad/index.js",
         "project/target/debug/app",
         "project/.venv/bin/python",
+        "project/venv/bin/python",
+        "web/.next/cache/x.js",
+        "android/.gradle/caches/x.bin",
+        "ios/DerivedData/Build/x.o",
         ".cache/thumbs/1.png",
         "project/__pycache__/m.pyc",
         "project/tmp/scratch.txt",
@@ -517,6 +521,50 @@ async fn a_case_only_rename_keeps_the_file() {
     agent.wait_for(2, 2).await;
     std::fs::write(folder.join("Foo.txt"), "first, then edited").unwrap();
     agent.wait_for(2, 3).await;
+}
+
+/// Sets `path`'s permission bits.
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_is_reported_and_recorded_once_it_can() {
+    let (root, home, folder) = dirs();
+    let locked = folder.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("inside.txt"), "inside").unwrap();
+    std::fs::write(folder.join("private.txt"), "private").unwrap();
+    // The same file under another name, outside the watched folder: a
+    // change made through it raises no event in the folder.
+    let outside = root.path().join("private-outside.txt");
+    std::fs::hard_link(folder.join("private.txt"), &outside).unwrap();
+    chmod(&locked, 0o000);
+    chmod(&folder.join("private.txt"), 0o000);
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as root, which reads everything.
+        chmod(&locked, 0o755);
+        return;
+    }
+    let agent = started_with_library(&home).await;
+
+    let err = agent.client().await.add(&folder).await.unwrap_err();
+    assert!(err.to_string().contains("problem(s)"), "{err}");
+    let status = agent.status().await;
+    assert_eq!(status.health, Health::Incomplete);
+    let problems = status.problems.join("\n");
+    assert!(problems.contains("cannot list"), "{problems}");
+    assert!(problems.contains("cannot record"), "{problems}");
+    assert_eq!((status.files, status.versions), (0, 0));
+
+    // The folder is looked at again because of the change; the file only
+    // because failures are tried again.
+    chmod(&locked, 0o755);
+    agent.wait_for(1, 1).await;
+    chmod(&outside, 0o644);
+    agent.wait_for(2, 2).await;
+    agent.wait_until(|s| s.health == Health::Ok).await;
 }
 
 #[tokio::test]

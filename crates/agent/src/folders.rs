@@ -62,6 +62,10 @@ const EXCLUDED_FOLDERS: &[&str] = &[
     "node_modules",
     "target",
     ".venv",
+    "venv",
+    ".next",
+    ".gradle",
+    "DerivedData",
     "tmp",
     ".tmp",
 ];
@@ -103,8 +107,13 @@ const QUIET: Duration = Duration::from_millis(300);
 const MOST_DELAY: Duration = Duration::from_secs(3);
 /// A file that keeps changing for this long is read anyway; the read is
 /// recorded if the file did not change while it was read, and otherwise
-/// tried again after as long, with the file shown in `fri status`.
+/// tried again after twice as long, up to `LONGEST_BACKOFF`, with the file
+/// shown in `fri status`.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait before trying again a folder that could not be listed,
+/// a file that could not be recorded, or a file that never stops changing.
+/// Waits start at `RETRY` (`LONGEST_WAIT` for changing files) and double.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
 /// How often an added folder that is missing is looked for.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -113,11 +122,24 @@ const RETRY: Duration = Duration::from_secs(2);
 /// whole tree in one go.
 const FOLDER_BY_FOLDER: bool = cfg!(target_os = "linux");
 
+/// What is wrong at a path. A folder can be both unwatchable and
+/// unlistable, so each kind is kept, and cleared, on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Problem {
+    Missing,
+    Watch,
+    List,
+    Record,
+    KeepsChanging,
+}
+
+type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
+
 /// A handle to the folder Source's thread.
 #[derive(Clone)]
 pub struct Folders {
     tx: Sender<Msg>,
-    problems: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    problems: Problems,
     thread: Arc<std::thread::JoinHandle<()>>,
 }
 
@@ -180,6 +202,7 @@ impl Folders {
             later: BTreeSet::new(),
             new_keys: HashMap::new(),
             deferred: HashMap::new(),
+            retry: BTreeMap::new(),
             renamed: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
@@ -366,15 +389,18 @@ struct Source {
     folders: Vec<PathBuf>,
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
     watched: BTreeSet<PathBuf>,
-    problems: Arc<Mutex<BTreeMap<PathBuf, String>>>,
+    problems: Problems,
     /// Added folders that are gone.
     missing: BTreeSet<PathBuf>,
     /// Files still being written, to look at again once they stop.
     later: BTreeSet<PathBuf>,
     /// Keys of new files whose read went stale, for their next try.
     new_keys: HashMap<PathBuf, FileKey>,
-    /// Files being written, and since when they were first put off.
-    deferred: HashMap<PathBuf, Instant>,
+    /// Files being written: since when they were put off, and for how long
+    /// at most before they are read anyway.
+    deferred: HashMap<PathBuf, (Instant, Duration)>,
+    /// Paths to look at again after a failure: when, and the wait so far.
+    retry: BTreeMap<PathBuf, (Instant, Duration)>,
     /// Paths in the current burst that the watcher reported renamed.
     renamed: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
@@ -402,8 +428,8 @@ impl Source {
             }
             let msg = if !changed.is_empty() {
                 rx.recv_timeout(QUIET)
-            } else if !self.missing.is_empty() {
-                rx.recv_timeout(RETRY)
+            } else if let Some(wait) = self.next_retry() {
+                rx.recv_timeout(wait)
             } else {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
@@ -438,7 +464,25 @@ impl Source {
                     let _ = reply.send(self.add(folder));
                 }
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
-                    self.look_at_folders(self.missing.iter().cloned().collect());
+                    if !self.missing.is_empty() {
+                        self.look_at_folders(self.missing.iter().cloned().collect());
+                    }
+                    let now = Instant::now();
+                    let mut due: BTreeSet<PathBuf> = self
+                        .retry
+                        .iter()
+                        .filter(|(_, (at, _))| *at <= now)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    if !due.is_empty() {
+                        // Kept until the look settles or fails them again.
+                        for p in &due {
+                            if let Some((at, _)) = self.retry.get_mut(p) {
+                                *at = now + LONGEST_BACKOFF;
+                            }
+                        }
+                        self.look_at_changes(&mut due);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => self.look_at_changes(&mut changed),
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -475,9 +519,7 @@ impl Source {
             self.look_at_changes(&mut pending);
         }
         let problems = lock(&self.problems);
-        let mut below = problems
-            .range(folder.clone()..)
-            .filter(|(p, _)| p.starts_with(&folder));
+        let mut below = problems.iter().filter(|((p, _), _)| p.starts_with(&folder));
         match below.next() {
             None => Ok(()),
             Some((_, first)) => Err(format!(
@@ -511,7 +553,7 @@ impl Source {
                 continue;
             }
             self.missing.remove(&folder);
-            lock(&self.problems).remove(&folder);
+            lock(&self.problems).remove(&(folder.clone(), Problem::Missing));
             if !FOLDER_BY_FOLDER && !self.watched.contains(&folder) {
                 self.watch(&folder, RecursiveMode::Recursive);
             }
@@ -539,6 +581,7 @@ impl Source {
             self.unwatch_below(path);
             self.new_keys.retain(|p, _| !p.starts_with(path));
             self.deferred.retain(|p, _| !p.starts_with(path));
+            self.retry.retain(|p, _| !p.starts_with(path));
             for folder in self.folders.clone() {
                 if folder.starts_with(path) {
                     self.missing(&folder);
@@ -563,9 +606,43 @@ impl Source {
     fn missing(&mut self, folder: &Path) {
         self.missing.insert(folder.to_owned());
         lock(&self.problems).insert(
-            folder.to_owned(),
+            (folder.to_owned(), Problem::Missing),
             format!("{} is missing", folder.display()),
         );
+    }
+
+    /// Notes a problem at `path`, and looks at it again later, waiting twice
+    /// as long each time it fails again.
+    fn failed(&mut self, path: &Path, kind: Problem, why: String) {
+        eprintln!("fridrive-agent: {why}");
+        lock(&self.problems).insert((path.to_owned(), kind), why);
+        let wait = match self.retry.get(path) {
+            Some((_, wait)) => (*wait * 2).min(LONGEST_BACKOFF),
+            None => RETRY,
+        };
+        self.retry
+            .insert(path.to_owned(), (Instant::now() + wait, wait));
+    }
+
+    /// Clears a problem at `path` once it is resolved.
+    fn settled(&mut self, path: &Path, kind: Problem) {
+        if lock(&self.problems)
+            .remove(&(path.to_owned(), kind))
+            .is_some()
+        {
+            self.retry.remove(path);
+        }
+    }
+
+    /// How long until something must be looked at again.
+    fn next_retry(&self) -> Option<Duration> {
+        let due = self
+            .retry
+            .values()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+            .min();
+        let missing = (!self.missing.is_empty()).then_some(RETRY);
+        due.into_iter().chain(missing).min()
     }
 
     /// Whether a File was last seen with this inode at another path.
@@ -640,11 +717,16 @@ impl Source {
         }
         match std::fs::read_dir(path) {
             Ok(entries) => {
+                self.settled(path, Problem::List);
                 for entry in entries.flatten() {
                     self.collect(&entry.path(), renamed, files);
                 }
             }
-            Err(e) => eprintln!("fridrive-agent: cannot list {}: {e}", path.display()),
+            Err(e) => self.failed(
+                path,
+                Problem::List,
+                format!("cannot list {}: {e}", path.display()),
+            ),
         }
     }
 
@@ -663,13 +745,13 @@ impl Source {
         {
             match self.record_file(&path, stat, renamed) {
                 Ok(Settled::Yes) => {
-                    lock(&self.problems).remove(&path);
+                    self.settled(&path, Problem::Record);
+                    lock(&self.problems).remove(&(path, Problem::KeepsChanging));
                 }
                 Ok(Settled::Later) => {}
                 Err(e) => {
                     let why = format!("cannot record {}: {e}", path.display());
-                    eprintln!("fridrive-agent: {why}");
-                    lock(&self.problems).insert(path, why);
+                    self.failed(&path, Problem::Record, why);
                 }
             }
         }
@@ -679,12 +761,12 @@ impl Source {
         match self.watcher.watch(dir, mode) {
             Ok(()) => {
                 self.watched.insert(dir.to_owned());
-                lock(&self.problems).remove(dir);
+                lock(&self.problems).remove(&(dir.to_owned(), Problem::Watch));
             }
             Err(e) => {
                 let why = format!("cannot watch {}: {e}", dir.display());
                 eprintln!("fridrive-agent: {why}");
-                lock(&self.problems).insert(dir.to_owned(), why);
+                lock(&self.problems).insert((dir.to_owned(), Problem::Watch), why);
             }
         }
     }
@@ -702,7 +784,8 @@ impl Source {
             let _ = self.watcher.unwatch(&dir);
             self.watched.remove(&dir);
         }
-        lock(&self.problems).retain(|p, _| !p.starts_with(path) || self.folders.contains(p));
+        lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
+        self.retry.retain(|p, _| !p.starts_with(path));
     }
 
     fn record_file(&mut self, path: &Path, stat: Stat, renamed: bool) -> Result<Settled, String> {
@@ -750,11 +833,11 @@ impl Source {
             return Ok(Settled::Yes);
         }
 
-        let waited = *self
+        let (since, wait) = *self
             .deferred
             .entry(path.to_owned())
-            .or_insert_with(Instant::now);
-        if being_written(stat) && waited.elapsed() < LONGEST_WAIT {
+            .or_insert_with(|| (Instant::now(), LONGEST_WAIT));
+        if being_written(stat) && since.elapsed() < wait {
             // Read once it stops changing, not on every burst while a
             // download or a copy is still writing it. Its move, if any, is
             // recorded now, with a change time that makes the next look
@@ -782,7 +865,17 @@ impl Source {
             (None, Some(key)) => key,
             (None, None) => self.vault.new_file_key().map_err(|e| e.to_string())?,
         };
-        let content = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let content = match std::fs::File::open(path) {
+            Ok(content) => content,
+            // Gone since it was found, such as a temporary file; the watcher
+            // reports that, and there is nothing to record.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.record(facts)?;
+                self.deferred.remove(path);
+                return Ok(Settled::Yes);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         // Chunks of a read that turns out to be stale, or that a crash
         // leaves unrecorded, stay in the Vault unreferenced until the Vault
         // learns to drop chunks no Version uses.
@@ -795,10 +888,13 @@ impl Source {
                 self.new_keys.insert(path.to_owned(), key);
             }
             self.record(facts)?;
-            if waited.elapsed() >= LONGEST_WAIT {
-                self.deferred.insert(path.to_owned(), Instant::now());
+            if since.elapsed() >= wait {
+                // Read anyway and torn again: wait twice as long next time.
+                let longer = (wait * 2).min(LONGEST_BACKOFF);
+                self.deferred
+                    .insert(path.to_owned(), (Instant::now(), longer));
                 lock(&self.problems).insert(
-                    path.to_owned(),
+                    (path.to_owned(), Problem::KeepsChanging),
                     format!(
                         "{} keeps changing; it is recorded once it stops long enough \
                          to be read whole",
