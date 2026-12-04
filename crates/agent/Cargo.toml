@@ -23,6 +23,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "
 fridrive-vault = { path = "../vault" }
 notify = "9.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+libc = "0.2.191"
 
 [dev-dependencies]
 serde_json = "1.0.154"

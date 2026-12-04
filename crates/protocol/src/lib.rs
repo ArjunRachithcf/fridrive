@@ -55,6 +55,43 @@ pub fn check_socket_path(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A time in milliseconds since the Unix epoch as FriDrive shows it: local,
+/// to the millisecond, in the form `fri restore --at` reads.
+pub fn shown_time(ms: u64) -> String {
+    use jiff::{Timestamp, tz::TimeZone};
+    match Timestamp::from_millisecond(ms as i64) {
+        Ok(t) => t
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+        Err(_) => format!("{ms} ms after 1970"),
+    }
+}
+
+/// An absolute path with symbolic links resolved (`/var` becomes
+/// `/private/var` on macOS), the way the Agent keeps watched folders: the
+/// part that exists is resolved and the rest, such as a deleted File's
+/// name, appended. The Agent resolves every path it is given this way.
+pub fn resolve(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return Ok(missing.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return Err(format!("{}: cannot resolve this path", path.display())),
+        }
+    }
+}
+
 /// The Agent's socket inside `home`.
 pub fn socket_path(home: &Path) -> PathBuf {
     home.join("agent.sock")
@@ -66,6 +103,65 @@ pub mod method {
     pub const INIT: &str = "init";
     pub const CONFIRM_PHRASE: &str = "confirm_phrase";
     pub const ADD: &str = "add";
+    pub const VERSIONS: &str = "versions";
+    pub const RESTORE: &str = "restore";
+}
+
+/// Parameters of the `versions` call: the File now (or, if it is in the
+/// Trash, last) at this absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsOf {
+    pub file: PathBuf,
+}
+
+/// Result of the `versions` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersions {
+    pub path: PathBuf,
+    /// When the File went to the Trash, if it is there; milliseconds since
+    /// the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_ms: Option<u64>,
+    /// Oldest first; the last one is the newest.
+    pub versions: Vec<VersionEntry>,
+}
+
+/// One Version in the `versions` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionEntry {
+    /// When it was recorded, in milliseconds since the Unix epoch. `restore`
+    /// picks Versions by this time.
+    pub recorded_ms: u64,
+    pub size: u64,
+    /// Where the File was when this Version was made.
+    pub path: PathBuf,
+}
+
+/// Parameters of the `restore` call: bring back the Version the File at this
+/// absolute path had at `at_ms` (milliseconds since the Unix epoch), that is
+/// the newest one recorded at or before then. Versions are timed by when the
+/// Agent recorded them, not by the file's modified time, so changes made
+/// while the Agent was stopped carry the time it started again. The current
+/// contents are kept as a Version first; the restored contents become the
+/// newest Version. A File in the Trash is put back first. The restored file
+/// keeps the permissions of the one it replaces, not its owner, extended
+/// attributes or ACLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    pub file: PathBuf,
+    pub at_ms: u64,
+}
+
+/// Result of the `restore` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub path: PathBuf,
+    /// When the Version that was brought back was recorded.
+    pub from_ms: u64,
+    /// Whether the File was in the Trash and was put back.
+    pub put_back: bool,
+    /// Whether that Version was already the newest, so no Version was added.
+    pub already_newest: bool,
 }
 
 /// Parameters of the `add` call: the folder to watch, as an absolute path.
@@ -168,6 +264,11 @@ impl RpcError {
     pub const LIBRARY_EXISTS: i64 = -32001;
     /// A call that needs a Library, on a Device without one.
     pub const NO_LIBRARY: i64 = -32002;
+    /// No File at the path asked for, or no Version of it at the time asked for.
+    pub const NOT_FOUND: i64 = -32003;
+    /// Not possible right now: the File is being written, or its watched
+    /// folder is missing; try again later.
+    pub const BUSY: i64 = -32004;
 }
 
 #[derive(Debug)]
@@ -299,6 +400,29 @@ impl Client {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn versions(&mut self, file: &Path) -> Result<FileVersions, ClientError> {
+        let params = VersionsOf {
+            file: file.to_owned(),
+        };
+        self.call(
+            method::VERSIONS,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn restore(&mut self, file: &Path, at_ms: u64) -> Result<Restored, ClientError> {
+        let params = Restore {
+            file: file.to_owned(),
+            at_ms,
+        };
+        self.call(
+            method::RESTORE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

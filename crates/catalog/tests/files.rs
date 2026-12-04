@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Origin, Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Get, Origin, Summary,
+    VersionId, Versions,
 };
 
 struct ManualClock(AtomicU64);
@@ -517,4 +518,76 @@ async fn re_adding_a_file_that_is_at_no_path_says_to_record_a_move() {
         format!("catalog: File {old} is no longer at any path; record a move to place it")
     );
     assert_eq!(catalog.read(Summary).unwrap().files, 2);
+}
+
+#[tokio::test]
+async fn a_trashed_file_keeps_its_path_and_versions_until_put_back() {
+    let (catalog, clock) = catalog();
+    let file = FileId::new();
+    catalog
+        .record(
+            Origin::User,
+            vec![
+                added(file, "/docs/a.txt"),
+                version(file, "/docs/a.txt", VersionId::new(), b"a"),
+            ],
+        )
+        .await
+        .unwrap();
+    let get = || catalog.read(Get(file)).unwrap().unwrap();
+    assert_eq!(
+        get(),
+        FileRecord {
+            path: Some(PathBuf::from("/docs/a.txt")),
+            trashed_ms: None
+        }
+    );
+
+    clock.set(2_000);
+    catalog
+        .record(Origin::User, vec![Fact::FileTrashed { file }])
+        .await
+        .unwrap();
+    clock.set(3_000);
+    // Trashed again: it keeps the time it first went to the Trash.
+    catalog
+        .record(Origin::User, vec![Fact::FileTrashed { file }])
+        .await
+        .unwrap();
+    assert_eq!(get().trashed_ms, Some(2_000));
+    assert_eq!(
+        catalog.read(FileAt(PathBuf::from("/docs/a.txt"))).unwrap(),
+        Some(file)
+    );
+    assert_eq!(catalog.read(Versions(file)).unwrap().len(), 1);
+    assert_eq!(catalog.read(Summary).unwrap().files, 1);
+
+    catalog
+        .record(Origin::User, vec![Fact::FilePutBack { file }])
+        .await
+        .unwrap();
+    assert_eq!(get().trashed_ms, None);
+    // Putting back a File that is not in the Trash changes nothing.
+    catalog
+        .record(Origin::User, vec![Fact::FilePutBack { file }])
+        .await
+        .unwrap();
+    assert_eq!(get().trashed_ms, None);
+}
+
+#[tokio::test]
+async fn trashing_an_unknown_file_is_refused_and_get_finds_nothing() {
+    let (catalog, _) = catalog();
+    let unknown = FileId::new();
+    for fact in [
+        Fact::FileTrashed { file: unknown },
+        Fact::FilePutBack { file: unknown },
+    ] {
+        let refused = catalog.record(Origin::User, vec![fact]).await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            format!("catalog: no File {unknown}")
+        );
+    }
+    assert_eq!(catalog.read(Get(unknown)).unwrap(), None);
 }
