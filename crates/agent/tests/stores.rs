@@ -84,8 +84,8 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     assert_eq!(status.stores, vec![StoreEntry::Vault]);
     assert_eq!(status.rule, None);
 
-    client.add_store(&disk).await.unwrap();
-    client.add_store(&disk).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
     client.set_rule(Rule { min_copies: 2 }).await.unwrap();
 
     let status = client.status().await.unwrap();
@@ -115,20 +115,55 @@ async fn a_store_never_overlaps_a_watched_folder_or_fridrives_own_storage() {
 
     let inside = photos.join("backup");
     std::fs::create_dir(&inside).unwrap();
-    let why = invalid(client.add_store(&inside).await);
+    let why = invalid(client.add_store(&inside, true).await);
     assert!(why.contains("watched folder"), "{why}");
-    let why = invalid(client.add_store(&watched).await);
+    let why = invalid(client.add_store(&watched, true).await);
     assert!(why.contains("watched folder"), "{why}");
-    let why = invalid(client.add_store(&home.join("vault")).await);
+    let why = invalid(client.add_store(&home.join("vault"), true).await);
     assert!(why.contains("own storage"), "{why}");
 
     // Nor is a folder holding a Store watched.
-    client.add_store(&disk).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
     let why = invalid(client.add(&disk).await);
     assert!(why.contains("Store"), "{why}");
     let why = invalid(client.add(&disk.join("..")).await);
     assert!(why.contains("Store"), "{why}");
     assert_eq!(client.status().await.unwrap().stores.len(), 2);
+}
+
+/// The tests' folders all sit on one disk, as a folder beside FriDrive's
+/// own storage would.
+#[tokio::test]
+async fn a_store_on_the_vaults_disk_is_added_only_when_asked() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+
+    let why = invalid(client.add_store(&disk, false).await);
+    assert!(why.contains("same disk"), "{why}");
+    assert_eq!(
+        client.status().await.unwrap().stores,
+        vec![StoreEntry::Vault]
+    );
+    assert_eq!(
+        std::fs::read_dir(&disk).unwrap().count(),
+        0,
+        "nothing written"
+    );
+
+    client.add_store(&disk, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 2);
+    // The marker that tells this Store from an empty mountpoint.
+    assert!(disk.join("fridrive-store").is_file());
+}
+
+#[tokio::test]
+async fn a_folder_already_another_store_is_refused() {
+    let (_root, home, _, disk) = dirs();
+    std::fs::write(disk.join("fridrive-store"), b"another Library's Store").unwrap();
+    let agent = started_with_library(&home).await;
+    let why = invalid(agent.client().await.add_store(&disk, true).await);
+    assert!(why.contains("another Store"), "{why}");
 }
 
 #[tokio::test]
@@ -137,9 +172,9 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
 
-    let why = invalid(client.add_store(&disk.join("unplugged")).await);
+    let why = invalid(client.add_store(&disk.join("unplugged"), true).await);
     assert!(why.contains("unplugged"), "{why}");
-    let why = invalid(client.add_store(Path::new("relative")).await);
+    let why = invalid(client.add_store(Path::new("relative"), true).await);
     assert!(why.contains("absolute"), "{why}");
     let why = invalid(client.set_rule(Rule { min_copies: 0 }).await);
     assert!(why.contains("at least 1"), "{why}");
@@ -155,7 +190,7 @@ async fn stores_and_rules_need_a_library() {
     let agent = start(&home).await;
     let mut client = agent.client().await;
     for result in [
-        client.add_store(&disk).await,
+        client.add_store(&disk, true).await,
         client.set_rule(Rule { min_copies: 2 }).await,
     ] {
         assert!(matches!(
@@ -175,7 +210,7 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     let (_root, home, watched, disk) = dirs();
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
-    client.add_store(&disk).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
     client.set_rule(Rule { min_copies: 2 }).await.unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     client.add(&watched).await.unwrap();

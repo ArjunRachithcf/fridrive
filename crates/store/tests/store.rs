@@ -6,28 +6,10 @@ use fridrive_store::{Fake, LocalDisk, Pack, PackName, Store};
 use fridrive_vault::Vault;
 
 const LIBRARY_KEY: [u8; 32] = [9; 32];
+const ID: &str = "4f3c6a1e-store";
 
-/// Packs as the Vault gives them out: the first one, then the same pack
-/// grown by a second Version, and the first pack of a large Version.
-fn packs(dir: &Path) -> (Pack, Pack, Pack) {
-    let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
-    let write = |vault: &mut Vault, content: Vec<u8>| {
-        let key = vault.new_file_key().unwrap();
-        vault.write(&key, content.as_slice()).unwrap()
-    };
-    let first = write(&mut vault, b"first".repeat(1000));
-    let n = vault.packs(&first).unwrap()[0];
-    let small = vault.pack(n).unwrap();
-    write(&mut vault, b"second".repeat(1000));
-    let grown = vault.pack(n).unwrap();
-    assert!(grown.bytes().len() > small.bytes().len());
-    let large = write(&mut vault, noise(20_000_000));
-    let other = vault.pack(vault.packs(&large).unwrap()[0]).unwrap();
-    (small, grown, other)
-}
-
-fn noise(len: usize) -> Vec<u8> {
-    let mut x = 88172645463325252u64;
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
     (0..len)
         .map(|_| {
             x ^= x << 13;
@@ -38,8 +20,36 @@ fn noise(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn name(s: &str) -> PackName {
-    PackName::new(s).unwrap()
+/// Writes `content` as a new File's Version and gives out its first pack,
+/// closed.
+fn pack_of(vault: &mut Vault, content: &[u8]) -> Pack {
+    let key = vault.new_file_key().unwrap();
+    let version = vault.write(&key, content).unwrap();
+    vault.close().unwrap();
+    vault.pack(vault.packs(&version).unwrap()[0]).unwrap()
+}
+
+/// Two closed packs as the Vault gives them out: a small one and the first
+/// pack of a large Version.
+fn packs(dir: &Path) -> (Pack, Pack) {
+    let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+    let small = pack_of(&mut vault, &b"small".repeat(1000));
+    let large = pack_of(&mut vault, &noise(20_000_000, 5));
+    (small, large)
+}
+
+/// Two different packs under the same name, as two copies of one Vault
+/// would make them.
+fn twins() -> (Pack, Pack, [tempfile::TempDir; 2]) {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    drop(Vault::open(a.path(), &LIBRARY_KEY).unwrap());
+    std::fs::create_dir(b.path().join("packs")).unwrap();
+    std::fs::copy(a.path().join("index.sqlite"), b.path().join("index.sqlite")).unwrap();
+    let one = pack_of(&mut Vault::open(a.path(), &LIBRARY_KEY).unwrap(), b"one");
+    let two = pack_of(&mut Vault::open(b.path(), &LIBRARY_KEY).unwrap(), b"two");
+    assert_eq!(one.name(), two.name());
+    assert_ne!(one.bytes(), two.bytes());
+    (one, two, [a, b])
 }
 
 fn sorted(mut names: Vec<PackName>) -> Vec<PackName> {
@@ -49,35 +59,41 @@ fn sorted(mut names: Vec<PackName>) -> Vec<PackName> {
 
 fn behaves_as_a_store(store: &dyn Store) {
     let vault = tempfile::tempdir().unwrap();
-    let (small, grown, other) = packs(vault.path());
+    let (small, large) = packs(vault.path());
+    let (small_name, large_name) = (PackName::of(&small).unwrap(), PackName::of(&large).unwrap());
 
     assert_eq!(store.list().unwrap(), vec![]);
-    assert_eq!(store.get(&name("a")).unwrap(), None);
+    assert_eq!(store.get(&small_name).unwrap(), None);
 
-    store.put(&name("a"), &small).unwrap();
-    store.put(&name("b"), &other).unwrap();
+    store.put(&small).unwrap();
+    store.put(&large).unwrap();
     assert_eq!(
-        store.get(&name("a")).unwrap().as_deref(),
+        store.get(&small_name).unwrap().as_deref(),
         Some(small.bytes())
     );
     assert_eq!(
-        store.get(&name("b")).unwrap().as_deref(),
-        Some(other.bytes())
+        store.get(&large_name).unwrap().as_deref(),
+        Some(large.bytes())
     );
-    assert_eq!(sorted(store.list().unwrap()), vec![name("a"), name("b")]);
-
-    // A pack grows in the Vault; putting it again replaces it.
-    store.put(&name("a"), &grown).unwrap();
     assert_eq!(
-        store.get(&name("a")).unwrap().as_deref(),
-        Some(grown.bytes())
+        sorted(store.list().unwrap()),
+        sorted(vec![small_name.clone(), large_name.clone()])
     );
-    assert_eq!(store.list().unwrap().len(), 2);
 
-    store.delete(&name("a")).unwrap();
-    store.delete(&name("a")).unwrap();
-    assert_eq!(store.get(&name("a")).unwrap(), None);
-    assert_eq!(store.list().unwrap(), vec![name("b")]);
+    // The same pack again changes nothing; a different one is refused.
+    store.put(&small).unwrap();
+    let (one, two, _dirs) = twins();
+    store.put(&one).unwrap();
+    let err = store.put(&two).unwrap_err().to_string();
+    assert!(err.contains("never replaced"), "{err}");
+    let one_name = PackName::of(&one).unwrap();
+    assert_eq!(store.get(&one_name).unwrap().as_deref(), Some(one.bytes()));
+
+    store.delete(&small_name).unwrap();
+    store.delete(&small_name).unwrap();
+    store.delete(&one_name).unwrap();
+    assert_eq!(store.get(&small_name).unwrap(), None);
+    assert_eq!(store.list().unwrap(), vec![large_name]);
 }
 
 #[test]
@@ -88,61 +104,94 @@ fn the_fake_store_behaves_as_a_store() {
 #[test]
 fn a_local_disk_store_behaves_as_a_store() {
     let disk = tempfile::tempdir().unwrap();
-    behaves_as_a_store(&LocalDisk::new(disk.path().to_owned()).unwrap());
+    behaves_as_a_store(&LocalDisk::create(disk.path().to_owned(), ID).unwrap());
 }
 
 #[test]
-fn a_local_disk_store_holds_only_its_pack_files() {
+fn a_local_disk_store_holds_its_marker_and_pack_files() {
     let disk = tempfile::tempdir().unwrap();
-    let store = LocalDisk::new(disk.path().to_owned()).unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
     let vault = tempfile::tempdir().unwrap();
-    let (small, _, other) = packs(vault.path());
-    store.put(&name("one"), &small).unwrap();
-    store.put(&name("two"), &other).unwrap();
+    let (small, large) = packs(vault.path());
+    store.put(&small).unwrap();
+    store.put(&large).unwrap();
 
     let mut files: Vec<String> = std::fs::read_dir(disk.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, ["one.pack", "two.pack"]);
-    assert_eq!(
-        std::fs::read(disk.path().join("one.pack")).unwrap(),
-        small.bytes()
-    );
+    let mut expected = vec![
+        "fridrive-store".to_owned(),
+        format!("{}.pack", small.name()),
+        format!("{}.pack", large.name()),
+    ];
+    expected.sort();
+    assert_eq!(files, expected);
+    let on_disk = std::fs::read(disk.path().join(format!("{}.pack", small.name()))).unwrap();
+    assert_eq!(on_disk, small.bytes());
 
-    // What a put cut short by a crash leaves is not a pack.
-    std::fs::write(disk.path().join("three.partial"), b"half").unwrap();
+    // What a put cut short leaves is not a pack, nor is anything else.
+    std::fs::write(disk.path().join("x.1-2.partial"), b"half").unwrap();
     std::fs::write(disk.path().join("notes.txt"), b"someone else's").unwrap();
-    assert_eq!(
-        sorted(store.list().unwrap()),
-        vec![name("one"), name("two")]
-    );
+    assert_eq!(store.list().unwrap().len(), 2);
 }
 
 #[test]
-fn an_unplugged_local_disk_fails_and_is_never_created() {
+fn an_unplugged_disk_is_never_taken_for_the_store() {
     let mount = tempfile::tempdir().unwrap();
     let root = mount.path().join("FriDrive");
-    let store = LocalDisk::new(root.clone()).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    LocalDisk::create(root.clone(), ID).unwrap();
     let vault = tempfile::tempdir().unwrap();
-    let (small, _, _) = packs(vault.path());
+    let (small, _) = packs(vault.path());
+    let name = PackName::of(&small).unwrap();
 
-    let err = store.put(&name("a"), &small).unwrap_err().to_string();
+    // Unplugged: the folder is gone, or its mountpoint is left empty.
+    std::fs::remove_dir_all(&root).unwrap();
+    let store = LocalDisk::open(root.clone(), ID);
+    let err = store.put(&small).unwrap_err().to_string();
     assert!(err.contains("is its disk connected"), "{err}");
-    assert!(store.get(&name("a")).is_err());
-    assert!(store.list().is_err());
-    assert!(store.delete(&name("a")).is_err());
-    assert!(!root.exists());
+    assert!(!root.exists(), "the folder is never created");
+    std::fs::create_dir(&root).unwrap();
+    for failed in [
+        store.put(&small).err(),
+        store.get(&name).err(),
+        store.list().err(),
+        store.delete(&name).err(),
+    ] {
+        let err = failed
+            .expect("an empty folder is not the Store")
+            .to_string();
+        assert!(err.contains("is its disk connected"), "{err}");
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn another_stores_folder_is_refused() {
+    let disk = tempfile::tempdir().unwrap();
+    LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let err = LocalDisk::create(disk.path().to_owned(), "another")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("another Store"), "{err}");
+    let err = LocalDisk::open(disk.path().to_owned(), "another")
+        .list()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another Store"), "{err}");
 }
 
 #[test]
 fn a_file_too_large_for_a_pack_is_refused() {
     let disk = tempfile::tempdir().unwrap();
-    let store = LocalDisk::new(disk.path().to_owned()).unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
     let file = std::fs::File::create(disk.path().join("huge.pack")).unwrap();
     file.set_len(fridrive_store::PACK_LIMIT + 1).unwrap();
-    assert!(store.get(&name("huge")).is_err());
+    assert!(store.get(&PackName::new("huge").unwrap()).is_err());
 }
 
 #[test]
@@ -165,6 +214,8 @@ fn pack_names_are_safe_file_names() {
 }
 
 #[test]
-fn a_local_disk_store_needs_an_absolute_path() {
-    assert!(LocalDisk::new("relative/folder".into()).is_err());
+fn a_local_disk_store_needs_an_absolute_path_to_a_folder() {
+    assert!(LocalDisk::create("relative/folder".into(), ID).is_err());
+    let disk = tempfile::tempdir().unwrap();
+    assert!(LocalDisk::create(disk.path().join("missing"), ID).is_err());
 }

@@ -2,9 +2,10 @@
 //!
 //! A Store only ever sees packs through `put`, `get`, `delete` and `list`.
 //! `put` takes a [`Pack`], which only the Vault makes, so a Store is never
-//! handed anything but encrypted packs of at most 16 MB. A pack in the Vault
-//! grows until it is full, so the same name may be put again with more
-//! bytes; what was there is replaced.
+//! handed anything but closed, encrypted packs of at most 16 MB. A pack is
+//! kept under its own name, which no other Device's Vault shares, and is
+//! never replaced: a closed pack never changes, so a different pack under
+//! the same name is refused.
 //!
 //! [`LocalDisk`] keeps packs in a folder, such as one on an external drive.
 //! [`Fake`] keeps them in memory, for tests.
@@ -14,15 +15,18 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 pub use fridrive_vault::{PACK_LIMIT, Pack};
 
 /// A place that holds encrypted packs.
 pub trait Store: Send + Sync {
-    /// Keeps `pack` under `name`, replacing any pack already there. Once
-    /// this returns, the pack is all there; until then, `get` returns what
-    /// was there before.
-    fn put(&self, name: &PackName, pack: &Pack) -> Result<()>;
+    /// Keeps `pack` under its name. Once this returns, the pack is all
+    /// there; until then, `get` finds nothing under its name. Putting the
+    /// same pack again changes nothing; a different pack under a name the
+    /// Store already holds is refused.
+    fn put(&self, pack: &Pack) -> Result<()>;
     /// The bytes kept under `name`, or `None` when the Store has no such
     /// pack. They are what a Store returned, so the Vault checks them
     /// before using them.
@@ -53,6 +57,11 @@ impl PackName {
         }
     }
 
+    /// The name `pack` is kept under.
+    pub fn of(pack: &Pack) -> Result<PackName> {
+        PackName::new(pack.name())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -77,74 +86,112 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A Store in a folder on a disk this Device can reach, such as an
-/// external drive. Each pack is a file `<name>.pack`, written beside as
-/// `<name>.partial` and renamed into place once it is on the disk.
-///
-/// The folder is never created: when it is not there, the disk is taken to
-/// be unplugged, and every call fails, rather than filling the empty
-/// mountpoint on the Device's own disk.
-pub struct LocalDisk {
-    root: PathBuf,
+fn different(name: &PackName) -> Error {
+    Error(format!(
+        "the Store already holds a different pack {name}; a pack is never replaced"
+    ))
 }
 
+/// A Store in a folder on a disk this Device can reach, such as an
+/// external drive. Each pack is a file `<name>.pack`, written beside it
+/// first and linked into place once it is on the disk.
+///
+/// The folder holds a marker file, `fridrive-store`, with the Store's id,
+/// written when the Store is created. Every call checks it, so an unplugged
+/// disk whose mountpoint is left as an empty folder, another disk mounted
+/// there, or another Store's folder is never taken for this Store: the call
+/// fails instead of filling the Device's own disk or finding no packs.
+pub struct LocalDisk {
+    root: PathBuf,
+    id: String,
+}
+
+const MARKER: &str = "fridrive-store";
 const PACK_EXT: &str = ".pack";
 const PARTIAL_EXT: &str = ".partial";
+/// A partial file this old is left from a put that stopped; it is removed.
+const STALE_PARTIAL: Duration = Duration::from_secs(60 * 60);
 
 impl LocalDisk {
-    /// A Store in `root`, an absolute path to a folder.
-    pub fn new(root: PathBuf) -> Result<LocalDisk> {
+    /// Makes `root`, an absolute path to a folder that exists, the Store
+    /// `id` by writing its marker there. Doing it again for the same `id`
+    /// changes nothing; a folder that is already another Store is refused.
+    pub fn create(root: PathBuf, id: &str) -> Result<LocalDisk> {
         if !root.is_absolute() {
             return Err(Error(format!("{} is not an absolute path", root.display())));
         }
-        Ok(LocalDisk { root })
+        if !root.is_dir() {
+            return Err(Error(format!("{} is not a folder", root.display())));
+        }
+        let store = LocalDisk {
+            root,
+            id: id.to_owned(),
+        };
+        match store.marker()? {
+            Some(found) if found == id => return Ok(store),
+            Some(_) => return Err(store.another()),
+            None => {}
+        }
+        let write = || -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(store.root.join(MARKER))?;
+            file.write_all(id.as_bytes())?;
+            file.sync_all()?;
+            File::open(&store.root)?.sync_all()
+        };
+        write().map_err(|e| store.io(e))?;
+        Ok(store)
+    }
+
+    /// The Store `id` in `root`, as `create` made it. Nothing is checked
+    /// until a call.
+    pub fn open(root: PathBuf, id: &str) -> LocalDisk {
+        LocalDisk {
+            root,
+            id: id.to_owned(),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// The Store's folder, once it is known to be there.
+    /// The id in the folder's marker, if it has one.
+    fn marker(&self) -> Result<Option<String>> {
+        match std::fs::read(self.root.join(MARKER)) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(self.io(e)),
+        }
+    }
+
+    /// The Store's folder, once it is known to be this Store's.
     fn folder(&self) -> Result<&Path> {
-        if self.root.is_dir() {
-            Ok(&self.root)
-        } else {
-            Err(Error(format!(
+        match self.marker() {
+            Ok(Some(found)) if found == self.id => Ok(&self.root),
+            Ok(Some(_)) => Err(self.another()),
+            Ok(None) | Err(_) => Err(Error(format!(
                 "the Store {} is not there; is its disk connected?",
                 self.root.display()
-            )))
+            ))),
         }
+    }
+
+    fn another(&self) -> Error {
+        Error(format!(
+            "{} holds another Store, of this or another Library",
+            self.root.display()
+        ))
     }
 
     fn io(&self, e: std::io::Error) -> Error {
         Error(format!("the Store {}: {e}", self.root.display()))
     }
-}
 
-impl Store for LocalDisk {
-    fn put(&self, name: &PackName, pack: &Pack) -> Result<()> {
-        let folder = self.folder()?;
-        let partial = folder.join(format!("{name}{PARTIAL_EXT}"));
-        let write = || -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&partial)?;
-            file.write_all(pack.bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&partial, folder.join(format!("{name}{PACK_EXT}")))?;
-            File::open(folder)?.sync_all()
-        };
-        write().map_err(|e| {
-            let _ = std::fs::remove_file(&partial);
-            self.io(e)
-        })
-    }
-
-    fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {
-        let path = self.folder()?.join(format!("{name}{PACK_EXT}"));
-        let file = match File::open(&path) {
+    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(self.io(e)),
@@ -158,6 +205,57 @@ impl Store for LocalDisk {
         }
         Ok(Some(bytes))
     }
+}
+
+/// Tells apart the partial files of puts running at once.
+static PUTS: AtomicU64 = AtomicU64::new(0);
+
+impl Store for LocalDisk {
+    fn put(&self, pack: &Pack) -> Result<()> {
+        let name = PackName::of(pack)?;
+        let folder = self.folder()?;
+        let path = folder.join(format!("{name}{PACK_EXT}"));
+        if let Some(held) = self.read(&path)? {
+            return if held == pack.bytes() {
+                Ok(())
+            } else {
+                Err(different(&name))
+            };
+        }
+        let partial = folder.join(format!(
+            "{name}.{}-{}{PARTIAL_EXT}",
+            std::process::id(),
+            PUTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write = || -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)?;
+            file.write_all(pack.bytes())?;
+            file.sync_all()?;
+            // A link, unlike a rename, never replaces a pack already there.
+            std::fs::hard_link(&partial, &path)?;
+            File::open(folder)?.sync_all()
+        };
+        let written = write();
+        let _ = std::fs::remove_file(&partial);
+        match written {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another put of this name got there first.
+                match self.read(&path)? {
+                    Some(held) if held == pack.bytes() => Ok(()),
+                    _ => Err(different(&name)),
+                }
+            }
+            Err(e) => Err(self.io(e)),
+        }
+    }
+
+    fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {
+        self.read(&self.folder()?.join(format!("{name}{PACK_EXT}")))
+    }
 
     fn delete(&self, name: &PackName) -> Result<()> {
         let path = self.folder()?.join(format!("{name}{PACK_EXT}"));
@@ -168,12 +266,26 @@ impl Store for LocalDisk {
         }
     }
 
+    /// Also removes what puts that stopped long ago left behind.
     fn list(&self) -> Result<Vec<PackName>> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(self.folder()?).map_err(|e| self.io(e))? {
             let entry = entry.map_err(|e| self.io(e))?;
-            let name = entry.file_name();
-            let name = name.to_str().and_then(|n| n.strip_suffix(PACK_EXT));
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if file_name.ends_with(PARTIAL_EXT) {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t + STALE_PARTIAL < SystemTime::now());
+                if stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                continue;
+            }
+            let name = file_name.strip_suffix(PACK_EXT);
             if let Some(name) = name.and_then(|n| PackName::new(n).ok()) {
                 names.push(name);
             }
@@ -197,9 +309,17 @@ impl Fake {
 }
 
 impl Store for Fake {
-    fn put(&self, name: &PackName, pack: &Pack) -> Result<()> {
-        self.packs().insert(name.clone(), pack.bytes().to_vec());
-        Ok(())
+    fn put(&self, pack: &Pack) -> Result<()> {
+        let name = PackName::of(pack)?;
+        let mut packs = self.packs();
+        match packs.get(&name) {
+            Some(held) if held == pack.bytes() => Ok(()),
+            Some(_) => Err(different(&name)),
+            None => {
+                packs.insert(name, pack.bytes().to_vec());
+                Ok(())
+            }
+        }
     }
 
     fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {

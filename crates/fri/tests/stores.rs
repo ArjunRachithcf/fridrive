@@ -65,7 +65,10 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     let shown = text(fri(&home, &["rules"]).stdout);
     assert!(shown.contains("No Rule set"), "{shown}");
 
-    let out = fri(&home, &["store", "add", disk.to_str().unwrap()]);
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
     assert!(out.status.success(), "{}", text(out.stderr));
     assert!(text(out.stdout).contains("Keeping Copies in"));
     let out = fri(&home, &["rules", "--copies", "2"]);

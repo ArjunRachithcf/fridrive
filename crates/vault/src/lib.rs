@@ -5,8 +5,8 @@
 //! and appends the new ones to packs of at most 16 MB (ADR 0005): a
 //! Version's new chunks go whole into the current pack when they fit there,
 //! and otherwise into fresh packs of their own, which nothing else joins. `read` streams the bytes
-//! back. `packs` and `pack` give out a Version's packs, the only thing a
-//! Store ever holds.
+//! back. `packs` and `pack` give out a Version's closed packs, the only
+//! thing a Store ever holds; `close` closes the pack being filled.
 //!
 //! ```text
 //! <dir>/lock                held while a Vault is open on this directory
@@ -90,21 +90,38 @@ impl Version {
     }
 }
 
-/// One pack of encrypted chunks, at most [`PACK_LIMIT`] bytes, as the Vault
-/// hands it to a Store. Only the Vault makes one, so a Store never sees
-/// anything but encrypted packs.
+/// One closed pack of encrypted chunks, at most [`PACK_LIMIT`] bytes, as
+/// the Vault hands it to a Store. Only the Vault makes one, so a Store never
+/// sees anything but encrypted packs; and a closed pack never changes, so a
+/// Store is given each pack once, whole.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Pack(Vec<u8>);
+pub struct Pack {
+    name: String,
+    bytes: Vec<u8>,
+}
 
 impl Pack {
+    /// The name it is kept under in every Store: this Vault's random id and
+    /// the pack's number, so packs from two Devices, or from a Vault made
+    /// again, never share a name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// The BLAKE3 hash of its bytes, to check a Store still holds it whole.
+    /// It is a hash of ciphertext, so it says nothing about the contents.
+    pub fn hash(&self) -> [u8; 32] {
+        *blake3::hash(&self.bytes).as_bytes()
     }
 }
 
 impl std::fmt::Debug for Pack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Pack({} bytes)", self.0.len())
+        write!(f, "Pack({}, {} bytes)", self.name, self.bytes.len())
     }
 }
 
@@ -144,12 +161,15 @@ type Tail = Option<(u32, i64)>;
 type Placed = ([u8; 32], u32, i64, i64);
 
 pub struct Vault {
+    /// Random, made when the Vault is; part of every pack's name.
+    id: [u8; 16],
     index: Connection,
     packs: PathBuf,
     wrap: XChaCha20Poly1305,
     tail: Tail,
-    /// Whether the tail pack holds a large Version's last chunks, so
-    /// nothing else may join it.
+    /// Whether the tail pack is closed: it holds a large Version's last
+    /// chunks, or was closed to be given out, so nothing else may join it.
+    /// Every pack before the tail is closed.
     tail_closed: bool,
     /// Held for the Vault's life, so one directory has one writer.
     _lock: File,
@@ -195,9 +215,17 @@ impl Vault {
                  tail_pack INTEGER NOT NULL,
                  tail_end  INTEGER NOT NULL
              );
-             -- The last pack of each Version that has packs of its own.
-             CREATE TABLE IF NOT EXISTS closed (pack INTEGER PRIMARY KEY);",
+             -- Packs closed while they were the tail.
+             CREATE TABLE IF NOT EXISTS closed (pack INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS vault (
+                 one INTEGER PRIMARY KEY CHECK (one = 1),
+                 id  BLOB NOT NULL
+             );",
         )?;
+        let mut id = [0; 16];
+        random(&mut id)?;
+        index.execute("INSERT OR IGNORE INTO vault (one, id) VALUES (1, ?1)", [id])?;
+        let id: [u8; 16] = index.query_row("SELECT id FROM vault", [], |r| r.get(0))?;
         let tail: Option<(i64, i64)> = index
             .query_row(
                 "SELECT pack, MAX(offset + len) FROM chunks
@@ -229,6 +257,7 @@ impl Vault {
         };
 
         let vault = Vault {
+            id,
             index,
             packs,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
@@ -363,10 +392,30 @@ impl Vault {
         Ok(packs)
     }
 
-    /// Pack `n` as it is now, up to the end of its last indexed chunk: what
-    /// a Store is given (ADR 0005). Packs only ever grow, at their end, so a
-    /// pack taken earlier still holds every chunk it held then.
+    /// Closes the pack being filled, so it can be given out with `pack`;
+    /// the next Version starts a new one. Close only when a Store needs
+    /// the pack now: every pack closed early is a small one.
+    pub fn close(&mut self) -> Result<()> {
+        if let Some((n, _)) = self.tail
+            && !self.tail_closed
+        {
+            self.index
+                .execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+            self.tail_closed = true;
+        }
+        Ok(())
+    }
+
+    /// Pack `n`, what a Store is given (ADR 0005). Only a closed pack is
+    /// given out, so a Store never holds a pack that later grows: putting
+    /// one again each time it grew would cost a whole upload per small File
+    /// and show each File's size and time in the jumps.
     pub fn pack(&self, n: u32) -> Result<Pack> {
+        if self.tail.is_some_and(|(last, _)| last == n) && !self.tail_closed {
+            return Err(Error(format!(
+                "pack {n} is still being filled; close it first"
+            )));
+        }
         let end: Option<i64> = self.index.query_row(
             "SELECT MAX(offset + len) FROM chunks WHERE pack = ?1",
             [n],
@@ -378,7 +427,11 @@ impl Vault {
         }
         let mut bytes = vec![0; end as usize];
         File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
-        Ok(Pack(bytes))
+        let id: String = self.id.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Pack {
+            name: format!("{id}-{n:08}"),
+            bytes,
+        })
     }
 
     /// Cuts `content` into chunks and appends the new ones to packs, without

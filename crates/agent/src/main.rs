@@ -2,7 +2,7 @@
 //! Every client talks to it over the local socket (ADR 0002).
 
 use std::fs::File;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,7 +22,6 @@ use folders::{Folders, RestoreError};
 use fridrive_catalog::{
     Fact, FileAt, Get, LibraryRule, Origin, StoreId, StoreKind, Stores, Summary, Versions,
 };
-use fridrive_store::Store;
 use library::Library;
 
 struct Agent {
@@ -202,7 +201,7 @@ impl Agent {
     }
 
     async fn add_store(&self, params: Value) -> Result<Value, RpcError> {
-        let AddStore { folder } = parse(params)?;
+        let AddStore { folder, same_disk } = parse(params)?;
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         if !folder.is_absolute() {
             return Err(invalid(format!(
@@ -237,21 +236,29 @@ impl Agent {
                 watched.display()
             )));
         }
-        fridrive_store::LocalDisk::new(folder.clone())
-            .and_then(|disk| disk.list())
-            .map_err(|e| invalid(e.to_string()))?;
         let kind = StoreKind::LocalDisk {
             device: library.device,
-            path: folder,
+            path: folder.clone(),
         };
         let stores = library.catalog.read(Stores).map_err(internal)?;
         if stores.iter().any(|s| s.kind == kind) {
             return Ok(Value::Null);
         }
-        let added = Fact::StoreAdded {
-            store: StoreId::new(),
-            kind,
-        };
+        // Device numbers can change across reboots, but at one moment two
+        // folders with the same one are on the same file system.
+        let disk_of = |path: &Path| std::fs::metadata(path).map(|m| m.dev());
+        if !same_disk && disk_of(&folder).map_err(internal)? == disk_of(&home).map_err(internal)? {
+            return Err(invalid(format!(
+                "{} is on the same disk as this Device's Vault, so a Copy there \
+                 would not survive that disk failing; to add it anyway, ask for \
+                 a Store on the same disk",
+                folder.display()
+            )));
+        }
+        let store = StoreId::new();
+        fridrive_store::LocalDisk::create(folder, &store.to_string())
+            .map_err(|e| invalid(e.to_string()))?;
+        let added = Fact::StoreAdded { store, kind };
         library
             .catalog
             .record(Origin::User, vec![added])

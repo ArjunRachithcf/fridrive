@@ -112,10 +112,16 @@ pub mod method {
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
 /// keep encrypted packs in, such as one on an external drive. It must
 /// exist, and must be neither inside nor around a watched folder or
-/// FriDrive's own storage. Adding the same folder again changes nothing.
+/// FriDrive's own storage. The Agent writes a marker file there, so the
+/// folder is never mistaken for the Store when its disk is unplugged.
+/// Adding the same folder again changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddStore {
     pub folder: PathBuf,
+    /// Accept a folder on the same disk as this Device's Vault. Its Copies
+    /// count toward the Rule, though they are lost with that disk.
+    #[serde(default)]
+    pub same_disk: bool,
 }
 
 /// Parameters of the `set_rule` call, and the Rule `status` reports: every
@@ -460,9 +466,10 @@ impl Client {
         .await
     }
 
-    pub async fn add_store(&mut self, folder: &Path) -> Result<(), ClientError> {
+    pub async fn add_store(&mut self, folder: &Path, same_disk: bool) -> Result<(), ClientError> {
         let params = AddStore {
             folder: folder.to_owned(),
+            same_disk,
         };
         self.call::<Value>(
             method::ADD_STORE,

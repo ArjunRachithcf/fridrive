@@ -18,9 +18,10 @@ commands:
   init           create a new Library on this Device
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state
-  store add <folder>
+  store add [--same-disk] <folder>
                  keep encrypted Copies in a folder, such as one on an
-                 external drive
+                 external drive; --same-disk accepts a folder on the disk
+                 FriDrive's own storage is on, whose Copies are lost with it
   rules          show the Rule every File follows
   rules --copies <n>
                  keep at least n Copies of every Version; only Copies held
@@ -61,7 +62,10 @@ fn main() {
         Some("status") => runtime.block_on(status()),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if args.len() == 3 && args[1] == "add" => {
-            runtime.block_on(add_store(&args[2]))
+            runtime.block_on(add_store(&args[2], false))
+        }
+        Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
+            runtime.block_on(add_store(&args[3], true))
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("rules") if args.len() == 3 && args[1] == "--copies" => {
@@ -125,11 +129,11 @@ async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn add_store(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    agent.add_store(&folder).await?;
+    agent.add_store(&folder, same_disk).await?;
     println!("Keeping Copies in {}", folder.display());
     Ok(())
 }
