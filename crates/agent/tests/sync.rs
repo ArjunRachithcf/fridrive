@@ -31,6 +31,8 @@ async fn start(home: &Path) -> RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            // A few changes a round, so syncs here take several.
+            .env("FRIDRIVE_SYNC_BATCH_BYTES", "2000")
             .spawn()
             .unwrap(),
         socket: socket_path(home),

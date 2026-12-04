@@ -149,6 +149,13 @@ fn signed_bytes(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpBatch(pub Vec<SignedOp>);
 
+impl SignedOp {
+    /// How many bytes it takes in `OpBatch::to_bytes`.
+    fn encoded_len(&self) -> usize {
+        32 + 8 + 8 + 4 + 8 + 8 + self.body.len() + self.prev.len() + self.sig.len()
+    }
+}
+
 impl OpBatch {
     /// The batch as bytes, to carry over a Link.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -353,6 +360,43 @@ pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
     }
     ops.sort_by_key(SignedOp::key);
     Ok(OpBatch(ops))
+}
+
+/// `ops_after`, cut so that `to_bytes` takes at most `max_bytes`, yet
+/// always holding one op `theirs` lacks, so a sync moves on. The newest op
+/// of each Device both hold is always kept, for `merge`'s check. Ops are
+/// in clock order, and each Device's in the order it numbered them, so
+/// cutting the ones `theirs` lacks after the first that does not fit
+/// leaves a run of each Device's ops with no gap: the receiver's Frontier
+/// moves up and its next `ops_after` asks for the rest.
+pub(crate) fn ops_after_within(
+    db: &Connection,
+    theirs: &Frontier,
+    max_bytes: usize,
+) -> Result<OpBatch> {
+    let OpBatch(ops) = ops_after(db, theirs)?;
+    let held = |op: &SignedOp| op.seq <= theirs.0.get(&op.device).copied().unwrap_or(0);
+    let mut size = 8; // the count in front
+    let (mut new, mut full) = (0, false);
+    let mut kept = Vec::new();
+    for op in ops {
+        if held(&op) {
+            size += op.encoded_len();
+            kept.push(op);
+            continue;
+        }
+        if full {
+            continue;
+        }
+        size += op.encoded_len();
+        if size > max_bytes && new > 0 {
+            full = true;
+            continue;
+        }
+        new += 1;
+        kept.push(op);
+    }
+    Ok(OpBatch(kept))
 }
 
 /// Every op in the log, in the order they are applied.

@@ -86,9 +86,11 @@ const MAX_WAITING: usize = 8;
 /// shown an invite yet; more are closed at once.
 const MAX_JOIN_CONNECTIONS: usize = 32;
 /// The most bytes of Catalog changes one batch may hold. A batch is
-/// buffered whole, so this times `MAX_SYNCS` bounds what syncs take; a
-/// Catalog whose changes outgrow it needs batches sent in parts.
+/// buffered whole, so this times `MAX_SYNCS` bounds what syncs take; more
+/// changes than fit go over several rounds of one sync.
 const MAX_OPS: usize = 256 << 20;
+/// The most rounds one sync makes.
+const MAX_ROUNDS: usize = 10_000;
 /// The most bytes of the Library a joining Device takes in, once.
 const MAX_HANDED: usize = 1 << 30;
 /// The most bytes a Device's address or Frontier may take.
@@ -384,6 +386,8 @@ pub struct Links {
     shared: Arc<Shared>,
     catalog: Arc<Catalog>,
     addresses: Arc<Addresses>,
+    /// The most bytes of changes one sync round sends.
+    batch_bytes: usize,
 }
 
 impl Links {
@@ -404,6 +408,11 @@ impl Links {
             shared: shared.clone(),
             catalog: catalog.clone(),
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
+            batch_bytes: std::env::var("FRIDRIVE_SYNC_BATCH_BYTES")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .map_or(MAX_OPS, |n: usize| n.min(MAX_OPS)),
         };
         let serving = Serving {
             catalog,
@@ -486,12 +495,27 @@ impl Links {
     }
 
     /// Brings this Catalog and `device`'s level (`fridrive/sync/1`).
+    /// Each round sends at most `batch_bytes` of changes each way, so
+    /// rounds go on while either end took in something new; a Device back
+    /// after long away catches up over several. `MAX_ROUNDS` keeps a
+    /// Device that always claims news from holding the worker.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
+        for _ in 0..MAX_ROUNDS {
+            let (here, there) = self.sync_round(device).await?;
+            if here == 0 && there == 0 {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// One round of `sync`: how many changes were new here, and there.
+    async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64), String> {
         let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            self.exchange(&conn, &mut send, &mut recv).await?;
+            let here = self.exchange(&conn, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -499,7 +523,7 @@ impl Links {
                 .await
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
-            Ok(())
+            Ok((here, u64::from_le_bytes(added)))
         }
         .await;
         conn.close(0u32.into(), b"done");
@@ -531,7 +555,10 @@ impl Links {
         }
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
-        let lacking = self.catalog.ops_after(&theirs).map_err(|e| failed(&e))?;
+        let lacking = self
+            .catalog
+            .ops_after_within(&theirs, self.batch_bytes)
+            .map_err(|e| failed(&e))?;
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
