@@ -1,0 +1,322 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use fridrive_vault::{Vault, Version};
+
+const LIBRARY_KEY: [u8; 32] = [7; 32];
+const MIB: usize = 1024 * 1024;
+
+/// Deterministic incompressible bytes, so chunk boundaries are realistic.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Bytes in every file under `dir`.
+fn stored_bytes(dir: &Path) -> u64 {
+    files(dir).iter().map(|f| f.metadata().unwrap().len()).sum()
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn read(vault: &Vault, version: &Version) -> Vec<u8> {
+    let mut out = Vec::new();
+    vault.read(version, &mut out).unwrap();
+    out
+}
+
+fn packs(dir: &Path) -> Vec<PathBuf> {
+    let mut packs: Vec<_> = files(dir)
+        .into_iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "pack"))
+        .collect();
+    packs.sort();
+    packs
+}
+
+#[test]
+fn write_then_read_is_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    for content in [Vec::new(), b"hello, Library".to_vec(), noise(5 * MIB, 1)] {
+        let key = vault.new_file_key().unwrap();
+        let version = vault.write(&key, content.as_slice()).unwrap();
+        assert_eq!(read(&vault, &version), content);
+    }
+}
+
+#[test]
+fn writes_from_a_file_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.bin");
+    let content = noise(2 * MIB, 2);
+    std::fs::write(&source, &content).unwrap();
+    let mut vault = Vault::open(&dir.path().join("vault"), &LIBRARY_KEY).unwrap();
+
+    let key = vault.new_file_key().unwrap();
+    let version = vault
+        .write(&key, std::fs::File::open(&source).unwrap())
+        .unwrap();
+    assert_eq!(read(&vault, &version), content);
+}
+
+#[test]
+fn unchanged_chunks_are_stored_once_across_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let first = noise(6 * MIB, 3);
+    let v1 = vault.write(&key, first.as_slice()).unwrap();
+    let after_first = stored_bytes(dir.path());
+    assert!(after_first >= first.len() as u64);
+
+    let again = vault.write(&key, first.as_slice()).unwrap();
+    assert_eq!(
+        stored_bytes(dir.path()),
+        after_first,
+        "same content, nothing new"
+    );
+    assert_eq!(read(&vault, &again), first);
+
+    let mut second = first.clone();
+    second[3 * MIB..3 * MIB + 100].copy_from_slice(&[0xAA; 100]);
+    let v2 = vault.write(&key, second.as_slice()).unwrap();
+    let grew = stored_bytes(dir.path()) - after_first;
+    assert!(grew > 0);
+    assert!(
+        grew < first.len() as u64 / 2,
+        "a 100-byte edit stored {grew} new bytes"
+    );
+
+    assert_eq!(read(&vault, &v1), first);
+    assert_eq!(read(&vault, &v2), second);
+}
+
+#[test]
+fn nothing_in_the_vault_is_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let marker = b"FRIDRIVE-PLAINTEXT-MARKER-0123456789";
+    let content: Vec<u8> = marker.iter().copied().cycle().take(MIB).collect();
+    let key = vault.new_file_key().unwrap();
+    let small = vault.new_file_key().unwrap();
+    vault.write(&key, content.as_slice()).unwrap();
+    vault.write(&small, &marker[..]).unwrap();
+    drop(vault);
+
+    let files = files(dir.path());
+    assert!(
+        files
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "pack"))
+    );
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(
+            !bytes.windows(16).any(|w| w == &marker[..16]),
+            "{} holds plaintext",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn a_reopened_vault_reads_earlier_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = noise(3 * MIB, 4);
+    let stored = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        let version = vault.write(&key, content.as_slice()).unwrap();
+        serde_json::to_string(&version).unwrap()
+    };
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let version: Version = serde_json::from_str(&stored).unwrap();
+    assert_eq!(read(&vault, &version), content);
+
+    // New writes after reopening leave the earlier ones intact.
+    let key = vault.new_file_key().unwrap();
+    let other = noise(2 * MIB, 5);
+    let later = vault.write(&key, other.as_slice()).unwrap();
+    assert_eq!(read(&vault, &later), other);
+    assert_eq!(read(&vault, &version), content);
+}
+
+#[test]
+fn the_same_content_in_two_files_reads_back_from_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let content = noise(MIB, 6);
+    let a = vault.new_file_key().unwrap();
+    let b = vault.new_file_key().unwrap();
+    let va = vault.write(&a, content.as_slice()).unwrap();
+    let vb = vault.write(&b, content.as_slice()).unwrap();
+    assert_eq!(read(&vault, &va), content);
+    assert_eq!(read(&vault, &vb), content);
+}
+
+#[test]
+fn the_wrong_library_key_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let version = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, &b"secret"[..]).unwrap()
+    };
+
+    let vault = Vault::open(dir.path(), &[8; 32]).unwrap();
+    assert!(vault.read(&version, Vec::new()).is_err());
+}
+
+#[test]
+fn a_large_version_spans_packs_of_at_most_16_mb() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = noise(17 * MIB, 7);
+    let version = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, content.as_slice()).unwrap()
+    };
+
+    let packs = packs(dir.path());
+    assert!(packs.len() >= 2);
+    for pack in &packs {
+        assert!(pack.metadata().unwrap().len() <= 16_000_000);
+    }
+    let vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(read(&vault, &version), content);
+}
+
+/// Hands out `data`, then panics as if the process died mid-write.
+struct DiesAfter(std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for DiesAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf)? {
+            0 => panic!("the process dies"),
+            n => Ok(n),
+        }
+    }
+}
+
+#[test]
+fn a_first_write_cut_short_by_a_crash_is_dropped_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        // Over a pack plus the chunker's read-ahead, so chunks reach a pack
+        // before the "crash".
+        let dies = DiesAfter(std::io::Cursor::new(noise(22 * MIB, 8)));
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = vault.write(&key, dies);
+        }));
+        assert!(crashed.is_err());
+    }
+    assert!(!packs(dir.path()).is_empty(), "the crash left a torn pack");
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert!(packs(dir.path()).is_empty());
+    let content = noise(MIB, 10);
+    let key = vault.new_file_key().unwrap();
+    let version = vault.write(&key, content.as_slice()).unwrap();
+    assert_eq!(read(&vault, &version), content);
+}
+
+#[test]
+fn bytes_the_index_does_not_know_are_refused_not_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, noise(MIB, 9).as_slice()).unwrap();
+    }
+    let tail = packs(dir.path()).pop().unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&tail)
+        .unwrap()
+        .write_all(&[0; 1000])
+        .unwrap();
+    let grown = tail.metadata().unwrap().len();
+
+    let err = Vault::open(dir.path(), &LIBRARY_KEY).err().unwrap();
+    assert!(err.to_string().contains("stale"), "{err}");
+    assert_eq!(tail.metadata().unwrap().len(), grown);
+}
+
+#[test]
+fn a_vault_has_one_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let _vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert!(Vault::open(dir.path(), &LIBRARY_KEY).is_err());
+}
+
+#[test]
+fn an_altered_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let version = vault.write(&key, noise(3 * MIB, 11).as_slice()).unwrap();
+
+    let mut json: serde_json::Value = serde_json::to_value(&version).unwrap();
+    json["chunks"].as_array_mut().unwrap().pop();
+    let truncated: Version = serde_json::from_value(json).unwrap();
+    assert!(vault.read(&truncated, Vec::new()).is_err());
+}
+
+#[test]
+fn a_small_version_after_a_nearly_full_pack_lands_whole_in_a_new_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let big = noise(15_500_000, 12);
+    let key = vault.new_file_key().unwrap();
+    vault.write(&key, big.as_slice()).unwrap();
+    let first = packs(dir.path());
+    assert_eq!(first.len(), 1);
+    let full = first[0].metadata().unwrap().len();
+
+    let small = noise(MIB, 13);
+    let key = vault.new_file_key().unwrap();
+    let version = vault.write(&key, small.as_slice()).unwrap();
+    let after = packs(dir.path());
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].metadata().unwrap().len(), full);
+    assert!(after[1].metadata().unwrap().len() >= MIB as u64);
+    assert_eq!(read(&vault, &version), small);
+}
+
+#[test]
+fn packs_without_their_index_are_refused_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, noise(MIB, 14).as_slice()).unwrap();
+    }
+    let before = packs(dir.path());
+    std::fs::remove_file(dir.path().join("index.sqlite")).unwrap();
+
+    let err = Vault::open(dir.path(), &LIBRARY_KEY).err().unwrap();
+    assert!(err.to_string().contains("index is missing"), "{err}");
+    assert_eq!(packs(dir.path()), before);
+}
