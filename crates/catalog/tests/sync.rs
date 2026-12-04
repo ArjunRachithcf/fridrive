@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryId, LibraryRule,
-    MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary,
-    VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack, LibraryId,
+    LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores,
+    Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -446,7 +446,7 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
 }
 
 #[tokio::test]
-async fn a_batch_survives_being_carried_as_bytes() {
+async fn a_frontier_and_a_batch_survive_being_carried_as_bytes() {
     let devices = library(2).await;
     let (a, b) = (&devices[0], &devices[1]);
     let file = FileId::new();
@@ -470,7 +470,10 @@ async fn a_batch_survives_being_carried_as_bytes() {
         )
         .await
         .unwrap();
-    let batch = b.catalog.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    let frontier = a.catalog.frontier().unwrap();
+    let carried = Frontier::from_bytes(&frontier.to_bytes()).unwrap();
+    assert_eq!(carried, frontier);
+    let batch = b.catalog.ops_after(&carried).unwrap();
     let carried = OpBatch::from_bytes(&batch.to_bytes()).unwrap();
     a.catalog.merge(carried).await.unwrap();
     assert_eq!(
@@ -880,4 +883,60 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
         new.catalog.read(LibraryRule).unwrap().map(|r| r.min_copies),
         Some(2)
     );
+}
+
+#[tokio::test]
+async fn batches_cut_to_a_size_converge_over_several_rounds() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let mut ids = Ids::default();
+    for (n, device) in [(0u64, a), (1, b), (2, a), (3, b), (4, a), (5, b)] {
+        device.clock.0.store(10_000 + n, Ordering::SeqCst);
+        let file = FileId::new();
+        ids.files.push(file);
+        let path = format!("/l/{n}");
+        device
+            .catalog
+            .record(
+                Origin::User,
+                vec![
+                    Fact::FileAdded {
+                        file,
+                        path: path.clone().into(),
+                    },
+                    Fact::VersionAdded {
+                        file,
+                        version: VersionId::new(),
+                        path: path.into(),
+                        content: vec![n as u8; 100],
+                        size: 100,
+                        modified_ms: n,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    // Room for about one change per batch, carried as bytes.
+    let mut rounds = 0;
+    loop {
+        let mut added = 0;
+        for (from, to) in [(a, b), (b, a)] {
+            let batch = from
+                .catalog
+                .ops_after_within(&to.catalog.frontier().unwrap(), 400)
+                .unwrap();
+            let carried = OpBatch::from_bytes(&batch.to_bytes()).unwrap();
+            let report = to.catalog.merge(carried).await.unwrap();
+            assert_eq!((report.held_back, report.forged), (vec![], 0));
+            added += report.added;
+        }
+        if added == 0 {
+            break;
+        }
+        rounds += 1;
+    }
+    assert!(rounds > 2, "the changes took {rounds} rounds");
+    assert_eq!(snapshot(&a.catalog, &ids), snapshot(&b.catalog, &ids));
+    assert_eq!(a.catalog.read(Summary).unwrap().files, 6);
 }

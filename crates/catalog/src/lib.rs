@@ -412,6 +412,38 @@ impl sealed::Run for Get {
     }
 }
 
+/// Every File at a path and not in the Trash, by path (as bytes).
+pub struct Files;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub file: FileId,
+    /// In canonical form.
+    pub path: PathBuf,
+}
+
+impl Query for Files {}
+
+impl sealed::Run for Files {
+    type Output = Vec<Listed>;
+    fn run(&self, db: &Connection) -> Result<Vec<Listed>> {
+        let mut stmt = db.prepare(
+            "SELECT files.id, files.path FROM files
+             WHERE files.path IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+             ORDER BY files.path",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Listed {
+                    file: FileId(r.get(0)?),
+                    path: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// Every Store, in the order they were added.
 pub struct Stores;
 
@@ -815,6 +847,13 @@ impl Catalog {
     /// Every change this Catalog holds that `theirs` lacks.
     pub fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch> {
         log::ops_after(&self.lock(), theirs)
+    }
+
+    /// The first of the changes `ops_after` gives, as many as fit in
+    /// `max_bytes` as bytes (at least one): a receiver that merges them
+    /// asks for the rest with its next Frontier.
+    pub fn ops_after_within(&self, theirs: &Frontier, max_bytes: usize) -> Result<OpBatch> {
+        log::ops_after_within(&self.lock(), theirs, max_bytes)
     }
 
     /// Takes in changes from another Catalog. Catalogs that hold the same

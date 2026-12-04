@@ -220,7 +220,7 @@ async fn a_request_never_approved_leaves_the_device_without_a_library() {
 }
 
 #[tokio::test]
-async fn a_device_not_approved_cannot_send_changes() {
+async fn a_device_not_approved_can_neither_sync_nor_download() {
     let a_home = tempfile::tempdir().unwrap();
     let a = first_device(a_home.path()).await;
     let mut client = a.client().await;
@@ -228,7 +228,10 @@ async fn a_device_not_approved_cannot_send_changes() {
     let before = client.status().await.unwrap();
 
     let stranger = endpoint(post_quantum(), Vec::new()).await;
-    let answer = send(&stranger, to, b"fridrive/ops/1", b"anything").await;
+    let answer = send(&stranger, to.clone(), b"fridrive/sync/1", b"anything").await;
+    assert_eq!(answer, Err(2), "refused as not approved");
+    // Nor can it download anything.
+    let answer = send(&stranger, to, b"fridrive/get/1", &[0; 32]).await;
     assert_eq!(answer, Err(2), "refused as not approved");
     assert_eq!(client.status().await.unwrap(), before);
 }

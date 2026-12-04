@@ -474,6 +474,34 @@ fn restore_leftover(path: &Path) -> bool {
 
 const RESTORE_SUFFIX: &str = ".fridrive-restore.tmp";
 
+/// How `fri get` names the file it fills beside where it writes (see
+/// `get`): never recorded, and removed once `GET_STALE` old, so only one
+/// an Agent stopped midway left behind goes.
+pub(crate) const GET_SUFFIX: &str = ".fridrive-get.tmp";
+const GET_STALE: Duration = Duration::from_secs(60 * 60);
+
+/// Whether `path` is named as a file a `get` fills or left behind:
+/// `.<name>.<16 hex digits>.fridrive-get.tmp`.
+fn get_leftover(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(GET_SUFFIX))
+    else {
+        return false;
+    };
+    let Some((name, random)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !name.is_empty()
+        && random.len() == 16
+        && random
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A volume id; see `volume_of`.
 type Volume = Vec<u8>;
 
@@ -955,6 +983,21 @@ impl Source {
             && self.folders.iter().any(|f| path.starts_with(f))
         {
             let _ = std::fs::remove_file(path);
+            return;
+        }
+        // Never recorded (its name ends in `.tmp`). A `get` may be filling
+        // it on another thread: only an old one goes, and only from a
+        // watched folder that is not excluded.
+        if meta.is_file() && get_leftover(path) {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > GET_STALE);
+            let watched = path.parent().is_some_and(|p| !self.excluded(p, true));
+            if stale && watched {
+                let _ = std::fs::remove_file(path);
+            }
             return;
         }
         if self.excluded(path, meta.is_dir()) {
@@ -1646,7 +1689,7 @@ impl Source {
 /// exFAT on macOS) an empty file claims `to` (created only if nothing is
 /// there) and `from` is renamed over it, if the claim is still the one
 /// made: the contents appear whole, never half-copied.
-fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     let unsupported = |e: &std::io::Error, also: &[i32]| {
         e.kind() == std::io::ErrorKind::Unsupported
             || e.raw_os_error().is_some_and(|code| {

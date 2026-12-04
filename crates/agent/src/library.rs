@@ -11,6 +11,9 @@
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
 //! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
+//! <home>/addresses.json     where other Devices were last heard (see `link`)
+//! <home>/downloads/         Versions being downloaded, emptied at start
+//!                           (see `get`)
 //! <home>/vault/             the Vault
 //! ```
 //!
@@ -43,6 +46,12 @@ pub struct Library {
     pub id: String,
     /// How other Devices reach this one.
     pub links: Links,
+    pub vault: Arc<Mutex<Vault>>,
+    /// The Store that is this Device's Vault: a File whose newest Version
+    /// has no Copy there is a Placeholder here.
+    pub vault_store: StoreId,
+    /// Where downloads wait to be written into the Vault.
+    pub downloads: PathBuf,
     home: PathBuf,
 }
 
@@ -71,19 +80,36 @@ impl Library {
         let library = library_id(&library_key);
         let catalog = Arc::new(open_catalog(catalog_path(home), library, &device_key)?);
         let device = DeviceKey::from_bytes(&device_key).device();
-        let links = Links::start(&device_key, library_key, catalog.clone()).await?;
         let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
+        // What a download cut short by a stop left: never checked, so gone.
+        let downloads = home.join("downloads");
+        let _ = std::fs::remove_dir_all(&downloads);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&downloads)
+            .map_err(|e| format!("cannot create {}: {e}", downloads.display()))?;
         let vault_store = vault_store(&catalog, device, vault.id()).await?;
         let vault = Arc::new(Mutex::new(vault));
+        let links = Links::start(
+            home,
+            &device_key,
+            library_key,
+            catalog.clone(),
+            vault.clone(),
+        )
+        .await?;
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
-        mover::start(catalog.clone(), vault, device, id.clone());
+        mover::start(catalog.clone(), vault.clone(), device, id.clone());
         Ok(Some(Library {
             catalog,
             folders,
             device,
             id,
             links,
+            vault,
+            vault_store,
+            downloads,
             home: home.to_owned(),
         }))
     }
