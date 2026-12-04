@@ -367,6 +367,7 @@ impl Agent {
         if self.library.lock().await.is_some() {
             return Err(library_exists());
         }
+        Library::can_found(&self.home).map_err(internal)?;
         let device_key = library::random_key().map_err(internal)?;
         let asked = link::Joining::ask(&device_key, &ticket)
             .await

@@ -230,3 +230,79 @@ async fn keys_are_readable_only_by_the_user() {
     }
     assert!(!home.path().join("library.sqlite.new").exists());
 }
+
+/// Moves the Catalog, with its SQLite side files, from `from` to `to` in
+/// `home`.
+fn move_catalog(home: &Path, from: &str, to: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::rename(
+            home.join(format!("{from}{suffix}")),
+            home.join(format!("{to}{suffix}")),
+        );
+    }
+}
+
+#[tokio::test]
+async fn keys_without_their_catalog_are_never_removed_or_overwritten() {
+    let home = tempfile::tempdir().unwrap();
+    let key = || std::fs::read(home.path().join("keys/library.key")).unwrap();
+    {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        client.init().await.unwrap();
+    }
+    let before = key();
+    // As when a backup tool moved the Catalog aside.
+    move_catalog(home.path(), "library.sqlite", "moved.sqlite");
+    {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        assert_eq!(client.status().await.unwrap().health, Health::NoLibrary);
+        assert!(client.init().await.is_err());
+        assert!(client.join("fri-anything").await.is_err());
+    }
+    assert_eq!(key(), before);
+    assert!(home.path().join("keys/device.key").exists());
+
+    move_catalog(home.path(), "moved.sqlite", "library.sqlite");
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert_eq!(client.status().await.unwrap().devices, 1);
+}
+
+#[tokio::test]
+async fn keys_a_library_being_made_left_behind_are_removed() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("keys")).unwrap();
+    std::fs::write(home.path().join("keys/library.key"), [1; 32]).unwrap();
+    std::fs::write(home.path().join("keys/device.key"), [2; 32]).unwrap();
+    std::fs::write(home.path().join("founding"), b"").unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert_eq!(client.status().await.unwrap().health, Health::NoLibrary);
+    assert!(!home.path().join("keys/library.key").exists());
+    assert!(!home.path().join("founding").exists());
+    client.init().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_library_made_but_not_opened_is_kept_for_the_next_start() {
+    let home = tempfile::tempdir().unwrap();
+    // The Vault cannot be made where a file is.
+    std::fs::write(home.path().join("vault"), b"in the way").unwrap();
+    {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        assert!(client.init().await.is_err());
+        assert!(client.init().await.is_err(), "never made over it");
+    }
+    assert!(home.path().join("library.sqlite").exists());
+    assert!(home.path().join("keys/library.key").exists());
+    assert!(!home.path().join("founding").exists());
+
+    std::fs::remove_file(home.path().join("vault")).unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!((status.health, status.devices), (Health::Ok, 1));
+}

@@ -215,9 +215,10 @@ impl Shared {
 
     /// Uses up `secret`'s invite; returns whether it was still open.
     fn use_invite(&self, secret: &[u8; 16]) -> bool {
-        let open = self.invited(secret);
         let mut invites = self.invites.lock().expect("never poisoned");
-        invites.retain(|i| i.secret != *secret);
+        let now = Instant::now();
+        let open = invites.iter().any(|i| i.until > now && i.secret == *secret);
+        invites.retain(|i| i.until > now && i.secret != *secret);
         open
     }
 }
@@ -455,24 +456,32 @@ impl Serving {
             .record(Origin::User, vec![Fact::DeviceApproved { device }])
             .await
             .map_err(|e| e.to_string())?;
-        let ops = self
-            .catalog
-            .ops_after(&Frontier::default())
-            .map_err(|e| e.to_string())?;
-        let lost = |e: &dyn std::fmt::Display| format!("the joining Device was lost: {e}");
-        send.write_all(&self.library_key)
-            .await
-            .map_err(|e| lost(&e))?;
-        send.write_all(&ops.to_bytes())
-            .await
-            .map_err(|e| lost(&e))?;
-        send.finish().map_err(|e| lost(&e))?;
-        match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
-            Ok(Ok(ack)) if ack == b"ok" => Ok(()),
-            Ok(Ok(_)) => Err("the joining Device could not take the Library".into()),
-            Ok(Err(e)) => Err(lost(&e)),
-            Err(_) => Err("the joining Device did not take the Library in time".into()),
-        }
+        let handed = async {
+            let ops = self
+                .catalog
+                .ops_after(&Frontier::default())
+                .map_err(|e| e.to_string())?;
+            let lost = |e: &dyn std::fmt::Display| format!("the joining Device was lost: {e}");
+            send.write_all(&self.library_key)
+                .await
+                .map_err(|e| lost(&e))?;
+            send.write_all(&ops.to_bytes())
+                .await
+                .map_err(|e| lost(&e))?;
+            send.finish().map_err(|e| lost(&e))?;
+            match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
+                Ok(Ok(ack)) if ack == b"ok" => Ok(()),
+                Ok(Ok(_)) => Err("the joining Device could not take the Library".to_owned()),
+                Ok(Err(e)) => Err(lost(&e)),
+                Err(_) => Err("the joining Device did not take the Library in time".to_owned()),
+            }
+        };
+        handed.await.map_err(|e| {
+            format!(
+                "{e}. It was approved first, so `fri status` counts it, though it may \
+                 hold nothing; join again from it"
+            )
+        })
     }
 
     /// Takes in the changes an approved Device sends.

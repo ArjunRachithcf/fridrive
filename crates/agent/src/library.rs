@@ -9,6 +9,7 @@
 //!                           (32 bytes, 0600)
 //! <home>/keys/library.key   the Library root key (32 bytes, 0600)
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
+//! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/vault/             the Vault
 //! ```
@@ -57,10 +58,14 @@ impl Library {
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {
-        if !catalog_path(home).exists() {
-            forget(home);
+        if !exists(&catalog_path(home))? {
+            // Keys a Library being made left when the Agent stopped midway.
+            if exists(&home.join(FOUNDING))? {
+                forget(home);
+            }
             return Ok(None);
         }
+        let _ = std::fs::remove_file(home.join(FOUNDING));
         let device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
         let library = library_id(&library_key);
@@ -102,21 +107,43 @@ impl Library {
         Library::found(home, library_key, device, Founding::Joined { by, ops }).await
     }
 
+    /// Whether a Library can be made in `home`: never over one whose
+    /// Catalog cannot be opened, nor over keys this Agent did not just
+    /// leave behind, which belong to a Library whose Catalog is missing.
+    pub fn can_found(home: &Path) -> Result<(), String> {
+        if exists(&catalog_path(home))? {
+            return Err("a Library is on this Device but could not be opened; \
+                        restart the Agent"
+                .into());
+        }
+        let keys = keys_dir(home);
+        if exists(&keys.join("library.key"))? && !exists(&home.join(FOUNDING))? {
+            return Err(format!(
+                "{} holds a Library's keys but not its Catalog; nothing was changed",
+                keys.display()
+            ));
+        }
+        Ok(())
+    }
+
     async fn found(
         home: &Path,
         library_key: [u8; 32],
         device: [u8; 32],
         founding: Founding,
     ) -> Result<Library, String> {
-        assert!(!catalog_path(home).exists(), "checked by the caller");
+        Library::can_found(home)?;
         let keys = keys_dir(home);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&keys)
+            .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
+        let founding_mark = home.join(FOUNDING);
+        std::fs::write(&founding_mark, b"")
+            .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
         let built = async {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&keys)
-                .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
             let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
             write_key(&keys.join("library.key"), &library_key)?;
             write_key(&keys.join("device.key"), &device)?;
@@ -149,20 +176,20 @@ impl Library {
             }
             drop(catalog); // closes SQLite cleanly before the rename
             std::fs::rename(&aside, catalog_path(home))
-                .map_err(|e| format!("cannot finish creating the Library: {e}"))?;
-            Library::open(home)
-                .await?
-                .ok_or_else(|| "the new Library vanished".to_owned())
+                .map_err(|e| format!("cannot finish creating the Library: {e}"))
         }
         .await;
-        if built.is_err() {
-            // Nothing is left behind of a Library not made: no keys, no
-            // Catalog. A crash midway leaves keys without a Catalog, which
-            // `open` clears.
-            let _ = std::fs::remove_file(catalog_path(home));
+        if let Err(e) = built {
+            // Only what this attempt wrote, before its Catalog was in place.
             forget(home);
+            return Err(e);
         }
-        built
+        // From here the Library is made: a failure to open it leaves it for
+        // the next start.
+        let _ = std::fs::remove_file(&founding_mark);
+        Library::open(home)
+            .await?
+            .ok_or_else(|| "the new Library vanished".to_owned())
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -226,8 +253,14 @@ async fn vault_store(
     Ok(store)
 }
 
-/// Removes what a Library not made left behind: its keys and a Catalog
-/// being built.
+/// Present while a Library is being made, from before its first key is
+/// written until its Catalog is in place: keys without a Catalog are
+/// removed only while it is.
+const FOUNDING: &str = "founding";
+
+/// Removes what making a Library left behind, when its Catalog never got
+/// in place: its keys and the Catalog being built. Called only while
+/// `FOUNDING` is present.
 fn forget(home: &Path) {
     let keys = keys_dir(home);
     for file in [
@@ -235,9 +268,16 @@ fn forget(home: &Path) {
         keys.join("library.key"),
         keys.join("device.key"),
         keys.join(PHRASE_SHOWN),
+        home.join(FOUNDING),
     ] {
         let _ = std::fs::remove_file(file);
     }
+}
+
+/// Whether `path` exists; an error finding out is an error, never "no".
+fn exists(path: &Path) -> Result<bool, String> {
+    path.try_exists()
+        .map_err(|e| format!("cannot tell whether {} exists: {e}", path.display()))
 }
 
 fn catalog_path(home: &Path) -> PathBuf {
