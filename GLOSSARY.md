@@ -1,0 +1,119 @@
+# FriDrive
+
+FriDrive makes all of one person's devices act as one place for their files: it keeps enough encrypted copies, removes proven duplicates, keeps history and files paperwork on its own.
+
+## Ownership
+
+**Library**:
+Everything one person keeps in FriDrive: their **Files**, **Devices**, **Rules** and history.
+_Avoid_: account, vault, collection
+
+**Space**:
+A shared area created from a **Library**, with **Members** who each hold a role (owner, editor, viewer).
+_Avoid_: shared folder, team, group
+
+**Member**:
+A person with a role in a **Space**.
+_Avoid_: collaborator, user
+
+**Device**:
+A computer, phone or server that has been approved into a **Library**.
+_Avoid_: node, peer, machine, client
+
+**Agent**:
+The one FriDrive program running on a **Device**; the app, the command line and the **Drive** all go through it.
+_Avoid_: daemon, engine, core, service
+
+**Drive**:
+How a **Library** appears in a **Device**'s file browser (Finder, Files, Nautilus).
+_Avoid_: library drive, mount, virtual library
+
+**Store**:
+A place that holds encrypted **Copies**: a **Device**'s disk, Proton Drive, S3 or a NAS, Google Drive, the iCloud folder.
+_Avoid_: backend, remote, target, destination
+
+**Source**:
+A place FriDrive reads originals from: a folder, Apple Photos, Paperless, mail, iCloud.
+_Avoid_: backend, origin, integration
+
+**Copy**:
+A **Version** held encrypted in a **Store**; only **Copies** count toward a **Rule**'s minimum. Originals in a **Source** never count.
+_Avoid_: replica, backup, duplicate
+
+**Link**:
+How two **Devices** reach each other: directly, through a relay, or through a **Store** used as a mailbox.
+_Avoid_: connection, transport, channel
+
+**Recovery phrase**:
+The 24 words that rebuild a **Library** when every **Device** is lost.
+_Avoid_: seed, backup key, master password
+
+## Files
+
+**File**:
+Something in the **Library** with an identity that survives renames and moves.
+_Avoid_: item, object, document (unless it is one)
+
+**Version**:
+One unchangeable state of a **File**.
+_Avoid_: revision, snapshot
+
+**Category**:
+The kind of **File**, such as Tax or Photos, that decides its **Rule** and where it is filed.
+_Avoid_: type, class, tag
+
+**Rule**:
+The settings a **Category** or **Space** gives its **Files**: minimum copies, offsite or not, how long **Versions** are kept.
+_Avoid_: policy, placement rule, copy rule
+
+**Placeholder**:
+A **File** shown on a **Device** whose contents are not downloaded there.
+_Avoid_: stub, cloud file, dehydrated file
+
+**Pin**:
+A mark that keeps a **File** downloaded on a **Device**.
+_Avoid_: keep offline, favourite
+
+## Organising
+
+**Managed area**:
+The only part of the **Library** that FriDrive renames and files on its own.
+_Avoid_: organised folder, inbox folder
+
+**Inbox location**:
+A place, such as Downloads or a scanner folder, whose new **Files** flow into the **Managed area**.
+_Avoid_: drop folder, watch folder
+
+**Filing**:
+Giving a **File** its **Category**, sender, date and subject, then its name and place in the **Managed area**.
+_Avoid_: classification, sorting, tagging
+
+**Job**:
+A piece of heavy work, such as reading a scan or proving two **Files** equal, that one **Device** claims and does for the whole **Library**.
+_Avoid_: task, work item, queue entry
+
+## Duplicates and safety
+
+**Merge**:
+Keeping one stored copy of two **Files** proven equivalent; the other location becomes a **Placeholder**.
+_Avoid_: dedupe, collapse, delete duplicate
+
+**Outcome**:
+The result of comparing two **Files**: identical, same content, different or unprovable.
+_Avoid_: match score, verdict
+
+**Review queue**:
+The questions FriDrive could not settle on its own; nothing waits on them.
+_Avoid_: inbox, to-do, approvals
+
+**Action**:
+Something FriDrive did on its own, such as a **Filing** or a **Merge**; only **Actions** can be undone, your own edits go through **Versions** and the **Trash**.
+_Avoid_: event, operation, change
+
+**Undo window**:
+The 30 days during which any **Action** can be reversed.
+_Avoid_: grace period, retention
+
+**Trash**:
+Where deleted **Files** stay for 30 days before they are gone from every **Device**.
+_Avoid_: bin, recycle bin, deleted items
