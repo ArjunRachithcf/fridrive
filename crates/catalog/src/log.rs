@@ -273,21 +273,45 @@ pub(crate) fn empty(db: &Connection) -> Result<bool> {
     Ok(newest(db)?.is_none())
 }
 
-/// Adds the ops of `batch` the log lacks and that follow on from what it
-/// holds of each Device, in the order they are applied. Returns them and
-/// whether they all come after every op already applied.
-pub(crate) fn take(db: &Connection, batch: OpBatch) -> Result<(Vec<SignedOp>, bool)> {
-    let newest = newest(db)?.map(|op| op.key());
+/// How far ahead of this Device's wall clock an op may be stamped. An op
+/// further ahead waits, with the ops of its Device after it, until the
+/// clock catches up, so one Device's wrong clock cannot pull every other
+/// Device's clock forward and win every change.
+const MAX_AHEAD_MS: u64 = 60 * 60 * 1000;
+
+/// The ops of `batch` the log lacks and that follow on from what it holds
+/// of each Device, in the order they are applied. `now` is this Device's
+/// wall clock.
+///
+/// Refuses the batch if it holds an op numbered like one already held or
+/// sent alongside it, but different: the Device that signed both reused
+/// its numbers (its Catalog rolled back while its key survived), and the
+/// Catalogs holding one or the other would never converge.
+pub(crate) fn fresh(db: &Connection, batch: OpBatch, now: u64) -> Result<Vec<SignedOp>> {
+    let limit = now.saturating_add(MAX_AHEAD_MS);
     let mut ops = batch.0;
     ops.sort_by_key(|op| (op.device, op.seq));
     let mut fresh: Vec<SignedOp> = Vec::new();
     let mut next = BTreeMap::new();
+    let mut seen: BTreeMap<(DeviceId, u64), [u8; 64]> = BTreeMap::new();
     for op in ops {
+        let numbered = match seen.get(&(op.device, op.seq)) {
+            Some(sig) => Some(*sig),
+            None => stored_sig(db, op.device, op.seq)?,
+        };
+        if numbered.is_some_and(|sig| sig != op.sig) {
+            return Err(Error(format!(
+                "Device {} made two different changes numbered {}",
+                op.device, op.seq
+            )));
+        }
+        seen.insert((op.device, op.seq), op.sig);
         let want = match next.get(&op.device) {
             Some(want) => *want,
             None => held(db, op.device)? + 1,
         };
-        if op.seq == want {
+        let ahead = op.hlc.ms > limit || op.at_ms > limit;
+        if op.seq == want && !ahead {
             next.insert(op.device, want + 1);
             fresh.push(op);
         } else {
@@ -295,14 +319,30 @@ pub(crate) fn take(db: &Connection, batch: OpBatch) -> Result<(Vec<SignedOp>, bo
         }
     }
     fresh.sort_by_key(SignedOp::key);
-    for op in &fresh {
+    Ok(fresh)
+}
+
+fn stored_sig(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<[u8; 64]>> {
+    Ok(db
+        .query_row(
+            "SELECT sig FROM ops WHERE device = ?1 AND seq = ?2",
+            params![device.0.as_slice(), to_i64(seq, "op number")?],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Adds the ops `fresh` chose to the log. Returns whether they all come
+/// after every op already applied.
+pub(crate) fn keep(db: &Connection, fresh: &[SignedOp]) -> Result<bool> {
+    let newest = newest(db)?.map(|op| op.key());
+    for op in fresh {
         insert(db, op)?;
     }
-    let in_order = match (newest, fresh.first()) {
+    Ok(match (newest, fresh.first()) {
         (Some(newest), Some(first)) => first.key() > newest,
         _ => true,
-    };
-    Ok((fresh, in_order))
+    })
 }
 
 /// Stamps and signs this Device's ops, in one transaction.

@@ -555,3 +555,75 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
     );
     assert_eq!(snapshot(&new.catalog, &ids), snapshot(&old.catalog, &ids));
 }
+
+#[tokio::test]
+async fn files_added_at_one_path_on_two_devices_are_both_kept() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (older, newer) = (FileId::new(), FileId::new());
+    a.clock.0.store(5_000, Ordering::SeqCst);
+    b.clock.0.store(6_000, Ordering::SeqCst);
+    for (d, file) in [(a, older), (b, newer)] {
+        let added = Fact::FileAdded {
+            file,
+            path: "/l/notes.txt".into(),
+        };
+        d.catalog.record(Origin::User, vec![added]).await.unwrap();
+    }
+    send(a, b).await.unwrap();
+    send(b, a).await.unwrap();
+    for d in &devices {
+        let at = |path: &str| d.catalog.read(FileAt(PathBuf::from(path))).unwrap();
+        assert_eq!(at("/l/notes.txt"), Some(newer));
+        assert_eq!(at("/l/notes (conflict).txt"), Some(older));
+    }
+}
+
+#[tokio::test]
+async fn a_device_reusing_its_change_numbers_is_refused() {
+    let devices = library(1).await;
+    let a = &devices[0];
+    // B's Catalog is rolled back after A took in its change; its key survives.
+    let first = device(2);
+    let again = device(2);
+    for d in [&first, &again] {
+        let approve_a = Fact::DeviceApproved {
+            device: a.key.device(),
+        };
+        d.catalog
+            .record(Origin::User, vec![approve_a])
+            .await
+            .unwrap();
+    }
+    let rule = |min_copies| vec![Fact::RuleSet { min_copies }];
+    first.catalog.record(Origin::User, rule(2)).await.unwrap();
+    again.catalog.record(Origin::User, rule(3)).await.unwrap();
+    let approve_b = Fact::DeviceApproved {
+        device: first.key.device(),
+    };
+    a.catalog
+        .record(Origin::User, vec![approve_b])
+        .await
+        .unwrap();
+    send(&first, a).await.unwrap();
+    let rolled_back = again.catalog.ops_after(&Default::default()).unwrap();
+    assert!(a.catalog.merge(rolled_back).await.is_err());
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
+}
+
+#[tokio::test]
+async fn a_change_stamped_far_ahead_waits_for_the_clock() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let year = 365 * 24 * 60 * 60 * 1000;
+    b.clock.0.store(year, Ordering::SeqCst);
+    b.catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .await
+        .unwrap();
+    assert_eq!(send(b, a).await.unwrap(), 1, "only B's approval of A");
+    assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+    a.clock.0.store(year, Ordering::SeqCst);
+    assert_eq!(send(b, a).await.unwrap(), 1);
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 4);
+}

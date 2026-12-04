@@ -183,7 +183,16 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
             let path = bytes(path);
             match place(db, *file)? {
                 None => {
-                    db.execute("UPDATE files SET path = NULL WHERE path = ?1", [path])?;
+                    // `check` never lets a File be added at a path another
+                    // holds, so a holder here means two Devices each added
+                    // a File at this path, unaware of the other. The newer
+                    // takes it; the older moves aside, still reachable.
+                    if let Some(older) = holder(db, path)? {
+                        db.execute(
+                            "UPDATE files SET path = ?2 WHERE id = ?1",
+                            params![older.0.as_slice(), aside(db, path)?],
+                        )?;
+                    }
                     db.execute(
                         "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
                         params![file.0.as_slice(), path, at],
@@ -421,6 +430,30 @@ fn put(db: &Connection, file: FileId, at: Option<Vec<u8>>, path: &[u8]) -> Resul
         "UPDATE files SET path = ?2 WHERE id = ?1",
         params![file.0.as_slice(), path],
     )?)
+}
+
+/// The first free path beside `path` named after it: `notes (conflict).txt`,
+/// then `notes (conflict 2).txt`, and so on.
+fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
+    let slash = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let (dir, name) = path.split_at(slash);
+    let dot = name
+        .iter()
+        .rposition(|&b| b == b'.')
+        .filter(|&i| i > 0)
+        .unwrap_or(name.len());
+    let (stem, ext) = name.split_at(dot);
+    for n in 1u64.. {
+        let label = match n {
+            1 => " (conflict)".to_string(),
+            n => format!(" (conflict {n})"),
+        };
+        let candidate = [dir, stem, label.as_bytes(), ext].concat();
+        if holder(db, &candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    unreachable!("some name is free")
 }
 
 fn bytes(path: &Path) -> &[u8] {

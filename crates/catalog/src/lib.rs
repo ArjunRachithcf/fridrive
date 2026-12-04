@@ -760,11 +760,11 @@ impl Catalog {
     /// times the changes arrived.
     ///
     /// The whole batch is refused if any change in it is not signed by the
-    /// Device it names, or comes from a Device not approved here or by an
-    /// approval earlier in the batch. This Device is always approved here.
+    /// Device it names, or a new one comes from a Device not approved here
+    /// or by an approval taken in with it. This Device is always approved
+    /// here. A change stamped more than an hour ahead of this Device's
+    /// clock waits until the clock catches up.
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
-        let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
-        let mut bodies = Vec::with_capacity(batch.0.len());
         for op in &batch.0 {
             if !op.verified() {
                 return Err(Error(format!(
@@ -772,17 +772,23 @@ impl Catalog {
                     op.device()
                 )));
             }
-            bodies.push(op.body()?);
+            op.body()?;
         }
         let mut db = self.lock();
         let tx = db.transaction()?;
+        let fresh = log::fresh(&tx, batch, self.clock.now_ms())?;
+        let bodies = fresh
+            .iter()
+            .map(SignedOp::body)
+            .collect::<Result<Vec<_>>>()?;
+        let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
         {
             let mut stmt = tx.prepare("SELECT id FROM devices")?;
             for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
                 approved.insert(id?);
             }
         }
-        let mut waiting: Vec<_> = batch.0.iter().zip(&bodies).collect();
+        let mut waiting: Vec<_> = fresh.iter().zip(&bodies).collect();
         loop {
             let before = waiting.len();
             waiting.retain(|(op, body)| {
@@ -804,8 +810,7 @@ impl Catalog {
                 op.device()
             )));
         }
-        let (fresh, in_order) = log::take(&tx, batch)?;
-        if in_order {
+        if log::keep(&tx, &fresh)? {
             apply::apply_all(&tx, &fresh)?;
         } else {
             apply::replay(&tx)?;
