@@ -117,13 +117,26 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
             .map_err(|e| failed(&e))?;
         Some(device.to_string())
     };
+    let size = newest.size;
     // Made only now, so it lives only while the Vault fills it.
     let aside = aside(&to)?;
     let got = async {
+        // The Vault is locked for one chunk at a time, never while a slow
+        // disk takes it.
         let (vault, aside_now) = (here.vault.clone(), aside.clone());
         blocking(move || {
-            let out = std::fs::OpenOptions::new().write(true).open(&aside_now)?;
-            lock(&vault).read(&stored, &out).map_err(other)?;
+            let mut out = std::fs::OpenOptions::new().write(true).open(&aside_now)?;
+            let mut chunks = lock(&vault).chunks(&stored).map_err(other)?;
+            let mut written = 0u64;
+            loop {
+                let chunk = chunks.next(&lock(&vault)).map_err(other)?;
+                let Some(chunk) = chunk else { break };
+                std::io::Write::write_all(&mut out, &chunk)?;
+                written += chunk.len() as u64;
+            }
+            if written != size {
+                return Err(other("the Vault holds this Version at another size"));
+            }
             out.sync_all()
         })
         .await

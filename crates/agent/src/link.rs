@@ -85,8 +85,12 @@ const MAX_WAITING: usize = 8;
 /// The most join connections served at once, including ones that have not
 /// shown an invite yet; more are closed at once.
 const MAX_JOIN_CONNECTIONS: usize = 32;
-/// The most bytes of Catalog changes one batch may hold.
-const MAX_OPS: usize = 1 << 30;
+/// The most bytes of Catalog changes one batch may hold. A batch is
+/// buffered whole, so this times `MAX_SYNCS` bounds what syncs take; a
+/// Catalog whose changes outgrow it needs batches sent in parts.
+const MAX_OPS: usize = 256 << 20;
+/// The most bytes of the Library a joining Device takes in, once.
+const MAX_HANDED: usize = 1 << 30;
 /// The most bytes a Device's address or Frontier may take.
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
@@ -97,6 +101,8 @@ const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// read in pieces of `PIECE`, so it measures a stall, not a slow Link.
 const STALL_WAIT: Duration = Duration::from_secs(30);
 const PIECE: usize = 1 << 16;
+/// How long the Device asked has to take in a sync's changes and answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long a Device that connected has to say what it wants.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// The most syncs, and apart from them downloads, served at once, for all
@@ -489,7 +495,10 @@ impl Links {
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
-            recv.read_exact(&mut added).await.map_err(|e| failed(&e))?;
+            tokio::time::timeout(ANSWER_WAIT, recv.read_exact(&mut added))
+                .await
+                .map_err(|_| failed(&"the other Device never answered"))?
+                .map_err(|e| failed(&e))?;
             Ok(())
         }
         .await;
@@ -1086,7 +1095,7 @@ impl Joining {
             }
             let ops = self
                 .recv
-                .read_to_end(MAX_OPS)
+                .read_to_end(MAX_HANDED)
                 .await
                 .map_err(|e| format!("receiving the Library failed: {e}"))?;
             let ops = OpBatch::from_bytes(&ops).map_err(|e| e.to_string())?;

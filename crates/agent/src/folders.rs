@@ -480,11 +480,26 @@ const RESTORE_SUFFIX: &str = ".fridrive-restore.tmp";
 pub(crate) const GET_SUFFIX: &str = ".fridrive-get.tmp";
 const GET_STALE: Duration = Duration::from_secs(60 * 60);
 
-/// Whether `path` is a file a `get` fills or left behind.
+/// Whether `path` is named as a file a `get` fills or left behind:
+/// `.<name>.<16 hex digits>.fridrive-get.tmp`.
 fn get_leftover(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|n| n.starts_with('.') && n.ends_with(GET_SUFFIX))
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(GET_SUFFIX))
+    else {
+        return false;
+    };
+    let Some((name, random)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !name.is_empty()
+        && random.len() == 16
+        && random
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A volume id; see `volume_of`.
@@ -970,14 +985,17 @@ impl Source {
             let _ = std::fs::remove_file(path);
             return;
         }
-        // A `get` may be filling it on another thread: only an old one goes.
+        // Never recorded (its name ends in `.tmp`). A `get` may be filling
+        // it on another thread: only an old one goes, and only from a
+        // watched folder that is not excluded.
         if meta.is_file() && get_leftover(path) {
             let stale = meta
                 .modified()
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|age| age > GET_STALE);
-            if stale && self.folders.iter().any(|f| path.starts_with(f)) {
+            let watched = path.parent().is_some_and(|p| !self.excluded(p, true));
+            if stale && watched {
                 let _ = std::fs::remove_file(path);
             }
             return;
