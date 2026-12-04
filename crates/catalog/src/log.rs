@@ -76,6 +76,8 @@ pub struct SignedOp {
     at_ms: u64,
     /// `Body`, encoded: what is signed and kept.
     body: Vec<u8>,
+    /// The signature of this Device's op before it; zeros for its first.
+    prev: [u8; 64],
     sig: [u8; 64],
 }
 
@@ -97,15 +99,14 @@ impl SignedOp {
         decode(&self.body)
     }
 
-    /// Whether the Device it names signed it, unchanged, following the op
-    /// whose signature is `prev`.
-    fn verified(&self, prev: &[u8; 64]) -> bool {
+    /// Whether the Device it names signed it, unchanged.
+    fn verified(&self) -> bool {
         let Ok(key) = VerifyingKey::from_bytes(&self.device.0) else {
             return false;
         };
         let signed = signed_bytes(
             self.device,
-            prev,
+            &self.prev,
             self.seq,
             self.hlc,
             self.at_ms,
@@ -128,7 +129,7 @@ fn signed_bytes(
     body: &[u8],
 ) -> Vec<u8> {
     let mut w = Vec::with_capacity(140 + body.len());
-    w.extend_from_slice(b"fridrive op 1");
+    w.extend_from_slice(b"fridrive op 2");
     w.extend_from_slice(&device.0);
     w.extend_from_slice(prev);
     w.extend_from_slice(&seq.to_le_bytes());
@@ -155,6 +156,7 @@ impl OpBatch {
             w.extend_from_slice(&op.hlc.count.to_le_bytes());
             put_u64(&mut w, op.at_ms);
             put_bytes(&mut w, &op.body);
+            w.extend_from_slice(&op.prev);
             w.extend_from_slice(&op.sig);
         }
         w
@@ -175,6 +177,7 @@ impl OpBatch {
                 },
                 at_ms: r.u64()?,
                 body: r.bytes()?,
+                prev: r.array()?,
                 sig: r.array()?,
             });
         }
@@ -196,6 +199,9 @@ pub struct MergeReport {
     /// Devices whose ops in the batch were not taken in, from the first
     /// one that could not be. The rest of the batch was.
     pub held_back: Vec<HeldBack>,
+    /// How many ops were dropped as not signed by the Device they name: the
+    /// Catalog that sent the batch is to blame, not that Device.
+    pub forged: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,9 +216,6 @@ pub enum Reason {
     /// Catalog was rolled back while its key survived. Its ops stay held
     /// back until it is repaired.
     Reused,
-    /// The op is not signed by the Device it names, or not after the op of
-    /// it this Catalog holds.
-    Unsigned,
     /// The op cannot be read, as when a newer Agent made it.
     Unreadable,
     /// The op is stamped more than an hour ahead of this Device's clock;
@@ -230,12 +233,13 @@ pub(crate) const SCHEMA: &str = "
         count INTEGER NOT NULL,
         at_ms INTEGER NOT NULL,
         body BLOB NOT NULL,
+        prev BLOB NOT NULL,
         sig BLOB NOT NULL,
         PRIMARY KEY (device, seq)
     );
     CREATE INDEX IF NOT EXISTS ops_order ON ops (ms, count, device, seq);";
 
-const COLUMNS: &str = "device, seq, ms, count, at_ms, body, sig";
+const COLUMNS: &str = "device, seq, ms, count, at_ms, body, prev, sig";
 const ORDER: &str = "ORDER BY ms, count, device, seq";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
@@ -248,13 +252,14 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
         },
         at_ms: r.get::<_, i64>(4)? as u64,
         body: r.get(5)?,
-        sig: r.get(6)?,
+        prev: r.get(6)?,
+        sig: r.get(7)?,
     })
 }
 
 fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
     db.execute(
-        &format!("INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+        &format!("INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
         params![
             op.device.0.as_slice(),
             to_i64(op.seq, "op number")?,
@@ -262,6 +267,7 @@ fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
             op.hlc.count,
             to_i64(op.at_ms, "clock time")?,
             op.body,
+            op.prev.as_slice(),
             op.sig.as_slice()
         ],
     )?;
@@ -299,15 +305,17 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
     Ok(Frontier(held))
 }
 
-/// Every op `theirs` lacks, and the newest of each Device it holds, so it
-/// can tell if that Device gave the two Catalogs different ops.
+/// Every op `theirs` lacks, and the newest op of each Device that both
+/// hold, so the receiver can tell if that Device gave the two Catalogs
+/// different ops.
 pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
     let mut stmt = db.prepare(&format!(
         "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq >= ?2 {ORDER}"
     ))?;
     let mut ops = Vec::new();
-    for device in frontier(db)?.0.keys() {
-        let have = to_i64(theirs.0.get(device).copied().unwrap_or(0), "op number")?;
+    for (device, held) in frontier(db)?.0 {
+        let have = theirs.0.get(&device).copied().unwrap_or(0).min(held);
+        let have = to_i64(have, "op number")?;
         for op in stmt.query_map(params![device.0.as_slice(), have], row)? {
             ops.push(op?);
         }
@@ -334,24 +342,35 @@ pub(crate) fn empty(db: &Connection) -> Result<bool> {
 const MAX_AHEAD_MS: u64 = 60 * 60 * 1000;
 
 /// The ops of `batch` the log lacks and that follow on from what it holds
-/// of each Device, in the order they are applied, and the Devices whose
-/// ops are held back. `now` is this Device's wall clock.
+/// of each Device, in the order they are applied, the Devices whose ops
+/// are held back, and how many ops were dropped as not signed by the
+/// Device they name. `now` is this Device's wall clock.
+///
+/// A forged op is dropped alone, so it can neither block a Device's
+/// genuine ops nor get it marked `Reused`: that takes two ops the Device
+/// itself signed with one number, or one it signed after an op this
+/// Catalog does not hold.
 pub(crate) fn fresh(
     db: &Connection,
     batch: OpBatch,
     now: u64,
-) -> Result<(Vec<SignedOp>, Vec<HeldBack>)> {
+) -> Result<(Vec<SignedOp>, Vec<HeldBack>, usize)> {
     let limit = now.saturating_add(MAX_AHEAD_MS);
     let mut ops = batch.0;
     ops.sort_by_key(|op| (op.device, op.seq));
     let mut fresh: Vec<SignedOp> = Vec::new();
     let mut held_back: Vec<HeldBack> = Vec::new();
+    let mut forged = 0;
     // Per Device: the number wanted next, and the signature of the op before.
     let mut next: BTreeMap<DeviceId, (u64, [u8; 64])> = BTreeMap::new();
     let mut taken: BTreeMap<(DeviceId, u64), [u8; 64]> = BTreeMap::new();
     for op in ops {
         let device = op.device;
         if held_back.iter().any(|h| h.device == device) {
+            continue;
+        }
+        if !op.verified() {
+            forged += 1;
             continue;
         }
         let (want, prev) = match next.get(&device) {
@@ -374,8 +393,8 @@ pub(crate) fn fresh(
             }
         } else if op.seq > want {
             continue; // the ops between come in a later batch
-        } else if !op.verified(&prev) {
-            Some(Reason::Unsigned)
+        } else if op.prev != prev {
+            Some(Reason::Reused)
         } else if op.body().is_err() {
             Some(Reason::Unreadable)
         } else if op.hlc.ms > limit || op.at_ms > limit {
@@ -396,7 +415,7 @@ pub(crate) fn fresh(
         }
     }
     fresh.sort_by_key(SignedOp::key);
-    Ok((fresh, held_back))
+    Ok((fresh, held_back, forged))
 }
 
 fn stored_sig(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<[u8; 64]>> {
@@ -466,6 +485,7 @@ impl<'k> Writer<'k> {
                 hlc,
                 at_ms,
                 body,
+                prev: self.prev,
                 sig,
             },
         )?;

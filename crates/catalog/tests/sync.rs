@@ -423,8 +423,18 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
     *bytes.last_mut().unwrap() ^= 1; // the last change's signature
     let forged = OpBatch::from_bytes(&bytes).unwrap();
     let report = a.catalog.merge(forged).await.unwrap();
-    assert_eq!(report.held_back, held_back(b, Reason::Unsigned));
+    assert_eq!((report.held_back, report.forged), (vec![], 1));
     assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+    // The genuine change still comes in, and a forged copy of a change
+    // already held does not make B look like it reused a number.
+    let genuine = send(b, a).await;
+    assert_eq!((genuine.held_back, genuine.forged), (vec![], 0));
+    let report = a
+        .catalog
+        .merge(OpBatch::from_bytes(&bytes).unwrap())
+        .await
+        .unwrap();
+    assert_eq!((report.held_back, report.forged), (vec![], 1));
 }
 
 #[tokio::test]
@@ -666,6 +676,13 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
             .unwrap();
         send(a, to).await;
     }
+    // B holds more of A's changes than C does.
+    first
+        .catalog
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 5 }])
+        .await
+        .unwrap();
+    send(&first, b).await;
     c.catalog
         .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
         .await
@@ -740,5 +757,31 @@ async fn a_move_over_a_file_this_device_knew_replaces_it_everywhere() {
         assert_eq!(d.catalog.read(Get(replaced)).unwrap().unwrap().path, None);
         let aside = FileAt(PathBuf::from("/l/b (conflict).tar.gz"));
         assert_eq!(d.catalog.read(aside).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_name_keeps_the_extension() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    for (path, aside) in [
+        (
+            "/l/Shot at 10.15.32.png",
+            "/l/Shot at 10.15.32 (conflict).png",
+        ),
+        ("/l/a.tar.gz", "/l/a (conflict).tar.gz"),
+        ("/l/.profile", "/l/.profile (conflict)"),
+    ] {
+        let (older, newer) = (FileId::new(), FileId::new());
+        for (d, file) in [(a, older), (b, newer)] {
+            let added = Fact::FileAdded {
+                file,
+                path: path.into(),
+            };
+            d.catalog.record(Origin::User, vec![added]).await.unwrap();
+        }
+        send(a, b).await;
+        let at = FileAt(PathBuf::from(aside));
+        assert_eq!(b.catalog.read(at).unwrap(), Some(older), "{path}");
     }
 }

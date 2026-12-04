@@ -759,17 +759,17 @@ impl Catalog {
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.
     ///
+    /// A change not signed by the Device it names is dropped and counted.
     /// A Device's changes are held back, from the first that cannot be
-    /// taken in, when one is not signed by it, it gave this Catalog and
-    /// another different changes with the same number, it is not approved
-    /// here (nor by an approval taken in with it), or a change is stamped
-    /// more than an hour ahead of this Device's clock; the report says
-    /// which. The other Devices' changes are taken in. This Device is
-    /// always approved here.
+    /// taken in, when it gave this Catalog and another different changes
+    /// with the same number, it is not approved here (nor by an approval
+    /// taken in with it), or a change is stamped more than an hour ahead of
+    /// this Device's clock; the report says which. The other Devices'
+    /// changes are taken in. This Device is always approved here.
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let (mut fresh, mut held_back) = log::fresh(&tx, batch, self.clock.now_ms())?;
+        let (mut fresh, mut held_back, forged) = log::fresh(&tx, batch, self.clock.now_ms())?;
         let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
         {
             let mut stmt = tx.prepare("SELECT id FROM devices")?;
@@ -812,6 +812,7 @@ impl Catalog {
         Ok(MergeReport {
             added: fresh.len(),
             held_back,
+            forged,
         })
     }
 

@@ -474,13 +474,13 @@ fn put(
 fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
     let slash = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
     let (dir, name) = path.split_at(slash);
-    // After the first dot, so `a.tar.gz` gives `a (conflict).tar.gz`; a
-    // leading dot, as in `.profile`, starts no extension.
-    let dot = name
-        .iter()
-        .skip(1)
-        .position(|&b| b == b'.')
-        .map_or(name.len(), |i| i + 1);
+    // Before the last dot, or before `.tar.gz` and the like; a leading dot,
+    // as in `.profile`, starts no extension.
+    let dot = match name.iter().rposition(|&b| b == b'.').filter(|&i| i > 0) {
+        None => name.len(),
+        Some(i) if name[..i].ends_with(b".tar") && i > 4 => i - 4,
+        Some(i) => i,
+    };
     let (stem, ext) = name.split_at(dot);
     for n in 1u64.. {
         let label = match n {
