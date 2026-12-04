@@ -340,6 +340,7 @@ dependencies = [
  "fridrive-protocol",
  "fridrive-vault",
  "getrandom",
+ "libc",
  "notify",
  "rusqlite",
  "serde",
@@ -364,6 +365,7 @@ dependencies = [
 name = "fridrive-protocol"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "serde",
  "serde_json",
  "tokio",

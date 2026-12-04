@@ -129,7 +129,7 @@ fn restore_before_the_file_existed_or_at_a_bad_time_fails_clearly() {
     let out = fri(&home, &["restore", path, "--at", "2000-01-01"]);
     assert!(!out.status.success());
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("did not exist yet at that time"), "{err}");
+    assert!(err.contains("has no Version of"), "{err}");
     assert!(err.contains("fri versions"), "{err}");
 
     let out = fri(&home, &["restore", path, "--at", "yesterday-ish"]);

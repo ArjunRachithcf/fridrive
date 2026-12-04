@@ -55,6 +55,19 @@ pub fn check_socket_path(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A time in milliseconds since the Unix epoch as FriDrive shows it: local,
+/// to the millisecond, in the form `fri restore --at` reads.
+pub fn shown_time(ms: u64) -> String {
+    use jiff::{Timestamp, tz::TimeZone};
+    match Timestamp::from_millisecond(ms as i64) {
+        Ok(t) => t
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+        Err(_) => format!("{ms} ms after 1970"),
+    }
+}
+
 /// The Agent's socket inside `home`.
 pub fn socket_path(home: &Path) -> PathBuf {
     home.join("agent.sock")
@@ -102,9 +115,13 @@ pub struct VersionEntry {
 
 /// Parameters of the `restore` call: bring back the Version the File at this
 /// absolute path had at `at_ms` (milliseconds since the Unix epoch), that is
-/// the newest one recorded at or before then. The current contents are kept
-/// as a Version first; the restored contents become the newest Version. A
-/// File in the Trash is put back first.
+/// the newest one recorded at or before then. Versions are timed by when the
+/// Agent recorded them, not by the file's modified time, so changes made
+/// while the Agent was stopped carry the time it started again. The current
+/// contents are kept as a Version first; the restored contents become the
+/// newest Version. A File in the Trash is put back first. The restored file
+/// keeps the permissions of the one it replaces, not its owner, extended
+/// attributes or ACLs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     pub file: PathBuf,

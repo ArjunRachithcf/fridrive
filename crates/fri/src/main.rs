@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
-    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Status, home, socket_path,
+    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Status, home, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -20,9 +20,15 @@ commands:
   versions <file>
                  list a File's Versions, oldest first
   restore <file> --at <time>
-                 bring back the Version the File had at that time; the one
-                 it has now stays in history. A File in the Trash is put
-                 back first.
+                 bring back the newest Version FriDrive had recorded by
+                 that time; the one it has now stays in history. A File in
+                 the Trash is put back first. The restored file keeps the
+                 permissions of the one it replaces, not its owner, extended
+                 attributes or ACLs.
+
+Versions are timed by when FriDrive recorded them, not by the file's
+modified time: changes made while the Agent was stopped are recorded, and
+timed, when it starts again.
 
 times are local, as `fri versions` shows them (2026-12-04 14:30:05.123), or
 shorter (2026-12-04 14:30, 2026-12-04), or RFC 3339 (2026-12-04T13:30:05Z);
@@ -211,16 +217,6 @@ fn parse_time(at: &str) -> Result<u64, String> {
         start.as_millisecond() + unit - 1
     };
     u64::try_from(end_ms).map_err(|_| bad("it is before 1970".into()))
-}
-
-fn shown_time(ms: u64) -> String {
-    match Timestamp::from_millisecond(ms as i64) {
-        Ok(t) => t
-            .to_zoned(TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string(),
-        Err(_) => format!("{ms} ms after 1970"),
-    }
 }
 
 async fn status() -> Result<(), Box<dyn std::error::Error>> {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, FileVersions, RpcError, socket_path};
+use fridrive_protocol::{Client, ClientError, FileVersions, Health, RpcError, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -20,6 +20,13 @@ impl Drop for RunningAgent {
 
 /// Starts an Agent with a Library, watching `folder`.
 async fn watching(home: &Path, folder: &Path) -> RunningAgent {
+    let agent = start(home).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(folder).await.unwrap();
+    agent
+}
+
+async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
@@ -35,8 +42,6 @@ async fn watching(home: &Path, folder: &Path) -> RunningAgent {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    agent.client().await.init().await.unwrap();
-    agent.client().await.add(folder).await.unwrap();
     agent
 }
 
@@ -59,6 +64,18 @@ impl RunningAgent {
                 return versions;
             }
             assert!(Instant::now() < deadline, "never got there for {file:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_until_ok(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.client().await.status().await.unwrap();
+            if status.health == Health::Ok {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never ok: {status:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -237,7 +254,11 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::NOT_FOUND);
-    assert!(e.message.contains("did not exist yet"), "{}", e.message);
+    assert!(
+        e.message.contains("has no Version of") && e.message.contains("from before"),
+        "{}",
+        e.message
+    );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
     assert_eq!(agent.versions(&file).await.versions.len(), 1);
 
@@ -305,4 +326,76 @@ async fn restoring_a_path_that_is_now_a_folder_is_refused() {
     };
     assert!(e.message.contains("no longer a file"), "{}", e.message);
     assert!(file.is_dir());
+}
+
+#[tokio::test]
+async fn a_watched_folder_now_on_another_device_is_missing_not_deleted() {
+    // An unmounted disk leaves an empty mountpoint on the disk below; here
+    // a link to an empty folder on another device stands in for it.
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return; // no second device to use (macOS)
+    };
+    let (root, home, folder) = dirs();
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    if dev(other.path()) == dev(root.path()) {
+        return;
+    }
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    std::fs::write(folder.join("b.txt"), "b").unwrap();
+    let agent = watching(&home, &folder).await;
+    let a_ms = agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms;
+
+    let away = root.path().join("unplugged");
+    std::fs::rename(&folder, &away).unwrap();
+    std::os::unix::fs::symlink(other.path(), &folder).unwrap();
+    // A restore does not write onto the other device.
+    let refused = agent
+        .client()
+        .await
+        .restore(&folder.join("a.txt"), a_ms)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.code, RpcError::BUSY);
+    assert!(e.message.contains("is missing"), "{}", e.message);
+    assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
+
+    // Nor does the scan after a restart take its Files for deleted.
+    drop(agent);
+    let agent = start(&home).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = agent.client().await.status().await.unwrap();
+        if status.health == Health::Incomplete && status.problems[0].contains("missing") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never missing: {status:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(agent.versions(&folder.join(name)).await.trashed_ms, None);
+    }
+
+    // Back on its own device, it is watched again.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    agent.wait_until_ok().await;
+    std::fs::write(folder.join("c.txt"), "settles the return").unwrap();
+    agent
+        .wait_for(&folder.join("c.txt"), |v| v.versions.len() == 1)
+        .await;
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(agent.versions(&folder.join(name)).await.trashed_ms, None);
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_file_left_by_a_restore_is_removed() {
+    let (_root, home, folder) = dirs();
+    let leftover = folder.join(".notes.txt.fridrive-restore.tmp");
+    std::fs::write(&leftover, "half a restore").unwrap();
+    let _agent = watching(&home, &folder).await;
+    assert!(!leftover.exists());
 }
