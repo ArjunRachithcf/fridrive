@@ -35,8 +35,8 @@
 //! resumes when the Agent restarts; the first scan reads nothing that is
 //! unchanged.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -47,7 +47,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Origin, VersionId, Versions};
 use fridrive_vault::{FileKey, Vault};
-use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::ModifyKind;
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::oneshot;
 
@@ -65,7 +66,8 @@ const EXCLUDED_FOLDERS: &[&str] = &[
     ".tmp",
 ];
 
-/// Files never recorded: editors' temporary, swap and lock files, downloads
+/// Files never recorded: editors' temporary, swap and lock files (JetBrains
+/// IDEs save through `___jb_tmp___` and `___jb_old___` files), downloads
 /// still in progress, and the folder settings Finder leaves everywhere.
 fn excluded_file(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
@@ -76,6 +78,8 @@ fn excluded_file(name: &OsStr) -> bool {
         || (name.starts_with(".~lock.") && name.ends_with('#'))
         || name.starts_with("~$")
         || name.ends_with('~')
+        || name.ends_with("___jb_old___")
+        || name.ends_with("___jb_tmp___")
         || [
             ".swp",
             ".swo",
@@ -93,8 +97,14 @@ fn excluded_file(name: &OsStr) -> bool {
 /// several writes, or through a temporary file renamed into place, becomes
 /// one Version.
 const QUIET: Duration = Duration::from_millis(300);
-/// Changes that never stop are recorded at least this often.
+/// Changes that never stop are looked at least this often. A file still
+/// being written is read only once it pauses (see `being_written`), or
+/// after `LONGEST_WAIT`.
 const MOST_DELAY: Duration = Duration::from_secs(3);
+/// A file that keeps changing for this long is read anyway; the read is
+/// recorded if the file did not change while it was read, and otherwise
+/// tried again after as long, with the file shown in `fri status`.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How often an added folder that is missing is looked for.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -112,7 +122,11 @@ pub struct Folders {
 }
 
 enum Msg {
-    Changed(Vec<PathBuf>),
+    /// Paths the watcher reported; `renamed` when they were renamed or moved.
+    Changed {
+        paths: Vec<PathBuf>,
+        renamed: bool,
+    },
     /// The watcher lost events; look at every watched folder again.
     Rescan,
     Add(PathBuf, oneshot::Sender<Result<(), String>>),
@@ -135,7 +149,10 @@ impl Folders {
         let handler = move |event: notify::Result<Event>| {
             let msg = match event {
                 Ok(event) if event.need_rescan() => Msg::Rescan,
-                Ok(event) => Msg::Changed(event.paths),
+                Ok(event) => Msg::Changed {
+                    renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    paths: event.paths,
+                },
                 Err(e) => {
                     eprintln!("fridrive-agent: watching failed: {e}");
                     Msg::Rescan
@@ -162,6 +179,8 @@ impl Folders {
             missing: BTreeSet::new(),
             later: BTreeSet::new(),
             new_keys: HashMap::new(),
+            deferred: HashMap::new(),
+            renamed: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -264,6 +283,46 @@ fn being_written(stat: Stat) -> bool {
     (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
 }
 
+/// A regular file found by a look.
+struct Found {
+    path: PathBuf,
+    stat: Stat,
+    /// Whether the watcher reported it, or a folder it is in, renamed.
+    renamed: bool,
+}
+
+/// Whether a look settled a file, or left it to look at again.
+enum Settled {
+    Yes,
+    Later,
+}
+
+/// Which names folders hold, read once per folder. A lookup of `foo.txt`
+/// on a case-insensitive volume (most Macs) finds `Foo.txt`; the folder's
+/// listing tells them apart.
+#[derive(Default)]
+struct Names(HashMap<PathBuf, HashSet<OsString>>);
+
+impl Names {
+    /// Whether `path` exists under exactly this name.
+    fn has(&mut self, path: &Path) -> bool {
+        if std::fs::symlink_metadata(path).is_err() {
+            return false;
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return true;
+        };
+        self.0
+            .entry(parent.to_owned())
+            .or_insert_with(|| {
+                std::fs::read_dir(parent)
+                    .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+                    .unwrap_or_default()
+            })
+            .contains(name)
+    }
+}
+
 /// A File as it was last seen, from `folders.sqlite`.
 struct Seen {
     file: FileId,
@@ -314,6 +373,10 @@ struct Source {
     later: BTreeSet<PathBuf>,
     /// Keys of new files whose read went stale, for their next try.
     new_keys: HashMap<PathBuf, FileKey>,
+    /// Files being written, and since when they were first put off.
+    deferred: HashMap<PathBuf, Instant>,
+    /// Paths in the current burst that the watcher reported renamed.
+    renamed: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -345,9 +408,21 @@ impl Source {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             match msg {
-                Ok(Msg::Changed(paths)) => {
+                Ok(Msg::Changed { mut paths, renamed }) => {
+                    // Excluded paths, such as a build writing into
+                    // `target`, never start or prolong a burst.
+                    paths.retain(|p| {
+                        let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+                        !self.excluded(p, is_dir)
+                    });
+                    if paths.is_empty() {
+                        continue;
+                    }
                     if changed.is_empty() {
                         since = Instant::now();
+                    }
+                    if renamed {
+                        self.renamed.extend(paths.iter().cloned());
                     }
                     changed.extend(paths);
                     if since.elapsed() >= MOST_DELAY {
@@ -440,7 +515,7 @@ impl Source {
             if !FOLDER_BY_FOLDER && !self.watched.contains(&folder) {
                 self.watch(&folder, RecursiveMode::Recursive);
             }
-            self.collect(&folder, &mut files);
+            self.collect(&folder, false, &mut files);
             present.push(folder);
         }
         self.record_all(files);
@@ -455,11 +530,15 @@ impl Source {
     }
 
     fn look_at_changes(&mut self, changed: &mut BTreeSet<PathBuf>) {
+        let renamed = std::mem::take(&mut self.renamed);
+        let mut names = Names::default();
         let (here, gone): (Vec<_>, Vec<_>) = std::mem::take(changed)
             .into_iter()
-            .partition(|p| std::fs::symlink_metadata(p).is_ok());
+            .partition(|p| names.has(p));
         for path in &gone {
             self.unwatch_below(path);
+            self.new_keys.retain(|p, _| !p.starts_with(path));
+            self.deferred.retain(|p, _| !p.starts_with(path));
             for folder in self.folders.clone() {
                 if folder.starts_with(path) {
                     self.missing(&folder);
@@ -468,7 +547,7 @@ impl Source {
         }
         let mut files = Vec::new();
         for path in &here {
-            self.collect(path, &mut files);
+            self.collect(path, renamed.contains(path), &mut files);
         }
         self.record_all(files);
         // Done last, so a File moved away has already claimed its inode.
@@ -538,7 +617,7 @@ impl Source {
     /// Adds the file at `path`, or every file below it if it is a folder,
     /// to `files`, and watches the folders it finds. A path that is gone,
     /// excluded, a symbolic link or a special file adds nothing.
-    fn collect(&mut self, path: &Path, files: &mut Vec<(PathBuf, Stat)>) {
+    fn collect(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
@@ -546,7 +625,11 @@ impl Source {
             return;
         }
         if meta.is_file() {
-            files.push((path.to_owned(), Stat::of(&meta)));
+            files.push(Found {
+                path: path.to_owned(),
+                stat: Stat::of(&meta),
+                renamed,
+            });
             return;
         }
         if !meta.is_dir() {
@@ -558,7 +641,7 @@ impl Source {
         match std::fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries.flatten() {
-                    self.collect(&entry.path(), files);
+                    self.collect(&entry.path(), renamed, files);
                 }
             }
             Err(e) => eprintln!("fridrive-agent: cannot list {}: {e}", path.display()),
@@ -568,15 +651,21 @@ impl Source {
     /// Records `files`. Files that moved claim their new paths first, so a
     /// new file saved at a moved File's old path cannot take its place,
     /// whatever the names sort as or the order folders list them in.
-    fn record_all(&mut self, files: Vec<(PathBuf, Stat)>) {
+    fn record_all(&mut self, files: Vec<Found>) {
         let (movers, rest): (Vec<_>, Vec<_>) = files
             .into_iter()
-            .partition(|(path, stat)| self.carries_a_known_inode(path, *stat));
-        for (path, stat) in movers.into_iter().chain(rest) {
-            match self.record_file(&path, stat) {
-                Ok(()) => {
+            .partition(|f| self.carries_a_known_inode(&f.path, f.stat));
+        for Found {
+            path,
+            stat,
+            renamed,
+        } in movers.into_iter().chain(rest)
+        {
+            match self.record_file(&path, stat, renamed) {
+                Ok(Settled::Yes) => {
                     lock(&self.problems).remove(&path);
                 }
+                Ok(Settled::Later) => {}
                 Err(e) => {
                     let why = format!("cannot record {}: {e}", path.display());
                     eprintln!("fridrive-agent: {why}");
@@ -616,7 +705,7 @@ impl Source {
         lock(&self.problems).retain(|p, _| !p.starts_with(path) || self.folders.contains(p));
     }
 
-    fn record_file(&mut self, path: &Path, stat: Stat) -> Result<(), String> {
+    fn record_file(&mut self, path: &Path, stat: Stat, renamed: bool) -> Result<Settled, String> {
         let mut facts = Vec::new();
         let held = self
             .catalog
@@ -631,7 +720,7 @@ impl Source {
         };
         let moved_file = match held_here {
             true => None,
-            false => self.moved_here(path, stat)?,
+            false => self.moved_here(path, stat, renamed)?,
         };
         let (file, moved) = match moved_file {
             Some(file) => {
@@ -656,10 +745,16 @@ impl Source {
         });
         if unchanged {
             self.record(facts)?;
-            return self.remember(file.expect("seen"), path, stat);
+            self.deferred.remove(path);
+            self.remember(file.expect("seen"), path, stat)?;
+            return Ok(Settled::Yes);
         }
 
-        if being_written(stat) {
+        let waited = *self
+            .deferred
+            .entry(path.to_owned())
+            .or_insert_with(Instant::now);
+        if being_written(stat) && waited.elapsed() < LONGEST_WAIT {
             // Read once it stops changing, not on every burst while a
             // download or a copy is still writing it. Its move, if any, is
             // recorded now, with a change time that makes the next look
@@ -673,7 +768,7 @@ impl Source {
                 self.remember(file, path, unread)?;
             }
             self.later.insert(path.to_owned());
-            return Ok(());
+            return Ok(Settled::Later);
         }
 
         let last = match file {
@@ -694,13 +789,27 @@ impl Source {
         let stored = self.vault.write(&key, content).map_err(|e| e.to_string())?;
         let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
         if after.ok() != Some(stat) {
-            // Changed while it was read; the watcher reports that change,
-            // and the next look records it whole.
+            // Changed while it was read, so the read may be torn; the next
+            // look records it whole.
             if file.is_none() {
                 self.new_keys.insert(path.to_owned(), key);
             }
-            return self.record(facts);
+            self.record(facts)?;
+            if waited.elapsed() >= LONGEST_WAIT {
+                self.deferred.insert(path.to_owned(), Instant::now());
+                lock(&self.problems).insert(
+                    path.to_owned(),
+                    format!(
+                        "{} keeps changing; it is recorded once it stops long enough \
+                         to be read whole",
+                        path.display()
+                    ),
+                );
+            }
+            self.later.insert(path.to_owned());
+            return Ok(Settled::Later);
         }
+        self.deferred.remove(path);
 
         let file = file.unwrap_or_else(|| {
             let file = FileId::new();
@@ -721,13 +830,15 @@ impl Source {
             });
         }
         self.record(facts)?;
-        self.remember(file, path, stat)
+        self.remember(file, path, stat)?;
+        Ok(Settled::Yes)
     }
 
     /// The File last seen elsewhere with this inode, whose old path is gone.
-    /// After a gap, its size and modified time must match too, since the
-    /// inode may have been freed and reused meanwhile.
-    fn moved_here(&self, path: &Path, stat: Stat) -> Result<Option<FileId>, String> {
+    /// Unless the watcher reported this path renamed, its size and modified
+    /// time must match too: the inode may have been freed and reused, by a
+    /// file deleted and another created, or while the Agent was stopped.
+    fn moved_here(&self, path: &Path, stat: Stat, renamed: bool) -> Result<Option<FileId>, String> {
         let seen = self
             .index
             .query_row(
@@ -744,13 +855,14 @@ impl Source {
             if was == path {
                 return Ok(None);
             }
-            let still_there = std::fs::symlink_metadata(was)
-                .is_ok_and(|m| (m.dev(), m.ino()) == (stat.dev, stat.ino));
+            let still_there = Names::default().has(was)
+                && std::fs::symlink_metadata(was)
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (stat.dev, stat.ino));
             if still_there {
                 return Ok(None);
             }
         }
-        if self.after_a_gap && !seen.same_size_and_time(stat) {
+        if (self.after_a_gap || !renamed) && !seen.same_size_and_time(stat) {
             return Ok(None);
         }
         Ok(Some(seen.file))

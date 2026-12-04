@@ -183,6 +183,8 @@ async fn built_in_exclusions_are_skipped() {
         "project/setup.crdownload",
         "project/song.download",
         "project/.~lock.report.odt#",
+        "project/main.rs___jb_tmp___",
+        "project/main.rs___jb_old___",
     ] {
         let path = folder.join(skipped);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -477,6 +479,44 @@ async fn a_file_still_being_written_is_recorded_once_it_stops() {
         let reads = opens.opened(None).iter().filter(|p| **p == iso).count();
         assert_eq!(reads, 2, "the Agent read it more than once while it grew");
     }
+}
+
+#[tokio::test]
+async fn an_inode_reused_within_one_burst_is_not_taken_for_a_move() {
+    let (root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "a's contents").unwrap();
+    // Keeps a.txt's inode alive once a.txt is deleted, so the "new" file
+    // below is certain to get it, as ext4 often does by itself.
+    let elsewhere = root.path().join("elsewhere.txt");
+    std::fs::hard_link(folder.join("a.txt"), &elsewhere).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(1, 1).await;
+
+    // In one burst, with no rename: a.txt is deleted and b.txt created.
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    std::fs::hard_link(&elsewhere, folder.join("b.txt")).unwrap();
+    std::fs::write(folder.join("b.txt"), "b's own contents").unwrap();
+    // A new File, not a.txt moved and edited.
+    agent.wait_for(2, 2).await;
+}
+
+/// Most Macs have case-insensitive volumes, where `foo.txt` still finds the
+/// file after it is renamed `Foo.txt`.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_case_only_rename_keeps_the_file() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("foo.txt"), "first").unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(1, 1).await;
+
+    std::fs::rename(folder.join("foo.txt"), folder.join("Foo.txt")).unwrap();
+    std::fs::write(folder.join("later.txt"), "settles the rename").unwrap();
+    agent.wait_for(2, 2).await;
+    std::fs::write(folder.join("Foo.txt"), "first, then edited").unwrap();
+    agent.wait_for(2, 3).await;
 }
 
 #[tokio::test]
