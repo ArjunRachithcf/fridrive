@@ -33,7 +33,7 @@
 //! Version needing that pack meets `Differs` and goes to another Store.
 //! Finding it needs reading or hashing what each Store holds, and
 //! repairing it needs telling a damaged pack from a foreign file under its
-//! name; both are left for a ticket of their own.
+//! name; both are left for ticket #41.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need

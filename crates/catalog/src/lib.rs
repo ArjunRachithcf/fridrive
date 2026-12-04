@@ -653,7 +653,8 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS copies (
                  version BLOB NOT NULL REFERENCES versions (id),
                  store BLOB NOT NULL REFERENCES stores (id),
-                 recorded_ms INTEGER NOT NULL, -- when `held` last changed
+                 recorded_ms INTEGER NOT NULL, -- when `held` last changed, always after
+                                               -- the change before, whatever the clock says
                  held INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
              );",
@@ -886,7 +887,7 @@ impl Catalog {
                         return Err(Error(format!("no Vault Store {store}")));
                     }
                     tx.execute(
-                        "UPDATE copies SET held = 0, recorded_ms = ?2
+                        "UPDATE copies SET held = 0, recorded_ms = max(?2, recorded_ms + 1)
                          WHERE store = ?1 AND held = 1",
                         params![store.0.as_slice(), now],
                     )?;
@@ -916,7 +917,8 @@ impl Catalog {
                         "INSERT INTO copies (version, store, recorded_ms, held)
                          VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT (version, store) DO UPDATE
-                         SET held = excluded.held, recorded_ms = excluded.recorded_ms
+                         SET held = excluded.held,
+                             recorded_ms = max(excluded.recorded_ms, copies.recorded_ms + 1)
                          WHERE held != excluded.held",
                         params![version.0.as_slice(), store.0.as_slice(), now, held],
                     )?;

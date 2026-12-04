@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
@@ -236,7 +236,9 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,
     /// How many Files have a Version with fewer Copies than the Rule asks
-    /// for; the Rule is met when there are none.
+    /// for; the Rule is met when there are none. A File just saved counts
+    /// until its pack closes and is copied, up to the Agent's pack wait
+    /// (5 minutes): it really has only the Vault's Copy until then.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub files_short: u64,
     /// The first of those Files, at most `SHORT_LISTED`, in the order their
