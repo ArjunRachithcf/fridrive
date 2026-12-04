@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
@@ -107,6 +107,52 @@ pub mod method {
     pub const RESTORE: &str = "restore";
     pub const ADD_STORE: &str = "add_store";
     pub const SET_RULE: &str = "set_rule";
+    pub const INVITE: &str = "invite";
+    pub const JOIN: &str = "join";
+    pub const JOIN_FINISH: &str = "join_finish";
+    pub const APPROVE: &str = "approve";
+}
+
+/// Result of the `invite` call: how another Device reaches this one to ask
+/// to join its Library. It names this Device's key and addresses and the
+/// secret of a new invite, open for 10 minutes and for one Device to join
+/// with; a Device without it cannot ask. A Device that uses it still waits
+/// for `approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    pub ticket: String,
+}
+
+/// Parameters of the `join` call, on a Device without a Library: ask the
+/// Device that gave `ticket` to let this one join its Library. The Agent
+/// replies once that Device has the request; the join then waits for it to
+/// be approved, which `join_finish` reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    pub ticket: String,
+}
+
+/// Result of the `join` call: the code to approve the request with, on the
+/// Device asked. Both Devices work it out from their encrypted connection,
+/// so it matches only this request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinCode {
+    pub code: String,
+}
+
+/// Parameters of the `approve` call: let the Device asking to join with
+/// this code into the Library. The Agent replies once that Device holds
+/// the Library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approve {
+    pub code: String,
+}
+
+/// Result of the `approve` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approved {
+    /// The Device now in the Library, by its key.
+    pub device: String,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
@@ -328,7 +374,7 @@ impl RpcError {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL: i64 = -32603;
-    /// `init` on a Device that already has a Library.
+    /// `init` or `join` on a Device that already has a Library.
     pub const LIBRARY_EXISTS: i64 = -32001;
     /// A call that needs a Library, on a Device without one.
     pub const NO_LIBRARY: i64 = -32002;
@@ -337,6 +383,9 @@ impl RpcError {
     /// Not possible right now: the File is being written, or its watched
     /// folder is missing; try again later.
     pub const BUSY: i64 = -32004;
+    /// A join that did not go through: the other Device could not be
+    /// reached, refused the connection, or the request was not approved.
+    pub const JOIN_FAILED: i64 = -32005;
 }
 
 #[derive(Debug)]
@@ -513,6 +562,40 @@ impl Client {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn invite(&mut self) -> Result<Invite, ClientError> {
+        self.call(method::INVITE, Value::Null).await
+    }
+
+    pub async fn join(&mut self, ticket: &str) -> Result<JoinCode, ClientError> {
+        let params = Join {
+            ticket: ticket.to_owned(),
+        };
+        self.call(
+            method::JOIN,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    /// Waits until the join `join` started is approved and this Device
+    /// holds the Library, or fails.
+    pub async fn join_finish(&mut self) -> Result<(), ClientError> {
+        self.call::<Value>(method::JOIN_FINISH, Value::Null)
+            .await
+            .map(drop)
+    }
+
+    pub async fn approve(&mut self, code: &str) -> Result<Approved, ClientError> {
+        let params = Approve {
+            code: code.to_owned(),
+        };
+        self.call(
+            method::APPROVE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

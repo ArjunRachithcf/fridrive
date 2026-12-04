@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, LibraryRule, Placements, StoreKind, Stores, SystemClock,
+    Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{Client, ClientError, RpcError, Rule, StoreEntry, socket_path};
 
@@ -26,6 +26,7 @@ async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -220,6 +221,7 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
 
     let catalog = Catalog::open(
         Db::File(home.join("library.sqlite")),
+        library_id(&home),
         DeviceKey::from_bytes(&[0; 32]),
         Arc::new(SystemClock),
     )
@@ -235,18 +237,6 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     assert_eq!(placements[0].stores, vec![vault]);
     let rule = catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(rule.missing(&placements[0]), 1, "one more Copy is needed");
-}
-
-/// The Library id the Agent writes into Store markers.
-fn library_id(home: &Path) -> String {
-    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
-        .unwrap()
-        .try_into()
-        .unwrap();
-    blake3::derive_key("fridrive 2026 library id", &key)[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// As if the Agent stopped after writing the marker but before recording
@@ -287,6 +277,7 @@ async fn versions_from_before_the_vault_was_a_store_are_copies_there() {
 
     let catalog = Catalog::open(
         Db::File(home.join("library.sqlite")),
+        library_id(&home),
         DeviceKey::from_bytes(&[0; 32]),
         Arc::new(SystemClock),
     )
@@ -300,6 +291,7 @@ async fn versions_from_before_the_vault_was_a_store_are_copies_there() {
 fn open_catalog(home: &Path) -> Catalog {
     Catalog::open(
         Db::File(home.join("library.sqlite")),
+        library_id(home),
         DeviceKey::from_bytes(&[0; 32]),
         Arc::new(SystemClock),
     )
@@ -364,4 +356,12 @@ async fn a_vault_made_again_holds_none_of_the_old_copies() {
     let catalog = open_catalog(&home);
     assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
     assert_eq!(catalog.read(Stores).unwrap().len(), 1);
+}
+
+/// The id of the Library in `home`, as the Agent derives it and writes it
+/// into Store markers.
+fn library_id(home: &Path) -> LibraryId {
+    let key = std::fs::read(home.join("keys/library.key")).unwrap();
+    let derived = blake3::derive_key("fridrive 2026 library id", &key);
+    LibraryId(derived[..16].try_into().unwrap())
 }

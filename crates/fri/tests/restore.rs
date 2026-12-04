@@ -21,6 +21,7 @@ fn agent_exe() -> PathBuf {
 fn fri(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
         .env("TZ", "UTC")
         .args(args)
         .output()
@@ -50,6 +51,7 @@ fn watching(home: &Path, folder: &Path) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
             .spawn()
             .unwrap(),
     );
@@ -99,6 +101,7 @@ fn restore_at_a_listed_time_brings_that_version_back() {
     // Given as listed, from inside the folder.
     let out = Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_LINKS", "direct")
         .env("TZ", "UTC")
         .current_dir(&folder)
         .args(["restore", "letter.txt", "--at", &times[0]])

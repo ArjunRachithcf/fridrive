@@ -1,11 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fridrive_catalog::{Catalog, Changes, Db, DeviceKey, Fact, Origin, SystemClock};
+use fridrive_catalog::{Catalog, Changes, Db, DeviceKey, Fact, LibraryId, Origin, SystemClock};
+
+const LIBRARY: LibraryId = LibraryId([3; 16]);
 
 fn catalog() -> Catalog {
     let key = DeviceKey::from_bytes(&[7; 32]);
-    Catalog::open(Db::Memory, key, Arc::new(SystemClock)).unwrap()
+    Catalog::open(Db::Memory, LIBRARY, key, Arc::new(SystemClock)).unwrap()
 }
 
 /// Whether `changes` wakes within a short wait.

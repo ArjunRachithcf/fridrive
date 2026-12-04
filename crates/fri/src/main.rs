@@ -16,6 +16,13 @@ const USAGE: &str = "usage: fri <command>
 
 commands:
   init           create a new Library on this Device
+  invite         show a ticket one more Device can join this Library with,
+                 for the next 10 minutes
+  join <ticket>  ask the Device that showed this ticket to let this Device
+                 into its Library; shows a code and waits until that
+                 Device approves it
+  approve <code> let the Device asking to join with this code into the
+                 Library
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state, and which Files have fewer
                  Copies than the Rule asks for
@@ -61,6 +68,9 @@ fn main() {
         }
         Some("init") => runtime.block_on(init()),
         Some("status") => runtime.block_on(status()),
+        Some("invite") if args.len() == 1 => runtime.block_on(invite()),
+        Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
+        Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1])),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if args.len() == 3 && args[1] == "add" => {
             runtime.block_on(add_store(&args[2], false))
@@ -119,6 +129,38 @@ fn render_phrase(words: &[String]) -> String {
          Nobody, including FriDrive, can get it back for you.\n",
     );
     out
+}
+
+async fn invite() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let ticket = agent.invite().await?.ticket;
+    println!(
+        "On the Device to add, run:\n\n  fri join {ticket}\n\n\
+         then approve the code it shows with `fri approve <code>` here."
+    );
+    Ok(())
+}
+
+async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let code = agent.join(ticket).await?.code;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "Asked to join. On the other Device, run:\n\n  fri approve {code}\n\nWaiting for approval..."
+    )?;
+    out.flush()?;
+    drop(out);
+    agent.join_finish().await?;
+    println!("Joined the Library.");
+    Ok(())
+}
+
+async fn approve(code: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let approved = agent.approve(code).await?;
+    println!("Device {} joined the Library.", approved.device);
+    Ok(())
 }
 
 async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {

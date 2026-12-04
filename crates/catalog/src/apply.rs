@@ -14,8 +14,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::log::{self, Body, SignedOp};
 use crate::{
-    DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, Result, StoreId, StoreKind, VAULT,
-    VersionId, holder, place, shown, to_i64,
+    DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId, StoreKind,
+    VAULT, VersionId, holder, place, shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -340,7 +340,12 @@ pub(crate) fn replay(db: &Connection) -> Result<()> {
 
 /// Logs the records of a Catalog made before the change log, so that
 /// replaying the log gives them back as they are, times included.
-pub(crate) fn log_existing(db: &Connection, key: &DeviceKey, now: u64) -> Result<()> {
+pub(crate) fn log_existing(
+    db: &Connection,
+    library: LibraryId,
+    key: &DeviceKey,
+    now: u64,
+) -> Result<()> {
     type Op = (Body, i64);
     let path = |b: Vec<u8>| PathBuf::from(OsString::from_vec(b));
     let mut ops: Vec<Op> = Vec::new();
@@ -432,7 +437,7 @@ pub(crate) fn log_existing(db: &Connection, key: &DeviceKey, now: u64) -> Result
             Ok((Body::Fact(fact), r.get(1)?))
         },
     )?;
-    let mut writer = log::Writer::new(db, key)?;
+    let mut writer = log::Writer::new(db, library, key)?;
     for (body, at) in ops {
         writer.append(db, &body, at as u64, now)?;
     }

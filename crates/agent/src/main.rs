@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddStore, FileVersions, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, Restore,
-    RpcError, Rule, SHORT_LISTED, ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home,
-    method, read_line, socket_path,
+    Add, AddStore, Approve, Approved, FileVersions, Health, Hello, Init, Invite, Join, JoinCode,
+    Line, PROTOCOL_VERSION, Response, Restore, RpcError, Rule, SHORT_LISTED, ShortFile, Status,
+    StoreEntry, VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -19,6 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 mod disk;
 mod folders;
 mod library;
+mod link;
 mod mover;
 
 use folders::{Folders, RestoreError};
@@ -32,7 +33,9 @@ struct Agent {
     home: PathBuf,
     /// `None` until this Device has a Library. Held across `init` so two
     /// clients cannot create one at the same time.
-    library: tokio::sync::Mutex<Option<Library>>,
+    library: Arc<tokio::sync::Mutex<Option<Library>>>,
+    /// The request to join another Device's Library, while one is out.
+    joining: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
 }
 
 impl Agent {
@@ -49,6 +52,10 @@ impl Agent {
             method::RESTORE => self.restore(params).await,
             method::ADD_STORE => self.add_store(params).await,
             method::SET_RULE => self.set_rule(params).await,
+            method::INVITE => self.invite().await,
+            method::JOIN => self.join(params).await,
+            method::JOIN_FINISH => self.join_finish().await,
+            method::APPROVE => self.approve(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -111,10 +118,7 @@ impl Agent {
         let library = library.as_ref().expect("set above");
         match library.unseen_phrase().map_err(internal)? {
             Some(recovery_phrase) => Ok(to_value(Init { recovery_phrase })),
-            None => Err(rpc_error(
-                RpcError::LIBRARY_EXISTS,
-                "this Device already has a Library; nothing was changed",
-            )),
+            None => Err(library_exists()),
         }
     }
 
@@ -343,6 +347,103 @@ impl Agent {
         Ok(Value::Null)
     }
 
+    async fn invite(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        Ok(to_value(Invite {
+            ticket: library.links.invite().await.map_err(internal)?,
+        }))
+    }
+
+    /// Asks another Device to let this one join its Library; replies with
+    /// the code once that Device holds the request. A request already out
+    /// is dropped.
+    async fn join(&self, params: Value) -> Result<Value, RpcError> {
+        let Join { ticket } = parse(params)?;
+        let mut joining = self.joining.lock().await;
+        if let Some(earlier) = joining.take() {
+            earlier.abort();
+        }
+        if self.library.lock().await.is_some() {
+            return Err(library_exists());
+        }
+        Library::can_found(&self.home).map_err(internal)?;
+        let device_key = library::random_key().map_err(internal)?;
+        let asked = link::Joining::ask(&device_key, &ticket)
+            .await
+            .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
+        let code = asked.code.clone();
+        let (home, slot) = (self.home.clone(), self.library.clone());
+        *joining = Some(tokio::spawn(async move {
+            let to = asked.to.clone();
+            let (catalog, links) = asked
+                .finish(async |handed: link::Handed| {
+                    // Its own task, so a new `join` aborting this one never
+                    // stops it between making the Library and filling `slot`.
+                    let found = tokio::spawn(async move {
+                        let mut slot = slot.lock().await;
+                        if slot.is_some() {
+                            return Err("this Device made a Library of its own meanwhile".into());
+                        }
+                        let library = Library::join(
+                            &home,
+                            handed.library_key,
+                            device_key,
+                            handed.by,
+                            handed.ops,
+                        )
+                        .await?;
+                        let library = slot.insert(library);
+                        Ok((library.catalog.clone(), library.links.clone()))
+                    });
+                    found.await.map_err(|e| e.to_string())?
+                })
+                .await?;
+            // The Device asked learns of this one's own records, such as
+            // its Vault, now rather than at the next sync.
+            if let Err(e) = links.push(&catalog, to).await {
+                eprintln!("fridrive-agent: {e}");
+            }
+            Ok(())
+        }));
+        Ok(to_value(JoinCode { code }))
+    }
+
+    /// Waits for the request `join` made to be approved and the Library to
+    /// be on this Device.
+    async fn join_finish(&self) -> Result<Value, RpcError> {
+        let Some(joining) = self.joining.lock().await.take() else {
+            return Err(rpc_error(
+                RpcError::JOIN_FAILED,
+                "no request to join is out; run `fri join <ticket>` first",
+            ));
+        };
+        match joining.await {
+            Ok(Ok(())) => Ok(Value::Null),
+            Ok(Err(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
+            Err(e) => Err(rpc_error(RpcError::JOIN_FAILED, e.to_string())),
+        }
+    }
+
+    async fn approve(&self, params: Value) -> Result<Value, RpcError> {
+        let Approve { code } = parse(params)?;
+        // Not held while the joining Device takes the Library.
+        let links = match self.library.lock().await.as_ref() {
+            Some(library) => library.links.clone(),
+            None => return Err(no_library()),
+        };
+        match links.approve(&code).await {
+            Ok(device) => Ok(to_value(Approved {
+                device: device.to_string(),
+            })),
+            Err(link::Refusal::NotFound) => Err(rpc_error(
+                RpcError::NOT_FOUND,
+                format!("no Device is asking to join with the code {code}"),
+            )),
+            Err(link::Refusal::Failed(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
+        }
+    }
+
     async fn folders(&self) -> Result<Folders, RpcError> {
         match self.library.lock().await.as_ref() {
             Some(library) => Ok(library.folders.clone()),
@@ -415,6 +516,13 @@ fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn library_exists() -> RpcError {
+    rpc_error(
+        RpcError::LIBRARY_EXISTS,
+        "this Device already has a Library; nothing was changed",
+    )
+}
+
 fn no_library() -> RpcError {
     rpc_error(
         RpcError::NO_LIBRARY,
@@ -459,7 +567,8 @@ async fn run(home: PathBuf) -> Result<(), String> {
 
     let agent = Arc::new(Agent {
         home,
-        library: tokio::sync::Mutex::new(library),
+        library: Arc::new(tokio::sync::Mutex::new(library)),
+        joining: tokio::sync::Mutex::new(None),
     });
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

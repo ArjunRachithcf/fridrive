@@ -43,6 +43,18 @@ impl DeviceKey {
     }
 }
 
+/// A Library's identity, the same on every Device of it. Every change a
+/// Device signs names it, so a change made in one Library is never taken
+/// in by another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LibraryId(pub [u8; 16]);
+
+impl std::fmt::Display for LibraryId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 /// A Device's identity: its public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeviceId(pub [u8; 32]);
@@ -285,6 +297,21 @@ impl sealed::Run for Summary {
             files: count("files")?,
             versions: count("versions")?,
         })
+    }
+}
+
+/// Every approved Device, in the order they were approved here.
+pub struct Devices;
+
+impl Query for Devices {}
+
+impl sealed::Run for Devices {
+    type Output = Vec<DeviceId>;
+    fn run(&self, db: &Connection) -> Result<Vec<DeviceId>> {
+        let mut stmt = db.prepare("SELECT id FROM devices ORDER BY rowid")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0).map(DeviceId))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -622,11 +649,19 @@ pub struct Catalog {
     db: Mutex<Connection>,
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
+    library: LibraryId,
     key: DeviceKey,
 }
 
 impl Catalog {
-    pub fn open(db: Db, key: DeviceKey, clock: Arc<dyn Clock>) -> Result<Catalog> {
+    /// Opens the Catalog of `library`. A Catalog keeps the Library it was
+    /// opened for; opening it for another is an error.
+    pub fn open(
+        db: Db,
+        library: LibraryId,
+        key: DeviceKey,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Catalog> {
         let conn = match db {
             Db::File(path) => Connection::open(path)?,
             Db::Memory => Connection::open_in_memory()?,
@@ -676,9 +711,35 @@ impl Catalog {
                  recorded_ms INTEGER NOT NULL, -- when `held` last changed
                  held INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
+             );
+             CREATE TABLE IF NOT EXISTS library (
+                 one INTEGER PRIMARY KEY CHECK (one = 1),
+                 id BLOB NOT NULL
              );",
         )?;
         conn.execute_batch(log::SCHEMA)?;
+        let kept: Option<[u8; 16]> = conn
+            .query_row("SELECT id FROM library", [], |r| r.get(0))
+            .optional()?;
+        match kept {
+            Some(kept) if kept != library.0 => {
+                return Err(Error(format!(
+                    "this Catalog belongs to Library {}, not {library}",
+                    LibraryId(kept)
+                )));
+            }
+            Some(_) => {}
+            None => {
+                let tx = conn.unchecked_transaction()?;
+                // A Catalog made before changes named their Library.
+                log::sign_for(&tx, library, &key)?;
+                tx.execute(
+                    "INSERT INTO library (one, id) VALUES (1, ?1)",
+                    [library.0.as_slice()],
+                )?;
+                tx.commit()?;
+            }
+        }
         // A Catalog made before Copies could be lost.
         let has_held: bool = conn.query_row(
             "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'held'",
@@ -700,13 +761,14 @@ impl Catalog {
         )?;
         if has_records && log::empty(&conn)? {
             let tx = conn.unchecked_transaction()?;
-            apply::log_existing(&tx, &key, clock.now_ms())?;
+            apply::log_existing(&tx, library, &key, clock.now_ms())?;
             tx.commit()?;
         }
         Ok(Catalog {
             db: Mutex::new(conn),
             changed: tokio::sync::watch::Sender::new(()),
             clock,
+            library,
             key,
         })
     }
@@ -725,7 +787,7 @@ impl Catalog {
         let tx = db.transaction()?;
         let now = self.clock.now_ms();
         to_i64(now, "clock time")?;
-        let mut log = log::Writer::new(&tx, &self.key)?;
+        let mut log = log::Writer::new(&tx, self.library, &self.key)?;
         let mut changed = false;
         for fact in &facts {
             let fact = canonical_fact(fact)?;
@@ -759,7 +821,8 @@ impl Catalog {
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.
     ///
-    /// A change not signed by the Device it names is dropped and counted.
+    /// A change not signed by the Device it names, or made in another
+    /// Library, is dropped and counted.
     /// A Device's changes are held back, from the first that cannot be
     /// taken in, when it gave this Catalog and another different changes
     /// with the same number, it is not approved here (nor by an approval
@@ -769,7 +832,8 @@ impl Catalog {
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let (mut fresh, mut held_back, forged) = log::fresh(&tx, batch, self.clock.now_ms())?;
+        let (mut fresh, mut held_back, forged) =
+            log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
         let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
         {
             let mut stmt = tx.prepare("SELECT id FROM devices")?;

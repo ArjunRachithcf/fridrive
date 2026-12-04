@@ -3,9 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryRule, MergeReport,
-    OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Get, HeldBack, LibraryId, LibraryRule,
+    MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores, Summary,
+    VersionId, Versions,
 };
+
+const LIBRARY: LibraryId = LibraryId([3; 16]);
 use proptest::prelude::*;
 
 struct ManualClock(AtomicU64);
@@ -24,8 +27,13 @@ struct Device {
 
 fn device(n: u8) -> Device {
     let clock = Arc::new(ManualClock(AtomicU64::new(1_000 * u64::from(n))));
-    let catalog =
-        Catalog::open(Db::Memory, DeviceKey::from_bytes(&[n; 32]), clock.clone()).unwrap();
+    let catalog = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[n; 32]),
+        clock.clone(),
+    )
+    .unwrap();
     Device {
         catalog,
         clock,
@@ -543,6 +551,7 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
     let old = Device {
         catalog: Catalog::open(
             Db::File(path),
+            LIBRARY,
             DeviceKey::from_bytes(&[1; 32]),
             clock.clone(),
         )
@@ -784,4 +793,91 @@ async fn a_conflict_name_keeps_the_extension() {
         let at = FileAt(PathBuf::from(aside));
         assert_eq!(b.catalog.read(at).unwrap(), Some(older), "{path}");
     }
+}
+
+#[tokio::test]
+async fn changes_made_in_another_library_are_dropped() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    // The same Device key, in a Catalog of another Library.
+    let elsewhere = Catalog::open(
+        Db::Memory,
+        LibraryId([9; 16]),
+        DeviceKey::from_bytes(&[2; 32]),
+        b.clock.clone(),
+    )
+    .unwrap();
+    elsewhere
+        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .await
+        .unwrap();
+    let batch = elsewhere.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    let report = a.catalog.merge(batch).await.unwrap();
+    assert_eq!((report.added, report.forged), (0, 1));
+    assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+}
+
+#[test]
+fn a_catalog_opens_only_for_its_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let key = || DeviceKey::from_bytes(&[1; 32]);
+    drop(Catalog::open(Db::File(path.clone()), LIBRARY, key(), clock.clone()).unwrap());
+    let other = Catalog::open(
+        Db::File(path.clone()),
+        LibraryId([9; 16]),
+        key(),
+        clock.clone(),
+    );
+    assert!(other.is_err());
+    Catalog::open(Db::File(path), LIBRARY, key(), clock).unwrap();
+}
+
+#[tokio::test]
+async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let key = || DeviceKey::from_bytes(&[1; 32]);
+    {
+        let old = Catalog::open(
+            Db::File(path.clone()),
+            LibraryId([9; 16]),
+            key(),
+            clock.clone(),
+        )
+        .unwrap();
+        let me = key().device();
+        old.record(Origin::User, vec![Fact::DeviceApproved { device: me }])
+            .await
+            .unwrap();
+        old.record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+            .await
+            .unwrap();
+    }
+    // As a Catalog made before it kept its Library.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DROP TABLE library", []).unwrap();
+    drop(db);
+
+    let old = Device {
+        catalog: Catalog::open(Db::File(path), LIBRARY, key(), clock.clone()).unwrap(),
+        clock,
+        key: key(),
+    };
+    let new = device(2);
+    let approve_old = Fact::DeviceApproved {
+        device: old.key.device(),
+    };
+    new.catalog
+        .record(Origin::User, vec![approve_old])
+        .await
+        .unwrap();
+    let report = send(&old, &new).await;
+    assert_eq!((report.added, report.forged), (2, 0));
+    assert_eq!(
+        new.catalog.read(LibraryRule).unwrap().map(|r| r.min_copies),
+        Some(2)
+    );
 }

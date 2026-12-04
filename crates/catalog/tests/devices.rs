@@ -1,7 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fridrive_catalog::{Catalog, Clock, Db, DeviceKey, Fact, Origin, Summary, SummaryOutput};
+use fridrive_catalog::{
+    Catalog, Clock, Db, DeviceKey, Fact, LibraryId, Origin, Summary, SummaryOutput,
+};
+
+const LIBRARY: LibraryId = LibraryId([3; 16]);
 
 struct ManualClock(AtomicU64);
 
@@ -15,7 +19,10 @@ fn catalog() -> (Catalog, DeviceKey) {
     let key = DeviceKey::from_bytes(&[7; 32]);
     let same = DeviceKey::from_bytes(&[7; 32]);
     let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
-    (Catalog::open(Db::Memory, key, clock).unwrap(), same)
+    (
+        Catalog::open(Db::Memory, LIBRARY, key, clock).unwrap(),
+        same,
+    )
 }
 
 #[test]
@@ -53,12 +60,18 @@ async fn records_survive_reopening() {
     let key = DeviceKey::from_bytes(&[1; 32]);
     let device = key.device();
     {
-        let catalog = Catalog::open(Db::File(path.clone()), key, clock.clone()).unwrap();
+        let catalog = Catalog::open(Db::File(path.clone()), LIBRARY, key, clock.clone()).unwrap();
         catalog
             .record(Origin::User, vec![Fact::DeviceApproved { device }])
             .await
             .unwrap();
     }
-    let catalog = Catalog::open(Db::File(path), DeviceKey::from_bytes(&[1; 32]), clock).unwrap();
+    let catalog = Catalog::open(
+        Db::File(path),
+        LIBRARY,
+        DeviceKey::from_bytes(&[1; 32]),
+        clock,
+    )
+    .unwrap();
     assert_eq!(catalog.read(Summary).unwrap().devices, 1);
 }

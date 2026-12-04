@@ -17,7 +17,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    DeviceId, DeviceKey, Error, Fact, FileId, Result, StoreId, StoreKind, VersionId, to_i64,
+    DeviceId, DeviceKey, Error, Fact, FileId, LibraryId, Result, StoreId, StoreKind, VersionId,
+    to_i64,
 };
 
 /// A hybrid logical clock reading: the wall clock in milliseconds, and a
@@ -99,12 +100,13 @@ impl SignedOp {
         decode(&self.body)
     }
 
-    /// Whether the Device it names signed it, unchanged.
-    fn verified(&self) -> bool {
+    /// Whether the Device it names signed it, unchanged, for `library`.
+    fn verified(&self, library: LibraryId) -> bool {
         let Ok(key) = VerifyingKey::from_bytes(&self.device.0) else {
             return false;
         };
         let signed = signed_bytes(
+            library,
             self.device,
             &self.prev,
             self.seq,
@@ -119,8 +121,10 @@ impl SignedOp {
 
 /// What a Device signs. Each op names the signature of the Device's op
 /// before it (`prev`, zeros for the first), so two Catalogs whose newest op
-/// of a Device is the same hold the same ops of it.
+/// of a Device is the same hold the same ops of it, and the Library it was
+/// made in, so a Device's ops cannot be replayed into another Library.
 fn signed_bytes(
+    library: LibraryId,
     device: DeviceId,
     prev: &[u8; 64],
     seq: u64,
@@ -128,8 +132,9 @@ fn signed_bytes(
     at_ms: u64,
     body: &[u8],
 ) -> Vec<u8> {
-    let mut w = Vec::with_capacity(140 + body.len());
-    w.extend_from_slice(b"fridrive op 2");
+    let mut w = Vec::with_capacity(160 + body.len());
+    w.extend_from_slice(b"fridrive op 3");
+    w.extend_from_slice(&library.0);
     w.extend_from_slice(&device.0);
     w.extend_from_slice(prev);
     w.extend_from_slice(&seq.to_le_bytes());
@@ -199,8 +204,9 @@ pub struct MergeReport {
     /// Devices whose ops in the batch were not taken in, from the first
     /// one that could not be. The rest of the batch was.
     pub held_back: Vec<HeldBack>,
-    /// How many ops were dropped as not signed by the Device they name: the
-    /// Catalog that sent the batch is to blame, not that Device.
+    /// How many ops were dropped as not signed by the Device they name for
+    /// this Library: the Catalog that sent the batch is to blame, not that
+    /// Device.
     pub forged: usize,
 }
 
@@ -352,6 +358,7 @@ const MAX_AHEAD_MS: u64 = 60 * 60 * 1000;
 /// Catalog does not hold.
 pub(crate) fn fresh(
     db: &Connection,
+    library: LibraryId,
     batch: OpBatch,
     now: u64,
 ) -> Result<(Vec<SignedOp>, Vec<HeldBack>, usize)> {
@@ -369,7 +376,7 @@ pub(crate) fn fresh(
         if held_back.iter().any(|h| h.device == device) {
             continue;
         }
-        if !op.verified() {
+        if !op.verified(library) {
             forged += 1;
             continue;
         }
@@ -443,6 +450,7 @@ pub(crate) fn keep(db: &Connection, fresh: &[SignedOp]) -> Result<bool> {
 
 /// Stamps and signs this Device's ops, in one transaction.
 pub(crate) struct Writer<'k> {
+    library: LibraryId,
     key: &'k DeviceKey,
     last: Hlc,
     seq: u64,
@@ -450,9 +458,14 @@ pub(crate) struct Writer<'k> {
 }
 
 impl<'k> Writer<'k> {
-    pub(crate) fn new(db: &Connection, key: &'k DeviceKey) -> Result<Writer<'k>> {
+    pub(crate) fn new(
+        db: &Connection,
+        library: LibraryId,
+        key: &'k DeviceKey,
+    ) -> Result<Writer<'k>> {
         let seq = held(db, key.device())?;
         Ok(Writer {
+            library,
             key,
             last: newest(db)?.map_or(Hlc { ms: 0, count: 0 }, |op| op.hlc),
             seq,
@@ -475,7 +488,15 @@ impl<'k> Writer<'k> {
         let body = encode(body);
         let signing: &SigningKey = &self.key.0;
         let sig = signing
-            .sign(&signed_bytes(device, &self.prev, seq, hlc, at_ms, &body))
+            .sign(&signed_bytes(
+                self.library,
+                device,
+                &self.prev,
+                seq,
+                hlc,
+                at_ms,
+                &body,
+            ))
             .to_bytes();
         insert(
             db,
@@ -494,6 +515,41 @@ impl<'k> Writer<'k> {
         self.prev = sig;
         Ok(())
     }
+}
+
+/// Signs again, for `library`, every op of a log made before ops named
+/// their Library. Such a log holds only this Device's ops: Devices did not
+/// exchange them yet.
+pub(crate) fn sign_for(db: &Connection, library: LibraryId, key: &DeviceKey) -> Result<()> {
+    let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM ops ORDER BY device, seq"))?;
+    let ops = stmt
+        .query_map([], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut prev = [0; 64];
+    for op in ops {
+        if op.device != key.device() {
+            return Err(Error(format!(
+                "the change log holds changes of Device {} made before changes named \
+                 their Library",
+                op.device
+            )));
+        }
+        let signed = signed_bytes(
+            library, op.device, &prev, op.seq, op.hlc, op.at_ms, &op.body,
+        );
+        let sig = key.0.sign(&signed).to_bytes();
+        db.execute(
+            "UPDATE ops SET prev = ?1, sig = ?2 WHERE device = ?3 AND seq = ?4",
+            params![
+                prev.as_slice(),
+                sig.as_slice(),
+                op.device.0.as_slice(),
+                to_i64(op.seq, "op number")?
+            ],
+        )?;
+        prev = sig;
+    }
+    Ok(())
 }
 
 fn encode(body: &Body) -> Vec<u8> {

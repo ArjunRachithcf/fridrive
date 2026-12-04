@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LibraryRule, Origin, Placement,
-    Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
+    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LibraryId, LibraryRule, Origin,
+    Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
 };
+
+const LIBRARY: LibraryId = LibraryId([3; 16]);
 
 struct FixedClock;
 
@@ -19,6 +21,7 @@ impl Clock for FixedClock {
 fn catalog() -> Catalog {
     Catalog::open(
         Db::Memory,
+        LIBRARY,
         DeviceKey::from_bytes(&[7; 32]),
         Arc::new(FixedClock),
     )

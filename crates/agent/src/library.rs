@@ -5,9 +5,11 @@
 //!
 //! ```text
 //! <home>/library.sqlite     the Catalog; its presence marks a Library
-//! <home>/keys/device.key    this Device's signing key (32 bytes, 0600)
+//! <home>/keys/device.key    this Device's signing key, also its iroh key
+//!                           (32 bytes, 0600)
 //! <home>/keys/library.key   the Library root key (32 bytes, 0600)
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
+//! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/vault/             the Vault
 //! ```
@@ -21,13 +23,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, Placements, StoreId, StoreKind, Stores,
-    SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, StoreId,
+    StoreKind, Stores, SystemClock,
 };
 
 use fridrive_vault::Vault;
 
 use crate::folders::Folders;
+use crate::link::Links;
 use crate::mover;
 
 pub struct Library {
@@ -38,34 +41,49 @@ pub struct Library {
     /// Tells this Library's Stores from another Library's; derived from
     /// the Library root key, so it is the same on every Device.
     pub id: String,
+    /// How other Devices reach this one.
+    pub links: Links,
     home: PathBuf,
+}
+
+/// How a Library comes to this Device.
+enum Founding {
+    /// Made here, new.
+    New,
+    /// Handed over by the Device `by`, with its Catalog's changes.
+    Joined { by: DeviceId, ops: OpBatch },
 }
 
 impl Library {
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {
-        if !catalog_path(home).exists() {
+        if !exists(&catalog_path(home))? {
+            // Keys a Library being made left when the Agent stopped midway.
+            if exists(&home.join(FOUNDING))? {
+                forget(home);
+            }
             return Ok(None);
         }
+        let _ = std::fs::remove_file(home.join(FOUNDING));
         let device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
-        let catalog = Arc::new(open_catalog(catalog_path(home), &device_key)?);
+        let library = library_id(&library_key);
+        let catalog = Arc::new(open_catalog(catalog_path(home), library, &device_key)?);
         let device = DeviceKey::from_bytes(&device_key).device();
+        let links = Links::start(&device_key, library_key, catalog.clone()).await?;
         let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
         let vault_store = vault_store(&catalog, device, vault.id()).await?;
         let vault = Arc::new(Mutex::new(vault));
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
-        let id: String = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let id = library.to_string();
         mover::start(catalog.clone(), vault, device, id.clone());
         Ok(Some(Library {
             catalog,
             folders,
             device,
             id,
+            links,
             home: home.to_owned(),
         }))
     }
@@ -74,41 +92,104 @@ impl Library {
     /// afterwards, or none is: the Catalog is built aside and renamed into
     /// place only once it holds this Device.
     pub async fn create(home: &Path) -> Result<Library, String> {
-        assert!(!catalog_path(home).exists(), "checked by the caller");
-        let library_key = random_key()?;
-        let device = random_key()?;
+        Library::found(home, random_key()?, random_key()?, Founding::New).await
+    }
 
+    /// Takes in the Library the Device `by` handed over, as the Device whose
+    /// key is `device`, the same way `create` makes one.
+    pub async fn join(
+        home: &Path,
+        library_key: [u8; 32],
+        device: [u8; 32],
+        by: DeviceId,
+        ops: OpBatch,
+    ) -> Result<Library, String> {
+        Library::found(home, library_key, device, Founding::Joined { by, ops }).await
+    }
+
+    /// Whether a Library can be made in `home`: never over one whose
+    /// Catalog cannot be opened, nor over keys this Agent did not just
+    /// leave behind, which belong to a Library whose Catalog is missing.
+    pub fn can_found(home: &Path) -> Result<(), String> {
+        if exists(&catalog_path(home))? {
+            return Err("a Library is on this Device but could not be opened; \
+                        restart the Agent"
+                .into());
+        }
+        let keys = keys_dir(home);
+        if exists(&keys.join("library.key"))? && !exists(&home.join(FOUNDING))? {
+            return Err(format!(
+                "{} holds a Library's keys but not its Catalog; nothing was changed",
+                keys.display()
+            ));
+        }
+        Ok(())
+    }
+
+    async fn found(
+        home: &Path,
+        library_key: [u8; 32],
+        device: [u8; 32],
+        founding: Founding,
+    ) -> Result<Library, String> {
+        Library::can_found(home)?;
         let keys = keys_dir(home);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&keys)
             .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
-        let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
-        write_key(&keys.join("library.key"), &library_key)?;
-        write_key(&keys.join("device.key"), &device)?;
-
+        let founding_mark = home.join(FOUNDING);
+        std::fs::write(&founding_mark, b"")
+            .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
-        let _ = std::fs::remove_file(&aside);
         let built = async {
-            let catalog = open_catalog(aside.clone(), &device)?;
-            let me = DeviceKey::from_bytes(&device).device();
+            let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
+            write_key(&keys.join("library.key"), &library_key)?;
+            write_key(&keys.join("device.key"), &device)?;
+            if let Founding::Joined { .. } = founding {
+                // The Recovery phrase is the one the Library already has.
+                let path = keys.join(PHRASE_SHOWN);
+                std::fs::write(&path, b"")
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            }
+            let _ = std::fs::remove_file(&aside);
+            let catalog = open_catalog(aside.clone(), library_id(&library_key), &device)?;
+            let approved = match &founding {
+                Founding::New => DeviceKey::from_bytes(&device).device(),
+                Founding::Joined { by, .. } => *by,
+            };
             catalog
-                .record(Origin::User, vec![Fact::DeviceApproved { device: me }])
+                .record(
+                    Origin::User,
+                    vec![Fact::DeviceApproved { device: approved }],
+                )
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Founding::Joined { ops, .. } = founding {
+                let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
+                if report.forged > 0 || !report.held_back.is_empty() {
+                    return Err(format!(
+                        "the Library handed over does not hold together ({report:?})"
+                    ));
+                }
+            }
             drop(catalog); // closes SQLite cleanly before the rename
             std::fs::rename(&aside, catalog_path(home))
                 .map_err(|e| format!("cannot finish creating the Library: {e}"))
         }
         .await;
         if let Err(e) = built {
-            let _ = std::fs::remove_file(&aside);
+            // Only what this attempt wrote, before its Catalog was in place.
+            forget(home);
             return Err(e);
         }
+        // From here the Library is made: a failure to open it leaves it for
+        // the next start.
+        let _ = std::fs::remove_file(&founding_mark);
         Library::open(home)
             .await?
-            .ok_or_else(|| "the new Library vanished".into())
+            .ok_or_else(|| "the new Library vanished".to_owned())
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -172,6 +253,33 @@ async fn vault_store(
     Ok(store)
 }
 
+/// Present while a Library is being made, from before its first key is
+/// written until its Catalog is in place: keys without a Catalog are
+/// removed only while it is.
+const FOUNDING: &str = "founding";
+
+/// Removes what making a Library left behind, when its Catalog never got
+/// in place: its keys and the Catalog being built. Called only while
+/// `FOUNDING` is present.
+fn forget(home: &Path) {
+    let keys = keys_dir(home);
+    for file in [
+        home.join("library.sqlite.new"),
+        keys.join("library.key"),
+        keys.join("device.key"),
+        keys.join(PHRASE_SHOWN),
+        home.join(FOUNDING),
+    ] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Whether `path` exists; an error finding out is an error, never "no".
+fn exists(path: &Path) -> Result<bool, String> {
+    path.try_exists()
+        .map_err(|e| format!("cannot tell whether {} exists: {e}", path.display()))
+}
+
 fn catalog_path(home: &Path) -> PathBuf {
     home.join("library.sqlite")
 }
@@ -180,16 +288,23 @@ fn keys_dir(home: &Path) -> PathBuf {
     home.join("keys")
 }
 
-fn open_catalog(path: PathBuf, device: &[u8; 32]) -> Result<Catalog, String> {
+/// The Library's id, derived from its root key.
+fn library_id(library_key: &[u8; 32]) -> LibraryId {
+    let derived = blake3::derive_key("fridrive 2026 library id", library_key);
+    LibraryId(derived[..16].try_into().expect("16 bytes"))
+}
+
+fn open_catalog(path: PathBuf, library: LibraryId, device: &[u8; 32]) -> Result<Catalog, String> {
     Catalog::open(
         Db::File(path),
+        library,
         DeviceKey::from_bytes(device),
         Arc::new(SystemClock),
     )
     .map_err(|e| e.to_string())
 }
 
-fn random_key() -> Result<[u8; 32], String> {
+pub fn random_key() -> Result<[u8; 32], String> {
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|e| format!("no randomness available: {e}"))?;
     Ok(key)
