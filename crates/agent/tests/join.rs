@@ -1,0 +1,259 @@
+//! A second Device joins a Library over iroh, through two real Agents on
+//! this machine, reached on their direct addresses only.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_protocol::{Client, ClientError, Health, RpcError, socket_path};
+use iroh::endpoint::{ConnectionError, ReadToEndError, presets::Empty};
+use iroh::{Endpoint, EndpointAddr, RelayMode};
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+/// An Agent with a new Library.
+async fn first_device(home: &Path) -> RunningAgent {
+    let agent = start(home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    agent
+}
+
+fn rpc_code(err: ClientError) -> (i64, String) {
+    match err {
+        ClientError::Rpc(RpcError { code, message }) => (code, message),
+        other => panic!("expected an RPC error, got {other}"),
+    }
+}
+
+/// A test endpoint offering only these key exchange groups, on direct
+/// addresses.
+async fn endpoint(
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    alpns: Vec<Vec<u8>>,
+) -> Endpoint {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = groups;
+    Endpoint::builder(Empty)
+        .crypto_provider(Arc::new(provider))
+        .relay_mode(RelayMode::Disabled)
+        .alpns(alpns)
+        .bind()
+        .await
+        .unwrap()
+}
+
+fn classical() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    vec![kx_group::X25519, kx_group::SECP256R1]
+}
+
+fn post_quantum() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    vec![kx_group::X25519MLKEM768, kx_group::X25519]
+}
+
+/// The address in a ticket from `fri invite`: `fri`, then the base32 of
+/// the iroh address as JSON.
+fn address(ticket: &str) -> EndpointAddr {
+    let body = ticket.strip_prefix("fri").unwrap().to_uppercase();
+    let json = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
+    serde_json::from_slice(&json).unwrap()
+}
+
+fn ticket(addr: &EndpointAddr) -> String {
+    let json = serde_json::to_vec(addr).unwrap();
+    format!(
+        "fri{}",
+        data_encoding::BASE32_NOPAD.encode(&json).to_lowercase()
+    )
+}
+
+/// Connects to `to` and sends `bytes` on a new stream; returns how the
+/// Agent answered, or the close code it ended the connection with.
+async fn send(
+    from: &Endpoint,
+    to: EndpointAddr,
+    alpn: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<u8>, u64> {
+    let conn = from.connect(to, alpn).await.unwrap();
+    let closed = |e: ConnectionError| match e {
+        ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("the connection ended otherwise: {other}"),
+    };
+    let (mut tx, mut rx) = match conn.open_bi().await {
+        Ok(streams) => streams,
+        Err(e) => return Err(closed(e)),
+    };
+    let _ = tx.write_all(bytes).await;
+    let _ = tx.finish();
+    match rx.read_to_end(1 << 20).await {
+        Ok(answer) => Ok(answer),
+        Err(ReadToEndError::Read(iroh::endpoint::ReadError::ConnectionLost(e))) => Err(closed(e)),
+        Err(other) => panic!("reading failed otherwise: {other}"),
+    }
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_device_joins_only_once_approved_with_its_code() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    assert_eq!(code.len(), 7, "{code}");
+
+    // Not approved yet: B has no Library, and A still has one Device.
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    assert_eq!(a_client.status().await.unwrap().devices, 1);
+    let wrong = if code == "000-000" {
+        "000-001"
+    } else {
+        "000-000"
+    };
+    let (err, _) = rpc_code(a_client.approve(wrong).await.unwrap_err());
+    assert_eq!(err, RpcError::NOT_FOUND);
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+
+    // Typed without the dash, it still matches.
+    let approved = a_client.approve(&code.replace('-', "")).await.unwrap();
+    b_client.join_finish().await.unwrap();
+
+    let b_status = b_client.status().await.unwrap();
+    assert_eq!(b_status.health, Health::Ok);
+    assert_eq!(b_status.devices, 2);
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+    // Both hold the same Library.
+    let key = |home: &Path| std::fs::read(home.join("keys/library.key")).unwrap();
+    assert_eq!(key(a_home.path()), key(b_home.path()));
+    let device = std::fs::read(b_home.path().join("keys/device.key")).unwrap();
+    let device = iroh::SecretKey::from_bytes(&device.try_into().unwrap()).public();
+    assert_eq!(
+        approved.device,
+        data_encoding::HEXLOWER.encode(device.as_bytes())
+    );
+    // B is not shown the Recovery phrase again.
+    let (err, _) = rpc_code(b_client.init().await.unwrap_err());
+    assert_eq!(err, RpcError::LIBRARY_EXISTS);
+    // B's changes, such as its Vault, reach A.
+    wait_until("A holds B's Vault", async || {
+        a_client.status().await.unwrap().stores.len() == 2
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_never_approved_leaves_the_device_without_a_library() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+    let mut b_client = b.client().await;
+    b_client.join(&ticket).await.unwrap();
+    drop(a);
+    let (err, _) = rpc_code(b_client.join_finish().await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    assert!(!b_home.path().join("keys/library.key").exists());
+}
+
+#[tokio::test]
+async fn a_device_not_approved_cannot_send_changes() {
+    let a_home = tempfile::tempdir().unwrap();
+    let a = first_device(a_home.path()).await;
+    let mut client = a.client().await;
+    let to = address(&client.invite().await.unwrap().ticket);
+    let before = client.status().await.unwrap();
+
+    let stranger = endpoint(post_quantum(), Vec::new()).await;
+    let answer = send(&stranger, to, b"fridrive/ops/1", b"anything").await;
+    assert_eq!(answer, Err(2), "refused as not approved");
+    assert_eq!(client.status().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_classical_key_exchange_is_refused_both_ways() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let to = address(&a.client().await.invite().await.unwrap().ticket);
+
+    // Dialling the Agent.
+    let old = endpoint(classical(), Vec::new()).await;
+    let answer = send(&old, to.clone(), b"fridrive/join/1", b"join").await;
+    assert_eq!(answer, Err(1), "refused as not post-quantum");
+    // Offering it too, the same request is heard.
+    let new = endpoint(post_quantum(), Vec::new()).await;
+    let conn = new.connect(to, b"fridrive/join/1").await.unwrap();
+    let (mut tx, _rx) = conn.open_bi().await.unwrap();
+    tx.write_all(b"join").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+
+    // Dialled by the Agent.
+    let listening = endpoint(classical(), vec![b"fridrive/join/1".to_vec()]).await;
+    tokio::spawn({
+        let listening = listening.clone();
+        async move {
+            while let Some(incoming) = listening.accept().await {
+                if let Ok(conn) = incoming.await {
+                    conn.closed().await;
+                }
+            }
+        }
+    });
+    let b = start(b_home.path()).await;
+    let mut b_client = b.client().await;
+    let (err, why) = rpc_code(b_client.join(&ticket(&listening.addr())).await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("post-quantum"), "{why}");
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+}

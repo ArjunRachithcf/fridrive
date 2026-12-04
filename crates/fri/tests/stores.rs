@@ -20,6 +20,7 @@ fn agent_exe() -> PathBuf {
 fn fri(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
         .args(args)
         .output()
         .unwrap()
@@ -42,6 +43,7 @@ fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
             .spawn()
             .unwrap(),
     );

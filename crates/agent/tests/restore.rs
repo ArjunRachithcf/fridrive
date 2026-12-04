@@ -30,6 +30,7 @@ async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
             .spawn()
             .unwrap(),
         socket: socket_path(home),

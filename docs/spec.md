@@ -61,7 +61,7 @@ Each Device runs one Agent that owns all state; the Flutter app, `fri`, the macO
 
 Swap points exist only where two real implementations do, plus a fake one for tests: Store (local disk, Proton CLI, rclone), Link (iroh, a Store used as mailbox), Drive (File Provider, FUSE), OCR (Apple Vision, Tesseract) and Model (llama.cpp, a cloud key). Meaning-based search compares document embeddings directly in v1, with an index added past about 200,000 vectors.
 
-Decisions behind this shape are recorded in the repository's `docs/adr`: only encrypted Copies count (0001), one Agent with thin clients (0002), our own change log (0003), one repository (0004), Stores hold packs (0005), Jobs are Catalog records (0006), JSON-RPC instead of flutter_rust_bridge (0007).
+Decisions behind this shape are recorded in the repository's `docs/adr`: only encrypted Copies count (0001), one Agent with thin clients (0002), our own change log (0003), one repository (0004), Stores hold packs (0005), Jobs are Catalog records (0006), JSON-RPC instead of flutter_rust_bridge (0007), post-quantum Links between Devices (0008).
 
 First slice, command line only: two Devices, one watched folder, Stores on local disk and Proton, the whole path from watching to placement, with `fri status` and `fri restore`; no Drive, Filer or app until it runs unattended.
 

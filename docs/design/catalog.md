@@ -4,7 +4,7 @@ Chosen after designing it three ways (`catalog-a-minimal.md`, `catalog-b-flexibl
 
 ```rust
 impl Catalog {
-    fn open(db: Db, key: DeviceKey, clock: Arc<dyn Clock>) -> Result<Catalog>;
+    fn open(db: Db, library: LibraryId, key: DeviceKey, clock: Arc<dyn Clock>) -> Result<Catalog>; // every op names its Library
     async fn record(&self, by: Origin, facts: Vec<Fact>) -> Result<Receipt>; // every write, one Action
     fn read<Q: Query>(&self, q: Q) -> Result<Q::Output>;  // Summary, FileAt, Versions, Get; later Search, ReviewQueue, Actions, Placements
     fn changes(&self) -> Changes;                         // coalesced stream; Lagged means re-read

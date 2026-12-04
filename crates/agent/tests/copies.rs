@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_catalog::{Catalog, Db, DeviceKey, Placements, SystemClock};
+use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, Placements, SystemClock};
 use fridrive_protocol::{Client, Rule, socket_path};
 
 struct RunningAgent {
@@ -29,6 +29,7 @@ async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CHECK_MS", "100")
             .spawn()
@@ -79,6 +80,7 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 fn copies(home: &Path) -> Vec<usize> {
     let catalog = Catalog::open(
         Db::File(home.join("library.sqlite")),
+        library_id(home),
         DeviceKey::from_bytes(&[0; 32]),
         Arc::new(SystemClock),
     )
@@ -293,4 +295,11 @@ async fn a_disk_that_is_not_connected_has_lost_nothing() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(copies(&home), vec![2]);
     store_packs_are_whole(&home, &disk, true);
+}
+
+/// The id of the Library in `home`, as the Agent derives it.
+fn library_id(home: &Path) -> LibraryId {
+    let key = std::fs::read(home.join("keys/library.key")).unwrap();
+    let derived = blake3::derive_key("fridrive 2026 library id", &key);
+    LibraryId(derived[..16].try_into().unwrap())
 }

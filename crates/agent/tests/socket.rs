@@ -21,6 +21,7 @@ impl Drop for RunningAgent {
 fn spawn(home: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
         .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
         .spawn()
         .unwrap()
 }

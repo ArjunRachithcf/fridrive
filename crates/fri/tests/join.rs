@@ -1,0 +1,114 @@
+//! `fri invite`, `fri join` and `fri approve` between two real Agents on
+//! this machine.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// The Agent binary, built by cargo next to `fri`.
+fn agent_exe() -> PathBuf {
+    let fri = PathBuf::from(env!("CARGO_BIN_EXE_fri"));
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "-q", "-p", "fridrive-agent"]);
+    if fri.parent().and_then(Path::file_name) == Some("release".as_ref()) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    fri.with_file_name("fridrive-agent")
+}
+
+fn fri_command(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fri"));
+    command
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .args(args);
+    command
+}
+
+fn fri(home: &Path, args: &[&str]) -> Output {
+    fri_command(home, args).output().unwrap()
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(home: &Path) -> Running {
+    let agent = Running(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    agent
+}
+
+/// The word after `fri <command> ` in `out`.
+fn after(out: &str, command: &str) -> String {
+    let at = out.find(command).unwrap_or_else(|| panic!("{out}")) + command.len();
+    out[at..].split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
+    assert!(fri(a.path(), &["init"]).status.success());
+
+    let invite = fri(a.path(), &["invite"]);
+    assert!(invite.status.success());
+    let ticket = after(&text(invite.stdout), "fri join ");
+
+    let mut join = Running(
+        fri_command(b.path(), &["join", &ticket])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut shown = String::new();
+    let mut lines = BufReader::new(join.0.stdout.take().unwrap()).lines();
+    while !shown.contains("Waiting") {
+        shown += &lines.next().expect("`fri join` ended early").unwrap();
+        shown.push('\n');
+    }
+    let code = after(&shown, "fri approve ");
+
+    let approve = fri(a.path(), &["approve", &code]);
+    assert!(approve.status.success(), "{}", text(approve.stderr));
+    assert!(text(approve.stdout).contains("joined the Library"));
+    let joined = join.0.wait().unwrap();
+    assert!(joined.success());
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(rest.concat().contains("Joined the Library"), "{rest:?}");
+
+    let status = text(fri(b.path(), &["status"]).stdout);
+    assert!(status.contains("Devices:  2"), "{status}");
+}
+
+#[test]
+fn approving_a_code_nobody_asked_with_says_so() {
+    let a = tempfile::tempdir().unwrap();
+    let _agent = start(a.path());
+    assert!(fri(a.path(), &["init"]).status.success());
+    let out = fri(a.path(), &["approve", "123-456"]);
+    assert!(!out.status.success());
+    let err = text(out.stderr);
+    assert!(err.contains("no Device is asking to join"), "{err}");
+}

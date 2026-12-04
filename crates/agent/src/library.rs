@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! <home>/library.sqlite     the Catalog; its presence marks a Library
-//! <home>/keys/device.key    this Device's signing key (32 bytes, 0600)
+//! <home>/keys/device.key    this Device's signing key, also its iroh key
+//!                           (32 bytes, 0600)
 //! <home>/keys/library.key   the Library root key (32 bytes, 0600)
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
 //! <home>/folders.sqlite     the watched folders (see `folders`)
@@ -21,13 +22,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, Placements, StoreId, StoreKind, Stores,
-    SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, StoreId,
+    StoreKind, Stores, SystemClock,
 };
 
 use fridrive_vault::Vault;
 
 use crate::folders::Folders;
+use crate::link::Links;
 use crate::mover;
 
 pub struct Library {
@@ -38,7 +40,17 @@ pub struct Library {
     /// Tells this Library's Stores from another Library's; derived from
     /// the Library root key, so it is the same on every Device.
     pub id: String,
+    /// How other Devices reach this one.
+    pub links: Links,
     home: PathBuf,
+}
+
+/// How a Library comes to this Device.
+enum Founding {
+    /// Made here, new.
+    New,
+    /// Handed over by the Device `by`, with its Catalog's changes.
+    Joined { by: DeviceId, ops: OpBatch },
 }
 
 impl Library {
@@ -50,22 +62,22 @@ impl Library {
         }
         let device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
-        let catalog = Arc::new(open_catalog(catalog_path(home), &device_key)?);
+        let library = library_id(&library_key);
+        let catalog = Arc::new(open_catalog(catalog_path(home), library, &device_key)?);
         let device = DeviceKey::from_bytes(&device_key).device();
+        let links = Links::start(&device_key, library_key, catalog.clone()).await?;
         let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
         let vault_store = vault_store(&catalog, device, vault.id()).await?;
         let vault = Arc::new(Mutex::new(vault));
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
-        let id: String = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let id = library.to_string();
         mover::start(catalog.clone(), vault, device, id.clone());
         Ok(Some(Library {
             catalog,
             folders,
             device,
             id,
+            links,
             home: home.to_owned(),
         }))
     }
@@ -74,10 +86,28 @@ impl Library {
     /// afterwards, or none is: the Catalog is built aside and renamed into
     /// place only once it holds this Device.
     pub async fn create(home: &Path) -> Result<Library, String> {
-        assert!(!catalog_path(home).exists(), "checked by the caller");
-        let library_key = random_key()?;
-        let device = random_key()?;
+        Library::found(home, random_key()?, random_key()?, Founding::New).await
+    }
 
+    /// Takes in the Library the Device `by` handed over, as the Device whose
+    /// key is `device`, the same way `create` makes one.
+    pub async fn join(
+        home: &Path,
+        library_key: [u8; 32],
+        device: [u8; 32],
+        by: DeviceId,
+        ops: OpBatch,
+    ) -> Result<Library, String> {
+        Library::found(home, library_key, device, Founding::Joined { by, ops }).await
+    }
+
+    async fn found(
+        home: &Path,
+        library_key: [u8; 32],
+        device: [u8; 32],
+        founding: Founding,
+    ) -> Result<Library, String> {
+        assert!(!catalog_path(home).exists(), "checked by the caller");
         let keys = keys_dir(home);
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -87,16 +117,37 @@ impl Library {
         let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
         write_key(&keys.join("library.key"), &library_key)?;
         write_key(&keys.join("device.key"), &device)?;
+        if let Founding::Joined { .. } = founding {
+            // The Recovery phrase is the one the Library already has.
+            let path = keys.join(PHRASE_SHOWN);
+            std::fs::write(&path, b"")
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
 
         let aside = home.join("library.sqlite.new");
         let _ = std::fs::remove_file(&aside);
         let built = async {
-            let catalog = open_catalog(aside.clone(), &device)?;
+            let catalog = open_catalog(aside.clone(), library_id(&library_key), &device)?;
             let me = DeviceKey::from_bytes(&device).device();
+            let approved = match &founding {
+                Founding::New => me,
+                Founding::Joined { by, .. } => *by,
+            };
             catalog
-                .record(Origin::User, vec![Fact::DeviceApproved { device: me }])
+                .record(
+                    Origin::User,
+                    vec![Fact::DeviceApproved { device: approved }],
+                )
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Founding::Joined { ops, .. } = founding {
+                let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
+                if report.forged > 0 || !report.held_back.is_empty() {
+                    return Err(format!(
+                        "the Library handed over does not hold together ({report:?})"
+                    ));
+                }
+            }
             drop(catalog); // closes SQLite cleanly before the rename
             std::fs::rename(&aside, catalog_path(home))
                 .map_err(|e| format!("cannot finish creating the Library: {e}"))
@@ -180,16 +231,23 @@ fn keys_dir(home: &Path) -> PathBuf {
     home.join("keys")
 }
 
-fn open_catalog(path: PathBuf, device: &[u8; 32]) -> Result<Catalog, String> {
+/// The Library's id, derived from its root key.
+fn library_id(library_key: &[u8; 32]) -> LibraryId {
+    let derived = blake3::derive_key("fridrive 2026 library id", library_key);
+    LibraryId(derived[..16].try_into().expect("16 bytes"))
+}
+
+fn open_catalog(path: PathBuf, library: LibraryId, device: &[u8; 32]) -> Result<Catalog, String> {
     Catalog::open(
         Db::File(path),
+        library,
         DeviceKey::from_bytes(device),
         Arc::new(SystemClock),
     )
     .map_err(|e| e.to_string())
 }
 
-fn random_key() -> Result<[u8; 32], String> {
+pub fn random_key() -> Result<[u8; 32], String> {
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|e| format!("no randomness available: {e}"))?;
     Ok(key)
