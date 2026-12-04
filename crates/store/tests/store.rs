@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use fridrive_store::{Fake, LocalDisk, Pack, PackName, Store};
+use fridrive_store::{Error, Fake, LocalDisk, Pack, PackName, Store};
 use fridrive_vault::Vault;
 
 const LIBRARY_KEY: [u8; 32] = [9; 32];
@@ -84,9 +84,8 @@ fn behaves_as_a_store(store: &dyn Store) {
     store.put(&small).unwrap();
     let (one, two, _dirs) = twins();
     store.put(&one).unwrap();
-    let err = store.put(&two).unwrap_err().to_string();
-    assert!(err.contains("never replaced"), "{err}");
     let one_name = PackName::of(&one).unwrap();
+    assert!(matches!(store.put(&two), Err(Error::Differs(name)) if name == one_name));
     assert_eq!(store.get(&one_name).unwrap().as_deref(), Some(one.bytes()));
 
     store.delete(&small_name).unwrap();
@@ -183,6 +182,43 @@ fn another_stores_folder_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("another Store"), "{err}");
+}
+
+#[test]
+fn a_damaged_pack_is_told_apart_by_its_hash_and_put_again() {
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    let name = PackName::of(&small).unwrap();
+    store.put(&small).unwrap();
+    let file = disk.path().join(format!("{name}.pack"));
+    let mut damaged = small.bytes().to_vec();
+    damaged.truncate(damaged.len() / 2);
+    std::fs::write(&file, &damaged).unwrap();
+
+    assert!(matches!(store.put(&small), Err(Error::Differs(_))));
+    let held = store.get(&name).unwrap().unwrap();
+    assert_ne!(*blake3::hash(&held).as_bytes(), small.hash());
+    store.delete(&name).unwrap();
+    store.put(&small).unwrap();
+    assert_eq!(store.get(&name).unwrap().as_deref(), Some(small.bytes()));
+}
+
+#[test]
+fn puts_of_one_pack_at_once_leave_it_whole() {
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (_, large) = packs(vault.path());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| store.put(&large).unwrap());
+        }
+    });
+    let name = PackName::of(&large).unwrap();
+    assert_eq!(store.get(&name).unwrap().as_deref(), Some(large.bytes()));
+    assert_eq!(store.list().unwrap(), vec![name]);
 }
 
 #[test]

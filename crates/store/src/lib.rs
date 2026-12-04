@@ -53,7 +53,7 @@ impl PackName {
         if ok {
             Ok(PackName(name))
         } else {
-            Err(Error(format!("{name:?} is not a pack name")))
+            Err(Error::Failed(format!("{name:?} is not a pack name")))
         }
     }
 
@@ -74,11 +74,25 @@ impl std::fmt::Display for PackName {
 }
 
 #[derive(Debug)]
-pub struct Error(String);
+pub enum Error {
+    /// `put` found a different pack under the pack's name. Packs are never
+    /// replaced, so this is either another pack with that name or the same
+    /// pack damaged in the Store (a power cut on a disk without a journal).
+    /// Repair tells them apart: `get` what is there and compare its hash
+    /// with [`Pack::hash`]; only a damaged pack is `delete`d and put again.
+    Differs(PackName),
+    Failed(String),
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Error::Differs(name) => write!(
+                f,
+                "the Store already holds a different pack {name}; a pack is never replaced"
+            ),
+            Error::Failed(why) => f.write_str(why),
+        }
     }
 }
 
@@ -87,14 +101,12 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn different(name: &PackName) -> Error {
-    Error(format!(
-        "the Store already holds a different pack {name}; a pack is never replaced"
-    ))
+    Error::Differs(name.clone())
 }
 
 /// A Store in a folder on a disk this Device can reach, such as an
 /// external drive. Each pack is a file `<name>.pack`, written beside it
-/// first and linked into place once it is on the disk.
+/// first and renamed into place once it is on the disk.
 ///
 /// The folder holds a marker file, `fridrive-store`, with the Store's id,
 /// written when the Store is created. Every call checks it, so an unplugged
@@ -118,10 +130,13 @@ impl LocalDisk {
     /// changes nothing; a folder that is already another Store is refused.
     pub fn create(root: PathBuf, id: &str) -> Result<LocalDisk> {
         if !root.is_absolute() {
-            return Err(Error(format!("{} is not an absolute path", root.display())));
+            return Err(Error::Failed(format!(
+                "{} is not an absolute path",
+                root.display()
+            )));
         }
         if !root.is_dir() {
-            return Err(Error(format!("{} is not a folder", root.display())));
+            return Err(Error::Failed(format!("{} is not a folder", root.display())));
         }
         let store = LocalDisk {
             root,
@@ -158,6 +173,11 @@ impl LocalDisk {
         &self.root
     }
 
+    /// The Store id in the marker of the folder `root`, if it has one.
+    pub fn id_in(root: &Path) -> Result<Option<String>> {
+        LocalDisk::open(root.to_owned(), "").marker()
+    }
+
     /// The id in the folder's marker, if it has one.
     fn marker(&self) -> Result<Option<String>> {
         match std::fs::read(self.root.join(MARKER)) {
@@ -172,7 +192,7 @@ impl LocalDisk {
         match self.marker() {
             Ok(Some(found)) if found == self.id => Ok(&self.root),
             Ok(Some(_)) => Err(self.another()),
-            Ok(None) | Err(_) => Err(Error(format!(
+            Ok(None) | Err(_) => Err(Error::Failed(format!(
                 "the Store {} is not there; is its disk connected?",
                 self.root.display()
             ))),
@@ -180,14 +200,14 @@ impl LocalDisk {
     }
 
     fn another(&self) -> Error {
-        Error(format!(
+        Error::Failed(format!(
             "{} holds another Store, of this or another Library",
             self.root.display()
         ))
     }
 
     fn io(&self, e: std::io::Error) -> Error {
-        Error(format!("the Store {}: {e}", self.root.display()))
+        Error::Failed(format!("the Store {}: {e}", self.root.display()))
     }
 
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
@@ -201,18 +221,30 @@ impl LocalDisk {
             .read_to_end(&mut bytes)
             .map_err(|e| self.io(e))?;
         if bytes.len() as u64 > PACK_LIMIT {
-            return Err(Error(format!("{} is larger than any pack", path.display())));
+            return Err(Error::Failed(format!(
+                "{} is larger than any pack",
+                path.display()
+            )));
         }
         Ok(Some(bytes))
     }
 }
 
-/// Tells apart the partial files of puts running at once.
+/// Names each put's partial file apart from any left by an earlier run.
 static PUTS: AtomicU64 = AtomicU64::new(0);
+/// Held through each put to a LocalDisk.
+static PUTTING: Mutex<()> = Mutex::new(());
 
 impl Store for LocalDisk {
+    /// A LocalDisk has one writer: the Store belongs to one Device (its
+    /// marker holds the Store's id), and one Agent runs per Device. Within
+    /// it, puts are taken one at a time, so checking that no pack is there
+    /// and then renaming into place never replaces one. A plain rename
+    /// works on every disk, including exFAT, FAT and network shares, which
+    /// have no hard links and no rename that refuses to replace.
     fn put(&self, pack: &Pack) -> Result<()> {
         let name = PackName::of(pack)?;
+        let _one_at_a_time = PUTTING.lock().unwrap_or_else(|p| p.into_inner());
         let folder = self.folder()?;
         let path = folder.join(format!("{name}{PACK_EXT}"));
         if let Some(held) = self.read(&path)? {
@@ -234,23 +266,13 @@ impl Store for LocalDisk {
                 .open(&partial)?;
             file.write_all(pack.bytes())?;
             file.sync_all()?;
-            // A link, unlike a rename, never replaces a pack already there.
-            std::fs::hard_link(&partial, &path)?;
+            std::fs::rename(&partial, &path)?;
             File::open(folder)?.sync_all()
         };
-        let written = write();
-        let _ = std::fs::remove_file(&partial);
-        match written {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Another put of this name got there first.
-                match self.read(&path)? {
-                    Some(held) if held == pack.bytes() => Ok(()),
-                    _ => Err(different(&name)),
-                }
-            }
-            Err(e) => Err(self.io(e)),
-        }
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            self.io(e)
+        })
     }
 
     fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {

@@ -131,7 +131,7 @@ impl Agent {
                 folder.display()
             )));
         }
-        let folders = {
+        let adding = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
             let stores = library.catalog.read(Stores).map_err(internal)?;
@@ -146,10 +146,11 @@ impl Agent {
                     )));
                 }
             }
-            library.folders.clone()
+            // Under the lock, so `add_store` sees this folder from now on.
+            library.folders.add(folder)
         };
         // Not held while the folder is scanned, so other calls are answered.
-        folders.add(folder).await.map_err(internal)?;
+        adding.await.map_err(internal)?;
         Ok(Value::Null)
     }
 
@@ -245,19 +246,34 @@ impl Agent {
             return Ok(Value::Null);
         }
         // Device numbers can change across reboots, but at one moment two
-        // folders with the same one are on the same file system.
-        let disk_of = |path: &Path| std::fs::metadata(path).map(|m| m.dev());
-        if !same_disk && disk_of(&folder).map_err(internal)? == disk_of(&home).map_err(internal)? {
+        // folders with the same one are on the same file system. The system
+        // disk counts too: an external drive's mountpoint left empty when it
+        // is unplugged is a folder there. Two volumes or subvolumes on one
+        // physical disk still pass; telling them apart needs the platform's
+        // disk APIs.
+        let disk_of = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).map_err(internal);
+        let store_disk = disk_of(&folder)?;
+        if !same_disk && (store_disk == disk_of(&home)? || store_disk == disk_of(Path::new("/"))?) {
             return Err(invalid(format!(
-                "{} is on the same disk as this Device's Vault, so a Copy there \
-                 would not survive that disk failing; to add it anyway, ask for \
-                 a Store on the same disk",
+                "{} is on the same disk as this Device's Vault or its system, so \
+                 a Copy there would not survive that disk failing; to add it \
+                 anyway, ask for a Store on the same disk",
                 folder.display()
             )));
         }
-        let store = StoreId::new();
-        fridrive_store::LocalDisk::create(folder, &store.to_string())
-            .map_err(|e| invalid(e.to_string()))?;
+        // A marker this Library wrote for a Store it never recorded (the
+        // Agent stopped in between) is taken up again.
+        let marked = fridrive_store::LocalDisk::id_in(&folder)
+            .map_err(|e| invalid(e.to_string()))?
+            .and_then(|marker| {
+                let (library_id, store) = marker.split_once(' ')?;
+                let store: StoreId = store.parse().ok()?;
+                (library_id == library.id && !stores.iter().any(|s| s.store == store))
+                    .then_some(store)
+            });
+        let store = marked.unwrap_or_else(StoreId::new);
+        let marker = format!("{} {store}", library.id);
+        fridrive_store::LocalDisk::create(folder, &marker).map_err(|e| invalid(e.to_string()))?;
         let added = Fact::StoreAdded { store, kind };
         library
             .catalog

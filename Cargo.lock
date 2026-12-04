@@ -335,6 +335,7 @@ name = "fridrive-agent"
 version = "0.0.0"
 dependencies = [
  "bip39",
+ "blake3",
  "ed25519-dalek",
  "fridrive-catalog",
  "fridrive-protocol",
@@ -376,6 +377,7 @@ dependencies = [
 name = "fridrive-store"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "fridrive-vault",
  "tempfile",
 ]

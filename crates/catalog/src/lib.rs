@@ -91,6 +91,17 @@ impl std::fmt::Display for StoreId {
     }
 }
 
+impl std::str::FromStr for StoreId {
+    type Err = Error;
+
+    /// Reads a Store id as it is displayed.
+    fn from_str(s: &str) -> Result<StoreId> {
+        uuid::Uuid::parse_str(s)
+            .map(|id| StoreId(id.into_bytes()))
+            .map_err(|e| Error(format!("{s:?} is not a Store id: {e}")))
+    }
+}
+
 /// What a Store is, and which Device reaches it. Only Stores hold Copies:
 /// a Source, such as a watched folder, never does (ADR 0001).
 #[derive(Debug, Clone, PartialEq, Eq)]

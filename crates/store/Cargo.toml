@@ -11,4 +11,5 @@ publish.workspace = true
 fridrive-vault = { path = "../vault" }
 
 [dev-dependencies]
+blake3 = "1.8.9"
 tempfile = "3.27.0"

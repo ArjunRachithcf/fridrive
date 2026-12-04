@@ -279,17 +279,25 @@ impl Folders {
         })
     }
 
-    /// Watches `folder` (absolute, resolved, a directory) and returns once
+    /// Watches `folder` (absolute, resolved, a directory). It is in
+    /// `added` as soon as this is called; the returned future finishes once
     /// the Files in it are recorded, except files still being written,
     /// which are recorded once they stop. Adding a folder again scans it
     /// again.
-    pub async fn add(&self, folder: PathBuf) -> Result<(), String> {
+    pub fn add(&self, folder: PathBuf) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        {
+            let mut added = lock(&self.added);
+            if !added.contains(&folder) {
+                added.push(folder.clone());
+            }
+        }
         let stopped = || "the folder watcher has stopped".to_string();
         let (reply, answer) = oneshot::channel();
-        self.tx
-            .send(Msg::Add(folder, reply))
-            .map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        let sent = self.tx.send(Msg::Add(folder, reply));
+        async move {
+            sent.map_err(|_| stopped())?;
+            answer.await.map_err(|_| stopped())?
+        }
     }
 
     /// Brings back the Version the File at `path` (absolute) had at `at_ms`:
@@ -621,7 +629,12 @@ impl Source {
                     }
                     self.folders.push(folder);
                 }
-                *lock(&self.added) = self.folders.clone();
+                let mut added = lock(&self.added);
+                for folder in &self.folders {
+                    if !added.contains(folder) {
+                        added.push(folder.clone());
+                    }
+                }
             }
             Err(e) => eprintln!("fridrive-agent: {e}"),
         }
@@ -720,7 +733,6 @@ impl Source {
         };
         if !self.folders.contains(&folder) {
             self.folders.push(folder.clone());
-            lock(&self.added).push(folder.clone());
         }
         self.look_at_folders(vec![folder.clone()]);
         // Files written moments ago are recorded too, unless they keep

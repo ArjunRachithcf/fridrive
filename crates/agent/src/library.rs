@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, StoreId, StoreKind, Stores, SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, Placements, StoreId, StoreKind, Stores,
+    SystemClock,
 };
 
 use crate::folders::Folders;
@@ -30,6 +31,9 @@ pub struct Library {
     pub folders: Folders,
     /// This Device.
     pub device: DeviceId,
+    /// Tells this Library's Stores from another Library's; derived from
+    /// the Library root key, so it is the same on every Device.
+    pub id: String,
     home: PathBuf,
 }
 
@@ -46,10 +50,15 @@ impl Library {
         let device = DeviceKey::from_bytes(&device_key).device();
         let vault_store = vault_store(&catalog, device).await?;
         let folders = Folders::start(home, catalog.clone(), &library_key, vault_store)?;
+        let id = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Ok(Some(Library {
             catalog,
             folders,
             device,
+            id,
             home: home.to_owned(),
         }))
     }
@@ -116,7 +125,9 @@ impl Library {
 
 const PHRASE_SHOWN: &str = "phrase-shown";
 
-/// The Store that is `device`'s Vault, recorded first if need be.
+/// The Store that is `device`'s Vault, recorded first if need be. Every
+/// Version already recorded then was written into this Vault (a Library
+/// made before the Vault was a Store), so each is recorded as a Copy there.
 async fn vault_store(catalog: &Catalog, device: DeviceId) -> Result<StoreId, String> {
     let kind = StoreKind::Vault { device };
     let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
@@ -124,8 +135,14 @@ async fn vault_store(catalog: &Catalog, device: DeviceId) -> Result<StoreId, Str
         return Ok(known.store);
     }
     let store = StoreId::new();
+    let mut facts = vec![Fact::StoreAdded { store, kind }];
+    let versions = catalog.read(Placements).map_err(|e| e.to_string())?;
+    facts.extend(versions.into_iter().map(|p| Fact::CopyAdded {
+        version: p.version,
+        store,
+    }));
     catalog
-        .record(Origin::User, vec![Fact::StoreAdded { store, kind }])
+        .record(Origin::User, facts)
         .await
         .map_err(|e| e.to_string())?;
     Ok(store)

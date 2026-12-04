@@ -236,3 +236,63 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     let rule = catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(rule.missing(&placements[0]), 1, "one more Copy is needed");
 }
+
+/// The Library id the Agent writes into Store markers.
+fn library_id(home: &Path) -> String {
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    blake3::derive_key("fridrive 2026 library id", &key)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// As if the Agent stopped after writing the marker but before recording
+/// the Store: adding the folder again takes up that marker.
+#[tokio::test]
+async fn a_marker_this_library_left_unrecorded_is_taken_up() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let left = format!("{} 0f8fad5b-d9cb-469f-a165-70867728950e", library_id(&home));
+    std::fs::write(disk.join("fridrive-store"), &left).unwrap();
+
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(disk.join("fridrive-store")).unwrap(),
+        left
+    );
+}
+
+/// A Library made before the Vault was a Store gets its Versions recorded
+/// as Copies there when the Vault Store is first recorded.
+#[tokio::test]
+async fn versions_from_before_the_vault_was_a_store_are_copies_there() {
+    let (_root, home, watched, _) = dirs();
+    let agent = started_with_library(&home).await;
+    std::fs::write(watched.join("old.txt"), b"kept").unwrap();
+    agent.client().await.add(&watched).await.unwrap();
+    drop(agent);
+
+    let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
+    db.execute_batch("DELETE FROM copies; DELETE FROM stores;")
+        .unwrap();
+    drop(db);
+    let agent = start(&home).await;
+    agent.client().await.status().await.unwrap();
+    drop(agent);
+
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let vault = catalog.read(Stores).unwrap()[0].store;
+    let placements = catalog.read(Placements).unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].stores, vec![vault]);
+}
