@@ -8,16 +8,18 @@
 //!
 //! Two protocols run over a Link:
 //!
-//! - `fridrive/join/1`: a Device without a Library asks to join (`join`).
-//!   Both ends work out a short code from the connection's keys; the Device
-//!   asked says when it holds the request (`w`). Once the user approves
-//!   that code there, it sends the Library root key and its Catalog's
-//!   changes, and the new Device answers `ok` once it holds the Library.
+//! - `fridrive/join/1`: a Device without a Library asks to join (`join`
+//!   and the invite secret from the ticket; a request without an open
+//!   invite's secret is refused). Both ends work out a short code from the
+//!   connection's keys; the Device asked says when it holds the request
+//!   (`w`). Once the user approves that code there, it sends the Library
+//!   root key and its Catalog's changes, the new Device answers `ok` once
+//!   it holds the Library, and only then is it recorded as approved.
 //! - `fridrive/ops/1`: an approved Device sends Catalog changes. A Device
 //!   not approved in the Library is refused before it sends any.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, DeviceId, Devices, Fact, Frontier, OpBatch, Origin};
 use iroh::endpoint::{
@@ -36,9 +38,15 @@ const OPS_ALPN: &[u8] = b"fridrive/ops/1";
 const NOT_POST_QUANTUM: u32 = 1;
 const NOT_APPROVED: u32 = 2;
 const TOO_MANY_REQUESTS: u32 = 3;
+const NO_INVITE: u32 = 4;
 
-/// How long a request to join waits to be approved.
+/// How long a request to join waits to be approved, and how long an
+/// invite stays open.
 const JOIN_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a Device asking to join has to say so, and to take the Library
+/// once approved.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
+const HAND_OVER_WAIT: Duration = Duration::from_secs(60);
 /// The most requests to join waiting at once; more are refused, never
 /// put in place of one waiting.
 const MAX_WAITING: usize = 8;
@@ -132,23 +140,68 @@ fn digits(code: &str) -> String {
     code.chars().filter(char::is_ascii_digit).collect()
 }
 
-/// A ticket names a Device's key and addresses: `fri` and the base32 of
-/// its iroh address as JSON.
-fn ticket(addr: &EndpointAddr) -> String {
-    let json = serde_json::to_vec(addr).expect("an address serialises");
+/// A ticket names a Device's key and addresses, and the secret of one
+/// invite: `fri` and the base32 of `{"addr": <iroh address>, "invite":
+/// <hex>}` as JSON.
+fn ticket(addr: &EndpointAddr, invite: &[u8; 16]) -> String {
+    let json = serde_json::json!({
+        "addr": addr,
+        "invite": data_encoding::HEXLOWER.encode(invite),
+    });
+    let json = serde_json::to_vec(&json).expect("a ticket serialises");
     format!(
         "fri{}",
         data_encoding::BASE32_NOPAD.encode(&json).to_lowercase()
     )
 }
 
-fn read_ticket(ticket: &str) -> Result<EndpointAddr, String> {
+fn read_ticket(ticket: &str) -> Result<(EndpointAddr, [u8; 16]), String> {
     let bad = || format!("{ticket:?} is not a ticket from `fri invite`");
     let body = ticket.trim().strip_prefix("fri").ok_or_else(bad)?;
     let json = data_encoding::BASE32_NOPAD
         .decode(body.to_uppercase().as_bytes())
         .map_err(|_| bad())?;
-    serde_json::from_slice(&json).map_err(|_| bad())
+    let mut json: serde_json::Value = serde_json::from_slice(&json).map_err(|_| bad())?;
+    let addr = serde_json::from_value(json["addr"].take()).map_err(|_| bad())?;
+    let invite = json["invite"].as_str().ok_or_else(bad)?;
+    let invite = data_encoding::HEXLOWER
+        .decode(invite.as_bytes())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(bad)?;
+    Ok((addr, invite))
+}
+
+/// An invite `fri invite` opened: a Device that shows its secret may ask
+/// to join until `until`, and join once.
+struct Invite {
+    secret: [u8; 16],
+    until: Instant,
+}
+
+/// What `Links` and what answers other Devices share.
+#[derive(Default)]
+struct Shared {
+    invites: Mutex<Vec<Invite>>,
+    waiting: Mutex<Vec<Waiting>>,
+}
+
+impl Shared {
+    /// Whether `secret` is an open invite's.
+    fn invited(&self, secret: &[u8; 16]) -> bool {
+        let mut invites = self.invites.lock().expect("never poisoned");
+        let now = Instant::now();
+        invites.retain(|i| i.until > now);
+        // Compared in full, whichever byte differs.
+        invites
+            .iter()
+            .any(|i| i.secret.iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0)
+    }
+
+    fn close_invite(&self, secret: &[u8; 16]) {
+        let mut invites = self.invites.lock().expect("never poisoned");
+        invites.retain(|i| i.secret != *secret);
+    }
 }
 
 /// A request to join, waiting for the user to approve its code.
@@ -164,7 +217,7 @@ struct Waiting {
 #[derive(Clone)]
 pub struct Links {
     endpoint: Endpoint,
-    waiting: Arc<Mutex<Vec<Waiting>>>,
+    shared: Arc<Shared>,
 }
 
 impl Links {
@@ -175,23 +228,35 @@ impl Links {
         catalog: Arc<Catalog>,
     ) -> Result<Links, String> {
         let endpoint = bind(device_key, vec![JOIN_ALPN.to_vec(), OPS_ALPN.to_vec()]).await?;
-        let waiting: Arc<Mutex<Vec<Waiting>>> = Arc::default();
+        let shared: Arc<Shared> = Arc::default();
         let serving = Serving {
             catalog,
             library_key,
-            waiting: waiting.clone(),
+            shared: shared.clone(),
         };
         tokio::spawn(serving.run(endpoint.clone()));
-        Ok(Links { endpoint, waiting })
+        Ok(Links { endpoint, shared })
     }
 
-    /// How another Device reaches this one; see `ticket`. Waits a little
-    /// for a relay, so a Device on another network can reach this one.
-    pub async fn ticket(&self) -> String {
+    /// Opens an invite, for `JOIN_WAIT` or until a Device joins with it,
+    /// and returns its ticket. Only a Device showing an open invite's
+    /// secret may ask to join. Waits a little for a relay, so a Device on
+    /// another network can reach this one.
+    pub async fn invite(&self) -> Result<String, String> {
+        let mut secret = [0; 16];
+        getrandom::fill(&mut secret).map_err(|e| format!("no randomness available: {e}"))?;
+        self.shared
+            .invites
+            .lock()
+            .expect("never poisoned")
+            .push(Invite {
+                secret,
+                until: Instant::now() + JOIN_WAIT,
+            });
         if std::env::var_os("FRIDRIVE_LINKS").is_none_or(|v| v != "direct") {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
-        ticket(&self.endpoint.addr())
+        Ok(ticket(&self.endpoint.addr(), &secret))
     }
 
     /// Lets the Device asking to join with `code` into the Library, once it
@@ -199,7 +264,7 @@ impl Links {
     pub async fn approve(&self, code: &str) -> Result<DeviceId, Refusal> {
         let code = digits(code);
         let request = {
-            let mut waiting = self.waiting.lock().expect("never poisoned");
+            let mut waiting = self.shared.waiting.lock().expect("never poisoned");
             let matching: Vec<usize> = (0..waiting.len())
                 .filter(|&i| waiting[i].code == code)
                 .collect();
@@ -256,7 +321,7 @@ pub enum Refusal {
 struct Serving {
     catalog: Arc<Catalog>,
     library_key: [u8; 32],
-    waiting: Arc<Mutex<Vec<Waiting>>>,
+    shared: Arc<Shared>,
 }
 
 impl Serving {
@@ -282,22 +347,33 @@ impl Serving {
     /// joining Device leaves, or `JOIN_WAIT` passes.
     async fn join(&self, conn: &Connection) -> Result<(), String> {
         let device = device_of(conn);
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-        let mut hello = [0; 4];
-        recv.read_exact(&mut hello)
-            .await
-            .map_err(|e| e.to_string())?;
-        if &hello != b"join" {
-            return Err("not a request to join".into());
+        let hello = async {
+            let (send, mut recv) = conn.accept_bi().await.ok()?;
+            let mut hello = [0; 20];
+            recv.read_exact(&mut hello).await.ok()?;
+            let invite: [u8; 16] = hello[4..].try_into().expect("16 bytes");
+            (&hello[..4] == b"join").then_some((send, recv, invite))
+        };
+        let Ok(Some((mut send, mut recv, invite))) = tokio::time::timeout(HELLO_WAIT, hello).await
+        else {
+            conn.close(0u32.into(), b"not a request to join");
+            return Ok(());
+        };
+        if !self.shared.invited(&invite) {
+            conn.close(
+                NO_INVITE.into(),
+                b"this invite is unknown or expired; run `fri invite` again",
+            );
+            return Ok(());
         }
         let code = digits(&join_code(conn)?);
         let (approve, approved) = oneshot::channel();
         let id = {
-            let mut waiting = self.waiting.lock().expect("never poisoned");
-            if waiting.len() >= MAX_WAITING {
+            let mut waiting = self.shared.waiting.lock().expect("never poisoned");
+            if waiting.len() >= MAX_WAITING || waiting.iter().any(|w| w.device == device) {
                 conn.close(
                     TOO_MANY_REQUESTS.into(),
-                    b"too many Devices are asking to join",
+                    b"too many requests to join are waiting",
                 );
                 return Ok(());
             }
@@ -319,7 +395,8 @@ impl Serving {
                 _ = tokio::time::sleep(JOIN_WAIT) => None,
             },
         };
-        self.waiting
+        self.shared
+            .waiting
             .lock()
             .expect("never poisoned")
             .retain(|w| w.id != id);
@@ -327,21 +404,22 @@ impl Serving {
             return Ok(());
         };
         let handed = self.hand_over(device, &mut send, &mut recv).await;
+        if handed.is_ok() {
+            self.shared.close_invite(&invite);
+        }
         let _ = done.send(handed.clone());
         handed
     }
 
-    /// Approves `device` and sends it the Library.
+    /// Sends `device` the Library, and approves it once it holds it. Its
+    /// changes are taken in from then on: it sends them only after this
+    /// connection closes.
     async fn hand_over(
         &self,
         device: DeviceId,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(), String> {
-        self.catalog
-            .record(Origin::User, vec![Fact::DeviceApproved { device }])
-            .await
-            .map_err(|e| e.to_string())?;
         let ops = self
             .catalog
             .ops_after(&Frontier::default())
@@ -354,11 +432,17 @@ impl Serving {
             .await
             .map_err(|e| lost(&e))?;
         send.finish().map_err(|e| lost(&e))?;
-        match recv.read_to_end(16).await {
-            Ok(ack) if ack == b"ok" => Ok(()),
-            Ok(_) => Err("the joining Device could not take the Library".into()),
-            Err(e) => Err(lost(&e)),
+        match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
+            Ok(Ok(ack)) if ack == b"ok" => {}
+            Ok(Ok(_)) => return Err("the joining Device could not take the Library".into()),
+            Ok(Err(e)) => return Err(lost(&e)),
+            Err(_) => return Err("the joining Device did not take the Library in time".into()),
         }
+        self.catalog
+            .record(Origin::User, vec![Fact::DeviceApproved { device }])
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// Takes in the changes an approved Device sends.
@@ -411,13 +495,14 @@ impl Joining {
     /// Asks the Device that gave `ticket`, as the Device whose key is
     /// `device_key`.
     pub async fn ask(device_key: &[u8; 32], ticket: &str) -> Result<Joining, String> {
-        let to = read_ticket(ticket)?;
+        let (to, invite) = read_ticket(ticket)?;
         let endpoint = bind(device_key, Vec::new()).await?;
         let asked = async {
             let conn = connect(&endpoint, to.clone(), JOIN_ALPN).await?;
             let failed = |e: &dyn std::fmt::Display| format!("asking to join failed: {e}");
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            send.write_all(b"join").await.map_err(|e| failed(&e))?;
+            let hello = [b"join".as_slice(), &invite].concat();
+            send.write_all(&hello).await.map_err(|e| failed(&e))?;
             let code = join_code(&conn)?;
             // Once the other Device holds the request, so the code can be
             // approved as soon as the user sees it.

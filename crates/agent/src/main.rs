@@ -351,7 +351,7 @@ impl Agent {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         Ok(to_value(Invite {
-            ticket: library.links.ticket().await,
+            ticket: library.links.invite().await.map_err(internal)?,
         }))
     }
 
@@ -377,15 +377,25 @@ impl Agent {
             let to = asked.to.clone();
             let (catalog, links) = asked
                 .finish(async |handed: link::Handed| {
-                    let mut slot = slot.lock().await;
-                    if slot.is_some() {
-                        return Err("this Device made a Library of its own meanwhile".into());
-                    }
-                    let library =
-                        Library::join(&home, handed.library_key, device_key, handed.by, handed.ops)
-                            .await?;
-                    let library = slot.insert(library);
-                    Ok((library.catalog.clone(), library.links.clone()))
+                    // Its own task, so a new `join` aborting this one never
+                    // stops it between making the Library and filling `slot`.
+                    let found = tokio::spawn(async move {
+                        let mut slot = slot.lock().await;
+                        if slot.is_some() {
+                            return Err("this Device made a Library of its own meanwhile".into());
+                        }
+                        let library = Library::join(
+                            &home,
+                            handed.library_key,
+                            device_key,
+                            handed.by,
+                            handed.ops,
+                        )
+                        .await?;
+                        let library = slot.insert(library);
+                        Ok((library.catalog.clone(), library.links.clone()))
+                    });
+                    found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
             // The Device asked learns of this one's own records, such as

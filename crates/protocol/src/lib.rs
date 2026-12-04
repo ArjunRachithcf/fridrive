@@ -114,8 +114,10 @@ pub mod method {
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
-/// to join its Library. It names this Device's key and addresses, and is
-/// no secret: a Device that uses it still waits for `approve`.
+/// to join its Library. It names this Device's key and addresses and the
+/// secret of a new invite, open for 10 minutes and for one Device to join
+/// with; a Device without it cannot ask. A Device that uses it still waits
+/// for `approve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
     pub ticket: String,

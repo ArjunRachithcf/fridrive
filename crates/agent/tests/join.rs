@@ -90,16 +90,27 @@ fn post_quantum() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
     vec![kx_group::X25519MLKEM768, kx_group::X25519]
 }
 
-/// The address in a ticket from `fri invite`: `fri`, then the base32 of
-/// the iroh address as JSON.
-fn address(ticket: &str) -> EndpointAddr {
+/// The address and invite secret in a ticket from `fri invite`: `fri`,
+/// then the base32 of `{"addr": <iroh address>, "invite": <hex>}` as JSON.
+fn read_ticket(ticket: &str) -> (EndpointAddr, Vec<u8>) {
     let body = ticket.strip_prefix("fri").unwrap().to_uppercase();
     let json = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
-    serde_json::from_slice(&json).unwrap()
+    let mut json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let invite = json["invite"].as_str().unwrap().as_bytes().to_vec();
+    let invite = data_encoding::HEXLOWER.decode(&invite).unwrap();
+    (serde_json::from_value(json["addr"].take()).unwrap(), invite)
 }
 
-fn ticket(addr: &EndpointAddr) -> String {
-    let json = serde_json::to_vec(addr).unwrap();
+fn address(ticket: &str) -> EndpointAddr {
+    read_ticket(ticket).0
+}
+
+fn ticket(addr: &EndpointAddr, invite: &[u8; 16]) -> String {
+    let json = serde_json::json!({
+        "addr": addr,
+        "invite": data_encoding::HEXLOWER.encode(invite),
+    });
+    let json = serde_json::to_vec(&json).unwrap();
     format!(
         "fri{}",
         data_encoding::BASE32_NOPAD.encode(&json).to_lowercase()
@@ -200,7 +211,9 @@ async fn a_request_never_approved_leaves_the_device_without_a_library() {
     let mut b_client = b.client().await;
     b_client.join(&ticket).await.unwrap();
     drop(a);
-    let (err, _) = rpc_code(b_client.join_finish().await.unwrap_err());
+    // B notices once its connection to A times out.
+    let finished = tokio::time::timeout(Duration::from_secs(60), b_client.join_finish());
+    let (err, _) = rpc_code(finished.await.expect("join_finish hung").unwrap_err());
     assert_eq!(err, RpcError::JOIN_FAILED);
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
     assert!(!b_home.path().join("keys/library.key").exists());
@@ -224,19 +237,24 @@ async fn a_device_not_approved_cannot_send_changes() {
 async fn a_classical_key_exchange_is_refused_both_ways() {
     let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = first_device(a_home.path()).await;
-    let to = address(&a.client().await.invite().await.unwrap().ticket);
+    let (to, invite) = read_ticket(&a.client().await.invite().await.unwrap().ticket);
+    let hello = [b"join".as_slice(), &invite].concat();
 
     // Dialling the Agent.
     let old = endpoint(classical(), Vec::new()).await;
-    let answer = send(&old, to.clone(), b"fridrive/join/1", b"join").await;
+    let answer = send(&old, to.clone(), b"fridrive/join/1", &hello).await;
     assert_eq!(answer, Err(1), "refused as not post-quantum");
     // Offering it too, the same request is heard.
     let new = endpoint(post_quantum(), Vec::new()).await;
     let conn = new.connect(to, b"fridrive/join/1").await.unwrap();
-    let (mut tx, _rx) = conn.open_bi().await.unwrap();
-    tx.write_all(b"join").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    tx.write_all(&hello).await.unwrap();
+    let mut heard = [0; 1];
+    tokio::time::timeout(Duration::from_secs(10), rx.read_exact(&mut heard))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&heard, b"w");
 
     // Dialled by the Agent.
     let listening = endpoint(classical(), vec![b"fridrive/join/1".to_vec()]).await;
@@ -252,8 +270,32 @@ async fn a_classical_key_exchange_is_refused_both_ways() {
     });
     let b = start(b_home.path()).await;
     let mut b_client = b.client().await;
-    let (err, why) = rpc_code(b_client.join(&ticket(&listening.addr())).await.unwrap_err());
+    let (err, why) = rpc_code(
+        b_client
+            .join(&ticket(&listening.addr(), &[0; 16]))
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(err, RpcError::JOIN_FAILED);
     assert!(why.contains("post-quantum"), "{why}");
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+}
+
+#[tokio::test]
+async fn only_a_device_with_an_open_invite_may_ask_to_join() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let to = address(&a.client().await.invite().await.unwrap().ticket);
+
+    // Knowing A's key and addresses is not enough.
+    let mut b_client = b.client().await;
+    let (err, why) = rpc_code(b_client.join(&ticket(&to, &[7; 16])).await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("invite"), "{why}");
+    // Nor is staying silent: the request is dropped.
+    let quiet = endpoint(post_quantum(), Vec::new()).await;
+    let answer = send(&quiet, to.clone(), b"fridrive/join/1", b"").await;
+    assert_eq!(answer, Err(0));
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
 }

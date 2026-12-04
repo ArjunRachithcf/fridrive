@@ -16,7 +16,8 @@ const USAGE: &str = "usage: fri <command>
 
 commands:
   init           create a new Library on this Device
-  invite         show the ticket another Device joins this Library with
+  invite         show a ticket one more Device can join this Library with,
+                 for the next 10 minutes
   join <ticket>  ask the Device that showed this ticket to let this Device
                  into its Library; shows a code and waits until that
                  Device approves it

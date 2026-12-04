@@ -129,15 +129,18 @@ impl Library {
         let built = async {
             let catalog = open_catalog(aside.clone(), library_id(&library_key), &device)?;
             let me = DeviceKey::from_bytes(&device).device();
+            // A joining Device approves itself too: the Device it joined
+            // records its approval only once it holds the Library.
             let approved = match &founding {
-                Founding::New => me,
-                Founding::Joined { by, .. } => *by,
+                Founding::New => vec![me],
+                Founding::Joined { by, .. } => vec![*by, me],
             };
+            let approved = approved
+                .into_iter()
+                .map(|device| Fact::DeviceApproved { device })
+                .collect();
             catalog
-                .record(
-                    Origin::User,
-                    vec![Fact::DeviceApproved { device: approved }],
-                )
+                .record(Origin::User, approved)
                 .await
                 .map_err(|e| e.to_string())?;
             if let Founding::Joined { ops, .. } = founding {
@@ -154,7 +157,11 @@ impl Library {
         }
         .await;
         if let Err(e) = built {
-            let _ = std::fs::remove_file(&aside);
+            // No keys are left behind without a Library.
+            for file in [&aside, &keys.join("library.key"), &keys.join("device.key")] {
+                let _ = std::fs::remove_file(file);
+            }
+            let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
             return Err(e);
         }
         Library::open(home)
