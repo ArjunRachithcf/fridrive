@@ -105,6 +105,35 @@ pub mod method {
     pub const ADD: &str = "add";
     pub const VERSIONS: &str = "versions";
     pub const RESTORE: &str = "restore";
+    pub const ADD_STORE: &str = "add_store";
+    pub const SET_RULE: &str = "set_rule";
+}
+
+/// Parameters of the `add_store` call: a folder, as an absolute path, to
+/// keep encrypted packs in, such as one on an external drive. It must
+/// exist, and must be neither inside nor around a watched folder or
+/// FriDrive's own storage. Adding the same folder again changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddStore {
+    pub folder: PathBuf,
+}
+
+/// Parameters of the `set_rule` call, and the Rule `status` reports: every
+/// Version should have at least `min_copies` Copies, counting only Copies
+/// held encrypted in a Store. One Rule covers every File for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub min_copies: u32,
+}
+
+/// A Store, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoreEntry {
+    /// This Device's Vault, in the Agent's home folder.
+    Vault,
+    /// A folder on a disk this Device reaches.
+    LocalDisk { path: PathBuf },
 }
 
 /// Parameters of the `versions` call: the File now (or, if it is in the
@@ -194,6 +223,12 @@ pub struct Status {
     pub files: u64,
     pub versions: u64,
     pub health: Health,
+    /// Every Store, in the order they were added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<StoreEntry>,
+    /// The Library's Rule, once one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
     /// With `Health::Incomplete`, what is wrong, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
@@ -423,6 +458,27 @@ impl Client {
             serde_json::to_value(params).expect("serialises"),
         )
         .await
+    }
+
+    pub async fn add_store(&mut self, folder: &Path) -> Result<(), ClientError> {
+        let params = AddStore {
+            folder: folder.to_owned(),
+        };
+        self.call::<Value>(
+            method::ADD_STORE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn set_rule(&mut self, rule: Rule) -> Result<(), ClientError> {
+        self.call::<Value>(
+            method::SET_RULE,
+            serde_json::to_value(rule).expect("serialises"),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

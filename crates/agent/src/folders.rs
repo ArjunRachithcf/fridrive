@@ -72,7 +72,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Get, Origin, VersionId, Versions};
+use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Get, Origin, StoreId, VersionId, Versions};
 use fridrive_protocol::{Restored, shown_time};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
@@ -163,11 +163,15 @@ enum Problem {
 
 type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
 
+/// Every folder added to be watched.
+type Added = Arc<Mutex<Vec<PathBuf>>>;
+
 /// A handle to the folder Source's thread.
 #[derive(Clone)]
 pub struct Folders {
     tx: Sender<Msg>,
     problems: Problems,
+    added: Added,
     thread: Arc<std::thread::JoinHandle<()>>,
 }
 
@@ -206,10 +210,13 @@ impl From<String> for RestoreError {
 impl Folders {
     /// Opens the Vault, then starts watching the folders already added and
     /// scanning them for changes made while the Agent was stopped.
+    /// Every Version it records is a Copy in `vault_store`, the Store that
+    /// is this Device's Vault.
     pub fn start(
         home: &Path,
         catalog: Arc<Catalog>,
         library_key: &[u8; 32],
+        vault_store: StoreId,
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
@@ -238,10 +245,13 @@ impl Folders {
         let watcher = RecommendedWatcher::new(handler, config)
             .map_err(|e| format!("cannot watch folders: {e}"))?;
         let problems = Arc::new(Mutex::new(BTreeMap::new()));
+        let added = Arc::new(Mutex::new(Vec::new()));
         let source = Source {
             home,
             catalog,
             vault,
+            vault_store,
+            added: added.clone(),
             index,
             watcher,
             folders: Vec::new(),
@@ -264,6 +274,7 @@ impl Folders {
         Ok(Folders {
             tx,
             problems,
+            added,
             thread: Arc::new(thread),
         })
     }
@@ -290,6 +301,11 @@ impl Folders {
             .send(Msg::Restore { path, at_ms, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    /// Every folder added to be watched, whether it is there or not.
+    pub fn added(&self) -> Vec<PathBuf> {
+        lock(&self.added).clone()
     }
 
     /// What is not being watched or recorded, and why.
@@ -564,9 +580,13 @@ struct Source {
     home: PathBuf,
     catalog: Arc<Catalog>,
     vault: Vault,
+    /// The Store that is this Device's Vault.
+    vault_store: StoreId,
     index: Connection,
     watcher: RecommendedWatcher,
     folders: Vec<PathBuf>,
+    /// `folders`, shared with `Folders::added`.
+    added: Added,
     /// The volume id kept for each watched folder, where one is known.
     folder_volumes: HashMap<PathBuf, Vec<u8>>,
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
@@ -601,6 +621,7 @@ impl Source {
                     }
                     self.folders.push(folder);
                 }
+                *lock(&self.added) = self.folders.clone();
             }
             Err(e) => eprintln!("fridrive-agent: {e}"),
         }
@@ -699,6 +720,7 @@ impl Source {
         };
         if !self.folders.contains(&folder) {
             self.folders.push(folder.clone());
+            lock(&self.added).push(folder.clone());
         }
         self.look_at_folders(vec![folder.clone()]);
         // Files written moments ago are recorded too, unless they keep
@@ -1225,10 +1247,22 @@ impl Source {
             .map_err(|e| format!("a Version of File {file} cannot be read: {e}"))
     }
 
-    fn record(&self, facts: Vec<Fact>) -> Result<(), String> {
+    /// Records `facts`, and that each new Version is a Copy in the Vault.
+    fn record(&self, mut facts: Vec<Fact>) -> Result<(), String> {
         if facts.is_empty() {
             return Ok(());
         }
+        let copies: Vec<Fact> = facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::VersionAdded { version, .. } => Some(Fact::CopyAdded {
+                    version: *version,
+                    store: self.vault_store,
+                }),
+                _ => None,
+            })
+            .collect();
+        facts.extend(copies);
         self.runtime
             .block_on(self.catalog.record(Origin::User, facts))
             .map(drop)

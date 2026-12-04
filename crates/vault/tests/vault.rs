@@ -343,3 +343,70 @@ fn a_kept_versions_key_writes_the_files_next_version() {
     assert!(grew < 5 * MIB as u64, "stored {grew} new bytes");
     assert_eq!(read(&vault, &v2), second);
 }
+
+#[test]
+fn packs_given_out_are_encrypted_at_most_16_mb_and_a_large_version_is_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = b"a small File's content, which must not be readable in a pack. ".repeat(100);
+    let large = noise(20 * MIB, 3);
+    let write = |vault: &mut Vault, content: &[u8]| {
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, content).unwrap()
+    };
+    let (before, big) = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        (write(&mut vault, &small), write(&mut vault, &large))
+    };
+    // Reopened, so the large Version's last pack stays closed across restarts.
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let after = write(&mut vault, &small);
+
+    let big_packs = vault.packs(&big).unwrap();
+    assert!(big_packs.len() >= 2);
+    let mut all = big_packs.clone();
+    for version in [&before, &after] {
+        let packs = vault.packs(version).unwrap();
+        assert!(!packs.is_empty());
+        assert!(
+            packs.iter().all(|n| !big_packs.contains(n)),
+            "a large Version shares a pack"
+        );
+        all.extend(packs);
+    }
+    for n in all {
+        let pack = vault.pack(n).unwrap();
+        let bytes = pack.bytes();
+        assert!(!bytes.is_empty() && bytes.len() as u64 <= fridrive_vault::PACK_LIMIT);
+        assert!(
+            !bytes.windows(40).any(|w| w == &small[..40]),
+            "plaintext in a pack"
+        );
+        assert!(
+            !bytes.windows(64).any(|w| w == &large[MIB..MIB + 64]),
+            "plaintext in a pack"
+        );
+    }
+}
+
+#[test]
+fn a_pack_taken_before_more_was_written_still_holds_what_it_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let first = vault.write(&key, noise(100_000, 1).as_slice()).unwrap();
+    let [n] = vault.packs(&first).unwrap()[..] else {
+        panic!("a small Version fits in one pack")
+    };
+    let taken = vault.pack(n).unwrap();
+    let other = vault.new_file_key().unwrap();
+    let second = vault.write(&other, noise(100_000, 2).as_slice()).unwrap();
+    assert_eq!(
+        vault.packs(&second).unwrap(),
+        vec![n],
+        "the pack being filled"
+    );
+
+    let now = vault.pack(n).unwrap();
+    assert!(now.bytes().len() > taken.bytes().len());
+    assert!(now.bytes().starts_with(taken.bytes()));
+}

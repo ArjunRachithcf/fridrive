@@ -2,8 +2,8 @@
 //! `docs/design/catalog.md`. Callers write with `record` and read with `read`;
 //! the SQLite schema stays inside this crate.
 //!
-//! This cut holds Devices, Files, their Versions and which Files are in the
-//! Trash. The signed change log, Jobs, Undo and Trash expiry arrive with the
+//! This cut holds Devices, Files, their Versions, which Files are in the
+//! Trash, the Stores, the Library's Rule and the Copies each Store holds. The signed change log, Jobs, Undo and Trash expiry arrive with the
 //! tickets that need them.
 
 use std::ffi::{OsStr, OsString};
@@ -74,6 +74,34 @@ impl std::fmt::Display for VersionId {
     }
 }
 
+/// A Store's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StoreId(pub [u8; 16]);
+
+impl StoreId {
+    #[allow(clippy::new_without_default)] // a fresh random id is not a default
+    pub fn new() -> StoreId {
+        StoreId(uuid::Uuid::new_v4().into_bytes())
+    }
+}
+
+impl std::fmt::Display for StoreId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        uuid::Uuid::from_bytes(self.0).fmt(f)
+    }
+}
+
+/// What a Store is, and which Device reaches it. Only Stores hold Copies:
+/// a Source, such as a watched folder, never does (ADR 0001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreKind {
+    /// A Device's own Vault, on its disk.
+    Vault { device: DeviceId },
+    /// A folder on a disk a Device reaches, such as an external drive.
+    /// `path` follows the rules on `FileAt`.
+    LocalDisk { device: DeviceId, path: PathBuf },
+}
+
 /// Milliseconds since the Unix epoch. Tests pass a manual clock.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -141,6 +169,26 @@ pub enum Fact {
     /// Trash changes nothing.
     FilePutBack {
         file: FileId,
+    },
+    /// A new Store. Recording the same Store again changes nothing; its id
+    /// with another kind, or a second Store of the same kind for the same
+    /// Device (and folder), is an error.
+    StoreAdded {
+        store: StoreId,
+        kind: StoreKind,
+    },
+    /// The Library's Rule: every Version should have at least `min_copies`
+    /// Copies. One Rule covers every File until Categories arrive; setting
+    /// it again replaces it. Zero is an error.
+    RuleSet {
+        min_copies: u32,
+    },
+    /// A Store holds a Copy of a Version: every pack with its chunks is
+    /// there, encrypted. Recording it again changes nothing; an unknown
+    /// Version or Store is an error.
+    CopyAdded {
+        version: VersionId,
+        store: StoreId,
     },
 }
 
@@ -288,6 +336,131 @@ impl sealed::Run for Get {
     }
 }
 
+/// Every Store, in the order they were added.
+pub struct Stores;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreRecord {
+    pub store: StoreId,
+    /// A `LocalDisk` path is in canonical form.
+    pub kind: StoreKind,
+}
+
+impl Query for Stores {}
+
+impl sealed::Run for Stores {
+    type Output = Vec<StoreRecord>;
+    fn run(&self, db: &Connection) -> Result<Vec<StoreRecord>> {
+        let mut stmt = db.prepare("SELECT id, kind, device, path FROM stores ORDER BY rowid")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    StoreId(r.get(0)?),
+                    r.get::<_, String>(1)?,
+                    DeviceId(r.get(2)?),
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(store, kind, device, path)| {
+                let kind = match (kind.as_str(), path) {
+                    (VAULT, None) => StoreKind::Vault { device },
+                    (LOCAL_DISK, Some(path)) => StoreKind::LocalDisk {
+                        device,
+                        path: PathBuf::from(OsString::from_vec(path)),
+                    },
+                    _ => return Err(Error(format!("Store {store} has an unknown kind"))),
+                };
+                Ok(StoreRecord { store, kind })
+            })
+            .collect()
+    }
+}
+
+const VAULT: &str = "vault";
+const LOCAL_DISK: &str = "local_disk";
+
+/// The Library's Rule, if one is set.
+pub struct LibraryRule;
+
+/// What every File in the Library should have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub min_copies: u32,
+}
+
+impl Rule {
+    /// How many more Copies `placement`'s Version needs to meet this Rule.
+    /// Only Copies in a Store count (ADR 0001); a File's original in a
+    /// Source never does.
+    pub fn missing(&self, placement: &Placement) -> u32 {
+        let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
+        self.min_copies.saturating_sub(held)
+    }
+}
+
+impl Query for LibraryRule {}
+
+impl sealed::Run for LibraryRule {
+    type Output = Option<Rule>;
+    fn run(&self, db: &Connection) -> Result<Option<Rule>> {
+        Ok(db
+            .query_row("SELECT min_copies FROM rule", [], |r| {
+                Ok(Rule {
+                    min_copies: r.get(0)?,
+                })
+            })
+            .optional()?)
+    }
+}
+
+/// Where every Version's Copies are: each Version of every File, including
+/// Files in the Trash, in the order they were recorded.
+pub struct Placements;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub file: FileId,
+    pub version: VersionId,
+    /// The Stores holding a Copy, in the order the Copies were recorded.
+    pub stores: Vec<StoreId>,
+}
+
+impl Query for Placements {}
+
+impl sealed::Run for Placements {
+    type Output = Vec<Placement>;
+    fn run(&self, db: &Connection) -> Result<Vec<Placement>> {
+        let mut stmt = db.prepare(
+            "SELECT versions.file, versions.id, copies.store FROM versions
+             LEFT JOIN copies ON copies.version = versions.id
+             ORDER BY versions.seq, copies.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                FileId(r.get(0)?),
+                VersionId(r.get(1)?),
+                r.get::<_, Option<[u8; 16]>>(2)?.map(StoreId),
+            ))
+        })?;
+        let mut placements: Vec<Placement> = Vec::new();
+        for row in rows {
+            let (file, version, store) = row?;
+            if placements.last().is_none_or(|p| p.version != version) {
+                placements.push(Placement {
+                    file,
+                    version,
+                    stores: Vec::new(),
+                });
+            }
+            let last = placements.last_mut().expect("pushed above");
+            last.stores.extend(store);
+        }
+        Ok(placements)
+    }
+}
+
 /// The canonical form of a path, as documented on `FileAt`. v1 runs on Mac
 /// and Linux, where a path is bytes.
 fn canonical(path: &Path) -> Result<Vec<u8>> {
@@ -408,6 +581,23 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS trash (
                  file BLOB PRIMARY KEY REFERENCES files (id),
                  trashed_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS stores (
+                 id BLOB PRIMARY KEY,
+                 kind TEXT NOT NULL,     -- 'vault' or 'local_disk'
+                 device BLOB NOT NULL,   -- the Device that reaches it
+                 path BLOB,              -- a local disk's folder
+                 added_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rule (
+                 one INTEGER PRIMARY KEY CHECK (one = 1),
+                 min_copies INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS copies (
+                 version BLOB NOT NULL REFERENCES versions (id),
+                 store BLOB NOT NULL REFERENCES stores (id),
+                 recorded_ms INTEGER NOT NULL,
+                 PRIMARY KEY (version, store)
              );",
         )?;
         Ok(Catalog {
@@ -536,6 +726,79 @@ impl Catalog {
                 Fact::FilePutBack { file } => {
                     known(&tx, *file)?;
                     tx.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
+                }
+                Fact::StoreAdded { store, kind } => {
+                    let (name, device, path) = match kind {
+                        StoreKind::Vault { device } => (VAULT, device, None),
+                        StoreKind::LocalDisk { device, path } => {
+                            (LOCAL_DISK, device, Some(canonical(path)?))
+                        }
+                    };
+                    let id = store.0.as_slice();
+                    let fields = params![id, name, device.0.as_slice(), path];
+                    let same: Option<bool> = tx
+                        .query_row(
+                            "SELECT kind = ?2 AND device = ?3 AND path IS ?4
+                             FROM stores WHERE id = ?1",
+                            fields,
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    match same {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err(Error(format!(
+                                "Store {store} was already recorded differently"
+                            )));
+                        }
+                        None => {
+                            let twin: Option<[u8; 16]> = tx
+                                .query_row(
+                                    "SELECT id FROM stores
+                                     WHERE kind = ?2 AND device = ?3 AND path IS ?4 AND id != ?1",
+                                    fields,
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if let Some(twin) = twin {
+                                return Err(Error(format!(
+                                    "that Store is already recorded, as Store {}",
+                                    StoreId(twin)
+                                )));
+                            }
+                            tx.execute(
+                                "INSERT INTO stores (id, kind, device, path, added_at_ms)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![id, name, device.0.as_slice(), path, now],
+                            )?;
+                        }
+                    }
+                }
+                Fact::RuleSet { min_copies } => {
+                    if *min_copies == 0 {
+                        return Err(Error("a Rule needs at least 1 Copy".into()));
+                    }
+                    tx.execute(
+                        "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
+                         ON CONFLICT (one) DO UPDATE SET min_copies = excluded.min_copies",
+                        [min_copies],
+                    )?;
+                }
+                Fact::CopyAdded { version, store } => {
+                    let exists = |sql: &str, id: &[u8]| -> Result<bool> {
+                        Ok(tx.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
+                    };
+                    if !exists("SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
+                        return Err(Error(format!("no Version {version}")));
+                    }
+                    if !exists("SELECT 1 FROM stores WHERE id = ?1", &store.0)? {
+                        return Err(Error(format!("no Store {store}")));
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO copies (version, store, recorded_ms)
+                         VALUES (?1, ?2, ?3)",
+                        params![version.0.as_slice(), store.0.as_slice(), now],
+                    )?;
                 }
             }
         }

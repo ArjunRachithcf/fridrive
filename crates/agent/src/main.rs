@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, FileVersions, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, Restore, RpcError,
-    Status, VersionEntry, VersionsOf, home, method, read_line, socket_path,
+    Add, AddStore, FileVersions, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, Restore,
+    RpcError, Rule, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line,
+    socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -18,7 +19,10 @@ mod folders;
 mod library;
 
 use folders::{Folders, RestoreError};
-use fridrive_catalog::{FileAt, Get, Summary, Versions};
+use fridrive_catalog::{
+    Fact, FileAt, Get, LibraryRule, Origin, StoreId, StoreKind, Stores, Summary, Versions,
+};
+use fridrive_store::Store;
 use library::Library;
 
 struct Agent {
@@ -40,6 +44,8 @@ impl Agent {
             method::ADD => self.add(params).await,
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
+            method::ADD_STORE => self.add_store(params).await,
+            method::SET_RULE => self.set_rule(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -56,10 +62,14 @@ impl Agent {
                 files: 0,
                 versions: 0,
                 health: Health::NoLibrary,
+                stores: Vec::new(),
+                rule: None,
                 problems: Vec::new(),
             }));
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let problems = library.folders.problems();
         Ok(to_value(Status {
             protocol: PROTOCOL_VERSION,
@@ -71,6 +81,16 @@ impl Agent {
             } else {
                 Health::Incomplete
             },
+            stores: stores
+                .into_iter()
+                .map(|s| match s.kind {
+                    StoreKind::Vault { .. } => StoreEntry::Vault,
+                    StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path },
+                })
+                .collect(),
+            rule: rule.map(|r| Rule {
+                min_copies: r.min_copies,
+            }),
             problems,
         }))
     }
@@ -112,8 +132,24 @@ impl Agent {
                 folder.display()
             )));
         }
+        let folders = {
+            let library = self.library.lock().await;
+            let library = library.as_ref().ok_or_else(no_library)?;
+            let stores = library.catalog.read(Stores).map_err(internal)?;
+            for store in stores {
+                if let StoreKind::LocalDisk { path, .. } = store.kind
+                    && overlap(&folder, &path)
+                {
+                    return Err(invalid(format!(
+                        "{} overlaps the Store {}; a Store's packs are not Files",
+                        folder.display(),
+                        path.display()
+                    )));
+                }
+            }
+            library.folders.clone()
+        };
         // Not held while the folder is scanned, so other calls are answered.
-        let folders = self.folders().await?;
         folders.add(folder).await.map_err(internal)?;
         Ok(Value::Null)
     }
@@ -165,6 +201,83 @@ impl Agent {
         }
     }
 
+    async fn add_store(&self, params: Value) -> Result<Value, RpcError> {
+        let AddStore { folder } = parse(params)?;
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        if !folder.is_absolute() {
+            return Err(invalid(format!(
+                "{} is not an absolute path",
+                folder.display()
+            )));
+        }
+        let folder = std::fs::canonicalize(&folder)
+            .map_err(|e| invalid(format!("cannot open {}: {e}", folder.display())))?;
+        if !folder.is_dir() {
+            return Err(invalid(format!("{} is not a folder", folder.display())));
+        }
+        let home = std::fs::canonicalize(&self.home).map_err(internal)?;
+        if overlap(&folder, &home) {
+            return Err(invalid(format!(
+                "{} overlaps FriDrive's own storage {}",
+                folder.display(),
+                home.display()
+            )));
+        }
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        if let Some(watched) = library
+            .folders
+            .added()
+            .into_iter()
+            .find(|watched| overlap(&folder, watched))
+        {
+            return Err(invalid(format!(
+                "{} overlaps the watched folder {}; a Store's packs are not Files",
+                folder.display(),
+                watched.display()
+            )));
+        }
+        fridrive_store::LocalDisk::new(folder.clone())
+            .and_then(|disk| disk.list())
+            .map_err(|e| invalid(e.to_string()))?;
+        let kind = StoreKind::LocalDisk {
+            device: library.device,
+            path: folder,
+        };
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        if stores.iter().any(|s| s.kind == kind) {
+            return Ok(Value::Null);
+        }
+        let added = Fact::StoreAdded {
+            store: StoreId::new(),
+            kind,
+        };
+        library
+            .catalog
+            .record(Origin::User, vec![added])
+            .await
+            .map_err(internal)?;
+        Ok(Value::Null)
+    }
+
+    async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
+        let Rule { min_copies } = parse(params)?;
+        if min_copies == 0 {
+            return Err(rpc_error(
+                RpcError::INVALID_PARAMS,
+                "a Rule needs at least 1 Copy",
+            ));
+        }
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        library
+            .catalog
+            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .await
+            .map_err(internal)?;
+        Ok(Value::Null)
+    }
+
     async fn folders(&self) -> Result<Folders, RpcError> {
         match self.library.lock().await.as_ref() {
             Some(library) => Ok(library.folders.clone()),
@@ -190,6 +303,11 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
 /// through a symbolic link finds the same Files.
 fn resolved(path: &Path) -> Result<PathBuf, RpcError> {
     fridrive_protocol::resolve(path).map_err(|why| rpc_error(RpcError::INVALID_PARAMS, why))
+}
+
+/// Whether one folder is inside the other, or they are the same.
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 fn no_library() -> RpcError {
@@ -229,7 +347,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         .create(&home)
         .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let _lock = lock(&home)?;
-    let library = Library::open(&home)?;
+    let library = Library::open(&home).await?;
     let socket = socket_path(&home);
     let listener = bind(&socket)?;
     eprintln!("fridrive-agent: listening on {}", socket.display());

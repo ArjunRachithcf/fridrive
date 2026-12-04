@@ -1,5 +1,6 @@
 //! The Library on this Device: its keys and its Catalog, kept in the
-//! Agent's home folder.
+//! Agent's home folder. This Device's Vault is one of the Library's Stores,
+//! so the Versions it holds are Copies.
 //!
 //! ```text
 //! <home>/library.sqlite     the Catalog; its presence marks a Library
@@ -18,30 +19,37 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fridrive_catalog::{Catalog, Db, DeviceKey, Fact, Origin, SystemClock};
+use fridrive_catalog::{
+    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, StoreId, StoreKind, Stores, SystemClock,
+};
 
 use crate::folders::Folders;
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
     pub folders: Folders,
+    /// This Device.
+    pub device: DeviceId,
     home: PathBuf,
 }
 
 impl Library {
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
-    pub fn open(home: &Path) -> Result<Option<Library>, String> {
+    pub async fn open(home: &Path) -> Result<Option<Library>, String> {
         if !catalog_path(home).exists() {
             return Ok(None);
         }
-        let device = read_key(&keys_dir(home).join("device.key"))?;
+        let device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
-        let catalog = Arc::new(open_catalog(catalog_path(home), &device)?);
-        let folders = Folders::start(home, catalog.clone(), &library_key)?;
+        let catalog = Arc::new(open_catalog(catalog_path(home), &device_key)?);
+        let device = DeviceKey::from_bytes(&device_key).device();
+        let vault_store = vault_store(&catalog, device).await?;
+        let folders = Folders::start(home, catalog.clone(), &library_key, vault_store)?;
         Ok(Some(Library {
             catalog,
             folders,
+            device,
             home: home.to_owned(),
         }))
     }
@@ -82,7 +90,9 @@ impl Library {
             let _ = std::fs::remove_file(&aside);
             return Err(e);
         }
-        Library::open(home)?.ok_or_else(|| "the new Library vanished".into())
+        Library::open(home)
+            .await?
+            .ok_or_else(|| "the new Library vanished".into())
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -105,6 +115,21 @@ impl Library {
 }
 
 const PHRASE_SHOWN: &str = "phrase-shown";
+
+/// The Store that is `device`'s Vault, recorded first if need be.
+async fn vault_store(catalog: &Catalog, device: DeviceId) -> Result<StoreId, String> {
+    let kind = StoreKind::Vault { device };
+    let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
+    if let Some(known) = stores.into_iter().find(|s| s.kind == kind) {
+        return Ok(known.store);
+    }
+    let store = StoreId::new();
+    catalog
+        .record(Origin::User, vec![Fact::StoreAdded { store, kind }])
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(store)
+}
 
 fn catalog_path(home: &Path) -> PathBuf {
     home.join("library.sqlite")

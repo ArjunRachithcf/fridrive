@@ -4,8 +4,9 @@
 //! average, at most 4 MiB), encrypts each with XChaCha20-Poly1305 under the File's own key,
 //! and appends the new ones to packs of at most 16 MB (ADR 0005): a
 //! Version's new chunks go whole into the current pack when they fit there,
-//! and otherwise into fresh packs of their own. `read` streams the bytes
-//! back.
+//! and otherwise into fresh packs of their own, which nothing else joins. `read` streams the bytes
+//! back. `packs` and `pack` give out a Version's packs, the only thing a
+//! Store ever holds.
 //!
 //! ```text
 //! <dir>/lock                held while a Vault is open on this directory
@@ -44,15 +45,19 @@ use fastcdc::v2020::{Normalization, StreamCDC};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-/// The most a pack holds.
-const PACK_LIMIT: i64 = 16_000_000;
+/// The most a pack holds, in bytes.
+pub const PACK_LIMIT: u64 = 16_000_000;
+const PACK_LIMIT_I64: i64 = PACK_LIMIT as i64;
 const MIN_CHUNK: usize = 256 * 1024;
 const AVG_CHUNK: usize = 1024 * 1024;
 const MAX_CHUNK: usize = 4 * 1024 * 1024;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const MAX_STORED: i64 = (MAX_CHUNK + NONCE_LEN + TAG_LEN) as i64;
-const _: () = assert!(MAX_STORED <= PACK_LIMIT, "every chunk fits in a fresh pack");
+const _: () = assert!(
+    MAX_STORED <= PACK_LIMIT_I64,
+    "every chunk fits in a fresh pack"
+);
 
 const WRAP_CONTEXT: &str = "fridrive vault 2026 file key wrapping";
 const ID_CONTEXT: &str = "fridrive vault 2026 chunk id";
@@ -82,6 +87,24 @@ impl Version {
     /// Version with it, so their unchanged chunks are stored once.
     pub fn key(&self) -> &FileKey {
         &self.key
+    }
+}
+
+/// One pack of encrypted chunks, at most [`PACK_LIMIT`] bytes, as the Vault
+/// hands it to a Store. Only the Vault makes one, so a Store never sees
+/// anything but encrypted packs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pack(Vec<u8>);
+
+impl Pack {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Pack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pack({} bytes)", self.0.len())
     }
 }
 
@@ -125,6 +148,9 @@ pub struct Vault {
     packs: PathBuf,
     wrap: XChaCha20Poly1305,
     tail: Tail,
+    /// Whether the tail pack holds a large Version's last chunks, so
+    /// nothing else may join it.
+    tail_closed: bool,
     /// Held for the Vault's life, so one directory has one writer.
     _lock: File,
 }
@@ -168,7 +194,9 @@ impl Vault {
                  one       INTEGER PRIMARY KEY CHECK (one = 1),
                  tail_pack INTEGER NOT NULL,
                  tail_end  INTEGER NOT NULL
-             );",
+             );
+             -- The last pack of each Version that has packs of its own.
+             CREATE TABLE IF NOT EXISTS closed (pack INTEGER PRIMARY KEY);",
         )?;
         let tail: Option<(i64, i64)> = index
             .query_row(
@@ -181,7 +209,7 @@ impl Vault {
         let tail = match tail {
             None => None,
             Some((n, end))
-                if (1..u32::MAX as i64).contains(&n) && (0..=PACK_LIMIT).contains(&end) =>
+                if (1..u32::MAX as i64).contains(&n) && (0..=PACK_LIMIT_I64).contains(&end) =>
             {
                 Some((n as u32, end))
             }
@@ -192,12 +220,20 @@ impl Vault {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
+        let tail_closed = match tail {
+            Some((n, _)) => index
+                .query_row("SELECT 1 FROM closed WHERE pack = ?1", [n], |_| Ok(()))
+                .optional()?
+                .is_some(),
+            None => false,
+        };
 
         let vault = Vault {
             index,
             packs,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
+            tail_closed,
             _lock: lock,
         };
         if let Some(pending) = pending {
@@ -226,12 +262,14 @@ impl Vault {
     pub fn write(&mut self, key: &FileKey, content: impl Read) -> Result<Version> {
         let keys = self.file_keys(key)?;
         let stored = match self.store(&keys, content) {
-            Ok((chunks, len, packed)) => self
-                .commit(&packed.added)
-                .map(|()| (chunks, len, packed.tail)),
+            Ok((chunks, len, packed)) => {
+                let closes = packed.own.then_some(packed.tail).flatten();
+                self.commit(&packed.added, closes)
+                    .map(|()| (chunks, len, packed.tail, packed.own))
+            }
             Err(e) => Err(e),
         };
-        let (chunks, len, tail) = match stored {
+        let (chunks, len, tail, own) = match stored {
             Ok(stored) => stored,
             Err(e) => {
                 if self.cut_to_tail().is_ok() {
@@ -240,6 +278,11 @@ impl Vault {
                 return Err(e);
             }
         };
+        if own {
+            self.tail_closed = true;
+        } else if tail != self.tail {
+            self.tail_closed = false;
+        }
         self.tail = tail;
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
@@ -272,7 +315,7 @@ impl Vault {
                 .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
             let inside = offset
                 .checked_add(size)
-                .is_some_and(|end| end <= PACK_LIMIT);
+                .is_some_and(|end| end <= PACK_LIMIT_I64);
             if !(0..=MAX_STORED).contains(&size) || offset < 0 || !inside {
                 return Err(corrupt("an index entry points outside its pack"));
             }
@@ -298,11 +341,54 @@ impl Vault {
         Ok(())
     }
 
+    /// The numbers of the packs that hold `version`'s chunks, in the order
+    /// they are first needed. A Version whose new chunks did not fit in the
+    /// pack being filled has packs of its own, holding nothing else.
+    pub fn packs(&self, version: &Version) -> Result<Vec<u32>> {
+        let keys = self.file_keys(&version.key)?;
+        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+            return Err(Error("this Version has been altered".into()));
+        }
+        let mut packs = Vec::new();
+        for id in &version.chunks {
+            let n: u32 = self
+                .index
+                .query_row("SELECT pack FROM chunks WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
+            if !packs.contains(&n) {
+                packs.push(n);
+            }
+        }
+        Ok(packs)
+    }
+
+    /// Pack `n` as it is now, up to the end of its last indexed chunk: what
+    /// a Store is given (ADR 0005). Packs only ever grow, at their end, so a
+    /// pack taken earlier still holds every chunk it held then.
+    pub fn pack(&self, n: u32) -> Result<Pack> {
+        let end: Option<i64> = self.index.query_row(
+            "SELECT MAX(offset + len) FROM chunks WHERE pack = ?1",
+            [n],
+            |r| r.get(0),
+        )?;
+        let end = end.ok_or_else(|| Error(format!("the Vault has no pack {n}")))?;
+        if !(0..=PACK_LIMIT_I64).contains(&end) {
+            return Err(corrupt("an index entry points outside its pack"));
+        }
+        let mut bytes = vec![0; end as usize];
+        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
+        Ok(Pack(bytes))
+    }
+
     /// Cuts `content` into chunks and appends the new ones to packs, without
     /// touching the index. Returns the chunk ids, the length, the new tail
     /// and where each new chunk went.
     fn store(&self, keys: &FileKeys, content: impl Read) -> Result<(Vec<[u8; 32]>, u64, Packed)> {
-        let space = PACK_LIMIT - self.tail.map_or(0, |(_, end)| end);
+        let space = match self.tail {
+            Some((_, end)) if !self.tail_closed => PACK_LIMIT_I64 - end,
+            _ => PACK_LIMIT_I64,
+        };
         let mut packer = Packer::new(self, self.tail);
         let mut chunks = Vec::new();
         let mut len = 0u64;
@@ -358,13 +444,17 @@ impl Vault {
     }
 
     /// Records new chunks in the index; their packs are already on disk.
-    fn commit(&mut self, added: &[Placed]) -> Result<()> {
+    /// `closes` is the last pack of a Version with packs of its own.
+    fn commit(&mut self, added: &[Placed], closes: Option<(u32, i64)>) -> Result<()> {
         let tx = self.index.transaction()?;
         for (id, n, offset, size) in added {
             tx.execute(
                 "INSERT INTO chunks (id, pack, offset, len) VALUES (?1, ?2, ?3, ?4)",
                 params![id, n, offset, size],
             )?;
+        }
+        if let Some((n, _)) = closes {
+            tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
         }
         tx.execute("DELETE FROM pending", [])?;
         tx.commit()?;
@@ -473,6 +563,8 @@ impl Vault {
 /// Where a Version's new chunks went, and the tail after them.
 struct Packed {
     tail: Tail,
+    /// Whether the Version has packs of its own.
+    own: bool,
     added: Vec<Placed>,
 }
 
@@ -501,7 +593,8 @@ impl<'a> Packer<'a> {
     }
 
     /// Appends `blob` to the current pack, or, with `own`, to a pack this
-    /// Version started, starting a fresh one when it does not fit.
+    /// Version started, starting a fresh one when it does not fit or when
+    /// the current pack ends another Version that has packs of its own.
     fn put(&mut self, id: [u8; 32], blob: &[u8], own: bool) -> Result<()> {
         if !self.marked {
             // Before any pack changes, so a crash from here on is cut away
@@ -514,10 +607,12 @@ impl<'a> Packer<'a> {
             self.marked = true;
         }
         let size = blob.len() as i64;
-        let fits = |end: i64| end.checked_add(size).is_some_and(|e| e <= PACK_LIMIT);
+        let fits = |end: i64| end.checked_add(size).is_some_and(|e| e <= PACK_LIMIT_I64);
         let ours = |n: u32| self.own_from.is_some_and(|from| n >= from);
+        let closed =
+            |n: u32| self.vault.tail_closed && self.vault.tail.is_some_and(|(last, _)| last == n);
         let (n, end) = match self.tail {
-            Some((n, end)) if (!own || ours(n)) && fits(end) => (n, end),
+            Some((n, end)) if (!own || ours(n)) && !closed(n) && fits(end) => (n, end),
             Some((n, _)) => (
                 n.checked_add(1)
                     .filter(|n| *n < u32::MAX)
@@ -557,6 +652,7 @@ impl<'a> Packer<'a> {
         }
         Ok(Packed {
             tail: self.tail,
+            own: self.own_from.is_some(),
             added: self.added,
         })
     }

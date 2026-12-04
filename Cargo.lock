@@ -338,6 +338,7 @@ dependencies = [
  "ed25519-dalek",
  "fridrive-catalog",
  "fridrive-protocol",
+ "fridrive-store",
  "fridrive-vault",
  "getrandom",
  "libc",
@@ -369,6 +370,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "fridrive-store"
+version = "0.0.0"
+dependencies = [
+ "fridrive-vault",
+ "tempfile",
 ]
 
 [[package]]

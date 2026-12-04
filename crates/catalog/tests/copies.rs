@@ -1,0 +1,301 @@
+//! Stores, the Library's Rule, and which Copies count toward it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fridrive_catalog::{
+    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LibraryRule, Origin, Placement,
+    Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
+};
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        1_000
+    }
+}
+
+fn catalog() -> Catalog {
+    Catalog::open(
+        Db::Memory,
+        DeviceKey::from_bytes(&[7; 32]),
+        Arc::new(FixedClock),
+    )
+    .unwrap()
+}
+
+const ME: DeviceId = DeviceId([1; 32]);
+
+fn vault() -> StoreKind {
+    StoreKind::Vault { device: ME }
+}
+
+fn disk(path: &str) -> StoreKind {
+    StoreKind::LocalDisk {
+        device: ME,
+        path: PathBuf::from(path),
+    }
+}
+
+async fn record(catalog: &Catalog, facts: Vec<Fact>) -> fridrive_catalog::Result<()> {
+    catalog.record(Origin::User, facts).await.map(drop)
+}
+
+/// A File with one Version, as a watched folder records it.
+async fn file_with_a_version(catalog: &Catalog, path: &str) -> (FileId, VersionId) {
+    let (file, version) = (FileId::new(), VersionId::new());
+    record(
+        catalog,
+        vec![
+            Fact::FileAdded {
+                file,
+                path: PathBuf::from(path),
+            },
+            Fact::VersionAdded {
+                file,
+                version,
+                path: PathBuf::from(path),
+                content: b"opaque".to_vec(),
+                size: 6,
+                modified_ms: 500,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    (file, version)
+}
+
+#[tokio::test]
+async fn stores_are_listed_in_the_order_they_were_added() {
+    let catalog = catalog();
+    let (a, b) = (StoreId::new(), StoreId::new());
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store: a,
+                kind: vault(),
+            },
+            Fact::StoreAdded {
+                store: b,
+                kind: disk("/media/backup/./FriDrive/"),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        catalog.read(Stores).unwrap(),
+        vec![
+            StoreRecord {
+                store: a,
+                kind: vault()
+            },
+            StoreRecord {
+                store: b,
+                kind: disk("/media/backup/FriDrive")
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_store_is_recorded_once() {
+    let catalog = catalog();
+    let store = StoreId::new();
+    let added = Fact::StoreAdded {
+        store,
+        kind: disk("/media/backup"),
+    };
+    record(&catalog, vec![added.clone()]).await.unwrap();
+    record(&catalog, vec![added]).await.unwrap();
+    assert_eq!(catalog.read(Stores).unwrap().len(), 1);
+
+    // Its id with another kind, or the same folder under another id.
+    let changed = Fact::StoreAdded {
+        store,
+        kind: disk("/media/other"),
+    };
+    assert!(record(&catalog, vec![changed]).await.is_err());
+    let twin = Fact::StoreAdded {
+        store: StoreId::new(),
+        kind: disk("/media/backup/"),
+    };
+    let err = record(&catalog, vec![twin]).await.unwrap_err().to_string();
+    assert!(err.contains("already recorded"), "{err}");
+
+    // One Vault per Device.
+    let vaults = |n| {
+        (0..n)
+            .map(|_| Fact::StoreAdded {
+                store: StoreId::new(),
+                kind: vault(),
+            })
+            .collect()
+    };
+    record(&catalog, vaults(1)).await.unwrap();
+    assert!(record(&catalog, vaults(1)).await.is_err());
+    assert_eq!(catalog.read(Stores).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_local_disk_store_needs_an_absolute_path() {
+    let catalog = catalog();
+    let relative = Fact::StoreAdded {
+        store: StoreId::new(),
+        kind: disk("backup"),
+    };
+    assert!(record(&catalog, vec![relative]).await.is_err());
+}
+
+#[tokio::test]
+async fn the_rule_is_set_and_replaced() {
+    let catalog = catalog();
+    assert_eq!(catalog.read(LibraryRule).unwrap(), None);
+    record(&catalog, vec![Fact::RuleSet { min_copies: 2 }])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.read(LibraryRule).unwrap(),
+        Some(Rule { min_copies: 2 })
+    );
+    record(&catalog, vec![Fact::RuleSet { min_copies: 3 }])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.read(LibraryRule).unwrap(),
+        Some(Rule { min_copies: 3 })
+    );
+    assert!(
+        record(&catalog, vec![Fact::RuleSet { min_copies: 0 }])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog.read(LibraryRule).unwrap(),
+        Some(Rule { min_copies: 3 })
+    );
+}
+
+#[tokio::test]
+async fn only_copies_in_a_store_count_toward_the_rule() {
+    let catalog = catalog();
+    let (vault_store, disk_store) = (StoreId::new(), StoreId::new());
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store: vault_store,
+                kind: vault(),
+            },
+            Fact::StoreAdded {
+                store: disk_store,
+                kind: disk("/media/backup"),
+            },
+            Fact::RuleSet { min_copies: 2 },
+        ],
+    )
+    .await
+    .unwrap();
+    // The File's original sits in a watched folder, a Source: no Copy.
+    let (file, version) = file_with_a_version(&catalog, "/home/me/tax.pdf").await;
+    let rule = catalog.read(LibraryRule).unwrap().unwrap();
+    let placement = || catalog.read(Placements).unwrap().remove(0);
+    assert_eq!(
+        placement(),
+        Placement {
+            file,
+            version,
+            stores: vec![]
+        }
+    );
+    assert_eq!(rule.missing(&placement()), 2);
+
+    let copy = |store| Fact::CopyAdded { version, store };
+    record(&catalog, vec![copy(vault_store)]).await.unwrap();
+    assert_eq!(rule.missing(&placement()), 1);
+    // The same Copy recorded again is still one Copy.
+    record(&catalog, vec![copy(vault_store)]).await.unwrap();
+    assert_eq!(rule.missing(&placement()), 1);
+
+    record(&catalog, vec![copy(disk_store)]).await.unwrap();
+    assert_eq!(placement().stores, vec![vault_store, disk_store]);
+    assert_eq!(rule.missing(&placement()), 0);
+}
+
+#[tokio::test]
+async fn a_copy_needs_a_known_version_and_store() {
+    let catalog = catalog();
+    let store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+
+    let unknown_store = Fact::CopyAdded {
+        version,
+        store: StoreId::new(),
+    };
+    assert!(record(&catalog, vec![unknown_store]).await.is_err());
+    let unknown_version = Fact::CopyAdded {
+        version: VersionId::new(),
+        store,
+    };
+    assert!(record(&catalog, vec![unknown_version]).await.is_err());
+    assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
+}
+
+#[tokio::test]
+async fn every_version_has_a_placement_in_the_order_recorded() {
+    let catalog = catalog();
+    let store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let (a, a1) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    let (b, b1) = file_with_a_version(&catalog, "/home/me/b.txt").await;
+    let a2 = VersionId::new();
+    record(
+        &catalog,
+        vec![
+            Fact::VersionAdded {
+                file: a,
+                version: a2,
+                path: PathBuf::from("/home/me/a.txt"),
+                content: b"newer".to_vec(),
+                size: 5,
+                modified_ms: 600,
+            },
+            Fact::CopyAdded { version: b1, store },
+            // A File in the Trash keeps its Versions, so they still need Copies.
+            Fact::FileTrashed { file: b },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let placements: Vec<_> = catalog
+        .read(Placements)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.file, p.version, p.stores))
+        .collect();
+    assert_eq!(
+        placements,
+        vec![(a, a1, vec![]), (b, b1, vec![store]), (a, a2, vec![])]
+    );
+}
