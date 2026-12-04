@@ -93,7 +93,7 @@ fn render(status: &Status) -> String {
     let health = match status.health {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
         Health::Ok => "ok",
-        Health::Incomplete => "not everything added is being watched",
+        Health::Incomplete => "some Files or folders are not being recorded",
     };
     let mut out = format!(
         "Devices:  {}\nFiles:    {}\nVersions: {}\nHealth:   {health}\n",

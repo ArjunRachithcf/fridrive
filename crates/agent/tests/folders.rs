@@ -179,6 +179,10 @@ async fn built_in_exclusions_are_skipped() {
         "project/~$report.docx",
         "project/download.tmp",
         "project/.DS_Store",
+        "project/movie.mkv.part",
+        "project/setup.crdownload",
+        "project/song.download",
+        "project/.~lock.report.odt#",
     ] {
         let path = folder.join(skipped);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -265,14 +269,30 @@ impl Opens {
         }
     }
 
-    fn opened(&self) -> Vec<PathBuf> {
+    /// The files opened so far. Events arrive from the watcher's thread, so
+    /// this waits until `expected` shows up (or 5 seconds pass), then a
+    /// little longer for any that follow it.
+    fn opened(&self, expected: Option<&Path>) -> Vec<PathBuf> {
         use notify::event::{AccessKind, EventKind};
-        self.events
-            .try_iter()
-            .flatten()
-            .filter(|e| matches!(e.kind, EventKind::Access(AccessKind::Open(_))))
-            .flat_map(|e| e.paths)
-            .collect()
+        let mut opened = Vec::new();
+        let mut deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = expected.is_none();
+        if seen {
+            deadline = Instant::now() + Duration::from_millis(500);
+        }
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(Ok(event)) = self.events.recv_timeout(left) else {
+                continue;
+            };
+            if matches!(event.kind, EventKind::Access(AccessKind::Open(_))) {
+                opened.extend(event.paths);
+            }
+            if !seen && expected.is_some_and(|e| opened.iter().any(|o| o == e)) {
+                seen = true;
+                deadline = Instant::now() + Duration::from_millis(500);
+            }
+        }
+        opened
     }
 }
 
@@ -308,7 +328,8 @@ async fn watching_resumes_after_a_restart_without_rereading_unchanged_files() {
     // Adding it again waits for the scan that resumed watching.
     agent.client().await.add(&folder).await.unwrap();
     agent.wait_for(4, 5).await;
-    let opened = opens.opened();
+    // inotify reports opens; FSEvents does not.
+    let opened = opens.opened(cfg!(target_os = "linux").then_some(b.as_path()));
     for unread in ["same.txt", "a-renamed.txt"] {
         assert!(
             !opened.contains(&folder.join(unread)),
@@ -373,6 +394,89 @@ async fn a_missing_folder_is_reported_and_watched_again_when_it_returns() {
     agent.wait_until(|s| s.health == Health::Ok).await;
     std::fs::write(folder.join("back.txt"), "back, and watched").unwrap();
     agent.wait_for(1, 2).await;
+}
+
+#[tokio::test]
+async fn a_file_moved_into_a_new_folder_keeps_its_identity_when_its_old_name_is_reused() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "the original").unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(1, 1).await;
+
+    // In one burst: the watcher reports the new folder, not the file in it.
+    std::fs::create_dir(folder.join("d")).unwrap();
+    std::fs::rename(folder.join("a.txt"), folder.join("d/a.txt")).unwrap();
+    std::fs::write(folder.join("a.txt"), "someone new").unwrap();
+    agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn a_move_and_a_new_file_at_the_old_name_while_stopped_keep_identities() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "the original").unwrap();
+    {
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        agent.wait_for(1, 1).await;
+    }
+    std::fs::rename(folder.join("a.txt"), folder.join("b.txt")).unwrap();
+    std::fs::write(folder.join("a.txt"), "someone new").unwrap();
+
+    let agent = start(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn an_inode_freed_while_stopped_is_not_taken_for_a_move_later() {
+    let (root, home, folder) = dirs();
+    std::fs::write(folder.join("gone.txt"), "deleted while stopped").unwrap();
+    {
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        agent.wait_for(1, 1).await;
+    }
+    // Deleted while stopped. A file system may give its inode to the next
+    // new file; here a link outside the folder keeps that inode, so a "new"
+    // file with it is certain to turn up.
+    let elsewhere = root.path().join("elsewhere.txt");
+    std::fs::hard_link(folder.join("gone.txt"), &elsewhere).unwrap();
+    std::fs::remove_file(folder.join("gone.txt")).unwrap();
+
+    let agent = start(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    std::fs::rename(&elsewhere, folder.join("new.txt")).unwrap();
+    // A new File, not the deleted one moved.
+    agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn a_file_still_being_written_is_recorded_once_it_stops() {
+    use std::io::Write;
+    let (_root, home, folder) = dirs();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    let iso = folder.join("download.iso");
+    let opens = Opens::watch(&folder);
+    // Longer than the 3 seconds after which a burst is recorded anyway.
+    let mut download = std::fs::File::create(&iso).unwrap();
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        download.write_all(&[7; 64 * 1024]).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(download);
+    agent.wait_for(1, 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    agent.wait_for(1, 1).await;
+
+    // inotify reports opens: this test's own, and one read by the Agent.
+    if cfg!(target_os = "linux") {
+        let reads = opens.opened(None).iter().filter(|p| **p == iso).count();
+        assert_eq!(reads, 2, "the Agent read it more than once while it grew");
+    }
 }
 
 #[tokio::test]
