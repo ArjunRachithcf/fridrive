@@ -39,11 +39,13 @@ impl Drop for RunningAgent {
     }
 }
 
-/// Starts a real Agent and waits until `fri status` reaches it.
+/// Starts a real Agent and waits until `fri status` reaches it. It copies
+/// small Versions to a Store without waiting for their pack to fill.
 fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .spawn()
             .unwrap(),
     );
@@ -101,4 +103,50 @@ fn a_second_init_refuses() {
     assert!(!again.status.success());
     assert!(again.stdout.is_empty(), "no phrase may be shown again");
     assert!(text(again.stderr).contains("already has a Library"));
+}
+
+#[test]
+fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    assert!(
+        fri(&home, &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // Only the Vault holds a Copy.
+    assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(status.contains("(short for 1 File)"), "{status}");
+    let tax = watched.join("tax.pdf");
+    assert!(
+        status.contains(&format!("  {}: 1 of 2 Copies", tax.display())),
+        "{status}"
+    );
+
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(fri(&home, &["status"]).stdout);
+        if status.contains("at least 2 Copies (met)") {
+            assert!(!status.contains("tax.pdf"), "{status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Rule is still short: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

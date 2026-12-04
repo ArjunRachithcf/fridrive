@@ -217,6 +217,13 @@ pub enum Fact {
         version: VersionId,
         store: StoreId,
     },
+    /// A Store no longer holds a Copy of a Version, such as when a pack it
+    /// needs is gone from the Store. Recording it for a Copy that is not
+    /// recorded changes nothing.
+    CopyLost {
+        version: VersionId,
+        store: StoreId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +892,12 @@ impl Catalog {
                         "INSERT OR IGNORE INTO copies (version, store, recorded_ms)
                          VALUES (?1, ?2, ?3)",
                         params![version.0.as_slice(), store.0.as_slice(), now],
+                    )?;
+                }
+                Fact::CopyLost { version, store } => {
+                    tx.execute(
+                        "DELETE FROM copies WHERE version = ?1 AND store = ?2",
+                        params![version.0.as_slice(), store.0.as_slice()],
                     )?;
                 }
             }

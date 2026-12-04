@@ -235,9 +235,34 @@ pub struct Status {
     /// The Library's Rule, once one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,
+    /// How many Files have a Version with fewer Copies than the Rule asks
+    /// for; the Rule is met when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub files_short: u64,
+    /// The first of those Files, at most `SHORT_LISTED`, in the order their
+    /// Versions were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short: Vec<ShortFile>,
     /// With `Health::Incomplete`, what is wrong, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+}
+
+/// The most Files `status` lists in `Status::short`.
+pub const SHORT_LISTED: usize = 20;
+
+/// A File below the Rule's minimum, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortFile {
+    /// Where it is, or, once no longer at any path, where its newest
+    /// Version was made.
+    pub path: PathBuf,
+    /// The fewest Copies any of its Versions has.
+    pub copies: u32,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

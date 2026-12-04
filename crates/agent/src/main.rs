@@ -1,6 +1,7 @@
 //! The FriDrive Agent: the one program on a Device that owns all state.
 //! Every client talks to it over the local socket (ADR 0002).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -8,8 +9,8 @@ use std::sync::Arc;
 
 use fridrive_protocol::{
     Add, AddStore, FileVersions, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, Restore,
-    RpcError, Rule, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line,
-    socket_path,
+    RpcError, Rule, SHORT_LISTED, ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home,
+    method, read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -22,7 +23,8 @@ mod mover;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Fact, FileAt, Get, LibraryRule, Origin, StoreId, StoreKind, Stores, Summary, Versions,
+    Catalog, Fact, FileAt, FileId, Get, LibraryRule, Origin, Placements, StoreId, StoreKind,
+    Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -65,12 +67,15 @@ impl Agent {
                 health: Health::NoLibrary,
                 stores: Vec::new(),
                 rule: None,
+                files_short: 0,
+                short: Vec::new(),
                 problems: Vec::new(),
             }));
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
+        let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
         let problems = library.folders.problems();
         Ok(to_value(Status {
             protocol: PROTOCOL_VERSION,
@@ -92,6 +97,8 @@ impl Agent {
             rule: rule.map(|r| Rule {
                 min_copies: r.min_copies,
             }),
+            files_short,
+            short,
             problems,
         }))
     }
@@ -351,6 +358,46 @@ impl Agent {
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
     }
+}
+
+/// How many Files have a Version below `rule`'s minimum, and the first
+/// `SHORT_LISTED` of them, each with the fewest Copies any Version has.
+fn short_files(
+    catalog: &Catalog,
+    rule: Option<fridrive_catalog::Rule>,
+) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
+    let Some(rule) = rule else {
+        return Ok((0, Vec::new()));
+    };
+    let mut order = Vec::new();
+    let mut fewest: HashMap<FileId, u32> = HashMap::new();
+    for placement in catalog.read(Placements)? {
+        let missing = rule.missing(&placement);
+        if missing == 0 {
+            continue;
+        }
+        let copies = rule.min_copies - missing;
+        let held = fewest.entry(placement.file).or_insert_with(|| {
+            order.push(placement.file);
+            copies
+        });
+        *held = (*held).min(copies);
+    }
+    let mut short = Vec::new();
+    for file in order.iter().take(SHORT_LISTED) {
+        let path = match catalog.read(Get(*file))?.and_then(|r| r.path) {
+            Some(path) => path,
+            None => match catalog.read(Versions(*file))?.pop() {
+                Some(newest) => newest.path,
+                None => continue,
+            },
+        };
+        short.push(ShortFile {
+            path,
+            copies: fewest[file],
+        });
+    }
+    Ok((order.len() as u64, short))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {

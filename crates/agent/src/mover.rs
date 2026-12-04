@@ -15,8 +15,17 @@
 //! A Store that fails, such as a disk that is not connected, is left out
 //! of the plan for `RETRY`, so its moves go to the next Store at once. A
 //! Store that holds a different pack under a name a Version needs is left
-//! out for that Version alone, for `RETRY`, so it goes to the next Store;
-//! repairing the pack is ticket 04c.
+//! out for that Version alone, for `RETRY`, so it goes to the next Store.
+//!
+//! # Checking the Stores
+//!
+//! Every `CHECK`, and when the Agent starts, the Mover lists each Store
+//! this Device reaches (besides its Vault) and records every Copy there
+//! that lacks one of its packs as lost. The Version is then short, so the
+//! Planner sends it back to a Store, which puts the missing packs again. A
+//! Store it cannot reach is not checked: an unplugged disk has lost
+//! nothing. Only names are compared, so a pack damaged in place is not
+//! found this way.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -31,13 +40,14 @@
 //! Unix epoch after a move first needs it, on a schedule no save moves, so
 //! when a pack closes says nothing about when a File in it was saved.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, LibraryRule, Origin, Placements, StoreId, StoreKind, Stores,
-    VersionId, Versions,
+    Catalog, DeviceId, Fact, FileId, LibraryRule, Origin, Placement, Placements, StoreId,
+    StoreKind, Stores, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
 use fridrive_store::{LocalDisk, PackName, Store};
@@ -51,20 +61,33 @@ const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// How long one batch of moves runs before the Planner looks again.
 const BATCH: Duration = Duration::from_secs(10);
+/// How often the Stores are checked for lost Copies.
+/// `FRIDRIVE_CHECK_MS` overrides it.
+const CHECK: Duration = Duration::from_secs(10 * 60);
+
+/// A duration in milliseconds from the environment variable `var`, or
+/// `default`.
+fn ms_from_env(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(default, Duration::from_millis)
+}
 
 /// Plans and carries out moves until the Agent stops.
 pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, library: String) {
-    let pack_wait = std::env::var("FRIDRIVE_PACK_WAIT_MS")
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map_or(PACK_WAIT, Duration::from_millis);
+    let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
+    let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
     let fresh = {
         let catalog = catalog.clone();
         move || Mover {
             catalog: catalog.clone(),
             vault: vault.clone(),
+            device,
             library: library.clone(),
             pack_wait,
+            check_every,
+            checked: None,
             waiting: None,
             put: HashMap::new(),
             carried: HashMap::new(),
@@ -84,6 +107,10 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
                 Ok(snapshot) => {
                     let moves = plan(&snapshot);
                     let ran = tokio::task::spawn_blocking(move || {
+                        if mover.check_due().is_zero() {
+                            // A Copy found lost wakes the Planner again.
+                            mover.check();
+                        }
                         let again = mover.run(&moves);
                         (mover, again)
                     })
@@ -109,7 +136,10 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
                     Some(RETRY)
                 }
             };
-            let again = [again, mover.back_in_reach()].into_iter().flatten().min();
+            let again = [again, mover.back_in_reach(), Some(mover.check_due())]
+                .into_iter()
+                .flatten()
+                .min();
             let wait = async {
                 match again {
                     Some(after) => tokio::time::sleep(after).await,
@@ -147,9 +177,14 @@ fn snapshot(
 struct Mover {
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
+    /// This Device; only the Stores it reaches are checked.
+    device: DeviceId,
     /// The Library's id, which every Store's marker starts with.
     library: String,
     pack_wait: Duration,
+    check_every: Duration,
+    /// When the Stores were last checked; `None` until the first check.
+    checked: Option<Instant>,
     /// The pack being filled that a move is waiting for, and when it
     /// closes. Kept until that pack closes, so no run puts its close off.
     /// An `Instant`, so a wall clock set back does not hold it open.
@@ -278,15 +313,8 @@ impl Mover {
     fn carry_out(&mut self, m: &Move, ends: Instant) -> Result<Done, Failed> {
         let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
         let store = self.store(m.to).map_err(|e| other(&e))?;
-        let version = self
-            .catalog
-            .read(Versions(m.file))
-            .map_err(|e| other(&e))?
-            .into_iter()
-            .find(|v| v.version == m.version)
-            .ok_or_else(|| other(&"the Catalog has no such Version"))?;
-        let version: fridrive_vault::Version =
-            serde_json::from_slice(&version.content).map_err(|e| other(&e))?;
+        let versions = self.catalog.read(Versions(m.file)).map_err(|e| other(&e))?;
+        let version = vault_version(&versions, m.version).map_err(|e| other(&e))?;
         let packs = {
             let mut vault = lock(&self.vault);
             let packs = vault.packs(&version).map_err(|e| other(&e))?;
@@ -359,6 +387,96 @@ impl Mover {
         Ok(Done::Yes)
     }
 
+    /// How long until the Stores are due to be checked; zero when they are.
+    fn check_due(&self) -> Duration {
+        self.checked.map_or(Duration::ZERO, |at| {
+            self.check_every.saturating_sub(at.elapsed())
+        })
+    }
+
+    /// Records as lost every Copy in a Store this Device reaches that lacks
+    /// one of its packs.
+    fn check(&mut self) {
+        self.checked = Some(Instant::now());
+        let lost = match self.lost() {
+            Ok(lost) => lost,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot check the Stores: {e}");
+                return;
+            }
+        };
+        if lost.is_empty() {
+            return;
+        }
+        for fact in &lost {
+            if let Fact::CopyLost { version, store } = fact {
+                eprintln!(
+                    "fridrive-agent: Store {store} lost a pack of Version {version}; \
+                     copying it again"
+                );
+            }
+        }
+        let recorded = tokio::runtime::Handle::current()
+            .block_on(self.catalog.record(Origin::Automatic, lost));
+        if let Err(e) = recorded {
+            eprintln!("fridrive-agent: cannot record lost Copies: {e}");
+        }
+    }
+
+    /// The Copies in this Device's reachable Stores that lack a pack.
+    fn lost(&self) -> Result<Vec<Fact>, String> {
+        let placements = self.catalog.read(Placements).map_err(|e| e.to_string())?;
+        let mut versions: HashMap<FileId, Vec<fridrive_catalog::Version>> = HashMap::new();
+        let mut lost = Vec::new();
+        for record in self.catalog.read(Stores).map_err(|e| e.to_string())? {
+            if !matches!(record.kind, StoreKind::LocalDisk { device, .. } if device == self.device)
+            {
+                continue;
+            }
+            let copies: Vec<&Placement> = placements
+                .iter()
+                .filter(|p| p.stores.contains(&record.store))
+                .collect();
+            if copies.is_empty() {
+                continue;
+            }
+            // Not reachable, such as a disk not connected: not checked.
+            let Ok(held) = self.store(record.store)?.list() else {
+                continue;
+            };
+            let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
+            for copy in copies {
+                let of_file = match versions.entry(copy.file) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(
+                        self.catalog
+                            .read(Versions(copy.file))
+                            .map_err(|e| e.to_string())?,
+                    ),
+                };
+                // A Version this Vault does not hold cannot be checked, nor
+                // copied again, from this Device.
+                let Ok(version) = vault_version(of_file, copy.version) else {
+                    continue;
+                };
+                let vault = lock(&self.vault);
+                let Ok(packs) = vault.packs(&version) else {
+                    continue;
+                };
+                if packs
+                    .iter()
+                    .any(|&n| !held.contains(vault.pack_name(n).as_str()))
+                {
+                    lost.push(Fact::CopyLost {
+                        version: copy.version,
+                        store: record.store,
+                    });
+                }
+            }
+        }
+        Ok(lost)
+    }
+
     /// The Store `id`, as the Catalog last recorded it.
     fn store(&self, id: StoreId) -> Result<LocalDisk, String> {
         let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
@@ -373,6 +491,18 @@ impl Mover {
             StoreKind::Vault { .. } => Err("a Vault is only filled by its own Device".into()),
         }
     }
+}
+
+/// What the Vault needs to find the packs of `version`, one of `versions`.
+fn vault_version(
+    versions: &[fridrive_catalog::Version],
+    version: VersionId,
+) -> Result<fridrive_vault::Version, String> {
+    let recorded = versions
+        .iter()
+        .find(|v| v.version == version)
+        .ok_or("the Catalog has no such Version")?;
+    serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())
 }
 
 /// The next multiple of `every` since the Unix epoch: when the pack being

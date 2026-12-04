@@ -440,4 +440,6 @@ fn pack_names_differ_between_vaults_and_last_across_restarts() {
 
     let vault = Vault::open(a.path(), &LIBRARY_KEY).unwrap();
     assert_eq!(vault.pack(1).unwrap().name(), first);
+    // Known without reading the pack.
+    assert_eq!(vault.pack_name(1), first);
 }
