@@ -1,0 +1,15 @@
+[package]
+name = "fridrive-store"
+description = "FriDrive Stores: places that hold a Library's encrypted packs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fridrive-vault = { path = "../vault" }
+
+[dev-dependencies]
+blake3 = "1.8.9"
+tempfile = "3.27.0"

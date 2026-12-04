@@ -1,0 +1,104 @@
+//! `fri store add` and `fri rules` against a real Agent.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+/// The Agent binary, built by cargo next to `fri`.
+fn agent_exe() -> PathBuf {
+    let fri = PathBuf::from(env!("CARGO_BIN_EXE_fri"));
+    // Build it with the same profile as `fri`, so the test never runs a stale Agent.
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "-q", "-p", "fridrive-agent"]);
+    if fri.parent().and_then(Path::file_name) == Some("release".as_ref()) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    fri.with_file_name("fridrive-agent")
+}
+
+fn fri(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", home)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+struct RunningAgent(Child);
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", home)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    agent
+}
+
+#[test]
+fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (root.join("home"), root.join("external"));
+    std::fs::create_dir(&disk).unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+
+    let shown = text(fri(&home, &["rules"]).stdout);
+    assert!(shown.contains("No Rule set"), "{shown}");
+
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(text(out.stdout).contains("Keeping Copies in"));
+    let out = fri(&home, &["rules", "--copies", "2"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(text(out.stdout).contains("at least 2 Copies"));
+
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(status.contains("Stores:   2"), "{status}");
+    assert!(status.contains("this Device's Vault"), "{status}");
+    assert!(
+        status.contains(&format!("{} (local disk)", disk.display())),
+        "{status}"
+    );
+    assert!(
+        status.contains("Rule:     Every Version keeps at least 2 Copies"),
+        "{status}"
+    );
+    let shown = text(fri(&home, &["rules"]).stdout);
+    assert!(shown.contains("at least 2 Copies"), "{shown}");
+}
+
+#[test]
+fn fri_refuses_a_rule_of_no_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    for bad in ["0", "-1", "two"] {
+        let out = fri(&home, &["rules", "--copies", bad]);
+        assert!(!out.status.success(), "{bad}");
+        assert!(text(out.stderr).contains("at least 1"), "{bad}");
+    }
+}

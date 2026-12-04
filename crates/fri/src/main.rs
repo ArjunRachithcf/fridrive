@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Status, home, shown_time, socket_path,
+    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Rule, Status, StoreEntry, home,
+    shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -17,6 +18,15 @@ commands:
   init           create a new Library on this Device
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state
+  store add [--same-disk] <folder>
+                 keep encrypted Copies in a folder, such as one on an
+                 external drive; --same-disk accepts a folder on the disk
+                 FriDrive's own storage is on, whose Copies are lost with it
+  rules          show the Rule every File follows
+  rules --copies <n>
+                 keep at least n Copies of every Version; only Copies held
+                 encrypted in a Store count, never the original in a
+                 watched folder
   versions <file>
                  list a File's Versions, oldest first
   restore <file> --at <time>
@@ -51,6 +61,16 @@ fn main() {
         Some("init") => runtime.block_on(init()),
         Some("status") => runtime.block_on(status()),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
+        Some("store") if args.len() == 3 && args[1] == "add" => {
+            runtime.block_on(add_store(&args[2], false))
+        }
+        Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
+            runtime.block_on(add_store(&args[3], true))
+        }
+        Some("rules") if args.len() == 1 => runtime.block_on(rules()),
+        Some("rules") if args.len() == 3 && args[1] == "--copies" => {
+            runtime.block_on(set_rule(&args[2]))
+        }
         Some("versions") if args.len() == 2 => runtime.block_on(versions(&args[1])),
         Some("restore") if args.len() == 4 && args[2] == "--at" => {
             runtime.block_on(restore(&args[1], &args[3]))
@@ -107,6 +127,40 @@ async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     agent.add(&folder).await?;
     println!("Watching {}", folder.display());
     Ok(())
+}
+
+async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Resolved here: the Agent runs in another working directory.
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    agent.add_store(&folder, same_disk).await?;
+    println!("Keeping Copies in {}", folder.display());
+    Ok(())
+}
+
+async fn rules() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    println!("{}", render_rule(agent.status().await?.rule));
+    Ok(())
+}
+
+async fn set_rule(copies: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let min_copies: u32 =
+        copies.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+            format!("--copies takes a whole number of at least 1, not {copies:?}")
+        })?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    agent.set_rule(Rule { min_copies }).await?;
+    println!("{}", render_rule(Some(Rule { min_copies })));
+    Ok(())
+}
+
+fn render_rule(rule: Option<Rule>) -> String {
+    match rule {
+        None => "No Rule set (`fri rules --copies <n>` sets one)".into(),
+        Some(Rule { min_copies: 1 }) => "Every Version keeps at least 1 Copy".into(),
+        Some(Rule { min_copies }) => format!("Every Version keeps at least {min_copies} Copies"),
+    }
 }
 
 async fn versions(file: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -227,5 +281,18 @@ fn render(status: &Status) -> String {
     if status.problems.len() > SHOWN {
         out.push_str(&format!("  and {} more\n", status.problems.len() - SHOWN));
     }
+    if status.health == Health::NoLibrary {
+        return out;
+    }
+    out.push_str(&format!("Stores:   {}\n", status.stores.len()));
+    for store in &status.stores {
+        match store {
+            StoreEntry::Vault => out.push_str("  this Device's Vault\n"),
+            StoreEntry::LocalDisk { path } => {
+                out.push_str(&format!("  {} (local disk)\n", path.display()))
+            }
+        }
+    }
+    out.push_str(&format!("Rule:     {}\n", render_rule(status.rule)));
     out
 }

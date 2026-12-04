@@ -1,5 +1,6 @@
 //! The Library on this Device: its keys and its Catalog, kept in the
-//! Agent's home folder.
+//! Agent's home folder. This Device's Vault is one of the Library's Stores,
+//! so the Versions it holds are Copies.
 //!
 //! ```text
 //! <home>/library.sqlite     the Catalog; its presence marks a Library
@@ -18,30 +19,49 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fridrive_catalog::{Catalog, Db, DeviceKey, Fact, Origin, SystemClock};
+use fridrive_catalog::{
+    Catalog, Db, DeviceId, DeviceKey, Fact, Origin, Placements, StoreId, StoreKind, Stores,
+    SystemClock,
+};
+
+use fridrive_vault::Vault;
 
 use crate::folders::Folders;
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
     pub folders: Folders,
+    /// This Device.
+    pub device: DeviceId,
+    /// Tells this Library's Stores from another Library's; derived from
+    /// the Library root key, so it is the same on every Device.
+    pub id: String,
     home: PathBuf,
 }
 
 impl Library {
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
-    pub fn open(home: &Path) -> Result<Option<Library>, String> {
+    pub async fn open(home: &Path) -> Result<Option<Library>, String> {
         if !catalog_path(home).exists() {
             return Ok(None);
         }
-        let device = read_key(&keys_dir(home).join("device.key"))?;
+        let device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
-        let catalog = Arc::new(open_catalog(catalog_path(home), &device)?);
-        let folders = Folders::start(home, catalog.clone(), &library_key)?;
+        let catalog = Arc::new(open_catalog(catalog_path(home), &device_key)?);
+        let device = DeviceKey::from_bytes(&device_key).device();
+        let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
+        let vault_store = vault_store(&catalog, device, vault.id()).await?;
+        let folders = Folders::start(home, catalog.clone(), vault, vault_store)?;
+        let id = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Ok(Some(Library {
             catalog,
             folders,
+            device,
+            id,
             home: home.to_owned(),
         }))
     }
@@ -82,7 +102,9 @@ impl Library {
             let _ = std::fs::remove_file(&aside);
             return Err(e);
         }
-        Library::open(home)?.ok_or_else(|| "the new Library vanished".into())
+        Library::open(home)
+            .await?
+            .ok_or_else(|| "the new Library vanished".into())
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -105,6 +127,46 @@ impl Library {
 }
 
 const PHRASE_SHOWN: &str = "phrase-shown";
+
+/// The Store that is `device`'s Vault, whose id is `vault`.
+///
+/// When the Vault was made again (its folder lost), the Store's Copies are
+/// gone with the old one. When the Vault is not a Store yet, every Version
+/// already recorded was written into it (a Library made before the Vault
+/// was a Store), so each is recorded as a Copy there.
+async fn vault_store(
+    catalog: &Catalog,
+    device: DeviceId,
+    vault: [u8; 16],
+) -> Result<StoreId, String> {
+    let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
+    let known = stores.into_iter().find_map(|s| match s.kind {
+        StoreKind::Vault { device: of, vault } if of == device => Some((s.store, vault)),
+        _ => None,
+    });
+    if let Some((store, held)) = known {
+        if held != vault {
+            catalog
+                .record(Origin::User, vec![Fact::VaultReplaced { store, vault }])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(store);
+    }
+    let kind = StoreKind::Vault { device, vault };
+    let store = StoreId::new();
+    let mut facts = vec![Fact::StoreAdded { store, kind }];
+    let versions = catalog.read(Placements).map_err(|e| e.to_string())?;
+    facts.extend(versions.into_iter().map(|p| Fact::CopyAdded {
+        version: p.version,
+        store,
+    }));
+    catalog
+        .record(Origin::User, facts)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(store)
+}
 
 fn catalog_path(home: &Path) -> PathBuf {
     home.join("library.sqlite")

@@ -343,3 +343,99 @@ fn a_kept_versions_key_writes_the_files_next_version() {
     assert!(grew < 5 * MIB as u64, "stored {grew} new bytes");
     assert_eq!(read(&vault, &v2), second);
 }
+
+#[test]
+fn packs_given_out_are_encrypted_at_most_16_mb_and_a_large_version_is_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = b"a small File's content, which must not be readable in a pack. ".repeat(100);
+    let large = noise(20 * MIB, 3);
+    let write = |vault: &mut Vault, content: &[u8]| {
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, content).unwrap()
+    };
+    let (before, big) = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        (write(&mut vault, &small), write(&mut vault, &large))
+    };
+    // Reopened, so the large Version's last pack stays closed across restarts.
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let after = write(&mut vault, &small);
+    vault.close().unwrap();
+
+    let big_packs = vault.packs(&big).unwrap();
+    assert!(big_packs.len() >= 2);
+    let mut all = big_packs.clone();
+    for version in [&before, &after] {
+        let packs = vault.packs(version).unwrap();
+        assert!(!packs.is_empty());
+        assert!(
+            packs.iter().all(|n| !big_packs.contains(n)),
+            "a large Version shares a pack"
+        );
+        all.extend(packs);
+    }
+    for n in all {
+        let pack = vault.pack(n).unwrap();
+        let bytes = pack.bytes();
+        assert!(!bytes.is_empty() && bytes.len() as u64 <= fridrive_vault::PACK_LIMIT);
+        assert!(
+            !bytes.windows(40).any(|w| w == &small[..40]),
+            "plaintext in a pack"
+        );
+        assert!(
+            !bytes.windows(64).any(|w| w == &large[MIB..MIB + 64]),
+            "plaintext in a pack"
+        );
+    }
+}
+
+#[test]
+fn the_pack_being_filled_is_given_out_only_once_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let first = vault.write(&key, noise(100_000, 1).as_slice()).unwrap();
+    let [n] = vault.packs(&first).unwrap()[..] else {
+        panic!("a small Version fits in one pack")
+    };
+    let err = vault.pack(n).unwrap_err().to_string();
+    assert!(err.contains("still being filled"), "{err}");
+
+    vault.close().unwrap();
+    let pack = vault.pack(n).unwrap();
+    let other = vault.new_file_key().unwrap();
+    let second = vault.write(&other, noise(100_000, 2).as_slice()).unwrap();
+    assert!(
+        !vault.packs(&second).unwrap().contains(&n),
+        "joined a closed pack"
+    );
+    assert_eq!(vault.pack(n).unwrap(), pack, "a closed pack never changes");
+    assert_eq!(pack.hash(), *blake3::hash(pack.bytes()).as_bytes());
+
+    // Still closed after a restart.
+    drop(vault);
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    vault.close().unwrap();
+    let third = vault.write(&other, noise(50_000, 3).as_slice()).unwrap();
+    assert!(!vault.packs(&third).unwrap().contains(&n));
+    assert_eq!(vault.pack(n).unwrap(), pack);
+}
+
+#[test]
+fn pack_names_differ_between_vaults_and_last_across_restarts() {
+    let name = |dir: &Path| {
+        let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        let version = vault.write(&key, b"same".as_slice()).unwrap();
+        vault.close().unwrap();
+        let n = vault.packs(&version).unwrap()[0];
+        vault.pack(n).unwrap().name().to_owned()
+    };
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let first = name(a.path());
+    assert!(first.ends_with("-00000001"), "{first}");
+    assert_ne!(first, name(b.path()), "two Vaults, two Devices");
+
+    let vault = Vault::open(a.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.pack(1).unwrap().name(), first);
+}

@@ -1,0 +1,367 @@
+//! Stores and the Rule, through a real Agent and its socket.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_catalog::{
+    Catalog, Db, DeviceKey, LibraryRule, Placements, StoreKind, Stores, SystemClock,
+};
+use fridrive_protocol::{Client, ClientError, RpcError, Rule, StoreEntry, socket_path};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+/// A home for the Agent, a folder to watch and a folder for a Store, side
+/// by side, with symbolic links resolved.
+fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (real.join("home"), real.join("watched"), real.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    (root, home, watched, disk)
+}
+
+async fn started_with_library(home: &Path) -> RunningAgent {
+    let agent = start(home).await;
+    agent.client().await.init().await.unwrap();
+    agent
+}
+
+fn invalid(result: Result<(), ClientError>) -> String {
+    match result {
+        Err(ClientError::Rpc(RpcError {
+            code: RpcError::INVALID_PARAMS,
+            message,
+        })) => message,
+        other => panic!("expected INVALID_PARAMS, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_local_disk_store_and_a_rule_show_in_status() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.stores, vec![StoreEntry::Vault]);
+    assert_eq!(status.rule, None);
+
+    client.add_store(&disk, true).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+
+    let status = client.status().await.unwrap();
+    assert_eq!(
+        status.stores,
+        vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: disk }]
+    );
+    assert_eq!(status.rule, Some(Rule { min_copies: 2 }));
+
+    // Kept across a restart.
+    drop(client);
+    drop(agent);
+    let agent = start(&home).await;
+    let status = agent.client().await.status().await.unwrap();
+    assert_eq!(status.stores.len(), 2);
+    assert_eq!(status.rule, Some(Rule { min_copies: 2 }));
+}
+
+#[tokio::test]
+async fn a_store_never_overlaps_a_watched_folder_or_fridrives_own_storage() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let photos = watched.join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    client.add(&photos).await.unwrap();
+
+    let inside = photos.join("backup");
+    std::fs::create_dir(&inside).unwrap();
+    let why = invalid(client.add_store(&inside, true).await);
+    assert!(why.contains("watched folder"), "{why}");
+    let why = invalid(client.add_store(&watched, true).await);
+    assert!(why.contains("watched folder"), "{why}");
+    let why = invalid(client.add_store(&home.join("vault"), true).await);
+    assert!(why.contains("own storage"), "{why}");
+
+    // Nor is a folder holding a Store watched.
+    client.add_store(&disk, true).await.unwrap();
+    let why = invalid(client.add(&disk).await);
+    assert!(why.contains("Store"), "{why}");
+    let why = invalid(client.add(&disk.join("..")).await);
+    assert!(why.contains("Store"), "{why}");
+    assert_eq!(client.status().await.unwrap().stores.len(), 2);
+}
+
+/// The tests' folders all sit on one disk, as a folder beside FriDrive's
+/// own storage would.
+#[tokio::test]
+async fn a_store_on_the_vaults_disk_is_added_only_when_asked() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+
+    let why = invalid(client.add_store(&disk, false).await);
+    assert!(why.contains("same disk"), "{why}");
+    assert_eq!(
+        client.status().await.unwrap().stores,
+        vec![StoreEntry::Vault]
+    );
+    assert_eq!(
+        std::fs::read_dir(&disk).unwrap().count(),
+        0,
+        "nothing written"
+    );
+
+    client.add_store(&disk, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 2);
+    // The marker that tells this Store from an empty mountpoint.
+    assert!(disk.join("fridrive-store").is_file());
+}
+
+#[tokio::test]
+async fn a_folder_already_another_store_is_refused() {
+    let (_root, home, _, disk) = dirs();
+    std::fs::write(disk.join("fridrive-store"), b"another Library's Store").unwrap();
+    let agent = started_with_library(&home).await;
+    let why = invalid(agent.client().await.add_store(&disk, true).await);
+    assert!(why.contains("another Store"), "{why}");
+}
+
+#[tokio::test]
+async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+
+    let why = invalid(client.add_store(&disk.join("unplugged"), true).await);
+    assert!(why.contains("unplugged"), "{why}");
+    let why = invalid(client.add_store(Path::new("relative"), true).await);
+    assert!(why.contains("absolute"), "{why}");
+    let why = invalid(client.set_rule(Rule { min_copies: 0 }).await);
+    assert!(why.contains("at least 1"), "{why}");
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.stores, vec![StoreEntry::Vault]);
+    assert_eq!(status.rule, None);
+}
+
+#[tokio::test]
+async fn stores_and_rules_need_a_library() {
+    let (_root, home, _, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    for result in [
+        client.add_store(&disk, true).await,
+        client.set_rule(Rule { min_copies: 2 }).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(ClientError::Rpc(RpcError {
+                code: RpcError::NO_LIBRARY,
+                ..
+            }))
+        ));
+    }
+}
+
+/// A watched File's Versions are Copies in this Device's Vault, and only
+/// there: its original in the watched folder does not count (ADR 0001).
+#[tokio::test]
+async fn a_watched_files_versions_count_once_in_the_vault() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&watched).await.unwrap();
+    assert_eq!(client.status().await.unwrap().versions, 1);
+    drop(client);
+    drop(agent);
+
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let stores = catalog.read(Stores).unwrap();
+    let vault = stores
+        .iter()
+        .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let placements = catalog.read(Placements).unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].stores, vec![vault]);
+    let rule = catalog.read(LibraryRule).unwrap().unwrap();
+    assert_eq!(rule.missing(&placements[0]), 1, "one more Copy is needed");
+}
+
+/// The Library id the Agent writes into Store markers.
+fn library_id(home: &Path) -> String {
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    blake3::derive_key("fridrive 2026 library id", &key)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// As if the Agent stopped after writing the marker but before recording
+/// the Store: adding the folder again takes up that marker.
+#[tokio::test]
+async fn a_marker_this_library_left_unrecorded_is_taken_up() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let left = format!("{} 0f8fad5b-d9cb-469f-a165-70867728950e", library_id(&home));
+    std::fs::write(disk.join("fridrive-store"), &left).unwrap();
+
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(disk.join("fridrive-store")).unwrap(),
+        left
+    );
+}
+
+/// A Library made before the Vault was a Store gets its Versions recorded
+/// as Copies there when the Vault Store is first recorded.
+#[tokio::test]
+async fn versions_from_before_the_vault_was_a_store_are_copies_there() {
+    let (_root, home, watched, _) = dirs();
+    let agent = started_with_library(&home).await;
+    std::fs::write(watched.join("old.txt"), b"kept").unwrap();
+    agent.client().await.add(&watched).await.unwrap();
+    drop(agent);
+
+    let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
+    db.execute_batch("DELETE FROM copies; DELETE FROM stores;")
+        .unwrap();
+    drop(db);
+    let agent = start(&home).await;
+    agent.client().await.status().await.unwrap();
+    drop(agent);
+
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let vault = catalog.read(Stores).unwrap()[0].store;
+    let placements = catalog.read(Placements).unwrap();
+    assert_eq!(placements.len(), 1);
+    assert_eq!(placements[0].stores, vec![vault]);
+}
+
+fn open_catalog(home: &Path) -> Catalog {
+    Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_drive_mounted_somewhere_else_is_the_same_store() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let (label, label1) = (disk.join("BACKUP"), disk.join("BACKUP1"));
+    std::fs::create_dir(&label).unwrap();
+    client.add_store(&label, true).await.unwrap();
+
+    std::fs::rename(&label, &label1).unwrap();
+    client.add_store(&label1, true).await.unwrap();
+    assert_eq!(
+        client.status().await.unwrap().stores,
+        vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: label1 }]
+    );
+}
+
+#[tokio::test]
+async fn stores_never_overlap_and_two_on_one_disk_need_asking() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let (a, b) = (disk.join("a"), disk.join("b"));
+    std::fs::create_dir_all(a.join("inner")).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    client.add_store(&a, true).await.unwrap();
+
+    for overlapping in [a.join("inner"), disk.clone()] {
+        let why = invalid(client.add_store(&overlapping, true).await);
+        assert!(why.contains("overlaps the Store"), "{why}");
+    }
+    let why = invalid(client.add_store(&b, false).await);
+    assert!(why.contains("another Store"), "{why}");
+    client.add_store(&b, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 3);
+}
+
+#[tokio::test]
+async fn a_vault_made_again_holds_none_of_the_old_copies() {
+    let (_root, home, watched, _) = dirs();
+    let agent = started_with_library(&home).await;
+    std::fs::write(watched.join("a.txt"), b"kept").unwrap();
+    agent.client().await.add(&watched).await.unwrap();
+    drop(agent);
+    assert_eq!(
+        open_catalog(&home).read(Placements).unwrap()[0]
+            .stores
+            .len(),
+        1
+    );
+
+    std::fs::remove_dir_all(home.join("vault")).unwrap();
+    let agent = start(&home).await;
+    agent.client().await.status().await.unwrap();
+    drop(agent);
+    let catalog = open_catalog(&home);
+    assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
+    assert_eq!(catalog.read(Stores).unwrap().len(), 1);
+}
