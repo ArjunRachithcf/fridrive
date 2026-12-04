@@ -249,7 +249,7 @@ pub struct Status {
 }
 
 /// The most Files `status` lists in `Status::short`.
-pub const SHORT_LISTED: usize = 20;
+pub const SHORT_LISTED: usize = 5;
 
 /// A File below the Rule's minimum, as `status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

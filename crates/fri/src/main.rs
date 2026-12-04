@@ -304,7 +304,7 @@ fn render(status: &Status) -> String {
         1 => out.push_str(" (short for 1 File)\n"),
         n => out.push_str(&format!(" (short for {n} Files)\n")),
     }
-    for file in status.short.iter().take(SHOWN) {
+    for file in &status.short {
         out.push_str(&format!(
             "  {}: {} of {} Copies\n",
             file.path.display(),
@@ -312,7 +312,7 @@ fn render(status: &Status) -> String {
             rule.min_copies
         ));
     }
-    let listed = status.short.len().min(SHOWN) as u64;
+    let listed = status.short.len() as u64;
     if status.files_short > listed {
         out.push_str(&format!("  and {} more\n", status.files_short - listed));
     }

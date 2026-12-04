@@ -24,8 +24,16 @@
 //! that lacks one of its packs as lost. The Version is then short, so the
 //! Planner sends it back to a Store, which puts the missing packs again. A
 //! Store it cannot reach is not checked: an unplugged disk has lost
-//! nothing. Only names are compared, so a pack damaged in place is not
-//! found this way.
+//! nothing. Each Version's pack names are found in the Vault once and
+//! kept, so a check costs one listing per Store and no Vault lookups for
+//! Versions already checked.
+//!
+//! Only names are compared, so a pack damaged in place (truncated by a
+//! power cut, say) is not found: its Copy keeps counting, and a later
+//! Version needing that pack meets `Differs` and goes to another Store.
+//! Finding it needs reading or hashing what each Store holds, and
+//! repairing it needs telling a damaged pack from a foreign file under its
+//! name; both are left for a ticket of their own.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -40,14 +48,13 @@
 //! Unix epoch after a move first needs it, on a schedule no save moves, so
 //! when a pack closes says nothing about when a File in it was saved.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileId, LibraryRule, Origin, Placement, Placements, StoreId,
-    StoreKind, Stores, VersionId, Versions,
+    Catalog, DeviceId, Fact, LibraryRule, Origin, Placement, Placements, StoreId, StoreKind,
+    Stores, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
 use fridrive_store::{LocalDisk, PackName, Store};
@@ -88,6 +95,7 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
             pack_wait,
             check_every,
             checked: None,
+            names_of: HashMap::new(),
             waiting: None,
             put: HashMap::new(),
             carried: HashMap::new(),
@@ -102,44 +110,26 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
         loop {
-            let (unreachable, refused) = mover.left_out();
-            let again = match snapshot(&catalog, device, unreachable, refused) {
-                Ok(snapshot) => {
-                    let moves = plan(&snapshot);
-                    let ran = tokio::task::spawn_blocking(move || {
-                        if mover.check_due().is_zero() {
-                            // A Copy found lost wakes the Planner again.
-                            mover.check();
-                        }
-                        let again = mover.run(&moves);
-                        (mover, again)
-                    })
-                    .await;
-                    match ran {
-                        Ok((back, again)) => {
-                            mover = back;
-                            again
-                        }
-                        // A bug, not the Store: start over after a wait.
-                        // Catalog writes are not waited for, so a bug that
-                        // repeats does not run at the rate of writes.
-                        Err(e) => {
-                            eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
-                            mover = fresh();
-                            tokio::time::sleep(RETRY).await;
-                            continue;
-                        }
-                    }
+            let ran = tokio::task::spawn_blocking(move || {
+                let again = mover.round();
+                (mover, again)
+            })
+            .await;
+            let again = match ran {
+                Ok((back, again)) => {
+                    mover = back;
+                    again
                 }
+                // A bug, not the Store: start over after a wait. Catalog
+                // writes are not waited for, so a bug that repeats does not
+                // run at the rate of writes.
                 Err(e) => {
-                    eprintln!("fridrive-agent: cannot plan: {e}");
-                    Some(RETRY)
+                    eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
+                    mover = fresh();
+                    tokio::time::sleep(RETRY).await;
+                    continue;
                 }
             };
-            let again = [again, mover.back_in_reach(), Some(mover.check_due())]
-                .into_iter()
-                .flatten()
-                .min();
             let wait = async {
                 match again {
                     Some(after) => tokio::time::sleep(after).await,
@@ -185,6 +175,10 @@ struct Mover {
     check_every: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
+    /// The names of the packs each Version needs, as the Vault found them
+    /// for a check. They never change: a Version's chunks stay in the packs
+    /// they were written to, and a Vault made again comes with a new Mover.
+    names_of: HashMap<VersionId, Vec<String>>,
     /// The pack being filled that a move is waiting for, and when it
     /// closes. Kept until that pack closes, so no run puts its close off.
     /// An `Instant`, so a wall clock set back does not hold it open.
@@ -227,6 +221,26 @@ enum Failed {
 }
 
 impl Mover {
+    /// Checks the Stores when due, then plans and carries out one batch of
+    /// moves. Returns when to plan again, if before the next change.
+    fn round(&mut self) -> Option<Duration> {
+        if self.check_due().is_zero() {
+            self.check();
+        }
+        let (unreachable, refused) = self.left_out();
+        let again = match snapshot(&self.catalog, self.device, unreachable, refused) {
+            Ok(snapshot) => self.run(&plan(&snapshot)),
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot plan: {e}");
+                Some(RETRY)
+            }
+        };
+        [again, self.back_in_reach(), Some(self.check_due())]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     /// Carries out `moves`, for at most about `BATCH`, and records each
     /// finished Copy. Returns when to plan again, if before the next change.
     fn run(&mut self, moves: &[Move]) -> Option<Duration> {
@@ -424,9 +438,8 @@ impl Mover {
     }
 
     /// The Copies in this Device's reachable Stores that lack a pack.
-    fn lost(&self) -> Result<Vec<Fact>, String> {
+    fn lost(&mut self) -> Result<Vec<Fact>, String> {
         let placements = self.catalog.read(Placements).map_err(|e| e.to_string())?;
-        let mut versions: HashMap<FileId, Vec<fridrive_catalog::Version>> = HashMap::new();
         let mut lost = Vec::new();
         for record in self.catalog.read(Stores).map_err(|e| e.to_string())? {
             if !matches!(record.kind, StoreKind::LocalDisk { device, .. } if device == self.device)
@@ -441,32 +454,20 @@ impl Mover {
                 continue;
             }
             // Not reachable, such as a disk not connected: not checked.
-            let Ok(held) = self.store(record.store)?.list() else {
+            let Ok(held) = self
+                .store(record.store)
+                .and_then(|s| s.list().map_err(|e| e.to_string()))
+            else {
                 continue;
             };
             let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
             for copy in copies {
-                let of_file = match versions.entry(copy.file) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => e.insert(
-                        self.catalog
-                            .read(Versions(copy.file))
-                            .map_err(|e| e.to_string())?,
-                    ),
-                };
                 // A Version this Vault does not hold cannot be checked, nor
                 // copied again, from this Device.
-                let Ok(version) = vault_version(of_file, copy.version) else {
+                let Some(names) = self.pack_names(copy) else {
                     continue;
                 };
-                let vault = lock(&self.vault);
-                let Ok(packs) = vault.packs(&version) else {
-                    continue;
-                };
-                if packs
-                    .iter()
-                    .any(|&n| !held.contains(vault.pack_name(n).as_str()))
-                {
+                if names.iter().any(|name| !held.contains(name.as_str())) {
                     lost.push(Fact::CopyLost {
                         version: copy.version,
                         store: record.store,
@@ -475,6 +476,21 @@ impl Mover {
             }
         }
         Ok(lost)
+    }
+
+    /// The names of the packs `copy`'s Version needs, found in the Vault
+    /// once per Version; `None` when the Vault cannot tell.
+    fn pack_names(&mut self, copy: &Placement) -> Option<&[String]> {
+        if !self.names_of.contains_key(&copy.version) {
+            let versions = self.catalog.read(Versions(copy.file)).ok()?;
+            let version = vault_version(&versions, copy.version).ok()?;
+            let vault = lock(&self.vault);
+            let names = (vault.packs(&version).ok()?.into_iter())
+                .map(|n| vault.pack_name(n))
+                .collect();
+            self.names_of.insert(copy.version, names);
+        }
+        self.names_of.get(&copy.version).map(Vec::as_slice)
     }
 
     /// The Store `id`, as the Catalog last recorded it.

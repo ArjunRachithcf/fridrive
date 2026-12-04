@@ -436,13 +436,13 @@ async fn a_lost_copy_no_longer_counts() {
     let rule = catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(rule.missing(&placement), 1);
 
-    // Lost again, or never recorded, changes nothing.
+    // Lost again changes nothing; an unknown Version is an error.
     record(&catalog, vec![lost]).await.unwrap();
-    let never = Fact::CopyLost {
+    let unknown = Fact::CopyLost {
         version: VersionId::new(),
-        store: StoreId::new(),
+        store: disk_store,
     };
-    record(&catalog, vec![never]).await.unwrap();
+    assert!(record(&catalog, vec![unknown]).await.is_err());
     assert_eq!(
         catalog.read(Placements).unwrap()[0].stores,
         vec![vault_store]
