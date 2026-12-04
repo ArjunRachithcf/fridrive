@@ -1,7 +1,7 @@
 //! The Vault: this Device's encrypted store of Version contents.
 //!
 //! `write` cuts a File's bytes into content-defined chunks (about 1 MiB on
-//! average), encrypts each with XChaCha20-Poly1305 under the File's own key,
+//! average, at most 4 MiB), encrypts each with XChaCha20-Poly1305 under the File's own key,
 //! and appends the new ones to packs of at most 16 MB (ADR 0005): a
 //! Version's new chunks go whole into the current pack when they fit there,
 //! and otherwise into fresh packs of their own. `read` streams the bytes

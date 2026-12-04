@@ -83,7 +83,10 @@ fn unchanged_chunks_are_stored_once_across_versions() {
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
     let key = vault.new_file_key().unwrap();
-    let first = noise(6 * MIB, 3);
+    // Large next to the 4 MiB most a chunk holds, so a bound of two chunks
+    // proves most of the file was not stored again, wherever the File's
+    // seeded chunking happens to cut.
+    let first = noise(12 * MIB, 3);
     let v1 = vault.write(&key, first.as_slice()).unwrap();
     let after_first = stored_bytes(dir.path());
     assert!(after_first >= first.len() as u64);
@@ -97,14 +100,14 @@ fn unchanged_chunks_are_stored_once_across_versions() {
     assert_eq!(read(&vault, &again), first);
 
     let mut second = first.clone();
-    second[3 * MIB..3 * MIB + 100].copy_from_slice(&[0xAA; 100]);
+    second[6 * MIB..6 * MIB + 100].copy_from_slice(&[0xAA; 100]);
     let v2 = vault.write(&key, second.as_slice()).unwrap();
     let grew = stored_bytes(dir.path()) - after_first;
     assert!(grew > 0);
-    assert!(
-        grew < first.len() as u64 / 2,
-        "a 100-byte edit stored {grew} new bytes"
-    );
+    // The edited chunk, and at most one neighbour whose cut moved, each at
+    // most 4 MiB plus nonce and tag; the slack is for the index's own pages.
+    let bound = 2 * (4 * MIB as u64 + 40) + 64 * 1024;
+    assert!(grew <= bound, "a 100-byte edit stored {grew} new bytes");
 
     assert_eq!(read(&vault, &v1), first);
     assert_eq!(read(&vault, &v2), second);
