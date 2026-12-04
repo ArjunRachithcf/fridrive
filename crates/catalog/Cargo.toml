@@ -1,0 +1,16 @@
+[package]
+name = "fridrive-catalog"
+description = "The FriDrive Catalog: every record about a Library, and how it syncs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "macros"] }

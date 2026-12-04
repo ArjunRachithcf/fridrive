@@ -63,6 +63,16 @@ pub fn socket_path(home: &Path) -> PathBuf {
 pub mod method {
     pub const HELLO: &str = "hello";
     pub const STATUS: &str = "status";
+    pub const INIT: &str = "init";
+    pub const CONFIRM_PHRASE: &str = "confirm_phrase";
+}
+
+/// Result of the `init` call: the Recovery phrase. `init` keeps returning it
+/// until the client calls `confirm_phrase` after showing it; from then on
+/// `init` refuses with `LIBRARY_EXISTS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Init {
+    pub recovery_phrase: Vec<String>,
 }
 
 /// Result of the `hello` call, made once per connection.
@@ -137,6 +147,9 @@ impl RpcError {
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INTERNAL: i64 = -32603;
+    /// `init` on a Device that already has a Library.
+    pub const LIBRARY_EXISTS: i64 = -32001;
 }
 
 #[derive(Debug)]
@@ -252,6 +265,16 @@ impl Client {
 
     pub async fn status(&mut self) -> Result<Status, ClientError> {
         self.call(method::STATUS, Value::Null).await
+    }
+
+    pub async fn init(&mut self) -> Result<Init, ClientError> {
+        self.call(method::INIT, Value::Null).await
+    }
+
+    pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {
+        self.call::<Value>(method::CONFIRM_PHRASE, Value::Null)
+            .await
+            .map(drop)
     }
 }
 

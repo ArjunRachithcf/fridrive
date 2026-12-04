@@ -142,3 +142,90 @@ async fn an_overlong_request_is_refused() {
     let replies = raw(&agent.socket, &huge, 1).await;
     assert_eq!(replies[0]["error"]["code"], RpcError::INVALID_REQUEST);
 }
+
+#[tokio::test]
+async fn init_creates_a_library_with_a_24_word_phrase() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+
+    let init = client.init().await.unwrap();
+    assert_eq!(init.recovery_phrase.len(), 24);
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.health, Health::Ok);
+    assert_eq!((status.devices, status.files), (1, 0));
+}
+
+#[tokio::test]
+async fn the_phrase_is_given_again_until_confirmed() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let first = client.init().await.unwrap();
+    let key = std::fs::read(home.path().join("keys/library.key")).unwrap();
+
+    // The client died before showing it: the same Library, the same phrase.
+    let again = client.init().await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(
+        std::fs::read(home.path().join("keys/library.key")).unwrap(),
+        key
+    );
+
+    client.confirm_phrase().await.unwrap();
+    let err = client.init().await.unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Rpc(RpcError {
+            code: RpcError::LIBRARY_EXISTS,
+            ..
+        })
+    ));
+    assert_eq!(
+        std::fs::read(home.path().join("keys/library.key")).unwrap(),
+        key
+    );
+}
+
+#[tokio::test]
+async fn the_library_is_there_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let phrase = {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        client.init().await.unwrap()
+    };
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert_eq!(client.status().await.unwrap().health, Health::Ok);
+    // Not confirmed before the restart, so it is still given out.
+    assert_eq!(client.init().await.unwrap(), phrase);
+    client.confirm_phrase().await.unwrap();
+    drop(agent);
+
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert!(client.init().await.is_err());
+}
+
+#[tokio::test]
+async fn keys_are_readable_only_by_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    Client::connect(&agent.socket)
+        .await
+        .unwrap()
+        .init()
+        .await
+        .unwrap();
+    for file in ["keys/library.key", "keys/device.key"] {
+        let mode = std::fs::metadata(home.path().join(file))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{file}");
+    }
+    assert!(!home.path().join("library.sqlite.new").exists());
+}

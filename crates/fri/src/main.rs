@@ -1,11 +1,14 @@
 //! `fri`, the FriDrive command line. A thin client: it only talks to the
 //! Agent over the local socket and never opens the database or keys (ADR 0002).
 
+use std::io::Write;
+
 use fridrive_protocol::{Client, Health, PROTOCOL_VERSION, Status, home, socket_path};
 
 const USAGE: &str = "usage: fri <command>
 
 commands:
+  init       create a new Library on this Device
   status     show the Library's state";
 
 fn main() {
@@ -22,6 +25,7 @@ fn main() {
             );
             Ok(())
         }
+        Some("init") => runtime.block_on(init()),
         Some("status") => runtime.block_on(status()),
         _ => {
             eprintln!("{USAGE}");
@@ -32,6 +36,40 @@ fn main() {
         eprintln!("fri: {e}");
         std::process::exit(1);
     }
+}
+
+async fn init() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let init = agent.init().await?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(render_phrase(&init.recovery_phrase).as_bytes())?;
+    out.flush()?;
+    // Only now that the phrase is on screen may the Agent stop giving it out.
+    agent.confirm_phrase().await?;
+    Ok(())
+}
+
+fn render_phrase(words: &[String]) -> String {
+    let mut out = String::from(
+        "Created a new Library on this Device.\n\n\
+         Your Recovery phrase (shown only this once):\n\n",
+    );
+    for (row, chunk) in words.chunks(6).enumerate() {
+        let line: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{:>2}. {w:<9}", row * 6 + i + 1))
+            .collect();
+        out.push_str("  ");
+        out.push_str(line.join(" ").trim_end());
+        out.push('\n');
+    }
+    out.push_str(
+        "\nWrite it down and keep it somewhere safe, away from your Devices.\n\
+         If you lose this phrase and every Device, your data cannot be recovered.\n\
+         Nobody, including FriDrive, can get it back for you.\n",
+    );
+    out
 }
 
 async fn status() -> Result<(), Box<dyn std::error::Error>> {

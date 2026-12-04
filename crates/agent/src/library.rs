@@ -1,0 +1,142 @@
+//! The Library on this Device: its keys and its Catalog, kept in the
+//! Agent's home folder.
+//!
+//! ```text
+//! <home>/library.sqlite     the Catalog; its presence marks a Library
+//! <home>/keys/device.key    this Device's signing key (32 bytes, 0600)
+//! <home>/keys/library.key   the Library root key (32 bytes, 0600)
+//! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
+//! ```
+//!
+//! The keys sit in files readable only by the user for now; moving them to
+//! the system keychain is a later ticket.
+
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fridrive_catalog::{Catalog, Db, DeviceKey, Fact, Origin, SystemClock};
+
+pub struct Library {
+    pub catalog: Catalog,
+    home: PathBuf,
+}
+
+impl Library {
+    /// Opens the Library in `home`, if this Device has one.
+    pub fn open(home: &Path) -> Result<Option<Library>, String> {
+        if !catalog_path(home).exists() {
+            return Ok(None);
+        }
+        let device = read_key(&keys_dir(home).join("device.key"))?;
+        let catalog = open_catalog(catalog_path(home), &device)?;
+        Ok(Some(Library {
+            catalog,
+            home: home.to_owned(),
+        }))
+    }
+
+    /// Creates a new Library in `home`. Either every part of it is in place
+    /// afterwards, or none is: the Catalog is built aside and renamed into
+    /// place only once it holds this Device.
+    pub async fn create(home: &Path) -> Result<Library, String> {
+        assert!(!catalog_path(home).exists(), "checked by the caller");
+        let library_key = random_key()?;
+        let device = random_key()?;
+
+        let keys = keys_dir(home);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&keys)
+            .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
+        let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
+        write_key(&keys.join("library.key"), &library_key)?;
+        write_key(&keys.join("device.key"), &device)?;
+
+        let aside = home.join("library.sqlite.new");
+        let _ = std::fs::remove_file(&aside);
+        let built = async {
+            let catalog = open_catalog(aside.clone(), &device)?;
+            let me = DeviceKey::from_bytes(&device).device();
+            catalog
+                .record(Origin::User, vec![Fact::DeviceApproved { device: me }])
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(catalog); // closes SQLite cleanly before the rename
+            std::fs::rename(&aside, catalog_path(home))
+                .map_err(|e| format!("cannot finish creating the Library: {e}"))
+        }
+        .await;
+        if let Err(e) = built {
+            let _ = std::fs::remove_file(&aside);
+            return Err(e);
+        }
+        Library::open(home)?.ok_or_else(|| "the new Library vanished".into())
+    }
+
+    /// The Recovery phrase, while the user has not yet confirmed seeing it.
+    /// Once confirmed, it is never given out again.
+    pub fn unseen_phrase(&self) -> Result<Option<Vec<String>>, String> {
+        let keys = keys_dir(&self.home);
+        if keys.join(PHRASE_SHOWN).exists() {
+            return Ok(None);
+        }
+        let key = read_key(&keys.join("library.key"))?;
+        let phrase = bip39::Mnemonic::from_entropy(&key).map_err(|e| e.to_string())?;
+        Ok(Some(phrase.words().map(str::to_owned).collect()))
+    }
+
+    /// Records that the user has seen the Recovery phrase.
+    pub fn confirm_phrase(&self) -> Result<(), String> {
+        let path = keys_dir(&self.home).join(PHRASE_SHOWN);
+        std::fs::write(&path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+}
+
+const PHRASE_SHOWN: &str = "phrase-shown";
+
+fn catalog_path(home: &Path) -> PathBuf {
+    home.join("library.sqlite")
+}
+
+fn keys_dir(home: &Path) -> PathBuf {
+    home.join("keys")
+}
+
+fn open_catalog(path: PathBuf, device: &[u8; 32]) -> Result<Catalog, String> {
+    Catalog::open(
+        Db::File(path),
+        DeviceKey::from_bytes(device),
+        Arc::new(SystemClock),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn random_key() -> Result<[u8; 32], String> {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|e| format!("no randomness available: {e}"))?;
+    Ok(key)
+}
+
+fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| {
+            f.write_all(key)?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn read_key(path: &Path) -> Result<[u8; 32], String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{} is not a 32-byte key", path.display()))
+}

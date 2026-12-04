@@ -7,33 +7,87 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Health, Hello, Line, PROTOCOL_VERSION, Response, RpcError, Status, home, method, read_line,
-    socket_path,
+    Health, Hello, Init, Line, PROTOCOL_VERSION, Response, RpcError, Status, home, method,
+    read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-struct Agent;
+mod library;
+
+use fridrive_catalog::Summary;
+use library::Library;
+
+struct Agent {
+    home: PathBuf,
+    /// `None` until this Device has a Library. Held across `init` so two
+    /// clients cannot create one at the same time.
+    library: tokio::sync::Mutex<Option<Library>>,
+}
 
 impl Agent {
-    fn handle(&self, method: &str, _params: Value) -> Result<Value, RpcError> {
+    async fn handle(&self, method: &str, _params: Value) -> Result<Value, RpcError> {
         match method {
             method::HELLO => Ok(to_value(Hello {
                 protocol: PROTOCOL_VERSION,
             })),
-            method::STATUS => Ok(to_value(Status {
-                protocol: PROTOCOL_VERSION,
-                devices: 0,
-                files: 0,
-                health: Health::NoLibrary,
-            })),
+            method::STATUS => self.status().await,
+            method::INIT => self.init().await,
+            method::CONFIRM_PHRASE => self.confirm_phrase().await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
             )),
         }
     }
+
+    async fn status(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let Some(library) = library.as_ref() else {
+            return Ok(to_value(Status {
+                protocol: PROTOCOL_VERSION,
+                devices: 0,
+                files: 0,
+                health: Health::NoLibrary,
+            }));
+        };
+        let summary = library.catalog.read(Summary).map_err(internal)?;
+        Ok(to_value(Status {
+            protocol: PROTOCOL_VERSION,
+            devices: summary.devices,
+            files: summary.files,
+            health: Health::Ok,
+        }))
+    }
+
+    async fn init(&self) -> Result<Value, RpcError> {
+        let mut library = self.library.lock().await;
+        if library.is_none() {
+            *library = Some(Library::create(&self.home).await.map_err(internal)?);
+        }
+        let library = library.as_ref().expect("set above");
+        match library.unseen_phrase().map_err(internal)? {
+            Some(recovery_phrase) => Ok(to_value(Init { recovery_phrase })),
+            None => Err(rpc_error(
+                RpcError::LIBRARY_EXISTS,
+                "this Device already has a Library; nothing was changed",
+            )),
+        }
+    }
+
+    async fn confirm_phrase(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library
+            .as_ref()
+            .ok_or_else(|| internal("there is no Library on this Device"))?;
+        library.confirm_phrase().map_err(internal)?;
+        Ok(Value::Null)
+    }
+}
+
+fn internal(why: impl std::fmt::Display) -> RpcError {
+    rpc_error(RpcError::INTERNAL, why.to_string())
 }
 
 fn to_value(value: impl serde::Serialize) -> Value {
@@ -62,11 +116,15 @@ async fn run(home: PathBuf) -> Result<(), String> {
         .create(&home)
         .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let _lock = lock(&home)?;
+    let library = Library::open(&home)?;
     let socket = socket_path(&home);
     let listener = bind(&socket)?;
     eprintln!("fridrive-agent: listening on {}", socket.display());
 
-    let agent = Arc::new(Agent);
+    let agent = Arc::new(Agent {
+        home,
+        library: tokio::sync::Mutex::new(library),
+    });
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("can listen for SIGTERM");
@@ -139,7 +197,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let mut reader = BufReader::new(read);
     loop {
         let (reply, close) = match read_line(&mut reader).await {
-            Ok(Line::Text(line)) => (answer(&agent, &line), false),
+            Ok(Line::Text(line)) => (answer(&agent, &line).await, false),
             Ok(Line::TooLong) => (
                 Some(Response::err(
                     Value::Null,
@@ -163,7 +221,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
 }
 
 /// Answers one JSON-RPC 2.0 message; notifications (no `id`) get no reply.
-fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
+async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
     let message: Value = match serde_json::from_slice(line) {
         Ok(message) => message,
         Err(e) => {
@@ -187,7 +245,7 @@ fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
         ));
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    let result = agent.handle(method, params);
+    let result = agent.handle(method, params).await;
     let id = id?;
     Some(match result {
         Ok(value) => Response::ok(id, value),

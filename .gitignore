@@ -3,3 +3,4 @@
 graft/
 .claude/settings.local.json
 .DS_Store
+.ignore
