@@ -2,15 +2,31 @@
 //! Agent over the local socket and never opens the database or keys (ADR 0002).
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use fridrive_protocol::{Client, Health, PROTOCOL_VERSION, Status, home, socket_path};
+use fridrive_protocol::{
+    Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Status, home, socket_path,
+};
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
 
 const USAGE: &str = "usage: fri <command>
 
 commands:
   init           create a new Library on this Device
   add <folder>   watch a folder and keep a Version of every saved change
-  status         show the Library's state";
+  status         show the Library's state
+  versions <file>
+                 list a File's Versions, oldest first
+  restore <file> --at <time>
+                 bring back the Version the File had at that time; the one
+                 it has now stays in history. A File in the Trash is put
+                 back first.
+
+times are local, as `fri versions` shows them (2026-12-04 14:30:05), or
+shorter (2026-12-04 14:30, 2026-12-04), or RFC 3339 (2026-12-04T13:30:05Z);
+a time covers all of its last unit, so 14:30 means up to 14:30:59.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +45,10 @@ fn main() {
         Some("init") => runtime.block_on(init()),
         Some("status") => runtime.block_on(status()),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
+        Some("versions") if args.len() == 2 => runtime.block_on(versions(&args[1])),
+        Some("restore") if args.len() == 4 && args[2] == "--at" => {
+            runtime.block_on(restore(&args[1], &args[3]))
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -81,6 +101,126 @@ async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     agent.add(&folder).await?;
     println!("Watching {}", folder.display());
     Ok(())
+}
+
+async fn versions(file: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = resolve(file)?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    print!("{}", render_versions(&agent.versions(&path).await?));
+    Ok(())
+}
+
+fn render_versions(file: &FileVersions) -> String {
+    let mut out = file.path.display().to_string();
+    if let Some(ms) = file.trashed_ms {
+        out.push_str(&format!(" (in the Trash since {})", shown_time(ms)));
+    }
+    out.push('\n');
+    for (i, version) in file.versions.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}  {:>12} bytes",
+            shown_time(version.recorded_ms),
+            version.size
+        ));
+        if version.path != file.path {
+            out.push_str(&format!("  as {}", version.path.display()));
+        }
+        if i + 1 == file.versions.len() {
+            out.push_str("  (newest)");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn restore(file: &str, at: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = resolve(file)?;
+    let at_ms = parse_time(at)?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    println!("{}", render_restored(&agent.restore(&path, at_ms).await?));
+    Ok(())
+}
+
+fn render_restored(r: &Restored) -> String {
+    let (path, from) = (r.path.display(), shown_time(r.from_ms));
+    let kept = format!("the Version it had stays in history (`fri versions {path}`)");
+    match (r.put_back, r.already_newest) {
+        (false, true) => format!("{path} already has its Version from {from}; nothing changed"),
+        (true, true) => format!("Put {path} back from the Trash, with its Version from {from}"),
+        (false, false) => format!("Restored {path} to its Version from {from}; {kept}"),
+        (true, false) => {
+            format!("Put {path} back from the Trash and restored its Version from {from}; {kept}")
+        }
+    }
+}
+
+/// An absolute path for `file`, with symbolic links resolved in the part
+/// that exists; the rest may be gone, such as a File in the Trash.
+fn resolve(file: &str) -> Result<PathBuf, String> {
+    let cannot = |why: String| format!("{file}: {why}");
+    let path = std::path::absolute(file).map_err(|e| cannot(e.to_string()))?;
+    let mut existing: &Path = &path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return Ok(missing.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return Err(cannot("cannot resolve this path".into())),
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch for a time given on the command line,
+/// at the end of its last unit, so a time as `fri versions` shows it
+/// includes the Version shown there. See `USAGE`.
+fn parse_time(at: &str) -> Result<u64, String> {
+    let bad = |why: String| format!("cannot read the time {at:?}: {why}");
+    let tz = TimeZone::system();
+    let end_ms = if let Ok(date) = at.parse::<Date>()
+        && !at.contains([' ', 'T', 't'])
+    {
+        let next = date.tomorrow().map_err(|e| bad(e.to_string()))?;
+        next.to_zoned(tz)
+            .map_err(|e| bad(e.to_string()))?
+            .timestamp()
+            .as_millisecond()
+            - 1
+    } else {
+        let start = match at.parse::<Timestamp>() {
+            Ok(exact) => exact,
+            Err(_) => at
+                .parse::<DateTime>()
+                .and_then(|civil| civil.to_zoned(tz))
+                .map_err(|e| bad(format!("give it like 2026-12-04 14:30 ({e})")))?
+                .timestamp(),
+        };
+        let time = at.split_once([' ', 'T', 't']).map_or("", |(_, t)| t);
+        let time = time.split(['Z', 'z', '+', '-']).next().unwrap_or("");
+        let unit = if time.contains(['.', ',']) {
+            1
+        } else if time.matches(':').count() >= 2 {
+            1_000
+        } else {
+            60_000
+        };
+        start.as_millisecond() + unit - 1
+    };
+    u64::try_from(end_ms).map_err(|_| bad("it is before 1970".into()))
+}
+
+fn shown_time(ms: u64) -> String {
+    match Timestamp::from_millisecond(ms as i64) {
+        Ok(t) => t
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => format!("{ms} ms after 1970"),
+    }
 }
 
 async fn status() -> Result<(), Box<dyn std::error::Error>> {

@@ -2,8 +2,9 @@
 //! `docs/design/catalog.md`. Callers write with `record` and read with `read`;
 //! the SQLite schema stays inside this crate.
 //!
-//! This cut holds Devices, Files and their Versions. The signed change log,
-//! Jobs and Undo arrive with the tickets that need them.
+//! This cut holds Devices, Files, their Versions and which Files are in the
+//! Trash. The signed change log, Jobs, Undo and Trash expiry arrive with the
+//! tickets that need them.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -130,6 +131,17 @@ pub enum Fact {
         size: u64,
         modified_ms: u64,
     },
+    /// A File was deleted: it goes to the Trash. It keeps its path and its
+    /// Versions, so it can be put back where it was. Trashing a File already
+    /// in the Trash changes nothing; it keeps the time it was first trashed.
+    FileTrashed {
+        file: FileId,
+    },
+    /// A File in the Trash is back. Putting back a File that is not in the
+    /// Trash changes nothing.
+    FilePutBack {
+        file: FileId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +162,8 @@ mod sealed {
 }
 
 /// How many Devices, Files and Versions the Library has. Every File counts,
-/// including one no longer at any path: it still has its Versions.
+/// including one in the Trash or no longer at any path: it still has its
+/// Versions.
 pub struct Summary;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +191,8 @@ impl sealed::Run for Summary {
     }
 }
 
-/// The File now at this path, if any.
+/// The File now at this path, if any. A File in the Trash keeps its path,
+/// so it is found here too; `Get` tells whether it is in the Trash.
 ///
 /// Every path given to the Catalog must be absolute and must not contain
 /// `..`; any other path is refused. Callers pass the spelling the file
@@ -235,6 +249,42 @@ impl sealed::Run for Versions {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// What the Catalog knows about one File, if it knows it.
+pub struct Get(pub FileId);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRecord {
+    /// Where it is, in canonical form; `None` once another File moved onto
+    /// its path.
+    pub path: Option<PathBuf>,
+    /// When it went to the Trash, by the Catalog's clock, if it is there.
+    pub trashed_ms: Option<u64>,
+}
+
+impl Query for Get {}
+
+impl sealed::Run for Get {
+    type Output = Option<FileRecord>;
+    fn run(&self, db: &Connection) -> Result<Option<FileRecord>> {
+        Ok(db
+            .query_row(
+                "SELECT files.path, trash.trashed_ms FROM files
+                 LEFT JOIN trash ON trash.file = files.id
+                 WHERE files.id = ?1",
+                [self.0.0.as_slice()],
+                |r| {
+                    Ok(FileRecord {
+                        path: r
+                            .get::<_, Option<Vec<u8>>>(0)?
+                            .map(|b| PathBuf::from(OsString::from_vec(b))),
+                        trashed_ms: r.get::<_, Option<i64>>(1)?.map(|ms| ms as u64),
+                    })
+                },
+            )
+            .optional()?)
     }
 }
 
@@ -354,6 +404,10 @@ impl Catalog {
                  size INTEGER NOT NULL,
                  modified_ms INTEGER NOT NULL,
                  recorded_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS trash (
+                 file BLOB PRIMARY KEY REFERENCES files (id),
+                 trashed_ms INTEGER NOT NULL
              );",
         )?;
         Ok(Catalog {
@@ -471,6 +525,17 @@ impl Catalog {
                             )));
                         }
                     }
+                }
+                Fact::FileTrashed { file } => {
+                    known(&tx, *file)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO trash (file, trashed_ms) VALUES (?1, ?2)",
+                        params![file.0.as_slice(), now],
+                    )?;
+                }
+                Fact::FilePutBack { file } => {
+                    known(&tx, *file)?;
+                    tx.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
                 }
             }
         }

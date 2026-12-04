@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, RpcError, Status, home, method,
-    read_line, socket_path,
+    Add, FileVersions, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, Restore, RpcError,
+    Status, VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -17,7 +17,8 @@ use tokio::net::{UnixListener, UnixStream};
 mod folders;
 mod library;
 
-use fridrive_catalog::Summary;
+use folders::{Folders, RestoreError};
+use fridrive_catalog::{FileAt, Get, Summary, Versions};
 use library::Library;
 
 struct Agent {
@@ -37,6 +38,8 @@ impl Agent {
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase().await,
             method::ADD => self.add(params).await,
+            method::VERSIONS => self.versions(params).await,
+            method::RESTORE => self.restore(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -110,17 +113,63 @@ impl Agent {
             )));
         }
         // Not held while the folder is scanned, so other calls are answered.
-        let folders = match self.library.lock().await.as_ref() {
-            Some(library) => library.folders.clone(),
-            None => {
-                return Err(rpc_error(
-                    RpcError::NO_LIBRARY,
-                    "there is no Library on this Device yet; run `fri init` first",
-                ));
-            }
-        };
+        let folders = self.folders().await?;
         folders.add(folder).await.map_err(internal)?;
         Ok(Value::Null)
+    }
+
+    async fn versions(&self, params: Value) -> Result<Value, RpcError> {
+        let VersionsOf { file: path } = parse(params)?;
+        absolute(&path)?;
+        let library = self.library.lock().await;
+        let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
+        let not_found = || {
+            rpc_error(
+                RpcError::NOT_FOUND,
+                format!("FriDrive has no File at {}", path.display()),
+            )
+        };
+        let file = catalog
+            .read(FileAt(path.clone()))
+            .map_err(internal)?
+            .ok_or_else(not_found)?;
+        let record = catalog
+            .read(Get(file))
+            .map_err(internal)?
+            .ok_or_else(not_found)?;
+        let versions = catalog.read(Versions(file)).map_err(internal)?;
+        Ok(to_value(FileVersions {
+            path: record.path.unwrap_or(path),
+            trashed_ms: record.trashed_ms,
+            versions: versions
+                .into_iter()
+                .map(|v| VersionEntry {
+                    recorded_ms: v.recorded_ms,
+                    size: v.size,
+                    path: v.path,
+                })
+                .collect(),
+        }))
+    }
+
+    async fn restore(&self, params: Value) -> Result<Value, RpcError> {
+        let Restore { file, at_ms } = parse(params)?;
+        absolute(&file)?;
+        // Not held while restoring, so other calls are answered.
+        let folders = self.folders().await?;
+        match folders.restore(file, at_ms).await {
+            Ok(restored) => Ok(to_value(restored)),
+            Err(RestoreError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
+            Err(RestoreError::Busy(why)) => Err(rpc_error(RpcError::BUSY, why)),
+            Err(RestoreError::Failed(why)) => Err(internal(why)),
+        }
+    }
+
+    async fn folders(&self) -> Result<Folders, RpcError> {
+        match self.library.lock().await.as_ref() {
+            Some(library) => Ok(library.folders.clone()),
+            None => Err(no_library()),
+        }
     }
 
     async fn confirm_phrase(&self) -> Result<Value, RpcError> {
@@ -131,6 +180,28 @@ impl Agent {
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
     }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|e| rpc_error(RpcError::INVALID_PARAMS, e.to_string()))
+}
+
+fn absolute(path: &Path) -> Result<(), RpcError> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(rpc_error(
+            RpcError::INVALID_PARAMS,
+            format!("{} is not an absolute path", path.display()),
+        ))
+    }
+}
+
+fn no_library() -> RpcError {
+    rpc_error(
+        RpcError::NO_LIBRARY,
+        "there is no Library on this Device yet; run `fri init` first",
+    )
 }
 
 fn internal(why: impl std::fmt::Display) -> RpcError {

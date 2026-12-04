@@ -34,6 +34,17 @@
 //! long download is stored once, not again every few seconds. Watching
 //! resumes when the Agent restarts; the first scan reads nothing that is
 //! unchanged.
+//!
+//! # The Trash and restoring
+//!
+//! A File whose path is gone, and that no look found elsewhere, was deleted:
+//! it goes to the Trash. Anything saved at its path again puts it back. A
+//! watched folder that is gone as a whole is missing, not deleted (it may be
+//! on a disk that was unplugged), so its Files stay out of the Trash.
+//!
+//! `restore` writes an earlier Version back to the File's path. It never
+//! loses anything: what is there is recorded first, and the restored
+//! contents become the newest Version.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -45,7 +56,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Origin, VersionId, Versions};
+use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Get, Origin, VersionId, Versions};
+use fridrive_protocol::Restored;
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -152,6 +164,27 @@ enum Msg {
     /// The watcher lost events; look at every watched folder again.
     Rescan,
     Add(PathBuf, oneshot::Sender<Result<(), String>>),
+    Restore {
+        path: PathBuf,
+        at_ms: u64,
+        reply: oneshot::Sender<Result<Restored, RestoreError>>,
+    },
+}
+
+/// Why a restore did not happen.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// No File at that path, or no Version of it at that time.
+    NotFound(String),
+    /// The File is being written; try again once it stops.
+    Busy(String),
+    Failed(String),
+}
+
+impl From<String> for RestoreError {
+    fn from(why: String) -> Self {
+        RestoreError::Failed(why)
+    }
 }
 
 impl Folders {
@@ -227,6 +260,17 @@ impl Folders {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Msg::Add(folder, reply))
+            .map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
+    }
+
+    /// Brings back the Version the File at `path` (absolute) had at `at_ms`:
+    /// the newest one recorded at or before then. See the module docs.
+    pub async fn restore(&self, path: PathBuf, at_ms: u64) -> Result<Restored, RestoreError> {
+        let stopped = || RestoreError::Failed("the folder watcher has stopped".into());
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Msg::Restore { path, at_ms, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
@@ -463,6 +507,10 @@ impl Source {
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.add(folder));
                 }
+                Ok(Msg::Restore { path, at_ms, reply }) => {
+                    self.look_at_changes(&mut changed);
+                    let _ = reply.send(self.restore(path, at_ms));
+                }
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
                     if !self.missing.is_empty() {
                         self.look_at_folders(self.missing.iter().cloned().collect());
@@ -564,7 +612,10 @@ impl Source {
         // Files deleted unwatched give up their inodes, which new files may
         // reuse; done last, so Files moved unwatched have claimed theirs.
         for folder in present {
-            if let Err(e) = self.forget_inodes_gone_below(&folder) {
+            if let Err(e) = self
+                .trash_gone_below(&folder)
+                .and_then(|()| self.forget_inodes_gone_below(&folder))
+            {
                 eprintln!("fridrive-agent: {e}");
             }
         }
@@ -593,9 +644,13 @@ impl Source {
             self.collect(path, renamed.contains(path), &mut files);
         }
         self.record_all(files);
-        // Done last, so a File moved away has already claimed its inode.
+        // Done last, so a File moved away has already claimed its inode
+        // and is not taken for deleted.
         for path in &gone {
-            if let Err(e) = self.forget_inodes_below(path) {
+            if let Err(e) = self
+                .trash_gone_below(path)
+                .and_then(|()| self.forget_inodes_below(path))
+            {
                 eprintln!("fridrive-agent: {e}");
             }
         }
@@ -820,6 +875,10 @@ impl Source {
             Some(file) => self.seen(file)?,
             None => None,
         };
+        // Seen gone, so maybe in the Trash; saved here again, it is back.
+        if let (Some(file), Some(false)) = (file, seen.as_ref().map(|s| s.present)) {
+            facts.push(Fact::FilePutBack { file });
+        }
         // A rename moves the ctime on but leaves the contents be.
         let unchanged = seen.as_ref().is_some_and(|seen| {
             seen.same_size_and_time(stat)
@@ -1087,5 +1146,167 @@ impl Source {
             )
             .map(drop)
             .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+    }
+
+    /// Files last seen at or below `path` whose path is now gone go to the
+    /// Trash, unless a watched folder at or below `path` is gone as a whole.
+    /// A path that cannot be looked at (in a folder without permission) is
+    /// not taken for gone. Files already in the Trash stay there unchanged.
+    fn trash_gone_below(&self, path: &Path) -> Result<(), String> {
+        if self
+            .folders
+            .iter()
+            .any(|f| f.starts_with(path) && !f.is_dir())
+        {
+            return Ok(());
+        }
+        let exact = path.as_os_str().as_bytes();
+        let mut prefix = exact.to_vec();
+        prefix.push(b'/');
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let mut stmt = self
+            .index
+            .prepare("SELECT file, path FROM seen WHERE path = ?1 OR substr(path, 1, ?2) = ?3")
+            .map_err(fail)?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = stmt
+            .query_map(params![exact, prefix.len() as i64, prefix], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .and_then(|rows| rows.collect())
+            .map_err(fail)?;
+        let mut names = Names::default();
+        let facts = rows
+            .into_iter()
+            .filter(|(_, path)| {
+                let path = Path::new(OsStr::from_bytes(path));
+                match std::fs::symlink_metadata(path) {
+                    // On a case-insensitive volume, another spelling.
+                    Ok(_) => !names.has(path),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                }
+            })
+            .map(|(file, _)| Fact::FileTrashed {
+                file: FileId(file.try_into().unwrap_or([0; 16])),
+            })
+            .collect();
+        self.record(facts)
+    }
+
+    /// See `Folders::restore`.
+    fn restore(&mut self, path: PathBuf, at_ms: u64) -> Result<Restored, RestoreError> {
+        // Whatever is at the path now is recorded first, so it stays in
+        // history. If the path is gone, its File goes to the Trash.
+        self.look_at_changes(&mut BTreeSet::from([path.clone()]));
+        let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
+        let file = self
+            .catalog
+            .read(FileAt(path.clone()))
+            .map_err(catalog)?
+            .ok_or_else(|| {
+                RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
+            })?;
+        let on_disk = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => Some(Stat::of(&meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot look at {}: {e}", path.display()).into()),
+        };
+        if let Some(stat) = on_disk {
+            let recorded = self.seen(file)?.is_some_and(|seen| {
+                seen.present
+                    && seen.path.as_deref() == Some(path.as_path())
+                    && seen.same_size_and_time(stat)
+                    && seen.changed_ns == stat.changed_ns
+            });
+            if !recorded {
+                return Err(RestoreError::Busy(format!(
+                    "{} is being written; try again once it stops",
+                    path.display()
+                )));
+            }
+        }
+        let trashed = self
+            .catalog
+            .read(Get(file))
+            .map_err(catalog)?
+            .is_some_and(|record| record.trashed_ms.is_some());
+
+        let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
+        let Some(chosen) = versions.iter().rev().find(|v| v.recorded_ms <= at_ms) else {
+            return Err(RestoreError::NotFound(format!(
+                "{0} did not exist yet at that time; `fri versions {0}` lists its Versions",
+                path.display()
+            )));
+        };
+        let newest = versions.last().expect("holds the chosen one");
+        let already_newest = chosen.content == newest.content;
+        let restored = Restored {
+            path: path.clone(),
+            from_ms: chosen.recorded_ms,
+            put_back: trashed,
+            already_newest,
+        };
+        // On disk, it was recorded above, so it holds the newest Version.
+        // Gone but not in the Trash, its watched folder is missing: the
+        // restore writes it back.
+        if already_newest && on_disk.is_some() {
+            return Ok(restored);
+        }
+
+        let stat = self.write_back(&path, &chosen.content)?;
+        let mut facts = Vec::new();
+        if trashed {
+            facts.push(Fact::FilePutBack { file });
+        }
+        if !already_newest {
+            // The same contents as the chosen Version, so the same chunks:
+            // nothing new goes into the Vault.
+            facts.push(Fact::VersionAdded {
+                file,
+                version: VersionId::new(),
+                path: path.clone(),
+                content: chosen.content.clone(),
+                size: chosen.size,
+                modified_ms: stat.modified_ms,
+            });
+        }
+        self.record(facts)?;
+        self.remember(file, &path, stat)?;
+        Ok(restored)
+    }
+
+    /// Writes a Version's contents to `path` through a temporary file
+    /// renamed into place, keeping the permissions of the file it replaces.
+    fn write_back(&self, path: &Path, content: &[u8]) -> Result<Stat, String> {
+        let version: fridrive_vault::Version = serde_json::from_slice(content)
+            .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(format!("{} is not a file's path", path.display()));
+        };
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        // Its name is excluded from watching, so it is never recorded.
+        let mut temp_name = OsString::from(".");
+        temp_name.push(name);
+        temp_name.push(".fridrive-restore.tmp");
+        let temp = dir.join(temp_name);
+        let written = (|| {
+            let mut out = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+            self.vault
+                .read(&version, &mut out)
+                .map_err(|e| e.to_string())?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                out.set_permissions(meta.permissions())
+                    .map_err(|e| e.to_string())?;
+            }
+            out.sync_all().map_err(|e| e.to_string())?;
+            std::fs::rename(&temp, path).map_err(|e| e.to_string())?;
+            std::fs::symlink_metadata(path)
+                .map(|m| Stat::of(&m))
+                .map_err(|e| e.to_string())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written.map_err(|e| format!("cannot restore {}: {e}", path.display()))
     }
 }

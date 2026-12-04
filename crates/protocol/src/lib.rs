@@ -66,6 +66,61 @@ pub mod method {
     pub const INIT: &str = "init";
     pub const CONFIRM_PHRASE: &str = "confirm_phrase";
     pub const ADD: &str = "add";
+    pub const VERSIONS: &str = "versions";
+    pub const RESTORE: &str = "restore";
+}
+
+/// Parameters of the `versions` call: the File now (or, if it is in the
+/// Trash, last) at this absolute path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionsOf {
+    pub file: PathBuf,
+}
+
+/// Result of the `versions` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersions {
+    pub path: PathBuf,
+    /// When the File went to the Trash, if it is there; milliseconds since
+    /// the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_ms: Option<u64>,
+    /// Oldest first; the last one is the newest.
+    pub versions: Vec<VersionEntry>,
+}
+
+/// One Version in the `versions` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionEntry {
+    /// When it was recorded, in milliseconds since the Unix epoch. `restore`
+    /// picks Versions by this time.
+    pub recorded_ms: u64,
+    pub size: u64,
+    /// Where the File was when this Version was made.
+    pub path: PathBuf,
+}
+
+/// Parameters of the `restore` call: bring back the Version the File at this
+/// absolute path had at `at_ms` (milliseconds since the Unix epoch), that is
+/// the newest one recorded at or before then. The current contents are kept
+/// as a Version first; the restored contents become the newest Version. A
+/// File in the Trash is put back first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    pub file: PathBuf,
+    pub at_ms: u64,
+}
+
+/// Result of the `restore` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub path: PathBuf,
+    /// When the Version that was brought back was recorded.
+    pub from_ms: u64,
+    /// Whether the File was in the Trash and was put back.
+    pub put_back: bool,
+    /// Whether that Version was already the newest, so no Version was added.
+    pub already_newest: bool,
 }
 
 /// Parameters of the `add` call: the folder to watch, as an absolute path.
@@ -168,6 +223,10 @@ impl RpcError {
     pub const LIBRARY_EXISTS: i64 = -32001;
     /// A call that needs a Library, on a Device without one.
     pub const NO_LIBRARY: i64 = -32002;
+    /// No File at the path asked for, or no Version of it at the time asked for.
+    pub const NOT_FOUND: i64 = -32003;
+    /// The File is being written right now; try again once it stops.
+    pub const BUSY: i64 = -32004;
 }
 
 #[derive(Debug)]
@@ -299,6 +358,29 @@ impl Client {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn versions(&mut self, file: &Path) -> Result<FileVersions, ClientError> {
+        let params = VersionsOf {
+            file: file.to_owned(),
+        };
+        self.call(
+            method::VERSIONS,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn restore(&mut self, file: &Path, at_ms: u64) -> Result<Restored, ClientError> {
+        let params = Restore {
+            file: file.to_owned(),
+            at_ms,
+        };
+        self.call(
+            method::RESTORE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {
