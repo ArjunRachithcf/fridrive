@@ -299,3 +299,25 @@ async fn only_a_device_with_an_open_invite_may_ask_to_join() {
     assert_eq!(answer, Err(0));
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
 }
+
+#[tokio::test]
+async fn one_invite_lets_one_device_in() {
+    let homes: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = first_device(homes[0].path()).await;
+    let (b, c) = (start(homes[1].path()).await, start(homes[2].path()).await);
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let (mut b_client, mut c_client) = (b.client().await, c.client().await);
+    let b_code = b_client.join(&ticket).await.unwrap().code;
+    let c_code = c_client.join(&ticket).await.unwrap().code;
+
+    a_client.approve(&b_code).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    let (err, why) = rpc_code(a_client.approve(&c_code).await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("invite"), "{why}");
+    let finished = tokio::time::timeout(Duration::from_secs(60), c_client.join_finish());
+    assert!(finished.await.expect("join_finish hung").is_err());
+    assert_eq!(c_client.status().await.unwrap().health, Health::NoLibrary);
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+}

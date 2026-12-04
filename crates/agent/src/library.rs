@@ -58,6 +58,7 @@ impl Library {
     /// watching its folders.
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {
         if !catalog_path(home).exists() {
+            forget(home);
             return Ok(None);
         }
         let device_key = read_key(&keys_dir(home).join("device.key"))?;
@@ -109,38 +110,33 @@ impl Library {
     ) -> Result<Library, String> {
         assert!(!catalog_path(home).exists(), "checked by the caller");
         let keys = keys_dir(home);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&keys)
-            .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
-        let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
-        write_key(&keys.join("library.key"), &library_key)?;
-        write_key(&keys.join("device.key"), &device)?;
-        if let Founding::Joined { .. } = founding {
-            // The Recovery phrase is the one the Library already has.
-            let path = keys.join(PHRASE_SHOWN);
-            std::fs::write(&path, b"")
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-
         let aside = home.join("library.sqlite.new");
-        let _ = std::fs::remove_file(&aside);
         let built = async {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&keys)
+                .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
+            let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
+            write_key(&keys.join("library.key"), &library_key)?;
+            write_key(&keys.join("device.key"), &device)?;
+            if let Founding::Joined { .. } = founding {
+                // The Recovery phrase is the one the Library already has.
+                let path = keys.join(PHRASE_SHOWN);
+                std::fs::write(&path, b"")
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            }
+            let _ = std::fs::remove_file(&aside);
             let catalog = open_catalog(aside.clone(), library_id(&library_key), &device)?;
-            let me = DeviceKey::from_bytes(&device).device();
-            // A joining Device approves itself too: the Device it joined
-            // records its approval only once it holds the Library.
             let approved = match &founding {
-                Founding::New => vec![me],
-                Founding::Joined { by, .. } => vec![*by, me],
+                Founding::New => DeviceKey::from_bytes(&device).device(),
+                Founding::Joined { by, .. } => *by,
             };
-            let approved = approved
-                .into_iter()
-                .map(|device| Fact::DeviceApproved { device })
-                .collect();
             catalog
-                .record(Origin::User, approved)
+                .record(
+                    Origin::User,
+                    vec![Fact::DeviceApproved { device: approved }],
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             if let Founding::Joined { ops, .. } = founding {
@@ -153,20 +149,20 @@ impl Library {
             }
             drop(catalog); // closes SQLite cleanly before the rename
             std::fs::rename(&aside, catalog_path(home))
-                .map_err(|e| format!("cannot finish creating the Library: {e}"))
+                .map_err(|e| format!("cannot finish creating the Library: {e}"))?;
+            Library::open(home)
+                .await?
+                .ok_or_else(|| "the new Library vanished".to_owned())
         }
         .await;
-        if let Err(e) = built {
-            // No keys are left behind without a Library.
-            for file in [&aside, &keys.join("library.key"), &keys.join("device.key")] {
-                let _ = std::fs::remove_file(file);
-            }
-            let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
-            return Err(e);
+        if built.is_err() {
+            // Nothing is left behind of a Library not made: no keys, no
+            // Catalog. A crash midway leaves keys without a Catalog, which
+            // `open` clears.
+            let _ = std::fs::remove_file(catalog_path(home));
+            forget(home);
         }
-        Library::open(home)
-            .await?
-            .ok_or_else(|| "the new Library vanished".into())
+        built
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -228,6 +224,20 @@ async fn vault_store(
         .await
         .map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+/// Removes what a Library not made left behind: its keys and a Catalog
+/// being built.
+fn forget(home: &Path) {
+    let keys = keys_dir(home);
+    for file in [
+        home.join("library.sqlite.new"),
+        keys.join("library.key"),
+        keys.join("device.key"),
+        keys.join(PHRASE_SHOWN),
+    ] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 fn catalog_path(home: &Path) -> PathBuf {

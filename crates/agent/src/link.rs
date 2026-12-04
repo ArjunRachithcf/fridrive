@@ -12,9 +12,11 @@
 //!   and the invite secret from the ticket; a request without an open
 //!   invite's secret is refused). Both ends work out a short code from the
 //!   connection's keys; the Device asked says when it holds the request
-//!   (`w`). Once the user approves that code there, it sends the Library
-//!   root key and its Catalog's changes, the new Device answers `ok` once
-//!   it holds the Library, and only then is it recorded as approved.
+//!   (`w`). Once the user approves that code there, which uses up the
+//!   invite, it records the new Device as approved and sends it the Library
+//!   root key and its Catalog's changes; the new Device answers `ok` once
+//!   it holds the Library. A Device approved that never takes the Library
+//!   holds nothing: its random Device key is gone with the request.
 //! - `fridrive/ops/1`: an approved Device sends Catalog changes. A Device
 //!   not approved in the Library is refused before it sends any.
 
@@ -50,6 +52,9 @@ const HAND_OVER_WAIT: Duration = Duration::from_secs(60);
 /// The most requests to join waiting at once; more are refused, never
 /// put in place of one waiting.
 const MAX_WAITING: usize = 8;
+/// The most join connections served at once, including ones that have not
+/// shown an invite yet; more are closed at once.
+const MAX_JOIN_CONNECTIONS: usize = 32;
 /// The most bytes of Catalog changes one batch may hold.
 const MAX_OPS: usize = 1 << 30;
 
@@ -180,10 +185,20 @@ struct Invite {
 }
 
 /// What `Links` and what answers other Devices share.
-#[derive(Default)]
 struct Shared {
     invites: Mutex<Vec<Invite>>,
     waiting: Mutex<Vec<Waiting>>,
+    joins: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Shared {
+    fn default() -> Shared {
+        Shared {
+            invites: Mutex::default(),
+            waiting: Mutex::default(),
+            joins: Arc::new(tokio::sync::Semaphore::new(MAX_JOIN_CONNECTIONS)),
+        }
+    }
 }
 
 impl Shared {
@@ -198,9 +213,12 @@ impl Shared {
             .any(|i| i.secret.iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0)
     }
 
-    fn close_invite(&self, secret: &[u8; 16]) {
+    /// Uses up `secret`'s invite; returns whether it was still open.
+    fn use_invite(&self, secret: &[u8; 16]) -> bool {
+        let open = self.invited(secret);
         let mut invites = self.invites.lock().expect("never poisoned");
         invites.retain(|i| i.secret != *secret);
+        open
     }
 }
 
@@ -209,6 +227,8 @@ struct Waiting {
     id: u64,
     code: String,
     device: DeviceId,
+    /// The secret of the invite it came with.
+    invite: [u8; 16],
     /// Takes where to say whether the new Device got the Library.
     approve: oneshot::Sender<oneshot::Sender<Result<(), String>>>,
 }
@@ -281,6 +301,14 @@ impl Links {
                 }
             }
         };
+        // One Device per invite, and only while it is open.
+        if !self.shared.use_invite(&request.invite) {
+            return Err(Refusal::Failed(
+                "the invite this Device asked with has expired or was used; \
+                 run `fri invite` again"
+                    .into(),
+            ));
+        }
         let (done, outcome) = oneshot::channel();
         let gone = || Refusal::Failed("the Device stopped asking to join".into());
         request.approve.send(done).map_err(|_| gone())?;
@@ -332,7 +360,13 @@ impl Serving {
                 // A connection the hook refused never gets here.
                 let Ok(conn) = incoming.await else { return };
                 let result = match conn.alpn() {
-                    JOIN_ALPN => serving.join(&conn).await,
+                    JOIN_ALPN => match serving.shared.joins.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.join(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too many requests to join");
+                            Ok(())
+                        }
+                    },
                     OPS_ALPN => serving.ops(&conn).await,
                     _ => Ok(()),
                 };
@@ -382,6 +416,7 @@ impl Serving {
                 id,
                 code,
                 device,
+                invite,
                 approve,
             });
             id
@@ -404,22 +439,22 @@ impl Serving {
             return Ok(());
         };
         let handed = self.hand_over(device, &mut send, &mut recv).await;
-        if handed.is_ok() {
-            self.shared.close_invite(&invite);
-        }
         let _ = done.send(handed.clone());
         handed
     }
 
-    /// Sends `device` the Library, and approves it once it holds it. Its
-    /// changes are taken in from then on: it sends them only after this
-    /// connection closes.
+    /// Approves `device` and sends it the Library, so the changes it makes
+    /// as soon as it holds it are taken in here.
     async fn hand_over(
         &self,
         device: DeviceId,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(), String> {
+        self.catalog
+            .record(Origin::User, vec![Fact::DeviceApproved { device }])
+            .await
+            .map_err(|e| e.to_string())?;
         let ops = self
             .catalog
             .ops_after(&Frontier::default())
@@ -433,16 +468,11 @@ impl Serving {
             .map_err(|e| lost(&e))?;
         send.finish().map_err(|e| lost(&e))?;
         match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
-            Ok(Ok(ack)) if ack == b"ok" => {}
-            Ok(Ok(_)) => return Err("the joining Device could not take the Library".into()),
-            Ok(Err(e)) => return Err(lost(&e)),
-            Err(_) => return Err("the joining Device did not take the Library in time".into()),
+            Ok(Ok(ack)) if ack == b"ok" => Ok(()),
+            Ok(Ok(_)) => Err("the joining Device could not take the Library".into()),
+            Ok(Err(e)) => Err(lost(&e)),
+            Err(_) => Err("the joining Device did not take the Library in time".into()),
         }
-        self.catalog
-            .record(Origin::User, vec![Fact::DeviceApproved { device }])
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string())
     }
 
     /// Takes in the changes an approved Device sends.
