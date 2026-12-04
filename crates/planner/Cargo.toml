@@ -1,0 +1,11 @@
+[package]
+name = "fridrive-planner"
+description = "The FriDrive Planner: the moves that meet every Rule, from a Catalog snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+fridrive-catalog = { path = "../catalog" }

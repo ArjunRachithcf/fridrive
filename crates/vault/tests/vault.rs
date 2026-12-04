@@ -398,10 +398,12 @@ fn the_pack_being_filled_is_given_out_only_once_closed() {
     let [n] = vault.packs(&first).unwrap()[..] else {
         panic!("a small Version fits in one pack")
     };
+    assert_eq!(vault.filling(), Some(n));
     let err = vault.pack(n).unwrap_err().to_string();
     assert!(err.contains("still being filled"), "{err}");
 
     vault.close().unwrap();
+    assert_eq!(vault.filling(), None);
     let pack = vault.pack(n).unwrap();
     let other = vault.new_file_key().unwrap();
     let second = vault.write(&other, noise(100_000, 2).as_slice()).unwrap();

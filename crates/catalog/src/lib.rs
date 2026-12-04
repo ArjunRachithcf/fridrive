@@ -3,8 +3,9 @@
 //! the SQLite schema stays inside this crate.
 //!
 //! This cut holds Devices, Files, their Versions, which Files are in the
-//! Trash, the Stores, the Library's Rule and the Copies each Store holds. The signed change log, Jobs, Undo and Trash expiry arrive with the
-//! tickets that need them.
+//! Trash, the Stores, the Library's Rule and the Copies each Store holds,
+//! and tells listeners when it changes. The signed change log, Jobs, Undo
+//! and Trash expiry arrive with the tickets that need them.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -571,8 +572,22 @@ impl From<rusqlite::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Wakes its listener after the Catalog changes, through `changes`. Writes
+/// made while the listener is busy wake it once, so it never falls behind:
+/// it re-reads what it needs each time it wakes.
+pub struct Changes(tokio::sync::watch::Receiver<()>);
+
+impl Changes {
+    /// Waits for a write recorded since this was made or last woke.
+    /// Returns `false` once the Catalog is gone.
+    pub async fn next(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
 pub struct Catalog {
     db: Mutex<Connection>,
+    changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
     #[allow(dead_code)] // signs changes once they sync (ticket 06a)
     key: DeviceKey,
@@ -631,6 +646,7 @@ impl Catalog {
         )?;
         Ok(Catalog {
             db: Mutex::new(conn),
+            changed: tokio::sync::watch::Sender::new(()),
             clock,
             key,
         })
@@ -874,7 +890,14 @@ impl Catalog {
             }
         }
         tx.commit()?;
+        drop(db);
+        self.changed.send_replace(());
         Ok(Receipt { facts: facts.len() })
+    }
+
+    /// Every write from now on, as a coalesced stream.
+    pub fn changes(&self) -> Changes {
+        Changes(self.changed.subscribe())
     }
 
     pub fn read<Q: Query>(&self, q: Q) -> Result<<Q as sealed::Run>::Output> {

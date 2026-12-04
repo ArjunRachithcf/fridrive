@@ -398,6 +398,12 @@ impl Vault {
         self.id
     }
 
+    /// The number of the pack being filled, which `pack` does not give out
+    /// until it is closed, if there is one.
+    pub fn filling(&self) -> Option<u32> {
+        self.tail.filter(|_| !self.tail_closed).map(|(n, _)| n)
+    }
+
     /// Closes the pack being filled, so it can be given out with `pack`;
     /// the next Version starts a new one.
     ///

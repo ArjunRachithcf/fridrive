@@ -208,14 +208,14 @@ impl From<String> for RestoreError {
 }
 
 impl Folders {
-    /// Opens the Vault, then starts watching the folders already added and
+    /// Starts watching the folders already added and
     /// scanning them for changes made while the Agent was stopped.
     /// Every Version it records is a Copy in `vault_store`, the Store that
     /// is this Device's Vault.
     pub fn start(
         home: &Path,
         catalog: Arc<Catalog>,
-        vault: Vault,
+        vault: Arc<Mutex<Vault>>,
         vault_store: StoreId,
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
@@ -596,7 +596,8 @@ struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
     home: PathBuf,
     catalog: Arc<Catalog>,
-    vault: Vault,
+    /// Shared with the Mover, which gives its packs to Stores.
+    vault: Arc<Mutex<Vault>>,
     /// The Store that is this Device's Vault.
     vault_store: StoreId,
     index: Connection,
@@ -1125,7 +1126,9 @@ impl Source {
         let key = match (&last, self.new_keys.remove(path)) {
             (Some(last), _) => last.key().clone(),
             (None, Some(key)) => key,
-            (None, None) => self.vault.new_file_key().map_err(|e| e.to_string())?,
+            (None, None) => lock(&self.vault)
+                .new_file_key()
+                .map_err(|e| e.to_string())?,
         };
         let content = match std::fs::File::open(path) {
             Ok(content) => content,
@@ -1141,7 +1144,9 @@ impl Source {
         // Chunks of a read that turns out to be stale, or that a crash
         // leaves unrecorded, stay in the Vault unreferenced until the Vault
         // learns to drop chunks no Version uses.
-        let stored = self.vault.write(&key, content).map_err(|e| e.to_string())?;
+        let stored = lock(&self.vault)
+            .write(&key, content)
+            .map_err(|e| e.to_string())?;
         let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
         if after.ok() != Some(stat) {
             // Changed while it was read, so the read may be torn; the next
@@ -1592,7 +1597,7 @@ impl Source {
         let written = (|| {
             let failed = |e: std::io::Error| RestoreError::from(e.to_string());
             let mut out = std::fs::File::create(&temp).map_err(failed)?;
-            self.vault
+            lock(&self.vault)
                 .read(&version, &mut out)
                 .map_err(|e| RestoreError::from(e.to_string()))?;
             if let Ok(meta) = std::fs::metadata(path) {

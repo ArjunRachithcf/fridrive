@@ -18,6 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 mod disk;
 mod folders;
 mod library;
+mod mover;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
