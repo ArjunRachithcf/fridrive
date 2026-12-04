@@ -10,11 +10,12 @@ publish.workspace = true
 [dependencies]
 ed25519-dalek = "3.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+tokio = { version = "1.54.1", features = ["sync"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1.26"

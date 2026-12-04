@@ -338,6 +338,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "fridrive-catalog",
+ "fridrive-planner",
  "fridrive-protocol",
  "fridrive-store",
  "fridrive-vault",
@@ -361,6 +362,13 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "fridrive-planner"
+version = "0.0.0"
+dependencies = [
+ "fridrive-catalog",
 ]
 
 [[package]]

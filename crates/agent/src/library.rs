@@ -1,6 +1,7 @@
 //! The Library on this Device: its keys and its Catalog, kept in the
 //! Agent's home folder. This Device's Vault is one of the Library's Stores,
-//! so the Versions it holds are Copies.
+//! so the Versions it holds are Copies; the Mover puts more of them in the
+//! Library's other Stores.
 //!
 //! ```text
 //! <home>/library.sqlite     the Catalog; its presence marks a Library
@@ -17,7 +18,7 @@
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Fact, Origin, Placements, StoreId, StoreKind, Stores,
@@ -27,6 +28,7 @@ use fridrive_catalog::{
 use fridrive_vault::Vault;
 
 use crate::folders::Folders;
+use crate::mover;
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -52,11 +54,13 @@ impl Library {
         let device = DeviceKey::from_bytes(&device_key).device();
         let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
         let vault_store = vault_store(&catalog, device, vault.id()).await?;
-        let folders = Folders::start(home, catalog.clone(), vault, vault_store)?;
-        let id = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
+        let vault = Arc::new(Mutex::new(vault));
+        let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
+        let id: String = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        mover::start(catalog.clone(), vault, device, id.clone());
         Ok(Some(Library {
             catalog,
             folders,

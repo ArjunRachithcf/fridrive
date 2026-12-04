@@ -1,0 +1,190 @@
+//! The Planner and Mover meeting the Rule, through a real Agent.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_catalog::{Catalog, Db, DeviceKey, Placements, SystemClock};
+use fridrive_protocol::{Client, Rule, socket_path};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+/// Kills the Agent outright, as a crash or power cut would.
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts an Agent that closes the pack being filled as soon as a move
+/// needs it, so small Versions are copied without waiting.
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+/// A home for the Agent, a folder to watch and a folder for a Store.
+fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (real.join("home"), real.join("watched"), real.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    (root, home, watched, disk)
+}
+
+/// Deterministic incompressible bytes.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// How many Copies each Version has, as the Catalog records them.
+fn copies(home: &Path) -> Vec<usize> {
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let placements = catalog.read(Placements).unwrap();
+    placements.iter().map(|p| p.stores.len()).collect()
+}
+
+/// Waits until every one of `versions` Versions has `n` Copies.
+async fn every_version_has(home: &Path, versions: usize, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = copies(home);
+        if now.len() == versions && now.iter().all(|&c| c == n) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Copies are still {now:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The files in `dir` ending in `ext`, by name.
+fn files(dir: &Path, ext: &str) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_str().unwrap().ends_with(ext))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+            (name, std::fs::read(&p).unwrap())
+        })
+        .collect()
+}
+
+/// Every pack in the Store is whole: byte for byte the Vault's pack of
+/// that number, and the Store holds every pack the Vault has.
+fn store_holds_the_vaults_packs(home: &Path, disk: &Path) {
+    let vault: BTreeMap<String, Vec<u8>> = files(&home.join("vault/packs"), ".pack")
+        .into_iter()
+        .map(|(name, bytes)| (name.trim_end_matches(".pack").to_owned(), bytes))
+        .collect();
+    let store: BTreeMap<String, Vec<u8>> = files(disk, ".pack")
+        .into_iter()
+        .map(|(name, bytes)| {
+            let (_vault_id, n) = name.trim_end_matches(".pack").split_once('-').unwrap();
+            (n.to_owned(), bytes)
+        })
+        .collect();
+    assert_eq!(
+        store.keys().collect::<Vec<_>>(),
+        vault.keys().collect::<Vec<_>>()
+    );
+    for (n, bytes) in &store {
+        assert!(bytes == &vault[n], "pack {n} in the Store is not whole");
+    }
+}
+
+#[tokio::test]
+async fn with_two_stores_and_a_rule_of_two_every_version_ends_up_with_two_copies() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 2, 2).await;
+
+    // A Version made later is copied too.
+    std::fs::write(watched.join("tax.pdf"), b"second").unwrap();
+    every_version_has(&home, 3, 2).await;
+    store_holds_the_vaults_packs(&home, &disk);
+}
+
+#[tokio::test]
+async fn killing_the_agent_mid_copy_loses_nothing_and_the_next_run_finishes() {
+    let (_root, home, watched, disk) = dirs();
+    for (i, name) in ["a.mov", "b.mov"].iter().enumerate() {
+        std::fs::write(watched.join(name), noise(20_000_000, i as u64 + 1)).unwrap();
+    }
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add(&watched).await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+
+    // The Rule starts the copying; the Agent is killed once it is under way.
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while files(&disk, ".pack").is_empty() && files(&disk, ".partial").is_empty() {
+        assert!(Instant::now() < deadline, "copying never started");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(client);
+    drop(agent);
+    // Killed before it finished. Each Version has two packs of its own, and
+    // every Copy the Catalog records is there.
+    let recorded = copies(&home).iter().filter(|&&c| c == 2).count();
+    assert!(
+        recorded < 2,
+        "the copying finished before the Agent was killed"
+    );
+    assert!(files(&disk, ".pack").len() >= recorded * 2);
+
+    let _agent = start(&home).await;
+    every_version_has(&home, 2, 2).await;
+    store_holds_the_vaults_packs(&home, &disk);
+}
