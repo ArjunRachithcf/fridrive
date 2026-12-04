@@ -8,8 +8,9 @@ use fridrive_protocol::{Client, Health, PROTOCOL_VERSION, Status, home, socket_p
 const USAGE: &str = "usage: fri <command>
 
 commands:
-  init       create a new Library on this Device
-  status     show the Library's state";
+  init           create a new Library on this Device
+  add <folder>   watch a folder and keep a Version of every saved change
+  status         show the Library's state";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +28,7 @@ fn main() {
         }
         Some("init") => runtime.block_on(init()),
         Some("status") => runtime.block_on(status()),
+        Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -72,6 +74,15 @@ fn render_phrase(words: &[String]) -> String {
     out
 }
 
+async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // Resolved here: the Agent runs in another working directory.
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    agent.add(&folder).await?;
+    println!("Watching {}", folder.display());
+    Ok(())
+}
+
 async fn status() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     print!("{}", render(&agent.status().await?));
@@ -84,7 +95,7 @@ fn render(status: &Status) -> String {
         Health::Ok => "ok",
     };
     format!(
-        "Devices: {}\nFiles:   {}\nHealth:  {health}\n",
-        status.devices, status.files
+        "Devices:  {}\nFiles:    {}\nVersions: {}\nHealth:   {health}\n",
+        status.devices, status.files, status.versions
     )
 }

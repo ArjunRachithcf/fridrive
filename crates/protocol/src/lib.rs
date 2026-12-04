@@ -65,6 +65,15 @@ pub mod method {
     pub const STATUS: &str = "status";
     pub const INIT: &str = "init";
     pub const CONFIRM_PHRASE: &str = "confirm_phrase";
+    pub const ADD: &str = "add";
+}
+
+/// Parameters of the `add` call: the folder to watch, as an absolute path.
+/// The Agent replies once the Files already in the folder are recorded;
+/// from then on it records every saved change as a new Version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Add {
+    pub folder: PathBuf,
 }
 
 /// Result of the `init` call: the Recovery phrase. `init` keeps returning it
@@ -87,6 +96,7 @@ pub struct Status {
     pub protocol: u32,
     pub devices: u64,
     pub files: u64,
+    pub versions: u64,
     pub health: Health,
 }
 
@@ -147,9 +157,12 @@ impl RpcError {
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL: i64 = -32603;
     /// `init` on a Device that already has a Library.
     pub const LIBRARY_EXISTS: i64 = -32001;
+    /// A call that needs a Library, on a Device without one.
+    pub const NO_LIBRARY: i64 = -32002;
 }
 
 #[derive(Debug)]
@@ -269,6 +282,18 @@ impl Client {
 
     pub async fn init(&mut self) -> Result<Init, ClientError> {
         self.call(method::INIT, Value::Null).await
+    }
+
+    pub async fn add(&mut self, folder: &Path) -> Result<(), ClientError> {
+        let params = Add {
+            folder: folder.to_owned(),
+        };
+        self.call::<Value>(
+            method::ADD,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

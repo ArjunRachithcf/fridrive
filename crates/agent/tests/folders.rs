@@ -1,0 +1,220 @@
+//! Watched folders, through a real Agent and its socket: `add`, then what
+//! `status` counts as the folder changes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use fridrive_protocol::{Client, ClientError, RpcError, Status, socket_path};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+
+    async fn status(&self) -> Status {
+        self.client().await.status().await.unwrap()
+    }
+
+    /// Waits until the Library holds exactly `files` Files and `versions`
+    /// Versions, and fails if it does not get there.
+    async fn wait_for(&self, files: u64, versions: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.status().await;
+            if (status.files, status.versions) == (files, versions) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {files} Files and {versions} Versions, have {} and {}",
+                status.files,
+                status.versions
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// A folder to watch and a home for the Agent, side by side.
+fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let folder = root.path().join("watched");
+    std::fs::create_dir(&folder).unwrap();
+    (root, home, folder)
+}
+
+async fn started_with_library(home: &Path) -> RunningAgent {
+    let agent = start(home).await;
+    agent.client().await.init().await.unwrap();
+    agent
+}
+
+#[tokio::test]
+async fn edits_make_versions_and_renames_and_moves_keep_the_file() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("notes.txt"), "first").unwrap();
+    let agent = started_with_library(&home).await;
+
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(
+        (agent.status().await.files, agent.status().await.versions),
+        (1, 1),
+        "the Files already there are recorded when add returns"
+    );
+
+    std::fs::write(folder.join("notes.txt"), "first, then more").unwrap();
+    agent.wait_for(1, 2).await;
+
+    // Saved the way many editors do: a temporary file renamed over it.
+    std::fs::write(folder.join(".notes.txt.tmp"), "saved atomically").unwrap();
+    std::fs::rename(folder.join(".notes.txt.tmp"), folder.join("notes.txt")).unwrap();
+    agent.wait_for(1, 3).await;
+
+    std::fs::rename(folder.join("notes.txt"), folder.join("renamed.txt")).unwrap();
+    std::fs::create_dir(folder.join("sub")).unwrap();
+    std::fs::rename(folder.join("renamed.txt"), folder.join("sub/moved.txt")).unwrap();
+    // A whole folder moving moves its Files too.
+    std::fs::rename(folder.join("sub"), folder.join("elsewhere")).unwrap();
+    // Recorded after the moves, so once it is there the moves are too.
+    std::fs::write(folder.join("later.txt"), "later").unwrap();
+    agent.wait_for(2, 4).await;
+
+    std::fs::write(folder.join("elsewhere/moved.txt"), "edited after moving").unwrap();
+    agent.wait_for(2, 5).await;
+}
+
+#[tokio::test]
+async fn built_in_exclusions_are_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    // FriDrive's own storage inside the watched folder.
+    let home = root.path().join(".fridrive");
+    let folder = root.path();
+    for skipped in [
+        "node_modules/left-pad/index.js",
+        "project/target/debug/app",
+        "project/.venv/bin/python",
+        ".cache/thumbs/1.png",
+        "project/__pycache__/m.pyc",
+    ] {
+        let path = folder.join(skipped);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "skipped").unwrap();
+    }
+    std::fs::write(folder.join("project/main.rs"), "fn main() {}").unwrap();
+    let agent = started_with_library(&home).await;
+
+    agent.client().await.add(folder).await.unwrap();
+    agent.wait_for(1, 1).await;
+
+    std::fs::create_dir_all(folder.join("project/node_modules/new")).unwrap();
+    std::fs::write(folder.join("project/node_modules/new/x.js"), "skipped").unwrap();
+    std::fs::write(folder.join("project/target/debug/app"), "rebuilt").unwrap();
+    std::fs::write(folder.join("project/lib.rs"), "pub fn f() {}").unwrap();
+    agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn watching_resumes_after_a_restart_without_rereading_unchanged_files() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "aaaa").unwrap();
+    std::fs::write(folder.join("b.txt"), "bbbb").unwrap();
+    {
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        agent.wait_for(2, 2).await;
+    }
+
+    // While the Agent is stopped: b.txt gets new bytes but keeps its size
+    // and modified time, so only reading it would show the change; a.txt
+    // is renamed; c.txt is new.
+    let b = folder.join("b.txt");
+    let modified = std::fs::metadata(&b).unwrap().modified().unwrap();
+    std::fs::write(&b, "BBBB").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::rename(folder.join("a.txt"), folder.join("a-renamed.txt")).unwrap();
+    std::fs::write(folder.join("c.txt"), "cccc").unwrap();
+
+    let agent = start(&home).await;
+    // Adding it again waits for the scan that resumed watching.
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(3, 3).await;
+
+    // And it is still watching.
+    std::fs::write(folder.join("c.txt"), "cccc, edited").unwrap();
+    agent.wait_for(3, 4).await;
+}
+
+#[tokio::test]
+async fn add_needs_a_library_and_a_real_folder() {
+    let (_root, home, folder) = dirs();
+    let agent = start(&home).await;
+    let err = agent.client().await.add(&folder).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClientError::Rpc(RpcError {
+                code: RpcError::NO_LIBRARY,
+                ..
+            })
+        ),
+        "{err}"
+    );
+
+    agent.client().await.init().await.unwrap();
+    for refused in [
+        folder.join("missing"),
+        home.clone(),
+        PathBuf::from("relative"),
+    ] {
+        let err = agent.client().await.add(&refused).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Rpc(RpcError {
+                    code: RpcError::INVALID_PARAMS,
+                    ..
+                })
+            ),
+            "{}: {err}",
+            refused.display()
+        );
+    }
+}

@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Health, Hello, Init, Line, PROTOCOL_VERSION, Response, RpcError, Status, home, method,
+    Add, Health, Hello, Init, Line, PROTOCOL_VERSION, Response, RpcError, Status, home, method,
     read_line, socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod folders;
 mod library;
 
 use fridrive_catalog::Summary;
@@ -27,7 +28,7 @@ struct Agent {
 }
 
 impl Agent {
-    async fn handle(&self, method: &str, _params: Value) -> Result<Value, RpcError> {
+    async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             method::HELLO => Ok(to_value(Hello {
                 protocol: PROTOCOL_VERSION,
@@ -35,6 +36,7 @@ impl Agent {
             method::STATUS => self.status().await,
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase().await,
+            method::ADD => self.add(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -49,6 +51,7 @@ impl Agent {
                 protocol: PROTOCOL_VERSION,
                 devices: 0,
                 files: 0,
+                versions: 0,
                 health: Health::NoLibrary,
             }));
         };
@@ -57,6 +60,7 @@ impl Agent {
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
+            versions: summary.versions,
             health: Health::Ok,
         }))
     }
@@ -74,6 +78,42 @@ impl Agent {
                 "this Device already has a Library; nothing was changed",
             )),
         }
+    }
+
+    async fn add(&self, params: Value) -> Result<Value, RpcError> {
+        let Add { folder } = serde_json::from_value(params)
+            .map_err(|e| rpc_error(RpcError::INVALID_PARAMS, e.to_string()))?;
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        if !folder.is_absolute() {
+            return Err(invalid(format!(
+                "{} is not an absolute path",
+                folder.display()
+            )));
+        }
+        let folder = std::fs::canonicalize(&folder)
+            .map_err(|e| invalid(format!("cannot open {}: {e}", folder.display())))?;
+        if !folder.is_dir() {
+            return Err(invalid(format!("{} is not a folder", folder.display())));
+        }
+        let home = std::fs::canonicalize(&self.home).map_err(internal)?;
+        if folder.starts_with(&home) {
+            return Err(invalid(format!(
+                "{} is FriDrive's own storage",
+                folder.display()
+            )));
+        }
+        // Not held while the folder is scanned, so other calls are answered.
+        let folders = match self.library.lock().await.as_ref() {
+            Some(library) => library.folders.clone(),
+            None => {
+                return Err(rpc_error(
+                    RpcError::NO_LIBRARY,
+                    "there is no Library on this Device yet; run `fri init` first",
+                ));
+            }
+        };
+        folders.add(folder).await.map_err(internal)?;
+        Ok(Value::Null)
     }
 
     async fn confirm_phrase(&self) -> Result<Value, RpcError> {

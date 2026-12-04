@@ -6,6 +6,8 @@
 //! <home>/keys/device.key    this Device's signing key (32 bytes, 0600)
 //! <home>/keys/library.key   the Library root key (32 bytes, 0600)
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
+//! <home>/folders.sqlite     the watched folders (see `folders`)
+//! <home>/vault/             the Vault
 //! ```
 //!
 //! The keys sit in files readable only by the user for now; moving them to
@@ -18,21 +20,28 @@ use std::sync::Arc;
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, Fact, Origin, SystemClock};
 
+use crate::folders::Folders;
+
 pub struct Library {
-    pub catalog: Catalog,
+    pub catalog: Arc<Catalog>,
+    pub folders: Folders,
     home: PathBuf,
 }
 
 impl Library {
-    /// Opens the Library in `home`, if this Device has one.
+    /// Opens the Library in `home`, if this Device has one, and resumes
+    /// watching its folders.
     pub fn open(home: &Path) -> Result<Option<Library>, String> {
         if !catalog_path(home).exists() {
             return Ok(None);
         }
         let device = read_key(&keys_dir(home).join("device.key"))?;
-        let catalog = open_catalog(catalog_path(home), &device)?;
+        let library_key = read_key(&keys_dir(home).join("library.key"))?;
+        let catalog = Arc::new(open_catalog(catalog_path(home), &device)?);
+        let folders = Folders::start(home, catalog.clone(), &library_key)?;
         Ok(Some(Library {
             catalog,
+            folders,
             home: home.to_owned(),
         }))
     }

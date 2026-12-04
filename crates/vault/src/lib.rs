@@ -77,6 +77,14 @@ pub struct Version {
     tag: [u8; 32],
 }
 
+impl Version {
+    /// The key of the File this Version belongs to; write the File's next
+    /// Version with it, so their unchanged chunks are stored once.
+    pub fn key(&self) -> &FileKey {
+        &self.key
+    }
+}
+
 #[derive(Debug)]
 pub struct Error(String);
 

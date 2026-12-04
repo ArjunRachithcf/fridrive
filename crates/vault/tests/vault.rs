@@ -320,3 +320,23 @@ fn packs_without_their_index_are_refused_not_deleted() {
     assert!(err.to_string().contains("index is missing"), "{err}");
     assert_eq!(packs(dir.path()), before);
 }
+
+#[test]
+fn a_kept_versions_key_writes_the_files_next_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let first = noise(8 * MIB, 15);
+    let v1 = vault.write(&key, first.as_slice()).unwrap();
+    let after_first = stored_bytes(dir.path());
+
+    // As a caller keeps it: serialised, then read back later.
+    let kept: Version = serde_json::from_slice(&serde_json::to_vec(&v1).unwrap()).unwrap();
+    let mut second = first.clone();
+    second.extend_from_slice(b"one more line");
+    let v2 = vault.write(kept.key(), second.as_slice()).unwrap();
+    let grew = stored_bytes(dir.path()) - after_first;
+    // An append rewrites at most the last chunk (4 MiB at most).
+    assert!(grew < 5 * MIB as u64, "stored {grew} new bytes");
+    assert_eq!(read(&vault, &v2), second);
+}

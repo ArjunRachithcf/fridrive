@@ -61,8 +61,8 @@ fn status_before_init_points_at_fri_init() {
     let _agent = start(home.path());
     let out = fri(home.path(), &["status"]);
     let shown = text(out.stdout);
-    assert!(shown.contains("Devices: 0"), "{shown}");
-    assert!(shown.contains("Files:   0"), "{shown}");
+    assert!(shown.contains("Devices:  0"), "{shown}");
+    assert!(shown.contains("Files:    0"), "{shown}");
     assert!(shown.contains("fri init"), "{shown}");
 }
 
@@ -87,8 +87,8 @@ fn init_prints_the_phrase_once_with_a_warning() {
     assert!(shown.contains("cannot be recovered"), "{shown}");
 
     let status = text(fri(home.path(), &["status"]).stdout);
-    assert!(status.contains("Devices: 1"), "{status}");
-    assert!(status.contains("Health:  ok"), "{status}");
+    assert!(status.contains("Devices:  1"), "{status}");
+    assert!(status.contains("Health:   ok"), "{status}");
 }
 
 #[test]
