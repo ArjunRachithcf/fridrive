@@ -50,6 +50,7 @@ name = "fridrive-agent"
 version = "0.0.0"
 dependencies = [
  "fridrive-protocol",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

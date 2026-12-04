@@ -97,3 +97,48 @@ async fn a_stale_socket_is_replaced() {
         .await
         .unwrap();
 }
+
+/// Sends raw lines and reads one reply line per expected reply.
+async fn raw(socket: &Path, send: &[u8], replies: usize) -> Vec<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    stream.write_all(send).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut out = Vec::new();
+    for _ in 0..replies {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        out.push(serde_json::from_str(&line).unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn json_rpc_errors_follow_the_spec() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let replies = raw(
+        &agent.socket,
+        b"{not json\n\
+          {\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"status\"}\n\
+          {\"jsonrpc\":\"2.0\",\"method\":\"status\"}\n\
+          {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"status\"}\n",
+        3,
+    )
+    .await;
+    assert_eq!(replies[0]["error"]["code"], RpcError::PARSE_ERROR);
+    assert_eq!(replies[1]["error"]["code"], RpcError::INVALID_REQUEST);
+    // The notification got no reply, so the next reply is for id 2.
+    assert_eq!(replies[2]["id"], 2);
+    assert!(replies[2]["result"].is_object());
+}
+
+#[tokio::test]
+async fn an_overlong_request_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut huge = vec![b'x'; fridrive_protocol::MAX_LINE + 10];
+    huge.push(b'\n');
+    let replies = raw(&agent.socket, &huge, 1).await;
+    assert_eq!(replies[0]["error"]["code"], RpcError::INVALID_REQUEST);
+}

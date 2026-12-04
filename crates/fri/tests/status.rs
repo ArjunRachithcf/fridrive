@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 /// The Agent binary, built by cargo next to `fri`.
 fn agent_exe() -> PathBuf {
     let fri = PathBuf::from(env!("CARGO_BIN_EXE_fri"));
-    let built = Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "fridrive-agent"])
-        .status()
-        .unwrap();
+    // Build it with the same profile as `fri`, so the test never runs a stale Agent.
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "-q", "-p", "fridrive-agent"]);
+    if fri.parent().and_then(Path::file_name) == Some("release".as_ref()) {
+        build.arg("--release");
+    }
+    let built = build.status().unwrap();
     assert!(built.success());
     fri.with_file_name("fridrive-agent")
 }

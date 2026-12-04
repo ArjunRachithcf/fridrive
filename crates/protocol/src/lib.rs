@@ -9,23 +9,50 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// Version of the socket protocol; both sides refuse to talk on a mismatch.
+/// Version of the socket protocol. `Client::connect` checks it with `hello`
+/// and refuses to talk to an Agent that speaks another version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The longest request or reply line either side accepts.
+pub const MAX_LINE: usize = 1 << 20;
+
 /// The folder where the Agent keeps everything it owns on this Device.
-/// `FRIDRIVE_HOME` overrides the platform default.
-pub fn home() -> PathBuf {
+/// `FRIDRIVE_HOME` overrides the platform default. Always absolute, so
+/// `fri` and the Agent find the same folder whatever their working directory.
+pub fn home() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("FRIDRIVE_HOME") {
-        return dir.into();
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(format!(
+                "FRIDRIVE_HOME must be an absolute path, not {}",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
     }
-    let user_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or("HOME is not set to an absolute path; set FRIDRIVE_HOME instead")?;
     if cfg!(target_os = "macos") {
-        user_home.join("Library/Application Support/FriDrive")
-    } else if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(data).join("fridrive")
-    } else {
-        user_home.join(".local/share/fridrive")
+        return Ok(user_home.join("Library/Application Support/FriDrive"));
     }
+    // The XDG spec says to ignore a relative XDG_DATA_HOME.
+    match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(data) if data.is_absolute() => Ok(data.join("fridrive")),
+        _ => Ok(user_home.join(".local/share/fridrive")),
+    }
+}
+
+/// Unix sockets need short paths (104 bytes on macOS, 108 on Linux).
+pub fn check_socket_path(socket: &Path) -> Result<(), String> {
+    if socket.as_os_str().len() >= 104 {
+        return Err(format!(
+            "the socket path {} is too long; set FRIDRIVE_HOME to a shorter folder",
+            socket.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The Agent's socket inside `home`.
@@ -34,7 +61,14 @@ pub fn socket_path(home: &Path) -> PathBuf {
 }
 
 pub mod method {
+    pub const HELLO: &str = "hello";
     pub const STATUS: &str = "status";
+}
+
+/// Result of the `hello` call, made once per connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
 }
 
 /// Result of the `status` call.
@@ -101,6 +135,7 @@ pub struct RpcError {
 
 impl RpcError {
     pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
 }
 
@@ -111,6 +146,12 @@ pub enum ClientError {
     Io(std::io::Error),
     Rpc(RpcError),
     BadReply(String),
+    /// The socket path cannot be used.
+    BadSocket(String),
+    /// The Agent speaks another protocol version than this client.
+    WrongProtocol {
+        agent: u32,
+    },
 }
 
 impl std::fmt::Display for ClientError {
@@ -123,8 +164,14 @@ impl std::fmt::Display for ClientError {
                     path.display()
                 )
             }
+            ClientError::BadSocket(why) => write!(f, "{why}"),
             ClientError::Io(e) => write!(f, "talking to the Agent failed: {e}"),
             ClientError::Rpc(e) => write!(f, "{} (code {})", e.message, e.code),
+            ClientError::WrongProtocol { agent } => write!(
+                f,
+                "the Agent speaks protocol {agent} but this client speaks {PROTOCOL_VERSION}; \
+                 update both to the same release"
+            ),
             ClientError::BadReply(why) => write!(f, "the Agent sent a reply we cannot read: {why}"),
         }
     }
@@ -141,6 +188,7 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(socket: &Path) -> Result<Client, ClientError> {
+        check_socket_path(socket).map_err(ClientError::BadSocket)?;
         let stream = UnixStream::connect(socket)
             .await
             .map_err(|e| match e.kind() {
@@ -150,11 +198,18 @@ impl Client {
                 _ => ClientError::Io(e),
             })?;
         let (read, writer) = stream.into_split();
-        Ok(Client {
+        let mut client = Client {
             reader: BufReader::new(read),
             writer,
             next_id: 1,
-        })
+        };
+        let hello: Hello = client.call(method::HELLO, Value::Null).await?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(ClientError::WrongProtocol {
+                agent: hello.protocol,
+            });
+        }
+        Ok(client)
     }
 
     pub async fn call<T: DeserializeOwned>(
@@ -177,20 +232,17 @@ impl Client {
             .await
             .map_err(ClientError::Io)?;
 
-        let mut reply = String::new();
-        if self
-            .reader
-            .read_line(&mut reply)
-            .await
-            .map_err(ClientError::Io)?
-            == 0
-        {
-            return Err(ClientError::BadReply(
-                "the Agent closed the connection".into(),
-            ));
-        }
+        let reply = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
+            Line::Text(reply) => reply,
+            Line::Closed => {
+                return Err(ClientError::BadReply(
+                    "the Agent closed the connection".into(),
+                ));
+            }
+            Line::TooLong => return Err(ClientError::BadReply("the reply is too long".into())),
+        };
         let response: Response =
-            serde_json::from_str(&reply).map_err(|e| ClientError::BadReply(e.to_string()))?;
+            serde_json::from_slice(&reply).map_err(|e| ClientError::BadReply(e.to_string()))?;
         if let Some(error) = response.error {
             return Err(ClientError::Rpc(error));
         }
@@ -201,4 +253,35 @@ impl Client {
     pub async fn status(&mut self) -> Result<Status, ClientError> {
         self.call(method::STATUS, Value::Null).await
     }
+}
+
+/// One line read from the socket.
+pub enum Line {
+    Text(Vec<u8>),
+    Closed,
+    TooLong,
+}
+
+/// Reads one newline-terminated line of at most `MAX_LINE` bytes.
+pub async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Line> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let read = (&mut *reader)
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if read == 0 {
+        return Ok(Line::Closed);
+    }
+    if buf.last() != Some(&b'\n') {
+        return Ok(if buf.len() > MAX_LINE {
+            Line::TooLong
+        } else {
+            Line::Closed
+        });
+    }
+    buf.pop();
+    Ok(Line::Text(buf))
 }

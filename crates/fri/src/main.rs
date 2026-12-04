@@ -35,7 +35,7 @@ fn main() {
 }
 
 async fn status() -> Result<(), Box<dyn std::error::Error>> {
-    let mut agent = Client::connect(&socket_path(&home())).await?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
     print!("{}", render(&agent.status().await?));
     Ok(())
 }
