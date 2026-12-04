@@ -474,6 +474,19 @@ fn restore_leftover(path: &Path) -> bool {
 
 const RESTORE_SUFFIX: &str = ".fridrive-restore.tmp";
 
+/// How `fri get` names the file it fills beside where it writes (see
+/// `get`): never recorded, and removed once `GET_STALE` old, so only one
+/// an Agent stopped midway left behind goes.
+pub(crate) const GET_SUFFIX: &str = ".fridrive-get.tmp";
+const GET_STALE: Duration = Duration::from_secs(60 * 60);
+
+/// Whether `path` is a file a `get` fills or left behind.
+fn get_leftover(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.starts_with('.') && n.ends_with(GET_SUFFIX))
+}
+
 /// A volume id; see `volume_of`.
 type Volume = Vec<u8>;
 
@@ -955,6 +968,18 @@ impl Source {
             && self.folders.iter().any(|f| path.starts_with(f))
         {
             let _ = std::fs::remove_file(path);
+            return;
+        }
+        // A `get` may be filling it on another thread: only an old one goes.
+        if meta.is_file() && get_leftover(path) {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > GET_STALE);
+            if stale && self.folders.iter().any(|f| path.starts_with(f)) {
+                let _ = std::fs::remove_file(path);
+            }
             return;
         }
         if self.excluded(path, meta.is_dir()) {

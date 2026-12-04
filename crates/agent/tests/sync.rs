@@ -147,6 +147,18 @@ async fn a_file_is_a_placeholder_until_get_downloads_it() {
     assert_eq!(got.from, None);
     assert_eq!(std::fs::read(&again).unwrap(), contents);
 
+    // Got into a watched folder, it is a File of B's; the file filled
+    // beside it on the way never is.
+    b_client.add(&b.watched).await.unwrap();
+    let into = b.watched.join("letter.txt");
+    b_client.get(&saved, &into).await.unwrap();
+    wait_until("B records what it got", async || {
+        paths(&files(&mut b_client).await).contains(&into.as_path())
+    })
+    .await;
+    let listed = files(&mut b_client).await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
     // Nothing already there is replaced.
     let err = b_client.get(&saved, &to).await.unwrap_err();
     assert_eq!(rpc_code(err), RpcError::INVALID_PARAMS);
@@ -187,7 +199,9 @@ async fn changes_on_either_device_reach_the_other_and_both_converge_after_offlin
     std::fs::write(b.watched.join("b1"), b"from B").unwrap();
     a_client.add(&a.watched).await.unwrap();
     b_client.add(&b.watched).await.unwrap();
-    let both = [a.watched.join("a1"), b.watched.join("b1")];
+    // Listed by path, and which temporary folder sorts first is chance.
+    let mut both = [a.watched.join("a1"), b.watched.join("b1")];
+    both.sort();
     wait_until("each Device lists the other's File", async || {
         paths(&files(&mut a_client).await) == both.each_ref().map(PathBuf::as_path)
             && paths(&files(&mut b_client).await) == both.each_ref().map(PathBuf::as_path)
@@ -208,12 +222,13 @@ async fn changes_on_either_device_reach_the_other_and_both_converge_after_offlin
     let b_agent = start(&b.home).await;
     let mut b_client = b_agent.client().await;
 
-    let all = [
+    let mut all = [
         a.watched.join("a1"),
         a.watched.join("a2"),
         b.watched.join("b1"),
         b.watched.join("b2"),
     ];
+    all.sort();
     wait_until("both Devices list every File", async || {
         let (on_a, on_b) = (files(&mut a_client).await, files(&mut b_client).await);
         paths(&on_a) == all.each_ref().map(PathBuf::as_path)
@@ -223,6 +238,10 @@ async fn changes_on_either_device_reach_the_other_and_both_converge_after_offlin
     })
     .await;
     // B has A's newest Version of the File A edited.
-    let a1 = &files(&mut b_client).await[0];
+    let on_b = files(&mut b_client).await;
+    let a1 = on_b
+        .iter()
+        .find(|f| f.path == a.watched.join("a1"))
+        .unwrap();
     assert_eq!(a1.size, b"from A, edited".len() as u64);
 }

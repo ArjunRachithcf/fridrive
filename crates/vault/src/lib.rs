@@ -175,6 +175,27 @@ pub struct Vault {
     _lock: File,
 }
 
+/// A checked Version's chunks, read one at a time with `next`.
+pub struct Chunks {
+    keys: FileKeys,
+    ids: Vec<[u8; 32]>,
+    next: usize,
+}
+
+impl Chunks {
+    /// The next chunk of the contents from `vault`, the Vault that made
+    /// this, or `None` past the last. Joined in order they are the
+    /// Version's contents; the caller checks the length.
+    pub fn next(&mut self, vault: &Vault) -> Result<Option<Vec<u8>>> {
+        let Some(id) = self.ids.get(self.next) else {
+            return Ok(None);
+        };
+        let chunk = vault.chunk(&self.keys, id)?;
+        self.next += 1;
+        Ok(Some(chunk))
+    }
+}
+
 /// The subkeys of one File's content key.
 struct FileKeys {
     id: [u8; 32],
@@ -341,17 +362,14 @@ impl Vault {
         Ok(())
     }
 
-    /// Chunk `n` of `version`'s contents, counting from 0, or `None` past
-    /// the last: `read`, one chunk at a time, so a caller can let go of the
-    /// Vault between chunks. Joined in order they are the Version's
-    /// contents; the caller checks the length.
-    pub fn read_chunk(&self, version: &Version, n: usize) -> Result<Option<Vec<u8>>> {
-        let keys = self.checked_keys(version)?;
-        version
-            .chunks
-            .get(n)
-            .map(|id| self.chunk(&keys, id))
-            .transpose()
+    /// `read`, one chunk at a time, so a caller can let go of the Vault
+    /// between chunks: the Version is checked once, here.
+    pub fn chunks(&self, version: &Version) -> Result<Chunks> {
+        Ok(Chunks {
+            keys: self.checked_keys(version)?,
+            ids: version.chunks.clone(),
+            next: 0,
+        })
     }
 
     /// The keys of `version`'s File, once its chunk list is checked.

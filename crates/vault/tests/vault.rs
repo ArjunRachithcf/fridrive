@@ -453,7 +453,8 @@ fn chunk_by_chunk_reads_the_same_contents_and_refuses_an_altered_version() {
     let version = vault.write(&key, content.as_slice()).unwrap();
     let mut joined = Vec::new();
     let mut n = 0;
-    while let Some(chunk) = vault.read_chunk(&version, n).unwrap() {
+    let mut chunks = vault.chunks(&version).unwrap();
+    while let Some(chunk) = chunks.next(&vault).unwrap() {
         joined.extend(chunk);
         n += 1;
     }
@@ -463,5 +464,5 @@ fn chunk_by_chunk_reads_the_same_contents_and_refuses_an_altered_version() {
     let mut json: serde_json::Value = serde_json::to_value(&version).unwrap();
     json["chunks"].as_array_mut().unwrap().pop();
     let truncated: Version = serde_json::from_value(json).unwrap();
-    assert!(vault.read_chunk(&truncated, 0).is_err());
+    assert!(vault.chunks(&truncated).is_err());
 }

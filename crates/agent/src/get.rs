@@ -26,6 +26,7 @@ use fridrive_catalog::{
 use fridrive_protocol::{FileEntry, Got};
 use fridrive_vault::Vault;
 
+use crate::folders::GET_SUFFIX;
 use crate::link::Links;
 
 /// What `files` and `get` need from the Library.
@@ -87,36 +88,38 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
         .ok_or_else(|| GetError::NotFound(format!("{} has no Version", path.display())))?;
     let stored: fridrive_vault::Version =
         serde_json::from_slice(&newest.content).map_err(|e| failed(&e))?;
+    free(&to)?;
+    let placement = here
+        .catalog
+        .read(Placements)
+        .map_err(|e| failed(&e))?
+        .into_iter()
+        .find(|p| p.version == newest.version)
+        .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
+    let from = if placement.stores.contains(&here.vault_store) {
+        None
+    } else {
+        let download = here
+            .downloads
+            .join(hex(&random::<8>().map_err(|e| failed(&e))?));
+        let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
+        let _ = std::fs::remove_file(&download);
+        let device = downloaded?;
+        here.catalog
+            .record(
+                Origin::User,
+                vec![Fact::CopyAdded {
+                    version: newest.version,
+                    store: here.vault_store,
+                }],
+            )
+            .await
+            .map_err(|e| failed(&e))?;
+        Some(device.to_string())
+    };
+    // Made only now, so it lives only while the Vault fills it.
     let aside = aside(&to)?;
     let got = async {
-        let placement = here
-            .catalog
-            .read(Placements)
-            .map_err(|e| failed(&e))?
-            .into_iter()
-            .find(|p| p.version == newest.version)
-            .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
-        let from = if placement.stores.contains(&here.vault_store) {
-            None
-        } else {
-            let download = here
-                .downloads
-                .join(hex(&random::<8>().map_err(|e| failed(&e))?));
-            let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
-            let _ = std::fs::remove_file(&download);
-            let device = downloaded?;
-            here.catalog
-                .record(
-                    Origin::User,
-                    vec![Fact::CopyAdded {
-                        version: newest.version,
-                        store: here.vault_store,
-                    }],
-                )
-                .await
-                .map_err(|e| failed(&e))?;
-            Some(device.to_string())
-        };
         let (vault, aside_now) = (here.vault.clone(), aside.clone());
         blocking(move || {
             let out = std::fs::OpenOptions::new().write(true).open(&aside_now)?;
@@ -250,9 +253,9 @@ async fn fetch(
     )))
 }
 
-/// A new, empty file beside `to`, which must name nothing yet, in a
+/// Refuses a `to` that is not an absolute path naming nothing yet in a
 /// folder that exists.
-fn aside(to: &Path) -> Result<PathBuf, GetError> {
+fn free(to: &Path) -> Result<(), GetError> {
     let invalid = |why: String| GetError::Invalid(why);
     if !to.is_absolute() {
         return Err(invalid(format!("{} is not an absolute path", to.display())));
@@ -262,16 +265,28 @@ fn aside(to: &Path) -> Result<PathBuf, GetError> {
         Ok(_) => return Err(invalid(format!("{} already exists", to.display()))),
         Err(e) => return Err(invalid(format!("cannot look at {}: {e}", to.display()))),
     }
-    let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+    let (Some(folder), Some(_)) = (to.parent(), to.file_name()) else {
         return Err(invalid(format!("{} names no file", to.display())));
     };
     if !folder.is_dir() {
         return Err(invalid(format!("{} is not a folder", folder.display())));
     }
+    Ok(())
+}
+
+/// A new, empty file beside `to`, once `free` allows it. Its name ends in
+/// `GET_SUFFIX`, so a watched folder never records it and removes one an
+/// Agent stopped midway left behind.
+fn aside(to: &Path) -> Result<PathBuf, GetError> {
+    let invalid = |why: String| GetError::Invalid(why);
+    free(to)?;
+    let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(invalid(format!("{} names no file", to.display())));
+    };
     let random = random::<8>().map_err(GetError::Failed)?;
     let mut aside = b".".to_vec();
     aside.extend_from_slice(name.as_bytes());
-    aside.extend_from_slice(format!(".fridrive-get-{}", hex(&random)).as_bytes());
+    aside.extend_from_slice(format!(".{}{GET_SUFFIX}", hex(&random)).as_bytes());
     let aside = folder.join(std::ffi::OsStr::from_bytes(&aside));
     std::fs::OpenOptions::new()
         .write(true)

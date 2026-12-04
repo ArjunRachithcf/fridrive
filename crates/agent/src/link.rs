@@ -46,7 +46,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, VersionId, Versions,
@@ -94,10 +93,17 @@ const MAX_SMALL: usize = 1 << 20;
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// How long reaching another Device may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
-/// How long one write or read of a download may wait for the other Device.
-const WRITE_WAIT: Duration = Duration::from_secs(30);
-/// The most syncs and downloads served at once, for all Devices together.
-const MAX_SERVED: usize = 16;
+/// How long a sync or download may go without a byte moving, written or
+/// read in pieces of `PIECE`, so it measures a stall, not a slow Link.
+const STALL_WAIT: Duration = Duration::from_secs(30);
+const PIECE: usize = 1 << 16;
+/// How long a Device that connected has to say what it wants.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
+/// The most syncs, and apart from them downloads, served at once, for all
+/// Devices together; downloads, which can last long, never take a sync's
+/// place.
+const MAX_SYNCS: usize = 16;
+const MAX_DOWNLOADS: usize = 8;
 /// How long a Device that was answered has to close the connection.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
@@ -236,8 +242,8 @@ struct Shared {
     invites: Mutex<Vec<Invite>>,
     waiting: Mutex<Vec<Waiting>>,
     joins: Arc<tokio::sync::Semaphore>,
-    /// Syncs and downloads being served.
-    served: Arc<tokio::sync::Semaphore>,
+    syncs: Arc<tokio::sync::Semaphore>,
+    downloads: Arc<tokio::sync::Semaphore>,
     /// The Devices a sync is being served to: one each at a time.
     syncing: Mutex<std::collections::HashSet<DeviceId>>,
     /// The last report of changes not taken in, per Device, so it is told
@@ -251,7 +257,8 @@ impl Default for Shared {
             invites: Mutex::default(),
             waiting: Mutex::default(),
             joins: Arc::new(tokio::sync::Semaphore::new(MAX_JOIN_CONNECTIONS)),
-            served: Arc::new(tokio::sync::Semaphore::new(MAX_SERVED)),
+            syncs: Arc::new(tokio::sync::Semaphore::new(MAX_SYNCS)),
+            downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
             refused: Mutex::default(),
         }
@@ -558,11 +565,11 @@ impl Links {
                 .map_err(|e| failed(&e))?;
             send.finish().map_err(|e| failed(&e))?;
             // Never more than the Version's size, and never waiting on a
-            // Device that stopped sending for longer than `WRITE_WAIT`.
+            // Device that stopped sending for longer than `STALL_WAIT`.
             let mut got = 0u64;
             let mut buf = vec![0; 1 << 16];
             loop {
-                let read = tokio::time::timeout(WRITE_WAIT, recv.read(&mut buf)).await;
+                let read = tokio::time::timeout(STALL_WAIT, recv.read(&mut buf)).await;
                 let read = read.map_err(|_| failed(&"the other Device stopped sending"))?;
                 let Some(n) = read.map_err(|e| failed(&e))? else {
                     break;
@@ -682,18 +689,20 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    SYNC_ALPN | GET_ALPN => {
-                        match serving.shared.served.clone().try_acquire_owned() {
-                            Ok(_serving_one) if conn.alpn() == SYNC_ALPN => {
-                                serving.sync(&conn).await
-                            }
-                            Ok(_serving_one) => serving.get(&conn).await,
-                            Err(_) => {
-                                conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
-                                Ok(())
-                            }
+                    SYNC_ALPN => match serving.shared.syncs.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.sync(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
                         }
-                    }
+                    },
+                    GET_ALPN => match serving.shared.downloads.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.get(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
+                        }
+                    },
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -842,12 +851,13 @@ impl Serving {
             );
             return Ok(());
         }
-        let _syncing = Syncing(&self.shared, device);
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
+        let syncing = Syncing(&self.shared, device);
+        let (mut send, mut recv) = accept(conn).await?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
-        send.write_all(&(added as u64).to_le_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
+        // Let go before answering: the asker syncs one at a time, so its
+        // next sync, once it has the answer, is never refused as a second.
+        drop(syncing);
+        write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
@@ -860,10 +870,11 @@ impl Serving {
         if !self.approved(conn)? {
             return Ok(());
         }
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
+        let (mut send, mut recv) = accept(conn).await?;
         let mut asked = [0; 32];
-        recv.read_exact(&mut asked)
+        tokio::time::timeout(HANDSHAKE_WAIT, recv.read_exact(&mut asked))
             .await
+            .map_err(|_| "the other Device did not say what it wants".to_owned())?
             .map_err(|e| e.to_string())?;
         let file = FileId(asked[..16].try_into().expect("16 bytes"));
         let version = VersionId(asked[16..].try_into().expect("16 bytes"));
@@ -882,16 +893,36 @@ impl Serving {
         };
         // The Vault is locked for one chunk at a time, never while sending,
         // so a slow Device never holds up this one's recording; and a
-        // Device that stops reading is dropped after `WRITE_WAIT`.
+        // Device that stops reading is dropped after `STALL_WAIT`.
+        let vault = self.vault.clone();
+        let chunks = tokio::task::spawn_blocking(move || {
+            let locked = vault.lock().unwrap_or_else(|p| p.into_inner());
+            locked.chunks(&stored).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut chunks = match chunks {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                conn.close(
+                    NOT_HELD.into(),
+                    b"this Device's Vault cannot give that Version",
+                );
+                return Err(format!("cannot send a Version: {e}"));
+            }
+        };
         let mut sent = 0u64;
-        for n in 0.. {
-            let (vault, stored) = (self.vault.clone(), stored.clone());
-            let chunk = tokio::task::spawn_blocking(move || {
-                let vault = vault.lock().unwrap_or_else(|p| p.into_inner());
-                vault.read_chunk(&stored, n).map_err(|e| e.to_string())
+        loop {
+            let vault = self.vault.clone();
+            let (chunk, back) = tokio::task::spawn_blocking(move || {
+                let locked = vault.lock().unwrap_or_else(|p| p.into_inner());
+                let chunk = chunks.next(&locked).map_err(|e| e.to_string());
+                drop(locked);
+                (chunk, chunks)
             })
             .await
             .map_err(|e| e.to_string())?;
+            chunks = back;
             let chunk = match chunk {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
@@ -903,12 +934,9 @@ impl Serving {
                     return Err(format!("cannot send a Version: {e}"));
                 }
             };
-            match tokio::time::timeout(WRITE_WAIT, send.write_all(&chunk)).await {
-                Ok(written) => written.map_err(|e| e.to_string())?,
-                Err(_) => {
-                    conn.close(TOO_SLOW.into(), b"the download stopped moving");
-                    return Err("the Device downloading stopped reading".into());
-                }
+            if let Err(e) = write_paced(&mut send, &chunk).await {
+                conn.close(TOO_SLOW.into(), b"the download stopped moving");
+                return Err(e);
             }
             sent += chunk.len() as u64;
         }
@@ -925,35 +953,59 @@ impl Serving {
     }
 }
 
+/// Accepts the stream a Device that connected opens, within
+/// `HANDSHAKE_WAIT`.
+async fn accept(conn: &Connection) -> Result<(SendStream, RecvStream), String> {
+    tokio::time::timeout(HANDSHAKE_WAIT, conn.accept_bi())
+        .await
+        .map_err(|_| "the other Device did not say what it wants".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+/// Writes `bytes` in pieces, each within `STALL_WAIT`.
+async fn write_paced(send: &mut SendStream, bytes: &[u8]) -> Result<(), String> {
+    for piece in bytes.chunks(PIECE) {
+        tokio::time::timeout(STALL_WAIT, send.write_all(piece))
+            .await
+            .map_err(|_| "the other Device stopped reading".to_owned())?
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Reads exactly `len` bytes, each piece within `STALL_WAIT`, growing the
+/// buffer as they arrive rather than from what the other Device says.
+async fn read_paced(recv: &mut RecvStream, len: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut piece = vec![0; PIECE.min(len)];
+    while bytes.len() < len {
+        let want = (len - bytes.len()).min(PIECE);
+        let read = tokio::time::timeout(STALL_WAIT, recv.read(&mut piece[..want]))
+            .await
+            .map_err(|_| "the other Device stopped sending".to_owned())?
+            .map_err(|e| e.to_string())?;
+        match read {
+            Some(n) => bytes.extend_from_slice(&piece[..n]),
+            None => return Err("the other Device stopped sending early".into()),
+        }
+    }
+    Ok(bytes)
+}
+
 /// Writes `bytes` with its length in front.
 async fn write_blob(send: &mut SendStream, bytes: &[u8]) -> Result<(), String> {
-    let failed = |e: noq::WriteError| e.to_string();
-    send.write_all(&(bytes.len() as u64).to_le_bytes())
-        .await
-        .map_err(failed)?;
-    send.write_all(bytes).await.map_err(failed)
+    write_paced(send, &(bytes.len() as u64).to_le_bytes()).await?;
+    write_paced(send, bytes).await
 }
 
 /// Reads what `write_blob` wrote, refusing more than `max` bytes.
 async fn read_blob(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, String> {
-    let mut len = [0; 8];
-    recv.read_exact(&mut len).await.map_err(|e| e.to_string())?;
-    let len = usize::try_from(u64::from_le_bytes(len))
+    let len = read_paced(recv, 8).await?;
+    let len = usize::try_from(u64::from_le_bytes(len.try_into().expect("8 bytes")))
         .ok()
         .filter(|len| *len <= max)
         .ok_or("the other Device sent too much")?;
-    // Grown as the bytes arrive, never allocated up front from what the
-    // other Device says.
-    let mut bytes = Vec::new();
-    (&mut *recv)
-        .take(len as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    if bytes.len() != len {
-        return Err("the other Device stopped sending early".into());
-    }
-    Ok(bytes)
+    read_paced(recv, len).await
 }
 
 /// A request to join another Device's Library, made from a Device without
