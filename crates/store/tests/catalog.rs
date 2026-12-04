@@ -156,22 +156,85 @@ fn a_part_moved_under_another_name_is_refused() {
 }
 
 #[test]
-fn a_newer_catalog_copy_replaces_the_older_once_it_is_whole() {
+fn the_newest_catalog_copy_is_read_and_the_one_before_it_kept() {
     let store = Fake::default();
     let vault_dir = tempfile::tempdir().unwrap();
     let vault = Vault::open(vault_dir.path(), &LIBRARY_KEY).unwrap();
-    let first = CatalogCopy {
-        catalog: b"first".to_vec(),
+    let copy = |catalog: &[u8]| CatalogCopy {
+        catalog: catalog.to_vec(),
         map: vault.map().unwrap(),
     };
-    put_catalog(&store, &LIBRARY_KEY, &first).unwrap();
-    let second = CatalogCopy {
-        catalog: b"second".to_vec(),
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"first")).unwrap();
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"second")).unwrap();
+    assert_eq!(
+        catalog_copies(&store, &LIBRARY_KEY).unwrap(),
+        vec![copy(b"second")]
+    );
+    assert_eq!(catalog_names(&store).len(), 2, "the first is kept");
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"third")).unwrap();
+    let names = catalog_names(&store);
+    assert_eq!(names.len(), 2, "the first is removed");
+    assert!(names[0].contains("-00000002-") && names[1].contains("-00000003-"));
+}
+
+/// A Catalog Copy on a local disk, with the file of each of its packs.
+fn on_a_disk() -> (tempfile::TempDir, LocalDisk, tempfile::TempDir, Vault) {
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(vault_dir.path(), &LIBRARY_KEY).unwrap();
+    (disk, store, vault_dir, vault)
+}
+
+#[test]
+fn a_damaged_newest_catalog_copy_is_passed_over_for_the_one_before_it() {
+    let (disk, store, _dir, vault) = on_a_disk();
+    let copy = |catalog: &[u8]| CatalogCopy {
+        catalog: catalog.to_vec(),
         map: vault.map().unwrap(),
     };
-    put_catalog(&store, &LIBRARY_KEY, &second).unwrap();
-    assert_eq!(catalog_copies(&store, &LIBRARY_KEY).unwrap(), vec![second]);
-    assert_eq!(catalog_names(&store).len(), 1, "the first is removed");
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"first")).unwrap();
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"second")).unwrap();
+    let newest = disk
+        .path()
+        .join(format!("{}.pack", catalog_names(&store)[1]));
+    let mut bytes = std::fs::read(&newest).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&newest, bytes).unwrap();
+    assert_eq!(
+        catalog_copies(&store, &LIBRARY_KEY).unwrap(),
+        vec![copy(b"first")]
+    );
+}
+
+#[test]
+fn a_stray_catalog_pack_hides_no_other_catalog_copy() {
+    let (disk, store, _dir, vault) = on_a_disk();
+    let copy = CatalogCopy {
+        catalog: b"log".to_vec(),
+        map: vault.map().unwrap(),
+    };
+    put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
+    let stray = format!("catalog-{}-00000001-001-001.pack", "ab".repeat(16));
+    std::fs::write(disk.path().join(stray), b"not a Catalog Copy").unwrap();
+    assert_eq!(catalog_copies(&store, &LIBRARY_KEY).unwrap(), vec![copy]);
+}
+
+#[test]
+fn a_catalog_copys_size_does_not_show_how_much_a_change_added() {
+    let (disk, store, _dir, vault) = on_a_disk();
+    let mut sizes = Vec::new();
+    for catalog in [vec![1; 100], vec![2; 20_000]] {
+        let copy = CatalogCopy {
+            catalog,
+            map: vault.map().unwrap(),
+        };
+        put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
+        let newest = catalog_names(&store).pop().unwrap();
+        let file = disk.path().join(format!("{newest}.pack"));
+        sizes.push(std::fs::metadata(file).unwrap().len());
+    }
+    assert_eq!(sizes[0], sizes[1]);
 }
 
 /// A Store whose puts start failing after `left` more, as a disk
@@ -226,10 +289,11 @@ fn a_catalog_larger_than_a_pack_is_cut_into_parts_and_one_cut_short_is_passed_ov
     assert_eq!(catalog_names(&store).len(), 3);
     assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap() == vec![large]);
 
-    // Once a later one is whole, both before it are removed.
+    // Once a later one is whole, the one cut short is removed, and the
+    // whole one before it kept.
     store.left.store(usize::MAX, Ordering::SeqCst);
     put_catalog(&store, &LIBRARY_KEY, &larger).unwrap();
-    assert_eq!(catalog_names(&store).len(), 2);
+    assert_eq!(catalog_names(&store).len(), 4);
     assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap() == vec![larger]);
 }
 

@@ -263,21 +263,36 @@ pub fn read_packed(
                 .push((pack_name(&map.vault, c.pack), c));
         }
     }
-    // Chunks of a Version mostly follow one another in a pack.
-    let mut last: Option<(String, Vec<u8>)> = None;
+    // Chunks of a Version mostly follow one another in a pack, now and
+    // then from an older pack holding the chunks it shares with an earlier
+    // Version, so the last two packs fetched are kept, newest last.
+    let mut fetched: Vec<(String, Vec<u8>)> = Vec::new();
     let mut len = 0u64;
     for id in &version.chunks {
         let mut data = None;
+        let mut failed = None;
         for (name, c) in places.get(id).into_iter().flatten() {
-            if last.as_ref().is_none_or(|(held, _)| held != name) {
-                match pack(name).map_err(Error)? {
-                    Some(bytes) => last = Some((name.clone(), bytes)),
-                    None => continue,
-                }
-            }
-            let (_, bytes) = last.as_ref().expect("fetched above");
+            let at = match fetched.iter().position(|(held, _)| held == name) {
+                Some(at) => at,
+                None => match pack(name) {
+                    Ok(Some(bytes)) => {
+                        if fetched.len() == 2 {
+                            fetched.remove(0);
+                        }
+                        fetched.push((name.clone(), bytes));
+                        fetched.len() - 1
+                    }
+                    Ok(None) => continue,
+                    // Another place may still give the chunk.
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
+                },
+            };
             let (start, end) = (c.offset as usize, c.offset as usize + c.len as usize);
-            let found = bytes
+            let found = fetched[at]
+                .1
                 .get(start..end)
                 .and_then(|blob| unseal(&keys.seal, blob, id))
                 .filter(|data| blake3::keyed_hash(&keys.id, data) == *id);
@@ -286,8 +301,10 @@ pub fn read_packed(
                 break;
             }
         }
-        let data = data
-            .ok_or_else(|| Error("a chunk of this Version is in no pack the Store holds".into()))?;
+        let data = data.ok_or_else(|| match failed {
+            Some(e) => Error(format!("a chunk of this Version cannot be fetched: {e}")),
+            None => Error("a chunk of this Version is in no pack the Store holds".into()),
+        })?;
         len += data.len() as u64;
         out.write_all(&data)?;
     }

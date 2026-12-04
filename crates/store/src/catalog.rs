@@ -9,7 +9,7 @@
 //! its own Catalog Copy there and no two ever write the same pack.
 //!
 //! Packs are never replaced, so each Catalog Copy is a new generation of
-//! packs, written whole before the ones before it are removed:
+//! packs, written whole before older ones are removed:
 //!
 //! ```text
 //! catalog-<vault id>-<generation>-<part>-<parts>
@@ -19,8 +19,10 @@
 //! under the Library key and bound to its name ([`Pack::seal`]), so nothing
 //! in it is readable without the key, and a part moved, swapped or changed
 //! is refused. A generation some of whose parts are missing (the writer
-//! stopped midway) is passed over for the one before it, which is removed
-//! only once a newer one is whole.
+//! stopped midway), damaged or unreadable is passed over for the one
+//! before it: each writer keeps its newest whole generation before the
+//! current one. Copies are padded to sizes a quarter apart, so their size
+//! does not show how much each change added (ADR 0005).
 
 use std::collections::BTreeMap;
 
@@ -38,20 +40,30 @@ pub struct CatalogCopy {
 }
 
 const PREFIX: &str = "catalog-";
-const MAGIC: &[u8] = b"fridrive catalog copy 1\n";
+const MAGIC: &[u8] = b"fridrive catalog copy 2\n";
 /// At most this many parts, so a part number fits its three digits.
 const MAX_PARTS: usize = 999;
+/// The smallest size a Catalog Copy is padded to; each larger size is a
+/// quarter more, rounded up to a multiple of this.
+const PAD_STEP: usize = 64 * 1024;
+
+/// Each Vault's generations, by number, each with its parts by number.
+type Held = BTreeMap<String, BTreeMap<u64, BTreeMap<usize, Part>>>;
 
 /// Puts `copy` in `store` as a new generation of its Vault's Catalog Copy,
-/// then removes that Vault's older generations. Once this returns, the
-/// Store holds `copy` whole; if it fails, the Store still holds the newest
-/// whole generation before it.
+/// then removes that Vault's older generations but the newest whole one,
+/// kept to fall back on should the new one turn out unreadable. Once this
+/// returns, the Store holds `copy` whole; if it fails, the Store still
+/// holds the generations before it.
 pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy) -> Result<()> {
     let writer = hex(&copy.map.vault());
+    let map = copy.map.to_bytes();
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&(copy.catalog.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&copy.catalog);
-    bytes.extend_from_slice(&copy.map.to_bytes());
+    bytes.extend_from_slice(&(map.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&map);
+    bytes.resize(padded(bytes.len()), 0);
     let parts: Vec<&[u8]> = bytes.chunks(SEALED_LIMIT as usize).collect();
     if parts.len() > MAX_PARTS {
         return Err(Error::Failed(format!(
@@ -59,11 +71,8 @@ pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy
             bytes.len()
         )));
     }
-    let older: Vec<(Part, PackName)> = parts_in(store)?
-        .into_iter()
-        .filter(|(part, _)| part.writer == writer)
-        .collect();
-    let generation = older.iter().map(|(p, _)| p.generation).max().unwrap_or(0) + 1;
+    let older = held(store)?.remove(&writer).unwrap_or_default();
+    let generation = older.keys().next_back().map_or(1, |g| g + 1);
     for (i, bytes) in parts.iter().enumerate() {
         let part = Part {
             writer: writer.clone(),
@@ -74,73 +83,123 @@ pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy
         let pack = Pack::seal(library_key, part.name(), bytes).map_err(failed)?;
         store.put(&pack)?;
     }
-    for (_, name) in older {
-        store.delete(&name)?;
+    let kept = (older.iter().rev())
+        .find(|(_, parts)| whole(parts))
+        .map(|(g, _)| *g);
+    for (g, parts) in older {
+        if Some(g) != kept {
+            for part in parts.values() {
+                store.delete(&PackName::new(part.name())?)?;
+            }
+        }
     }
     Ok(())
 }
 
-/// The newest whole Catalog Copy of each Vault that put one in `store`.
-/// Fails when one does not open with `library_key`: it is another
-/// Library's, the key is wrong, or the Store changed it.
-pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Vec<CatalogCopy>> {
-    // Writer, then generation, then its parts by number.
-    let mut held: BTreeMap<String, BTreeMap<u64, BTreeMap<usize, Part>>> = BTreeMap::new();
-    for (part, _) in parts_in(store)? {
-        held.entry(part.writer.clone())
-            .or_default()
-            .entry(part.generation)
-            .or_default()
-            .insert(part.part, part);
+/// The size `len` bytes are padded to, so a Catalog Copy's size shows only
+/// roughly how large the Catalog is, and not how much each change added.
+fn padded(len: usize) -> usize {
+    let mut size = PAD_STEP;
+    while size < len {
+        size = (size + size / 4).next_multiple_of(PAD_STEP);
     }
+    size
+}
+
+/// The newest readable Catalog Copy of each Vault that put one in `store`.
+/// A generation with a part missing, damaged or not sealed with
+/// `library_key` is passed over for the one before it. Fails when the Store
+/// cannot be read, or when it holds Catalog Copies and none opens: the key
+/// is wrong, or the Store changed them all.
+///
+/// A Store can hide a Vault's newest generations, so the newest one here
+/// may not be the newest written, and a Device recovering from one Store
+/// alone cannot tell. The Catalog's changes are signed, so nothing is
+/// forged, but the changes after the generation read are missing until
+/// another Store or Device gives them.
+pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Vec<CatalogCopy>> {
     let mut copies = Vec::new();
-    for generations in held.into_values() {
-        for parts in generations.into_values().rev() {
-            if let Some(copy) = read_whole(store, library_key, &parts)? {
-                copies.push(copy);
-                break;
+    let mut unreadable = None;
+    for generations in held(store)?.into_values() {
+        for parts in generations.values().rev().filter(|p| whole(p)) {
+            match read_whole(store, library_key, parts)? {
+                Ok(Some(copy)) => {
+                    copies.push(copy);
+                    break;
+                }
+                Ok(None) => {}
+                Err(why) => unreadable = Some(why),
             }
         }
     }
-    Ok(copies)
+    match unreadable {
+        Some(why) if copies.is_empty() => Err(Error::Failed(why)),
+        _ => Ok(copies),
+    }
 }
 
-/// The Catalog Copy in `parts`, one generation's, if every part is there.
+/// Every part of a Catalog Copy that `store` holds.
+fn held(store: &dyn Store) -> Result<Held> {
+    let mut held = Held::new();
+    for name in store.list()? {
+        if let Some(part) = Part::parse(name.as_str()) {
+            held.entry(part.writer.clone())
+                .or_default()
+                .entry(part.generation)
+                .or_default()
+                .insert(part.part, part);
+        }
+    }
+    Ok(held)
+}
+
+/// Whether `parts`, one generation's, are all there by name.
+fn whole(parts: &BTreeMap<usize, Part>) -> bool {
+    let count = parts.values().next().map_or(0, |p| p.parts);
+    parts.len() == count
+        && parts
+            .iter()
+            .enumerate()
+            .all(|(i, (&n, p))| n == i + 1 && p.parts == count)
+}
+
+/// The Catalog Copy in `parts`, one whole generation's: `None` when a part
+/// went from the Store meanwhile, and why when it cannot be read. Only a
+/// failing Store is an error.
 fn read_whole(
     store: &dyn Store,
     library_key: &[u8; 32],
     parts: &BTreeMap<usize, Part>,
-) -> Result<Option<CatalogCopy>> {
-    let count = parts.values().next().map_or(0, |p| p.parts);
-    let whole = parts.len() == count
-        && parts
-            .iter()
-            .enumerate()
-            .all(|(i, (&n, p))| n == i + 1 && p.parts == count);
-    if !whole {
-        return Ok(None);
-    }
+) -> Result<std::result::Result<Option<CatalogCopy>, String>> {
     let mut bytes = Vec::new();
     for part in parts.values() {
         let name = part.name();
         let Some(held) = store.get(&PackName::new(name.clone())?)? else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
-        bytes.extend(Pack::unseal(library_key, &name, &held).map_err(failed)?);
+        match Pack::unseal(library_key, &name, &held) {
+            Ok(opened) => bytes.extend(opened),
+            Err(e) => return Ok(Err(e.to_string())),
+        }
     }
-    let bad = || Error::Failed("a Catalog Copy in the Store cannot be read".into());
-    let rest = bytes.strip_prefix(MAGIC).ok_or_else(bad)?;
-    let (len, rest) = rest.split_first_chunk::<8>().ok_or_else(bad)?;
-    let len = usize::try_from(u64::from_le_bytes(*len)).map_err(|_| bad())?;
-    let (catalog, map) = rest.split_at_checked(len).ok_or_else(bad)?;
-    let map = PackMap::from_bytes(map).map_err(failed)?;
-    if hex(&map.vault()) != parts.values().next().expect("whole").writer {
-        return Err(bad());
-    }
-    Ok(Some(CatalogCopy {
+    let writer = &parts.values().next().expect("whole").writer;
+    Ok(decode(&bytes, writer)
+        .map(Some)
+        .ok_or_else(|| "a Catalog Copy in the Store cannot be read".to_owned()))
+}
+
+/// The Catalog Copy `put_catalog` wrote as `bytes`, if it is `writer`'s.
+fn decode(bytes: &[u8], writer: &str) -> Option<CatalogCopy> {
+    let rest = bytes.strip_prefix(MAGIC)?;
+    let (len, rest) = rest.split_first_chunk::<8>()?;
+    let (catalog, rest) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
+    let (len, rest) = rest.split_first_chunk::<8>()?;
+    let (map, _padding) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
+    let map = PackMap::from_bytes(map).ok()?;
+    (hex(&map.vault()) == writer).then(|| CatalogCopy {
         catalog: catalog.to_vec(),
         map,
-    }))
+    })
 }
 
 /// One pack of a Catalog Copy, as its name tells it.
@@ -186,15 +245,6 @@ impl Part {
         // Only the name it would be written under, so one pack is one part.
         (ok && part.name() == name).then_some(part)
     }
-}
-
-/// Every pack of a Catalog Copy that `store` holds.
-fn parts_in(store: &dyn Store) -> Result<Vec<(Part, PackName)>> {
-    Ok(store
-        .list()?
-        .into_iter()
-        .filter_map(|name| Some((Part::parse(name.as_str())?, name)))
-        .collect())
 }
 
 fn hex(id: &[u8; 16]) -> String {

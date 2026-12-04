@@ -11,7 +11,10 @@
 //! was saved. A Store that cannot be reached, such as a disk not
 //! connected, is tried again after `RETRY`.
 //!
-//! The Copy is put whole each time. That is cheap on a local disk; for
+//! The Copy is made and put whole each time: the whole change log and the
+//! whole map are read (each lock taken only for its read, never during the
+//! put) and every part is put again, and a Copy can be at most 999 packs
+//! (about 16 GB). That is cheap on a local disk at today's sizes; for
 //! Stores where uploads are slow or counted (Proton, ticket 05), putting
 //! only the changes since the last Copy is the next step if Catalogs grow
 //! large.
