@@ -53,15 +53,22 @@ impl Agent {
                 files: 0,
                 versions: 0,
                 health: Health::NoLibrary,
+                problems: Vec::new(),
             }));
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
+        let problems = library.folders.problems();
         Ok(to_value(Status {
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
             versions: summary.versions,
-            health: Health::Ok,
+            health: if problems.is_empty() {
+                Health::Ok
+            } else {
+                Health::Incomplete
+            },
+            problems,
         }))
     }
 

@@ -98,6 +98,9 @@ pub struct Status {
     pub files: u64,
     pub versions: u64,
     pub health: Health,
+    /// With `Health::Incomplete`, what is wrong, one line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,8 @@ pub enum Health {
     /// No Library on this Device yet; `fri init` creates one.
     NoLibrary,
     Ok,
+    /// Something added is not fully watched; see `Status::problems`.
+    Incomplete,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

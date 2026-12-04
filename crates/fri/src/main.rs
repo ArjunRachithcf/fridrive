@@ -93,9 +93,18 @@ fn render(status: &Status) -> String {
     let health = match status.health {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
         Health::Ok => "ok",
+        Health::Incomplete => "not everything added is being watched",
     };
-    format!(
+    let mut out = format!(
         "Devices:  {}\nFiles:    {}\nVersions: {}\nHealth:   {health}\n",
         status.devices, status.files, status.versions
-    )
+    );
+    const SHOWN: usize = 5;
+    for problem in status.problems.iter().take(SHOWN) {
+        out.push_str(&format!("  {problem}\n"));
+    }
+    if status.problems.len() > SHOWN {
+        out.push_str(&format!("  and {} more\n", status.problems.len() - SHOWN));
+    }
+    out
 }
