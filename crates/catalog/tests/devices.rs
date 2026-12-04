@@ -25,7 +25,8 @@ fn a_new_catalog_is_empty() {
         catalog.read(Summary).unwrap(),
         SummaryOutput {
             devices: 0,
-            files: 0
+            files: 0,
+            versions: 0
         }
     );
 }
