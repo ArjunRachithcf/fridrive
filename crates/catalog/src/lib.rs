@@ -4,9 +4,16 @@
 //!
 //! This cut holds Devices, Files, their Versions, which Files are in the
 //! Trash, the Stores, the Library's Rule and the Copies each Store holds,
-//! and tells listeners when it changes. The signed change log, Jobs, Undo
-//! and Trash expiry arrive with the tickets that need them.
+//! tells listeners when it changes, and keeps every change in a signed log
+//! that Devices exchange with `ops_after` and `merge` (ADR 0003). Jobs,
+//! Undo and Trash expiry arrive with the tickets that need them.
 
+mod apply;
+mod log;
+
+pub use log::{Frontier, MergeReport, OpBatch, SignedOp};
+
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 
 /// Where the Catalog keeps its records.
 pub enum Db {
@@ -37,8 +44,14 @@ impl DeviceKey {
 }
 
 /// A Device's identity: its public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeviceId(pub [u8; 32]);
+
+impl std::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
 
 /// A File's identity: random, never derived from its path, so it survives
 /// renames and moves.
@@ -296,8 +309,8 @@ impl sealed::Run for FileAt {
     }
 }
 
-/// A File's Versions, oldest first, in the order this Device recorded
-/// them; a clock that goes backwards does not reorder history.
+/// A File's Versions, oldest first, in the order of the changes that
+/// recorded them; a clock that goes backwards does not reorder history.
 pub struct Versions(pub FileId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +540,23 @@ fn canonical(path: &Path) -> Result<Vec<u8>> {
     Ok(rebuilt.into_os_string().into_vec())
 }
 
+/// `fact` with its paths in canonical form, as it is logged.
+fn canonical_fact(fact: &Fact) -> Result<Fact> {
+    let mut fact = fact.clone();
+    match &mut fact {
+        Fact::FileAdded { path, .. }
+        | Fact::FileMoved { path, .. }
+        | Fact::VersionAdded { path, .. }
+        | Fact::StoreMoved { path, .. }
+        | Fact::StoreAdded {
+            kind: StoreKind::LocalDisk { path, .. },
+            ..
+        } => *path = PathBuf::from(OsString::from_vec(canonical(path)?)),
+        _ => {}
+    }
+    Ok(fact)
+}
+
 fn shown(path: &[u8]) -> String {
     Path::new(OsStr::from_bytes(path)).display().to_string()
 }
@@ -550,13 +580,6 @@ fn place(db: &Connection, file: FileId) -> Result<Option<Option<Vec<u8>>>> {
             |r| r.get(0),
         )
         .optional()?)
-}
-
-fn known(db: &Connection, file: FileId) -> Result<()> {
-    match place(db, file)? {
-        Some(_) => Ok(()),
-        None => Err(Error(format!("no File {file}"))),
-    }
 }
 
 fn to_i64(n: u64, what: &str) -> Result<i64> {
@@ -599,7 +622,6 @@ pub struct Catalog {
     db: Mutex<Connection>,
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
-    #[allow(dead_code)] // signs changes once they sync (ticket 06a)
     key: DeviceKey,
 }
 
@@ -647,18 +669,16 @@ impl Catalog {
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  min_copies INTEGER NOT NULL
              );
-             -- A row is never deleted: a lost Copy keeps it with held = 0,
-             -- so it is still newer than an older change saying it is held
-             -- when changes sync (ADR 0003).
+             -- A lost Copy keeps its row, with held = 0.
              CREATE TABLE IF NOT EXISTS copies (
                  version BLOB NOT NULL REFERENCES versions (id),
                  store BLOB NOT NULL REFERENCES stores (id),
-                 recorded_ms INTEGER NOT NULL, -- when `held` last changed, always after
-                                               -- the change before, whatever the clock says
+                 recorded_ms INTEGER NOT NULL, -- when `held` last changed
                  held INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
              );",
         )?;
+        conn.execute_batch(log::SCHEMA)?;
         // A Catalog made before Copies could be lost.
         let has_held: bool = conn.query_row(
             "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'held'",
@@ -671,6 +691,18 @@ impl Catalog {
                 [],
             )?;
         }
+        // A Catalog made before the change log: log what it holds.
+        let has_records: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)
+                 OR EXISTS (SELECT 1 FROM stores) OR EXISTS (SELECT 1 FROM rule)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_records && log::empty(&conn)? {
+            let tx = conn.unchecked_transaction()?;
+            apply::log_existing(&tx, &key, clock.now_ms())?;
+            tx.commit()?;
+        }
         Ok(Catalog {
             db: Mutex::new(conn),
             changed: tokio::sync::watch::Sender::new(()),
@@ -680,255 +712,110 @@ impl Catalog {
     }
 
     /// Every write goes through here, as one transaction: if any Fact is
-    /// refused, none of them are recorded.
+    /// refused, none of them are recorded. Each Fact that changes something
+    /// becomes an op in the change log, signed by this Device; a replay that
+    /// changes nothing leaves no op.
     ///
     /// The refusals (a path another File holds, a replay that differs from
     /// what was recorded) are invariants on this Device's own writes.
-    /// Merging changes from other Devices (ticket 06a) follows ADR 0003
-    /// instead: the newest change wins per field.
+    /// Changes merged from other Devices follow ADR 0003 instead: the newest
+    /// change wins per field.
     pub async fn record(&self, _by: Origin, facts: Vec<Fact>) -> Result<Receipt> {
         let mut db = self.lock();
         let tx = db.transaction()?;
-        let now = to_i64(self.clock.now_ms(), "clock time")?;
+        let now = self.clock.now_ms();
+        to_i64(now, "clock time")?;
+        let mut log = log::Writer::new(&tx, &self.key)?;
+        let mut changed = false;
         for fact in &facts {
-            match fact {
-                Fact::DeviceApproved { device } => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
-                        params![device.0.as_slice(), now],
-                    )?;
-                }
-                Fact::FileAdded { file, path } => {
-                    let path = canonical(path)?;
-                    match place(&tx, *file)? {
-                        Some(Some(at)) if at == path => {}
-                        Some(Some(at)) => {
-                            return Err(Error(format!(
-                                "File {file} is already at {}; record a move to change it",
-                                shown(&at)
-                            )));
-                        }
-                        Some(None) => {
-                            return Err(Error(format!(
-                                "File {file} is no longer at any path; record a move to place it"
-                            )));
-                        }
-                        None => {
-                            if let Some(other) = holder(&tx, &path)? {
-                                return Err(Error(format!(
-                                    "path {} is held by File {other}",
-                                    shown(&path)
-                                )));
-                            }
-                            tx.execute(
-                                "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
-                                params![file.0.as_slice(), path, now],
-                            )?;
-                        }
-                    }
-                }
-                Fact::FileMoved { file, path } => {
-                    let path = canonical(path)?;
-                    known(&tx, *file)?;
-                    tx.execute(
-                        "UPDATE files SET path = NULL WHERE path = ?2 AND id != ?1",
-                        params![file.0.as_slice(), path],
-                    )?;
-                    tx.execute(
-                        "UPDATE files SET path = ?2 WHERE id = ?1",
-                        params![file.0.as_slice(), path],
-                    )?;
-                }
-                Fact::VersionAdded {
-                    file,
-                    version,
-                    path,
-                    content,
-                    size,
-                    modified_ms,
-                } => {
-                    let path = canonical(path)?;
-                    known(&tx, *file)?;
-                    let size = to_i64(*size, "size")?;
-                    let modified_ms = to_i64(*modified_ms, "modified time")?;
-                    let inserted = tx.execute(
-                        "INSERT INTO versions
-                             (id, file, path, content, size, modified_ms, recorded_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                         ON CONFLICT (id) DO NOTHING",
-                        params![
-                            version.0.as_slice(),
-                            file.0.as_slice(),
-                            path,
-                            content,
-                            size,
-                            modified_ms,
-                            now
-                        ],
-                    )?;
-                    if inserted == 0 {
-                        let same: bool = tx.query_row(
-                            "SELECT file = ?2 AND path = ?3 AND content = ?4
-                                 AND size = ?5 AND modified_ms = ?6
-                             FROM versions WHERE id = ?1",
-                            params![
-                                version.0.as_slice(),
-                                file.0.as_slice(),
-                                path,
-                                content,
-                                size,
-                                modified_ms
-                            ],
-                            |r| r.get(0),
-                        )?;
-                        if !same {
-                            return Err(Error(format!(
-                                "Version {version} was already recorded differently"
-                            )));
-                        }
-                    }
-                }
-                Fact::FileTrashed { file } => {
-                    known(&tx, *file)?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO trash (file, trashed_ms) VALUES (?1, ?2)",
-                        params![file.0.as_slice(), now],
-                    )?;
-                }
-                Fact::FilePutBack { file } => {
-                    known(&tx, *file)?;
-                    tx.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
-                }
-                Fact::StoreAdded { store, kind } => {
-                    let (name, device, path, vault) = match kind {
-                        StoreKind::Vault { device, vault } => (VAULT, device, None, Some(vault)),
-                        StoreKind::LocalDisk { device, path } => {
-                            (LOCAL_DISK, device, Some(canonical(path)?), None)
-                        }
-                    };
-                    let id = store.0.as_slice();
-                    let fields = params![id, name, device.0.as_slice(), path];
-                    let same: Option<bool> = tx
-                        .query_row(
-                            "SELECT kind = ?2 AND device = ?3 AND path IS ?4 AND vault IS ?5
-                             FROM stores WHERE id = ?1",
-                            params![id, name, device.0.as_slice(), path, vault],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match same {
-                        Some(true) => {}
-                        Some(false) => {
-                            return Err(Error(format!(
-                                "Store {store} was already recorded differently"
-                            )));
-                        }
-                        None => {
-                            let twin: Option<[u8; 16]> = tx
-                                .query_row(
-                                    "SELECT id FROM stores
-                                     WHERE kind = ?2 AND device = ?3 AND path IS ?4 AND id != ?1",
-                                    fields,
-                                    |r| r.get(0),
-                                )
-                                .optional()?;
-                            if let Some(twin) = twin {
-                                return Err(Error(format!(
-                                    "that Store is already recorded, as Store {}",
-                                    StoreId(twin)
-                                )));
-                            }
-                            tx.execute(
-                                "INSERT INTO stores (id, kind, device, path, vault, added_at_ms)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                params![id, name, device.0.as_slice(), path, vault, now],
-                            )?;
-                        }
-                    }
-                }
-                Fact::StoreMoved { store, path } => {
-                    let path = canonical(path)?;
-                    let kind: Option<String> = tx
-                        .query_row(
-                            "SELECT kind FROM stores WHERE id = ?1",
-                            [store.0.as_slice()],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if kind.as_deref() != Some(LOCAL_DISK) {
-                        return Err(Error(format!("no local-disk Store {store}")));
-                    }
-                    let twin: Option<[u8; 16]> = tx
-                        .query_row(
-                            "SELECT id FROM stores
-                             WHERE kind = ?2 AND path = ?3 AND id != ?1
-                               AND device = (SELECT device FROM stores WHERE id = ?1)",
-                            params![store.0.as_slice(), LOCAL_DISK, path],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(twin) = twin {
-                        return Err(Error(format!(
-                            "that folder is already Store {}",
-                            StoreId(twin)
-                        )));
-                    }
-                    tx.execute(
-                        "UPDATE stores SET path = ?2 WHERE id = ?1",
-                        params![store.0.as_slice(), path],
-                    )?;
-                }
-                Fact::VaultReplaced { store, vault } => {
-                    let updated = tx.execute(
-                        "UPDATE stores SET vault = ?2 WHERE id = ?1 AND kind = ?3",
-                        params![store.0.as_slice(), vault, VAULT],
-                    )?;
-                    if updated == 0 {
-                        return Err(Error(format!("no Vault Store {store}")));
-                    }
-                    tx.execute(
-                        "UPDATE copies SET held = 0, recorded_ms = max(?2, recorded_ms + 1)
-                         WHERE store = ?1 AND held = 1",
-                        params![store.0.as_slice(), now],
-                    )?;
-                }
-                Fact::RuleSet { min_copies } => {
-                    if *min_copies == 0 {
-                        return Err(Error("a Rule needs at least 1 Copy".into()));
-                    }
-                    tx.execute(
-                        "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
-                         ON CONFLICT (one) DO UPDATE SET min_copies = excluded.min_copies",
-                        [min_copies],
-                    )?;
-                }
-                Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
-                    let exists = |sql: &str, id: &[u8]| -> Result<bool> {
-                        Ok(tx.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
-                    };
-                    if !exists("SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
-                        return Err(Error(format!("no Version {version}")));
-                    }
-                    if !exists("SELECT 1 FROM stores WHERE id = ?1", &store.0)? {
-                        return Err(Error(format!("no Store {store}")));
-                    }
-                    let held = matches!(fact, Fact::CopyAdded { .. });
-                    tx.execute(
-                        "INSERT INTO copies (version, store, recorded_ms, held)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (version, store) DO UPDATE
-                         SET held = excluded.held,
-                             recorded_ms = max(excluded.recorded_ms, copies.recorded_ms + 1)
-                         WHERE held != excluded.held",
-                        params![version.0.as_slice(), store.0.as_slice(), now, held],
-                    )?;
-                }
+            let fact = canonical_fact(fact)?;
+            apply::check(&tx, &fact)?;
+            let body = log::Body::Fact(fact);
+            if apply::apply(&tx, &body, now)? {
+                log.append(&tx, &body, now, now)?;
+                changed = true;
             }
         }
         tx.commit()?;
         drop(db);
-        self.changed.send_replace(());
+        if changed {
+            self.changed.send_replace(());
+        }
         Ok(Receipt { facts: facts.len() })
+    }
+
+    /// What this Catalog holds of each Device's changes, for another
+    /// Catalog's `ops_after`.
+    pub fn frontier(&self) -> Result<Frontier> {
+        log::frontier(&self.lock())
+    }
+
+    /// Every change this Catalog holds that `theirs` lacks.
+    pub fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch> {
+        log::ops_after(&self.lock(), theirs)
+    }
+
+    /// Takes in changes from another Catalog. Catalogs that hold the same
+    /// changes hold the same records, whatever order and however many
+    /// times the changes arrived.
+    ///
+    /// The whole batch is refused if any change in it is not signed by the
+    /// Device it names, or comes from a Device not approved here or by an
+    /// approval earlier in the batch. This Device is always approved here.
+    pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
+        let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
+        let mut bodies = Vec::with_capacity(batch.0.len());
+        for op in &batch.0 {
+            if !op.verified() {
+                return Err(Error(format!(
+                    "a change is not signed by Device {}",
+                    op.device()
+                )));
+            }
+            bodies.push(op.body()?);
+        }
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT id FROM devices")?;
+            for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
+                approved.insert(id?);
+            }
+        }
+        let mut waiting: Vec<_> = batch.0.iter().zip(&bodies).collect();
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(op, body)| {
+                if !approved.contains(&op.device()) {
+                    return true;
+                }
+                if let log::Body::Fact(Fact::DeviceApproved { device }) = body {
+                    approved.insert(*device);
+                }
+                false
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+        if let Some((op, _)) = waiting.first() {
+            return Err(Error(format!(
+                "changes from Device {} are refused: it is not approved",
+                op.device()
+            )));
+        }
+        let (fresh, in_order) = log::take(&tx, batch)?;
+        if in_order {
+            apply::apply_all(&tx, &fresh)?;
+        } else {
+            apply::replay(&tx)?;
+        }
+        tx.commit()?;
+        drop(db);
+        if !fresh.is_empty() {
+            self.changed.send_replace(());
+        }
+        Ok(MergeReport { added: fresh.len() })
     }
 
     /// Every write from now on, as a coalesced stream.

@@ -1,0 +1,463 @@
+//! How Facts change the Catalog's tables.
+//!
+//! `check` holds the refusals for this Device's own writes. `apply` makes
+//! the change and never refuses: ops merged from other Devices must apply
+//! the same way everywhere, so a clash resolves in clock order instead (a
+//! newer File at a path takes it; a newer Rule replaces the older), and an
+//! op whose File, Version or Store is not known yet changes nothing.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::log::{self, Body, SignedOp};
+use crate::{
+    DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, Result, StoreId, StoreKind, VAULT,
+    VersionId, holder, place, shown, to_i64,
+};
+
+/// Refuses a Fact this Device may not record, as documented on `Fact`.
+/// Paths are canonical already.
+pub(crate) fn check(db: &Connection, fact: &Fact) -> Result<()> {
+    match fact {
+        Fact::DeviceApproved { .. } => {}
+        Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {
+            known(db, *file)?
+        }
+        Fact::FileAdded { file, path } => {
+            let path = bytes(path);
+            match place(db, *file)? {
+                Some(Some(at)) if at == path => {}
+                Some(Some(at)) => {
+                    return Err(Error(format!(
+                        "File {file} is already at {}; record a move to change it",
+                        shown(&at)
+                    )));
+                }
+                Some(None) => {
+                    return Err(Error(format!(
+                        "File {file} is no longer at any path; record a move to place it"
+                    )));
+                }
+                None => {
+                    if let Some(other) = holder(db, path)? {
+                        return Err(Error(format!(
+                            "path {} is held by File {other}",
+                            shown(path)
+                        )));
+                    }
+                }
+            }
+        }
+        Fact::VersionAdded {
+            file,
+            version,
+            path,
+            content,
+            size,
+            modified_ms,
+        } => {
+            known(db, *file)?;
+            let same: Option<bool> = db
+                .query_row(
+                    "SELECT file = ?2 AND path = ?3 AND content = ?4
+                         AND size = ?5 AND modified_ms = ?6
+                     FROM versions WHERE id = ?1",
+                    params![
+                        version.0.as_slice(),
+                        file.0.as_slice(),
+                        bytes(path),
+                        content,
+                        to_i64(*size, "size")?,
+                        to_i64(*modified_ms, "modified time")?
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if same == Some(false) {
+                return Err(Error(format!(
+                    "Version {version} was already recorded differently"
+                )));
+            }
+        }
+        Fact::StoreAdded { store, kind } => {
+            let (name, device, path, vault) = columns(kind);
+            let id = store.0.as_slice();
+            let same: Option<bool> = db
+                .query_row(
+                    "SELECT kind = ?2 AND device = ?3 AND path IS ?4 AND vault IS ?5
+                     FROM stores WHERE id = ?1",
+                    params![id, name, device, path, vault],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match same {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(Error(format!(
+                        "Store {store} was already recorded differently"
+                    )));
+                }
+                None => {
+                    let twin: Option<[u8; 16]> = db
+                        .query_row(
+                            "SELECT id FROM stores
+                             WHERE kind = ?2 AND device = ?3 AND path IS ?4 AND id != ?1",
+                            params![id, name, device, path],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(twin) = twin {
+                        return Err(Error(format!(
+                            "that Store is already recorded, as Store {}",
+                            StoreId(twin)
+                        )));
+                    }
+                }
+            }
+        }
+        Fact::StoreMoved { store, path } => {
+            if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
+                return Err(Error(format!("no local-disk Store {store}")));
+            }
+            let twin: Option<[u8; 16]> = db
+                .query_row(
+                    "SELECT id FROM stores
+                     WHERE kind = ?2 AND path = ?3 AND id != ?1
+                       AND device = (SELECT device FROM stores WHERE id = ?1)",
+                    params![store.0.as_slice(), LOCAL_DISK, bytes(path)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(twin) = twin {
+                return Err(Error(format!(
+                    "that folder is already Store {}",
+                    StoreId(twin)
+                )));
+            }
+        }
+        Fact::VaultReplaced { store, .. } => {
+            if kind(db, *store)?.as_deref() != Some(VAULT) {
+                return Err(Error(format!("no Vault Store {store}")));
+            }
+        }
+        Fact::RuleSet { min_copies } => {
+            if *min_copies == 0 {
+                return Err(Error("a Rule needs at least 1 Copy".into()));
+            }
+        }
+        Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
+            if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
+                return Err(Error(format!("no Version {version}")));
+            }
+            if kind(db, *store)?.is_none() {
+                return Err(Error(format!("no Store {store}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the change `body` says, which happened at `at_ms`. Returns
+/// whether anything changed.
+pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
+    let at = to_i64(at_ms, "clock time")?;
+    let fact = match body {
+        Body::FileKept(file) => {
+            let n = db.execute(
+                "INSERT OR IGNORE INTO files (id, path, added_at_ms) VALUES (?1, NULL, ?2)",
+                params![file.0.as_slice(), at],
+            )?;
+            return Ok(n > 0);
+        }
+        Body::Fact(fact) => fact,
+    };
+    let changed = match fact {
+        Fact::DeviceApproved { device } => db.execute(
+            "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
+            params![device.0.as_slice(), at],
+        )?,
+        Fact::FileAdded { file, path } => {
+            let path = bytes(path);
+            match place(db, *file)? {
+                None => {
+                    db.execute("UPDATE files SET path = NULL WHERE path = ?1", [path])?;
+                    db.execute(
+                        "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
+                        params![file.0.as_slice(), path, at],
+                    )?
+                }
+                Some(at) => put(db, *file, at, path)?,
+            }
+        }
+        Fact::FileMoved { file, path } => match place(db, *file)? {
+            None => 0,
+            Some(at) => put(db, *file, at, bytes(path))?,
+        },
+        Fact::VersionAdded {
+            file,
+            version,
+            path,
+            content,
+            size,
+            modified_ms,
+        } => {
+            if place(db, *file)?.is_none() {
+                return Ok(false);
+            }
+            db.execute(
+                "INSERT INTO versions
+                     (id, file, path, content, size, modified_ms, recorded_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO NOTHING",
+                params![
+                    version.0.as_slice(),
+                    file.0.as_slice(),
+                    bytes(path),
+                    content,
+                    to_i64(*size, "size")?,
+                    to_i64(*modified_ms, "modified time")?,
+                    at
+                ],
+            )?
+        }
+        Fact::FileTrashed { file } => {
+            if place(db, *file)?.is_none() {
+                return Ok(false);
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO trash (file, trashed_ms) VALUES (?1, ?2)",
+                params![file.0.as_slice(), at],
+            )?
+        }
+        Fact::FilePutBack { file } => {
+            db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
+        }
+        Fact::StoreAdded { store, kind } => {
+            let (name, device, path, vault) = columns(kind);
+            db.execute(
+                "INSERT OR IGNORE INTO stores (id, kind, device, path, vault, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![store.0.as_slice(), name, device, path, vault, at],
+            )?
+        }
+        Fact::StoreMoved { store, path } => db.execute(
+            "UPDATE stores SET path = ?2 WHERE id = ?1 AND kind = ?3 AND path != ?2",
+            params![store.0.as_slice(), bytes(path), LOCAL_DISK],
+        )?,
+        Fact::VaultReplaced { store, vault } => {
+            if kind(db, *store)?.as_deref() != Some(VAULT) {
+                return Ok(false);
+            }
+            db.execute(
+                "UPDATE stores SET vault = ?2 WHERE id = ?1 AND vault != ?2",
+                params![store.0.as_slice(), vault],
+            )? + db.execute(
+                "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE store = ?1 AND held = 1",
+                params![store.0.as_slice(), at],
+            )?
+        }
+        Fact::RuleSet { min_copies } => db.execute(
+            "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
+             ON CONFLICT (one) DO UPDATE SET min_copies = excluded.min_copies
+             WHERE min_copies != excluded.min_copies",
+            [min_copies],
+        )?,
+        Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
+            if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)?
+                || kind(db, *store)?.is_none()
+            {
+                return Ok(false);
+            }
+            let held = matches!(fact, Fact::CopyAdded { .. });
+            db.execute(
+                "INSERT INTO copies (version, store, recorded_ms, held)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (version, store) DO UPDATE
+                 SET held = excluded.held, recorded_ms = excluded.recorded_ms
+                 WHERE held != excluded.held",
+                params![version.0.as_slice(), store.0.as_slice(), at, held],
+            )?
+        }
+    };
+    Ok(changed > 0)
+}
+
+/// Applies `ops`, which come after every op applied so far, in order.
+pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
+    for op in ops {
+        apply(db, &op.body()?, op.at_ms())?;
+    }
+    Ok(())
+}
+
+/// Builds the tables again from the whole log. This is what merging an op
+/// older than the newest one applied costs: fine for a Library of some
+/// hundred thousand records; past that, undo only the ops newer than the
+/// arrival and apply them again.
+pub(crate) fn replay(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DELETE FROM copies; DELETE FROM trash; DELETE FROM versions;
+         DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;",
+    )?;
+    apply_all(db, &log::all(db)?)
+}
+
+/// Logs the records of a Catalog made before the change log, so that
+/// replaying the log gives them back as they are, times included.
+pub(crate) fn log_existing(db: &Connection, key: &DeviceKey, now: u64) -> Result<()> {
+    type Op = (Body, i64);
+    let path = |b: Vec<u8>| PathBuf::from(OsString::from_vec(b));
+    let mut ops: Vec<Op> = Vec::new();
+    let mut each = |sql: &str, op: &dyn Fn(&Row) -> rusqlite::Result<Op>| -> Result<()> {
+        let mut stmt = db.prepare(sql)?;
+        for row in stmt.query_map([], op)? {
+            ops.push(row?);
+        }
+        Ok(())
+    };
+    each(
+        "SELECT id, approved_at_ms FROM devices ORDER BY rowid",
+        &|r| {
+            let device = DeviceId(r.get(0)?);
+            Ok((Body::Fact(Fact::DeviceApproved { device }), r.get(1)?))
+        },
+    )?;
+    each(
+        "SELECT id, device, path, vault, added_at_ms FROM stores ORDER BY rowid",
+        &|r| {
+            let device = DeviceId(r.get(1)?);
+            let kind = match r.get::<_, Option<Vec<u8>>>(2)? {
+                Some(p) => StoreKind::LocalDisk {
+                    device,
+                    path: path(p),
+                },
+                None => StoreKind::Vault {
+                    device,
+                    vault: r.get(3)?,
+                },
+            };
+            let store = StoreId(r.get(0)?);
+            Ok((Body::Fact(Fact::StoreAdded { store, kind }), r.get(4)?))
+        },
+    )?;
+    each(
+        "SELECT id, path, added_at_ms FROM files ORDER BY rowid",
+        &|r| {
+            let file = FileId(r.get(0)?);
+            let body = match r.get::<_, Option<Vec<u8>>>(1)? {
+                Some(p) => Body::Fact(Fact::FileAdded {
+                    file,
+                    path: path(p),
+                }),
+                None => Body::FileKept(file),
+            };
+            Ok((body, r.get(2)?))
+        },
+    )?;
+    each(
+        "SELECT file, id, path, content, size, modified_ms, recorded_ms
+         FROM versions ORDER BY seq",
+        &|r| {
+            let fact = Fact::VersionAdded {
+                file: FileId(r.get(0)?),
+                version: VersionId(r.get(1)?),
+                path: path(r.get(2)?),
+                content: r.get(3)?,
+                size: r.get::<_, i64>(4)? as u64,
+                modified_ms: r.get::<_, i64>(5)? as u64,
+            };
+            Ok((Body::Fact(fact), r.get(6)?))
+        },
+    )?;
+    each("SELECT file, trashed_ms FROM trash ORDER BY rowid", &|r| {
+        let file = FileId(r.get(0)?);
+        Ok((Body::Fact(Fact::FileTrashed { file }), r.get(1)?))
+    })?;
+    each(
+        "SELECT version, store, held, recorded_ms FROM copies ORDER BY rowid",
+        &|r| {
+            let (version, store) = (VersionId(r.get(0)?), StoreId(r.get(1)?));
+            let fact = match r.get(2)? {
+                true => Fact::CopyAdded { version, store },
+                false => Fact::CopyLost { version, store },
+            };
+            Ok((Body::Fact(fact), r.get(3)?))
+        },
+    )?;
+    each(
+        &format!(
+            "SELECT min_copies, {} FROM rule",
+            to_i64(now, "clock time")?
+        ),
+        &|r| {
+            let fact = Fact::RuleSet {
+                min_copies: r.get(0)?,
+            };
+            Ok((Body::Fact(fact), r.get(1)?))
+        },
+    )?;
+    let mut writer = log::Writer::new(db, key)?;
+    for (body, at) in ops {
+        writer.append(db, &body, at as u64, now)?;
+    }
+    Ok(())
+}
+
+/// Puts a known File at `path`, where `at` is where it is now. A File
+/// already at `path` is no longer at any path. Returns how many Files
+/// changed.
+fn put(db: &Connection, file: FileId, at: Option<Vec<u8>>, path: &[u8]) -> Result<usize> {
+    if at.as_deref() == Some(path) {
+        return Ok(0);
+    }
+    db.execute(
+        "UPDATE files SET path = NULL WHERE path = ?2 AND id != ?1",
+        params![file.0.as_slice(), path],
+    )?;
+    Ok(db.execute(
+        "UPDATE files SET path = ?2 WHERE id = ?1",
+        params![file.0.as_slice(), path],
+    )?)
+}
+
+fn bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_bytes()
+}
+
+type StoreColumns<'a> = (
+    &'static str,
+    &'a [u8],
+    Option<&'a [u8]>,
+    Option<&'a [u8; 16]>,
+);
+
+fn columns(kind: &StoreKind) -> StoreColumns<'_> {
+    match kind {
+        StoreKind::Vault { device, vault } => (VAULT, &device.0, None, Some(vault)),
+        StoreKind::LocalDisk { device, path } => (LOCAL_DISK, &device.0, Some(bytes(path)), None),
+    }
+}
+
+fn kind(db: &Connection, store: StoreId) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT kind FROM stores WHERE id = ?1",
+            [store.0.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn exists(db: &Connection, sql: &str, id: &[u8]) -> Result<bool> {
+    Ok(db.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
+}
+
+fn known(db: &Connection, file: FileId) -> Result<()> {
+    match place(db, file)? {
+        Some(_) => Ok(()),
+        None => Err(Error(format!("no File {file}"))),
+    }
+}
