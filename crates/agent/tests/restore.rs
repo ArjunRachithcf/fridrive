@@ -86,12 +86,46 @@ impl RunningAgent {
 }
 
 /// A folder to watch and a home for the Agent, side by side.
+/// Resolved, as the Agent keeps them (on macOS the temporary folder is
+/// behind a symbolic link), so paths the Agent reports compare equal.
+/// `paths_through_a_symbolic_link_find_the_same_files` covers the rest.
 fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    let folder = root.path().join("watched");
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let home = real.join("home");
+    let folder = real.join("watched");
     std::fs::create_dir(&folder).unwrap();
     (root, home, folder)
+}
+
+#[tokio::test]
+async fn paths_through_a_symbolic_link_find_the_same_files() {
+    let (root, home, folder) = dirs();
+    std::fs::write(folder.join("kept.txt"), "kept").unwrap();
+    std::fs::write(folder.join("gone.txt"), "gone").unwrap();
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    // Added through the link, too.
+    let agent = watching(&home, &link).await;
+
+    let listed = agent.versions(&link.join("kept.txt")).await;
+    assert_eq!(listed.path, folder.join("kept.txt"));
+    std::fs::remove_file(folder.join("gone.txt")).unwrap();
+    let trashed = agent
+        .wait_for(&link.join("gone.txt"), |v| v.trashed_ms.is_some())
+        .await;
+    let restored = agent
+        .client()
+        .await
+        .restore(&link.join("gone.txt"), trashed.versions[0].recorded_ms)
+        .await
+        .unwrap();
+    assert!(restored.put_back);
+    assert_eq!(restored.path, folder.join("gone.txt"));
+    assert_eq!(
+        std::fs::read_to_string(folder.join("gone.txt")).unwrap(),
+        "gone"
+    );
 }
 
 /// Bytes that span several chunks, different for each `seed`.
@@ -329,69 +363,6 @@ async fn restoring_a_path_that_is_now_a_folder_is_refused() {
 }
 
 #[tokio::test]
-async fn a_watched_folder_now_on_another_device_is_missing_not_deleted() {
-    // An unmounted disk leaves an empty mountpoint on the disk below; here
-    // a link to an empty folder on another device stands in for it.
-    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-        return; // no second device to use (macOS)
-    };
-    let (root, home, folder) = dirs();
-    use std::os::unix::fs::MetadataExt;
-    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
-    if dev(other.path()) == dev(root.path()) {
-        return;
-    }
-    std::fs::write(folder.join("a.txt"), "a").unwrap();
-    std::fs::write(folder.join("b.txt"), "b").unwrap();
-    let agent = watching(&home, &folder).await;
-    let a_ms = agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms;
-
-    let away = root.path().join("unplugged");
-    std::fs::rename(&folder, &away).unwrap();
-    std::os::unix::fs::symlink(other.path(), &folder).unwrap();
-    // A restore does not write onto the other device.
-    let refused = agent
-        .client()
-        .await
-        .restore(&folder.join("a.txt"), a_ms)
-        .await;
-    let Err(ClientError::Rpc(e)) = refused else {
-        panic!("expected a refusal, got {refused:?}");
-    };
-    assert_eq!(e.code, RpcError::BUSY);
-    assert!(e.message.contains("is missing"), "{}", e.message);
-    assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
-
-    // Nor does the scan after a restart take its Files for deleted.
-    drop(agent);
-    let agent = start(&home).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = agent.client().await.status().await.unwrap();
-        if status.health == Health::Incomplete && status.problems[0].contains("missing") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never missing: {status:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    for name in ["a.txt", "b.txt"] {
-        assert_eq!(agent.versions(&folder.join(name)).await.trashed_ms, None);
-    }
-
-    // Back on its own device, it is watched again.
-    std::fs::remove_file(&folder).unwrap();
-    std::fs::rename(&away, &folder).unwrap();
-    agent.wait_until_ok().await;
-    std::fs::write(folder.join("c.txt"), "settles the return").unwrap();
-    agent
-        .wait_for(&folder.join("c.txt"), |v| v.versions.len() == 1)
-        .await;
-    for name in ["a.txt", "b.txt"] {
-        assert_eq!(agent.versions(&folder.join(name)).await.trashed_ms, None);
-    }
-}
-
-#[tokio::test]
 async fn a_temporary_file_left_by_a_restore_is_removed() {
     let (_root, home, folder) = dirs();
     let leftover = folder.join(".notes.txt.fridrive-restore.tmp");
@@ -442,6 +413,16 @@ async fn a_folder_on_another_volume_is_missing_until_added_again() {
 
     let agent = start(&home).await;
     wait_until_missing(&agent).await;
+    let a_ms = agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms;
+    let refused = agent
+        .client()
+        .await
+        .restore(&folder.join("a.txt"), a_ms)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.code, RpcError::BUSY);
     std::fs::remove_file(folder.join("a.txt")).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
@@ -455,29 +436,33 @@ async fn a_folder_on_another_volume_is_missing_until_added_again() {
 }
 
 #[tokio::test]
-async fn an_empty_mountpoint_of_a_folder_kept_without_a_volume_trashes_nothing() {
-    // A folder kept by an Agent from before volumes were, started while its
-    // disk is unmounted: an empty mountpoint, on another volume, in its
-    // place.
-    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-        return; // no second volume to use (macOS)
-    };
-    let (root, home, folder) = dirs();
-    let folder = std::fs::canonicalize(&folder).unwrap();
+async fn a_file_seen_on_another_volume_is_neither_trashed_nor_restored_here() {
+    // As when its disk, mounted inside the watched folder, is unplugged:
+    // the nearest folder still there is on another volume than it was.
+    use std::os::unix::ffi::OsStrExt;
+    let (_root, home, folder) = dirs();
     std::fs::write(folder.join("a.txt"), "a").unwrap();
+    std::fs::write(folder.join("b.txt"), "b").unwrap();
     let a_ms = {
         let agent = watching(&home, &folder).await;
         agent.versions(&folder.join("a.txt")).await.versions[0].recorded_ms
     };
-    set_folder_volume(&home, &folder, None);
-    let away = root.path().join("unmounted");
-    std::fs::rename(&folder, &away).unwrap();
-    std::os::unix::fs::symlink(other.path(), &folder).unwrap();
+    index(&home)
+        .execute(
+            "UPDATE seen SET volume = ?2 WHERE path = ?1",
+            rusqlite::params![
+                folder.join("a.txt").as_os_str().as_bytes(),
+                b"the unplugged disk".as_slice()
+            ],
+        )
+        .unwrap();
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    std::fs::remove_file(folder.join("b.txt")).unwrap();
 
     let agent = start(&home).await;
-    agent.wait_until_ok().await;
-    // Time for the scan on start, which finds a.txt gone.
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    agent
+        .wait_for(&folder.join("b.txt"), |v| v.trashed_ms.is_some())
+        .await;
     assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
     let refused = agent
         .client()
@@ -489,7 +474,7 @@ async fn an_empty_mountpoint_of_a_folder_kept_without_a_volume_trashes_nothing()
     };
     assert_eq!(e.code, RpcError::BUSY);
     assert!(e.message.contains("not connected"), "{}", e.message);
-    assert!(!other.path().join("a.txt").exists());
+    assert!(!folder.join("a.txt").exists());
 }
 
 #[tokio::test]

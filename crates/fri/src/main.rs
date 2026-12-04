@@ -2,7 +2,7 @@
 //! Agent over the local socket and never opens the database or keys (ADR 0002).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use fridrive_protocol::{
     Client, FileVersions, Health, PROTOCOL_VERSION, Restored, Status, home, shown_time, socket_path,
@@ -160,25 +160,10 @@ fn render_restored(r: &Restored) -> String {
     }
 }
 
-/// An absolute path for `file`, with symbolic links resolved in the part
-/// that exists; the rest may be gone, such as a File in the Trash.
+/// `file` as the Agent knows it: see `fridrive_protocol::resolve`.
 fn resolve(file: &str) -> Result<PathBuf, String> {
-    let cannot = |why: String| format!("{file}: {why}");
-    let path = std::path::absolute(file).map_err(|e| cannot(e.to_string()))?;
-    let mut existing: &Path = &path;
-    let mut missing = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return Ok(missing.iter().rev().fold(real, |p, name| p.join(name)));
-        }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                missing.push(name);
-                existing = parent;
-            }
-            _ => return Err(cannot("cannot resolve this path".into())),
-        }
-    }
+    let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+    fridrive_protocol::resolve(&path)
 }
 
 /// Milliseconds since the Unix epoch for a time given on the command line,

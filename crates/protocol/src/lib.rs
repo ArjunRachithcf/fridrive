@@ -68,6 +68,30 @@ pub fn shown_time(ms: u64) -> String {
     }
 }
 
+/// An absolute path with symbolic links resolved (`/var` becomes
+/// `/private/var` on macOS), the way the Agent keeps watched folders: the
+/// part that exists is resolved and the rest, such as a deleted File's
+/// name, appended. The Agent resolves every path it is given this way.
+pub fn resolve(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return Ok(missing.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return Err(format!("{}: cannot resolve this path", path.display())),
+        }
+    }
+}
+
 /// The Agent's socket inside `home`.
 pub fn socket_path(home: &Path) -> PathBuf {
     home.join("agent.sock")

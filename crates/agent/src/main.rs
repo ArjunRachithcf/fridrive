@@ -120,7 +120,7 @@ impl Agent {
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
         let VersionsOf { file: path } = parse(params)?;
-        absolute(&path)?;
+        let path = resolved(&path)?;
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let not_found = || {
@@ -154,7 +154,7 @@ impl Agent {
 
     async fn restore(&self, params: Value) -> Result<Value, RpcError> {
         let Restore { file, at_ms } = parse(params)?;
-        absolute(&file)?;
+        let file = resolved(&file)?;
         // Not held while restoring, so other calls are answered.
         let folders = self.folders().await?;
         match folders.restore(file, at_ms).await {
@@ -186,15 +186,10 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| rpc_error(RpcError::INVALID_PARAMS, e.to_string()))
 }
 
-fn absolute(path: &Path) -> Result<(), RpcError> {
-    if path.is_absolute() {
-        Ok(())
-    } else {
-        Err(rpc_error(
-            RpcError::INVALID_PARAMS,
-            format!("{} is not an absolute path", path.display()),
-        ))
-    }
+/// A path a client gave, resolved the way watched folders are, so a path
+/// through a symbolic link finds the same Files.
+fn resolved(path: &Path) -> Result<PathBuf, RpcError> {
+    fridrive_protocol::resolve(path).map_err(|why| rpc_error(RpcError::INVALID_PARAMS, why))
 }
 
 fn no_library() -> RpcError {
