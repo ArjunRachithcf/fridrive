@@ -217,6 +217,15 @@ pub enum Fact {
         version: VersionId,
         store: StoreId,
     },
+    /// A Store no longer holds a Copy of a Version, such as when a pack it
+    /// needs is gone from the Store. The loss is kept, not forgotten, so a
+    /// Copy recorded as held before it does not come back when Devices
+    /// sync (ADR 0003); a `CopyAdded` after it does. Recording it again
+    /// changes nothing; an unknown Version or Store is an error.
+    CopyLost {
+        version: VersionId,
+        store: StoreId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,7 +461,8 @@ pub struct Placements;
 pub struct Placement {
     pub file: FileId,
     pub version: VersionId,
-    /// The Stores holding a Copy, in the order the Copies were recorded.
+    /// The Stores holding a Copy, in the order each Store's Copy was first
+    /// recorded; a Copy lost is left out.
     pub stores: Vec<StoreId>,
 }
 
@@ -463,7 +473,7 @@ impl sealed::Run for Placements {
     fn run(&self, db: &Connection) -> Result<Vec<Placement>> {
         let mut stmt = db.prepare(
             "SELECT versions.file, versions.id, copies.store FROM versions
-             LEFT JOIN copies ON copies.version = versions.id
+             LEFT JOIN copies ON copies.version = versions.id AND copies.held = 1
              ORDER BY versions.seq, copies.rowid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -637,13 +647,30 @@ impl Catalog {
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  min_copies INTEGER NOT NULL
              );
+             -- A row is never deleted: a lost Copy keeps it with held = 0,
+             -- so it is still newer than an older change saying it is held
+             -- when changes sync (ADR 0003).
              CREATE TABLE IF NOT EXISTS copies (
                  version BLOB NOT NULL REFERENCES versions (id),
                  store BLOB NOT NULL REFERENCES stores (id),
-                 recorded_ms INTEGER NOT NULL,
+                 recorded_ms INTEGER NOT NULL, -- when `held` last changed, always after
+                                               -- the change before, whatever the clock says
+                 held INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
              );",
         )?;
+        // A Catalog made before Copies could be lost.
+        let has_held: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'held'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_held {
+            conn.execute(
+                "ALTER TABLE copies ADD COLUMN held INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
         Ok(Catalog {
             db: Mutex::new(conn),
             changed: tokio::sync::watch::Sender::new(()),
@@ -859,7 +886,11 @@ impl Catalog {
                     if updated == 0 {
                         return Err(Error(format!("no Vault Store {store}")));
                     }
-                    tx.execute("DELETE FROM copies WHERE store = ?1", [store.0.as_slice()])?;
+                    tx.execute(
+                        "UPDATE copies SET held = 0, recorded_ms = max(?2, recorded_ms + 1)
+                         WHERE store = ?1 AND held = 1",
+                        params![store.0.as_slice(), now],
+                    )?;
                 }
                 Fact::RuleSet { min_copies } => {
                     if *min_copies == 0 {
@@ -871,7 +902,7 @@ impl Catalog {
                         [min_copies],
                     )?;
                 }
-                Fact::CopyAdded { version, store } => {
+                Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
                     let exists = |sql: &str, id: &[u8]| -> Result<bool> {
                         Ok(tx.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
                     };
@@ -881,10 +912,15 @@ impl Catalog {
                     if !exists("SELECT 1 FROM stores WHERE id = ?1", &store.0)? {
                         return Err(Error(format!("no Store {store}")));
                     }
+                    let held = matches!(fact, Fact::CopyAdded { .. });
                     tx.execute(
-                        "INSERT OR IGNORE INTO copies (version, store, recorded_ms)
-                         VALUES (?1, ?2, ?3)",
-                        params![version.0.as_slice(), store.0.as_slice(), now],
+                        "INSERT INTO copies (version, store, recorded_ms, held)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (version, store) DO UPDATE
+                         SET held = excluded.held,
+                             recorded_ms = max(excluded.recorded_ms, copies.recorded_ms + 1)
+                         WHERE held != excluded.held",
+                        params![version.0.as_slice(), store.0.as_slice(), now, held],
                     )?;
                 }
             }

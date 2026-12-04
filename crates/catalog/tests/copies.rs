@@ -399,3 +399,59 @@ async fn a_vault_made_again_holds_none_of_the_old_copies() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_lost_copy_no_longer_counts() {
+    let catalog = catalog();
+    let (vault_store, disk_store) = (StoreId::new(), StoreId::new());
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store: vault_store,
+                kind: vault(),
+            },
+            Fact::StoreAdded {
+                store: disk_store,
+                kind: disk("/media/backup"),
+            },
+            Fact::RuleSet { min_copies: 2 },
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/tax.pdf").await;
+    let copy = |store| Fact::CopyAdded { version, store };
+    record(&catalog, vec![copy(vault_store), copy(disk_store)])
+        .await
+        .unwrap();
+
+    let lost = Fact::CopyLost {
+        version,
+        store: disk_store,
+    };
+    record(&catalog, vec![lost.clone()]).await.unwrap();
+    let placement = catalog.read(Placements).unwrap().remove(0);
+    assert_eq!(placement.stores, vec![vault_store]);
+    let rule = catalog.read(LibraryRule).unwrap().unwrap();
+    assert_eq!(rule.missing(&placement), 1);
+
+    // Lost again changes nothing; an unknown Version is an error.
+    record(&catalog, vec![lost]).await.unwrap();
+    let unknown = Fact::CopyLost {
+        version: VersionId::new(),
+        store: disk_store,
+    };
+    assert!(record(&catalog, vec![unknown]).await.is_err());
+    assert_eq!(
+        catalog.read(Placements).unwrap()[0].stores,
+        vec![vault_store]
+    );
+
+    // Copied again, it counts again.
+    record(&catalog, vec![copy(disk_store)]).await.unwrap();
+    assert_eq!(
+        catalog.read(Placements).unwrap()[0].stores,
+        vec![vault_store, disk_store]
+    );
+}

@@ -17,7 +17,8 @@ const USAGE: &str = "usage: fri <command>
 commands:
   init           create a new Library on this Device
   add <folder>   watch a folder and keep a Version of every saved change
-  status         show the Library's state
+  status         show the Library's state, and which Files have fewer
+                 Copies than the Rule asks for
   store add [--same-disk] <folder>
                  keep encrypted Copies in a folder, such as one on an
                  external drive; --same-disk accepts a folder on the disk
@@ -293,6 +294,27 @@ fn render(status: &Status) -> String {
             }
         }
     }
-    out.push_str(&format!("Rule:     {}\n", render_rule(status.rule)));
+    out.push_str(&format!("Rule:     {}", render_rule(status.rule)));
+    let Some(rule) = status.rule else {
+        out.push('\n');
+        return out;
+    };
+    match status.files_short {
+        0 => out.push_str(" (met)\n"),
+        1 => out.push_str(" (short for 1 File)\n"),
+        n => out.push_str(&format!(" (short for {n} Files)\n")),
+    }
+    for file in &status.short {
+        out.push_str(&format!(
+            "  {}: {} of {} Copies\n",
+            file.path.display(),
+            file.copies,
+            rule.min_copies
+        ));
+    }
+    let listed = status.short.len() as u64;
+    if status.files_short > listed {
+        out.push_str(&format!("  and {} more\n", status.files_short - listed));
+    }
     out
 }

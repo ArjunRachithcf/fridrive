@@ -23,12 +23,14 @@ impl Drop for RunningAgent {
 }
 
 /// Starts an Agent that closes the pack being filled as soon as a move
-/// needs it, so small Versions are copied without waiting.
+/// needs it, so small Versions are copied without waiting, and checks its
+/// Stores often.
 async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CHECK_MS", "100")
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -235,4 +237,60 @@ async fn a_store_holding_a_different_pack_is_passed_over_for_that_version() {
     every_version_has(&home, 2, 2).await;
     assert!(files(&b, ".pack").contains_key(&next));
     assert_eq!(std::fs::read(a.join(&next)).unwrap(), b"not that pack");
+}
+
+#[tokio::test]
+async fn a_pack_deleted_from_a_store_is_noticed_and_put_back() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 2, 2).await;
+    let before = files(&disk, ".pack");
+    assert!(before.len() >= 2, "{:?}", before.keys());
+
+    // Someone deletes one pack from the Store; nobody tells the Agent.
+    let gone = before.keys().next().unwrap().clone();
+    std::fs::remove_file(disk.join(&gone)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while files(&disk, ".pack") != before {
+        assert!(Instant::now() < deadline, "{gone} was never put back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    every_version_has(&home, 2, 2).await;
+    store_packs_are_whole(&home, &disk, true);
+}
+
+#[tokio::test]
+async fn a_disk_that_is_not_connected_has_lost_nothing() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 2).await;
+
+    // Unplugged: its mountpoint is left as an empty folder.
+    let unplugged = disk.with_file_name("unplugged");
+    std::fs::rename(&disk, &unplugged).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    // Many checks later, its Copy still counts.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(copies(&home), vec![2]);
+
+    // Plugged in again, it holds the same packs.
+    std::fs::remove_dir(&disk).unwrap();
+    std::fs::rename(&unplugged, &disk).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(copies(&home), vec![2]);
+    store_packs_are_whole(&home, &disk, true);
 }

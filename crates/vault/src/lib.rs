@@ -445,11 +445,17 @@ impl Vault {
         }
         let mut bytes = vec![0; end as usize];
         File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
-        let id: String = self.id.iter().map(|b| format!("{b:02x}")).collect();
         Ok(Pack {
-            name: format!("{id}-{n:08}"),
+            name: self.pack_name(n),
             bytes,
         })
+    }
+
+    /// The name pack `n` is kept under in every Store (see [`Pack::name`]),
+    /// to check a Store still holds it without reading it.
+    pub fn pack_name(&self, n: u32) -> String {
+        let id: String = self.id.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{id}-{n:08}")
     }
 
     /// Cuts `content` into chunks and appends the new ones to packs, without
