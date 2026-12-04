@@ -2,7 +2,7 @@
 //! Every client talks to it over the local socket (ADR 0002).
 
 use std::fs::File;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod disk;
 mod folders;
 mod library;
 
@@ -245,39 +246,72 @@ impl Agent {
         if stores.iter().any(|s| s.kind == kind) {
             return Ok(Value::Null);
         }
-        // Device numbers can change across reboots, but at one moment two
-        // folders with the same one are on the same file system. The system
-        // disk counts too: an external drive's mountpoint left empty when it
-        // is unplugged is a folder there. Two volumes or subvolumes on one
-        // physical disk still pass; telling them apart needs the platform's
-        // disk APIs.
-        let disk_of = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).map_err(internal);
-        let store_disk = disk_of(&folder)?;
-        if !same_disk && (store_disk == disk_of(&home)? || store_disk == disk_of(Path::new("/"))?) {
-            return Err(invalid(format!(
-                "{} is on the same disk as this Device's Vault or its system, so \
-                 a Copy there would not survive that disk failing; to add it \
-                 anyway, ask for a Store on the same disk",
-                folder.display()
-            )));
-        }
-        // A marker this Library wrote for a Store it never recorded (the
-        // Agent stopped in between) is taken up again.
-        let marked = fridrive_store::LocalDisk::id_in(&folder)
+        // The Store this Library already knows in this folder, when its
+        // drive is now mounted somewhere else.
+        let marked: Option<StoreId> = fridrive_store::LocalDisk::id_in(&folder)
             .map_err(|e| invalid(e.to_string()))?
             .and_then(|marker| {
                 let (library_id, store) = marker.split_once(' ')?;
-                let store: StoreId = store.parse().ok()?;
-                (library_id == library.id && !stores.iter().any(|s| s.store == store))
-                    .then_some(store)
+                (library_id == library.id).then_some(store.parse().ok()?)
             });
-        let store = marked.unwrap_or_else(StoreId::new);
-        let marker = format!("{} {store}", library.id);
-        fridrive_store::LocalDisk::create(folder, &marker).map_err(|e| invalid(e.to_string()))?;
-        let added = Fact::StoreAdded { store, kind };
+        let moved = marked.filter(|marked| {
+            stores.iter().any(|s| {
+                s.store == *marked
+                    && matches!(s.kind, StoreKind::LocalDisk { device, .. } if device == library.device)
+            })
+        });
+        // This Device's other local-disk Stores.
+        let others: Vec<&Path> = stores
+            .iter()
+            .filter(|s| Some(s.store) != moved)
+            .filter_map(|s| match &s.kind {
+                StoreKind::LocalDisk { device, path } if *device == library.device => {
+                    Some(path.as_path())
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(other) = others.iter().find(|other| overlap(&folder, other)) {
+            return Err(invalid(format!(
+                "{} overlaps the Store {}",
+                folder.display(),
+                other.display()
+            )));
+        }
+        // The system disk counts too: an external drive's mountpoint left
+        // empty when it is unplugged is a folder there. A Store that is not
+        // reachable now is not compared.
+        let disk = disk::of(&folder).map_err(internal)?;
+        let mut shared = vec![disk::of(&home).map_err(internal)?];
+        shared.push(disk::of(Path::new("/")).map_err(internal)?);
+        shared.extend(others.iter().filter_map(|other| disk::of(other).ok()));
+        if !same_disk && shared.contains(&disk) {
+            return Err(invalid(format!(
+                "{} is on the same disk as this Device's Vault, its system or \
+                 another Store, so its Copies would not survive that disk \
+                 failing; to add it anyway, ask for a Store on the same disk",
+                folder.display()
+            )));
+        }
+        let fact = match moved {
+            Some(store) => Fact::StoreMoved {
+                store,
+                path: folder,
+            },
+            None => {
+                // A marker this Library wrote for a Store it never recorded
+                // (the Agent stopped in between) is taken up again.
+                let unrecorded = marked.filter(|m| !stores.iter().any(|s| s.store == *m));
+                let store = unrecorded.unwrap_or_else(StoreId::new);
+                let marker = format!("{} {store}", library.id);
+                fridrive_store::LocalDisk::create(folder, &marker)
+                    .map_err(|e| invalid(e.to_string()))?;
+                Fact::StoreAdded { store, kind }
+            }
+        };
         library
             .catalog
-            .record(Origin::User, vec![added])
+            .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
         Ok(Value::Null)

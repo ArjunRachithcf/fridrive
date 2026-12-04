@@ -215,12 +215,11 @@ impl Folders {
     pub fn start(
         home: &Path,
         catalog: Arc<Catalog>,
-        library_key: &[u8; 32],
+        vault: Vault,
         vault_store: StoreId,
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
-        let vault = Vault::open(&home.join("vault"), library_key).map_err(|e| e.to_string())?;
         let index = open_index(&home.join("folders.sqlite"))?;
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
@@ -267,6 +266,16 @@ impl Folders {
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
+        // Before the thread starts, so `added` lists every saved folder by
+        // the time the Agent answers its first call.
+        let mut source = source;
+        for (folder, volume) in source.saved_folders()? {
+            if let Some(volume) = volume {
+                source.folder_volumes.insert(folder.clone(), volume);
+            }
+            lock(&source.added).push(folder.clone());
+            source.folders.push(folder);
+        }
         let thread = std::thread::Builder::new()
             .name("folders".into())
             .spawn(move || source.run(rx))
@@ -621,23 +630,6 @@ struct Source {
 
 impl Source {
     fn run(mut self, rx: Receiver<Msg>) {
-        match self.saved_folders() {
-            Ok(folders) => {
-                for (folder, volume) in folders {
-                    if let Some(volume) = volume {
-                        self.folder_volumes.insert(folder.clone(), volume);
-                    }
-                    self.folders.push(folder);
-                }
-                let mut added = lock(&self.added);
-                for folder in &self.folders {
-                    if !added.contains(folder) {
-                        added.push(folder.clone());
-                    }
-                }
-            }
-            Err(e) => eprintln!("fridrive-agent: {e}"),
-        }
         self.look_at_folders(self.folders.clone());
 
         let mut changed = BTreeSet::new();

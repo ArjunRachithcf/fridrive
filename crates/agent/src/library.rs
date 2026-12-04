@@ -24,6 +24,8 @@ use fridrive_catalog::{
     SystemClock,
 };
 
+use fridrive_vault::Vault;
+
 use crate::folders::Folders;
 
 pub struct Library {
@@ -48,8 +50,9 @@ impl Library {
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
         let catalog = Arc::new(open_catalog(catalog_path(home), &device_key)?);
         let device = DeviceKey::from_bytes(&device_key).device();
-        let vault_store = vault_store(&catalog, device).await?;
-        let folders = Folders::start(home, catalog.clone(), &library_key, vault_store)?;
+        let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
+        let vault_store = vault_store(&catalog, device, vault.id()).await?;
+        let folders = Folders::start(home, catalog.clone(), vault, vault_store)?;
         let id = blake3::derive_key("fridrive 2026 library id", &library_key)[..16]
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -125,15 +128,32 @@ impl Library {
 
 const PHRASE_SHOWN: &str = "phrase-shown";
 
-/// The Store that is `device`'s Vault, recorded first if need be. Every
-/// Version already recorded then was written into this Vault (a Library
-/// made before the Vault was a Store), so each is recorded as a Copy there.
-async fn vault_store(catalog: &Catalog, device: DeviceId) -> Result<StoreId, String> {
-    let kind = StoreKind::Vault { device };
+/// The Store that is `device`'s Vault, whose id is `vault`.
+///
+/// When the Vault was made again (its folder lost), the Store's Copies are
+/// gone with the old one. When the Vault is not a Store yet, every Version
+/// already recorded was written into it (a Library made before the Vault
+/// was a Store), so each is recorded as a Copy there.
+async fn vault_store(
+    catalog: &Catalog,
+    device: DeviceId,
+    vault: [u8; 16],
+) -> Result<StoreId, String> {
     let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
-    if let Some(known) = stores.into_iter().find(|s| s.kind == kind) {
-        return Ok(known.store);
+    let known = stores.into_iter().find_map(|s| match s.kind {
+        StoreKind::Vault { device: of, vault } if of == device => Some((s.store, vault)),
+        _ => None,
+    });
+    if let Some((store, held)) = known {
+        if held != vault {
+            catalog
+                .record(Origin::User, vec![Fact::VaultReplaced { store, vault }])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(store);
     }
+    let kind = StoreKind::Vault { device, vault };
     let store = StoreId::new();
     let mut facts = vec![Fact::StoreAdded { store, kind }];
     let versions = catalog.read(Placements).map_err(|e| e.to_string())?;

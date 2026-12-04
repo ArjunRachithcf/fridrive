@@ -28,7 +28,10 @@ fn catalog() -> Catalog {
 const ME: DeviceId = DeviceId([1; 32]);
 
 fn vault() -> StoreKind {
-    StoreKind::Vault { device: ME }
+    StoreKind::Vault {
+        device: ME,
+        vault: [3; 16],
+    }
 }
 
 fn disk(path: &str) -> StoreKind {
@@ -297,5 +300,102 @@ async fn every_version_has_a_placement_in_the_order_recorded() {
     assert_eq!(
         placements,
         vec![(a, a1, vec![]), (b, b1, vec![store]), (a, a2, vec![])]
+    );
+}
+
+#[tokio::test]
+async fn a_moved_store_keeps_its_copies() {
+    let catalog = catalog();
+    let (store, other) = (StoreId::new(), StoreId::new());
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store,
+                kind: disk("/run/media/me/BACKUP"),
+            },
+            Fact::StoreAdded {
+                store: other,
+                kind: disk("/run/media/me/OTHER"),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    record(&catalog, vec![Fact::CopyAdded { version, store }])
+        .await
+        .unwrap();
+
+    let moved = |path: &str| Fact::StoreMoved {
+        store,
+        path: PathBuf::from(path),
+    };
+    record(&catalog, vec![moved("/run/media/me/BACKUP1")])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.read(Stores).unwrap()[0].kind,
+        disk("/run/media/me/BACKUP1")
+    );
+    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+
+    // Not onto another Store's folder, and only a local disk moves.
+    assert!(
+        record(&catalog, vec![moved("/run/media/me/OTHER")])
+            .await
+            .is_err()
+    );
+    let vault_store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store: vault_store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let vault_moved = Fact::StoreMoved {
+        store: vault_store,
+        path: PathBuf::from("/elsewhere"),
+    };
+    assert!(record(&catalog, vec![vault_moved]).await.is_err());
+}
+
+#[tokio::test]
+async fn a_vault_made_again_holds_none_of_the_old_copies() {
+    let catalog = catalog();
+    let store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    record(&catalog, vec![Fact::CopyAdded { version, store }])
+        .await
+        .unwrap();
+
+    record(
+        &catalog,
+        vec![Fact::VaultReplaced {
+            store,
+            vault: [4; 16],
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
+    assert_eq!(
+        catalog.read(Stores).unwrap()[0].kind,
+        StoreKind::Vault {
+            device: ME,
+            vault: [4; 16]
+        }
     );
 }

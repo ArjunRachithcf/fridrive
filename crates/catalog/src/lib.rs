@@ -106,8 +106,9 @@ impl std::str::FromStr for StoreId {
 /// a Source, such as a watched folder, never does (ADR 0001).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreKind {
-    /// A Device's own Vault, on its disk.
-    Vault { device: DeviceId },
+    /// A Device's own Vault, on its disk; `vault` is the Vault's own random
+    /// id, so a Vault made again is told from the one that held the Copies.
+    Vault { device: DeviceId, vault: [u8; 16] },
     /// A folder on a disk a Device reaches, such as an external drive.
     /// `path` follows the rules on `FileAt`.
     LocalDisk { device: DeviceId, path: PathBuf },
@@ -187,6 +188,20 @@ pub enum Fact {
     StoreAdded {
         store: StoreId,
         kind: StoreKind,
+    },
+    /// A local-disk Store is now reached at `path`, as when a drive is
+    /// mounted somewhere else; it keeps its Copies. `path` follows the
+    /// rules on `FileAt`. Another Store of the same Device at `path`, or a
+    /// Store that is not a local disk, is an error.
+    StoreMoved {
+        store: StoreId,
+        path: PathBuf,
+    },
+    /// A Device's Vault was made again, empty, with the id `vault`: the
+    /// Copies its Store held are gone. Unknown or other Stores are an error.
+    VaultReplaced {
+        store: StoreId,
+        vault: [u8; 16],
     },
     /// The Library's Rule: every Version should have at least `min_copies`
     /// Copies. One Rule covers every File until Categories arrive; setting
@@ -362,7 +377,8 @@ impl Query for Stores {}
 impl sealed::Run for Stores {
     type Output = Vec<StoreRecord>;
     fn run(&self, db: &Connection) -> Result<Vec<StoreRecord>> {
-        let mut stmt = db.prepare("SELECT id, kind, device, path FROM stores ORDER BY rowid")?;
+        let mut stmt =
+            db.prepare("SELECT id, kind, device, path, vault FROM stores ORDER BY rowid")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -370,14 +386,15 @@ impl sealed::Run for Stores {
                     r.get::<_, String>(1)?,
                     DeviceId(r.get(2)?),
                     r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Option<[u8; 16]>>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|(store, kind, device, path)| {
-                let kind = match (kind.as_str(), path) {
-                    (VAULT, None) => StoreKind::Vault { device },
-                    (LOCAL_DISK, Some(path)) => StoreKind::LocalDisk {
+            .map(|(store, kind, device, path, vault)| {
+                let kind = match (kind.as_str(), path, vault) {
+                    (VAULT, None, Some(vault)) => StoreKind::Vault { device, vault },
+                    (LOCAL_DISK, Some(path), None) => StoreKind::LocalDisk {
                         device,
                         path: PathBuf::from(OsString::from_vec(path)),
                     },
@@ -598,6 +615,7 @@ impl Catalog {
                  kind TEXT NOT NULL,     -- 'vault' or 'local_disk'
                  device BLOB NOT NULL,   -- the Device that reaches it
                  path BLOB,              -- a local disk's folder
+                 vault BLOB,             -- a Vault's own id
                  added_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS rule (
@@ -739,19 +757,19 @@ impl Catalog {
                     tx.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
                 }
                 Fact::StoreAdded { store, kind } => {
-                    let (name, device, path) = match kind {
-                        StoreKind::Vault { device } => (VAULT, device, None),
+                    let (name, device, path, vault) = match kind {
+                        StoreKind::Vault { device, vault } => (VAULT, device, None, Some(vault)),
                         StoreKind::LocalDisk { device, path } => {
-                            (LOCAL_DISK, device, Some(canonical(path)?))
+                            (LOCAL_DISK, device, Some(canonical(path)?), None)
                         }
                     };
                     let id = store.0.as_slice();
                     let fields = params![id, name, device.0.as_slice(), path];
                     let same: Option<bool> = tx
                         .query_row(
-                            "SELECT kind = ?2 AND device = ?3 AND path IS ?4
+                            "SELECT kind = ?2 AND device = ?3 AND path IS ?4 AND vault IS ?5
                              FROM stores WHERE id = ?1",
-                            fields,
+                            params![id, name, device.0.as_slice(), path, vault],
                             |r| r.get(0),
                         )
                         .optional()?;
@@ -778,12 +796,54 @@ impl Catalog {
                                 )));
                             }
                             tx.execute(
-                                "INSERT INTO stores (id, kind, device, path, added_at_ms)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                params![id, name, device.0.as_slice(), path, now],
+                                "INSERT INTO stores (id, kind, device, path, vault, added_at_ms)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![id, name, device.0.as_slice(), path, vault, now],
                             )?;
                         }
                     }
+                }
+                Fact::StoreMoved { store, path } => {
+                    let path = canonical(path)?;
+                    let kind: Option<String> = tx
+                        .query_row(
+                            "SELECT kind FROM stores WHERE id = ?1",
+                            [store.0.as_slice()],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if kind.as_deref() != Some(LOCAL_DISK) {
+                        return Err(Error(format!("no local-disk Store {store}")));
+                    }
+                    let twin: Option<[u8; 16]> = tx
+                        .query_row(
+                            "SELECT id FROM stores
+                             WHERE kind = ?2 AND path = ?3 AND id != ?1
+                               AND device = (SELECT device FROM stores WHERE id = ?1)",
+                            params![store.0.as_slice(), LOCAL_DISK, path],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(twin) = twin {
+                        return Err(Error(format!(
+                            "that folder is already Store {}",
+                            StoreId(twin)
+                        )));
+                    }
+                    tx.execute(
+                        "UPDATE stores SET path = ?2 WHERE id = ?1",
+                        params![store.0.as_slice(), path],
+                    )?;
+                }
+                Fact::VaultReplaced { store, vault } => {
+                    let updated = tx.execute(
+                        "UPDATE stores SET vault = ?2 WHERE id = ?1 AND kind = ?3",
+                        params![store.0.as_slice(), vault, VAULT],
+                    )?;
+                    if updated == 0 {
+                        return Err(Error(format!("no Vault Store {store}")));
+                    }
+                    tx.execute("DELETE FROM copies WHERE store = ?1", [store.0.as_slice()])?;
                 }
                 Fact::RuleSet { min_copies } => {
                     if *min_copies == 0 {

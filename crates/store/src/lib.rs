@@ -288,8 +288,11 @@ impl Store for LocalDisk {
         }
     }
 
-    /// Also removes what puts that stopped long ago left behind.
+    /// Also removes what puts that stopped long ago left behind. Taken
+    /// while no put runs, so no partial file in use is removed, whatever
+    /// the disk's clock says.
     fn list(&self) -> Result<Vec<PackName>> {
+        let _no_put = PUTTING.lock().unwrap_or_else(|p| p.into_inner());
         let mut names = Vec::new();
         for entry in std::fs::read_dir(self.folder()?).map_err(|e| self.io(e))? {
             let entry = entry.map_err(|e| self.io(e))?;

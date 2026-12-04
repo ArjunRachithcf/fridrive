@@ -296,3 +296,72 @@ async fn versions_from_before_the_vault_was_a_store_are_copies_there() {
     assert_eq!(placements.len(), 1);
     assert_eq!(placements[0].stores, vec![vault]);
 }
+
+fn open_catalog(home: &Path) -> Catalog {
+    Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_drive_mounted_somewhere_else_is_the_same_store() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let (label, label1) = (disk.join("BACKUP"), disk.join("BACKUP1"));
+    std::fs::create_dir(&label).unwrap();
+    client.add_store(&label, true).await.unwrap();
+
+    std::fs::rename(&label, &label1).unwrap();
+    client.add_store(&label1, true).await.unwrap();
+    assert_eq!(
+        client.status().await.unwrap().stores,
+        vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: label1 }]
+    );
+}
+
+#[tokio::test]
+async fn stores_never_overlap_and_two_on_one_disk_need_asking() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let (a, b) = (disk.join("a"), disk.join("b"));
+    std::fs::create_dir_all(a.join("inner")).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    client.add_store(&a, true).await.unwrap();
+
+    for overlapping in [a.join("inner"), disk.clone()] {
+        let why = invalid(client.add_store(&overlapping, true).await);
+        assert!(why.contains("overlaps the Store"), "{why}");
+    }
+    let why = invalid(client.add_store(&b, false).await);
+    assert!(why.contains("another Store"), "{why}");
+    client.add_store(&b, true).await.unwrap();
+    assert_eq!(client.status().await.unwrap().stores.len(), 3);
+}
+
+#[tokio::test]
+async fn a_vault_made_again_holds_none_of_the_old_copies() {
+    let (_root, home, watched, _) = dirs();
+    let agent = started_with_library(&home).await;
+    std::fs::write(watched.join("a.txt"), b"kept").unwrap();
+    agent.client().await.add(&watched).await.unwrap();
+    drop(agent);
+    assert_eq!(
+        open_catalog(&home).read(Placements).unwrap()[0]
+            .stores
+            .len(),
+        1
+    );
+
+    std::fs::remove_dir_all(home.join("vault")).unwrap();
+    let agent = start(&home).await;
+    agent.client().await.status().await.unwrap();
+    drop(agent);
+    let catalog = open_catalog(&home);
+    assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
+    assert_eq!(catalog.read(Stores).unwrap().len(), 1);
+}

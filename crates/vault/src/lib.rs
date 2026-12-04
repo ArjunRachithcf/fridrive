@@ -392,9 +392,21 @@ impl Vault {
         Ok(packs)
     }
 
+    /// This Vault's random id, made with it: a Vault made again in the
+    /// same place has another one.
+    pub fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
     /// Closes the pack being filled, so it can be given out with `pack`;
-    /// the next Version starts a new one. Close only when a Store needs
-    /// the pack now: every pack closed early is a small one.
+    /// the next Version starts a new one.
+    ///
+    /// Never close per File or per Version: a pack holding one small File
+    /// shows that File's size and when it was saved, which batching small
+    /// Versions into packs exists to hide (ADR 0005), and costs one upload
+    /// each. A pack closes by itself when full; the Mover closes the one
+    /// being filled only once it has waited long enough (a timer) or the
+    /// pack has grown large enough, and never because one File changed.
     pub fn close(&mut self) -> Result<()> {
         if let Some((n, _)) = self.tail
             && !self.tail_closed
