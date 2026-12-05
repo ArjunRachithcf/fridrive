@@ -17,13 +17,19 @@
 //!
 //! A path the Catalog gives to a File stays that File's while it is there:
 //! whatever is saved there, even a temporary file renamed over it, is its
-//! next Version. Otherwise a File follows its inode: a file at a new path
-//! (or at one whose File was seen deleted) with the inode of a File whose
-//! old path is gone is that File, moved (and, if it was also edited, given a
-//! new Version). Within one burst of changes, moved Files claim their new
-//! paths before anything else is looked at. After the Agent was stopped,
-//! when an inode may have been reused, a move also needs the size and
-//! modified time it had.
+//! next Version. The File this Device last saw at a path is the one there,
+//! wherever the Catalog has it since (as after `Answer::DifferentFiles`
+//! renamed it). A File at a path that this Device never held, as one
+//! another Device has at the same path, is not taken over (ADR 0011): a
+//! file with the same contents as its newest Version joins it, its Copy
+//! now in this Vault, and any other is a File of its own beside it, which
+//! the Review queue asks about. Otherwise a File follows its inode: a file
+//! at a new path (or at one whose File was seen deleted) with the inode of
+//! a File whose old path is gone is that File, moved (and, if it was also
+//! edited, given a new Version). Within one burst of changes, moved Files
+//! claim their new paths before anything else is looked at. After the Agent
+//! was stopped, when an inode may have been reused, a move also needs the
+//! size and modified time it had.
 //!
 //! # Reading only what changed
 //!
@@ -72,7 +78,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Get, Origin, StoreId, VersionId, Versions};
+use fridrive_catalog::{
+    Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
+};
 use fridrive_protocol::{Restored, shown_time};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
@@ -170,6 +178,8 @@ type Added = Arc<Mutex<Vec<PathBuf>>>;
 #[derive(Clone)]
 pub struct Folders {
     tx: Sender<Msg>,
+    /// `folders.sqlite`.
+    index: Arc<PathBuf>,
     problems: Problems,
     added: Added,
     thread: Arc<std::thread::JoinHandle<()>>,
@@ -223,7 +233,8 @@ impl Folders {
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
-        let index = open_index(&home.join("folders.sqlite"))?;
+        let index_path = Arc::new(home.join("folders.sqlite"));
+        let index = open_index(&index_path)?;
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let handler = move |event: notify::Result<Event>| {
@@ -285,6 +296,7 @@ impl Folders {
             .map_err(|e| format!("cannot start watching folders: {e}"))?;
         Ok(Folders {
             tx,
+            index: index_path,
             problems,
             added,
             thread: Arc::new(thread),
@@ -321,6 +333,20 @@ impl Folders {
             .send(Msg::Restore { path, at_ms, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    /// The File this Device last saw at `path` (absolute, resolved), if
+    /// any, wherever the Catalog has it since. Read from `folders.sqlite`
+    /// on its own connection, so it never waits for the watcher's thread.
+    pub fn held_at(&self, path: &Path) -> Result<Option<FileId>, String> {
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let index = Connection::open_with_flags(
+            self.index.as_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
+        seen_at(&index, path)
     }
 
     /// Stops the thread, once it is done with what it is doing.
@@ -1101,10 +1127,13 @@ impl Source {
 
     fn record_file(&mut self, path: &Path, stat: Stat, renamed: bool) -> Result<Settled, String> {
         let mut facts = Vec::new();
-        let held = self
-            .catalog
-            .read(FileAt(path.to_owned()))
-            .map_err(|e| e.to_string())?;
+        let held = self.file_at(path)?;
+        // Held only on another Device: found here, it joins that File or
+        // is a File beside it.
+        let elsewhere = match held {
+            Some(file) => self.seen(file)?.is_none(),
+            None => false,
+        };
         // A path keeps the File it holds while that File is there; only a
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
@@ -1226,14 +1255,29 @@ impl Source {
         }
         self.deferred.remove(path);
 
-        let file = file.unwrap_or_else(|| {
-            let file = FileId::new();
-            facts.push(Fact::FileAdded {
-                file,
-                path: path.to_owned(),
-            });
-            file
-        });
+        let file = match file {
+            Some(beside) if elsewhere => {
+                if last.as_ref() == Some(&stored) {
+                    return self.join(beside, path, stat, facts);
+                }
+                let file = FileId::new();
+                facts.push(Fact::FileAddedBeside {
+                    file,
+                    path: path.to_owned(),
+                    beside,
+                });
+                file
+            }
+            Some(file) => file,
+            None => {
+                let file = FileId::new();
+                facts.push(Fact::FileAdded {
+                    file,
+                    path: path.to_owned(),
+                });
+                file
+            }
+        };
         if last.as_ref() != Some(&stored) {
             facts.push(Fact::VersionAdded {
                 file,
@@ -1247,6 +1291,44 @@ impl Source {
         self.record(facts)?;
         self.remember(file, path, stat)?;
         Ok(Settled::Yes)
+    }
+
+    /// Records that the file at `path`, whose contents are `file`'s newest
+    /// Version, is that File, which another Device holds: the Vault now
+    /// holds a Copy of it. No Version is added.
+    fn join(
+        &mut self,
+        file: FileId,
+        path: &Path,
+        stat: Stat,
+        mut facts: Vec<Fact>,
+    ) -> Result<Settled, String> {
+        let fail = |e: fridrive_catalog::Error| e.to_string();
+        let newest = self.catalog.read(Versions(file)).map_err(fail)?;
+        let newest = newest.last().ok_or("a File joined has no Version")?;
+        facts.push(Fact::CopyAdded {
+            version: newest.version,
+            store: self.vault_store,
+        });
+        let trashed = self.catalog.read(Get(file)).map_err(fail)?;
+        if trashed.is_some_and(|record| record.trashed_ms.is_some()) {
+            facts.push(Fact::FilePutBack { file });
+        }
+        self.record(facts)?;
+        self.remember(file, path, stat)?;
+        Ok(Settled::Yes)
+    }
+
+    /// The File at `path` on this Device: the one it last saw there, or
+    /// else the one the Catalog has there.
+    fn file_at(&self, path: &Path) -> Result<Option<FileId>, String> {
+        match seen_at(&self.index, path)? {
+            Some(file) => Ok(Some(file)),
+            None => self
+                .catalog
+                .read(FileAt(path.to_owned()))
+                .map_err(|e| e.to_string()),
+        }
     }
 
     /// The File last seen elsewhere with this inode, whose old path is gone.
@@ -1492,13 +1574,32 @@ impl Source {
         // history. If the path is gone, its File goes to the Trash.
         self.look_at_changes(&mut BTreeSet::from([path.clone()]));
         let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
-        let file = self
-            .catalog
-            .read(FileAt(path.clone()))
-            .map_err(catalog)?
-            .ok_or_else(|| {
-                RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
-            })?;
+        let file = self.file_at(&path)?.ok_or_else(|| {
+            RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
+        })?;
+        // `fri versions` and `fri get` name Files as the Library lists
+        // them; restore only where that is the File on this disk, so the
+        // history the user picked a time from is the one restored.
+        let listed = crate::get::at(&self.catalog, &path, Some(file))?;
+        let joined = |file| self.catalog.read(Joined(file)).map_err(catalog);
+        if let Some(listed) = listed
+            && joined(listed)? != joined(file)?
+        {
+            let named = match self
+                .catalog
+                .read(Get(file))
+                .map_err(catalog)?
+                .and_then(|r| r.path)
+            {
+                Some(named) => format!("FriDrive lists it as {}", named.display()),
+                None => "FriDrive lists it at no path".into(),
+            };
+            return Err(RestoreError::NotFound(format!(
+                "{} on this Device is not the File FriDrive lists at that path \
+                 ({named}); rename it to that name here to restore it",
+                path.display()
+            )));
+        }
         let disk_missing = self
             .seen(file)?
             .and_then(|seen| seen.volume)
@@ -1565,9 +1666,32 @@ impl Source {
             put_back: trashed,
             already_newest,
         };
-        // On disk, it was recorded above, so it holds the newest Version.
-        if already_newest && on_disk.is_some() {
+        // What is on disk was recorded above, so it is the newest Version,
+        // unless this File joined another (`Answer::SameFile`) whose newest
+        // came from another Device: then it is an older one.
+        if already_newest
+            && on_disk.is_some_and(|stat| stat.size == newest.size)
+            && self.holds(&path, &newest.content)?
+        {
             return Ok(restored);
+        }
+        let placements = self.catalog.read(Placements).map_err(catalog)?;
+        let here = (placements.iter())
+            .find(|p| p.version == chosen.version)
+            .is_some_and(|p| p.stores.contains(&self.vault_store));
+        if !here {
+            let how = match already_newest {
+                true => format!(
+                    "; `fri get {} <to>` downloads it, then restore again",
+                    path.display()
+                ),
+                false => ", and only its newest Version can be downloaded for now".into(),
+            };
+            return Err(RestoreError::NotFound(format!(
+                "the Version of {} from {} is not on this Device{how}",
+                path.display(),
+                shown_time(chosen.recorded_ms)
+            )));
         }
 
         let stat = self.write_back(&path, &chosen.content, &root, on_disk)?;
@@ -1590,6 +1714,20 @@ impl Source {
         self.record(facts)?;
         self.remember(file, &path, stat)?;
         Ok(restored)
+    }
+
+    /// Whether the file at `path` holds the Version stored as `content`.
+    /// Read under that Version's key, so the same contents make the same
+    /// Version (and the chunks are in the Vault already).
+    fn holds(&self, path: &Path, content: &[u8]) -> Result<bool, RestoreError> {
+        let version: fridrive_vault::Version = serde_json::from_slice(content)
+            .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let read = lock(&self.vault)
+            .write(version.key(), file)
+            .map_err(|e| RestoreError::from(e.to_string()))?;
+        Ok(read == version)
     }
 
     /// The watched folder `path` is in, which must be there.
@@ -1698,6 +1836,19 @@ impl Source {
 /// exFAT on macOS) an empty file claims `to` (created only if nothing is
 /// there) and `from` is renamed over it, if the claim is still the one
 /// made: the contents appear whole, never half-copied.
+/// The File this Device last saw at `path`, if any, from `folders.sqlite`.
+fn seen_at(index: &Connection, path: &Path) -> Result<Option<FileId>, String> {
+    let seen: Option<[u8; 16]> = index
+        .query_row(
+            "SELECT file FROM seen WHERE path = ?1",
+            [path.as_os_str().as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("cannot read folders.sqlite: {e}"))?;
+    Ok(seen.map(FileId))
+}
+
 pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     let unsupported = |e: &std::io::Error, also: &[i32]| {
         e.kind() == std::io::ErrorKind::Unsupported

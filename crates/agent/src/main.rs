@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddStore, Approve, Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList,
-    FileVersions, GetFile, Health, Hello, Init, Invite, Join, JoinCode, Line, PROTOCOL_VERSION,
-    Recover, Recovered, RemoveDevice, Response, Restore, RpcError, Rule, SHORT_LISTED, ShortFile,
-    Status, StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line,
-    socket_path,
+    Add, AddStore, AnswerQuestion, Answered, Approve, Approved, DeviceEntry, DeviceList,
+    DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join, JoinCode,
+    Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore, Review,
+    RpcError, Rule, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
+    StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,8 +32,8 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Catalog, DeviceKey, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin,
-    Placements, StoreId, StoreKind, Stores, Summary, Versions,
+    Answer, Catalog, DeviceKey, Devices, Fact, FileId, Get, LastCopies, LibraryRule, Origin,
+    Placements, ReviewQueue, StoreId, StoreKind, Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -69,6 +69,8 @@ impl Agent {
             method::RECOVER => self.recover(params).await,
             method::DEVICES => self.devices().await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
+            method::REVIEW => self.review().await,
+            method::ANSWER => self.answer(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -90,10 +92,12 @@ impl Agent {
                 rule: None,
                 files_short: 0,
                 short: Vec::new(),
+                questions: 0,
                 problems: Vec::new(),
                 stopped: None,
             }));
         };
+        let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
         let summary = library.catalog.read(Summary).map_err(internal)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
@@ -110,6 +114,7 @@ impl Agent {
         }
         let stopped = library.stopped().map_err(internal)?;
         Ok(to_value(Status {
+            questions,
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
@@ -221,6 +226,7 @@ impl Agent {
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
         let VersionsOf { file: path } = parse(params)?;
         let path = resolved(&path)?;
+        let held = self.folders().await?.held_at(&path).map_err(internal)?;
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let not_found = || {
@@ -229,8 +235,7 @@ impl Agent {
                 format!("FriDrive has no File at {}", path.display()),
             )
         };
-        let file = catalog
-            .read(FileAt(path.clone()))
+        let file = get::at(catalog, &path, held)
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let record = catalog
@@ -552,7 +557,11 @@ impl Agent {
         // Not holding the Library while downloading, so other calls are
         // answered.
         let here = self.here().await?;
-        match get::get(here, file, to).await {
+        let held = match fridrive_protocol::resolve(&file) {
+            Ok(path) => self.folders().await?.held_at(&path).map_err(internal)?,
+            Err(_) => None,
+        };
+        match get::get(here, file, to, held).await {
             Ok(got) => Ok(to_value(got)),
             Err(get::GetError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
             Err(get::GetError::Invalid(why)) => Err(rpc_error(RpcError::INVALID_PARAMS, why)),
@@ -695,6 +704,77 @@ impl Agent {
         Ok(to_value(DeviceRemoved {
             device: removed.to_string(),
         }))
+    }
+
+    async fn review(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
+        let newest = |file| -> Result<Newest, RpcError> {
+            let versions = catalog.read(Versions(file)).map_err(internal)?;
+            Ok(versions.last().map_or(
+                Newest {
+                    size: 0,
+                    modified_ms: 0,
+                },
+                |v| Newest {
+                    size: v.size,
+                    modified_ms: v.modified_ms,
+                },
+            ))
+        };
+        let mut questions = Vec::new();
+        for q in catalog.read(ReviewQueue).map_err(internal)? {
+            questions.push(SamePath {
+                id: q.file.to_string(),
+                path: q.path,
+                device: q.device.to_string(),
+                asked_ms: q.asked_ms,
+                found: newest(q.file)?,
+                there_first: newest(q.beside)?,
+            });
+        }
+        Ok(to_value(Review { questions }))
+    }
+
+    /// Answers the question whose id starts with the digits given.
+    async fn answer(&self, params: Value) -> Result<Value, RpcError> {
+        let AnswerQuestion { id, answer } = parse(params)?;
+        let library = self.library.lock().await;
+        let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
+        let start = id.trim().to_lowercase();
+        let questions = catalog.read(ReviewQueue).map_err(internal)?;
+        let matching: Vec<_> = (questions.into_iter())
+            .filter(|q| !start.is_empty() && q.file.to_string().starts_with(&start))
+            .collect();
+        let file = match &matching[..] {
+            [] => {
+                return Err(rpc_error(
+                    RpcError::NOT_FOUND,
+                    format!("no question waiting in the Review queue starts with {id:?}"),
+                ));
+            }
+            [one] => one.file,
+            _ => {
+                return Err(rpc_error(
+                    RpcError::INVALID_PARAMS,
+                    format!("more than one question starts with {id:?}; give more of it"),
+                ));
+            }
+        };
+        let answer = match answer {
+            SamePathAnswer::SameFile => Answer::SameFile,
+            SamePathAnswer::DifferentFiles => Answer::DifferentFiles,
+        };
+        catalog
+            .record(Origin::User, vec![Fact::Answered { file, answer }])
+            .await
+            .map_err(internal)?;
+        let path = catalog
+            .read(Get(file))
+            .map_err(internal)?
+            .and_then(|record| record.path)
+            .ok_or_else(|| internal("the File answered about is at no path"))?;
+        Ok(to_value(Answered { path }))
     }
 
     async fn here(&self) -> Result<get::Here, RpcError> {

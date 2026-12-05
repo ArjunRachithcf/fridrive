@@ -224,6 +224,8 @@ fn grants_authority(body: &Body) -> bool {
         Body::Fact(fact) => !matches!(
             fact,
             Fact::FileAdded { .. }
+                | Fact::FileAddedBeside { .. }
+                | Fact::Answered { .. }
                 | Fact::FileMoved { .. }
                 | Fact::VersionAdded { .. }
                 | Fact::FileTrashed { .. }

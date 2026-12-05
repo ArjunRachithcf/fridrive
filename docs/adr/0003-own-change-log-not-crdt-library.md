@@ -2,6 +2,8 @@
 
 The index syncs as a log of signed changes (record, field, value, hybrid logical clock) stored in SQLite: the newest change wins per field, and tags and space membership are add-wins sets. Our records are flat, so this is a few hundred lines we fully understand.
 
+Amended by ADR 0011: of the answers to a question in the Review queue, the earliest by clock is kept, not the newest.
+
 ## Considered Options
 
 - **cr-sqlite**: the closest fit, but no commits since about late 2024 and most work from one maintainer; too risky to own the heart of the system.

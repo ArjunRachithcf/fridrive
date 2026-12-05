@@ -17,8 +17,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    DeviceId, DeviceKey, Error, Fact, FileId, LibraryId, Result, StoreId, StoreKind, VersionId,
-    to_i64,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, LibraryId, Result, StoreId, StoreKind,
+    VersionId, to_i64,
 };
 
 /// A hybrid logical clock reading: the wall clock in milliseconds, and a
@@ -843,6 +843,20 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&version.0);
             w.extend_from_slice(&store.0);
         }
+        Fact::FileAddedBeside { file, path, beside } => {
+            w.push(15);
+            w.extend_from_slice(&file.0);
+            w.extend_from_slice(&beside.0);
+            put_bytes(&mut w, path.as_os_str().as_bytes());
+        }
+        Fact::Answered { file, answer } => {
+            w.push(16);
+            w.extend_from_slice(&file.0);
+            w.push(match answer {
+                Answer::SameFile => 0,
+                Answer::DifferentFiles => 1,
+            });
+        }
     }
     w
 }
@@ -932,6 +946,22 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             store: StoreId(r.array()?),
             device: DeviceId(r.array()?),
             path: r.path()?,
+        },
+        15 => {
+            let (file, beside) = (FileId(r.array()?), FileId(r.array()?));
+            Fact::FileAddedBeside {
+                file,
+                path: r.path()?,
+                beside,
+            }
+        }
+        16 => Fact::Answered {
+            file: FileId(r.array()?),
+            answer: match r.array::<1>()?[0] {
+                0 => Answer::SameFile,
+                1 => Answer::DifferentFiles,
+                other => return Err(Error(format!("unknown answer {other} in an op"))),
+            },
         },
         other => return Err(Error(format!("unknown op kind {other}"))),
     };
