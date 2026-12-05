@@ -270,11 +270,14 @@ fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
         return;
     }
     store.reach().unwrap();
-    let err = store.usable().unwrap_err().to_string();
-    assert!(err.contains("takes no writes"), "{err}");
+    for failed in [store.writable(), store.usable()] {
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains("takes no writes"), "{err}");
+    }
 
     // Writes work again: it is usable again.
     std::fs::set_permissions(disk.path(), writable).unwrap();
+    store.writable().unwrap();
     store.usable().unwrap();
 }
 

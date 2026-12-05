@@ -506,15 +506,17 @@ impl Mover {
     }
 
     /// `store` failed: it is left out for a while, and `fri status` and,
-    /// once, the log say why. A Store that is there but could not take a
-    /// pack is found unusable at once, and said so as the Stores are asked
-    /// every `REACH` would say it, so what `fri status` says of it does not
-    /// change when they are next asked.
+    /// once, the log say why. A Store that is there but takes no writes is
+    /// found unusable at once, and said so as the Stores are asked every
+    /// `REACH` would say it, so what `fri status` says of it does not
+    /// change when they are next asked. Whether it is full is left to that
+    /// question: a disk that just refused a large pack may not have given
+    /// back its room yet, and would be shown full for a moment.
     fn store_failed(&mut self, store: StoreId, why: &str) {
         let disk = self.store(store).ok();
         let unusable = disk
             .filter(|d| d.reach().is_ok())
-            .and_then(|d| d.usable().err());
+            .and_then(|d| d.writable().err());
         match unusable {
             Some(e) => {
                 self.unusable.insert(store);
