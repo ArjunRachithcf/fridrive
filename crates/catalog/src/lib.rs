@@ -198,9 +198,10 @@ pub enum Fact {
         beside: FileId,
     },
     /// The user's answer to the Review queue's question about `file`, found
-    /// beside another File (`FileAddedBeside`). The first answer in the
-    /// order changes apply is the one every Device keeps; any later one
-    /// changes nothing. Answering a question the Catalog does not hold, or
+    /// beside another File (`FileAddedBeside`). The answer every Device
+    /// keeps is the earliest by clock (the order changes apply in), even
+    /// if it arrives after a later one was applied; any other changes
+    /// nothing. Answering a question the Catalog does not hold, or
     /// one already answered, is an error.
     Answered { file: FileId, answer: Answer },
     /// A File was renamed or moved; it keeps its identity. `path` follows
@@ -761,6 +762,14 @@ fn holder(db: &Connection, path: &[u8]) -> Result<Option<FileId>> {
         .prepare_cached("SELECT id FROM files WHERE path = ?1 ORDER BY rowid LIMIT 1")?
         .query_row([path], |r| r.get(0).map(FileId))
         .optional()?)
+}
+
+/// Every File at a canonical path, the first first.
+fn holders(db: &Connection, path: &[u8]) -> Result<Vec<FileId>> {
+    Ok(db
+        .prepare_cached("SELECT id FROM files WHERE path = ?1 ORDER BY rowid")?
+        .query_map([path], |r| r.get(0).map(FileId))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The File `file` is: the one it joined, if it did (`Answer::SameFile`).

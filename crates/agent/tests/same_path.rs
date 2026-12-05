@@ -120,6 +120,12 @@ async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
     agents
 }
 
+/// The sizes of the Versions of the File `fri versions <path>` lists.
+async fn versions_of(agent: &RunningAgent, path: &Path) -> Vec<u64> {
+    let versions = agent.client().await.versions(path).await.unwrap();
+    versions.versions.iter().map(|v| v.size).collect()
+}
+
 fn notes(dirs: &Dirs) -> PathBuf {
     dirs.watched.join("notes.txt")
 }
@@ -181,6 +187,8 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
         .collect();
     sizes.sort();
     assert_eq!(sizes, vec![(notes(&dirs), 9), (notes(&dirs), 21)]);
+    // B's path commands reach the file on its disk.
+    assert_eq!(versions_of(&b, &notes(&dirs)).await, vec![21]);
 
     // C hears of it and answers: two Files.
     wait_until("C sees the question", async || {
@@ -208,6 +216,11 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
     let mut paths: Vec<PathBuf> = (b.files().await.into_iter()).map(|f| f.path).collect();
     paths.sort();
     assert_eq!(paths, vec![renamed.clone(), notes(&dirs)]);
+    // Now each is found at its own path in the Library, on every Device.
+    for agent in [&b, &c] {
+        assert_eq!(versions_of(agent, &notes(&dirs)).await, vec![9]);
+        assert_eq!(versions_of(agent, &renamed).await, vec![21]);
+    }
     // Answered once is answered.
     let again = c.client().await.answer(id, SamePathAnswer::SameFile).await;
     match again {

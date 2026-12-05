@@ -32,8 +32,8 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceKey, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule,
-    Origin, Placements, ReviewQueue, StoreId, StoreKind, Stores, Summary, Versions,
+    Answer, Catalog, DeviceKey, Devices, Fact, FileId, Get, LastCopies, LibraryRule, Origin,
+    Placements, ReviewQueue, StoreId, StoreKind, Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -226,6 +226,7 @@ impl Agent {
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
         let VersionsOf { file: path } = parse(params)?;
         let path = resolved(&path)?;
+        let held = self.folders().await?.held_at(&path).map_err(internal)?;
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let not_found = || {
@@ -234,8 +235,7 @@ impl Agent {
                 format!("FriDrive has no File at {}", path.display()),
             )
         };
-        let file = catalog
-            .read(FileAt(path.clone()))
+        let file = get::at(catalog, &path, held)
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let record = catalog
@@ -557,7 +557,11 @@ impl Agent {
         // Not holding the Library while downloading, so other calls are
         // answered.
         let here = self.here().await?;
-        match get::get(here, file, to).await {
+        let held = match fridrive_protocol::resolve(&file) {
+            Ok(path) => self.folders().await?.held_at(&path).map_err(internal)?,
+            Err(_) => None,
+        };
+        match get::get(here, file, to, held).await {
             Ok(got) => Ok(to_value(got)),
             Err(get::GetError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
             Err(get::GetError::Invalid(why)) => Err(rpc_error(RpcError::INVALID_PARAMS, why)),

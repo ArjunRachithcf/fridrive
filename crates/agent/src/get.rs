@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Origin, Placement, Placements,
-    StoreId, StoreKind, Stores, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, Origin, Placement, Placements,
+    ReviewQueue, StoreId, StoreKind, Stores, Versions,
 };
 use fridrive_protocol::{FileEntry, Got};
 use fridrive_store::{PackName, Store, catalog_copies};
@@ -90,10 +90,16 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-/// Writes the newest Version of the File at `path` to `to`.
-pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError> {
+/// Writes the newest Version of the File at `path` to `to`. `held` is the
+/// File this Device last saw at `path`, if any (see `at`).
+pub async fn get(
+    here: Here,
+    path: PathBuf,
+    to: PathBuf,
+    held: Option<FileId>,
+) -> Result<Got, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    let file = find(&here.catalog, &path)
+    let file = find(&here.catalog, &path, held)
         .map_err(|e| failed(&e))?
         .ok_or_else(|| GetError::NotFound(format!("FriDrive has no File at {}", path.display())))?;
     let newest = here
@@ -179,15 +185,37 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
 /// The File at `path` as given, or else as this Device resolves it: a
 /// path another Device saved is found as `files` lists it, whatever this
 /// Device's own folders look like.
-fn find(catalog: &Catalog, path: &Path) -> Result<Option<FileId>, String> {
-    if let Some(file) = catalog
-        .read(FileAt(path.to_owned()))
-        .map_err(|e| e.to_string())?
-    {
+fn find(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option<FileId>, String> {
+    if let Some(file) = at(catalog, path, held)? {
         return Ok(Some(file));
     }
     let resolved = fridrive_protocol::resolve(path)?;
-    catalog.read(FileAt(resolved)).map_err(|e| e.to_string())
+    at(catalog, &resolved, held)
+}
+
+/// The File at `path` in the Library, as `files` lists it. Where a File
+/// found on this Device waits beside another there (ADR 0011), it is the
+/// one this Device holds there, `held`: the one on its disk.
+pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option<FileId>, String> {
+    let fail = |e: fridrive_catalog::Error| e.to_string();
+    let first = catalog.read(FileAt(path.to_owned())).map_err(fail)?;
+    let Some(held) = held.filter(|held| first.is_some_and(|first| first != *held)) else {
+        return Ok(first);
+    };
+    let waiting = (catalog.read(ReviewQueue).map_err(fail)?.into_iter())
+        .any(|q| q.file == held && Some(q.beside) == first);
+    if !waiting {
+        return Ok(first);
+    }
+    let path_of = |file| -> Result<Option<PathBuf>, String> {
+        Ok(catalog.read(Get(file)).map_err(fail)?.and_then(|r| r.path))
+    };
+    let (ours, theirs) = (path_of(held)?, first.map(path_of).transpose()?.flatten());
+    Ok(if ours.is_some() && ours == theirs {
+        Some(held)
+    } else {
+        first
+    })
 }
 
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,

@@ -2,7 +2,7 @@
 
 The index syncs as a log of signed changes (record, field, value, hybrid logical clock) stored in SQLite: the newest change wins per field, and tags and space membership are add-wins sets. Our records are flat, so this is a few hundred lines we fully understand.
 
-Amended by ADR 0011: an answer to a question in the Review queue is kept by the first change, not the newest, so a second Device answering unaware does not overturn it.
+Amended by ADR 0011: of the answers to a question in the Review queue, the earliest by clock is kept, not the newest.
 
 ## Considered Options
 

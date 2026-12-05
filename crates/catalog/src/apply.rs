@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::log::{self, Body};
 use crate::{
     Answer, DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId,
-    StoreKind, VAULT, VersionId, holder, joined, place, shown, to_i64,
+    StoreKind, VAULT, VersionId, holder, holders, joined, place, shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -311,8 +311,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     // `check` never lets a File be added at a path another
                     // holds, so a holder here means two Devices each added
                     // a File at this path, unaware of the other. The newer
-                    // takes it; the older moves aside, still reachable.
-                    if let Some(older) = holder(db, path)? {
+                    // takes it; the older moves aside, still reachable, and
+                    // so does a File waiting beside it (`FileAddedBeside`):
+                    // two Files share a path only while a question waits.
+                    for older in holders(db, path)? {
                         db.execute(
                             "UPDATE files SET path = ?2 WHERE id = ?1",
                             params![older.0.as_slice(), free_name(db, path, "conflict")?],
@@ -606,8 +608,9 @@ pub(crate) fn log_existing(
 
 /// Puts a known File at `path`, where `at` is where it is now. The File
 /// at `path` is no longer at any path if it is `replaces`, the one the move
-/// overwrote where it was made; any other got there concurrently and moves
-/// aside, still reachable. Returns how many Files changed.
+/// overwrote where it was made; any other, one that got there concurrently
+/// or one waiting beside it (`FileAddedBeside`), moves aside, still
+/// reachable. Returns how many Files changed.
 fn put(
     db: &Connection,
     file: FileId,
@@ -618,7 +621,10 @@ fn put(
     if at.as_deref() == Some(path) {
         return Ok(0);
     }
-    if let Some(other) = holder(db, path)?.filter(|other| *other != file) {
+    for other in holders(db, path)?
+        .into_iter()
+        .filter(|other| *other != file)
+    {
         let to = match replaces == Some(other) {
             true => None,
             false => Some(free_name(db, path, "conflict")?),
@@ -635,8 +641,9 @@ fn put(
 }
 
 /// Joins `file` to `into` (`Answer::SameFile`): its Versions become
-/// `into`'s, the one modified last the newest, and it is at no path.
-/// `into` is in the Trash only if both were.
+/// `into`'s, the one modified last the newest, and it is at no path; if
+/// `into` is at none either, it takes `file`'s. `into` is in the Trash
+/// only if both were.
 fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
     if file == into {
         return Ok(());
@@ -675,6 +682,13 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
         db.execute("DELETE FROM trash WHERE file = ?1", [into.0.as_slice()])?;
     }
     db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
+    // A File moved off its path meanwhile takes this one's, so the one
+    // File is still at a path.
+    db.execute(
+        "UPDATE files SET path = (SELECT path FROM files WHERE id = ?2)
+         WHERE id = ?1 AND path IS NULL",
+        params![into.0.as_slice(), file.0.as_slice()],
+    )?;
     db.execute(
         "UPDATE files SET path = NULL WHERE id = ?1",
         [file.0.as_slice()],

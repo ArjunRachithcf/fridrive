@@ -176,6 +176,8 @@ type Added = Arc<Mutex<Vec<PathBuf>>>;
 #[derive(Clone)]
 pub struct Folders {
     tx: Sender<Msg>,
+    /// `folders.sqlite`.
+    index: Arc<PathBuf>,
     problems: Problems,
     added: Added,
     thread: Arc<std::thread::JoinHandle<()>>,
@@ -229,7 +231,8 @@ impl Folders {
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
-        let index = open_index(&home.join("folders.sqlite"))?;
+        let index_path = Arc::new(home.join("folders.sqlite"));
+        let index = open_index(&index_path)?;
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let handler = move |event: notify::Result<Event>| {
@@ -291,6 +294,7 @@ impl Folders {
             .map_err(|e| format!("cannot start watching folders: {e}"))?;
         Ok(Folders {
             tx,
+            index: index_path,
             problems,
             added,
             thread: Arc::new(thread),
@@ -327,6 +331,28 @@ impl Folders {
             .send(Msg::Restore { path, at_ms, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    /// The File this Device last saw at `path` (absolute, resolved), if
+    /// any, wherever the Catalog has it since. Read from `folders.sqlite`
+    /// on its own connection, so it never waits for the watcher's thread.
+    pub fn held_at(&self, path: &Path) -> Result<Option<FileId>, String> {
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let index = Connection::open_with_flags(
+            self.index.as_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
+        let seen: Option<Vec<u8>> = index
+            .query_row(
+                "SELECT file FROM seen WHERE path = ?1",
+                [path.as_os_str().as_bytes()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(fail)?;
+        Ok(seen.map(|file| FileId(file.try_into().unwrap_or([0; 16]))))
     }
 
     /// Stops the thread, once it is done with what it is doing.
@@ -1302,6 +1328,17 @@ impl Source {
     /// The File at `path` on this Device: the one it last saw there, or
     /// else the one the Catalog has there.
     fn file_at(&self, path: &Path) -> Result<Option<FileId>, String> {
+        match self.seen_at(path)? {
+            Some(file) => Ok(Some(file)),
+            None => self
+                .catalog
+                .read(FileAt(path.to_owned()))
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The File this Device last saw at `path`, if any.
+    fn seen_at(&self, path: &Path) -> Result<Option<FileId>, String> {
         let seen: Option<Vec<u8>> = self
             .index
             .query_row(
@@ -1311,13 +1348,7 @@ impl Source {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        match seen {
-            Some(file) => Ok(Some(FileId(file.try_into().unwrap_or([0; 16])))),
-            None => self
-                .catalog
-                .read(FileAt(path.to_owned()))
-                .map_err(|e| e.to_string()),
-        }
+        Ok(seen.map(|file| FileId(file.try_into().unwrap_or([0; 16]))))
     }
 
     /// The File last seen elsewhere with this inode, whose old path is gone.

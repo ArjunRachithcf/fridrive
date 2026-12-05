@@ -307,7 +307,7 @@ async fn different_files_renames_the_one_found_second_after_its_device_and_syncs
 }
 
 #[tokio::test]
-async fn two_devices_answering_at_once_keep_the_first_answer_everywhere() {
+async fn two_devices_answering_at_once_keep_the_earliest_answer_by_clock_everywhere() {
     for a_first in [true, false] {
         let (a, b) = two().await;
         let (f, g) = found_on_both(&a, &b).await;
@@ -327,8 +327,8 @@ async fn two_devices_answering_at_once_keep_the_first_answer_everywhere() {
             .record(Origin::User, vec![answer(Answer::SameFile)])
             .await
             .unwrap();
-        // The one that answered second merged first, and now takes its
-        // own answer back.
+        // The Device that answered later had already applied its own
+        // answer; the earlier one, arriving, takes its place there.
         send(early, late).await;
         send(late, early).await;
 
@@ -346,6 +346,121 @@ async fn two_devices_answering_at_once_keep_the_first_answer_everywhere() {
             a.catalog.read(Files).unwrap(),
             b.catalog.read(Files).unwrap()
         );
+    }
+}
+
+/// Paths two Files share in `catalog`'s listing.
+fn shared_paths(catalog: &Catalog) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = (catalog.read(Files).unwrap().into_iter())
+        .map(|l| l.path)
+        .collect();
+    paths.sort();
+    let mut shared: Vec<PathBuf> = paths
+        .windows(2)
+        .filter(|w| w[0] == w[1])
+        .map(|w| w[0].clone())
+        .collect();
+    shared.dedup();
+    shared
+}
+
+#[tokio::test]
+async fn a_file_added_unaware_at_a_path_with_a_question_moves_both_aside() {
+    let (a, b) = two().await;
+    let c = device(3);
+    let approve = |d: &Device| Fact::DeviceApproved {
+        device: d.key.device(),
+    };
+    a.catalog
+        .record(Origin::User, vec![approve(&c)])
+        .await
+        .unwrap();
+    c.catalog
+        .record(Origin::User, vec![approve(&a)])
+        .await
+        .unwrap();
+    send(&a, &c).await;
+    send(&c, &a).await;
+    // C adds its own notes before hearing of A's, but later by clock.
+    let (f, g) = found_on_both(&a, &b).await;
+    c.clock.0.store(20_000, Ordering::SeqCst);
+    let y = FileId::new();
+    c.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileAdded {
+                file: y,
+                path: NOTES.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        for (from, to) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a), (&b, &c), (&c, &b)] {
+            send(from, to).await;
+        }
+    }
+    for catalog in [&a.catalog, &b.catalog, &c.catalog] {
+        assert_eq!(shared_paths(catalog), Vec::<PathBuf>::new());
+        assert_eq!(catalog.read(FileAt(NOTES.into())).unwrap(), Some(y));
+        // The question about G beside F stays.
+        let queue = catalog.read(ReviewQueue).unwrap();
+        assert_eq!((queue.len(), queue[0].file, queue[0].beside), (1, g, f));
+    }
+}
+
+#[tokio::test]
+async fn a_file_moved_off_its_path_and_joined_takes_the_path_of_the_one_joining() {
+    let (a, b) = two().await;
+    let (f, g) = found_on_both(&a, &b).await;
+    send(&b, &a).await;
+    // On A, another File is moved over F's path: F is at no path, and G,
+    // waiting beside it, moves aside.
+    let z = FileId::new();
+    a.clock.0.store(9_000, Ordering::SeqCst);
+    a.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileAdded {
+                file: z,
+                path: "/home/u/z.txt".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    a.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileMoved {
+                file: z,
+                path: NOTES.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.catalog.read(Get(f)).unwrap().unwrap().path, None);
+    assert_eq!(shared_paths(&a.catalog), Vec::<PathBuf>::new());
+    let aside = a.catalog.read(Get(g)).unwrap().unwrap().path.unwrap();
+    assert_ne!(aside, PathBuf::from(NOTES));
+
+    a.catalog
+        .record(
+            Origin::User,
+            vec![Fact::Answered {
+                file: g,
+                answer: Answer::SameFile,
+            }],
+        )
+        .await
+        .unwrap();
+    send(&a, &b).await;
+    for catalog in [&a.catalog, &b.catalog] {
+        assert_eq!(
+            catalog.read(Get(f)).unwrap().unwrap().path,
+            Some(aside.clone())
+        );
+        assert_eq!(catalog.read(FileAt(aside.clone())).unwrap(), Some(f));
+        assert_eq!(contents(catalog, f).last().unwrap(), b"B's notes");
     }
 }
 
