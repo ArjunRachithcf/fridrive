@@ -92,6 +92,9 @@ pub(crate) struct Standing {
     authority: BTreeMap<DeviceId, u64>,
     /// The removals that count, by their Device and number.
     weighed: BTreeSet<(DeviceId, u64)>,
+    /// Whether another Device approved `me` but no such approval counts,
+    /// as when the Device that approved it was cut off before it did.
+    unapproved: bool,
 }
 
 impl Standing {
@@ -119,10 +122,21 @@ impl Standing {
             let before = removals.len();
             removals.retain(|g| approved.contains(&g.by));
             if removals.len() == before {
+                let unapproved = {
+                    let of_me = (grants.iter())
+                        .filter(|g| g.by != me && matches!(g.what, What::Approves(d) if d == me));
+                    let mut of_me = of_me.peekable();
+                    of_me.peek().is_some()
+                        && !of_me.any(|g| {
+                            approved.contains(&g.by)
+                                && authority.get(&g.by).is_none_or(|upto| g.seq <= *upto)
+                        })
+                };
                 return Standing {
                     approved,
                     cut,
                     authority,
+                    unapproved,
                     weighed: weighed.iter().map(|g| (g.by, g.seq)).collect(),
                 };
             }
@@ -155,6 +169,11 @@ impl Standing {
 
     pub(crate) fn removed(&self, device: DeviceId) -> bool {
         self.cut.contains_key(&device)
+    }
+
+    /// Whether `me` was let in only by approvals that no longer count.
+    pub(crate) fn unapproved(&self) -> bool {
+        self.unapproved
     }
 
     /// The Devices some of whose ops count under one of `self` and `other`

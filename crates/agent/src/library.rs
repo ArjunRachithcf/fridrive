@@ -207,6 +207,10 @@ impl Library {
                  so it stopped writing rather than reuse its change numbers"
             }
             Stopped::Removed => "another Device removed this one from the Library",
+            Stopped::NotApproved => {
+                "the Device that let this one into the Library was removed before it \
+                 did, so no approval of this Device counts and it stopped writing"
+            }
         };
         let others: Vec<String> = (self.catalog.read(Devices).map_err(|e| e.to_string())?)
             .into_iter()

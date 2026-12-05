@@ -400,3 +400,81 @@ async fn a_removed_key_cancels_no_removal_of_itself_and_approves_no_one() {
         a.catalog.read(Devices).unwrap()
     );
 }
+
+async fn gossip(devices: &[&Device]) {
+    for _ in 0..2 {
+        for from in devices {
+            for to in devices {
+                send(from, to).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_whose_approval_a_removal_cycle_cut_stops_and_says_so() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    // A lets E in, then removes B; B's key from a backup, which never saw
+    // A's later changes, removes A back.
+    let e = device(5);
+    let approve = |device: &Device| Fact::DeviceApproved {
+        device: device.key.device(),
+    };
+    a.catalog
+        .record(Origin::User, vec![approve(&e)])
+        .await
+        .unwrap();
+    e.catalog
+        .record(Origin::User, vec![approve(a)])
+        .await
+        .unwrap();
+    send(a, &e).await;
+    assert_eq!(e.catalog.stopped().unwrap(), None);
+    remove(a, b).await;
+    remove(b, a).await;
+    gossip(&[a, b, c, d, &e]).await;
+    // A and B are both removed, so A's approval of E counts nowhere: E
+    // stops rather than write changes no other Device applies.
+    let mut left = vec![c.key.device(), d.key.device()];
+    for x in [c, d] {
+        let mut held = x.catalog.read(Devices).unwrap();
+        held.sort();
+        left.sort();
+        assert_eq!(held, left);
+        assert_eq!(x.catalog.stopped().unwrap(), None);
+    }
+    assert_eq!(e.catalog.stopped().unwrap(), Some(Stopped::NotApproved));
+    assert!(
+        e.catalog
+            .record(Origin::User, vec![approve(c)])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        (rule_of(c), files_of(c), c.catalog.read(Devices).unwrap()),
+        rebuilt(&c.catalog, 3).await
+    );
+}
+
+#[tokio::test]
+async fn a_removed_key_that_removes_its_remover_back_approves_no_one_first() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    // B's key from a backup lets E in, and only then removes A back.
+    remove(a, b).await;
+    let e = device(5);
+    let approve_e = Fact::DeviceApproved {
+        device: e.key.device(),
+    };
+    b.catalog
+        .record(Origin::User, vec![approve_e])
+        .await
+        .unwrap();
+    remove(b, a).await;
+    gossip(&[a, b, c]).await;
+    for x in [a, c] {
+        assert!(!x.catalog.read(Devices).unwrap().contains(&e.key.device()));
+    }
+    assert_eq!(c.catalog.read(Devices).unwrap(), vec![c.key.device()]);
+}

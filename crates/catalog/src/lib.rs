@@ -341,6 +341,9 @@ pub enum Stopped {
     RolledBack,
     /// Another Device removed it from the Library.
     Removed,
+    /// No approval that let it into the Library counts any more: the Device
+    /// that approved it was removed before approving it.
+    NotApproved,
 }
 
 /// The File now at this path, if any. A File in the Trash keeps its path,
@@ -693,6 +696,9 @@ fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<
     if standing.removed(me) {
         return Ok(Some(Stopped::Removed));
     }
+    if standing.unapproved() {
+        return Ok(Some(Stopped::NotApproved));
+    }
     let why: Option<String> = db
         .query_row("SELECT why FROM stopped", [], |r| r.get(0))
         .optional()?;
@@ -931,6 +937,9 @@ impl Catalog {
                     .into(),
                 Stopped::Removed => "this Device was removed from the Library, so it \
                                      stopped writing; join the Library again"
+                    .into(),
+                Stopped::NotApproved => "no approval of this Device counts any more, so \
+                                         it stopped writing; join the Library again"
                     .into(),
             }));
         }
