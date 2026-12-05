@@ -476,9 +476,9 @@ impl Mover {
             };
             let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
             // The maps of the Vaults whose Catalog Copies the Store holds,
-            // read once it is needed. When they cannot be read, the Store
-            // is not checked this time: a Copy another Vault wrote there
-            // cannot be told from one that lost its packs.
+            // read once it is needed. When any of them cannot be read, the
+            // Store is not checked this time: a Copy another Vault wrote
+            // there cannot be told from one that lost its packs.
             let mut maps: Option<Vec<PackMap>> = None;
             let mut lost_here = Vec::new();
             let mut unreadable = false;
@@ -493,10 +493,10 @@ impl Mover {
                 }
                 if maps.is_none() {
                     match catalog_copies(&store, &self.library_key) {
-                        Ok(found) => {
+                        Ok(found) if found.passed_over.is_empty() => {
                             maps = Some(found.copies.into_iter().map(|c| c.map).collect());
                         }
-                        Err(_) => {
+                        _ => {
                             unreadable = true;
                             break;
                         }

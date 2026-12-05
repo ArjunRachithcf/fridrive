@@ -229,6 +229,9 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     assert_eq!((recovered.files, recovered.versions), (1, 2));
     let status = client.status().await.unwrap();
     assert_eq!(status.devices, 2, "the lost Device, and this new one");
+    // The lost Device's Vault went with it: only the two Stores count now.
+    assert_eq!(status.files_short, 1, "{status:?}");
+    assert_eq!(status.short[0].copies, 2);
     let files = client.files().await.unwrap().files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, tax);

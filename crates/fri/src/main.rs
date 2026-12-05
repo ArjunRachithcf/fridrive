@@ -226,8 +226,26 @@ fn read_phrase() -> Result<Zeroizing<Vec<String>>, Box<dyn std::error::Error>> {
 }
 
 /// The terminal on standard input, not echoing what is typed until this
-/// is dropped.
+/// is dropped, or the process is interrupted or stopped by a signal.
 struct Unechoed(libc::termios);
+
+/// The terminal's settings before echo was turned off, for the signal
+/// handler to put back.
+static ECHOED: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+const RESTORED_ON: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Puts the terminal back as it was, then dies of `signal` as it would
+/// have. Only async-signal-safe calls.
+extern "C" fn put_back_and_die(signal: libc::c_int) {
+    if let Some(was) = ECHOED.get() {
+        // SAFETY: tcsetattr, signal and raise are async-signal-safe.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, was) };
+    }
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
 
 impl Unechoed {
     fn start() -> std::io::Result<Unechoed> {
@@ -236,6 +254,12 @@ impl Unechoed {
         let mut was = unsafe { std::mem::zeroed::<libc::termios>() };
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut was) } != 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        let _ = ECHOED.set(was);
+        let handler = put_back_and_die as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in RESTORED_ON {
+            // SAFETY: installs a handler that only makes signal-safe calls.
+            unsafe { libc::signal(signal, handler) };
         }
         let mut quiet = was;
         quiet.c_lflag &= !libc::ECHO;
@@ -250,8 +274,12 @@ impl Unechoed {
 
 impl Drop for Unechoed {
     fn drop(&mut self) {
-        // SAFETY: puts back the termios tcgetattr gave.
+        // SAFETY: puts back the termios tcgetattr gave, then the default
+        // handling of the signals.
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+        for signal in RESTORED_ON {
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
     }
 }
 

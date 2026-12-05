@@ -316,7 +316,8 @@ const PHRASE_SHOWN: &str = "phrase-shown";
 
 /// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
 /// recovered on the Device `this`, which then reaches each of `stores` at
-/// its folder. Returns what was left out, in words.
+/// its folder; the other Devices' Vaults, lost with them, hold no Copies
+/// from now on. Returns what was left out, in words.
 async fn take_in(
     catalog: &Catalog,
     ops: Vec<OpBatch>,
@@ -381,6 +382,22 @@ async fn take_in(
                 path.display()
             ));
         }
+    }
+    // The lost Devices' Vaults went with them, so their Copies no longer
+    // count toward the Rule: a Version kept only there shows as short.
+    let vaults: Vec<StoreId> = (known.iter())
+        .filter(|s| matches!(s.kind, StoreKind::Vault { device, .. } if device != this))
+        .map(|s| s.store)
+        .collect();
+    for placement in catalog.read(Placements).map_err(|e| e.to_string())? {
+        reached.extend(
+            (placement.stores.iter())
+                .filter(|store| vaults.contains(store))
+                .map(|&store| Fact::CopyLost {
+                    version: placement.version,
+                    store,
+                }),
+        );
     }
     catalog
         .record(Origin::User, reached)

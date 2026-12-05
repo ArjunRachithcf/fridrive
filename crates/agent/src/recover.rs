@@ -63,14 +63,18 @@ pub fn read(library: &str, library_key: &[u8; 32], folders: &[PathBuf]) -> Resul
             return Err(not_ours());
         }
         let store: StoreId = store.parse().map_err(|_| not_ours())?;
-        if let Some((_, first)) = read.stores.iter().find(|(s, _)| *s == store) {
+        // A copy of a Store's folder may hold a newer Catalog Copy, so it
+        // is read too; the Store is reached at the first folder only.
+        let again = read.stores.iter().find(|(s, _)| *s == store);
+        if let Some((_, first)) = again {
             read.warnings.push(format!(
-                "{} is the same Store as {}, which is used instead",
+                "{} is the same Store as {}, which this Device reaches it at; \
+                 its Catalog Copies were read too",
                 folder.display(),
                 first.display()
             ));
-            continue;
         }
+        let again = again.is_some();
         let found = catalog_copies(&LocalDisk::open(folder.clone(), &marker), library_key)
             .map_err(|e| {
                 format!(
@@ -90,7 +94,9 @@ pub fn read(library: &str, library_key: &[u8; 32], folders: &[PathBuf]) -> Resul
         read.warnings.extend(
             (found.passed_over.into_iter()).map(|why| format!("{}: {why}", folder.display())),
         );
-        read.stores.push((store, folder.clone()));
+        if !again {
+            read.stores.push((store, folder.clone()));
+        }
     }
     if read.ops.is_empty() {
         return Err("the Stores hold no Catalog Copy yet; nothing was changed".into());

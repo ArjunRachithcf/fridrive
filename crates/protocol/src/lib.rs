@@ -68,6 +68,19 @@ pub fn shown_time(ms: u64) -> String {
     }
 }
 
+/// Overwrites every string in `value` with zeros, as for parameters that
+/// held the Recovery phrase. Best effort: copies made while parsing or
+/// buffering are not reached.
+pub fn wipe(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(fields) => fields.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
 /// An absolute path with symbolic links resolved (`/var` becomes
 /// `/private/var` on macOS), the way the Agent keeps watched folders: the
 /// part that exists is resolved and the rest, such as a deleted File's
@@ -542,19 +555,23 @@ impl Client {
     ) -> Result<T, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
-        let request = Request {
+        let mut request = Request {
             jsonrpc: "2.0".into(),
             id: id.into(),
             method: method.into(),
             params,
         };
         // Wiped once sent: a request can carry the Recovery phrase.
-        let mut line = zeroize::Zeroizing::new(
+        let line = zeroize::Zeroizing::new(
             serde_json::to_string(&request).expect("a request always serialises"),
         );
-        line.push('\n');
+        wipe(&mut request.params);
         self.writer
             .write_all(line.as_bytes())
+            .await
+            .map_err(ClientError::Io)?;
+        self.writer
+            .write_all(b"\n")
             .await
             .map_err(ClientError::Io)?;
 

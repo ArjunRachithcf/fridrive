@@ -13,6 +13,7 @@ use fridrive_protocol::{
     SHORT_LISTED, ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line,
     socket_path,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -475,8 +476,12 @@ impl Agent {
     /// Device without one. Everything is read and checked before anything
     /// is written, so a wrong phrase changes nothing.
     async fn recover(&self, params: Value) -> Result<Value, RpcError> {
-        // Never echoed back: the parameters hold the Recovery phrase.
-        let Recover { phrase, stores } = serde_json::from_value(params).map_err(|_| {
+        // Never echoed back, and wiped: the parameters hold the Recovery
+        // phrase.
+        let mut params = params;
+        let parsed = Recover::deserialize(&params);
+        fridrive_protocol::wipe(&mut params);
+        let Recover { phrase, stores } = parsed.map_err(|_| {
             rpc_error(
                 RpcError::INVALID_PARAMS,
                 "recover takes the phrase as a list of words and the Stores as a list of paths",
@@ -521,8 +526,9 @@ impl Agent {
             Library::recover(&self.home, library_key, read.ops, read.stores)
                 .await
                 .map_err(failed)?;
+        // In the slot first, so the running Library is never dropped.
+        let recovered = library.insert(recovered);
         let summary = recovered.catalog.read(Summary).map_err(internal)?;
-        *library = Some(recovered);
         Ok(to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
@@ -773,7 +779,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
 
 /// Answers one JSON-RPC 2.0 message; notifications (no `id`) get no reply.
 async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
-    let message: Value = match serde_json::from_slice(line) {
+    let mut message: Value = match serde_json::from_slice(line) {
         Ok(message) => message,
         Err(e) => {
             return Some(Response::err(
@@ -782,6 +788,8 @@ async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
             ));
         }
     };
+    // Taken out, so the message keeps no copy of what `handle` wipes.
+    let params = message.get_mut("params").map(Value::take);
     let id = message.get("id").cloned();
     let valid_id = matches!(
         id,
@@ -795,7 +803,7 @@ async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
             rpc_error(RpcError::INVALID_REQUEST, "not a JSON-RPC 2.0 request"),
         ));
     };
-    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let params = params.unwrap_or(Value::Null);
     let result = agent.handle(method, params).await;
     let id = id?;
     Some(match result {
