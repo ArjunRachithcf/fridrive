@@ -10,8 +10,8 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
     Join, JoinCode, Line, PROTOCOL_VERSION, Recover, Recovered, Response, Restore, RpcError, Rule,
-    SHORT_LISTED, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf,
-    home, method, read_line, socket_path,
+    SHORT_LISTED, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Takeover, VersionEntry,
+    VersionsOf, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,7 +32,7 @@ mod wake;
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
     Catalog, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin, Placements,
-    StoreId, StoreKind, Stores, Summary, Versions,
+    StoreId, StoreKind, Stores, Successions, Summary, Versions,
 };
 use library::Library;
 
@@ -88,6 +88,7 @@ impl Agent {
                 files_short: 0,
                 short: Vec::new(),
                 problems: Vec::new(),
+                takeovers: Vec::new(),
             }));
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
@@ -97,7 +98,15 @@ impl Agent {
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
         let problems = library.folders.problems();
+        let takeovers = (library.catalog.read(Successions).map_err(internal)?)
+            .into_iter()
+            .map(|s| Takeover {
+                old: s.old.to_string(),
+                by: s.by.iter().map(ToString::to_string).collect(),
+            })
+            .collect();
         Ok(to_value(Status {
+            takeovers,
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,

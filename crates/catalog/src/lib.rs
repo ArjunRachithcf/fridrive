@@ -13,7 +13,7 @@ mod log;
 
 pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -315,8 +315,43 @@ impl sealed::Run for Summary {
 /// (`Catalog::succeed`), is left out: its key is retired.
 pub struct Devices;
 
-/// Which rows of `devices` `Devices` and `Summary` count.
-const CURRENT: &str = "id NOT IN (SELECT old FROM successors)";
+/// Which rows of `devices` `Devices` and `Summary` count: not a Device
+/// someone took over from, nor one of two claiming the same one.
+const CURRENT: &str = "id NOT IN (SELECT old FROM successors)
+     AND id NOT IN (SELECT new FROM successors WHERE old IN
+         (SELECT old FROM successors GROUP BY old HAVING count(*) > 1))";
+
+/// Every Device another claimed to take over from, because its Catalog was
+/// rolled back, in the order the first claim was taken in here.
+pub struct Successions;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Succession {
+    /// The Device taken over from; its key is retired.
+    pub old: DeviceId,
+    /// The Devices that claim to take over from it: one, or more when the
+    /// claims contest each other, and none of them is approved.
+    pub by: Vec<DeviceId>,
+}
+
+impl Query for Successions {}
+
+impl sealed::Run for Successions {
+    type Output = Vec<Succession>;
+    fn run(&self, db: &Connection) -> Result<Vec<Succession>> {
+        let mut out: Vec<Succession> = Vec::new();
+        for claim in log::claims(db)? {
+            match out.iter_mut().find(|s| s.old == claim.old) {
+                Some(s) => s.by.push(claim.new),
+                None => out.push(Succession {
+                    old: claim.old,
+                    by: vec![claim.new],
+                }),
+            }
+        }
+        Ok(out)
+    }
+}
 
 impl Query for Devices {}
 
@@ -491,6 +526,8 @@ impl sealed::Run for Stores {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .map(|(store, kind, device, path, vault)| {
+                // Reached by the Device that took over from the one named.
+                let device = apply::successor(db, device)?;
                 let kind = match (kind.as_str(), path, vault) {
                     (VAULT, None, Some(vault)) => StoreKind::Vault { device, vault },
                     (LOCAL_DISK, Some(path), None) => StoreKind::LocalDisk {
@@ -784,9 +821,13 @@ impl Catalog {
                  id BLOB NOT NULL
              );
              -- Which Device took over from which (`Catalog::succeed`).
+             -- Each claim to take over from a Device (`Catalog::succeed`).
              CREATE TABLE IF NOT EXISTS successors (
-                 old BLOB PRIMARY KEY,
-                 new BLOB NOT NULL
+                 old BLOB NOT NULL,
+                 new BLOB NOT NULL,
+                 upto INTEGER NOT NULL,
+                 last BLOB NOT NULL,
+                 PRIMARY KEY (old, new)
              );",
         )?;
         conn.execute_batch(log::SCHEMA)?;
@@ -859,9 +900,19 @@ impl Catalog {
     /// what was recorded) are invariants on this Device's own writes.
     /// Changes merged from other Devices follow ADR 0003 instead: the newest
     /// change wins per field.
+    ///
+    /// Once this Catalog was found rolled back, every write is refused: it
+    /// could reuse a number, and the Device takes a new key (`succeed`).
     pub async fn record(&self, _by: Origin, facts: Vec<Fact>) -> Result<Receipt> {
         let mut db = self.lock();
         let tx = db.transaction()?;
+        if log::rolled_back(&tx)? {
+            return Err(Error(
+                "this Device's Catalog was rolled back; nothing is recorded until it \
+                 takes a new key"
+                    .into(),
+            ));
+        }
         let now = self.clock.now_ms();
         to_i64(now, "clock time")?;
         let mut log = log::Writer::new(&tx, self.library, &self.key)?;
@@ -916,7 +967,9 @@ impl Catalog {
     /// with the same number, it is not approved here (nor by an approval
     /// taken in with it), or a change is stamped more than an hour ahead of
     /// this Device's clock; the report says which. The other Devices'
-    /// changes are taken in. This Device is always approved here.
+    /// changes are taken in. This Device is always approved here. How a
+    /// Device taking over from another is approved, and the other retired,
+    /// is in `succeed`.
     ///
     /// A change of this Device that this Catalog lacks or holds
     /// differently means it was rolled back: see `rolled_back`.
@@ -927,46 +980,10 @@ impl Catalog {
         let rolled_back = log::keep_returned(&tx, self.library, self.key.device(), &batch.0)?;
         let (mut fresh, mut held_back, forged) =
             log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
-        let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
-        {
-            let mut stmt = tx.prepare("SELECT id FROM devices")?;
-            for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
-                approved.insert(id?);
-            }
-        }
-        let mut waiting: Vec<&SignedOp> = fresh.iter().collect();
-        loop {
-            let before = waiting.len();
-            waiting.retain(|op| {
-                let body = op.body();
-                if !approved.contains(&op.device()) {
-                    // A Device taking over from an approved one, which
-                    // vouched for it, is approved with it.
-                    let vouched = matches!(
-                        &body,
-                        Ok(log::Body::Succeeds { old, proof }) if approved.contains(old)
-                            && log::vouches(self.library, *old, op.device(), proof)
-                    );
-                    if !vouched {
-                        return true;
-                    }
-                    approved.insert(op.device());
-                }
-                if let Ok(log::Body::Fact(Fact::DeviceApproved { device })) = body {
-                    approved.insert(device);
-                }
-                false
-            });
-            if waiting.len() == before {
-                break;
-            }
-        }
-        let refused: BTreeSet<DeviceId> = waiting.iter().map(|op| op.device()).collect();
-        fresh.retain(|op| !refused.contains(&op.device()));
-        held_back.extend(refused.into_iter().map(|device| HeldBack {
-            device,
-            reason: Reason::NotApproved,
-        }));
+        let (taken, refused) = log::admit(&tx, self.library, self.key.device(), &fresh)?;
+        let mut taken = taken.into_iter();
+        fresh.retain(|_| taken.next().unwrap_or(false));
+        held_back.extend(refused);
         if log::keep(&tx, &fresh)? {
             apply::apply_all(&tx, &fresh)?;
         } else {
@@ -1022,8 +1039,23 @@ impl Catalog {
     /// included, and this Device is left out of `Devices` wherever the
     /// change is taken in.
     ///
+    /// The new Device's claim names how many of this Device's changes
+    /// count, and the last one, signed by this Device's key: everywhere the
+    /// claim is taken in, this Device is retired, and nothing more its key
+    /// signs, a claim included, is taken in. When two Devices claim to take
+    /// over from one, neither is approved anywhere and `Successions` says
+    /// so, for the user to settle. A Device someone already took over from
+    /// is not taken over from again (`replaced_by`): this fails.
+    ///
     /// This Catalog is left as it is.
     pub fn succeed(&self, db: Db, key: DeviceKey) -> Result<Catalog> {
+        let by = self.replaced_by()?;
+        if let Some(by) = by.first() {
+            return Err(Error(format!(
+                "Device {by} already took over from this Device, so this Catalog is an \
+                 old one"
+            )));
+        }
         let next = Catalog::open(db, self.library, key, self.clock.clone())?;
         {
             let old = self.lock();
@@ -1038,6 +1070,31 @@ impl Catalog {
             tx.commit()?;
         }
         Ok(next)
+    }
+
+    /// The Devices that claim to take over from this one, as far as this
+    /// Catalog and the changes `check_own` and `merge` kept show: when there
+    /// is one, this Device's key was retired, and its Catalog is a backup
+    /// restored again.
+    pub fn replaced_by(&self) -> Result<Vec<DeviceId>> {
+        log::replaced_by(&self.lock(), self.library, self.key.device())
+    }
+
+    /// Takes in a Device's first change, shown by `from` before it is
+    /// approved (`introduction`): only one change, `from`'s own claim to
+    /// take over from a Device approved here now. Returns whether `from`
+    /// is approved now.
+    pub async fn take_introduction(&self, from: DeviceId, batch: OpBatch) -> Result<bool> {
+        let current = self.read(Devices)?;
+        let claim = match &batch.0[..] {
+            [op] if op.device() == from => op.claim(self.library),
+            _ => None,
+        };
+        if !claim.is_some_and(|c| current.contains(&c.old)) {
+            return Ok(false);
+        }
+        self.merge(batch).await?;
+        Ok(self.read(Devices)?.contains(&from))
     }
 
     /// When this Device took over from another (`succeed`), its first

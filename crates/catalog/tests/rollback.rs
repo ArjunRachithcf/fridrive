@@ -146,6 +146,9 @@ async fn a_rolled_back_device_takes_over_under_a_new_key_and_every_change_reache
         );
         assert!(at(other, "/l/before.txt").is_some());
         assert!(at(other, "/l/after.txt").is_some());
+        for twice in ["/l/before (conflict).txt", "/l/after (conflict).txt"] {
+            assert_eq!(at(other, twice), None, "a change was applied twice");
+        }
         assert_eq!(other.read(Versions(kept)).unwrap()[0].version, kept_v);
         assert_eq!(other.read(Versions(lost)).unwrap()[0].version, lost_v);
         let devices = other.read(fridrive_catalog::Devices).unwrap();
@@ -212,4 +215,114 @@ async fn a_device_that_only_lacks_its_newer_changes_takes_them_in_and_still_take
         [id(2)]
     );
     assert!(next.introduction().unwrap().is_some());
+}
+/// A, which approved B; B's Catalog rolled back after A took in a change
+/// of it. Returns A, B as it was (`before`, its key still B's) and as
+/// restored (`after`), and the Catalog B took over into, as Device 22,
+/// which A has taken in.
+async fn taken_over() -> (Device, Device, Device, Catalog) {
+    let a = device(1);
+    let approvals = [1, 2].map(|n| Fact::DeviceApproved { device: id(n) });
+    record(&a, 1_000, approvals.to_vec()).await;
+    let (before, after) = (device(2), device(2));
+    for b in [&before, &after] {
+        record(b, 1_000, vec![approvals[0].clone()]).await;
+    }
+    record(&before, 2_000, vec![Fact::RuleSet { min_copies: 2 }]).await;
+    send(&before.catalog, &a.catalog).await;
+    record(&after, 3_000, vec![Fact::RuleSet { min_copies: 3 }]).await;
+    send(&a.catalog, &after.catalog).await;
+    send(&a.catalog, &after.catalog).await;
+    let next = after.catalog.succeed(Db::Memory, key(22)).unwrap();
+    let first = next.introduction().unwrap().unwrap();
+    assert!(a.catalog.take_introduction(id(22), first).await.unwrap());
+    send(&next, &a.catalog).await;
+    (a, before, after, next)
+}
+
+fn devices(catalog: &Catalog) -> Vec<DeviceId> {
+    catalog.read(fridrive_catalog::Devices).unwrap()
+}
+
+#[tokio::test]
+async fn a_retired_key_adds_nothing_more() {
+    let (a, before, _, _) = taken_over().await;
+    // Whoever holds B's old key, as in the backup, signs another change.
+    record(&before, 4_000, vec![Fact::RuleSet { min_copies: 9 }]).await;
+    let report = send(&before.catalog, &a.catalog).await;
+    assert_eq!(
+        report.held_back,
+        [fridrive_catalog::HeldBack {
+            device: id(2),
+            reason: Reason::Retired
+        }]
+    );
+    assert_eq!(
+        a.catalog
+            .read(fridrive_catalog::LibraryRule)
+            .unwrap()
+            .unwrap()
+            .min_copies,
+        3,
+        "B's last change, made after the rollback, through 22"
+    );
+}
+
+#[tokio::test]
+async fn a_retired_key_cannot_name_another_successor_unseen() {
+    let (a, before, after, next) = taken_over().await;
+    // The old key names Device 33 too.
+    assert!(
+        before
+            .catalog
+            .check_own(&after.catalog.ops_after(&Default::default()).unwrap())
+            .unwrap()
+    );
+    let thief = before.catalog.succeed(Db::Memory, key(33)).unwrap();
+    let claim = thief.introduction().unwrap().unwrap();
+    // Shown by a Device not approved, it is refused outright.
+    assert!(
+        !a.catalog
+            .take_introduction(id(33), claim.clone())
+            .await
+            .unwrap()
+    );
+    assert!(!devices(&a.catalog).contains(&id(33)));
+    // Passed on by an approved Device that took it in before B's key was
+    // retired there, the claims contest each other: neither Device is
+    // approved, and the user is told.
+    a.catalog.merge(claim).await.unwrap();
+    let listed = devices(&a.catalog);
+    assert!(!listed.contains(&id(22)) && !listed.contains(&id(33)) && !listed.contains(&id(2)));
+    let successions = a.catalog.read(fridrive_catalog::Successions).unwrap();
+    assert_eq!(successions.len(), 1);
+    assert_eq!(successions[0].old, id(2));
+    assert_eq!(successions[0].by, [id(22), id(33)]);
+    let fact = Fact::RuleSet { min_copies: 4 };
+    next.record(Origin::User, vec![fact]).await.unwrap();
+    let report = send(&next, &a.catalog).await;
+    assert!(
+        report
+            .held_back
+            .iter()
+            .any(|h| h.device == id(22) && h.reason == Reason::Contested),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_restored_again_after_its_device_took_over_does_not_take_over_twice() {
+    let (a, _, after, _) = taken_over().await;
+    // The same backup restored once more, with the old key: A shows it
+    // the claim on its key.
+    send(&a.catalog, &after.catalog).await;
+    assert_eq!(after.catalog.replaced_by().unwrap(), [id(22)]);
+    assert!(after.catalog.succeed(Db::Memory, key(44)).is_err());
+    // A Catalog Copy shows it as well.
+    let (_, _, again, next) = taken_over().await;
+    again
+        .catalog
+        .check_own(&next.ops_after(&Default::default()).unwrap())
+        .unwrap();
+    assert_eq!(again.catalog.replaced_by().unwrap(), [id(22)]);
 }

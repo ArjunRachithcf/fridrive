@@ -224,18 +224,22 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             };
             return Ok(n > 0);
         }
-        Body::Succeeds { old, .. } => {
-            let by = successor(db, by)?;
+        // A claim, which `merge` took in; whether it holds (one claim on
+        // `old`) is read from `successors`, whatever order claims arrive.
+        Body::Succeeds {
+            old, upto, last, ..
+        } => {
             let n = db.execute(
                 "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
                 params![by.0.as_slice(), at],
             )? + db.execute(
-                "INSERT INTO successors (old, new) VALUES (?1, ?2)
-                 ON CONFLICT (old) DO UPDATE SET new = excluded.new WHERE new != excluded.new",
-                params![old.0.as_slice(), by.0.as_slice()],
-            )? + db.execute(
-                "UPDATE stores SET device = ?2 WHERE device = ?1",
-                params![old.0.as_slice(), by.0.as_slice()],
+                "INSERT OR IGNORE INTO successors (old, new, upto, last) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    old.0.as_slice(),
+                    by.0.as_slice(),
+                    to_i64(*upto, "op number")?,
+                    last.as_slice()
+                ],
             )?;
             return Ok(n > 0);
         }
@@ -313,11 +317,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
         }
         Fact::StoreAdded { store, kind } => {
-            let (name, _, path, vault) = columns(kind);
-            // Reached by whichever Device took over from the one named.
-            let (StoreKind::Vault { device, .. } | StoreKind::LocalDisk { device, .. }) = kind;
-            let device = successor(db, *device)?;
-            let device = device.0.as_slice();
+            let (name, device, path, vault) = columns(kind);
             db.execute(
                 "INSERT OR IGNORE INTO stores (id, kind, device, path, vault, added_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -335,8 +335,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             device,
             path,
         } => {
-            let device = successor(db, *device)?;
-            if device != successor(db, by)? {
+            // The Device that took over from it counts as it.
+            if successor(db, *device)? != successor(db, by)? {
                 return Ok(false);
             }
             db.execute(
@@ -567,21 +567,18 @@ fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The Device that took over from `device`, and from it in turn, as far
-/// as the Catalog knows (`Body::Succeeds`); `device` itself when none did.
-fn successor(db: &Connection, device: DeviceId) -> Result<DeviceId> {
+/// as the Catalog knows (`Body::Succeeds`); `device` itself when none did,
+/// or when two claim to (the user settles that).
+pub(crate) fn successor(db: &Connection, device: DeviceId) -> Result<DeviceId> {
     let mut current = device;
-    // A Device can only be taken over by one it vouched for, so a loop
-    // means keys were shared between Devices; it ends somewhere fixed.
+    // A loop would mean keys were shared between Devices; it ends anyway.
     for _ in 0..64 {
-        let next: Option<[u8; 32]> = db
-            .query_row(
-                "SELECT new FROM successors WHERE old = ?1",
-                [current.0.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match next {
-            Some(next) if next != device.0 => current = DeviceId(next),
+        let mut stmt = db.prepare_cached("SELECT new FROM successors WHERE old = ?1")?;
+        let by = stmt
+            .query_map([current.0.as_slice()], |r| r.get(0).map(DeviceId))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match by[..] {
+            [next] if next != device => current = next,
             _ => break,
         }
     }

@@ -427,6 +427,21 @@ pub struct Status {
     /// With `Health::Incomplete`, what is wrong, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// Every Device another took over from under a new key because its
+    /// Catalog was rolled back, as when it was restored from a backup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takeovers: Vec<Takeover>,
+}
+
+/// A Device taken over from under a new key, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takeover {
+    /// The Device taken over from, by its key, now retired.
+    pub old: String,
+    /// The Devices that claim to take over from it: one, or more when a
+    /// key was copied or stolen, and then none of them is synced with
+    /// until the user joins the right one again.
+    pub by: Vec<String>,
 }
 
 /// The most Files `status` lists in `Status::short`.

@@ -525,6 +525,24 @@ fn render(status: &Status) -> String {
         out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
         out.push('\n');
     }
+    for takeover in &status.takeovers {
+        let old = short(&takeover.old);
+        match &takeover.by[..] {
+            [by] => out.push_str(&format!(
+                "  Device {} took over from Device {old}, whose Catalog was rolled back \
+                 (restored from a backup); if no Device of yours was restored, its key \
+                 may be stolen\n",
+                short(by)
+            )),
+            by => out.push_str(&format!(
+                "  Devices {} each claim to take over from Device {old}, so none of them \
+                 is synced with: its key was copied or stolen. On the Device that is \
+                 really yours, stop the Agent, move its FriDrive folder aside, start the \
+                 Agent and join again (`fri invite` here, `fri join` there)\n",
+                by.iter().map(|d| short(d)).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
     out.push_str(&format!(
         "Files:    {}\nVersions: {}\nHealth:   {health}\n",
         status.files, status.versions

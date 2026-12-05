@@ -29,9 +29,10 @@
 //! - `fridrive/succeed/1`: a Device that took a new key because its
 //!   Catalog was rolled back (see `library`) sends its first change, which
 //!   carries its old key's signature naming the new one. The Device asked
-//!   takes it in, which approves the new key if the old one is approved
-//!   there, and answers whether it now is. Nothing is sent back, so a
-//!   Device not approved learns nothing from it.
+//!   takes it in only when the old key is approved there now, which
+//!   approves the new one and retires the old, and answers whether the
+//!   new one is approved. Nothing else is taken or sent back, so a Device
+//!   not approved learns nothing from it, and a retired key cannot use it.
 //!
 //! A Device not approved in the Library is refused on sync and get before
 //! it sends or is sent anything.
@@ -133,6 +134,10 @@ const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// place.
 const MAX_SYNCS: usize = 16;
 const MAX_DOWNLOADS: usize = 8;
+/// The most first changes of Devices not approved yet taken at once
+/// (`fridrive/succeed/1`), apart from requests to join, so neither can
+/// crowd out the other.
+const MAX_INTRODUCTIONS: usize = 4;
 /// How long this Device's addresses must stay the same after changing
 /// before it syncs to tell the other Devices.
 const ADDRESSES_SETTLE: Duration = Duration::from_secs(3);
@@ -276,6 +281,7 @@ struct Shared {
     joins: Arc<tokio::sync::Semaphore>,
     syncs: Arc<tokio::sync::Semaphore>,
     downloads: Arc<tokio::sync::Semaphore>,
+    introductions: Arc<tokio::sync::Semaphore>,
     /// The sync being served to each Device: one each at a time, the
     /// newest, since a Device syncs with another one at a time and so has
     /// given up any earlier one (it was cut off, or restarted).
@@ -296,6 +302,7 @@ impl Default for Shared {
             joins: Arc::new(tokio::sync::Semaphore::new(MAX_JOIN_CONNECTIONS)),
             syncs: Arc::new(tokio::sync::Semaphore::new(MAX_SYNCS)),
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
+            introductions: Arc::new(tokio::sync::Semaphore::new(MAX_INTRODUCTIONS)),
             syncing: Mutex::default(),
             refused: Mutex::default(),
             introduced: Mutex::default(),
@@ -879,13 +886,15 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    SUCCEED_ALPN => match serving.shared.joins.clone().try_acquire_owned() {
-                        Ok(_serving_one) => serving.succeed(&conn).await,
-                        Err(_) => {
-                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
-                            Ok(())
+                    SUCCEED_ALPN => {
+                        match serving.shared.introductions.clone().try_acquire_owned() {
+                            Ok(_serving_one) => serving.succeed(&conn).await,
+                            Err(_) => {
+                                conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                                Ok(())
+                            }
                         }
-                    },
+                    }
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -1044,9 +1053,9 @@ impl Serving {
     }
 
     /// Takes in the first change of a Device that took over from another
-    /// (`fridrive/succeed/1`), and says whether it is approved now. Only
-    /// that Device's own changes are taken, and `merge` approves it only
-    /// when the Device it names is approved here and signed for it.
+    /// (`fridrive/succeed/1`), and says whether it is approved now: only
+    /// its own claim on a Device approved here now, signed by that Device
+    /// (`Catalog::take_introduction`).
     async fn succeed(&self, conn: &Connection) -> Result<(), String> {
         let device = device_of(conn);
         let (mut send, mut recv) = accept(conn).await?;
@@ -1054,12 +1063,8 @@ impl Serving {
             .await
             .map_err(|_| "the other Device did not say what it wants".to_owned())??;
         let first = OpBatch::from_bytes(&first).map_err(|e| e.to_string())?;
-        if first.0.is_empty() || first.0.iter().any(|op| op.device() != device) {
-            conn.close(NOT_APPROVED.into(), b"only a Device's own change is taken");
-            return Ok(());
-        }
-        self.catalog.merge(first).await.map_err(|e| e.to_string())?;
-        let approved = (self.catalog.read(Devices).map_err(|e| e.to_string())?).contains(&device);
+        let approved =
+            (self.catalog.take_introduction(device, first).await).map_err(|e| e.to_string())?;
         write_paced(&mut send, if approved { b"y" } else { b"n" }).await?;
         send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;

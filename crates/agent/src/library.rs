@@ -114,6 +114,17 @@ impl Library {
         let mut catalog = open_catalog(catalog_path(home), library, &device_key)?;
         if catalog.rolled_back().map_err(|e| e.to_string())? {
             let old = DeviceKey::from_bytes(&device_key).device();
+            let by = catalog.replaced_by().map_err(|e| e.to_string())?;
+            if let Some(by) = by.first() {
+                return Err(format!(
+                    "this Device's Catalog is a backup restored again: Device {by} already \
+                     took over from this Device ({old}) when it was restored before, so this \
+                     Device can no longer sync. Nothing was changed. To use this Device \
+                     again, stop the Agent, move {} aside, start the Agent, and join the \
+                     Library again (`fri invite` on another Device, then `fri join` here)",
+                    home.display()
+                ));
+            }
             (catalog, device_key) = succeed(home, catalog, library, &device_key)?;
             eprintln!(
                 "fridrive-agent: this Device's Catalog was rolled back, so it now signs \
@@ -410,12 +421,16 @@ fn succeed(
     // Both closed cleanly before they are moved.
     drop(next);
     drop(catalog);
+    // Whole or not there: written aside, then renamed into place.
     let mark = home.join(SUCCEEDING);
-    std::fs::File::create(&mark)
+    let aside = home.join("succeeding.new");
+    std::fs::File::create(&aside)
         .and_then(|mut f| {
             f.write_all(old.to_string().as_bytes())?;
             f.sync_all()
         })
+        .and_then(|()| std::fs::rename(&aside, &mark))
+        .and_then(|()| sync_dir(home))
         .map_err(|e| format!("cannot write {}: {e}", mark.display()))?;
     finish_succeeding(home)?;
     let catalog = open_catalog(catalog_path(home), library, &key)?;
@@ -470,17 +485,30 @@ fn finish_succeeding(home: &Path) -> Result<(), String> {
         }
         move_db(&next, &current)?;
     }
-    std::fs::remove_file(&mark).map_err(|e| format!("cannot remove {}: {e}", mark.display()))
+    // The moves are on disk before the mark that redoes them goes.
+    for dir in [&keys, home, &retired] {
+        sync_dir(dir).map_err(|e| format!("cannot sync {}: {e}", dir.display()))?;
+    }
+    std::fs::remove_file(&mark).map_err(|e| format!("cannot remove {}: {e}", mark.display()))?;
+    sync_dir(home).map_err(|e| format!("cannot sync {}: {e}", home.display()))
+}
+
+/// Makes the renames in `dir` durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 fn next_catalog(home: &Path) -> PathBuf {
     home.join("library.sqlite.next")
 }
 
-/// What SQLite may keep beside a database file.
-const BESIDE: [&str; 3] = ["", "-wal", "-shm"];
+/// What SQLite may keep beside a database file, the file itself last.
+const BESIDE: [&str; 3] = ["-wal", "-shm", ""];
 
-/// Moves a file, and a database's files beside it if any, to `to`.
+/// Moves a file, and a database's files beside it if any, to `to`. The
+/// file itself goes last, so after a stop midway it is still where it
+/// was, and moving it again takes what is left; no log of one database is
+/// ever left beside another.
 fn move_db(from: &Path, to: &Path) -> Result<(), String> {
     for suffix in BESIDE {
         let (from, to) = (with_suffix(from, suffix), with_suffix(to, suffix));
@@ -547,6 +575,13 @@ async fn take_in(
             }
             Reason::Unreadable => "cannot be read by this version of FriDrive",
             Reason::NotApproved => "were made by a Device no founder approved",
+            Reason::Retired => {
+                "were made after another Device took over from it, with its retired key"
+            }
+            Reason::Contested => {
+                "were made by one of two Devices that each claim to take over from the \
+                 same Device"
+            }
         };
         return Err(format!(
             "the changes of Device {} in the Catalog Copies {why}; nothing was changed",

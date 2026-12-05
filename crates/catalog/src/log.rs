@@ -8,7 +8,7 @@
 //! (`replay`), so every Device that holds the same ops holds the same
 //! records, whatever order they came in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -63,12 +63,20 @@ pub(crate) enum Body {
     /// A File known but at no path; only from logging a Catalog made
     /// before the log (`log_existing`).
     FileKept(FileId),
-    /// The Device signing it takes over from `old`, whose Catalog was
-    /// rolled back (`Catalog::succeed`); `proof` is `old`'s signature of
-    /// `vouch_bytes`, so only the holder of `old`'s key can name a
-    /// successor. It approves the signer wherever `old` is approved, and
-    /// `old`'s Stores are reached by the signer from then on.
-    Succeeds { old: DeviceId, proof: [u8; 64] },
+    /// The Device signing it claims to take over from `old`, whose
+    /// Catalog was rolled back (`Catalog::succeed`). `old`'s ops count up
+    /// to number `upto`, whose signature is `last` (zeros for none), and
+    /// no further: `old` is retired. `proof` is `old`'s signature of
+    /// `vouch_bytes`, so only the holder of `old`'s key can make a claim.
+    /// The one claim on `old` approves its signer wherever `old` was ever
+    /// approved, and `old`'s Stores are reached by the signer; two claims
+    /// on one Device approve neither (`admit`).
+    Succeeds {
+        old: DeviceId,
+        upto: u64,
+        last: [u8; 64],
+        proof: [u8; 64],
+    },
 }
 
 /// One change, signed by the Device that made it.
@@ -185,25 +193,53 @@ fn sign(
 /// `new` that takes over from it in `library`. It starts differently from
 /// an op (`fridrive op`) and from TLS's own context, so it can stand in
 /// for neither.
-fn vouch_bytes(library: LibraryId, old: DeviceId, new: DeviceId) -> Vec<u8> {
+fn vouch_bytes(library: LibraryId, claim: &Claim) -> Vec<u8> {
     [
-        b"fridrive successor 1".as_slice(),
+        b"fridrive successor 2".as_slice(),
         &library.0,
-        &old.0,
-        &new.0,
+        &claim.old.0,
+        &claim.new.0,
+        &claim.upto.to_le_bytes(),
+        &claim.last,
     ]
     .concat()
 }
 
-/// Whether `proof` is `old`'s signature naming `new` its successor.
-pub(crate) fn vouches(library: LibraryId, old: DeviceId, new: DeviceId, proof: &[u8; 64]) -> bool {
-    VerifyingKey::from_bytes(&old.0).is_ok_and(|key| {
-        key.verify_strict(
-            &vouch_bytes(library, old, new),
-            &Signature::from_bytes(proof),
-        )
-        .is_ok()
-    })
+/// A Device's claim to take over from another (`Body::Succeeds`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub(crate) old: DeviceId,
+    pub(crate) new: DeviceId,
+    pub(crate) upto: u64,
+    pub(crate) last: [u8; 64],
+}
+
+impl SignedOp {
+    /// The claim this op makes, when it is a `Body::Succeeds` its signer
+    /// made as its first op and `old`'s key signed for `library`.
+    pub(crate) fn claim(&self, library: LibraryId) -> Option<Claim> {
+        let Ok(Body::Succeeds {
+            old,
+            upto,
+            last,
+            proof,
+        }) = self.body()
+        else {
+            return None;
+        };
+        let claim = Claim {
+            old,
+            new: self.device,
+            upto,
+            last,
+        };
+        let vouched = VerifyingKey::from_bytes(&old.0).is_ok_and(|key| {
+            let signed = vouch_bytes(library, &claim);
+            key.verify_strict(&signed, &Signature::from_bytes(&proof))
+                .is_ok()
+        });
+        (self.seq == 1 && vouched).then_some(claim)
+    }
 }
 
 /// Ops one Catalog sends another, made by `ops_after`.
@@ -330,6 +366,13 @@ pub struct HeldBack {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
+    /// The Device was retired when another took over from it (its
+    /// Catalog was rolled back): its ops after the last the other
+    /// counted are refused.
+    Retired,
+    /// Two Devices claim to take over from the same one; neither is
+    /// approved until the user settles it (`fri status` says so).
+    Contested,
     /// The Device made two different ops with the same number, as when its
     /// Catalog was rolled back while its key survived. Its ops stay held
     /// back; once it finds out, it takes a new key (`Catalog::succeed`)
@@ -675,6 +718,160 @@ impl<'k> Writer<'k> {
     }
 }
 
+/// Every claim the Catalog holds (`Body::Succeeds`), in the order taken in.
+pub(crate) fn claims(db: &Connection) -> Result<Vec<Claim>> {
+    let mut stmt = db.prepare("SELECT old, new, upto, last FROM successors ORDER BY rowid")?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok(Claim {
+                old: DeviceId(r.get(0)?),
+                new: DeviceId(r.get(1)?),
+                upto: r.get::<_, i64>(2)? as u64,
+                last: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Which of `ops`, the ops `fresh` chose, the Catalog takes in, and the
+/// Devices whose ops it holds back and why; `me` is this Device. An op is
+/// taken in when its Device was approved here, or by an op taken in
+/// with it, and:
+///
+/// - a Device someone claims to take over from (`Body::Succeeds`) is
+///   retired: its ops count only up to the number the claim names, and
+///   the op there must be the one named, so its key can add nothing more;
+/// - a claim is taken in when the Device it names was ever approved and
+///   signed it, approving its signer, unless another Device claims the
+///   same one: then both claims are kept, so every Catalog sees them, and
+///   both claimants' other ops are held back, until the user settles it.
+pub(crate) fn admit(
+    db: &Connection,
+    library: LibraryId,
+    me: DeviceId,
+    ops: &[SignedOp],
+) -> Result<(Vec<bool>, Vec<HeldBack>)> {
+    let mut devices: BTreeSet<DeviceId> = BTreeSet::from([me]);
+    let mut stmt = db.prepare("SELECT id FROM devices")?;
+    for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
+        devices.insert(id?);
+    }
+    let mut claims = claims(db)?;
+    let mut held: BTreeMap<DeviceId, Reason> = BTreeMap::new();
+    // Claims and refusals only grow, so this ends.
+    loop {
+        let (taken, refused, found) = admit_with(library, &devices, &claims, &held, ops);
+        let before = (claims.len(), held.len());
+        for claim in found {
+            if !claims.contains(&claim) {
+                claims.push(claim);
+            }
+        }
+        for (device, reason) in &refused {
+            if matches!(reason, Reason::Reused | Reason::Contested) {
+                held.entry(*device).or_insert(*reason);
+            }
+        }
+        if (claims.len(), held.len()) == before {
+            let mut held_back: Vec<HeldBack> = (refused.into_iter())
+                .map(|(device, reason)| HeldBack { device, reason })
+                .collect();
+            for (op, taken) in ops.iter().zip(&taken) {
+                if !taken && !held_back.iter().any(|h| h.device == op.device) {
+                    held_back.push(HeldBack {
+                        device: op.device,
+                        reason: Reason::NotApproved,
+                    });
+                }
+            }
+            return Ok((taken, held_back));
+        }
+    }
+}
+
+/// One pass of `admit`, given what is known of the claims and the Devices
+/// held back as a whole (`held`). Returns which ops are taken, the Devices
+/// refused and why, and the claims found in `ops`.
+fn admit_with(
+    library: LibraryId,
+    devices: &BTreeSet<DeviceId>,
+    claims: &[Claim],
+    held: &BTreeMap<DeviceId, Reason>,
+    ops: &[SignedOp],
+) -> (Vec<bool>, BTreeMap<DeviceId, Reason>, Vec<Claim>) {
+    let contested = |device: DeviceId| {
+        claims
+            .iter()
+            .any(|c| c.new == device && claims.iter().any(|o| o.old == c.old && o.new != device))
+    };
+    let mut known = devices.clone();
+    let mut taken = vec![false; ops.len()];
+    let mut refused = held.clone();
+    let mut found = Vec::new();
+    loop {
+        let mut changed = false;
+        for (i, op) in ops.iter().enumerate() {
+            if taken[i] {
+                continue;
+            }
+            let device = op.device;
+            if let Some(claim) = op.claim(library) {
+                // Taken even when contested, so every Catalog sees both.
+                if known.contains(&claim.old) && refused.get(&device) != Some(&Reason::Reused) {
+                    if !contested(device) {
+                        known.insert(device);
+                    }
+                    found.push(claim);
+                    taken[i] = true;
+                    changed = true;
+                }
+                continue;
+            }
+            if refused.contains_key(&device) || !known.contains(&device) {
+                continue;
+            }
+            if contested(device) {
+                refused.insert(device, Reason::Contested);
+                continue;
+            }
+            let bound = (claims.iter().filter(|c| c.old == device))
+                .map(|c| (op.seq > c.upto, op.seq == c.upto && op.sig != c.last))
+                .find(|(after, other)| *after || *other);
+            match bound {
+                Some((_, true)) => {
+                    refused.insert(device, Reason::Reused);
+                    continue;
+                }
+                Some((true, _)) => {
+                    refused.insert(device, Reason::Retired);
+                    continue;
+                }
+                _ => {}
+            }
+            taken[i] = true;
+            changed = true;
+            if let Ok(Body::Fact(Fact::DeviceApproved { device })) = op.body() {
+                known.insert(device);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A Device held back as a whole keeps none of its ops here, but for a
+    // claim, which must stay seen.
+    for (i, op) in ops.iter().enumerate() {
+        let whole = matches!(
+            refused.get(&op.device),
+            Some(Reason::Reused | Reason::Contested)
+        );
+        if whole && op.claim(library).is_none() {
+            taken[i] = false;
+        }
+    }
+    (taken, refused, found)
+}
+
 /// Keeps every op of `me` in `ops` that the log lacks or holds
 /// differently, signed by `me` for `library`. Only the Device itself
 /// makes its ops, so finding one means its Catalog was rolled back, as
@@ -686,13 +883,42 @@ pub(crate) fn keep_returned(
     me: DeviceId,
     ops: &[SignedOp],
 ) -> Result<bool> {
-    for op in ops.iter().filter(|op| op.device == me) {
-        if stored_sig(db, me, op.seq)? == Some(op.sig) || !op.verified(library) {
+    for op in ops {
+        // A claim on `me` means another Device already took over from it.
+        let claims_me = op.claim(library).is_some_and(|c| c.old == me);
+        if op.device != me && !claims_me {
+            continue;
+        }
+        if stored_sig(db, op.device, op.seq)? == Some(op.sig) || !op.verified(library) {
             continue;
         }
         insert_into(db, "INSERT OR IGNORE INTO returned", op)?;
     }
     rolled_back(db)
+}
+
+/// The Devices that claim to take over from `me`, as far as the log and
+/// the ops `keep_returned` kept show.
+pub(crate) fn replaced_by(
+    db: &Connection,
+    library: LibraryId,
+    me: DeviceId,
+) -> Result<Vec<DeviceId>> {
+    let mut by: Vec<DeviceId> = (claims(db)?.into_iter())
+        .filter(|c| c.old == me)
+        .map(|c| c.new)
+        .collect();
+    let mut stmt = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM returned WHERE device != ?1"
+    ))?;
+    for op in stmt.query_map([me.0.as_slice()], row)? {
+        if let Some(claim) = op?.claim(library).filter(|c| c.old == me)
+            && !by.contains(&claim.new)
+        {
+            by.push(claim.new);
+        }
+    }
+    Ok(by)
 }
 
 /// Whether ops of this Device were found elsewhere that the log lacks or
@@ -770,8 +996,13 @@ pub(crate) fn succeed(
         want += 1;
         kept.push(op.clone());
     }
+    // `old`'s ops elsewhere that `next` holds as they are need signing
+    // again only for a Catalog that took in `old`'s ops made here after the
+    // rollback instead, which refuses them; there is one only if some were.
+    let diverged = mine.range(shared + 1..).next().is_some();
+    let from = if diverged { shared + 1 } else { want };
     let mut again: Vec<&SignedOp> = (mine.range(shared + 1..).map(|(_, op)| op))
-        .chain(returned.range(shared + 1..).map(|(_, op)| op))
+        .chain(returned.range(from..).map(|(_, op)| op))
         .collect();
     again.sort_by_key(|op| (op.hlc, op.seq));
     let mut seen = std::collections::HashSet::new();
@@ -785,11 +1016,19 @@ pub(crate) fn succeed(
             Hlc::after(last.unwrap_or(Hlc { ms: 0, count: 0 }), now)
         }
     };
-    let proof = old
-        .0
-        .sign(&vouch_bytes(library, me, new.device()))
-        .to_bytes();
-    let succeeds = encode(&Body::Succeeds { old: me, proof });
+    let claim = Claim {
+        old: me,
+        new: new.device(),
+        upto: want - 1,
+        last: prev,
+    };
+    let proof = old.0.sign(&vouch_bytes(library, &claim)).to_bytes();
+    let succeeds = encode(&Body::Succeeds {
+        old: me,
+        upto: claim.upto,
+        last: claim.last,
+        proof,
+    });
     let mut ops = vec![sign(new, library, [0; 64], 1, first_hlc, now, succeeds)];
     for op in again {
         let last = ops.last().expect("one at least");
@@ -853,9 +1092,16 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&file.0);
             return w;
         }
-        Body::Succeeds { old, proof } => {
+        Body::Succeeds {
+            old,
+            upto,
+            last,
+            proof,
+        } => {
             w.push(14);
             w.extend_from_slice(&old.0);
+            put_u64(&mut w, *upto);
+            w.extend_from_slice(last);
             w.extend_from_slice(proof);
             return w;
         }
@@ -1051,9 +1297,15 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             path: r.path()?,
         },
         14 => {
-            let (old, proof) = (DeviceId(r.array()?), r.array()?);
+            let old = DeviceId(r.array()?);
+            let (upto, last, proof) = (r.u64()?, r.array()?, r.array()?);
             r.end()?;
-            return Ok(Body::Succeeds { old, proof });
+            return Ok(Body::Succeeds {
+                old,
+                upto,
+                last,
+                proof,
+            });
         }
         other => return Err(Error(format!("unknown op kind {other}"))),
     };
