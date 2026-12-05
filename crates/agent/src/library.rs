@@ -12,6 +12,8 @@
 //! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
+//! <home>/health.json        when each other Device last synced, and what
+//!                           is failing (see `health`)
 //! <home>/downloads/         Versions being downloaded, emptied at start
 //!                           (see `get`)
 //! <home>/vault/             the Vault
@@ -33,8 +35,9 @@ use fridrive_catalog::{
 use fridrive_vault::Vault;
 
 use crate::folders::Folders;
+use crate::health::Health;
 use crate::link::Links;
-use crate::{catalog_copies, mover};
+use crate::{catalog_copies, mover, wake};
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -46,6 +49,8 @@ pub struct Library {
     pub id: String,
     /// How other Devices reach this one.
     pub links: Links,
+    /// How syncing with the other Devices and using the Stores goes.
+    pub health: Arc<Health>,
     pub vault: Arc<Mutex<Vault>>,
     /// The Store that is this Device's Vault: a File whose newest Version
     /// has no Copy there is a Placeholder here.
@@ -98,12 +103,16 @@ impl Library {
             .map_err(|e| format!("cannot create {}: {e}", downloads.display()))?;
         let vault_store = vault_store(&catalog, device, vault.id()).await?;
         let vault = Arc::new(Mutex::new(vault));
+        let health = Arc::new(Health::open(home.join("health.json")));
+        let woke = wake::start();
         let links = Links::start(
             home,
             &device_key,
             library_key,
             catalog.clone(),
             vault.clone(),
+            health.clone(),
+            woke.subscribe(),
         )
         .await?;
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
@@ -114,6 +123,8 @@ impl Library {
             device,
             id.clone(),
             library_key,
+            health.clone(),
+            woke.subscribe(),
         );
         catalog_copies::start(
             catalog.clone(),
@@ -128,6 +139,7 @@ impl Library {
             device,
             id,
             links,
+            health,
             vault,
             vault_store,
             downloads,

@@ -39,6 +39,15 @@
 //! a Device restarted on a new port is found again as soon as it syncs.
 //! Without address lookup (`FRIDRIVE_LINKS=direct`) those are the only way
 //! to reach a Device; with it, iroh also finds a Device by its key.
+//!
+//! # Sleep and network changes
+//!
+//! A Device that sleeps, or is away, fails its syncs until it is back; its
+//! worker says so once, keeps trying every `SYNC_EVERY`, and `fri status`
+//! shows since when (see `health`). When this Device's own addresses change,
+//! as on another Wi-Fi network, it syncs with every other Device at once,
+//! which tells them where it is now. When it wakes from sleep (see `wake`),
+//! it tells iroh the network may have changed and syncs at once.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -51,6 +60,7 @@ use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, VersionId, Versions,
 };
 use fridrive_vault::Vault;
+use iroh::Watcher;
 use iroh::endpoint::{
     AfterHandshakeOutcome, ConnectError, ConnectingError, Connection, EndpointHooks, RecvStream,
     SendStream, presets::Empty,
@@ -58,7 +68,9 @@ use iroh::endpoint::{
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use rustls::NamedGroup;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+
+use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/1";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
@@ -389,19 +401,25 @@ pub struct Links {
     shared: Arc<Shared>,
     catalog: Arc<Catalog>,
     addresses: Arc<Addresses>,
+    /// Where `fri status` learns how syncing with each Device goes.
+    health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
     batch_bytes: usize,
 }
 
 impl Links {
     /// Binds this Device's endpoint, answers other Devices and keeps this
-    /// Catalog in sync with theirs. Addresses are kept in `home`.
+    /// Catalog in sync with theirs, telling `health` how each sync goes and
+    /// syncing again at once when `woke` says the Device woke from sleep.
+    /// Addresses are kept in `home`.
     pub async fn start(
         home: &Path,
         device_key: &[u8; 32],
         library_key: [u8; 32],
         catalog: Arc<Catalog>,
         vault: Arc<Mutex<Vault>>,
+        health: Arc<Health>,
+        woke: watch::Receiver<()>,
     ) -> Result<Links, String> {
         let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
         let endpoint = bind(device_key, alpns).await?;
@@ -411,6 +429,7 @@ impl Links {
             shared: shared.clone(),
             catalog: catalog.clone(),
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
             batch_bytes: std::env::var("FRIDRIVE_SYNC_BATCH_BYTES")
                 .ok()
@@ -425,7 +444,7 @@ impl Links {
             links: links.clone(),
         };
         tokio::spawn(serving.run(endpoint));
-        tokio::spawn(links.clone().keep_in_sync());
+        tokio::spawn(links.clone().keep_in_sync(woke));
         Ok(links)
     }
 
@@ -434,12 +453,14 @@ impl Links {
     }
 
     /// Wakes a worker for each other approved Device after every change to
-    /// the Catalog and every `SYNC_EVERY`, starting one for each Device
-    /// approved since.
-    async fn keep_in_sync(self) {
+    /// the Catalog, every `SYNC_EVERY`, when this Device's addresses change
+    /// and when it wakes from sleep, starting one for each Device approved
+    /// since.
+    async fn keep_in_sync(self, mut woke: watch::Receiver<()>) {
         let every = crate::mover::ms_from_env("FRIDRIVE_SYNC_MS", SYNC_EVERY);
         // Taken before the first read, so no change is missed.
         let mut changes = self.catalog.changes();
+        let mut addr = self.endpoint.watch_addr();
         let mut workers: HashMap<DeviceId, tokio::sync::watch::Sender<()>> = HashMap::new();
         loop {
             match self.catalog.read(Devices) {
@@ -461,6 +482,11 @@ impl Links {
             tokio::select! {
                 open = changes.next() => if !open { return },
                 () = tokio::time::sleep(every) => {}
+                moved = addr.updated() => if moved.is_err() { return },
+                woken = woke.changed() => match woken {
+                    Ok(()) => self.endpoint.network_change().await,
+                    Err(_) => return,
+                },
             }
         }
     }
@@ -501,15 +527,24 @@ impl Links {
     /// Each round sends at most `batch_bytes` of changes each way, so
     /// rounds go on while either end took in something new; a Device back
     /// after long away catches up over several. `MAX_ROUNDS` keeps a
-    /// Device that always claims news from holding the worker.
+    /// Device that always claims news from holding the worker. `health`
+    /// is told how it went.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
-        for _ in 0..MAX_ROUNDS {
-            let (here, there) = self.sync_round(device).await?;
-            if here == 0 && there == 0 {
-                return Ok(());
+        let synced = async {
+            for _ in 0..MAX_ROUNDS {
+                let (here, there) = self.sync_round(device).await?;
+                if here == 0 && there == 0 {
+                    break;
+                }
             }
+            Ok::<(), String>(())
         }
-        Ok(())
+        .await;
+        match &synced {
+            Ok(()) => self.health.synced(device, true),
+            Err(e) => self.health.sync_failed(device, e),
+        };
+        synced
     }
 
     /// One round of `sync`: how many changes were new here, and there.
@@ -895,6 +930,7 @@ impl Serving {
         drop(syncing);
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
+        self.links.health.synced(device, false);
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, RpcError, Rule, StoreEntry, socket_path};
+use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -65,6 +65,11 @@ async fn started_with_library(home: &Path) -> RunningAgent {
     agent
 }
 
+/// What each Store is, as `status` lists them.
+fn kinds(status: Status) -> Vec<StoreEntry> {
+    status.stores.into_iter().map(|s| s.kind).collect()
+}
+
 fn invalid(result: Result<(), ClientError>) -> String {
     match result {
         Err(ClientError::Rpc(RpcError {
@@ -82,7 +87,7 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     let mut client = agent.client().await;
 
     let status = client.status().await.unwrap();
-    assert_eq!(status.stores, vec![StoreEntry::Vault]);
+    assert_eq!(kinds(status.clone()), vec![StoreEntry::Vault]);
     assert_eq!(status.rule, None);
 
     client.add_store(&disk, true).await.unwrap();
@@ -91,7 +96,7 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
 
     let status = client.status().await.unwrap();
     assert_eq!(
-        status.stores,
+        kinds(status.clone()),
         vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: disk }]
     );
     assert_eq!(status.rule, Some(Rule { min_copies: 2 }));
@@ -143,7 +148,7 @@ async fn a_store_on_the_vaults_disk_is_added_only_when_asked() {
     let why = invalid(client.add_store(&disk, false).await);
     assert!(why.contains("same disk"), "{why}");
     assert_eq!(
-        client.status().await.unwrap().stores,
+        kinds(client.status().await.unwrap()),
         vec![StoreEntry::Vault]
     );
     assert_eq!(
@@ -181,7 +186,7 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
     assert!(why.contains("at least 1"), "{why}");
 
     let status = client.status().await.unwrap();
-    assert_eq!(status.stores, vec![StoreEntry::Vault]);
+    assert_eq!(kinds(status.clone()), vec![StoreEntry::Vault]);
     assert_eq!(status.rule, None);
 }
 
@@ -310,7 +315,7 @@ async fn a_drive_mounted_somewhere_else_is_the_same_store() {
     std::fs::rename(&label, &label1).unwrap();
     client.add_store(&label1, true).await.unwrap();
     assert_eq!(
-        client.status().await.unwrap().stores,
+        kinds(client.status().await.unwrap()),
         vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: label1 }]
     );
 }

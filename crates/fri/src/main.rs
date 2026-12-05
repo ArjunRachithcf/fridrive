@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Rule, Status,
+    Client, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Rule, Status,
     StoreEntry, home, shown_time, socket_path,
 };
 use jiff::Timestamp;
@@ -32,7 +32,9 @@ commands:
                  standard input) and the Stores it kept Copies in; its
                  Files are Placeholders here until `fri get` fetches them
   add <folder>   watch a folder and keep a Version of every saved change
-  status         show the Library's state, and which Files have fewer
+  status         show the Library's state: when this Device last synced
+                 with each other one, when each Store last had a Copy put
+                 in it, what cannot be reached, and which Files have fewer
                  Copies than the Rule asks for
   store add [--same-disk] <folder>
                  keep encrypted Copies in a folder, such as one on an
@@ -513,10 +515,20 @@ fn render(status: &Status) -> String {
         Health::Ok => "ok",
         Health::Incomplete => "some Files or folders are not being recorded",
     };
-    let mut out = format!(
-        "Devices:  {}\nFiles:    {}\nVersions: {}\nHealth:   {health}\n",
-        status.devices, status.files, status.versions
-    );
+    let mut out = format!("Devices:  {}\n", status.devices);
+    for sync in &status.syncs {
+        let synced = match sync.last_sync_ms {
+            Some(ms) => format!("last synced {}", shown_time(ms)),
+            None => "not synced yet".into(),
+        };
+        out.push_str(&format!("  Device {}: {synced}", short(&sync.device)));
+        out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "Files:    {}\nVersions: {}\nHealth:   {health}\n",
+        status.files, status.versions
+    ));
     const SHOWN: usize = 5;
     for problem in status.problems.iter().take(SHOWN) {
         out.push_str(&format!("  {problem}\n"));
@@ -529,12 +541,26 @@ fn render(status: &Status) -> String {
     }
     out.push_str(&format!("Stores:   {}\n", status.stores.len()));
     for store in &status.stores {
-        match store {
-            StoreEntry::Vault => out.push_str("  this Device's Vault\n"),
-            StoreEntry::LocalDisk { path } => {
-                out.push_str(&format!("  {} (local disk)\n", path.display()))
+        let of = store.device.as_deref().map(short);
+        match (&store.kind, &of) {
+            (StoreEntry::Vault, None) => out.push_str("  this Device's Vault"),
+            (StoreEntry::Vault, Some(device)) => {
+                out.push_str(&format!("  Device {device}'s Vault"))
             }
+            (StoreEntry::LocalDisk { path }, None) => {
+                out.push_str(&format!("  {} (local disk)", path.display()))
+            }
+            (StoreEntry::LocalDisk { path }, Some(device)) => out.push_str(&format!(
+                "  {} (local disk of Device {device})",
+                path.display()
+            )),
         }
+        match store.last_copy_ms {
+            Some(ms) => out.push_str(&format!(": last Copy {}", shown_time(ms))),
+            None => out.push_str(": no Copies yet"),
+        }
+        out.push_str(&failing("cannot be used", store.failing.as_ref()));
+        out.push('\n');
     }
     out.push_str(&format!("Rule:     {}", render_rule(status.rule)));
     let Some(rule) = status.rule else {
@@ -559,4 +585,18 @@ fn render(status: &Status) -> String {
         out.push_str(&format!("  and {} more\n", status.files_short - listed));
     }
     out
+}
+
+/// A Device's key as `status` shows it: its first 8 digits, enough to tell
+/// one's own Devices apart.
+fn short(device: &str) -> &str {
+    device.get(..8).unwrap_or(device)
+}
+
+/// `; <what> since <time>: <why>` when something is failing.
+fn failing(what: &str, failing: Option<&Failing>) -> String {
+    match failing {
+        Some(f) => format!("; {what} since {}: {}", shown_time(f.since_ms), f.why),
+        None => String::new(),
+    }
 }

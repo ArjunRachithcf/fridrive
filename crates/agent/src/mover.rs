@@ -13,16 +13,22 @@
 //! run puts what is missing and records the Copy.
 //!
 //! A Store that fails, such as a disk that is not connected, is left out
-//! of the plan for `RETRY`, so its moves go to the next Store at once. A
-//! Store that holds a different pack under a name a Version needs is left
+//! of the plan for `RETRY`, so its moves go to the next Store at once, and
+//! is shown failing in `fri status` (see `health`) until a put or a check
+//! reaches it again; it is said in the log once when it fails and once
+//! when it is back. Its Copies keep counting meanwhile, and what it missed
+//! is put in once it is back, without anyone asking. When the Device wakes
+//! from sleep (see `wake`), every Store is checked and tried again at once.
+//! A Store that holds a different pack under a name a Version needs is left
 //! out for that Version alone, for `RETRY`, so it goes to the next Store.
 //!
 //! # Checking the Stores
 //!
 //! Every `CHECK`, and when the Agent starts, the Mover lists each Store
-//! this Device reaches (besides its Vault) and records every Copy there
-//! that lacks one of its packs as lost. The Version is then short, so the
-//! Planner sends it back to a Store, which puts the missing packs again. A
+//! this Device reaches (besides its Vault), which tells whether it can be
+//! used, and records every Copy there that lacks one of its packs as lost.
+//! The Version is then short, so the Planner sends it back to a Store,
+//! which puts the missing packs again. A
 //! Store it cannot reach is not checked: an unplugged disk has lost
 //! nothing. Each Version's pack names are found in the Vault once and
 //! kept, so a check costs one listing per Store and no Vault lookups for
@@ -64,12 +70,16 @@ use fridrive_catalog::{
 use fridrive_planner::{Move, Snapshot, plan};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
+use tokio::sync::watch;
+
+use crate::health::Health;
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
 const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long a Store that failed is left out, and how long until moves
 /// that failed for another reason are tried again.
+/// `FRIDRIVE_RETRY_MS` overrides it.
 const RETRY: Duration = Duration::from_secs(60);
 /// How long one batch of moves runs before the Planner looks again.
 const BATCH: Duration = Duration::from_secs(10);
@@ -86,16 +96,21 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
         .map_or(default, Duration::from_millis)
 }
 
-/// Plans and carries out moves until the Agent stops.
+/// Plans and carries out moves until the Agent stops, telling `health`
+/// how each Store does, and trying every Store again when `woke` says the
+/// Device woke from sleep.
 pub fn start(
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
     device: DeviceId,
     library: String,
     library_key: [u8; 32],
+    health: Arc<Health>,
+    mut woke: watch::Receiver<()>,
 ) {
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
+    let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
     let fresh = {
         let catalog = catalog.clone();
         move || Mover {
@@ -104,8 +119,10 @@ pub fn start(
             device,
             library: library.clone(),
             library_key,
+            health: health.clone(),
             pack_wait,
             check_every,
+            retry,
             checked: None,
             names_of: HashMap::new(),
             waiting: None,
@@ -138,7 +155,7 @@ pub fn start(
                 Err(e) => {
                     eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
                     mover = fresh();
-                    tokio::time::sleep(RETRY).await;
+                    tokio::time::sleep(retry).await;
                     continue;
                 }
             };
@@ -148,10 +165,21 @@ pub fn start(
                     None => std::future::pending().await,
                 }
             };
+            let woken = async {
+                if woke.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
             // The task holds the Catalog, so it lasts as long as the Agent.
             tokio::select! {
                 _ = changes.next() => {}
                 () = wait => {}
+                () = woken => {
+                    // Checked and tried again now: a disk may have been
+                    // plugged in, or a network come back, while asleep.
+                    mover.unreachable.clear();
+                    mover.checked = None;
+                }
             }
         }
     });
@@ -185,8 +213,11 @@ struct Mover {
     library: String,
     /// Opens the Catalog Copies in the Stores.
     library_key: [u8; 32],
+    /// Where `fri status` learns how each Store does.
+    health: Arc<Health>,
     pack_wait: Duration,
     check_every: Duration,
+    retry: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
     /// The names of the packs each Version needs, as the Vault found them
@@ -246,7 +277,7 @@ impl Mover {
             Ok(snapshot) => self.run(&plan(&snapshot)),
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
-                Some(RETRY)
+                Some(self.retry)
             }
         };
         [again, self.back_in_reach(), Some(self.check_due())]
@@ -275,19 +306,16 @@ impl Mover {
                 continue;
             }
             match self.carry_out(m, ends) {
-                Ok(Done::Yes) => {}
+                Ok(Done::Yes) => self.reached(m.to),
                 Ok(Done::Wait(wait)) => soon(wait),
                 Ok(Done::CutShort) => {
+                    self.reached(m.to);
                     self.cut_short = true;
                     soon(Duration::ZERO);
                     break;
                 }
                 Err(Failed::Store(e)) => {
-                    eprintln!(
-                        "fridrive-agent: cannot copy to Store {}, trying others: {e}",
-                        m.to
-                    );
-                    self.unreachable.insert(m.to, Instant::now());
+                    self.store_failed(m.to, &e);
                     // Planned again at once, without it.
                     soon(Duration::ZERO);
                 }
@@ -305,7 +333,7 @@ impl Mover {
                     if !failed.contains(&why) {
                         failed.push(why);
                     }
-                    soon(RETRY);
+                    soon(self.retry);
                 }
             }
         }
@@ -319,8 +347,9 @@ impl Mover {
     /// The Stores left out of the plan for now, and those left out for
     /// one Version.
     fn left_out(&mut self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
-        self.unreachable.retain(|_, at| at.elapsed() < RETRY);
-        self.refused.retain(|_, at| at.elapsed() < RETRY);
+        let retry = self.retry;
+        self.unreachable.retain(|_, at| at.elapsed() < retry);
+        self.refused.retain(|_, at| at.elapsed() < retry);
         (
             self.unreachable.keys().copied().collect(),
             self.refused.keys().copied().collect(),
@@ -333,7 +362,25 @@ impl Mover {
             .chain(self.refused.values())
             .map(Instant::elapsed)
             .max()?;
-        Some(RETRY.saturating_sub(since))
+        Some(self.retry.saturating_sub(since))
+    }
+
+    /// `store` was used: it is planned for again, and `fri status` and the
+    /// log say so if it had failed.
+    fn reached(&mut self, store: StoreId) {
+        self.unreachable.remove(&store);
+        if self.health.store_reached(store) {
+            eprintln!("fridrive-agent: Store {store} can be used again");
+        }
+    }
+
+    /// `store` failed: it is left out for a while, and `fri status` and,
+    /// once, the log say why.
+    fn store_failed(&mut self, store: StoreId, why: &str) {
+        self.unreachable.insert(store, Instant::now());
+        if self.health.store_failed(store, why) {
+            eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
+        }
     }
 
     /// Puts every pack `m`'s Version needs into its Store, then records the
@@ -460,6 +507,18 @@ impl Mover {
             {
                 continue;
             }
+            let Ok(store) = self.store(record.store) else {
+                continue;
+            };
+            // Not reachable, such as a disk not connected: not checked.
+            let held = match store.list() {
+                Ok(held) => held,
+                Err(e) => {
+                    self.store_failed(record.store, &e.to_string());
+                    continue;
+                }
+            };
+            self.reached(record.store);
             let copies: Vec<&Placement> = placements
                 .iter()
                 .filter(|p| p.stores.contains(&record.store))
@@ -467,13 +526,6 @@ impl Mover {
             if copies.is_empty() {
                 continue;
             }
-            // Not reachable, such as a disk not connected: not checked.
-            let Ok(store) = self.store(record.store) else {
-                continue;
-            };
-            let Ok(held) = store.list() else {
-                continue;
-            };
             let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
             // The maps of the Vaults whose Catalog Copies the Store holds,
             // read once it is needed. When any of them cannot be read, the
