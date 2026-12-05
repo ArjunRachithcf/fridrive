@@ -17,7 +17,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::log::{self, Body, Position, SignedOp};
+use crate::log::{self, Position, SignedOp};
 use crate::standing::{self, Standing};
 use crate::{DeviceId, Result};
 
@@ -197,13 +197,8 @@ pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp], standing: &Standing) 
 
 /// Applies `op`, unless it does not count.
 fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
-    if !standing.counts(op.device(), op.seq()) {
-        return Ok(());
-    }
     let body = op.body()?;
-    if let Body::Removed { .. } = body
-        && !standing.weighs(op.device(), op.seq())
-    {
+    if !standing.counts(op.device(), op.seq(), &body) {
         return Ok(());
     }
     during(db, Some(op.position()?))?;

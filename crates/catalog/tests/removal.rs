@@ -1,12 +1,13 @@
 //! Removing a Device, and a Device finding its Catalog rolled back
 //! (ADR 0010).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Devices, Fact, Frontier, LibraryId, LibraryRule, MergeReport,
-    Origin, Removed, Stopped, Summary,
+    Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, LibraryId, LibraryRule,
+    MergeReport, Origin, Removed, Stopped, Summary,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -89,6 +90,24 @@ fn rule_of(device: &Device) -> Option<u32> {
         .map(|r| r.min_copies)
 }
 
+/// A File added on `device`: a change that is no change of authority.
+async fn add_file(device: &Device) {
+    let file = FileId::new();
+    let fact = Fact::FileAdded {
+        file,
+        path: PathBuf::from(format!("/l/{file:?}")),
+    };
+    device
+        .catalog
+        .record(Origin::User, vec![fact])
+        .await
+        .unwrap();
+}
+
+fn files_of(device: &Device) -> u64 {
+    device.catalog.read(Summary).unwrap().files
+}
+
 async fn remove(by: &Device, removed: &Device) {
     by.catalog
         .record(
@@ -103,7 +122,7 @@ async fn remove(by: &Device, removed: &Device) {
 
 /// What applying every change `catalog` holds from the first gives, as a
 /// new Catalog of Device `n` taking them all in at once.
-async fn rebuilt(catalog: &Catalog, n: u8) -> (Option<u32>, Vec<fridrive_catalog::DeviceId>) {
+async fn rebuilt(catalog: &Catalog, n: u8) -> (Option<u32>, u64, Vec<fridrive_catalog::DeviceId>) {
     let clock = Arc::new(ManualClock(AtomicU64::new(u64::MAX / 2)));
     let fresh = Catalog::open(Db::Memory, LIBRARY, DeviceKey::from_bytes(&[n; 32]), clock).unwrap();
     let report = fresh
@@ -113,6 +132,7 @@ async fn rebuilt(catalog: &Catalog, n: u8) -> (Option<u32>, Vec<fridrive_catalog
     assert_eq!((report.held_back, report.forged), (vec![], 0));
     (
         fresh.read(LibraryRule).unwrap().map(|r| r.min_copies),
+        fresh.read(Summary).unwrap().files,
         fresh.read(Devices).unwrap(),
     )
 }
@@ -161,21 +181,21 @@ async fn nothing_a_removed_device_does_after_counts_whatever_its_clock_says() {
 async fn a_change_taken_in_before_the_removal_arrived_counts_everywhere() {
     let devices = library(3).await;
     let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
-    rule(a, 2).await;
-    send(a, c).await;
     remove(a, b).await;
-    // C takes in B's change before the removal reaches it.
+    // C takes in B's Files and Rule before the removal reaches it.
     b.clock.0.store(1, Ordering::SeqCst);
+    add_file(b).await;
     rule(b, 5).await;
     send(b, c).await;
-    assert_eq!(rule_of(c), Some(5));
+    assert_eq!((files_of(c), rule_of(c)), (1, Some(5)));
     send(a, c).await;
-    assert_eq!(rule_of(c), Some(5));
+    // The File still counts; the Rule, a change of authority, no longer.
+    assert_eq!((files_of(c), rule_of(c)), (1, None));
     assert_eq!(c.catalog.read(Removed).unwrap(), vec![b.key.device()]);
     send(c, a).await;
-    assert_eq!(rule_of(a), Some(5));
+    assert_eq!((files_of(a), rule_of(a)), (1, None));
     assert_eq!(
-        (rule_of(c), c.catalog.read(Devices).unwrap()),
+        (rule_of(c), files_of(c), c.catalog.read(Devices).unwrap()),
         rebuilt(&c.catalog, 3).await
     );
 }
@@ -260,7 +280,7 @@ async fn a_device_that_reused_a_number_stops_writing() {
 }
 
 #[tokio::test]
-async fn two_devices_removing_each_other_unaware_both_fail_until_a_third_settles_it() {
+async fn two_devices_removing_each_other_unaware_are_both_removed() {
     let devices = library(3).await;
     let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
     remove(a, b).await;
@@ -272,19 +292,15 @@ async fn two_devices_removing_each_other_unaware_both_fail_until_a_third_settles
             }
         }
     }
+    let mut both = vec![a.key.device(), b.key.device()];
+    both.sort();
     for device in &devices {
-        assert_eq!(device.catalog.read(Removed).unwrap(), vec![]);
-        assert_eq!(device.catalog.stopped().unwrap(), None);
+        assert_eq!(device.catalog.read(Removed).unwrap(), both);
     }
-    remove(c, b).await;
-    for to in [a, b] {
-        send(c, to).await;
-    }
-    for device in &devices {
-        assert_eq!(device.catalog.read(Removed).unwrap(), vec![b.key.device()]);
-    }
-    assert_eq!(a.catalog.stopped().unwrap(), None);
+    assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::Removed));
     assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!(c.catalog.stopped().unwrap(), None);
+    assert_eq!(c.catalog.read(Devices).unwrap(), vec![c.key.device()]);
 }
 
 #[tokio::test]
@@ -313,23 +329,74 @@ async fn removing_itself_a_stranger_or_twice_and_approving_a_removed_device_are_
 async fn a_removal_by_a_device_behind_keeps_what_others_held_before_it() {
     let devices = library(3).await;
     let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
-    rule(b, 5).await;
+    add_file(b).await;
     send(b, c).await;
-    // A has not seen B's change when it removes B.
+    // A has not seen B's File when it removes B.
     remove(a, b).await;
     send(a, c).await;
-    assert_eq!(rule_of(c), Some(5), "C held it before it learned");
+    assert_eq!(files_of(c), 1, "C held it before it learned");
     send(c, a).await;
-    assert_eq!(rule_of(a), Some(5));
+    assert_eq!(files_of(a), 1);
     // What B does once removed still counts nowhere.
     b.clock.0.store(1, Ordering::SeqCst);
-    rule(b, 6).await;
+    add_file(b).await;
     for to in [a, c] {
         send(b, to).await;
-        assert_eq!(rule_of(to), Some(5));
+        assert_eq!(files_of(to), 1);
     }
     assert_eq!(
-        (rule_of(c), c.catalog.read(Devices).unwrap()),
+        (rule_of(c), files_of(c), c.catalog.read(Devices).unwrap()),
         rebuilt(&c.catalog, 3).await
+    );
+}
+
+#[tokio::test]
+async fn a_removed_key_cancels_no_removal_of_itself_and_approves_no_one() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    // A removes B, whose key goes on from a backup: it removes A back, then
+    // C, and lets a new Device in.
+    remove(a, b).await;
+    remove(b, a).await;
+    remove(b, c).await;
+    let e = device(5);
+    let approve_e = Fact::DeviceApproved {
+        device: e.key.device(),
+    };
+    b.catalog
+        .record(Origin::User, vec![approve_e])
+        .await
+        .unwrap();
+    send(b, a).await;
+    send(b, c).await;
+    for _ in 0..2 {
+        send(a, c).await;
+        send(c, a).await;
+    }
+    // A and B removed each other, so both are; C, removed only by B after
+    // A removed B, is not, and E is let in nowhere.
+    let mut both = vec![a.key.device(), b.key.device()];
+    both.sort();
+    for device in [a, c] {
+        assert_eq!(device.catalog.read(Removed).unwrap(), both);
+        assert!(
+            !device
+                .catalog
+                .read(Devices)
+                .unwrap()
+                .contains(&e.key.device())
+        );
+    }
+    assert_eq!(c.catalog.stopped().unwrap(), None);
+    assert_eq!(c.catalog.read(Devices).unwrap(), vec![c.key.device()]);
+    rule(c, 4).await;
+    send(c, a).await;
+    assert_eq!(
+        (rule_of(c), files_of(c), c.catalog.read(Devices).unwrap()),
+        rebuilt(&c.catalog, 3).await
+    );
+    assert_eq!(
+        rebuilt(&a.catalog, 1).await.2,
+        a.catalog.read(Devices).unwrap()
     );
 }

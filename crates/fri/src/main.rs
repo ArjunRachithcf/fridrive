@@ -35,7 +35,8 @@ commands:
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
                  the Library for good, as when it was lost or its key was
-                 copied: nothing it does after counts, on any Device
+                 copied: nothing it does after counts, on any Device, and it
+                 can come back only by joining again as a new Device
   recover <store folder>...
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
@@ -240,7 +241,10 @@ async fn remove_device(device: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let removed = agent.remove_device(device).await?;
     println!(
-        "Removed Device {} from the Library; nothing it does from now on counts.",
+        "Removed Device {} from the Library for good: nothing it does from now on \
+         counts, its Vault's Copies are counted lost, and it can come back only by \
+         joining again as a new Device (`fri join`). If it removed this Device \
+         unaware, both are removed.",
         removed.device
     );
     Ok(())

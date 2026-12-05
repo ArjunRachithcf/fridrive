@@ -6,19 +6,25 @@
 //! removed before it. A Device is approved by this Catalog's own Device or
 //! by an approval that counts. A removal names how many of the removed
 //! Device's changes count (`upto`, as many as the Device removing it held);
-//! none it made after counts, whatever its clock says, so none of those
-//! approves or removes anyone. Of several removals of one Device, the one
-//! naming the most counts: every Device that learns of a removal while
-//! holding more of the removed Device's changes removes it again naming
-//! them (`Catalog::merge`), so no change some Device had taken in before
-//! the removal reached it is lost because the remover was behind.
+//! none it made after counts, whatever its clock says.
 //!
-//! Removals can cut each other off, as when two Devices remove each other
-//! unaware of the other: one removal cuts off another when it removes that
-//! one's Device before that one was made. A removal in a ring of removals
-//! each cutting off the next never counts, so when two Devices remove each
-//! other unaware, neither removal does; any other removal counts unless a
-//! removal that counts cuts it off, or its Device is not approved.
+//! Two cuts follow from a Device's removals. Its changes of authority
+//! (approvals, removals, Stores, the Rule: `grants_authority`) count up to
+//! the lowest `upto` of any removal of it that counts, so nothing it signs
+//! after any removal of it approves, removes or redirects anyone. Its
+//! Files, Versions and Copies count up to the highest: every Device that
+//! learns of a removal while holding more of the removed Device's changes
+//! removes it again naming them (`Catalog::merge`), so no File some Device
+//! had taken in before the removal reached it is lost because the remover
+//! was behind.
+//!
+//! A removal counts unless a removal that counts, outside any cycle it is
+//! in, cut its Device off before it was made: one removal cuts off another
+//! when it removes that one's Device naming fewer changes than that one's
+//! number. Removals that cut each other off in a cycle, as when two
+//! Devices remove each other unaware, all count: every Device in it is
+//! removed. A removed key can therefore cancel no removal of itself, and
+//! takes down at most the Devices whose removal of it it removed in turn.
 //!
 //! This Device's own approvals always count in its own Catalog, so a Device
 //! removed still sees the removal made by the Devices it approved.
@@ -78,8 +84,12 @@ pub(crate) fn grants(db: &Connection) -> Result<Vec<Grant>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Standing {
     approved: BTreeSet<DeviceId>,
-    /// Each removed Device, and how many of its changes count.
+    /// Each removed Device, and how many of its Files, Versions and Copies
+    /// count: the most any removal of it that counts names.
     cut: BTreeMap<DeviceId, u64>,
+    /// Each removed Device, and how many of its changes of authority
+    /// count: the fewest any removal of it that counts names.
+    authority: BTreeMap<DeviceId, u64>,
     /// The removals that count, by their Device and number.
     weighed: BTreeSet<(DeviceId, u64)>,
 }
@@ -95,14 +105,16 @@ impl Standing {
             let weighed: Vec<&Grant> = (removals.iter().zip(weigh(&removals)))
                 .filter_map(|(g, counts)| counts.then_some(*g))
                 .collect();
-            let mut cut: BTreeMap<DeviceId, u64> = BTreeMap::new();
+            let (mut cut, mut authority) = (BTreeMap::new(), BTreeMap::new());
             for grant in &weighed {
                 if let What::Removes { device, upto } = grant.what {
-                    let upto = cut.get(&device).map_or(upto, |held| upto.max(*held));
-                    cut.insert(device, upto);
+                    let most: &mut u64 = cut.entry(device).or_insert(upto);
+                    *most = (*most).max(upto);
+                    let fewest: &mut u64 = authority.entry(device).or_insert(upto);
+                    *fewest = (*fewest).min(upto);
                 }
             }
-            let approved = approved(grants, me, &cut);
+            let approved = approved(grants, me, &authority);
             // A removal whose Device is no longer approved never counts.
             let before = removals.len();
             removals.retain(|g| approved.contains(&g.by));
@@ -110,29 +122,33 @@ impl Standing {
                 return Standing {
                     approved,
                     cut,
+                    authority,
                     weighed: weighed.iter().map(|g| (g.by, g.seq)).collect(),
                 };
             }
         }
     }
 
-    /// Whether the op numbered `seq` of `device` counts.
-    pub(crate) fn counts(&self, device: DeviceId, seq: u64) -> bool {
-        self.approved.contains(&device) && self.cut.get(&device).is_none_or(|upto| seq <= *upto)
+    /// Whether the op numbered `seq` of `device`, saying `body`, counts.
+    /// A removal counts only as `weighs` says.
+    pub(crate) fn counts(&self, device: DeviceId, seq: u64, body: &Body) -> bool {
+        if let Body::Removed { .. } = body {
+            return self.weighs(device, seq);
+        }
+        let cut = match grants_authority(body) {
+            true => &self.authority,
+            false => &self.cut,
+        };
+        self.approved.contains(&device) && cut.get(&device).is_none_or(|upto| seq <= *upto)
     }
 
-    /// Whether the op numbered `seq` of `device`, a removal, counts: it
-    /// may count as an op yet not as a removal, when a removal it cut off
-    /// was itself cut off.
+    /// Whether the op numbered `seq` of `device`, a removal, counts.
     pub(crate) fn weighs(&self, device: DeviceId, seq: u64) -> bool {
         self.weighed.contains(&(device, seq))
     }
 
-    pub(crate) fn approved(&self, device: DeviceId) -> bool {
-        self.approved.contains(&device)
-    }
-
-    /// How many of `device`'s changes count, if it was removed.
+    /// How many of `device`'s Files, Versions and Copies count, if it was
+    /// removed.
     pub(crate) fn cut_of(&self, device: DeviceId) -> Option<u64> {
         self.cut.get(&device).copied()
     }
@@ -154,17 +170,23 @@ impl Standing {
             .collect();
         let mut differ = Vec::new();
         for device in devices {
-            if self.approved(device) != other.approved(device) {
+            if self.approved.contains(&device) != other.approved.contains(&device) {
                 differ.push((device, 0));
                 continue;
             }
-            let (a, b) = (self.cut.get(&device), other.cut.get(&device));
-            if a != b {
-                let from = match (a, b) {
-                    (Some(a), Some(b)) => *a.min(b),
+            let mut from: Option<u64> = None;
+            for (a, b) in [
+                (self.cut.get(&device), other.cut.get(&device)),
+                (self.authority.get(&device), other.authority.get(&device)),
+            ] {
+                let since = match (a, b) {
+                    (Some(a), Some(b)) if a != b => *a.min(b),
                     (Some(a), None) | (None, Some(a)) => *a,
-                    (None, None) => unreachable!("they differ"),
+                    _ => continue,
                 };
+                from = Some(from.map_or(since, |f| f.min(since)));
+            }
+            if let Some(from) = from {
                 differ.push((device, from));
             }
         }
@@ -172,52 +194,73 @@ impl Standing {
     }
 }
 
-/// Which of `removals` count: none in a ring of removals each cutting off
-/// the next, and any other unless a removal that counts cuts it off.
+/// Whether `body` is a change of authority, cut at a removed Device's
+/// first removal: anything but a File, a Version or a Copy.
+fn grants_authority(body: &Body) -> bool {
+    match body {
+        Body::Moved { .. } | Body::FileKept(_) => false,
+        Body::Removed { .. } => true,
+        Body::Fact(fact) => !matches!(
+            fact,
+            Fact::FileAdded { .. }
+                | Fact::FileMoved { .. }
+                | Fact::VersionAdded { .. }
+                | Fact::FileTrashed { .. }
+                | Fact::FilePutBack { .. }
+                | Fact::CopyAdded { .. }
+                | Fact::CopyLost { .. }
+        ),
+    }
+}
+
+/// Which of `removals` count: each unless a removal that counts, outside
+/// any cycle of removals cutting each other off that it is in, cuts it off.
 fn weigh(removals: &[&Grant]) -> Vec<bool> {
     let cuts_off = |a: &Grant, b: &Grant| match a.what {
         What::Removes { device, upto } => device == b.by && upto < b.seq,
         What::Approves(_) => false,
     };
+    let n = removals.len();
     // Each removal's index, and the removals cutting it off.
     let by: Vec<Vec<usize>> = (removals.iter())
-        .map(|b| {
-            (0..removals.len())
-                .filter(|&a| cuts_off(removals[a], b))
-                .collect()
-        })
+        .map(|b| (0..n).filter(|&a| cuts_off(removals[a], b)).collect())
         .collect();
-    let in_ring = |start: usize| {
-        let (mut seen, mut next) = (vec![false; removals.len()], by[start].clone());
-        while let Some(i) = next.pop() {
-            if i == start {
-                return true;
-            }
-            if !std::mem::replace(&mut seen[i], true) {
-                next.extend(&by[i]);
+    // reaches[i][j]: a chain of cuts leads from removal j to removal i.
+    let mut reaches = vec![vec![false; n]; n];
+    for (i, row) in reaches.iter_mut().enumerate() {
+        let mut next = by[i].clone();
+        while let Some(j) = next.pop() {
+            if !std::mem::replace(&mut row[j], true) {
+                next.extend(&by[j]);
             }
         }
-        false
-    };
-    let ring: Vec<bool> = (0..removals.len()).map(in_ring).collect();
-    // Outside rings, what cuts a removal off is never cut off by it, so
-    // working back from it ends.
-    fn counts(i: usize, by: &[Vec<usize>], ring: &[bool], known: &mut [Option<bool>]) -> bool {
+    }
+    let same_cycle = |i: usize, j: usize| reaches[i][j] && reaches[j][i];
+    // What cuts a removal off from outside its cycle is never reached back
+    // from it, so working back from it ends.
+    fn counts(
+        i: usize,
+        by: &[Vec<usize>],
+        same_cycle: &dyn Fn(usize, usize) -> bool,
+        known: &mut [Option<bool>],
+    ) -> bool {
         if let Some(known) = known[i] {
             return known;
         }
-        let it = !ring[i] && by[i].iter().all(|&a| !counts(a, by, ring, known));
+        let it = (by[i].iter())
+            .filter(|&&a| !same_cycle(a, i))
+            .all(|&a| !counts(a, by, same_cycle, known));
         known[i] = Some(it);
         it
     }
-    let mut known = vec![None; removals.len()];
-    (0..removals.len())
-        .map(|i| counts(i, &by, &ring, &mut known))
+    let mut known = vec![None; n];
+    (0..n)
+        .map(|i| counts(i, &by, &same_cycle, &mut known))
         .collect()
 }
 
 /// The Devices approved, from `me` on, by approvals that count while
-/// `cut` stands; `me`'s own always count here.
+/// `cut` (of authority) stands; `me`'s own always count here.
 pub(crate) fn approved(
     grants: &[Grant],
     me: DeviceId,

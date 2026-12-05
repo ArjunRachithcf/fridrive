@@ -1081,23 +1081,29 @@ impl Catalog {
                 [],
             )?;
         }
+        let removed: BTreeSet<DeviceId> = (fresh.iter())
+            .filter_map(|op| match op.body() {
+                Ok(log::Body::Removed { device, .. }) => Some(device),
+                _ => None,
+            })
+            .collect();
+        // How many changes of each Device removed this Catalog held before.
+        let mut held_before = BTreeMap::new();
+        for device in removed {
+            held_before.insert(device, log::held(&tx, device)?);
+        }
         let in_order = log::keep(&tx, &fresh)?;
         let after = Standing::of(&standing::grants(&tx)?, me);
         // The changes of a Device removed that this Catalog held before it
         // learned of the removal, made before it as far as this Catalog
         // knows, and still to count.
         let mut raises = Vec::new();
-        for device in fresh.iter().filter_map(|op| match op.body() {
-            Ok(log::Body::Removed { device, .. }) => Some(device),
-            _ => None,
-        }) {
+        for (&device, &held) in &held_before {
             let Some(cut) = after.cut_of(device) else {
                 continue;
             };
-            let arrived = fresh.iter().filter(|op| op.device() == device).count() as u64;
-            let held = log::held(&tx, device)? - arrived;
             let learned = before.cut_of(device).is_none_or(|was| cut < was);
-            if device != me && learned && held > cut && !raises.contains(&(device, held)) {
+            if device != me && learned && held > cut {
                 raises.push((device, held));
             }
         }

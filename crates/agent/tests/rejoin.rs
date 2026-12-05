@@ -345,7 +345,7 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
 }
 
 #[tokio::test]
-async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_goes_on() {
+async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_both_are_removed() {
     let root = tempfile::tempdir().unwrap();
     let [a_home, b_home, d_home] = ["a", "b", "d"].map(|name| root.path().join(name));
     let (a, b) = two_devices(&a_home, &b_home).await;
@@ -381,12 +381,10 @@ async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_goes_on() {
     assert_ne!(status(&b).await.health, Health::Stopped);
     b.client().await.remove_device(&d_id[..8]).await.unwrap();
 
-    // A takes in B's removal of D: the two cut each other off, so neither
-    // counts, and B is synced with again.
-    wait_until("A counts B again", async || status(&a).await.devices == 3).await;
-    wait_until("B is in sync again", async || {
-        let on_b = status(&b).await;
-        on_b.health == Health::Ok && on_b.devices == 3
+    // A takes in B's removal of D: the two cut each other off, and both
+    // count, so A is left the one current Device.
+    wait_until("A counts both removed", async || {
+        status(&a).await.devices == 1
     })
     .await;
 }
