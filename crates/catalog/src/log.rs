@@ -217,27 +217,32 @@ impl OpBatch {
         founders
     }
 
-    /// Reads a batch made by `to_bytes`. Signatures are checked by `merge`.
+    /// Reads a batch made by `to_bytes`, or several such batches one after
+    /// another as one, as a Catalog Copy holds them (a whole log, then the
+    /// changes after it). Signatures are checked by `merge`.
     pub fn from_bytes(bytes: &[u8]) -> Result<OpBatch> {
         let mut r = Reader(bytes);
-        let n = r.u64()?;
         let mut ops = Vec::new();
-        for _ in 0..n {
-            ops.push(SignedOp {
-                device: DeviceId(r.array()?),
-                seq: r.u64()?,
-                hlc: Hlc {
-                    ms: r.u64()?,
-                    count: u32::from_le_bytes(r.array()?),
-                },
-                at_ms: r.u64()?,
-                body: r.bytes()?,
-                prev: r.array()?,
-                sig: r.array()?,
-            });
+        loop {
+            let n = r.u64()?;
+            for _ in 0..n {
+                ops.push(SignedOp {
+                    device: DeviceId(r.array()?),
+                    seq: r.u64()?,
+                    hlc: Hlc {
+                        ms: r.u64()?,
+                        count: u32::from_le_bytes(r.array()?),
+                    },
+                    at_ms: r.u64()?,
+                    body: r.bytes()?,
+                    prev: r.array()?,
+                    sig: r.array()?,
+                });
+            }
+            if r.end().is_ok() {
+                return Ok(OpBatch(ops));
+            }
         }
-        r.end()?;
-        Ok(OpBatch(ops))
     }
 }
 

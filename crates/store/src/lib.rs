@@ -11,12 +11,12 @@
 //! [`Fake`] keeps them in memory, for tests.
 //!
 //! Besides the Copies of Versions, every Store a Device reaches holds the
-//! Catalog's Copies ([`put_catalog`], [`catalog_copies`]), so the Recovery
-//! phrase and one Store are enough to rebuild the Library.
+//! Catalog's Copies ([`put_catalog`], [`add_to_catalog`], [`catalog_copies`]),
+//! so the Recovery phrase and one Store are enough to rebuild the Library.
 
 mod catalog;
 
-pub use catalog::{CatalogCopy, Found, catalog_copies, put_catalog};
+pub use catalog::{CatalogCopy, Found, Written, add_to_catalog, catalog_copies, put_catalog};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};

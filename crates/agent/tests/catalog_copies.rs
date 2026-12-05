@@ -199,6 +199,12 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     std::fs::write(&tax, b"as filed").unwrap();
     until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft", b"as filed"]).await;
     until_the_store_records_copies(&disk, &key, founder, 2, 2).await;
+    // Only the changes were added, not the whole Catalog put each time.
+    let added = (std::fs::read_dir(&disk).unwrap())
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with("catalog-"))
+        .any(|name| name.split('-').nth(3).is_some_and(|step| step != "000"));
+    assert!(added, "no Catalog Copy was added to");
 
     // Every Device is lost.
     drop(client);

@@ -1100,3 +1100,52 @@ async fn batches_cut_to_a_size_converge_over_several_rounds() {
     assert_eq!(snapshot(&a.catalog, &ids), snapshot(&b.catalog, &ids));
     assert_eq!(a.catalog.read(Summary).unwrap().files, 6);
 }
+
+/// As a Catalog Copy holds the log: whole once, then each change after it.
+#[tokio::test]
+async fn a_whole_log_and_the_changes_after_it_read_as_one_batch_rebuild_the_catalog() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let mut bytes = a
+        .catalog
+        .ops_after(&Frontier::default())
+        .unwrap()
+        .to_bytes();
+    let file = FileId::new();
+    let facts = [
+        Fact::FileAdded {
+            file,
+            path: "/l/a".into(),
+        },
+        Fact::FileMoved {
+            file,
+            path: "/l/b".into(),
+        },
+    ];
+    for fact in facts {
+        let then = a.catalog.frontier().unwrap();
+        b.catalog.record(Origin::User, vec![fact]).await.unwrap();
+        send(b, a).await;
+        bytes.extend(a.catalog.ops_after(&then).unwrap().to_bytes());
+    }
+
+    let fresh = device(3);
+    let founder = Fact::DeviceApproved {
+        device: a.key.device(),
+    };
+    fresh
+        .catalog
+        .record(Origin::User, vec![founder])
+        .await
+        .unwrap();
+    let report = fresh
+        .catalog
+        .merge(OpBatch::from_bytes(&bytes).unwrap())
+        .await
+        .unwrap();
+    assert_eq!((report.held_back, report.forged), (vec![], 0));
+    let moved = fresh.catalog.read(Get(file)).unwrap().unwrap();
+    assert_eq!(moved.path, Some(PathBuf::from("/l/b")));
+    bytes.pop();
+    assert!(OpBatch::from_bytes(&bytes).is_err(), "cut short");
+}
