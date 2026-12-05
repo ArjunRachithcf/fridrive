@@ -143,6 +143,32 @@ async fn until_the_store_holds(
     }
 }
 
+/// Waits until the Store's Catalog Copy records `copies` Copies of each of
+/// `versions` Versions. The Store can give back a Version before then: its
+/// packs are put before the Mover records the Copy, and the next Catalog
+/// Copy follows that record.
+async fn until_the_store_records_copies(
+    disk: &Path,
+    key: &[u8; 32],
+    founder: [u8; 32],
+    versions: usize,
+    copies: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (catalog, _) = from_the_store(disk, key, founder).await;
+        let placements = catalog.read(Placements).unwrap();
+        if placements.len() == versions && placements.iter().all(|p| p.stores.len() == copies) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Store's Catalog Copy records {placements:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version() {
     let root = tempfile::tempdir().unwrap();
@@ -172,6 +198,7 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     // The Catalog's Copy follows the Catalog as it changes.
     std::fs::write(&tax, b"as filed").unwrap();
     until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft", b"as filed"]).await;
+    until_the_store_records_copies(&disk, &key, founder, 2, 2).await;
 
     // Every Device is lost.
     drop(client);
