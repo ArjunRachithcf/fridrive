@@ -10,6 +10,7 @@
 
 mod apply;
 mod log;
+mod rewind;
 
 pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
 
@@ -729,6 +730,9 @@ impl Catalog {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
+             -- The rewind log's triggers give every write a statement
+             -- journal; on disk it halves the speed of a merge.
+             PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS devices (
                  id BLOB PRIMARY KEY,
                  approved_at_ms INTEGER NOT NULL
@@ -778,6 +782,7 @@ impl Catalog {
              );",
         )?;
         conn.execute_batch(log::SCHEMA)?;
+        conn.execute_batch(rewind::SCHEMA)?;
         let kept: Option<[u8; 16]> = conn
             .query_row("SELECT id FROM library", [], |r| r.get(0))
             .optional()?;
@@ -829,6 +834,14 @@ impl Catalog {
             apply::log_existing(&tx, library, &key, clock.now_ms())?;
             tx.commit()?;
         }
+        rewind::watch(&conn)?;
+        // A Catalog made before the rewind log, or written by an Agent
+        // that did not keep it.
+        if !rewind::whole(&conn)? {
+            let tx = conn.unchecked_transaction()?;
+            rewind::replay(&tx)?;
+            tx.commit()?;
+        }
         Ok(Catalog {
             db: Mutex::new(conn),
             changed: tokio::sync::watch::Sender::new(()),
@@ -858,10 +871,15 @@ impl Catalog {
             let fact = canonical_fact(fact)?;
             apply::check(&tx, &fact, self.key.device())?;
             let body = apply::body(&tx, fact)?;
+            rewind::during(&tx, Some(log.next(now)?))?;
             if apply::apply(&tx, &body, now, self.key.device())? {
                 log.append(&tx, &body, now, now)?;
                 changed = true;
             }
+        }
+        rewind::during(&tx, None)?;
+        if changed {
+            rewind::written_up_to_newest(&tx)?;
         }
         tx.commit()?;
         drop(db);
@@ -935,10 +953,20 @@ impl Catalog {
             device,
             reason: Reason::NotApproved,
         }));
+        let mut rewound = 0;
         if log::keep(&tx, &fresh)? {
-            apply::apply_all(&tx, &fresh)?;
+            rewind::apply_all(&tx, &fresh)?;
         } else {
-            apply::replay(&tx)?;
+            // Older than an op applied: take back the ops after it and
+            // apply them again, in order, with the fresh ones among them.
+            let from = fresh[0].position()?;
+            rewind::back_to(&tx, from)?;
+            let ops = log::from(&tx, from)?;
+            rewind::apply_all(&tx, &ops)?;
+            rewound = ops.len() - fresh.len();
+        }
+        if !fresh.is_empty() {
+            rewind::written_up_to_newest(&tx)?;
         }
         tx.commit()?;
         drop(db);
@@ -947,6 +975,7 @@ impl Catalog {
         }
         Ok(MergeReport {
             added: fresh.len(),
+            rewound,
             held_back,
             forged,
         })

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::log::{self, Body, SignedOp};
+use crate::log::{self, Body};
 use crate::{
     DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId, StoreKind,
     VAULT, VersionId, holder, place, shown, to_i64,
@@ -359,28 +359,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
     Ok(changed > 0)
 }
 
-/// Applies `ops`, which come after every op applied so far, in order.
-pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
-    for op in ops {
-        apply(db, &op.body()?, op.at_ms(), op.device())?;
-    }
-    Ok(())
-}
-
-/// Builds the tables again from the whole log. This is what merging an op
-/// older than the newest one applied costs: fine for a Library of some
-/// hundred thousand records; past that, undo only the ops newer than the
-/// arrival and apply them again.
-pub(crate) fn replay(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DELETE FROM copies; DELETE FROM trash; DELETE FROM versions;
-         DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;",
-    )?;
-    apply_all(db, &log::all(db)?)
-}
-
 /// Logs the records of a Catalog made before the change log, so that
-/// replaying the log gives them back as they are, times included.
+/// applying the log gives them back as they are, times included.
 pub(crate) fn log_existing(
     db: &Connection,
     library: LibraryId,

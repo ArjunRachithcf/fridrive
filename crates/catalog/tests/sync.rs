@@ -107,6 +107,21 @@ fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
     out
 }
 
+/// What a full rebuild of Device `n`'s `catalog` answers: a new Catalog of
+/// that Device takes in every change `catalog` holds at once, so it applies
+/// them all in order from the first.
+async fn rebuilt(catalog: &Catalog, n: u8, ids: &Ids) -> String {
+    let clock = Arc::new(ManualClock(AtomicU64::new(u64::MAX / 2)));
+    let fresh = Catalog::open(Db::Memory, LIBRARY, DeviceKey::from_bytes(&[n; 32]), clock).unwrap();
+    let all = catalog.ops_after(&Frontier::default()).unwrap();
+    let report = fresh.merge(all).await.unwrap();
+    assert_eq!(
+        (report.held_back, report.forged, report.rewound),
+        (vec![], 0, 0)
+    );
+    snapshot(&fresh, ids)
+}
+
 #[derive(Default)]
 struct Ids {
     files: Vec<FileId>,
@@ -282,6 +297,7 @@ async fn run(steps: Vec<Step>) {
             }
             Step::Clock(d, ms) => devices[d].clock.0.store(ms, Ordering::SeqCst),
             Step::Send { from, to, seed } => {
+                let n = to as u8 + 1;
                 let (from, to) = (&devices[from], &devices[to]);
                 let batch = from
                     .catalog
@@ -291,6 +307,12 @@ async fn run(steps: Vec<Step>) {
                 for part in ops.chunks(ops.len().div_ceil(3).max(1)) {
                     let report = to.catalog.merge(OpBatch(part.to_vec())).await.unwrap();
                     assert_eq!(report.held_back, vec![]);
+                    // Taking back only the changes after an older one gives
+                    // what applying every change from the first does.
+                    assert_eq!(
+                        snapshot(&to.catalog, &ids),
+                        rebuilt(&to.catalog, n, &ids).await
+                    );
                 }
             }
         }
@@ -308,6 +330,12 @@ async fn run(steps: Vec<Step>) {
         if added == 0 {
             break;
         }
+    }
+    for (n, device) in (1..).zip(&devices) {
+        assert_eq!(
+            snapshot(&device.catalog, &ids),
+            rebuilt(&device.catalog, n, &ids).await
+        );
     }
     let first = snapshot(&devices[0].catalog, &ids);
     for other in &devices[1..] {
@@ -348,6 +376,66 @@ async fn the_newest_change_wins() {
     for d in &devices {
         assert_eq!(d.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 3);
     }
+}
+
+#[tokio::test]
+async fn a_catalog_from_before_changes_could_be_taken_back_merges_older_ones_right() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let open = |clock: Arc<ManualClock>| {
+        let key = DeviceKey::from_bytes(&[1; 32]);
+        Catalog::open(Db::File(path.clone()), LIBRARY, key, clock).unwrap()
+    };
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let mut a = Device {
+        catalog: open(clock.clone()),
+        clock,
+        key: DeviceKey::from_bytes(&[1; 32]),
+    };
+    let b = device(2);
+    let approve = |d: &Device| Fact::DeviceApproved {
+        device: d.key.device(),
+    };
+    a.catalog
+        .record(Origin::User, vec![approve(&a), approve(&b)])
+        .await
+        .unwrap();
+    b.catalog
+        .record(Origin::User, vec![approve(&a)])
+        .await
+        .unwrap();
+    send(&a, &b).await;
+    send(&b, &a).await;
+    let ids = Ids {
+        stores: vec![StoreId::new(), StoreId::new()],
+        ..Ids::default()
+    };
+    let vault = |store, d: &Device| Fact::StoreAdded {
+        store,
+        kind: StoreKind::Vault {
+            device: d.key.device(),
+            vault: [1; 16],
+        },
+    };
+    a.clock.0.store(5_000, Ordering::SeqCst);
+    let newer = vault(ids.stores[0], &a);
+    a.catalog.record(Origin::User, vec![newer]).await.unwrap();
+    // As an Agent from before the rewind log left it.
+    a.catalog = device(9).catalog;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE rewind; DROP TABLE rewound_to;")
+        .unwrap();
+    drop(db);
+    a.catalog = open(a.clock.clone());
+
+    b.clock.0.store(4_000, Ordering::SeqCst);
+    let older = vault(ids.stores[1], &b);
+    b.catalog.record(Origin::User, vec![older]).await.unwrap();
+    assert_eq!(send(&b, &a).await.rewound, 1);
+    assert_eq!(
+        snapshot(&a.catalog, &ids),
+        rebuilt(&a.catalog, 1, &ids).await
+    );
 }
 
 #[tokio::test]
@@ -584,7 +672,7 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
         .await
         .unwrap();
     send(&old, &new).await;
-    // A change older than the new Device's own makes it apply the whole log again.
+    // A change older than the new Device's own makes it take back the whole log.
     send(&new, &old).await;
     assert_eq!(
         snapshot(&old.catalog, &ids),

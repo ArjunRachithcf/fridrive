@@ -4,9 +4,9 @@
 //!
 //! The Catalog's tables are what the log gives when its ops are applied in
 //! clock order, so the newest change wins per field. Ops arriving older
-//! than the newest one applied make the Catalog apply the whole log again
-//! (`replay`), so every Device that holds the same ops holds the same
-//! records, whatever order they came in.
+//! than the newest one applied make the Catalog take back the ops after
+//! them and apply those again (`rewind`), so every Device that holds the
+//! same ops holds the same records, whatever order they came in.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -82,10 +82,27 @@ pub struct SignedOp {
     sig: [u8; 64],
 }
 
+/// Where an op stands in the order ops are applied, as the ops table
+/// holds it: clock time, clock count, Device, number.
+pub(crate) type Position = (i64, u32, [u8; 32], i64);
+
+fn position(hlc: Hlc, device: DeviceId, seq: u64) -> Result<Position> {
+    Ok((
+        to_i64(hlc.ms, "clock time")?,
+        hlc.count,
+        device.0,
+        to_i64(seq, "op number")?,
+    ))
+}
+
 impl SignedOp {
     /// The order every Catalog applies ops in.
     fn key(&self) -> (Hlc, DeviceId, u64) {
         (self.hlc, self.device, self.seq)
+    }
+
+    pub(crate) fn position(&self) -> Result<Position> {
+        position(self.hlc, self.device, self.seq)
     }
 
     pub(crate) fn device(&self) -> DeviceId {
@@ -252,6 +269,10 @@ pub struct MergeReport {
     /// How many ops were new here. Duplicates are left out, and so are ops
     /// that follow one not received yet: they come again in a later batch.
     pub added: usize,
+    /// How many ops held already were taken back and applied again, because
+    /// ops older than them came in: a few when Devices write at once, all
+    /// of them only when an op older than every other arrives.
+    pub rewound: usize,
     /// Devices whose ops in the batch were not taken in, from the first
     /// one that could not be. The rest of the batch was.
     pub held_back: Vec<HeldBack>,
@@ -342,6 +363,10 @@ fn newest(db: &Connection) -> Result<Option<SignedOp>> {
         .optional()?)
 }
 
+pub(crate) fn newest_position(db: &Connection) -> Result<Option<Position>> {
+    newest(db)?.map(|op| op.position()).transpose()
+}
+
 /// How many ops of `device` the log holds; they are numbered 1 to this.
 fn held(db: &Connection, device: DeviceId) -> Result<u64> {
     let n: Option<i64> = db.query_row(
@@ -422,6 +447,17 @@ pub(crate) fn ops_after_within(
 pub(crate) fn all(db: &Connection) -> Result<Vec<SignedOp>> {
     let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM ops {ORDER}"))?;
     Ok(stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The ops at or after `from`, in the order they are applied.
+pub(crate) fn from(db: &Connection, from: Position) -> Result<Vec<SignedOp>> {
+    let (ms, count, device, seq) = from;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM ops WHERE (ms, count, device, seq) >= (?1, ?2, ?3, ?4) {ORDER}"
+    ))?;
+    Ok(stmt
+        .query_map(params![ms, count, device, seq], row)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Whether the log holds no op yet.
@@ -559,6 +595,11 @@ impl<'k> Writer<'k> {
             seq,
             prev: stored_sig(db, key.device(), seq)?.unwrap_or([0; 64]),
         })
+    }
+
+    /// Where `append` with a wall clock reading `now` puts its op.
+    pub(crate) fn next(&self, now: u64) -> Result<Position> {
+        position(Hlc::after(self.last, now), self.key.device(), self.seq + 1)
     }
 
     /// Logs `body`, which happened at `at_ms` by a wall clock now reading
