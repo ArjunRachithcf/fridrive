@@ -890,8 +890,8 @@ impl Serving {
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
-        // Let go before answering: the asker syncs one at a time, so its
-        // next sync, once it has the answer, is never refused as a second.
+        // Let go before answering: the asker's next sync, once it has the
+        // answer, then never closes this one as one it gave up.
         drop(syncing);
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
