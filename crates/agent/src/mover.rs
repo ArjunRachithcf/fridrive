@@ -501,12 +501,15 @@ impl Mover {
             .find(|s| s.store == id)
             .ok_or("the Catalog has no such Store")?;
         match record.kind {
-            StoreKind::LocalDisk { path, .. } => {
-                Ok(LocalDisk::open(path, &format!("{} {id}", self.library)))
-            }
+            StoreKind::LocalDisk { path, .. } => Ok(local_disk(&self.library, id, path)),
             StoreKind::Vault { .. } => Err("a Vault is only filled by its own Device".into()),
         }
     }
+}
+
+/// The local-disk Store `id` of `library`, in the folder `path`.
+pub(crate) fn local_disk(library: &str, id: StoreId, path: std::path::PathBuf) -> LocalDisk {
+    LocalDisk::open(path, &format!("{library} {id}"))
 }
 
 /// What the Vault needs to find the packs of `version`, one of `versions`.
@@ -524,7 +527,7 @@ fn vault_version(
 /// The next multiple of `every` since the Unix epoch: when the pack being
 /// filled closes. Now, when `every` is zero. Never more than `every` away,
 /// whatever the wall clock says.
-fn next_close(every: Duration) -> Instant {
+pub(crate) fn next_close(every: Duration) -> Instant {
     let every_ms = every.as_millis();
     if every_ms == 0 {
         return Instant::now();

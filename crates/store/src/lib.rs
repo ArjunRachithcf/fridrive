@@ -9,6 +9,14 @@
 //!
 //! [`LocalDisk`] keeps packs in a folder, such as one on an external drive.
 //! [`Fake`] keeps them in memory, for tests.
+//!
+//! Besides the Copies of Versions, every Store a Device reaches holds the
+//! Catalog's Copies ([`put_catalog`], [`catalog_copies`]), so the Recovery
+//! phrase and one Store are enough to rebuild the Library.
+
+mod catalog;
+
+pub use catalog::{CatalogCopy, Found, catalog_copies, put_catalog};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -18,7 +26,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-pub use fridrive_vault::{PACK_LIMIT, Pack};
+pub use fridrive_vault::{PACK_LIMIT, Pack, PackMap};
 
 /// A place that holds encrypted packs.
 pub trait Store: Send + Sync {

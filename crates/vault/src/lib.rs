@@ -8,6 +8,10 @@
 //! back. `packs` and `pack` give out a Version's closed packs, the only
 //! thing a Store ever holds; `close` closes the pack being filled.
 //!
+//! A Device that never held this Vault reads its packs from a Store with
+//! `read_packed`, given the Vault's `map` of which pack holds each chunk.
+//! That map, and the Catalog, go into Stores as packs made by `Pack::seal`.
+//!
 //! ```text
 //! <dir>/lock                held while a Vault is open on this directory
 //! <dir>/index.sqlite        which pack, offset and length holds each chunk,
@@ -33,7 +37,7 @@
 //!
 //! Nothing in the Vault directory is plaintext File content.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
@@ -64,6 +68,7 @@ const ID_CONTEXT: &str = "fridrive vault 2026 chunk id";
 const SEAL_CONTEXT: &str = "fridrive vault 2026 chunk encryption";
 const LIST_CONTEXT: &str = "fridrive vault 2026 chunk list";
 const CUT_CONTEXT: &str = "fridrive vault 2026 chunk boundaries";
+const SEALED_CONTEXT: &str = "fridrive vault 2026 sealed pack";
 
 /// A File's content key, wrapped by the Library root key. Every Version of
 /// a File is written with the same `FileKey`, so their unchanged chunks are
@@ -123,6 +128,192 @@ impl std::fmt::Debug for Pack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Pack({}, {} bytes)", self.name, self.bytes.len())
     }
+}
+
+/// The most [`Pack::seal`] takes, in bytes: what fits in a pack once
+/// encrypted.
+pub const SEALED_LIMIT: u64 = PACK_LIMIT - (NONCE_LEN + TAG_LEN) as u64;
+
+impl Pack {
+    /// A pack of `bytes` that are not a Version's chunks, such as a Catalog
+    /// Copy, to be kept under `name`: encrypted under a subkey of the
+    /// Library root key and bound to `name`, so it opens only with that key
+    /// and only under that name. At most [`SEALED_LIMIT`] bytes.
+    pub fn seal(library_key: &[u8; 32], name: String, bytes: &[u8]) -> Result<Pack> {
+        if bytes.len() as u64 > SEALED_LIMIT {
+            return Err(Error(format!(
+                "{} bytes do not fit in one pack",
+                bytes.len()
+            )));
+        }
+        let bytes = seal(&sealed_cipher(library_key), bytes, name.as_bytes())?;
+        Ok(Pack { name, bytes })
+    }
+
+    /// What [`Pack::seal`] put in the pack kept under `name`, from the bytes
+    /// a Store returned. Fails when they were not sealed under `name` with
+    /// this Library key, or were changed since.
+    pub fn unseal(library_key: &[u8; 32], name: &str, held: &[u8]) -> Result<Vec<u8>> {
+        unseal(&sealed_cipher(library_key), held, name.as_bytes()).ok_or_else(|| {
+            Error(format!(
+                "pack {name} does not open with this Library key, or was changed"
+            ))
+        })
+    }
+}
+
+fn sealed_cipher(library_key: &[u8; 32]) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new(&Key::from(blake3::derive_key(SEALED_CONTEXT, library_key)))
+}
+
+/// Where each chunk of one Vault's closed packs is: which pack, at what
+/// offset and of what length. It is what a Device that never held that
+/// Vault needs to read a Version from the packs in a Store, so it is kept,
+/// encrypted, with the Catalog's Copies. Chunk ids are keyed hashes, so the
+/// map says nothing about the contents, but it shows how large Versions
+/// are: it is only ever kept sealed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackMap {
+    vault: [u8; 16],
+    chunks: Vec<Mapped>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mapped {
+    id: [u8; 32],
+    pack: u32,
+    offset: u32,
+    len: u32,
+}
+
+const MAPPED_LEN: usize = 32 + 4 + 4 + 4;
+
+impl PackMap {
+    /// The id of the Vault whose packs it maps, as in their names.
+    pub fn vault(&self) -> [u8; 16] {
+        self.vault
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Vec::with_capacity(16 + 8 + self.chunks.len() * MAPPED_LEN);
+        w.extend_from_slice(&self.vault);
+        w.extend_from_slice(&(self.chunks.len() as u64).to_le_bytes());
+        for c in &self.chunks {
+            w.extend_from_slice(&c.id);
+            w.extend_from_slice(&c.pack.to_le_bytes());
+            w.extend_from_slice(&c.offset.to_le_bytes());
+            w.extend_from_slice(&c.len.to_le_bytes());
+        }
+        w
+    }
+
+    /// Reads a map made by `to_bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<PackMap> {
+        let bad = || Error("not a pack map".into());
+        let (vault, rest) = bytes.split_first_chunk::<16>().ok_or_else(bad)?;
+        let (n, rest) = rest.split_first_chunk::<8>().ok_or_else(bad)?;
+        let n = usize::try_from(u64::from_le_bytes(*n)).map_err(|_| bad())?;
+        if n.checked_mul(MAPPED_LEN) != Some(rest.len()) {
+            return Err(bad());
+        }
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("4"));
+        let chunks = rest
+            .as_chunks::<MAPPED_LEN>()
+            .0
+            .iter()
+            .map(|b| Mapped {
+                id: b[..32].try_into().expect("32 bytes"),
+                pack: u32_at(b, 32),
+                offset: u32_at(b, 36),
+                len: u32_at(b, 40),
+            })
+            .collect();
+        Ok(PackMap {
+            vault: *vault,
+            chunks,
+        })
+    }
+}
+
+/// Writes the contents of `version` to `out`, read from packs a Store
+/// holds rather than from a Vault: `maps` say which pack holds each chunk,
+/// and `pack` fetches a pack by name (`Ok(None)` when the Store has no
+/// such pack). Only the Library key is needed, so a Device that never held
+/// the Vault the packs came from reads them. Everything a Store returns is
+/// checked: a chunk that does not decrypt to its id is refused.
+pub fn read_packed(
+    library_key: &[u8; 32],
+    version: &Version,
+    maps: &[PackMap],
+    mut pack: impl FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>,
+    mut out: impl Write,
+) -> Result<()> {
+    let wrap = XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key)));
+    let keys = file_keys(&wrap, &version.key)?;
+    if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+        return Err(Error("this Version has been altered".into()));
+    }
+    let wanted: HashSet<&[u8; 32]> = version.chunks.iter().collect();
+    let mut places: HashMap<[u8; 32], Vec<(String, &Mapped)>> = HashMap::new();
+    for map in maps {
+        for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
+            places
+                .entry(c.id)
+                .or_default()
+                .push((pack_name(&map.vault, c.pack), c));
+        }
+    }
+    // Chunks of a Version mostly follow one another in a pack, now and
+    // then from an older pack holding the chunks it shares with an earlier
+    // Version, so the last two packs fetched are kept, newest last.
+    let mut fetched: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut len = 0u64;
+    for id in &version.chunks {
+        let mut data = None;
+        let mut failed = None;
+        for (name, c) in places.get(id).into_iter().flatten() {
+            let at = match fetched.iter().position(|(held, _)| held == name) {
+                Some(at) => at,
+                None => match pack(name) {
+                    Ok(Some(bytes)) => {
+                        if fetched.len() == 2 {
+                            fetched.remove(0);
+                        }
+                        fetched.push((name.clone(), bytes));
+                        fetched.len() - 1
+                    }
+                    Ok(None) => continue,
+                    // Another place may still give the chunk.
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
+                },
+            };
+            let (start, end) = (c.offset as usize, c.offset as usize + c.len as usize);
+            let found = fetched[at]
+                .1
+                .get(start..end)
+                .and_then(|blob| unseal(&keys.seal, blob, id))
+                .filter(|data| blake3::keyed_hash(&keys.id, data) == *id);
+            if found.is_some() {
+                data = found;
+                break;
+            }
+        }
+        let data = data.ok_or_else(|| match failed {
+            Some(e) => Error(format!("a chunk of this Version cannot be fetched: {e}")),
+            None => Error("a chunk of this Version is in no pack the Store holds".into()),
+        })?;
+        len += data.len() as u64;
+        out.write_all(&data)?;
+    }
+    if len != version.len {
+        return Err(Error(
+            "this Version is not the length it was written".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -492,8 +683,31 @@ impl Vault {
     /// The name pack `n` is kept under in every Store (see [`Pack::name`]),
     /// to check a Store still holds it without reading it.
     pub fn pack_name(&self, n: u32) -> String {
-        let id: String = self.id.iter().map(|b| format!("{b:02x}")).collect();
-        format!("{id}-{n:08}")
+        pack_name(&self.id, n)
+    }
+
+    /// Where every chunk of this Vault's closed packs is: the map a Device
+    /// with none of this Vault needs to read its packs from a Store. A pack
+    /// still being filled is left out, as no Store holds it yet.
+    pub fn map(&self) -> Result<PackMap> {
+        let open = self.filling().map_or(0, i64::from);
+        let mut stmt = self.index.prepare(
+            "SELECT id, pack, offset, len FROM chunks WHERE pack != ?1 ORDER BY pack, offset",
+        )?;
+        let chunks = stmt
+            .query_map([open], |r| {
+                Ok(Mapped {
+                    id: r.get(0)?,
+                    pack: r.get(1)?,
+                    offset: r.get(2)?,
+                    len: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(PackMap {
+            vault: self.id,
+            chunks,
+        })
     }
 
     /// Cuts `content` into chunks and appends the new ones to packs, without
@@ -577,16 +791,7 @@ impl Vault {
     }
 
     fn file_keys(&self, key: &FileKey) -> Result<FileKeys> {
-        let file_key: [u8; 32] = unseal(&self.wrap, &key.0, WRAP_CONTEXT.as_bytes())
-            .and_then(|k| k.try_into().ok())
-            .ok_or_else(|| Error("this File's key does not open with the Library key".into()))?;
-        let cut = blake3::derive_key(CUT_CONTEXT, &file_key);
-        Ok(FileKeys {
-            id: blake3::derive_key(ID_CONTEXT, &file_key),
-            seal: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(SEAL_CONTEXT, &file_key))),
-            list: blake3::derive_key(LIST_CONTEXT, &file_key),
-            cut: u64::from_le_bytes(cut[..8].try_into().expect("8 bytes")),
-        })
+        file_keys(&self.wrap, key)
     }
 
     /// The stored length of the chunk `id`, if the Vault holds it.
@@ -771,6 +976,26 @@ impl<'a> Packer<'a> {
             added: self.added,
         })
     }
+}
+
+/// The subkeys of the File key wrapped in `key`.
+fn file_keys(wrap: &XChaCha20Poly1305, key: &FileKey) -> Result<FileKeys> {
+    let file_key: [u8; 32] = unseal(wrap, &key.0, WRAP_CONTEXT.as_bytes())
+        .and_then(|k| k.try_into().ok())
+        .ok_or_else(|| Error("this File's key does not open with the Library key".into()))?;
+    let cut = blake3::derive_key(CUT_CONTEXT, &file_key);
+    Ok(FileKeys {
+        id: blake3::derive_key(ID_CONTEXT, &file_key),
+        seal: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(SEAL_CONTEXT, &file_key))),
+        list: blake3::derive_key(LIST_CONTEXT, &file_key),
+        cut: u64::from_le_bytes(cut[..8].try_into().expect("8 bytes")),
+    })
+}
+
+/// The name pack `n` of the Vault `vault` is kept under.
+fn pack_name(vault: &[u8; 16], n: u32) -> String {
+    let id: String = vault.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{id}-{n:08}")
 }
 
 /// A keyed hash over a Version's length and chunk ids, in order.

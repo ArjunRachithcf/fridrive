@@ -34,7 +34,7 @@ use fridrive_vault::Vault;
 
 use crate::folders::Folders;
 use crate::link::Links;
-use crate::mover;
+use crate::{catalog_copies, mover};
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -101,6 +101,13 @@ impl Library {
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
         mover::start(catalog.clone(), vault.clone(), device, id.clone());
+        catalog_copies::start(
+            catalog.clone(),
+            vault.clone(),
+            device,
+            id.clone(),
+            library_key,
+        );
         Ok(Some(Library {
             catalog,
             folders,
