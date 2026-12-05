@@ -367,6 +367,44 @@ async fn waking_from_sleep_tries_a_store_again_at_once() {
 }
 
 #[tokio::test]
+async fn waking_from_sleep_clears_a_disk_found_unplugged_while_nothing_was_written() {
+    let d = dirs();
+    let clock = d.home.with_file_name("clock");
+    // The Stores are asked whether they are usable only as the Agent
+    // starts and when it wakes, and nothing else checks or tries them.
+    let env = [
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_RETRY_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", AN_HOUR),
+        ("FRIDRIVE_CATALOG_WAIT_MS", AN_HOUR),
+        ("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap()),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    drop(client);
+    drop(agent);
+
+    // Unplugged while the Agent was stopped: found as it starts.
+    let away = unplug(&d);
+    let agent = start_with(&d.home, 60_000, &env).await;
+    shown_unplugged(&agent, &d).await;
+
+    // Plugged in again during the night: nothing asks before waking.
+    plug(&d, &away);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(store_in(&agent.status().await, &d.disk).failing.is_some());
+
+    // Waking, it is asked and checked at once, which clears it.
+    sleep_a_night(&clock);
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn waking_from_sleep_syncs_at_once() {
     let (a, b) = (dirs(), dirs());
     let clock = a.home.with_file_name("clock");

@@ -25,8 +25,8 @@
 //! for the next put or check: every `REACH` the Mover asks each Store
 //! whether it could take a pack (`LocalDisk::usable`), which reads its
 //! marker and what the system knows of its disk, and writes nothing. It is
-//! asked too before the first check after the Mover starts, and when a
-//! put to a Store that is there fails. A Store found unusable is left out
+//! asked too before the first check after the Mover starts or the Device
+//! wakes, and when a put to a Store that is there fails. A Store found unusable is left out
 //! until it is usable, and shown failing as if a put had failed, saying
 //! the same whatever found it; only that question clears it, so a check
 //! that still reads a disk that takes no writes, as after a restart, never
@@ -252,9 +252,11 @@ pub fn start(
                     _ = stop.changed() => return,
                     () = wait => break,
                     () = woken => {
-                        // Checked and tried again now: a disk may have been
-                        // plugged in, or a network come back, while asleep.
+                        // Asked, checked and tried again now: a disk may
+                        // have been plugged in, or a network come back,
+                        // while asleep.
                         mover.unreachable.clear();
+                        mover.reached_at = None;
                         mover.checked = None;
                         break;
                     }

@@ -202,19 +202,19 @@ impl LocalDisk {
     /// Fails unless the Store can take a pack now: its folder holds this
     /// Store's marker, the folder takes writes (the disk is not mounted
     /// read-only, as after a cable fault, and this user may write there),
-    /// and the disk has room for a whole pack. Reads only the marker and
-    /// what the system knows of the folder and its disk, and writes
-    /// nothing, so it is cheap enough to ask often, such as to find an
-    /// unplugged or full disk while nothing is written to it, and leaves a
-    /// disk that sleeps asleep.
+    /// and the disk is not full: it has a block and a file left, so it
+    /// takes at least the smallest pack. Reads only the marker and what the
+    /// system knows of the folder and its disk, and writes nothing, so it
+    /// is cheap enough to ask often, such as to find an unplugged or full
+    /// disk while nothing is written to it, and leaves a disk that sleeps
+    /// asleep.
     ///
-    /// A disk with less room than `PACK_LIMIT` is full, though a small
-    /// pack would still fit: a Store is for packs, and a disk that close to
-    /// full takes the next large one only after something else is removed,
-    /// so it is better left out and said, once, than tried and failed at
-    /// every put. What the system does not say of a folder is not seen: a
-    /// user's quota, a disk out of inodes, or a network share's own limits
-    /// pass here and are found when a put fails, as before.
+    /// Only a disk that takes no pack at all is full: one with room for a
+    /// small pack but not a large one is usable, so the Copies that fit are
+    /// still put there, and a put too large for it fails as any put does.
+    /// What the system does not say of a folder is not seen either: a
+    /// user's quota or a network share's own limits pass here and are found
+    /// when a put fails.
     pub fn usable(&self) -> Result<()> {
         let folder = self.folder()?;
         rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).map_err(|e| {
@@ -225,14 +225,13 @@ impl LocalDisk {
             ))
         })?;
         let disk = rustix::fs::statvfs(folder).map_err(|e| self.io(e.into()))?;
-        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
-        // Said the same however little is free, so a Store that stays
-        // full is said once.
-        if free < PACK_LIMIT {
+        // A disk that counts no files, such as some network shares, says
+        // nothing of how many are left.
+        let out_of_files = disk.f_files > 0 && disk.f_favail == 0;
+        if disk.f_bavail == 0 || out_of_files {
             return Err(Error::Failed(format!(
-                "the Store {} is full: its disk has no room for a pack of {} MB",
-                self.root.display(),
-                PACK_LIMIT / 1_000_000
+                "the Store {} is full: its disk has no room left",
+                self.root.display()
             )));
         }
         Ok(())
