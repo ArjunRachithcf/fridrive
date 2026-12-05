@@ -512,10 +512,13 @@ async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
 async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing() {
     use std::os::unix::fs::PermissionsExt;
     let d = dirs();
+    // The Stores are not asked whether they are usable during the test
+    // (see `a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes`):
+    // only the Catalog Copy's failed put could show the disk failing.
     let env = [
         ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
         ("FRIDRIVE_CHECK_MS", AN_HOUR),
-        ("FRIDRIVE_REACH_MS", "100"),
+        ("FRIDRIVE_REACH_MS", AN_HOUR),
     ];
     let agent = start_with(&d.home, 60_000, &env).await;
     let mut client = agent.client().await;
@@ -547,4 +550,54 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
     assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
     let writable = std::fs::Permissions::from_mode(0o755);
     std::fs::set_permissions(&d.disk, writable).unwrap();
+}
+
+#[tokio::test]
+async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dirs();
+    // The Stores are checked every 100 ms, as `start` has it: a check
+    // reads the disk, which must not show it fine for a while.
+    let env = [
+        ("FRIDRIVE_CATALOG_WAIT_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", "100"),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
+
+    // As a disk ext4 remounted read-only: there, its marker reads, but it
+    // takes nothing, and nothing is written to it meanwhile.
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&d.disk, read_only).unwrap();
+    let writable = std::fs::Permissions::from_mode(0o755);
+    if std::fs::write(d.disk.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&d.disk, writable).unwrap();
+        eprintln!("skipped: this user can write to a read-only folder");
+        return;
+    }
+    wait_until("the disk is shown failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_some()
+    })
+    .await;
+    let failing = store_in(&agent.status().await, &d.disk).failing.unwrap();
+    assert!(failing.why.contains("takes no writes"), "{}", failing.why);
+
+    // Many checks later it is still failing, since the same moment.
+    let ends = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ends {
+        let now = store_in(&agent.status().await, &d.disk).failing;
+        assert_eq!(now.as_ref(), Some(&failing), "it never flips");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // It takes writes again: nobody says so, and it is cleared.
+    std::fs::set_permissions(&d.disk, writable).unwrap();
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
 }

@@ -194,11 +194,40 @@ impl LocalDisk {
     }
 
     /// Fails unless the Store is there to be used now: its folder holds
-    /// this Store's marker. Reads only the marker, so it is cheap enough to
-    /// ask often, such as to find an unplugged disk while nothing is
-    /// written to it.
+    /// this Store's marker. Reads only the marker.
     pub fn reach(&self) -> Result<()> {
         self.folder().map(|_| ())
+    }
+
+    /// Fails unless the Store can take a pack now: its folder holds this
+    /// Store's marker, the folder takes writes (the disk is not mounted
+    /// read-only, as after a cable fault, and this user may write there),
+    /// and the disk has room for a whole pack. Reads only the marker and
+    /// what the system knows of the folder and its disk, and writes
+    /// nothing, so it is cheap enough to ask often, such as to find an
+    /// unplugged or full disk while nothing is written to it, and leaves a
+    /// disk that sleeps asleep.
+    pub fn usable(&self) -> Result<()> {
+        let folder = self.folder()?;
+        rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).map_err(|e| {
+            Error::Failed(format!(
+                "the Store {} takes no writes: {}",
+                self.root.display(),
+                std::io::Error::from(e)
+            ))
+        })?;
+        let disk = rustix::fs::statvfs(folder).map_err(|e| self.io(e.into()))?;
+        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+        // Said the same however little is free, so a Store that stays
+        // full is said once.
+        if free < PACK_LIMIT {
+            return Err(Error::Failed(format!(
+                "the Store {} is full: its disk has no room for a pack of {} MB",
+                self.root.display(),
+                PACK_LIMIT / 1_000_000
+            )));
+        }
+        Ok(())
     }
 
     /// The Store id in the marker of the folder `root`, if it has one.
