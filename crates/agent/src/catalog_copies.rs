@@ -9,7 +9,9 @@
 //! the Unix epoch after a change, as the Mover closes packs: one Copy then
 //! covers many saves, and when it is put says nothing about when a File
 //! was saved. A Store that cannot be reached, such as a disk not
-//! connected, is tried again after `RETRY`.
+//! connected, is tried again after `RETRY`, and is shown failing in
+//! `fri status` (see `health`) at once, as when a put of a Version's pack
+//! fails; a Copy put there clears it, as any put that reaches it does.
 //!
 //! The Copy is made and put whole each time: the whole change log and the
 //! whole map are read (each lock taken only for its read, never during the
@@ -30,12 +32,14 @@ use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, StoreKind, Stores};
 use fridrive_store::{CatalogCopy, put_catalog};
 use fridrive_vault::Vault;
 
+use crate::health::Health;
 use crate::mover::{local_disk, ms_from_env, next_close};
 
 /// The schedule Catalog Copies are put on.
 /// `FRIDRIVE_CATALOG_WAIT_MS` overrides it; 0 puts them at once.
 const CATALOG_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long until a Store that failed is tried again.
+/// `FRIDRIVE_RETRY_MS` overrides it, as it does the Mover's.
 const RETRY: Duration = Duration::from_secs(60);
 
 /// Puts the Catalog's Copies in this Device's Stores until the Agent stops.
@@ -45,15 +49,18 @@ pub fn start(
     device: DeviceId,
     library: String,
     library_key: [u8; 32],
+    health: Arc<Health>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let wait = ms_from_env("FRIDRIVE_CATALOG_WAIT_MS", CATALOG_WAIT);
+    let retry_after = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
     let mut keeper = Keeper {
         catalog: catalog.clone(),
         vault,
         device,
         library,
         library_key,
+        health,
         written: HashMap::new(),
         failed: HashMap::new(),
     };
@@ -90,7 +97,7 @@ pub fn start(
             };
             let wait = async {
                 if retry {
-                    tokio::time::sleep(RETRY).await
+                    tokio::time::sleep(retry_after).await
                 } else {
                     std::future::pending().await
                 }
@@ -111,6 +118,8 @@ struct Keeper {
     device: DeviceId,
     library: String,
     library_key: [u8; 32],
+    /// Where `fri status` learns how each Store does.
+    health: Arc<Health>,
     /// What each Store was last given, by hash.
     written: HashMap<StoreId, blake3::Hash>,
     /// Why each Store failed last, so each failure is logged once.
@@ -155,9 +164,17 @@ impl Keeper {
                 Ok(()) => {
                     self.written.insert(record.store, hash);
                     self.failed.remove(&record.store);
+                    if self.health.store_reached(record.store) {
+                        eprintln!("fridrive-agent: Store {} can be used again", record.store);
+                    }
                 }
                 Err(e) => {
                     let why = e.to_string();
+                    // A different pack under a Copy's name leaves the
+                    // Store usable, as it does for a Version's pack.
+                    if let fridrive_store::Error::Failed(_) = e {
+                        self.health.store_failed(record.store, &why);
+                    }
                     if self.failed.get(&record.store) != Some(&why) {
                         eprintln!(
                             "fridrive-agent: cannot put the Catalog in Store {}: {why}",

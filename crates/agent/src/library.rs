@@ -158,6 +158,7 @@ impl Library {
             device,
             id.clone(),
             library_key,
+            health.clone(),
             stop.subscribe(),
         );
         Ok(Some(Library {

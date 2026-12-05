@@ -399,3 +399,108 @@ async fn waking_from_sleep_syncs_at_once() {
     })
     .await;
 }
+
+/// Moves the disk in `d` away, its mountpoint left as an empty folder, as
+/// unplugging it does; returns where it went.
+fn unplug(d: &Dirs) -> PathBuf {
+    let away = d.disk.with_file_name("away");
+    std::fs::rename(&d.disk, &away).unwrap();
+    std::fs::create_dir(&d.disk).unwrap();
+    away
+}
+
+fn plug(d: &Dirs, away: &Path) {
+    std::fs::remove_dir(&d.disk).unwrap();
+    std::fs::rename(away, &d.disk).unwrap();
+}
+
+/// Waits until the disk in `d` is shown failing for being unplugged, in
+/// `status` and in `health.json` beside it.
+async fn shown_unplugged(agent: &RunningAgent, d: &Dirs) {
+    wait_until("the disk is shown failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_some()
+    })
+    .await;
+    let why = store_in(&agent.status().await, &d.disk)
+        .failing
+        .unwrap()
+        .why;
+    assert!(why.contains("is its disk connected"), "{why}");
+    wait_until("health.json says so", async || {
+        let kept = std::fs::read_to_string(d.home.join("health.json")).unwrap_or_default();
+        kept.contains("is its disk connected")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
+    let d = dirs();
+    // The Stores are neither checked nor their markers read during the
+    // test, and the Rule needs no Copy on the disk: only the Catalog's
+    // Copies are put there.
+    let env = [
+        ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", AN_HOUR),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    client
+        .set_rule(fridrive_protocol::Rule { min_copies: 1 })
+        .await
+        .unwrap();
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    wait_until("the Catalog has a Copy on the disk", async || {
+        std::fs::read_dir(&d.disk).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("catalog-")
+        })
+    })
+    .await;
+
+    // Unplugged, and a File saved: only the Catalog's Copy is put there.
+    let away = unplug(&d);
+    std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
+    shown_unplugged(&agent, &d).await;
+
+    // Plugged in again: the next Copy put there clears it.
+    plug(&d, &away);
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
+    let d = dirs();
+    // No check, and no put tried again, during the test; only the
+    // markers are read.
+    let env = [
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_RETRY_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", "100"),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
+
+    let away = unplug(&d);
+    shown_unplugged(&agent, &d).await;
+
+    // Plugged in again, nobody says so: it is checked, which clears it.
+    plug(&d, &away);
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
+}

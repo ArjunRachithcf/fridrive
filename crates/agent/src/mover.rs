@@ -19,6 +19,12 @@
 //! when it is back. Its Copies keep counting meanwhile, and what it missed
 //! is put in once it is back, without anyone asking. When the Device wakes
 //! from sleep (see `wake`), every Store is checked and tried again at once.
+//!
+//! A disk unplugged while nothing is written to it is found without
+//! waiting for the next put or check: every `REACH` the Mover reads each
+//! Store's marker (`LocalDisk::reach`), and nothing else. A Store found
+//! gone that way is left out and shown failing as if a put had failed;
+//! once its marker reads again it is checked at once, which clears it.
 //! A Store that holds a different pack under a name a Version needs is left
 //! out for that Version alone, for `RETRY`, so it goes to the next Store.
 //!
@@ -111,6 +117,10 @@ const BATCH: Duration = Duration::from_secs(10);
 /// How often the Stores are checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
+/// How often each Store's marker is read, to find a disk unplugged while
+/// nothing is written to it: well within a minute.
+/// `FRIDRIVE_REACH_MS` overrides it.
+const REACH: Duration = Duration::from_secs(30);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 
@@ -142,6 +152,7 @@ pub fn start(
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
     let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
+    let reach_every = ms_from_env("FRIDRIVE_REACH_MS", REACH);
     let turns_path = home.join(TURNS);
     let fresh = {
         let catalog = catalog.clone();
@@ -155,7 +166,10 @@ pub fn start(
             pack_wait,
             check_every,
             retry,
+            reach_every,
             checked: None,
+            reached_at: None,
+            gone: HashSet::new(),
             names_of: HashMap::new(),
             lens: HashMap::new(),
             turns: read_turns(&turns_path),
@@ -264,8 +278,13 @@ struct Mover {
     pack_wait: Duration,
     check_every: Duration,
     retry: Duration,
+    reach_every: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
+    /// When the Stores' markers were last read; `None` until the first time.
+    reached_at: Option<Instant>,
+    /// Stores whose marker could not be read, until it reads again.
+    gone: HashSet<StoreId>,
     /// The numbers and names of the packs each Version needs, as the Vault
     /// found them for a check. They never change: a Version's chunks stay in the packs
     /// they were written to, and a Vault made again comes with a new Mover.
@@ -321,6 +340,9 @@ impl Mover {
     /// Checks the Stores when due, then plans and carries out one batch of
     /// moves. Returns when to plan again, if before the next change.
     fn round(&mut self) -> Option<Duration> {
+        if due(self.reached_at, self.reach_every).is_zero() {
+            self.reach();
+        }
         if self.check_due().is_zero() {
             self.check();
         }
@@ -332,10 +354,16 @@ impl Mover {
                 Some(self.retry)
             }
         };
-        [again, self.back_in_reach(), Some(self.check_due())]
-            .into_iter()
-            .flatten()
-            .min()
+        let reach_due = due(self.reached_at, self.reach_every);
+        [
+            again,
+            self.back_in_reach(),
+            Some(self.check_due()),
+            Some(reach_due),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Carries out `moves`, for at most about `BATCH`, and records each
@@ -421,6 +449,7 @@ impl Mover {
     /// log say so if it had failed.
     fn reached(&mut self, store: StoreId) {
         self.unreachable.remove(&store);
+        self.gone.remove(&store);
         if self.health.store_reached(store) {
             eprintln!("fridrive-agent: Store {store} can be used again");
         }
@@ -517,9 +546,39 @@ impl Mover {
 
     /// How long until the Stores are due to be checked; zero when they are.
     fn check_due(&self) -> Duration {
-        self.checked.map_or(Duration::ZERO, |at| {
-            self.check_every.saturating_sub(at.elapsed())
-        })
+        due(self.checked, self.check_every)
+    }
+
+    /// Reads the marker of each Store this Device reaches: one that does
+    /// not read is failing; one that reads again after that is checked now.
+    fn reach(&mut self) {
+        self.reached_at = Some(Instant::now());
+        let stores = match self.catalog.read(Stores) {
+            Ok(stores) => stores,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot reach the Stores: {e}");
+                return;
+            }
+        };
+        for record in stores {
+            let StoreKind::LocalDisk { device, path } = record.kind else {
+                continue;
+            };
+            if device != self.device {
+                continue;
+            }
+            match local_disk(&self.library, record.store, path).reach() {
+                Ok(()) => {
+                    if self.gone.remove(&record.store) {
+                        self.checked = None;
+                    }
+                }
+                Err(e) => {
+                    self.gone.insert(record.store);
+                    self.store_failed(record.store, &e.to_string());
+                }
+            }
+        }
     }
 
     /// Records as lost every Copy in a Store this Device reaches that lacks
@@ -831,6 +890,12 @@ impl Mover {
             StoreKind::Vault { .. } => Err("a Vault is only filled by its own Device".into()),
         }
     }
+}
+
+/// How long until something done every `every`, last done `at`, is due
+/// again; zero when it is, or was never done.
+fn due(at: Option<Instant>, every: Duration) -> Duration {
+    at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()))
 }
 
 /// The local-disk Store `id` of `library`, in the folder `path`.
