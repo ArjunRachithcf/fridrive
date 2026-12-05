@@ -52,6 +52,8 @@ pub struct Library {
     pub vault_store: StoreId,
     /// Where downloads wait to be written into the Vault.
     pub downloads: PathBuf,
+    /// The Library root key, which opens the Copies in every Store.
+    pub library_key: [u8; 32],
     home: PathBuf,
 }
 
@@ -61,6 +63,12 @@ enum Founding {
     New,
     /// Handed over by the Device `by`, with its Catalog's changes.
     Joined { by: DeviceId, ops: OpBatch },
+    /// Rebuilt from the Recovery phrase and the Catalog Copies in `stores`,
+    /// each the local-disk Store in its folder, whose changes are `ops`.
+    Recovered {
+        ops: Vec<OpBatch>,
+        stores: Vec<(StoreId, PathBuf)>,
+    },
 }
 
 impl Library {
@@ -100,7 +108,13 @@ impl Library {
         .await?;
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
-        mover::start(catalog.clone(), vault.clone(), device, id.clone());
+        mover::start(
+            catalog.clone(),
+            vault.clone(),
+            device,
+            id.clone(),
+            library_key,
+        );
         catalog_copies::start(
             catalog.clone(),
             vault.clone(),
@@ -117,6 +131,7 @@ impl Library {
             vault,
             vault_store,
             downloads,
+            library_key,
             home: home.to_owned(),
         }))
     }
@@ -125,7 +140,9 @@ impl Library {
     /// afterwards, or none is: the Catalog is built aside and renamed into
     /// place only once it holds this Device.
     pub async fn create(home: &Path) -> Result<Library, String> {
-        Library::found(home, random_key()?, random_key()?, Founding::New).await
+        let (library, _) =
+            Library::found(home, random_key()?, random_key()?, Founding::New).await?;
+        Ok(library)
     }
 
     /// Takes in the Library the Device `by` handed over, as the Device whose
@@ -137,7 +154,31 @@ impl Library {
         by: DeviceId,
         ops: OpBatch,
     ) -> Result<Library, String> {
-        Library::found(home, library_key, device, Founding::Joined { by, ops }).await
+        let joined = Founding::Joined { by, ops };
+        let (library, _) = Library::found(home, library_key, device, joined).await?;
+        Ok(library)
+    }
+
+    /// Rebuilds the Library whose root key is `library_key` from `ops`, the
+    /// changes in the Catalog Copies found in `stores` (each a local-disk
+    /// Store of it, by id, and the folder it is in now), the same way
+    /// `create` makes one. Returns it, with what was left out in words.
+    ///
+    /// This Device starts with a new key of its own, so it never signs a
+    /// change under a number a lost Device already used. It trusts the
+    /// Devices that made the Library (`OpBatch::founders`), as the Device
+    /// that made it did, and through their approvals every Device they let
+    /// in: every Catalog Copy opens only with the Library key, which only
+    /// the Library's own Devices held. Each Store is now reached by this
+    /// Device, at its folder here.
+    pub async fn recover(
+        home: &Path,
+        library_key: [u8; 32],
+        ops: Vec<OpBatch>,
+        stores: Vec<(StoreId, PathBuf)>,
+    ) -> Result<(Library, Vec<String>), String> {
+        let recovered = Founding::Recovered { ops, stores };
+        Library::found(home, library_key, random_key()?, recovered).await
     }
 
     /// Whether a Library can be made in `home`: never over one whose
@@ -159,12 +200,14 @@ impl Library {
         Ok(())
     }
 
+    /// Makes the Library in `home`; returns it with what was left out of
+    /// it, in words.
     async fn found(
         home: &Path,
         library_key: [u8; 32],
         device: [u8; 32],
         founding: Founding,
-    ) -> Result<Library, String> {
+    ) -> Result<(Library, Vec<String>), String> {
         Library::can_found(home)?;
         let keys = keys_dir(home);
         std::fs::DirBuilder::new()
@@ -176,35 +219,59 @@ impl Library {
         std::fs::write(&founding_mark, b"")
             .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
+        let mut warnings = Vec::new();
         let built = async {
             let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
             write_key(&keys.join("library.key"), &library_key)?;
             write_key(&keys.join("device.key"), &device)?;
-            if let Founding::Joined { .. } = founding {
+            if let Founding::Joined { .. } | Founding::Recovered { .. } = founding {
                 // The Recovery phrase is the one the Library already has.
                 let path = keys.join(PHRASE_SHOWN);
                 std::fs::write(&path, b"")
                     .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             }
             let _ = std::fs::remove_file(&aside);
-            let catalog = open_catalog(aside.clone(), library_id(&library_key), &device)?;
+            let library = library_id(&library_key);
+            let catalog = open_catalog(aside.clone(), library, &device)?;
+            let this = DeviceKey::from_bytes(&device).device();
             let approved = match &founding {
-                Founding::New => DeviceKey::from_bytes(&device).device(),
-                Founding::Joined { by, .. } => *by,
+                Founding::New => vec![this],
+                Founding::Joined { by, .. } => vec![*by],
+                Founding::Recovered { ops, .. } => {
+                    let mut approved = vec![this];
+                    for founder in ops.iter().flat_map(|batch| batch.founders(library)) {
+                        if !approved.contains(&founder) {
+                            approved.push(founder);
+                        }
+                    }
+                    if approved.len() == 1 {
+                        return Err("the Catalog Copies do not show which Device made \
+                                    this Library, so none of its changes can be trusted"
+                            .into());
+                    }
+                    approved
+                }
             };
+            let approvals = approved
+                .into_iter()
+                .map(|device| Fact::DeviceApproved { device })
+                .collect();
             catalog
-                .record(
-                    Origin::User,
-                    vec![Fact::DeviceApproved { device: approved }],
-                )
+                .record(Origin::User, approvals)
                 .await
                 .map_err(|e| e.to_string())?;
-            if let Founding::Joined { ops, .. } = founding {
-                let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
-                if report.forged > 0 || !report.held_back.is_empty() {
-                    return Err(format!(
-                        "the Library handed over does not hold together ({report:?})"
-                    ));
+            match founding {
+                Founding::New => {}
+                Founding::Joined { ops, .. } => {
+                    let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
+                    if report.forged > 0 || !report.held_back.is_empty() {
+                        return Err(format!(
+                            "the Library handed over does not hold together ({report:?})"
+                        ));
+                    }
+                }
+                Founding::Recovered { ops, stores } => {
+                    warnings = take_in(&catalog, ops, this, stores).await?;
                 }
             }
             drop(catalog); // closes SQLite cleanly before the rename
@@ -220,9 +287,10 @@ impl Library {
         // From here the Library is made: a failure to open it leaves it for
         // the next start.
         let _ = std::fs::remove_file(&founding_mark);
-        Library::open(home)
+        let library = Library::open(home)
             .await?
-            .ok_or_else(|| "the new Library vanished".to_owned())
+            .ok_or_else(|| "the new Library vanished".to_owned())?;
+        Ok((library, warnings))
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -246,19 +314,79 @@ impl Library {
 
 const PHRASE_SHOWN: &str = "phrase-shown";
 
+/// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
+/// recovered on the Device `this`, which then reaches each of `stores` at
+/// its folder. Returns what was left out, in words.
+async fn take_in(
+    catalog: &Catalog,
+    ops: Vec<OpBatch>,
+    this: DeviceId,
+    stores: Vec<(StoreId, PathBuf)>,
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let mut warn = |why: String| {
+        if !warnings.contains(&why) {
+            warnings.push(why);
+        }
+    };
+    // As one batch, so a Device approved in one Copy has its changes in
+    // another taken in; a change held in several is taken once.
+    let all = OpBatch(ops.into_iter().flat_map(|batch| batch.0).collect());
+    let report = catalog.merge(all).await.map_err(|e| e.to_string())?;
+    if report.forged > 0 {
+        warn(format!(
+            "{} changes in the Catalog Copies were not signed by the Device they name",
+            report.forged
+        ));
+    }
+    for held in report.held_back {
+        warn(format!(
+            "the changes of Device {} from one on ({:?})",
+            held.device, held.reason
+        ));
+    }
+    let known = catalog.read(Stores).map_err(|e| e.to_string())?;
+    let mut reached = Vec::new();
+    for (store, path) in stores {
+        let local = known
+            .iter()
+            .any(|s| s.store == store && matches!(s.kind, StoreKind::LocalDisk { .. }));
+        if local {
+            reached.push(Fact::StoreReached {
+                store,
+                device: this,
+                path,
+            });
+        } else {
+            warn(format!(
+                "the recovered Catalog does not know the Store in {}, so its Copies \
+                 are not used",
+                path.display()
+            ));
+        }
+    }
+    catalog
+        .record(Origin::User, reached)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(warnings)
+}
+
 /// The Store that is `device`'s Vault, whose id is `vault`.
 ///
 /// When the Vault was made again (its folder lost), the Store's Copies are
-/// gone with the old one. When the Vault is not a Store yet, every Version
-/// already recorded was written into it (a Library made before the Vault
-/// was a Store), so each is recorded as a Copy there.
+/// gone with the old one. When no Vault is a Store yet, every Version
+/// already recorded was written into this one (a Library made before the
+/// Vault was a Store), so each is recorded as a Copy there. A Device that
+/// joined or recovered a Library finds other Devices' Vaults recorded, and
+/// its own new Vault holds none of their Versions.
 async fn vault_store(
     catalog: &Catalog,
     device: DeviceId,
     vault: [u8; 16],
 ) -> Result<StoreId, String> {
     let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
-    let known = stores.into_iter().find_map(|s| match s.kind {
+    let known = stores.iter().find_map(|s| match s.kind {
         StoreKind::Vault { device: of, vault } if of == device => Some((s.store, vault)),
         _ => None,
     });
@@ -271,14 +399,19 @@ async fn vault_store(
         }
         return Ok(store);
     }
+    let before_vaults = !stores
+        .iter()
+        .any(|s| matches!(s.kind, StoreKind::Vault { .. }));
     let kind = StoreKind::Vault { device, vault };
     let store = StoreId::new();
     let mut facts = vec![Fact::StoreAdded { store, kind }];
-    let versions = catalog.read(Placements).map_err(|e| e.to_string())?;
-    facts.extend(versions.into_iter().map(|p| Fact::CopyAdded {
-        version: p.version,
-        store,
-    }));
+    if before_vaults {
+        let versions = catalog.read(Placements).map_err(|e| e.to_string())?;
+        facts.extend(versions.into_iter().map(|p| Fact::CopyAdded {
+            version: p.version,
+            store,
+        }));
+    }
     catalog
         .record(Origin::User, facts)
         .await
@@ -322,7 +455,7 @@ fn keys_dir(home: &Path) -> PathBuf {
 }
 
 /// The Library's id, derived from its root key.
-fn library_id(library_key: &[u8; 32]) -> LibraryId {
+pub(crate) fn library_id(library_key: &[u8; 32]) -> LibraryId {
     let derived = blake3::derive_key("fridrive 2026 library id", library_key);
     LibraryId(derived[..16].try_into().expect("16 bytes"))
 }

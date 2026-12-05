@@ -1,0 +1,296 @@
+//! `recover` through real Agents: once every Device is lost, the Recovery
+//! phrase and the Stores give back every File, its Versions and their
+//! contents, on a new Device.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_catalog::{
+    Catalog, Db, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, SystemClock,
+};
+use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, socket_path};
+use fridrive_store::{LocalDisk, catalog_copies};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+/// Starts an Agent that closes packs and puts the Catalog's Copies at once.
+async fn start(home: &Path) -> RunningAgent {
+    start_with(home, "0").await
+}
+
+/// Starts an Agent that puts the Catalog's Copies on the schedule
+/// `catalog_wait_ms`.
+async fn start_with(home: &Path, catalog_wait_ms: &str) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", catalog_wait_ms)
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+fn rpc_error(err: ClientError) -> RpcError {
+    match err {
+        ClientError::Rpc(error) => error,
+        other => panic!("expected an RPC error, got {other}"),
+    }
+}
+
+/// How many Versions the Catalog Copies in `disk` hold with at least
+/// `copies` Copies each.
+async fn versions_in(disk: &Path, key: &[u8; 32], copies: usize) -> usize {
+    let Some(marker) = LocalDisk::id_in(disk).unwrap() else {
+        return 0;
+    };
+    let Ok(found) = catalog_copies(&LocalDisk::open(disk.to_owned(), &marker), key) else {
+        return 0;
+    };
+    let library = library_id(key);
+    let catalog = Catalog::open(
+        Db::Memory,
+        library,
+        DeviceKey::from_bytes(&[42; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    for copy in found.copies {
+        let ops = OpBatch::from_bytes(&copy.catalog).unwrap();
+        let founders = ops.founders(library);
+        let approvals = founders
+            .into_iter()
+            .map(|device| Fact::DeviceApproved { device })
+            .collect();
+        catalog.record(Origin::User, approvals).await.unwrap();
+        catalog.merge(ops).await.unwrap();
+    }
+    let placements = catalog.read(Placements).unwrap();
+    placements
+        .iter()
+        .filter(|p| p.stores.len() >= copies)
+        .count()
+}
+
+async fn until_both_hold(disks: [&Path; 2], key: &[u8; 32], versions: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for disk in disks {
+        while versions_in(disk, key, 3).await != versions {
+            assert!(
+                Instant::now() < deadline,
+                "{} never held {versions} Versions",
+                disk.display()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// The names of the Catalog Copy packs in `disk`, with their contents.
+fn catalog_packs(disk: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut packs = Vec::new();
+    for entry in std::fs::read_dir(disk).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("catalog-") {
+            packs.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    packs
+}
+
+fn names_in(folder: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect()
+}
+
+#[tokio::test]
+async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, watched, disk1, disk2, new_home, other_home, out] =
+        ["home", "watched", "disk1", "disk2", "new", "other", "out"].map(|name| real.join(name));
+    for dir in [&watched, &disk1, &disk2, &out] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let tax = watched.join("tax-return-2026.pdf");
+
+    // A Library with two Stores, each holding a Copy of every Version.
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk1, true).await.unwrap();
+    client.add_store(&disk2, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 3 }).await.unwrap();
+    std::fs::write(&tax, b"first draft").unwrap();
+    client.add(&watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    until_both_hold([&disk1, &disk2], &key, 1).await;
+    let older = catalog_packs(&disk2);
+    let filed = b"as filed, with the late receipts".repeat(1000);
+    std::fs::write(&tax, &filed).unwrap();
+    until_both_hold([&disk1, &disk2], &key, 2).await;
+    let history = client.versions(&tax).await.unwrap();
+    assert_eq!(history.versions.len(), 2);
+
+    // Every Device is lost, and one Store hides its newest Catalog Copy.
+    drop(client);
+    drop(agent);
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&watched).unwrap();
+    for (path, _) in catalog_packs(&disk2) {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in &older {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let stores_before = (names_in(&disk1), names_in(&disk2));
+
+    // A wrong phrase fails clearly and changes nothing.
+    let agent = start(&new_home).await;
+    let mut client = agent.client().await;
+    let mut mistyped = phrase.clone();
+    mistyped[23] = if phrase[23] == "zoo" { "zone" } else { "zoo" }.into();
+    let another: Vec<String> = bip39::Mnemonic::from_entropy(&[9; 32])
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    for wrong in [mistyped, another, phrase[..12].to_vec()] {
+        let error = rpc_error(
+            client
+                .recover(&wrong, std::slice::from_ref(&disk1))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(error.code, RpcError::RECOVER_FAILED, "{}", error.message);
+        assert!(error.message.contains("phrase"), "{}", error.message);
+        assert!(error.message.contains("nothing was changed"));
+    }
+    assert_eq!(client.status().await.unwrap().health, Health::NoLibrary);
+    assert!(!new_home.join("keys").exists());
+    assert!(!new_home.join("library.sqlite").exists());
+    assert_eq!((names_in(&disk1), names_in(&disk2)), stores_before);
+
+    // The Store that hides its newest Catalog Copy gives the older one
+    // alone; recovered on another Device that puts no Copies of its own.
+    let other = start_with(&other_home, "3600000").await;
+    let from_one = other
+        .client()
+        .await
+        .recover(&phrase, std::slice::from_ref(&disk2))
+        .await
+        .unwrap();
+    assert_eq!((from_one.files, from_one.versions), (1, 1));
+    drop(other);
+    assert_eq!((names_in(&disk1), names_in(&disk2)), stores_before);
+
+    // With both Stores, nothing is rolled back.
+    let recovered = client
+        .recover(&phrase, &[disk2.clone(), disk1.clone()])
+        .await
+        .unwrap();
+    assert_eq!((recovered.files, recovered.versions), (1, 2));
+    let status = client.status().await.unwrap();
+    assert_eq!(status.devices, 2, "the lost Device, and this new one");
+    let files = client.files().await.unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, tax);
+    assert!(files[0].placeholder);
+    assert_eq!(client.versions(&tax).await.unwrap(), history);
+
+    // Fetching a recovered File gives its contents, from a Store.
+    let to = out.join("tax.pdf");
+    let got = client.get(&tax, &to).await.unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), filed);
+    assert_eq!(got.from, None);
+    assert!(got.store.is_some(), "{got:?}");
+    assert!(!client.files().await.unwrap().files[0].placeholder);
+
+    // This Device is new: its key is none the lost Device had, and it keeps
+    // the Catalog's Copies in the Stores from now on.
+    let key_again: [u8; 32] = std::fs::read(new_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(key_again, key);
+    let error = rpc_error(
+        client
+            .recover(&phrase, std::slice::from_ref(&disk1))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(error.code, RpcError::LIBRARY_EXISTS);
+}
+
+#[tokio::test]
+async fn keys_left_without_a_catalog_are_never_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (real.join("home"), real.join("disk"));
+    std::fs::create_dir_all(home.join("keys")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(home.join("keys/library.key"), [5; 32]).unwrap();
+
+    let agent = start(&home).await;
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&[9; 32])
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let error = agent
+        .client()
+        .await
+        .recover(&phrase, &[disk])
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_error(error).code, RpcError::RECOVER_FAILED);
+    assert_eq!(
+        std::fs::read(home.join("keys/library.key")).unwrap(),
+        [5; 32]
+    );
+    assert!(!home.join("keys/device.key").exists());
+    assert!(!home.join("library.sqlite").exists());
+}
+
+/// The id of the Library whose root key is `key`, as the Agent derives it.
+fn library_id(key: &[u8; 32]) -> LibraryId {
+    let derived = blake3::derive_key("fridrive 2026 library id", key);
+    LibraryId(derived[..16].try_into().unwrap())
+}

@@ -23,6 +23,11 @@ commands:
                  Device approves it
   approve <code> let the Device asking to join with this code into the
                  Library
+  recover <store folder>...
+                 rebuild the Library on this Device, once every Device is
+                 lost, from its Recovery phrase (asked for, or read from
+                 standard input) and the Stores it kept Copies in; its
+                 Files are Placeholders here until `fri get` fetches them
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state, and which Files have fewer
                  Copies than the Rule asks for
@@ -40,8 +45,9 @@ commands:
   get <file> [<to>]
                  write the newest Version of a File, as `fri files` lists
                  it, to <to> (by default its name in this folder), never
-                 over anything there; a Placeholder is downloaded first
-                 from a Device that holds it, and stays on this Device
+                 over anything there; a Placeholder is read first from
+                 a Store or downloaded from a Device that holds it, and
+                 stays on this Device
   versions <file>
                  list a File's Versions, oldest first
   restore <file> --at <time>
@@ -78,6 +84,7 @@ fn main() {
         Some("invite") if args.len() == 1 => runtime.block_on(invite()),
         Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
         Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1])),
+        Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..])),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if args.len() == 3 && args[1] == "add" => {
             runtime.block_on(add_store(&args[2], false))
@@ -174,6 +181,57 @@ async fn approve(code: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn recover(folders: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    // Resolved here: the Agent runs in another working directory.
+    let stores = folders
+        .iter()
+        .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    // Read, never taken as an argument, so it shows in no process list.
+    let phrase = read_phrase()?;
+    let recovered = agent.recover(&phrase, &stores).await?;
+    print!("{}", render_recovered(&recovered));
+    Ok(())
+}
+
+/// The words of the Recovery phrase, from standard input, as typed or as
+/// `fri init` showed them, numbered.
+fn read_phrase() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("Recovery phrase (24 words): ");
+        std::io::stderr().flush()?;
+    }
+    let mut words = Vec::new();
+    let mut line = String::new();
+    while words.len() < 24 {
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        words.extend(
+            line.split_whitespace()
+                .filter(|w| !w.trim_end_matches('.').chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_lowercase),
+        );
+    }
+    Ok(words)
+}
+
+fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
+    let mut out = format!(
+        "Recovered the Library: {} Files, {} Versions.\n\
+         Its Files are Placeholders on this Device; `fri get` fetches each from a Store.\n",
+        r.files, r.versions
+    );
+    for warning in &r.warnings {
+        out.push_str(&format!("  left out: {warning}\n"));
+    }
+    out
+}
+
 async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
@@ -258,12 +316,17 @@ async fn get(file: &str, to: Option<&str>) -> Result<(), Box<dyn std::error::Err
 
 fn render_got(got: &Got) -> String {
     let to = got.to.display();
-    match &got.from {
-        Some(device) => format!(
+    match (&got.from, &got.store) {
+        (Some(device), _) => format!(
             "Downloaded {} bytes from Device {device} to {to}; it stays on this Device",
             got.size
         ),
-        None => format!("Wrote {} bytes to {to}", got.size),
+        (None, Some(store)) => format!(
+            "Read {} bytes from the Store {} to {to}; it stays on this Device",
+            got.size,
+            store.display()
+        ),
+        (None, None) => format!("Wrote {} bytes to {to}", got.size),
     }
 }
 

@@ -2,8 +2,10 @@
 //! `get` writes one out, downloading it first when it is a Placeholder.
 //!
 //! A File is a Placeholder on a Device whose Vault holds no Copy of its
-//! newest Version. `get` downloads that Version from a Device whose Vault
-//! holds it, writes it into this Device's Vault and records the Copy there,
+//! newest Version. `get` reads that Version from a local-disk Store this
+//! Device reaches that holds a Copy of it, through the maps in the Store's
+//! Catalog Copies, or else downloads it from a Device whose Vault holds it;
+//! it writes it into this Device's Vault and records the Copy there,
 //! so it is a Placeholder here no more. The contents are written into the
 //! Vault under the File's own key, which makes the same chunks and the same
 //! Version on every Device; anything else that arrives is refused.
@@ -16,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,10 +27,12 @@ use fridrive_catalog::{
     StoreId, StoreKind, Stores, Versions,
 };
 use fridrive_protocol::{FileEntry, Got};
+use fridrive_store::{PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
 
 use crate::folders::GET_SUFFIX;
 use crate::link::Links;
+use crate::mover::local_disk;
 
 /// What `files` and `get` need from the Library.
 pub struct Here {
@@ -37,6 +42,17 @@ pub struct Here {
     pub vault_store: StoreId,
     /// Where downloads wait to be written into the Vault.
     pub downloads: PathBuf,
+    /// This Device.
+    pub device: DeviceId,
+    /// The Library's id, which every Store's marker starts with.
+    pub library: String,
+    pub library_key: [u8; 32],
+}
+
+/// Where a download came from.
+enum Source {
+    Device(DeviceId),
+    Store(PathBuf),
 }
 
 pub enum GetError {
@@ -96,15 +112,15 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
         .into_iter()
         .find(|p| p.version == newest.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
-    let from = if placement.stores.contains(&here.vault_store) {
-        None
+    let (from, store) = if placement.stores.contains(&here.vault_store) {
+        (None, None)
     } else {
         let download = here
             .downloads
             .join(hex(&random::<8>().map_err(|e| failed(&e))?));
         let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
         let _ = std::fs::remove_file(&download);
-        let device = downloaded?;
+        let source = downloaded?;
         here.catalog
             .record(
                 Origin::User,
@@ -115,7 +131,10 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
             )
             .await
             .map_err(|e| failed(&e))?;
-        Some(device.to_string())
+        match source {
+            Source::Device(device) => (Some(device.to_string()), None),
+            Source::Store(folder) => (None, Some(folder)),
+        }
     };
     let size = newest.size;
     // Made only now, so it lives only while the Vault fills it.
@@ -147,6 +166,7 @@ pub async fn get(here: Here, path: PathBuf, to: PathBuf) -> Result<Got, GetError
             to: to.clone(),
             size: newest.size,
             from,
+            store,
         })
     }
     .await;
@@ -171,18 +191,22 @@ fn find(catalog: &Catalog, path: &Path) -> Result<Option<FileId>, String> {
 }
 
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,
-/// into `download` from the first approved Device whose Vault holds it and
-/// can be reached, then into this Device's Vault, checking it makes
-/// `stored`. Returns that Device.
+/// into `download` from the first Store or approved Device that holds it
+/// and can be reached, then into this Device's Vault, checking it makes
+/// `stored`. Returns where it came from.
 async fn download_into_vault(
     here: &Here,
     placement: &Placement,
     file: FileId,
     stored: &fridrive_vault::Version,
     download: &Path,
-) -> Result<DeviceId, GetError> {
+) -> Result<Source, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    let device = fetch(here, placement, file, download).await?;
+    let mut why = Vec::new();
+    let source = match read_from_stores(here, placement, stored, download, &mut why).await? {
+        Some(folder) => Source::Store(folder),
+        None => Source::Device(fetch(here, placement, file, download, why).await?),
+    };
     let (vault, download, key) = (
         here.vault.clone(),
         download.to_owned(),
@@ -198,21 +222,74 @@ async fn download_into_vault(
     // as for a read that turned out stale, until the Vault learns to drop
     // chunks no Version uses.
     if written != *stored {
+        let from = match &source {
+            Source::Device(device) => format!("Device {device}"),
+            Source::Store(folder) => format!("The Store {}", folder.display()),
+        };
         return Err(GetError::Failed(format!(
-            "Device {device} sent other contents than the Version recorded; \
-             nothing was written"
+            "{from} gave other contents than the Version recorded; nothing was written"
         )));
     }
-    Ok(device)
+    Ok(source)
+}
+
+/// Reads `placement`'s Version, which the Vault stores as `stored`, into
+/// `download` from the first local-disk Store this Device reaches that
+/// holds a Copy of it and can be read; returns its folder. Why each Store
+/// tried could not give it is added to `why`.
+async fn read_from_stores(
+    here: &Here,
+    placement: &Placement,
+    stored: &fridrive_vault::Version,
+    download: &Path,
+    why: &mut Vec<String>,
+) -> Result<Option<PathBuf>, GetError> {
+    let stores = (here.catalog.read(Stores)).map_err(|e| GetError::Failed(e.to_string()))?;
+    let holders = stores.into_iter().filter_map(|s| match s.kind {
+        StoreKind::LocalDisk { device, path }
+            if device == here.device && placement.stores.contains(&s.store) =>
+        {
+            Some((s.store, path))
+        }
+        _ => None,
+    });
+    for (id, folder) in holders {
+        let (key, stored, download) = (here.library_key, stored.clone(), download.to_owned());
+        let store = local_disk(&here.library, id, folder.clone());
+        let read = blocking(move || {
+            let found = catalog_copies(&store, &key).map_err(other)?;
+            let maps: Vec<_> = found.copies.into_iter().map(|c| c.map).collect();
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&download)?;
+            let pack = |name: &str| {
+                let name = PackName::new(name).map_err(|e| e.to_string())?;
+                store.get(&name).map_err(|e| e.to_string())
+            };
+            fridrive_vault::read_packed(&key, &stored, &maps, pack, &mut out).map_err(other)?;
+            out.sync_all()
+        })
+        .await;
+        match read {
+            Ok(()) => return Ok(Some(folder)),
+            Err(e) => why.push(format!("the Store {}: {e}", folder.display())),
+        }
+    }
+    Ok(None)
 }
 
 /// Downloads `placement`'s Version into `download`, from the first approved
 /// Device whose Vault holds it and can be reached; returns that Device.
+/// `why` says why the Stores tried first could not give it.
 async fn fetch(
     here: &Here,
     placement: &Placement,
     file: FileId,
     download: &Path,
+    mut why: Vec<String>,
 ) -> Result<DeviceId, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let stores = here.catalog.read(Stores).map_err(|e| failed(&e))?;
@@ -234,12 +311,11 @@ async fn fetch(
         })
         .filter(|device| approved.contains(device))
         .collect();
-    if holders.is_empty() {
+    if holders.is_empty() && why.is_empty() {
         return Err(GetError::Unreachable(
-            "no Device's Vault holds this Version".into(),
+            "no Device's Vault or Store this Device reaches holds this Version".into(),
         ));
     }
-    let mut why = Vec::new();
     for device in holders {
         let out = tokio::fs::OpenOptions::new()
             .write(true)
@@ -261,7 +337,7 @@ async fn fetch(
         }
     }
     Err(GetError::Unreachable(format!(
-        "no Device holding this Version could give it: {}",
+        "no Store or Device holding this Version could give it: {}",
         why.join("; ")
     )))
 }

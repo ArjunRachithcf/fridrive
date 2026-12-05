@@ -138,6 +138,29 @@ pub(crate) fn check(db: &Connection, fact: &Fact) -> Result<()> {
                 )));
             }
         }
+        Fact::StoreReached {
+            store,
+            device,
+            path,
+        } => {
+            if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
+                return Err(Error(format!("no local-disk Store {store}")));
+            }
+            let twin: Option<[u8; 16]> = db
+                .query_row(
+                    "SELECT id FROM stores
+                     WHERE kind = ?2 AND path = ?3 AND device = ?4 AND id != ?1",
+                    params![store.0.as_slice(), LOCAL_DISK, bytes(path), device.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(twin) = twin {
+                return Err(Error(format!(
+                    "that folder is already Store {}",
+                    StoreId(twin)
+                )));
+            }
+        }
         Fact::VaultReplaced { store, .. } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Err(Error(format!("no Vault Store {store}")));
@@ -279,6 +302,15 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
         Fact::StoreMoved { store, path } => db.execute(
             "UPDATE stores SET path = ?2 WHERE id = ?1 AND kind = ?3 AND path != ?2",
             params![store.0.as_slice(), bytes(path), LOCAL_DISK],
+        )?,
+        Fact::StoreReached {
+            store,
+            device,
+            path,
+        } => db.execute(
+            "UPDATE stores SET device = ?2, path = ?3
+             WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
+            params![store.0.as_slice(), device.0, bytes(path), LOCAL_DISK],
         )?,
         Fact::VaultReplaced { store, vault } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {

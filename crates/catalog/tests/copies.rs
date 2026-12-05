@@ -367,6 +367,94 @@ async fn a_moved_store_keeps_its_copies() {
 }
 
 #[tokio::test]
+async fn a_store_reached_by_another_device_keeps_its_copies() {
+    let catalog = catalog();
+    let (store, theirs) = (StoreId::new(), StoreId::new());
+    let new = DeviceId([2; 32]);
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store,
+                kind: disk("/run/media/me/BACKUP"),
+            },
+            Fact::StoreAdded {
+                store: theirs,
+                kind: StoreKind::LocalDisk {
+                    device: new,
+                    path: PathBuf::from("/mnt/backup"),
+                },
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    record(&catalog, vec![Fact::CopyAdded { version, store }])
+        .await
+        .unwrap();
+
+    let reached = |path: &str| Fact::StoreReached {
+        store,
+        device: new,
+        path: PathBuf::from(path),
+    };
+    // Not onto a folder that Device already has a Store in.
+    assert!(
+        record(&catalog, vec![reached("/mnt/backup")])
+            .await
+            .is_err()
+    );
+    record(&catalog, vec![reached("/media/backup")])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.read(Stores).unwrap()[0].kind,
+        StoreKind::LocalDisk {
+            device: new,
+            path: PathBuf::from("/media/backup")
+        }
+    );
+    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+
+    // Another Device takes it in the same way.
+    let other = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[8; 32]),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    let writer = DeviceKey::from_bytes(&[7; 32]).device();
+    record(&other, vec![Fact::DeviceApproved { device: writer }])
+        .await
+        .unwrap();
+    other
+        .merge(catalog.ops_after(&Default::default()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(other.read(Stores).unwrap(), catalog.read(Stores).unwrap());
+
+    // Only a local disk is reached so.
+    let vault_store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store: vault_store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let vault_reached = Fact::StoreReached {
+        store: vault_store,
+        device: new,
+        path: PathBuf::from("/elsewhere"),
+    };
+    assert!(record(&catalog, vec![vault_reached]).await.is_err());
+}
+
+#[tokio::test]
 async fn a_vault_made_again_holds_none_of_the_old_copies() {
     let catalog = catalog();
     let store = StoreId::new();

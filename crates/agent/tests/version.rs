@@ -9,5 +9,5 @@ fn reports_its_version_and_protocol() {
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("fridrive-agent "), "{text}");
-    assert!(text.contains("protocol 4"), "{text}");
+    assert!(text.contains("protocol 5"), "{text}");
 }

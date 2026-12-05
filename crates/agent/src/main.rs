@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use fridrive_protocol::{
     Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
-    Join, JoinCode, Line, PROTOCOL_VERSION, Response, Restore, RpcError, Rule, SHORT_LISTED,
-    ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line, socket_path,
+    Join, JoinCode, Line, PROTOCOL_VERSION, Recover, Recovered, Response, Restore, RpcError, Rule,
+    SHORT_LISTED, ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line,
+    socket_path,
 };
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -23,6 +24,7 @@ mod get;
 mod library;
 mod link;
 mod mover;
+mod recover;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
@@ -60,6 +62,7 @@ impl Agent {
             method::APPROVE => self.approve(params).await,
             method::FILES => self.files().await,
             method::GET => self.get(params).await,
+            method::RECOVER => self.recover(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -468,6 +471,58 @@ impl Agent {
         }
     }
 
+    /// Rebuilds the Library from its Recovery phrase and its Stores, on a
+    /// Device without one. Everything is read and checked before anything
+    /// is written, so a wrong phrase changes nothing.
+    async fn recover(&self, params: Value) -> Result<Value, RpcError> {
+        let Recover { phrase, stores } = parse(params)?;
+        let failed = |why: String| rpc_error(RpcError::RECOVER_FAILED, why);
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        // Held throughout, so no other Library is made meanwhile.
+        let mut library = self.library.lock().await;
+        if library.is_some() {
+            return Err(library_exists());
+        }
+        Library::can_found(&self.home).map_err(failed)?;
+        let library_key = recover::key_of(&phrase).map_err(failed)?;
+        let home = std::fs::canonicalize(&self.home).map_err(internal)?;
+        let mut folders = Vec::new();
+        for folder in stores {
+            if !folder.is_absolute() {
+                return Err(invalid(format!(
+                    "{} is not an absolute path",
+                    folder.display()
+                )));
+            }
+            let folder = std::fs::canonicalize(&folder)
+                .map_err(|e| failed(format!("cannot open {}: {e}", folder.display())))?;
+            if overlap(&folder, &home) {
+                return Err(invalid(format!(
+                    "{} overlaps FriDrive's own storage {}",
+                    folder.display(),
+                    home.display()
+                )));
+            }
+            folders.push(folder);
+        }
+        let id = library::library_id(&library_key).to_string();
+        let read = tokio::task::spawn_blocking(move || recover::read(&id, &library_key, &folders))
+            .await
+            .map_err(internal)?
+            .map_err(failed)?;
+        let (recovered, warnings) =
+            Library::recover(&self.home, library_key, read.ops, read.stores)
+                .await
+                .map_err(internal)?;
+        let summary = recovered.catalog.read(Summary).map_err(internal)?;
+        *library = Some(recovered);
+        Ok(to_value(Recovered {
+            files: summary.files,
+            versions: summary.versions,
+            warnings: read.warnings.into_iter().chain(warnings).collect(),
+        }))
+    }
+
     async fn here(&self) -> Result<get::Here, RpcError> {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
@@ -477,6 +532,9 @@ impl Agent {
             vault: library.vault.clone(),
             vault_store: library.vault_store,
             downloads: library.downloads.clone(),
+            device: library.device,
+            library: library.id.clone(),
+            library_key: library.library_key,
         })
     }
 
