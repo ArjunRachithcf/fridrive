@@ -21,13 +21,20 @@
 //!
 //! The Vault's own Store is left out: it is this Device's disk, which holds
 //! the Catalog itself.
+//!
+//! Before its first Copy since the Agent started goes in a Store, the
+//! Copies already there are read: one holding a change of this Device that
+//! the Catalog lacks shows the Catalog was rolled back, as when it was
+//! restored from a backup, and the Agent starts again to take a new key
+//! (see `library`) rather than put a Copy that would bury the newer one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fridrive_catalog::OpBatch;
 use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, StoreKind, Stores};
-use fridrive_store::{CatalogCopy, put_catalog};
+use fridrive_store::{CatalogCopy, catalog_copies, put_catalog};
 use fridrive_vault::Vault;
 
 use crate::mover::{local_disk, ms_from_env, next_close};
@@ -55,6 +62,7 @@ pub fn start(
         library_key,
         written: HashMap::new(),
         failed: HashMap::new(),
+        checked: Default::default(),
     };
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
@@ -102,6 +110,8 @@ struct Keeper {
     written: HashMap<StoreId, blake3::Hash>,
     /// Why each Store failed last, so each failure is logged once.
     failed: HashMap<StoreId, String>,
+    /// The Stores whose Copies were read since the Agent started.
+    checked: std::collections::HashSet<StoreId>,
 }
 
 impl Keeper {
@@ -138,6 +148,19 @@ impl Keeper {
                 continue;
             }
             let store = local_disk(&self.library, record.store, path);
+            if !self.checked.contains(&record.store) {
+                match self.rolled_back(&store) {
+                    Ok(true) => crate::library::restart(),
+                    Ok(false) => {
+                        self.checked.insert(record.store);
+                    }
+                    // Not reached now; it is read once it is.
+                    Err(_) => {
+                        retry = true;
+                        continue;
+                    }
+                }
+            }
             match put_catalog(&store, &self.library_key, &copy) {
                 Ok(()) => {
                     self.written.insert(record.store, hash);
@@ -157,6 +180,19 @@ impl Keeper {
             }
         }
         retry
+    }
+
+    /// Whether the Catalog Copies in `store` show the Catalog was rolled
+    /// back (`Catalog::check_own`). A Copy that cannot be read is passed
+    /// over, as recovery would.
+    fn rolled_back(&self, store: &fridrive_store::LocalDisk) -> Result<bool, String> {
+        let found = catalog_copies(store, &self.library_key).map_err(|e| e.to_string())?;
+        for copy in found.copies {
+            if let Ok(ops) = OpBatch::from_bytes(&copy.catalog) {
+                (self.catalog.check_own(&ops)).map_err(|e| e.to_string())?;
+            }
+        }
+        self.catalog.rolled_back().map_err(|e| e.to_string())
     }
 
     /// The Catalog's whole change log and the Vault's map, as they are now.

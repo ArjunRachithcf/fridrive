@@ -224,6 +224,21 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             };
             return Ok(n > 0);
         }
+        Body::Succeeds { old, .. } => {
+            let by = successor(db, by)?;
+            let n = db.execute(
+                "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
+                params![by.0.as_slice(), at],
+            )? + db.execute(
+                "INSERT INTO successors (old, new) VALUES (?1, ?2)
+                 ON CONFLICT (old) DO UPDATE SET new = excluded.new WHERE new != excluded.new",
+                params![old.0.as_slice(), by.0.as_slice()],
+            )? + db.execute(
+                "UPDATE stores SET device = ?2 WHERE device = ?1",
+                params![old.0.as_slice(), by.0.as_slice()],
+            )?;
+            return Ok(n > 0);
+        }
         Body::Fact(fact) => fact,
     };
     let changed = match fact {
@@ -298,7 +313,11 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
         }
         Fact::StoreAdded { store, kind } => {
-            let (name, device, path, vault) = columns(kind);
+            let (name, _, path, vault) = columns(kind);
+            // Reached by whichever Device took over from the one named.
+            let (StoreKind::Vault { device, .. } | StoreKind::LocalDisk { device, .. }) = kind;
+            let device = successor(db, *device)?;
+            let device = device.0.as_slice();
             db.execute(
                 "INSERT OR IGNORE INTO stores (id, kind, device, path, vault, added_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -311,16 +330,21 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         )?,
         // Only the Device that reaches it says so, so no other Device can
         // take a Store away from the one it is plugged into.
-        Fact::StoreReached { device, .. } if *device != by => 0,
         Fact::StoreReached {
             store,
             device,
             path,
-        } => db.execute(
-            "UPDATE stores SET device = ?2, path = ?3
-             WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
-            params![store.0.as_slice(), device.0, bytes(path), LOCAL_DISK],
-        )?,
+        } => {
+            let device = successor(db, *device)?;
+            if device != successor(db, by)? {
+                return Ok(false);
+            }
+            db.execute(
+                "UPDATE stores SET device = ?2, path = ?3
+                 WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
+                params![store.0.as_slice(), device.0, bytes(path), LOCAL_DISK],
+            )?
+        }
         Fact::VaultReplaced { store, vault } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Ok(false);
@@ -374,7 +398,8 @@ pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
 pub(crate) fn replay(db: &Connection) -> Result<()> {
     db.execute_batch(
         "DELETE FROM copies; DELETE FROM trash; DELETE FROM versions;
-         DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;",
+         DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;
+         DELETE FROM successors;",
     )?;
     apply_all(db, &log::all(db)?)
 }
@@ -539,6 +564,28 @@ fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
         }
     }
     unreachable!("some name is free")
+}
+
+/// The Device that took over from `device`, and from it in turn, as far
+/// as the Catalog knows (`Body::Succeeds`); `device` itself when none did.
+fn successor(db: &Connection, device: DeviceId) -> Result<DeviceId> {
+    let mut current = device;
+    // A Device can only be taken over by one it vouched for, so a loop
+    // means keys were shared between Devices; it ends somewhere fixed.
+    for _ in 0..64 {
+        let next: Option<[u8; 32]> = db
+            .query_row(
+                "SELECT new FROM successors WHERE old = ?1",
+                [current.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match next {
+            Some(next) if next != device.0 => current = DeviceId(next),
+            _ => break,
+        }
+    }
+    Ok(current)
 }
 
 fn bytes(path: &Path) -> &[u8] {

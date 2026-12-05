@@ -17,10 +17,28 @@
 //! <home>/downloads/         Versions being downloaded, emptied at start
 //!                           (see `get`)
 //! <home>/vault/             the Vault
+//! <home>/retired/<device>/   a Device key and Catalog this Device used
+//!                           before its Catalog was rolled back, kept
+//!                           (see "Rolled back" below)
+//! <home>/succeeding          present while they are being put there
 //! ```
 //!
 //! The keys sit in files readable only by the user for now; moving them to
 //! the system keychain is a later ticket.
+//!
+//! # Rolled back
+//!
+//! When `library.sqlite` is restored from a backup while the keys stay,
+//! the Catalog lacks changes this Device made, and its next change would
+//! reuse a number other Devices hold a different change under, which they
+//! refuse (`Reason::Reused`). A Device finds this out when another Device
+//! (`link`) or a Catalog Copy in a Store (`catalog_copies`) holds a change
+//! of its own that its Catalog lacks; the Agent then starts again
+//! (`restart`) and `Library::open` gives the Device a new key and a
+//! Catalog for it (`Catalog::succeed`): every change is kept, the other
+//! Devices approve the new key on their own, since the old one vouches
+//! for it, and the new key reaches every Store the old one did. The old
+//! key and Catalog are moved to `retired/`, never deleted.
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -78,8 +96,10 @@ enum Founding {
 
 impl Library {
     /// Opens the Library in `home`, if this Device has one, and resumes
-    /// watching its folders.
+    /// watching its folders. When its Catalog was found rolled back, this
+    /// Device takes a new key first (see "Rolled back" above).
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {
+        finish_succeeding(home)?;
         if !exists(&catalog_path(home))? {
             // Keys a Library being made left when the Agent stopped midway.
             if exists(&home.join(FOUNDING))? {
@@ -88,10 +108,21 @@ impl Library {
             return Ok(None);
         }
         let _ = std::fs::remove_file(home.join(FOUNDING));
-        let device_key = read_key(&keys_dir(home).join("device.key"))?;
+        let mut device_key = read_key(&keys_dir(home).join("device.key"))?;
         let library_key = read_key(&keys_dir(home).join("library.key"))?;
         let library = library_id(&library_key);
-        let catalog = Arc::new(open_catalog(catalog_path(home), library, &device_key)?);
+        let mut catalog = open_catalog(catalog_path(home), library, &device_key)?;
+        if catalog.rolled_back().map_err(|e| e.to_string())? {
+            let old = DeviceKey::from_bytes(&device_key).device();
+            (catalog, device_key) = succeed(home, catalog, library, &device_key)?;
+            eprintln!(
+                "fridrive-agent: this Device's Catalog was rolled back, so it now signs \
+                 its changes as Device {} instead of {old}; the other Devices approve it \
+                 on their own",
+                DeviceKey::from_bytes(&device_key).device()
+            );
+        }
+        let catalog = Arc::new(catalog);
         let device = DeviceKey::from_bytes(&device_key).device();
         let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
         // What a download cut short by a stop left: never checked, so gone.
@@ -326,6 +357,152 @@ impl Library {
 }
 
 const PHRASE_SHOWN: &str = "phrase-shown";
+
+/// Starts the Agent again, the same program with the same arguments, once
+/// its Catalog was found rolled back, so `Library::open` gives this Device
+/// a new key before it makes another change. Everything the Agent wrote is
+/// already where a stop leaves it; the same process goes on, so whatever
+/// started the Agent still sees it running.
+pub(crate) fn restart() -> ! {
+    use std::os::unix::process::CommandExt;
+    eprintln!(
+        "fridrive-agent: this Device's Catalog was rolled back (restored from a backup?); \
+         starting again to take a new Device key"
+    );
+    let error = match std::env::current_exe() {
+        Ok(agent) => std::process::Command::new(agent)
+            .args(std::env::args_os().skip(1))
+            .exec(),
+        Err(e) => e,
+    };
+    // A service manager starts it again (`fri service install`).
+    eprintln!("fridrive-agent: cannot start again: {error}");
+    std::process::exit(1);
+}
+
+/// Present while a Device takes a new key after its Catalog was rolled
+/// back, from when the new key and Catalog are whole until they are in
+/// place; it names the old Device. Its old key and Catalog are moved to
+/// `retired/<old Device>/`, never deleted.
+const SUCCEEDING: &str = "succeeding";
+
+/// Gives this Device a new key and a Catalog for it that holds every
+/// change `catalog`, found rolled back, holds or knows of
+/// (`Catalog::succeed`). `device_key` is the old key. Returns the new
+/// Catalog and key, in place in `home`.
+fn succeed(
+    home: &Path,
+    catalog: Catalog,
+    library: LibraryId,
+    device_key: &[u8; 32],
+) -> Result<(Catalog, [u8; 32]), String> {
+    let old = DeviceKey::from_bytes(device_key).device();
+    let (next_key, next_db) = (keys_dir(home).join("device.key.next"), next_catalog(home));
+    // Left by an attempt that stopped before `SUCCEEDING` was written:
+    // nothing was ever signed with that key outside it.
+    remove_db(&next_db);
+    let _ = std::fs::remove_file(&next_key);
+    let key = random_key()?;
+    write_key(&next_key, &key)?;
+    let next = catalog
+        .succeed(Db::File(next_db), DeviceKey::from_bytes(&key))
+        .map_err(|e| e.to_string())?;
+    // Both closed cleanly before they are moved.
+    drop(next);
+    drop(catalog);
+    let mark = home.join(SUCCEEDING);
+    std::fs::File::create(&mark)
+        .and_then(|mut f| {
+            f.write_all(old.to_string().as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("cannot write {}: {e}", mark.display()))?;
+    finish_succeeding(home)?;
+    let catalog = open_catalog(catalog_path(home), library, &key)?;
+    Ok((catalog, key))
+}
+
+/// Puts the new key and Catalog `succeed` made in place, the old ones in
+/// `retired/`, when `SUCCEEDING` says a Device was taking a new key; each
+/// step is done once, so a stop anywhere is finished at the next start.
+fn finish_succeeding(home: &Path) -> Result<(), String> {
+    let mark = home.join(SUCCEEDING);
+    let old = match std::fs::read_to_string(&mark) {
+        Ok(old) => old,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", mark.display())),
+    };
+    if old.len() != 64 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{} does not name a Device", mark.display()));
+    }
+    let retired = home.join("retired").join(&old);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&retired)
+        .map_err(|e| format!("cannot create {}: {e}", retired.display()))?;
+    let keys = keys_dir(home);
+    let steps = [
+        (
+            keys.join("device.key"),
+            keys.join("device.key.next"),
+            retired.join("device.key"),
+        ),
+        (
+            catalog_path(home),
+            next_catalog(home),
+            retired.join("library.sqlite"),
+        ),
+    ];
+    for (current, next, aside) in steps {
+        if !exists(&next)? {
+            continue;
+        }
+        if exists(&current)? {
+            if exists(&aside)? {
+                return Err(format!(
+                    "cannot retire {}: {} is already there; nothing was changed",
+                    current.display(),
+                    aside.display()
+                ));
+            }
+            move_db(&current, &aside)?;
+        }
+        move_db(&next, &current)?;
+    }
+    std::fs::remove_file(&mark).map_err(|e| format!("cannot remove {}: {e}", mark.display()))
+}
+
+fn next_catalog(home: &Path) -> PathBuf {
+    home.join("library.sqlite.next")
+}
+
+/// What SQLite may keep beside a database file.
+const BESIDE: [&str; 3] = ["", "-wal", "-shm"];
+
+/// Moves a file, and a database's files beside it if any, to `to`.
+fn move_db(from: &Path, to: &Path) -> Result<(), String> {
+    for suffix in BESIDE {
+        let (from, to) = (with_suffix(from, suffix), with_suffix(to, suffix));
+        if suffix.is_empty() || exists(&from)? {
+            std::fs::rename(&from, &to)
+                .map_err(|e| format!("cannot move {} to {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_db(path: &Path) {
+    for suffix in BESIDE {
+        let _ = std::fs::remove_file(with_suffix(path, suffix));
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
 
 /// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
 /// recovered on the Device `this`, which then reaches each of `stores` at

@@ -63,6 +63,12 @@ pub(crate) enum Body {
     /// A File known but at no path; only from logging a Catalog made
     /// before the log (`log_existing`).
     FileKept(FileId),
+    /// The Device signing it takes over from `old`, whose Catalog was
+    /// rolled back (`Catalog::succeed`); `proof` is `old`'s signature of
+    /// `vouch_bytes`, so only the holder of `old`'s key can name a
+    /// successor. It approves the signer wherever `old` is approved, and
+    /// `old`'s Stores are reached by the signer from then on.
+    Succeeds { old: DeviceId, proof: [u8; 64] },
 }
 
 /// One change, signed by the Device that made it.
@@ -88,7 +94,8 @@ impl SignedOp {
         (self.hlc, self.device, self.seq)
     }
 
-    pub(crate) fn device(&self) -> DeviceId {
+    /// The Device that made it.
+    pub fn device(&self) -> DeviceId {
         self.device
     }
 
@@ -143,6 +150,60 @@ fn signed_bytes(
     w.extend_from_slice(&at_ms.to_le_bytes());
     w.extend_from_slice(body);
     w
+}
+
+/// Signs a change of the Device `key`.
+#[allow(clippy::too_many_arguments)]
+fn sign(
+    key: &DeviceKey,
+    library: LibraryId,
+    prev: [u8; 64],
+    seq: u64,
+    hlc: Hlc,
+    at_ms: u64,
+    body: Vec<u8>,
+) -> SignedOp {
+    let device = key.device();
+    let signing: &SigningKey = &key.0;
+    let sig = signing
+        .sign(&signed_bytes(
+            library, device, &prev, seq, hlc, at_ms, &body,
+        ))
+        .to_bytes();
+    SignedOp {
+        device,
+        seq,
+        hlc,
+        at_ms,
+        body,
+        prev,
+        sig,
+    }
+}
+
+/// What a Device whose Catalog was rolled back signs to name the Device
+/// `new` that takes over from it in `library`. It starts differently from
+/// an op (`fridrive op`) and from TLS's own context, so it can stand in
+/// for neither.
+fn vouch_bytes(library: LibraryId, old: DeviceId, new: DeviceId) -> Vec<u8> {
+    [
+        b"fridrive successor 1".as_slice(),
+        &library.0,
+        &old.0,
+        &new.0,
+    ]
+    .concat()
+}
+
+/// Whether `proof` is `old`'s signature naming `new` its successor.
+pub(crate) fn vouches(library: LibraryId, old: DeviceId, new: DeviceId, proof: &[u8; 64]) -> bool {
+    VerifyingKey::from_bytes(&old.0).is_ok_and(|key| {
+        key.verify_strict(
+            &vouch_bytes(library, old, new),
+            &Signature::from_bytes(proof),
+        )
+        .is_ok()
+    })
 }
 
 /// Ops one Catalog sends another, made by `ops_after`.
@@ -271,7 +332,8 @@ pub struct HeldBack {
 pub enum Reason {
     /// The Device made two different ops with the same number, as when its
     /// Catalog was rolled back while its key survived. Its ops stay held
-    /// back until it is repaired.
+    /// back; once it finds out, it takes a new key (`Catalog::succeed`)
+    /// whose changes carry the ones held back.
     Reused,
     /// The op cannot be read, as when a newer Agent made it.
     Unreadable,
@@ -294,7 +356,21 @@ pub(crate) const SCHEMA: &str = "
         sig BLOB NOT NULL,
         PRIMARY KEY (device, seq)
     );
-    CREATE INDEX IF NOT EXISTS ops_order ON ops (ms, count, device, seq);";
+    CREATE INDEX IF NOT EXISTS ops_order ON ops (ms, count, device, seq);
+    -- Ops of this Device found elsewhere (another Catalog, a Catalog Copy)
+    -- that the log lacks or holds differently: this Catalog was rolled
+    -- back. Kept for `succeed`; a Catalog holding any is rolled back.
+    CREATE TABLE IF NOT EXISTS returned (
+        device BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        ms INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        body BLOB NOT NULL,
+        prev BLOB NOT NULL,
+        sig BLOB NOT NULL,
+        PRIMARY KEY (device, seq)
+    );";
 
 const COLUMNS: &str = "device, seq, ms, count, at_ms, body, prev, sig";
 const ORDER: &str = "ORDER BY ms, count, device, seq";
@@ -315,8 +391,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
 }
 
 fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
+    insert_into(db, "INSERT INTO ops", op)
+}
+
+/// Inserts `op` with `verb`, such as `INSERT INTO ops`.
+fn insert_into(db: &Connection, verb: &str, op: &SignedOp) -> Result<()> {
     db.execute(
-        &format!("INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        &format!("{verb} ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
         params![
             op.device.0.as_slice(),
             to_i64(op.seq, "op number")?,
@@ -352,13 +433,18 @@ fn held(db: &Connection, device: DeviceId) -> Result<u64> {
     Ok(n.unwrap_or(0) as u64)
 }
 
-pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
+/// What the log holds of each Device's ops, leaving out `unsure`'s, so
+/// another Catalog sends all of them.
+pub(crate) fn frontier(db: &Connection, unsure: Option<DeviceId>) -> Result<Frontier> {
     let mut stmt = db.prepare("SELECT device, max(seq) FROM ops GROUP BY device")?;
-    let held = stmt
+    let mut held: BTreeMap<DeviceId, u64> = stmt
         .query_map([], |r| {
             Ok((DeviceId(r.get(0)?), r.get::<_, i64>(1)? as u64))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    if let Some(unsure) = unsure {
+        held.remove(&unsure);
+    }
     Ok(Frontier(held))
 }
 
@@ -370,7 +456,7 @@ pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
         "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq >= ?2 {ORDER}"
     ))?;
     let mut ops = Vec::new();
-    for (device, held) in frontier(db)?.0 {
+    for (device, held) in frontier(db, None)?.0 {
         let have = theirs.0.get(&device).copied().unwrap_or(0).min(held);
         let have = to_i64(have, "op number")?;
         for op in stmt.query_map(params![device.0.as_slice(), have], row)? {
@@ -572,37 +658,156 @@ impl<'k> Writer<'k> {
     ) -> Result<()> {
         let hlc = Hlc::after(self.last, now);
         let seq = self.seq + 1;
-        let device = self.key.device();
-        let body = encode(body);
-        let signing: &SigningKey = &self.key.0;
-        let sig = signing
-            .sign(&signed_bytes(
-                self.library,
-                device,
-                &self.prev,
-                seq,
-                hlc,
-                at_ms,
-                &body,
-            ))
-            .to_bytes();
-        insert(
-            db,
-            &SignedOp {
-                device,
-                seq,
-                hlc,
-                at_ms,
-                body,
-                prev: self.prev,
-                sig,
-            },
-        )?;
+        let op = sign(
+            self.key,
+            self.library,
+            self.prev,
+            seq,
+            hlc,
+            at_ms,
+            encode(body),
+        );
+        insert(db, &op)?;
         self.last = hlc;
         self.seq = seq;
-        self.prev = sig;
+        self.prev = op.sig;
         Ok(())
     }
+}
+
+/// Keeps every op of `me` in `ops` that the log lacks or holds
+/// differently, signed by `me` for `library`. Only the Device itself
+/// makes its ops, so finding one means its Catalog was rolled back, as
+/// when it was restored from a backup while its key survived. Returns
+/// whether any was found, now or before.
+pub(crate) fn keep_returned(
+    db: &Connection,
+    library: LibraryId,
+    me: DeviceId,
+    ops: &[SignedOp],
+) -> Result<bool> {
+    for op in ops.iter().filter(|op| op.device == me) {
+        if stored_sig(db, me, op.seq)? == Some(op.sig) || !op.verified(library) {
+            continue;
+        }
+        insert_into(db, "INSERT OR IGNORE INTO returned", op)?;
+    }
+    rolled_back(db)
+}
+
+/// Whether ops of this Device were found elsewhere that the log lacks or
+/// holds differently (`keep_returned`).
+pub(crate) fn rolled_back(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM returned)", [], |r| r.get(0))?)
+}
+
+/// `device`'s first op, when it says that `device` succeeds another.
+pub(crate) fn introduction(db: &Connection, device: DeviceId) -> Result<Option<SignedOp>> {
+    let first = db
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq = 1"),
+            [device.0.as_slice()],
+            row,
+        )
+        .optional()?;
+    Ok(first.filter(|op| matches!(op.body(), Ok(Body::Succeeds { .. }))))
+}
+
+/// Fills `next`, an empty log, for the Device `new`, which takes over
+/// from `old` (this log's own Device, rolled back), so that no number
+/// `old` may have used is used again and no change is lost:
+///
+/// - every other Device's ops, as they are;
+/// - `old`'s ops as far as another Catalog is known to hold them too (the
+///   `returned` ops say so), then the `returned` ops that follow on from
+///   those: what other Catalogs hold of `old`, so they and `next` agree;
+/// - `new`'s ops: first `Body::Succeeds`, vouched for by `old`, then every
+///   other op of `old` either side holds after that point, signed again
+///   by `new` with its clock reading and time kept, so each applies where
+///   it did. A Catalog that took in `old`'s ops made after the rollback
+///   and one that took in those made before it refuse each other's
+///   (`Reason::Reused`), yet both get every change through `new`'s.
+pub(crate) fn succeed(
+    old_db: &Connection,
+    next: &Connection,
+    library: LibraryId,
+    old: &DeviceKey,
+    new: &DeviceKey,
+    now: u64,
+) -> Result<()> {
+    let me = old.device();
+    let mut kept: Vec<SignedOp> = Vec::new();
+    let mut mine: BTreeMap<u64, SignedOp> = BTreeMap::new();
+    for op in all(old_db)? {
+        if op.device == me {
+            mine.insert(op.seq, op);
+        } else {
+            kept.push(op);
+        }
+    }
+    let mut returned: BTreeMap<u64, SignedOp> = BTreeMap::new();
+    let mut stmt = old_db.prepare(&format!(
+        "SELECT {COLUMNS} FROM returned WHERE device = ?1 ORDER BY seq"
+    ))?;
+    for op in stmt.query_map([me.0.as_slice()], row)? {
+        let op = op?;
+        returned.insert(op.seq, op);
+    }
+    // The last of `old`'s ops here that another Catalog holds too: it has
+    // the same op, or the op after it, naming this one's signature. Each
+    // op names the one before, so every op before it is held there too.
+    let shared = (mine.iter().rev())
+        .find(|(seq, op)| {
+            returned.get(seq).is_some_and(|r| r.sig == op.sig)
+                || returned.get(&(*seq + 1)).is_some_and(|r| r.prev == op.sig)
+        })
+        .map_or(0, |(seq, _)| *seq);
+    let mut prev = mine.get(&shared).map_or([0; 64], |op| op.sig);
+    kept.extend(mine.range(..=shared).map(|(_, op)| op.clone()));
+    let mut want = shared + 1;
+    while let Some(op) = returned.get(&want).filter(|op| op.prev == prev) {
+        prev = op.sig;
+        want += 1;
+        kept.push(op.clone());
+    }
+    let mut again: Vec<&SignedOp> = (mine.range(shared + 1..).map(|(_, op)| op))
+        .chain(returned.range(shared + 1..).map(|(_, op)| op))
+        .collect();
+    again.sort_by_key(|op| (op.hlc, op.seq));
+    let mut seen = std::collections::HashSet::new();
+    again.retain(|op| seen.insert(op.sig));
+    // The first of `new`'s ops and the oldest by clock, so wherever they
+    // are sent in clock order its approval comes first.
+    let first_hlc = match again.first() {
+        Some(op) => op.hlc,
+        None => {
+            let last = kept.iter().map(|op| op.hlc).max();
+            Hlc::after(last.unwrap_or(Hlc { ms: 0, count: 0 }), now)
+        }
+    };
+    let proof = old
+        .0
+        .sign(&vouch_bytes(library, me, new.device()))
+        .to_bytes();
+    let succeeds = encode(&Body::Succeeds { old: me, proof });
+    let mut ops = vec![sign(new, library, [0; 64], 1, first_hlc, now, succeeds)];
+    for op in again {
+        let last = ops.last().expect("one at least");
+        let (prev, seq) = (last.sig, last.seq + 1);
+        ops.push(sign(
+            new,
+            library,
+            prev,
+            seq,
+            op.hlc,
+            op.at_ms,
+            op.body.clone(),
+        ));
+    }
+    for op in kept.iter().chain(&ops) {
+        insert(next, op)?;
+    }
+    Ok(())
 }
 
 /// Signs again, for `library`, every op of a log made before ops named
@@ -646,6 +851,12 @@ fn encode(body: &Body) -> Vec<u8> {
         Body::FileKept(file) => {
             w.push(12);
             w.extend_from_slice(&file.0);
+            return w;
+        }
+        Body::Succeeds { old, proof } => {
+            w.push(14);
+            w.extend_from_slice(&old.0);
+            w.extend_from_slice(proof);
             return w;
         }
         Body::Moved {
@@ -839,6 +1050,11 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             device: DeviceId(r.array()?),
             path: r.path()?,
         },
+        14 => {
+            let (old, proof) = (DeviceId(r.array()?), r.array()?);
+            r.end()?;
+            return Ok(Body::Succeeds { old, proof });
+        }
         other => return Err(Error(format!("unknown op kind {other}"))),
     };
     r.end()?;

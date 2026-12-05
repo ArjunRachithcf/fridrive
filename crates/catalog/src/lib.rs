@@ -303,22 +303,29 @@ impl sealed::Run for Summary {
             Ok(n as u64)
         };
         Ok(SummaryOutput {
-            devices: count("devices")?,
+            devices: count(&format!("devices WHERE {CURRENT}"))?,
             files: count("files")?,
             versions: count("versions")?,
         })
     }
 }
 
-/// Every approved Device, in the order they were approved here.
+/// Every approved Device, in the order they were approved here. A Device
+/// another took over from, when its Catalog was rolled back
+/// (`Catalog::succeed`), is left out: its key is retired.
 pub struct Devices;
+
+/// Which rows of `devices` `Devices` and `Summary` count.
+const CURRENT: &str = "id NOT IN (SELECT old FROM successors)";
 
 impl Query for Devices {}
 
 impl sealed::Run for Devices {
     type Output = Vec<DeviceId>;
     fn run(&self, db: &Connection) -> Result<Vec<DeviceId>> {
-        let mut stmt = db.prepare("SELECT id FROM devices ORDER BY rowid")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT id FROM devices WHERE {CURRENT} ORDER BY rowid"
+        ))?;
         Ok(stmt
             .query_map([], |r| r.get(0).map(DeviceId))?
             .collect::<rusqlite::Result<_>>()?)
@@ -775,6 +782,11 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS library (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id BLOB NOT NULL
+             );
+             -- Which Device took over from which (`Catalog::succeed`).
+             CREATE TABLE IF NOT EXISTS successors (
+                 old BLOB PRIMARY KEY,
+                 new BLOB NOT NULL
              );",
         )?;
         conn.execute_batch(log::SCHEMA)?;
@@ -872,9 +884,13 @@ impl Catalog {
     }
 
     /// What this Catalog holds of each Device's changes, for another
-    /// Catalog's `ops_after`.
+    /// Catalog's `ops_after`. Once it was rolled back, this Device's own
+    /// are left out, so the other Catalog sends all it holds of them, for
+    /// `succeed`.
     pub fn frontier(&self) -> Result<Frontier> {
-        log::frontier(&self.lock())
+        let db = self.lock();
+        let unsure = log::rolled_back(&db)?.then(|| self.key.device());
+        log::frontier(&db, unsure)
     }
 
     /// Every change this Catalog holds that `theirs` lacks.
@@ -901,9 +917,14 @@ impl Catalog {
     /// taken in with it), or a change is stamped more than an hour ahead of
     /// this Device's clock; the report says which. The other Devices'
     /// changes are taken in. This Device is always approved here.
+    ///
+    /// A change of this Device that this Catalog lacks or holds
+    /// differently means it was rolled back: see `rolled_back`.
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
         let mut db = self.lock();
         let tx = db.transaction()?;
+        let was_rolled_back = log::rolled_back(&tx)?;
+        let rolled_back = log::keep_returned(&tx, self.library, self.key.device(), &batch.0)?;
         let (mut fresh, mut held_back, forged) =
             log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
         let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
@@ -917,10 +938,21 @@ impl Catalog {
         loop {
             let before = waiting.len();
             waiting.retain(|op| {
+                let body = op.body();
                 if !approved.contains(&op.device()) {
-                    return true;
+                    // A Device taking over from an approved one, which
+                    // vouched for it, is approved with it.
+                    let vouched = matches!(
+                        &body,
+                        Ok(log::Body::Succeeds { old, proof }) if approved.contains(old)
+                            && log::vouches(self.library, *old, op.device(), proof)
+                    );
+                    if !vouched {
+                        return true;
+                    }
+                    approved.insert(op.device());
                 }
-                if let Ok(log::Body::Fact(Fact::DeviceApproved { device })) = op.body() {
+                if let Ok(log::Body::Fact(Fact::DeviceApproved { device })) = body {
                     approved.insert(device);
                 }
                 false
@@ -942,7 +974,7 @@ impl Catalog {
         }
         tx.commit()?;
         drop(db);
-        if !fresh.is_empty() {
+        if !fresh.is_empty() || rolled_back != was_rolled_back {
             self.changed.send_replace(());
         }
         Ok(MergeReport {
@@ -950,6 +982,71 @@ impl Catalog {
             held_back,
             forged,
         })
+    }
+
+    /// Whether this Catalog was rolled back: another Catalog, or a Catalog
+    /// Copy, holds a change of this Device that this one lacks or holds
+    /// differently, as when it was restored from a backup while this
+    /// Device's key survived. Its next change could then reuse a number
+    /// the Device already used, which every other Catalog refuses
+    /// (`Reason::Reused`), so the Device takes a new key (`succeed`).
+    pub fn rolled_back(&self) -> Result<bool> {
+        log::rolled_back(&self.lock())
+    }
+
+    /// Looks in `batch`, such as a Catalog Copy's changes, for changes of
+    /// this Device that this Catalog lacks or holds differently, and keeps
+    /// them for `succeed`, taking nothing in. Returns whether this Catalog
+    /// was rolled back.
+    pub fn check_own(&self, batch: &OpBatch) -> Result<bool> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let was_rolled_back = log::rolled_back(&tx)?;
+        let rolled_back = log::keep_returned(&tx, self.library, self.key.device(), &batch.0)?;
+        tx.commit()?;
+        drop(db);
+        if rolled_back != was_rolled_back {
+            self.changed.send_replace(());
+        }
+        Ok(rolled_back)
+    }
+
+    /// Makes this Library's Catalog anew in `db`, empty until now, for the
+    /// Device whose key is `key`, which takes over from this Device once
+    /// its Catalog was rolled back. Nothing is lost: it holds every change
+    /// this Catalog holds and every change of this Device found elsewhere
+    /// (`check_own`, `merge`). Its first change carries this Device's
+    /// signature naming the new one, so every Catalog where this Device is
+    /// approved approves the new one when it takes the change in, with no
+    /// one asked. The new Device reaches this Device's Stores, Vault
+    /// included, and this Device is left out of `Devices` wherever the
+    /// change is taken in.
+    ///
+    /// This Catalog is left as it is.
+    pub fn succeed(&self, db: Db, key: DeviceKey) -> Result<Catalog> {
+        let next = Catalog::open(db, self.library, key, self.clock.clone())?;
+        {
+            let old = self.lock();
+            let mut conn = next.lock();
+            if !log::empty(&conn)? {
+                return Err(Error("the Catalog to take over into is not empty".into()));
+            }
+            let tx = conn.transaction()?;
+            let now = self.clock.now_ms();
+            log::succeed(&old, &tx, self.library, &self.key, &next.key, now)?;
+            apply::replay(&tx)?;
+            tx.commit()?;
+        }
+        Ok(next)
+    }
+
+    /// When this Device took over from another (`succeed`), its first
+    /// change, which carries the other's signature naming it. A Catalog
+    /// that has not taken it in does not know this Device yet, so this is
+    /// what it is shown first.
+    pub fn introduction(&self) -> Result<Option<OpBatch>> {
+        let first = log::introduction(&self.lock(), self.key.device())?;
+        Ok(first.map(|op| OpBatch(vec![op])))
     }
 
     /// Every write from now on, as a coalesced stream.

@@ -6,7 +6,7 @@
 //! post-quantum key exchange X25519MLKEM768; any other is closed before a
 //! byte is read or written (ADR 0008).
 //!
-//! Three protocols run over a Link:
+//! Four protocols run over a Link:
 //!
 //! - `fridrive/join/1`: a Device without a Library asks to join (`join`
 //!   and the invite secret from the ticket; a request without an open
@@ -26,8 +26,15 @@
 //!   its Vault. The asker writes them into its own Vault and checks they
 //!   make the very Version the Catalog records.
 //!
-//! A Device not approved in the Library is refused on either before it
-//! sends or is sent anything.
+//! - `fridrive/succeed/1`: a Device that took a new key because its
+//!   Catalog was rolled back (see `library`) sends its first change, which
+//!   carries its old key's signature naming the new one. The Device asked
+//!   takes it in, which approves the new key if the old one is approved
+//!   there, and answers whether it now is. Nothing is sent back, so a
+//!   Device not approved learns nothing from it.
+//!
+//! A Device not approved in the Library is refused on sync and get before
+//! it sends or is sent anything.
 //!
 //! # Keeping in sync
 //!
@@ -75,6 +82,7 @@ use crate::health::Health;
 const JOIN_ALPN: &[u8] = b"fridrive/join/1";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
 const GET_ALPN: &[u8] = b"fridrive/get/1";
+const SUCCEED_ALPN: &[u8] = b"fridrive/succeed/1";
 
 /// Why a connection was closed, as its close code.
 const NOT_POST_QUANTUM: u32 = 1;
@@ -275,6 +283,9 @@ struct Shared {
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
+    /// The Devices this one showed its first change to since the Agent
+    /// started, when it took over from another (`fridrive/succeed/1`).
+    introduced: Mutex<std::collections::HashSet<DeviceId>>,
 }
 
 impl Default for Shared {
@@ -287,6 +298,7 @@ impl Default for Shared {
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
             refused: Mutex::default(),
+            introduced: Mutex::default(),
         }
     }
 }
@@ -432,7 +444,12 @@ impl Links {
         health: Arc<Health>,
         woke: watch::Receiver<()>,
     ) -> Result<Links, String> {
-        let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
+        let alpns = vec![
+            JOIN_ALPN.to_vec(),
+            SYNC_ALPN.to_vec(),
+            GET_ALPN.to_vec(),
+            SUCCEED_ALPN.to_vec(),
+        ];
         let endpoint = bind(device_key, alpns).await?;
         let shared: Arc<Shared> = Arc::default();
         let links = Links {
@@ -476,6 +493,8 @@ impl Links {
         loop {
             match self.catalog.read(Devices) {
                 Ok(devices) => {
+                    // A Device another took over from is not synced with.
+                    workers.retain(|device, _| devices.contains(device));
                     for device in devices {
                         if device == self.device() || workers.contains_key(&device) {
                             continue;
@@ -552,13 +571,27 @@ impl Links {
     /// after long away catches up over several. `MAX_ROUNDS` keeps a
     /// Device that always claims news from holding the worker. `health`
     /// is told how it went.
+    ///
+    /// Once this Catalog is found rolled back, the sync asks for every
+    /// change of this Device the other holds, then starts the Agent again
+    /// to take a new key (see `library`).
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
+        let rolled_back = || self.catalog.rolled_back().map_err(|e| e.to_string());
         let synced = async {
+            let known = rolled_back()?;
+            self.introduce(device).await?;
             for _ in 0..MAX_ROUNDS {
                 let (here, there) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
                     break;
                 }
+            }
+            if rolled_back()? {
+                if !known {
+                    // Its Frontier now leaves this Device out.
+                    self.sync_round(device).await?;
+                }
+                crate::library::restart();
             }
             Ok::<(), String>(())
         }
@@ -576,6 +609,42 @@ impl Links {
             Err(_) => {}
         }
         synced
+    }
+
+    /// Shows `device` this Device's first change, when it took over from
+    /// another, once since the Agent started (`fridrive/succeed/1`), so
+    /// `device` approves it before they sync.
+    async fn introduce(&self, device: DeviceId) -> Result<(), String> {
+        let first = self.catalog.introduction().map_err(|e| e.to_string())?;
+        let Some(first) = first else {
+            return Ok(());
+        };
+        if (self.shared.introduced.lock().expect("never poisoned")).contains(&device) {
+            return Ok(());
+        }
+        let conn = connect(&self.endpoint, self.addresses.of(device)?, SUCCEED_ALPN).await?;
+        let failed = |e: &dyn std::fmt::Display| format!("introducing this Device failed: {e}");
+        let answered = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
+            write_blob(&mut send, &first.to_bytes()).await?;
+            send.finish().map_err(|e| failed(&e))?;
+            let mut answer = [0; 1];
+            tokio::time::timeout(ANSWER_WAIT, recv.read_exact(&mut answer))
+                .await
+                .map_err(|_| failed(&"the other Device never answered"))?
+                .map_err(|e| failed(&e))?;
+            Ok::<_, String>(answer == *b"y")
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        if !answered? {
+            return Err(format!(
+                "Device {device} does not approve this Device: the Device it took over \
+                 from is not approved there"
+            ));
+        }
+        (self.shared.introduced.lock().expect("never poisoned")).insert(device);
+        Ok(())
     }
 
     /// One round of `sync`: how many changes were new here, and there.
@@ -810,6 +879,13 @@ impl Serving {
                             Ok(())
                         }
                     },
+                    SUCCEED_ALPN => match serving.shared.joins.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.succeed(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
+                        }
+                    },
                     _ => Ok(()),
                 };
                 if let Err(e) = result {
@@ -963,6 +1039,29 @@ impl Serving {
         send.finish().map_err(|e| e.to_string())?;
         self.links.health.synced(device, false);
         // Until the asker has read the answer and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+        Ok(())
+    }
+
+    /// Takes in the first change of a Device that took over from another
+    /// (`fridrive/succeed/1`), and says whether it is approved now. Only
+    /// that Device's own changes are taken, and `merge` approves it only
+    /// when the Device it names is approved here and signed for it.
+    async fn succeed(&self, conn: &Connection) -> Result<(), String> {
+        let device = device_of(conn);
+        let (mut send, mut recv) = accept(conn).await?;
+        let first = tokio::time::timeout(HANDSHAKE_WAIT, read_blob(&mut recv, MAX_SMALL))
+            .await
+            .map_err(|_| "the other Device did not say what it wants".to_owned())??;
+        let first = OpBatch::from_bytes(&first).map_err(|e| e.to_string())?;
+        if first.0.is_empty() || first.0.iter().any(|op| op.device() != device) {
+            conn.close(NOT_APPROVED.into(), b"only a Device's own change is taken");
+            return Ok(());
+        }
+        self.catalog.merge(first).await.map_err(|e| e.to_string())?;
+        let approved = (self.catalog.read(Devices).map_err(|e| e.to_string())?).contains(&device);
+        write_paced(&mut send, if approved { b"y" } else { b"n" }).await?;
+        send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())
     }

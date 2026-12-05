@@ -1,0 +1,8 @@
+# A rolled-back Device takes a new key that its old key vouches for
+
+When a Device's `library.sqlite` is restored from a backup while its keys stay, its next change reuses a number other Catalogs already hold a different change under, and they hold the Device back (`Reused`). Only a Device makes its own changes, so as soon as another Device or a Catalog Copy in a Store shows it a change of its own that its Catalog lacks, it knows it was rolled back. It never signs another change under the old key: like a recovered Device (ADR 0009), it starts again under a new Device key, which is also its new iroh key (ADR 0008). Its new Catalog holds every change it held or was shown, keeps the old Device's changes as far as other Catalogs hold them too, and signs again under the new key every other change of the old Device, its clock reading kept, so a Catalog that took in the changes made after the rollback and one that took in those lost by it each get the other's. The new key's first change carries the old key's signature naming it: every Catalog where the old Device is approved approves the new one when it takes that change in, the new Device reaches the old one's Stores, its Vault included, and the old Device is no longer listed or synced with. The user approves nothing again. The old key and Catalog are moved to `retired/`, never deleted.
+
+## Considered Options
+
+- **Carry on under the old key after the newest change other Devices hold**: needs no approval, but the Device can never be sure it has seen its newest change (a Store or Device not reached may hold more), so it could still reuse a number.
+- **Have the user approve the new key with `fri invite`**: works today, but asks the user to do what the old key can prove on its own.
