@@ -478,3 +478,45 @@ async fn a_removed_key_that_removes_its_remover_back_approves_no_one_first() {
     }
     assert_eq!(c.catalog.read(Devices).unwrap(), vec![c.key.device()]);
 }
+
+#[tokio::test]
+async fn the_first_device_removing_one_before_taking_in_its_changes_goes_on() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    // B's approval of A, made when it joined, reaches A only after A
+    // removed B.
+    remove(a, b).await;
+    send(b, a).await;
+    assert_eq!(a.catalog.stopped().unwrap(), None);
+    rule(a, 2).await;
+    assert_eq!(a.catalog.read(Devices).unwrap(), vec![a.key.device()]);
+}
+
+#[tokio::test]
+async fn a_device_approved_and_removed_before_it_synced_leaves_the_others_going() {
+    let devices = library(2).await;
+    let (a, c) = (&devices[0], &devices[1]);
+    // C lets D in and removes it before taking in anything D did.
+    let d = device(4);
+    let approve = |device: &Device| Fact::DeviceApproved {
+        device: device.key.device(),
+    };
+    c.catalog
+        .record(Origin::User, vec![approve(&d)])
+        .await
+        .unwrap();
+    d.catalog
+        .record(Origin::User, vec![approve(c)])
+        .await
+        .unwrap();
+    send(c, &d).await;
+    remove(c, &d).await;
+    gossip(&[a, c, &d]).await;
+    for x in [a, c] {
+        assert_eq!(x.catalog.stopped().unwrap(), None);
+    }
+    assert_eq!(d.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    rule(c, 2).await;
+    send(c, a).await;
+    assert_eq!(rule_of(a), Some(2));
+}

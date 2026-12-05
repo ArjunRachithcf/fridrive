@@ -92,8 +92,9 @@ pub(crate) struct Standing {
     authority: BTreeMap<DeviceId, u64>,
     /// The removals that count, by their Device and number.
     weighed: BTreeSet<(DeviceId, u64)>,
-    /// Whether another Device approved `me` but no such approval counts,
-    /// as when the Device that approved it was cut off before it did.
+    /// Whether `me` joined, approved by another Device, but no approval of
+    /// it counts, as when the Device that approved it was cut off before
+    /// it did. A Device that made or rebuilt the Library approved itself.
     unapproved: bool,
 }
 
@@ -122,16 +123,17 @@ impl Standing {
             let before = removals.len();
             removals.retain(|g| approved.contains(&g.by));
             if removals.len() == before {
-                let unapproved = {
-                    let of_me = (grants.iter())
-                        .filter(|g| g.by != me && matches!(g.what, What::Approves(d) if d == me));
-                    let mut of_me = of_me.peekable();
-                    of_me.peek().is_some()
-                        && !of_me.any(|g| {
-                            approved.contains(&g.by)
-                                && authority.get(&g.by).is_none_or(|upto| g.seq <= *upto)
-                        })
-                };
+                // A Device that made the Library, or rebuilt it, approved
+                // itself; one that joined needs another's approval to count.
+                let of_me: Vec<&Grant> = (grants.iter())
+                    .filter(|g| matches!(g.what, What::Approves(d) if d == me))
+                    .collect();
+                let unapproved = of_me.iter().any(|g| g.by != me)
+                    && !of_me.iter().any(|g| {
+                        g.by == me
+                            || (approved.contains(&g.by)
+                                && authority.get(&g.by).is_none_or(|upto| g.seq <= *upto))
+                    });
                 return Standing {
                     approved,
                     cut,
