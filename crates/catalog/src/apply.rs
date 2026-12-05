@@ -20,7 +20,8 @@ use crate::{
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
 /// Paths are canonical already.
-pub(crate) fn check(db: &Connection, fact: &Fact) -> Result<()> {
+/// `by` is this Device.
+pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
     match fact {
         Fact::DeviceApproved { .. } => {}
         Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {
@@ -143,6 +144,11 @@ pub(crate) fn check(db: &Connection, fact: &Fact) -> Result<()> {
             device,
             path,
         } => {
+            if *device != by {
+                return Err(Error(
+                    "only a Device itself records that it reaches a Store".into(),
+                ));
+            }
             if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
                 return Err(Error(format!("no local-disk Store {store}")));
             }
@@ -195,9 +201,9 @@ pub(crate) fn body(db: &Connection, fact: Fact) -> Result<Body> {
     })
 }
 
-/// Makes the change `body` says, which happened at `at_ms`. Returns
-/// whether anything changed.
-pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
+/// Makes the change `body` says, which the Device `by` signed and which
+/// happened at `at_ms`. Returns whether anything changed.
+pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> Result<bool> {
     let at = to_i64(at_ms, "clock time")?;
     let fact = match body {
         Body::FileKept(file) => {
@@ -303,6 +309,9 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
             "UPDATE stores SET path = ?2 WHERE id = ?1 AND kind = ?3 AND path != ?2",
             params![store.0.as_slice(), bytes(path), LOCAL_DISK],
         )?,
+        // Only the Device that reaches it says so, so no other Device can
+        // take a Store away from the one it is plugged into.
+        Fact::StoreReached { device, .. } if *device != by => 0,
         Fact::StoreReached {
             store,
             device,
@@ -353,7 +362,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64) -> Result<bool> {
 /// Applies `ops`, which come after every op applied so far, in order.
 pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
     for op in ops {
-        apply(db, &op.body()?, op.at_ms())?;
+        apply(db, &op.body()?, op.at_ms(), op.device())?;
     }
     Ok(())
 }

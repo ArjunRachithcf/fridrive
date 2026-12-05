@@ -476,8 +476,12 @@ impl Mover {
             };
             let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
             // The maps of the Vaults whose Catalog Copies the Store holds,
-            // read once it is needed.
+            // read once it is needed. When they cannot be read, the Store
+            // is not checked this time: a Copy another Vault wrote there
+            // cannot be told from one that lost its packs.
             let mut maps: Option<Vec<PackMap>> = None;
+            let mut lost_here = Vec::new();
+            let mut unreadable = false;
             for copy in copies {
                 // A Version this Vault does not hold cannot be checked, nor
                 // copied again, from this Device.
@@ -487,12 +491,18 @@ impl Mover {
                 if names.iter().all(|name| held.contains(name.as_str())) {
                     continue;
                 }
-                let maps = maps.get_or_insert_with(|| {
-                    // Unreadable: only this Vault's packs are looked for.
-                    catalog_copies(&store, &self.library_key)
-                        .map(|found| found.copies.into_iter().map(|c| c.map).collect())
-                        .unwrap_or_default()
-                });
+                if maps.is_none() {
+                    match catalog_copies(&store, &self.library_key) {
+                        Ok(found) => {
+                            maps = Some(found.copies.into_iter().map(|c| c.map).collect());
+                        }
+                        Err(_) => {
+                            unreadable = true;
+                            break;
+                        }
+                    }
+                }
+                let maps = maps.as_deref().unwrap_or_default();
                 let versions = self
                     .catalog
                     .read(Versions(copy.file))
@@ -501,11 +511,14 @@ impl Mover {
                     fridrive_vault::mapped_into(&version, maps, |name| held.contains(name))
                 });
                 if !another {
-                    lost.push(Fact::CopyLost {
+                    lost_here.push(Fact::CopyLost {
                         version: copy.version,
                         store: record.store,
                     });
                 }
+            }
+            if !unreadable {
+                lost.extend(lost_here);
             }
         }
         Ok(lost)

@@ -27,7 +27,8 @@ pub struct Read {
 
 /// The Library root key whose Recovery phrase is `words`.
 pub fn key_of(words: &[String]) -> Result<[u8; 32], String> {
-    let phrase = bip39::Mnemonic::parse_in(bip39::Language::English, words.join(" "))
+    let joined = zeroize::Zeroizing::new(words.join(" "));
+    let phrase = bip39::Mnemonic::parse_in(bip39::Language::English, joined.as_str())
         .map_err(|e| format!("that is not a Recovery phrase ({e}); nothing was changed"))?;
     phrase.to_entropy().try_into().map_err(|_| {
         "that is not a FriDrive Recovery phrase, which has 24 words; nothing was changed".into()
@@ -62,7 +63,12 @@ pub fn read(library: &str, library_key: &[u8; 32], folders: &[PathBuf]) -> Resul
             return Err(not_ours());
         }
         let store: StoreId = store.parse().map_err(|_| not_ours())?;
-        if read.stores.iter().any(|(s, _)| *s == store) {
+        if let Some((_, first)) = read.stores.iter().find(|(s, _)| *s == store) {
+            read.warnings.push(format!(
+                "{} is the same Store as {}, which is used instead",
+                folder.display(),
+                first.display()
+            ));
             continue;
         }
         let found = catalog_copies(&LocalDisk::open(folder.clone(), &marker), library_key)

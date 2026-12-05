@@ -475,7 +475,14 @@ impl Agent {
     /// Device without one. Everything is read and checked before anything
     /// is written, so a wrong phrase changes nothing.
     async fn recover(&self, params: Value) -> Result<Value, RpcError> {
-        let Recover { phrase, stores } = parse(params)?;
+        // Never echoed back: the parameters hold the Recovery phrase.
+        let Recover { phrase, stores } = serde_json::from_value(params).map_err(|_| {
+            rpc_error(
+                RpcError::INVALID_PARAMS,
+                "recover takes the phrase as a list of words and the Stores as a list of paths",
+            )
+        })?;
+        let phrase = zeroize::Zeroizing::new(phrase);
         let failed = |why: String| rpc_error(RpcError::RECOVER_FAILED, why);
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         // Held throughout, so no other Library is made meanwhile.
@@ -513,7 +520,7 @@ impl Agent {
         let (recovered, warnings) =
             Library::recover(&self.home, library_key, read.ops, read.stores)
                 .await
-                .map_err(internal)?;
+                .map_err(failed)?;
         let summary = recovered.catalog.read(Summary).map_err(internal)?;
         *library = Some(recovered);
         Ok(to_value(Recovered {
@@ -736,7 +743,12 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let mut reader = BufReader::new(read);
     loop {
         let (reply, close) = match read_line(&mut reader).await {
-            Ok(Line::Text(line)) => (answer(&agent, &line).await, false),
+            Ok(Line::Text(mut line)) => {
+                let reply = answer(&agent, &line).await;
+                // A request can carry the Recovery phrase.
+                zeroize::Zeroize::zeroize(&mut line);
+                (reply, false)
+            }
             Ok(Line::TooLong) => (
                 Some(Response::err(
                     Value::Null,

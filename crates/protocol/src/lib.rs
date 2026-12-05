@@ -548,7 +548,10 @@ impl Client {
             method: method.into(),
             params,
         };
-        let mut line = serde_json::to_string(&request).expect("a request always serialises");
+        // Wiped once sent: a request can carry the Recovery phrase.
+        let mut line = zeroize::Zeroizing::new(
+            serde_json::to_string(&request).expect("a request always serialises"),
+        );
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
@@ -693,15 +696,13 @@ impl Client {
         phrase: &[String],
         stores: &[PathBuf],
     ) -> Result<Recovered, ClientError> {
-        let params = Recover {
+        let mut params = Recover {
             phrase: phrase.to_vec(),
             stores: stores.to_vec(),
         };
-        self.call(
-            method::RECOVER,
-            serde_json::to_value(params).expect("serialises"),
-        )
-        .await
+        let value = serde_json::to_value(&params).expect("serialises");
+        zeroize::Zeroize::zeroize(&mut params.phrase);
+        self.call(method::RECOVER, value).await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

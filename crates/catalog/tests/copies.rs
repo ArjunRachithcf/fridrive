@@ -370,7 +370,8 @@ async fn a_moved_store_keeps_its_copies() {
 async fn a_store_reached_by_another_device_keeps_its_copies() {
     let catalog = catalog();
     let (store, theirs) = (StoreId::new(), StoreId::new());
-    let new = DeviceId([2; 32]);
+    // The Device recording it: `catalog` signs with this key.
+    let new = DeviceKey::from_bytes(&[7; 32]).device();
     record(
         &catalog,
         vec![
@@ -399,6 +400,13 @@ async fn a_store_reached_by_another_device_keeps_its_copies() {
         device: new,
         path: PathBuf::from(path),
     };
+    // Only by the Device that reaches it.
+    let for_another = Fact::StoreReached {
+        store,
+        device: ME,
+        path: PathBuf::from("/media/backup"),
+    };
+    assert!(record(&catalog, vec![for_another]).await.is_err());
     // Not onto a folder that Device already has a Store in.
     assert!(
         record(&catalog, vec![reached("/mnt/backup")])

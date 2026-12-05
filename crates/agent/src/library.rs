@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, StoreId,
-    StoreKind, Stores, SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, Reason,
+    StoreId, StoreKind, Stores, SystemClock,
 };
 
 use fridrive_vault::Vault;
@@ -333,16 +333,33 @@ async fn take_in(
     // another taken in; a change held in several is taken once.
     let all = OpBatch(ops.into_iter().flat_map(|batch| batch.0).collect());
     let report = catalog.merge(all).await.map_err(|e| e.to_string())?;
+    // A change left out takes every change after it, and every Device it
+    // approved, with it, and nothing brings it back later: no Device sends
+    // it and the Stores are read only now. So recovery fails whole, and
+    // can be run again once the cause is fixed.
     if report.forged > 0 {
-        warn(format!(
-            "{} changes in the Catalog Copies were not signed by the Device they name",
+        return Err(format!(
+            "{} changes in the Catalog Copies are not signed by the Device they name; \
+             nothing was changed",
             report.forged
         ));
     }
-    for held in report.held_back {
-        warn(format!(
-            "the changes of Device {} from one on ({:?})",
-            held.device, held.reason
+    if let Some(held) = report.held_back.first() {
+        let why = match held.reason {
+            Reason::Ahead => {
+                "are dated more than an hour ahead of this Device's clock; \
+                              set the clock right and recover again"
+            }
+            Reason::Reused => {
+                "number two different changes the same; recover from one Store at a \
+                 time to find the one whose Catalog Copy disagrees"
+            }
+            Reason::Unreadable => "cannot be read by this version of FriDrive",
+            Reason::NotApproved => "were made by a Device no founder approved",
+        };
+        return Err(format!(
+            "the changes of Device {} in the Catalog Copies {why}; nothing was changed",
+            held.device
         ));
     }
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
@@ -380,6 +397,10 @@ async fn take_in(
 /// Vault was a Store), so each is recorded as a Copy there. A Device that
 /// joined or recovered a Library finds other Devices' Vaults recorded, and
 /// its own new Vault holds none of their Versions.
+///
+/// In a Library of several Devices made before then, only the first to
+/// start since is credited so; another Device's Vault is a Store holding
+/// none, and its Versions are fetched from that Device or a Store.
 async fn vault_store(
     catalog: &Catalog,
     device: DeviceId,

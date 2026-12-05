@@ -11,6 +11,7 @@ use fridrive_protocol::{
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
+use zeroize::{Zeroize, Zeroizing};
 
 const USAGE: &str = "usage: fri <command>
 
@@ -196,18 +197,22 @@ async fn recover(folders: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The words of the Recovery phrase, from standard input, as typed or as
-/// `fri init` showed them, numbered.
-fn read_phrase() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+/// `fri init` showed them, numbered. Typed at a terminal, they are not
+/// shown. What was read is wiped once done with.
+fn read_phrase() -> Result<Zeroizing<Vec<String>>, Box<dyn std::error::Error>> {
     use std::io::IsTerminal;
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprint!("Recovery phrase (24 words): ");
+    let _hidden = if stdin.is_terminal() {
+        eprint!("Recovery phrase (24 words, not shown as you type): ");
         std::io::stderr().flush()?;
-    }
-    let mut words = Vec::new();
-    let mut line = String::new();
+        Some(Unechoed::start()?)
+    } else {
+        None
+    };
+    let mut words = Zeroizing::new(Vec::new());
+    let mut line = Zeroizing::new(String::new());
     while words.len() < 24 {
-        line.clear();
+        line.zeroize();
         if stdin.read_line(&mut line)? == 0 {
             break;
         }
@@ -218,6 +223,36 @@ fn read_phrase() -> Result<Vec<String>, Box<dyn std::error::Error>> {
         );
     }
     Ok(words)
+}
+
+/// The terminal on standard input, not echoing what is typed until this
+/// is dropped.
+struct Unechoed(libc::termios);
+
+impl Unechoed {
+    fn start() -> std::io::Result<Unechoed> {
+        // SAFETY: tcgetattr fills the termios it is given; it is read only
+        // once that succeeded.
+        let mut was = unsafe { std::mem::zeroed::<libc::termios>() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut was) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut quiet = was;
+        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag |= libc::ECHONL;
+        // SAFETY: a termios got from tcgetattr, with flags changed.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Unechoed(was))
+    }
+}
+
+impl Drop for Unechoed {
+    fn drop(&mut self) {
+        // SAFETY: puts back the termios tcgetattr gave.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+    }
 }
 
 fn render_recovered(r: &fridrive_protocol::Recovered) -> String {

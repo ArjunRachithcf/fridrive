@@ -12,7 +12,7 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, SystemClock,
 };
 use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, socket_path};
-use fridrive_store::{LocalDisk, catalog_copies};
+use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
 struct RunningAgent {
     child: Child,
@@ -287,6 +287,77 @@ async fn keys_left_without_a_catalog_are_never_replaced() {
     );
     assert!(!home.join("keys/device.key").exists());
     assert!(!home.join("library.sqlite").exists());
+}
+
+#[tokio::test]
+async fn a_change_that_cannot_be_taken_in_fails_the_whole_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (real.join("home"), real.join("disk"));
+    std::fs::create_dir(&disk).unwrap();
+    let key = [6; 32];
+    let library = library_id(&key);
+    let marker = format!("{library} {}", fridrive_catalog::StoreId::new());
+    let store = LocalDisk::create(disk.clone(), &marker).unwrap();
+
+    // One Device's Catalog, and the same Device's again after it was
+    // restored from a backup: two changes under one number.
+    for (n, at) in [(1u8, 1_000u64), (2, 2_000)] {
+        let catalog = Catalog::open(
+            Db::Memory,
+            library,
+            DeviceKey::from_bytes(&[1; 32]),
+            Arc::new(Fixed(at)),
+        )
+        .unwrap();
+        let founder = DeviceKey::from_bytes(&[1; 32]).device();
+        catalog
+            .record(Origin::User, vec![Fact::DeviceApproved { device: founder }])
+            .await
+            .unwrap();
+        let vault = fridrive_vault::Vault::open(&real.join(format!("vault{n}")), &key).unwrap();
+        let copy = CatalogCopy {
+            catalog: catalog.ops_after(&Default::default()).unwrap().to_bytes(),
+            map: vault.map().unwrap(),
+        };
+        put_catalog(&store, &key, &copy).unwrap();
+    }
+
+    let agent = start(&home).await;
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let error = rpc_error(
+        agent
+            .client()
+            .await
+            .recover(&phrase, &[disk])
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(error.code, RpcError::RECOVER_FAILED, "{}", error.message);
+    assert!(
+        error.message.contains("two different changes"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("nothing was changed"),
+        "{}",
+        error.message
+    );
+    assert!(!home.join("keys/library.key").exists());
+    assert!(!home.join("library.sqlite").exists());
+}
+
+struct Fixed(u64);
+
+impl fridrive_catalog::Clock for Fixed {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
 }
 
 /// The id of the Library whose root key is `key`, as the Agent derives it.

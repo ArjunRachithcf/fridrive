@@ -832,8 +832,10 @@ version = "0.0.0"
 dependencies = [
  "fridrive-protocol",
  "jiff",
+ "libc",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -860,6 +862,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -890,6 +893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
