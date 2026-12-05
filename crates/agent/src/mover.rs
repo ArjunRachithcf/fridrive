@@ -39,12 +39,35 @@
 //! map in the Store's Catalog Copies (see `catalog_copies`) places its
 //! chunks in are all there, whatever this Vault holds of it.
 //!
-//! Only names are compared, so a pack damaged in place (truncated by a
-//! power cut, say) is not found: its Copy keeps counting, and a later
-//! Version needing that pack meets `Differs` and goes to another Store.
-//! Finding it needs reading or hashing what each Store holds, and
-//! repairing it needs telling a damaged pack from a foreign file under its
-//! name; both are left for ticket #41.
+//! # Damaged packs
+//!
+//! A pack can also be damaged in place, such as one cut short by a power
+//! cut on a disk without a journal. Each check looks at the packs this
+//! Vault put in the Store that a Copy there needs:
+//!
+//! - their lengths, which the listing gives, against the Vault's, so a
+//!   pack cut short or grown is found at the next check;
+//! - and the bytes of one of them, in turn, hashed against the hash the
+//!   Vault kept when it first gave that pack out (see
+//!   [`fridrive_vault::Vault::given_hash`]), so damage that keeps the
+//!   length is found within one check per such pack. The turn is kept in
+//!   `checked-packs.json` beside the Library, so a restart does not start
+//!   it over. Each check reads at most one pack from each Store, so a
+//!   Store that is slow or costly to read (Proton) is never read whole.
+//!
+//! A damaged pack is deleted, so its Copies are recorded as lost as if it
+//! had gone, and the Planner has it put again from the Vault. Only a pack
+//! a recorded Copy needs is ever deleted: a Copy is recorded only once a
+//! put found or left the very same bytes there, so anything else under
+//! that name came after and is damage. A file under the name of a pack no
+//! Copy in that Store needs, such as one that was there before the put
+//! and made it meet `Differs`, is never touched.
+//!
+//! Nor is a Store's pack deleted unless the Vault's own is whole: it must
+//! still have the hash it was first given out with, or, for a pack first
+//! given out before the Vault kept hashes, every Version with a chunk in
+//! it must read back from the Vault. Otherwise the Store's pack, damaged
+//! or not, may be the only one left of some chunks, and it is kept.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -59,7 +82,9 @@
 //! Unix epoch after a move first needs it, on a schedule no save moves, so
 //! when a pack closes says nothing about when a File in it was saved.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -86,6 +111,8 @@ const BATCH: Duration = Duration::from_secs(10);
 /// How often the Stores are checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
+/// Where the pack each Store's checks read last is kept, in the home.
+const TURNS: &str = "checked-packs.json";
 
 /// A duration in milliseconds from the environment variable `var`, or
 /// `default`.
@@ -98,8 +125,11 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 
 /// Plans and carries out moves until the Agent stops, telling `health`
 /// how each Store does, and trying every Store again when `woke` says the
-/// Device woke from sleep.
+/// Device woke from sleep. Keeps which pack each Store's checks read last
+/// in `home`.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
+    home: &Path,
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
     device: DeviceId,
@@ -111,6 +141,7 @@ pub fn start(
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
     let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
+    let turns_path = home.join(TURNS);
     let fresh = {
         let catalog = catalog.clone();
         move || Mover {
@@ -125,6 +156,9 @@ pub fn start(
             retry,
             checked: None,
             names_of: HashMap::new(),
+            lens: HashMap::new(),
+            turns: read_turns(&turns_path),
+            turns_path: turns_path.clone(),
             waiting: None,
             put: HashMap::new(),
             carried: HashMap::new(),
@@ -220,10 +254,16 @@ struct Mover {
     retry: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
-    /// The names of the packs each Version needs, as the Vault found them
-    /// for a check. They never change: a Version's chunks stay in the packs
+    /// The numbers and names of the packs each Version needs, as the Vault
+    /// found them for a check. They never change: a Version's chunks stay in the packs
     /// they were written to, and a Vault made again comes with a new Mover.
-    names_of: HashMap<VersionId, Vec<String>>,
+    names_of: HashMap<VersionId, Vec<(u32, String)>>,
+    /// The lengths of the Vault's closed packs, by number; a closed pack
+    /// never changes.
+    lens: HashMap<u32, u64>,
+    /// The name of the pack each Store's checks read last, by Store.
+    turns: HashMap<String, String>,
+    turns_path: PathBuf,
     /// The pack being filled that a move is waiting for, and when it
     /// closes. Kept until that pack closes, so no run puts its close off.
     /// An `Instant`, so a wall clock set back does not hold it open.
@@ -443,6 +483,7 @@ impl Mover {
                 .list()
                 .map_err(|e| Failed::Store(e.to_string()))?
                 .into_iter()
+                .map(|l| l.name)
                 .collect();
             for (n, name) in remembered.drain(..) {
                 if held.contains(&name) {
@@ -502,7 +543,8 @@ impl Mover {
     fn lost(&mut self) -> Result<Vec<Fact>, String> {
         let placements = self.catalog.read(Placements).map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
-        for record in self.catalog.read(Stores).map_err(|e| e.to_string())? {
+        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        'stores: for record in stores.iter().cloned() {
             if !matches!(record.kind, StoreKind::LocalDisk { device, .. } if device == self.device)
             {
                 continue;
@@ -526,7 +568,63 @@ impl Mover {
             if copies.is_empty() {
                 continue;
             }
-            let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
+            let mut held: HashMap<&str, u64> =
+                held.iter().map(|l| (l.name.as_str(), l.len)).collect();
+            // The Versions whose Copies here are recorded lost already.
+            let mut lost_versions = HashSet::new();
+            // This Vault's packs held here that a Copy here needs, with
+            // those Copies.
+            let mut needed: BTreeMap<String, (u32, Vec<&Placement>)> = BTreeMap::new();
+            for &copy in &copies {
+                let names = self.pack_names(copy).map(<[_]>::to_vec);
+                for (n, name) in names.unwrap_or_default() {
+                    if held.contains_key(name.as_str()) {
+                        needed.entry(name).or_insert((n, Vec::new())).1.push(copy);
+                    }
+                }
+            }
+            let damaged = match self.damaged(record.store, &store, &needed, &held) {
+                Ok(damaged) => damaged,
+                Err(e) => {
+                    self.store_failed(record.store, &e);
+                    continue;
+                }
+            };
+            for name in &damaged {
+                let n = needed[name].0;
+                if let Err(e) = self.vault_whole(n, &placements) {
+                    eprintln!(
+                        "fridrive-agent: pack {name} in Store {} differs from this Device's, \
+                         but this Device's is damaged, so the Store's is kept: {e}",
+                        record.store
+                    );
+                    continue;
+                }
+                eprintln!(
+                    "fridrive-agent: Store {} holds pack {name} damaged; putting it again",
+                    record.store
+                );
+                let deleted = PackName::new(name.as_str())
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
+                if let Err(e) = deleted {
+                    self.store_failed(record.store, &e);
+                    // The rest of the Store is not checked now.
+                    continue 'stores;
+                }
+                held.remove(name.as_str());
+                // Its Copies are lost now, whatever the names check below
+                // can tell.
+                for copy in &needed[name].1 {
+                    if lost_versions.insert(copy.version) {
+                        lost.push(Fact::CopyLost {
+                            version: copy.version,
+                            store: record.store,
+                        });
+                    }
+                }
+            }
+            let held: HashSet<&str> = held.into_keys().collect();
             // The maps of the Vaults whose Catalog Copies the Store holds,
             // read once it is needed. When any of them cannot be read, the
             // Store is not checked this time: a Copy another Vault wrote
@@ -540,7 +638,9 @@ impl Mover {
                 let Some(names) = self.pack_names(copy) else {
                     continue;
                 };
-                if names.iter().all(|name| held.contains(name.as_str())) {
+                if lost_versions.contains(&copy.version)
+                    || names.iter().all(|(_, name)| held.contains(name.as_str()))
+                {
                     continue;
                 }
                 if maps.is_none() {
@@ -573,18 +673,134 @@ impl Mover {
                 lost.extend(lost_here);
             }
         }
+        self.keep_turns(&stores);
         Ok(lost)
     }
 
-    /// The names of the packs `copy`'s Version needs, found in the Vault
-    /// once per Version; `None` when the Vault cannot tell.
-    fn pack_names(&mut self, copy: &Placement) -> Option<&[String]> {
+    /// Keeps where each Store's turn is, for the Stores there still are,
+    /// replacing what was kept whole.
+    fn keep_turns(&mut self, stores: &[fridrive_catalog::StoreRecord]) {
+        let ids: HashSet<String> = stores.iter().map(|s| s.store.to_string()).collect();
+        self.turns.retain(|id, _| ids.contains(id));
+        let Ok(json) = serde_json::to_vec(&self.turns) else {
+            return;
+        };
+        let partial = self.turns_path.with_extension("partial");
+        let written = std::fs::write(&partial, json)
+            .and_then(|()| std::fs::rename(&partial, &self.turns_path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+    }
+
+    /// Whether the Vault's own pack `n` is whole, so a Store's pack that
+    /// differs from it can be replaced by it: it still has the hash it was
+    /// first given out with. A pack first given out before the Vault kept
+    /// hashes is whole when every chunk in it decrypts, as part of a
+    /// Version the Catalog knows; one that is part of none cannot be
+    /// checked, so the pack is not taken as whole.
+    fn vault_whole(&mut self, n: u32, placements: &[Placement]) -> Result<(), String> {
+        let given = lock(&self.vault).given_hash(n).map_err(|e| e.to_string())?;
+        if given.is_none() {
+            let mut checked = HashSet::new();
+            for placement in placements {
+                let needs = self
+                    .pack_names(placement)
+                    .is_some_and(|names| names.iter().any(|&(m, _)| m == n));
+                if !needs {
+                    continue;
+                }
+                let versions =
+                    (self.catalog.read(Versions(placement.file))).map_err(|e| e.to_string())?;
+                let version = vault_version(&versions, placement.version)?;
+                // The Vault is let go between Versions, so saves go on.
+                let ids = lock(&self.vault)
+                    .check_in_pack(n, &version)
+                    .map_err(|e| e.to_string())?;
+                checked.extend(ids);
+            }
+            let ids = lock(&self.vault).chunks_in(n).map_err(|e| e.to_string())?;
+            if ids.iter().any(|id| !checked.contains(id)) {
+                return Err(format!(
+                    "pack {n} holds a chunk of no Version known, which cannot be checked"
+                ));
+            }
+        }
+        // Refused when it no longer has the hash it was first given out
+        // with; kept now when it had none.
+        lock(&self.vault).pack(n).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Which of `needed`, this Vault's packs held in the Store `id` that
+    /// its Copies need, differ there from what the Store was given: each
+    /// whose length differs from the Vault's, and the next in turn when its
+    /// hash differs. Fails only when the Store does.
+    fn damaged(
+        &mut self,
+        id: StoreId,
+        store: &LocalDisk,
+        needed: &BTreeMap<String, (u32, Vec<&Placement>)>,
+        held: &HashMap<&str, u64>,
+    ) -> Result<Vec<String>, String> {
+        let mut damaged = Vec::new();
+        for (name, &(n, _)) in needed {
+            let Some(len) = self.pack_len(n) else {
+                continue;
+            };
+            if held.get(name.as_str()) != Some(&len) {
+                damaged.push(name.clone());
+            }
+        }
+        // The next pack after the one read last, by name, starting over
+        // past the last.
+        let key = id.to_string();
+        let after = self.turns.get(&key).cloned().unwrap_or_default();
+        let next = (needed.range::<String, _>((Bound::Excluded(&after), Bound::Unbounded)))
+            .chain(needed.iter())
+            .find(|(name, _)| !damaged.contains(name));
+        let Some((name, (n, _))) = next else {
+            return Ok(damaged);
+        };
+        self.turns.insert(key, name.clone());
+        let pack_name = PackName::new(name.as_str()).map_err(|e| e.to_string())?;
+        let Some(bytes) = store.get(&pack_name).map_err(|e| e.to_string())? else {
+            // Gone meanwhile: the names check finds it.
+            return Ok(damaged);
+        };
+        // The hash the Store was given, kept by the Vault; read from the
+        // Vault's pack only when it was first given out before hashes were.
+        let given = match lock(&self.vault).given_hash(*n) {
+            Ok(Some(given)) => Ok(given),
+            Ok(None) => lock(&self.vault).pack(*n).map(|pack| pack.hash()),
+            Err(e) => Err(e),
+        };
+        match given {
+            Ok(given) if *blake3::hash(&bytes).as_bytes() != given => damaged.push(name.clone()),
+            Ok(_) => {}
+            Err(e) => eprintln!("fridrive-agent: cannot check pack {name}: {e}"),
+        }
+        Ok(damaged)
+    }
+
+    /// The length of the Vault's closed pack `n`, found once.
+    fn pack_len(&mut self, n: u32) -> Option<u64> {
+        if !self.lens.contains_key(&n) {
+            let len = lock(&self.vault).pack_len(n).ok()?;
+            self.lens.insert(n, len);
+        }
+        self.lens.get(&n).copied()
+    }
+
+    /// The numbers and names of the packs `copy`'s Version needs, found in
+    /// the Vault once per Version; `None` when the Vault cannot tell.
+    fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {
             let versions = self.catalog.read(Versions(copy.file)).ok()?;
             let version = vault_version(&versions, copy.version).ok()?;
             let vault = lock(&self.vault);
             let names = (vault.packs(&version).ok()?.into_iter())
-                .map(|n| vault.pack_name(n))
+                .map(|n| (n, vault.pack_name(n)))
                 .collect();
             self.names_of.insert(copy.version, names);
         }
@@ -620,6 +836,15 @@ fn vault_version(
         .find(|v| v.version == version)
         .ok_or("the Catalog has no such Version")?;
     serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())
+}
+
+/// The pack each Store's checks read last, as kept at `path`; none when
+/// it cannot be read, so the turn starts over.
+fn read_turns(path: &Path) -> HashMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_default()
 }
 
 /// The next multiple of `every` since the Unix epoch: when the pack being

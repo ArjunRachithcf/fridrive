@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use fridrive_store::{Error, Fake, LocalDisk, Pack, PackName, Store};
+use fridrive_store::{Error, Fake, Listed, LocalDisk, Pack, PackName, Store};
 use fridrive_vault::Vault;
 
 const LIBRARY_KEY: [u8; 32] = [9; 32];
@@ -57,12 +57,17 @@ fn sorted(mut names: Vec<PackName>) -> Vec<PackName> {
     names
 }
 
+/// The names of the packs `store` lists, sorted.
+fn names(store: &dyn Store) -> Vec<PackName> {
+    sorted(store.list().unwrap().into_iter().map(|l| l.name).collect())
+}
+
 fn behaves_as_a_store(store: &dyn Store) {
     let vault = tempfile::tempdir().unwrap();
     let (small, large) = packs(vault.path());
     let (small_name, large_name) = (PackName::of(&small).unwrap(), PackName::of(&large).unwrap());
 
-    assert_eq!(store.list().unwrap(), vec![]);
+    assert_eq!(names(store), vec![]);
     assert_eq!(store.get(&small_name).unwrap(), None);
 
     store.put(&small).unwrap();
@@ -75,10 +80,21 @@ fn behaves_as_a_store(store: &dyn Store) {
         store.get(&large_name).unwrap().as_deref(),
         Some(large.bytes())
     );
-    assert_eq!(
-        sorted(store.list().unwrap()),
-        sorted(vec![small_name.clone(), large_name.clone()])
-    );
+    // Each with its length, so a pack cut short is found without reading.
+    let mut listed = store.list().unwrap();
+    listed.sort();
+    let mut expected = vec![
+        Listed {
+            name: small_name.clone(),
+            len: small.bytes().len() as u64,
+        },
+        Listed {
+            name: large_name.clone(),
+            len: large.bytes().len() as u64,
+        },
+    ];
+    expected.sort();
+    assert_eq!(listed, expected);
 
     // The same pack again changes nothing; a different one is refused.
     store.put(&small).unwrap();
@@ -92,7 +108,7 @@ fn behaves_as_a_store(store: &dyn Store) {
     store.delete(&small_name).unwrap();
     store.delete(&one_name).unwrap();
     assert_eq!(store.get(&small_name).unwrap(), None);
-    assert_eq!(store.list().unwrap(), vec![large_name]);
+    assert_eq!(names(store), vec![large_name]);
 }
 
 #[test]
@@ -122,13 +138,10 @@ fn rides_out_an_outage(store: &dyn Store, unplug: &dyn Fn(), plug: &dyn Fn()) {
     assert!(store.delete(&small_name).is_err());
 
     plug();
-    assert_eq!(store.list().unwrap(), vec![small_name.clone()]);
+    assert_eq!(names(store), vec![small_name.clone()]);
     assert_eq!(store.get(&large_name).unwrap(), None);
     store.put(&large).unwrap();
-    assert_eq!(
-        sorted(store.list().unwrap()),
-        sorted(vec![small_name, large_name])
-    );
+    assert_eq!(names(store), sorted(vec![small_name, large_name]));
 }
 
 #[test]
@@ -285,7 +298,7 @@ fn puts_of_one_pack_at_once_leave_it_whole() {
     });
     let name = PackName::of(&large).unwrap();
     assert_eq!(store.get(&name).unwrap().as_deref(), Some(large.bytes()));
-    assert_eq!(store.list().unwrap(), vec![name]);
+    assert_eq!(names(&store), vec![name]);
 }
 
 #[test]

@@ -445,6 +445,24 @@ impl Vault {
              );
              -- Packs closed while they were the tail.
              CREATE TABLE IF NOT EXISTS closed (pack INTEGER PRIMARY KEY);
+             -- The hash of each pack when it was first given out.
+             CREATE TABLE IF NOT EXISTS hashes (
+                 pack INTEGER PRIMARY KEY,
+                 hash BLOB NOT NULL
+             );
+             -- The first pack whose hash was kept from its first giving
+             -- out; a pack before it was first given out by a Vault that
+             -- kept none.
+             CREATE TABLE IF NOT EXISTS hashed_from (
+                 one  INTEGER PRIMARY KEY CHECK (one = 1),
+                 pack INTEGER NOT NULL
+             );
+             -- Only a closed pack can have been given out: the pack being
+             -- filled, if any, is first given out from now on.
+             INSERT OR IGNORE INTO hashed_from (one, pack)
+                 SELECT 1, COALESCE(tail, 0)
+                     + EXISTS (SELECT 1 FROM closed WHERE pack = tail)
+                 FROM (SELECT MAX(pack) AS tail FROM chunks);
              CREATE TABLE IF NOT EXISTS vault (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id  BLOB NOT NULL
@@ -673,12 +691,88 @@ impl Vault {
     /// given out, so a Store never holds a pack that later grows: putting
     /// one again each time it grew would cost a whole upload per small File
     /// and show each File's size and time in the jumps.
+    ///
+    /// The pack's hash is kept the first time it is given out, and a pack
+    /// that no longer has it is refused, so damage on this disk is never
+    /// handed to a Store or another Device.
     pub fn pack(&self, n: u32) -> Result<Pack> {
         if self.tail.is_some_and(|(last, _)| last == n) && !self.tail_closed {
             return Err(Error(format!(
                 "pack {n} is still being filled; close it first"
             )));
         }
+        let mut bytes = vec![0; self.pack_len(n)? as usize];
+        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
+        let pack = Pack {
+            name: self.pack_name(n),
+            bytes,
+        };
+        match self.kept_hash(n)? {
+            Some(kept) if kept != pack.hash() => {
+                return Err(corrupt(&format!(
+                    "pack {n} has changed since it was first given out"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                self.index.execute(
+                    "INSERT OR IGNORE INTO hashes (pack, hash) VALUES (?1, ?2)",
+                    params![n, pack.hash()],
+                )?;
+            }
+        }
+        Ok(pack)
+    }
+
+    /// The hash pack `n` had when `pack` first gave it out, which every
+    /// Store it was put in was given, without reading the pack. `None`
+    /// when it has not been given out yet, or was first given out before
+    /// the Vault kept hashes, so its first hash is not known.
+    pub fn given_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
+        let from: u32 = self
+            .index
+            .query_row("SELECT pack FROM hashed_from", [], |r| r.get(0))?;
+        if n < from {
+            return Ok(None);
+        }
+        self.kept_hash(n)
+    }
+
+    /// The ids of the chunks pack `n` holds. They are keyed hashes, so
+    /// they say nothing about the contents.
+    pub fn chunks_in(&self, n: u32) -> Result<Vec<[u8; 32]>> {
+        let mut stmt = self
+            .index
+            .prepare("SELECT id FROM chunks WHERE pack = ?1")?;
+        let ids = stmt
+            .query_map([n], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<[u8; 32]>>>()?;
+        Ok(ids)
+    }
+
+    /// Decrypts and checks each of `version`'s chunks held in pack `n`,
+    /// and returns their ids; fails on the first that is damaged.
+    pub fn check_in_pack(&self, n: u32, version: &Version) -> Result<Vec<[u8; 32]>> {
+        let keys = self.checked_keys(version)?;
+        let here: HashSet<[u8; 32]> = self.chunks_in(n)?.into_iter().collect();
+        let mut checked = Vec::new();
+        for id in version.chunks.iter().filter(|id| here.contains(*id)) {
+            self.chunk(&keys, id)?;
+            checked.push(*id);
+        }
+        Ok(checked)
+    }
+
+    fn kept_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .index
+            .query_row("SELECT hash FROM hashes WHERE pack = ?1", [n], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The length of pack `n` in bytes, as `pack` gives it out, found in
+    /// the index without reading the pack.
+    pub fn pack_len(&self, n: u32) -> Result<u64> {
         let end: Option<i64> = self.index.query_row(
             "SELECT MAX(offset + len) FROM chunks WHERE pack = ?1",
             [n],
@@ -688,12 +782,7 @@ impl Vault {
         if !(0..=PACK_LIMIT_I64).contains(&end) {
             return Err(corrupt("an index entry points outside its pack"));
         }
-        let mut bytes = vec![0; end as usize];
-        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
-        Ok(Pack {
-            name: self.pack_name(n),
-            bytes,
-        })
+        Ok(end as u64)
     }
 
     /// The name pack `n` is kept under in every Store (see [`Pack::name`]),

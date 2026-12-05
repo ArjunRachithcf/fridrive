@@ -71,7 +71,7 @@ fn read_back(store: &dyn Store, key: &[u8; 32], version: &Version) -> Vec<u8> {
 
 fn catalog_names(store: &dyn Store) -> Vec<String> {
     let mut names: Vec<String> = (store.list().unwrap().into_iter())
-        .map(|n| n.as_str().to_owned())
+        .map(|l| l.name.as_str().to_owned())
         .filter(|n| n.starts_with("catalog-"))
         .collect();
     names.sort();
@@ -315,7 +315,7 @@ impl Store for Unplugged {
     fn delete(&self, name: &PackName) -> fridrive_store::Result<()> {
         self.store.delete(name)
     }
-    fn list(&self) -> fridrive_store::Result<Vec<PackName>> {
+    fn list(&self) -> fridrive_store::Result<Vec<fridrive_store::Listed>> {
         self.store.list()
     }
 }
