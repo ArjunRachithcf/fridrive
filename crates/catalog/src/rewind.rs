@@ -10,10 +10,10 @@
 //!
 //! The rewind log is kept for every op, never cut: no op is ever final,
 //! since a Device approved later may have made ops stamped by any clock.
-//! It is trusted only when it was written up to the newest op in the log
+//! It is trusted only when it was written when the last op was added
 //! (`whole`); otherwise, as for a Catalog made before it, or one an older
-//! Agent wrote to, the tables are built again from the whole log, once,
-//! writing it afresh.
+//! Agent added ops to, the tables are built again from the whole log,
+//! once, writing it afresh.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -36,22 +36,27 @@ pub(crate) const SCHEMA: &str = "
         undo TEXT NOT NULL -- SQL that reverses one row's change
     );
     CREATE INDEX IF NOT EXISTS rewind_order ON rewind (ms, count, device, seq);
-    -- The newest op the rewind log was written up to.
-    CREATE TABLE IF NOT EXISTS rewound_to (
+    -- The ops table's last rowid when the rewind log was last written.
+    CREATE TABLE IF NOT EXISTS rewind_upto (
         one INTEGER PRIMARY KEY CHECK (one = 1),
-        ms INTEGER NOT NULL,
-        count INTEGER NOT NULL,
-        device BLOB NOT NULL,
-        seq INTEGER NOT NULL
+        ops INTEGER NOT NULL
+    );
+    -- The op whose changes are being written down, if any.
+    CREATE TABLE IF NOT EXISTS rewinding (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        ms INTEGER,
+        count INTEGER,
+        device BLOB,
+        seq INTEGER
     );";
 
 /// Sets up this connection's triggers, after the tables have their final
 /// columns. They write to the rewind log only while an op is `during`.
 pub(crate) fn watch(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS rewinding (ms, count, device, seq);
-         DELETE FROM temp.rewinding;
-         INSERT INTO temp.rewinding VALUES (NULL, NULL, NULL, NULL);",
+    db.execute(
+        "INSERT OR REPLACE INTO rewinding (one, ms, count, device, seq)
+         VALUES (1, NULL, NULL, NULL, NULL)",
+        [],
     )?;
     for table in TABLES {
         // A rowid alias (`versions.seq`) is restored as the rowid.
@@ -118,7 +123,7 @@ pub(crate) fn watch(db: &Connection) -> Result<()> {
 /// are not written down.
 pub(crate) fn during(db: &Connection, at: Option<Position>) -> Result<()> {
     let mut stmt =
-        db.prepare_cached("UPDATE temp.rewinding SET ms = ?1, count = ?2, device = ?3, seq = ?4")?;
+        db.prepare_cached("UPDATE rewinding SET ms = ?1, count = ?2, device = ?3, seq = ?4")?;
     match at {
         Some((ms, count, device, seq)) => stmt.execute(params![ms, count, device, seq])?,
         None => stmt.execute(params![
@@ -131,9 +136,17 @@ pub(crate) fn during(db: &Connection, at: Option<Position>) -> Result<()> {
     Ok(())
 }
 
+/// Takes back the ops applied at or after `from` and applies the log from
+/// there again, with the ops just added among them. Returns how many ops
+/// it applied.
+pub(crate) fn again_from(db: &Connection, from: Position) -> Result<usize> {
+    back_to(db, from)?;
+    apply_from(db, Some(from))
+}
+
 /// Takes back every change of the ops applied at or after `from`, newest
 /// first.
-pub(crate) fn back_to(db: &Connection, from: Position) -> Result<()> {
+fn back_to(db: &Connection, from: Position) -> Result<()> {
     during(db, None)?;
     let (ms, count, device, seq) = from;
     let first: Option<i64> = db.query_row(
@@ -147,25 +160,43 @@ pub(crate) fn back_to(db: &Connection, from: Position) -> Result<()> {
     let Some(first) = first else {
         return Ok(());
     };
-    let undo: Vec<String> = db
-        .prepare("SELECT undo FROM rewind WHERE n >= ?1 ORDER BY n DESC")?
-        .query_map([first], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for sql in undo {
+    // One at a time, so taking back most of a long log fits in memory.
+    let mut undo = db.prepare("SELECT undo FROM rewind WHERE n >= ?1 ORDER BY n DESC")?;
+    let mut rows = undo.query([first])?;
+    while let Some(row) = rows.next()? {
+        let sql: String = row.get(0)?;
         db.execute(&sql, [])?;
     }
-    db.execute("DELETE FROM rewind WHERE n >= ?1", [first])?;
+    let delete = "DELETE FROM rewind WHERE n IN (SELECT n FROM rewind WHERE n >= ?1 LIMIT 10000)";
+    while db.execute(delete, [first])? > 0 {}
     Ok(())
+}
+
+/// Applies the ops at or after `from`, or every op, in order, writing down
+/// how to take each back. Returns how many it applied.
+fn apply_from(db: &Connection, from: Option<Position>) -> Result<usize> {
+    let mut applied = 0;
+    log::each(db, from, |op| {
+        applied += 1;
+        apply(db, &op)
+    })?;
+    during(db, None)?;
+    Ok(applied)
 }
 
 /// Applies `ops`, which come after every op applied so far, in order,
 /// writing down how to take each back.
 pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
     for op in ops {
-        during(db, Some(op.position()?))?;
-        crate::apply::apply(db, &op.body()?, op.at_ms(), op.device())?;
+        apply(db, op)?;
     }
     during(db, None)
+}
+
+fn apply(db: &Connection, op: &SignedOp) -> Result<()> {
+    during(db, Some(op.position()?))?;
+    crate::apply::apply(db, &op.body()?, op.at_ms(), op.device())?;
+    Ok(())
 }
 
 /// Builds the tables again from the whole log, and the rewind log with them.
@@ -174,32 +205,34 @@ pub(crate) fn replay(db: &Connection) -> Result<()> {
     for table in [
         "copies", "trash", "versions", "files", "stores", "rule", "devices", "rewind",
     ] {
-        db.execute(&format!("DELETE FROM {table}"), [])?;
+        // In parts: SQLite keeps every row a statement changes in memory
+        // until it ends (`temp_store`).
+        let delete =
+            format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT 10000)");
+        while db.execute(&delete, [])? > 0 {}
     }
-    apply_all(db, &log::all(db)?)?;
-    written_up_to_newest(db)
+    apply_from(db, None)?;
+    written(db)
 }
 
-/// Notes that the rewind log was written up to the newest op in the log.
-pub(crate) fn written_up_to_newest(db: &Connection) -> Result<()> {
-    match log::newest_position(db)? {
-        Some((ms, count, device, seq)) => db.execute(
-            "INSERT OR REPLACE INTO rewound_to (one, ms, count, device, seq)
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![ms, count, device, seq],
+/// Notes that the rewind log was written after the last op was added.
+pub(crate) fn written(db: &Connection) -> Result<()> {
+    match log::last_added(db)? {
+        Some(ops) => db.execute(
+            "INSERT OR REPLACE INTO rewind_upto (one, ops) VALUES (1, ?1)",
+            [ops],
         )?,
-        None => db.execute("DELETE FROM rewound_to", [])?,
+        None => db.execute("DELETE FROM rewind_upto", [])?,
     };
     Ok(())
 }
 
-/// Whether the rewind log was written up to the newest op in the log, so
-/// it reverses every op.
+/// Whether the rewind log was written after the last op was added, so it
+/// reverses every op. An Agent that kept no rewind log and added ops,
+/// even ones older than the newest, makes it not whole.
 pub(crate) fn whole(db: &Connection) -> Result<bool> {
-    let noted: Option<Position> = db
-        .query_row("SELECT ms, count, device, seq FROM rewound_to", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+    let noted: Option<i64> = db
+        .query_row("SELECT ops FROM rewind_upto", [], |r| r.get(0))
         .optional()?;
-    Ok(noted == log::newest_position(db)?)
+    Ok(noted == log::last_added(db)?)
 }

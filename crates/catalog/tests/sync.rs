@@ -407,31 +407,65 @@ async fn a_catalog_from_before_changes_could_be_taken_back_merges_older_ones_rig
     send(&a, &b).await;
     send(&b, &a).await;
     let ids = Ids {
-        stores: vec![StoreId::new(), StoreId::new()],
+        stores: (0..4).map(|_| StoreId::new()).collect(),
         ..Ids::default()
     };
-    let vault = |store, d: &Device| Fact::StoreAdded {
+    let disk = |store: StoreId, d: &Device| Fact::StoreAdded {
         store,
-        kind: StoreKind::Vault {
+        kind: StoreKind::LocalDisk {
             device: d.key.device(),
-            vault: [1; 16],
+            path: PathBuf::from(format!("/mnt/{store}")),
         },
     };
     a.clock.0.store(5_000, Ordering::SeqCst);
-    let newer = vault(ids.stores[0], &a);
+    let newer = disk(ids.stores[0], &a);
     a.catalog.record(Origin::User, vec![newer]).await.unwrap();
     // As an Agent from before the rewind log left it.
     a.catalog = device(9).catalog;
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("DROP TABLE rewind; DROP TABLE rewound_to;")
+    db.execute_batch("DROP TABLE rewind; DROP TABLE rewind_upto;")
         .unwrap();
     drop(db);
     a.catalog = open(a.clock.clone());
 
     b.clock.0.store(4_000, Ordering::SeqCst);
-    let older = vault(ids.stores[1], &b);
+    let older = disk(ids.stores[1], &b);
     b.catalog.record(Origin::User, vec![older]).await.unwrap();
     assert_eq!(send(&b, &a).await.rewound, 1);
+    assert_eq!(
+        snapshot(&a.catalog, &ids),
+        rebuilt(&a.catalog, 1, &ids).await
+    );
+
+    // An older Agent merges a change older than the newest, building the
+    // tables again without touching the rewind log.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE kept AS SELECT * FROM rewind;
+         CREATE TABLE kept_upto AS SELECT * FROM rewind_upto;",
+    )
+    .unwrap();
+    b.clock.0.store(3_000, Ordering::SeqCst);
+    let oldest = disk(ids.stores[2], &b);
+    b.catalog.record(Origin::User, vec![oldest]).await.unwrap();
+    send(&b, &a).await;
+    a.catalog = device(9).catalog;
+    db.execute_batch(
+        "DELETE FROM rewind; INSERT INTO rewind SELECT * FROM kept;
+         DELETE FROM rewind_upto; INSERT INTO rewind_upto SELECT * FROM kept_upto;
+         DROP TABLE kept; DROP TABLE kept_upto;",
+    )
+    .unwrap();
+    drop(db);
+    a.catalog = open(a.clock.clone());
+
+    b.clock.0.store(2_000, Ordering::SeqCst);
+    let older_still = disk(ids.stores[3], &b);
+    b.catalog
+        .record(Origin::User, vec![older_still])
+        .await
+        .unwrap();
+    send(&b, &a).await;
     assert_eq!(
         snapshot(&a.catalog, &ids),
         rebuilt(&a.catalog, 1, &ids).await

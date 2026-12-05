@@ -363,10 +363,6 @@ fn newest(db: &Connection) -> Result<Option<SignedOp>> {
         .optional()?)
 }
 
-pub(crate) fn newest_position(db: &Connection) -> Result<Option<Position>> {
-    newest(db)?.map(|op| op.position()).transpose()
-}
-
 /// How many ops of `device` the log holds; they are numbered 1 to this.
 fn held(db: &Connection, device: DeviceId) -> Result<u64> {
     let n: Option<i64> = db.query_row(
@@ -443,21 +439,28 @@ pub(crate) fn ops_after_within(
     Ok(OpBatch(kept))
 }
 
-/// Every op in the log, in the order they are applied.
-pub(crate) fn all(db: &Connection) -> Result<Vec<SignedOp>> {
-    let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM ops {ORDER}"))?;
-    Ok(stmt.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
-}
-
-/// The ops at or after `from`, in the order they are applied.
-pub(crate) fn from(db: &Connection, from: Position) -> Result<Vec<SignedOp>> {
-    let (ms, count, device, seq) = from;
+/// Hands `f` the ops at or after `from`, or every op, in the order they are
+/// applied, one at a time, so a long log is never held in memory whole.
+pub(crate) fn each(
+    db: &Connection,
+    from: Option<Position>,
+    mut f: impl FnMut(SignedOp) -> Result<()>,
+) -> Result<()> {
+    let (ms, count, device, seq) = from.unwrap_or((i64::MIN, 0, [0; 32], i64::MIN));
     let mut stmt = db.prepare(&format!(
         "SELECT {COLUMNS} FROM ops WHERE (ms, count, device, seq) >= (?1, ?2, ?3, ?4) {ORDER}"
     ))?;
-    Ok(stmt
-        .query_map(params![ms, count, device, seq], row)?
-        .collect::<rusqlite::Result<_>>()?)
+    let mut rows = stmt.query(params![ms, count, device, seq])?;
+    while let Some(r) = rows.next()? {
+        f(row(r)?)?;
+    }
+    Ok(())
+}
+
+/// The ops table's last rowid. It grows with every op added, by any Agent,
+/// as ops are never removed.
+pub(crate) fn last_added(db: &Connection) -> Result<Option<i64>> {
+    Ok(db.query_row("SELECT max(rowid) FROM ops", [], |r| r.get(0))?)
 }
 
 /// Whether the log holds no op yet.

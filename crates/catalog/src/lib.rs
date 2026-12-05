@@ -731,7 +731,8 @@ impl Catalog {
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              -- The rewind log's triggers give every write a statement
-             -- journal; on disk it halves the speed of a merge.
+             -- journal; in a temp file it halves the speed of a merge. No
+             -- statement changes more than 10,000 rows, so it stays small.
              PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS devices (
                  id BLOB PRIMARY KEY,
@@ -879,7 +880,7 @@ impl Catalog {
         }
         rewind::during(&tx, None)?;
         if changed {
-            rewind::written_up_to_newest(&tx)?;
+            rewind::written(&tx)?;
         }
         tx.commit()?;
         drop(db);
@@ -959,14 +960,10 @@ impl Catalog {
         } else {
             // Older than an op applied: take back the ops after it and
             // apply them again, in order, with the fresh ones among them.
-            let from = fresh[0].position()?;
-            rewind::back_to(&tx, from)?;
-            let ops = log::from(&tx, from)?;
-            rewind::apply_all(&tx, &ops)?;
-            rewound = ops.len() - fresh.len();
+            rewound = rewind::again_from(&tx, fresh[0].position()?)? - fresh.len();
         }
         if !fresh.is_empty() {
-            rewind::written_up_to_newest(&tx)?;
+            rewind::written(&tx)?;
         }
         tx.commit()?;
         drop(db);
