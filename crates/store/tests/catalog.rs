@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fridrive_store::{
     CatalogCopy, Error, Fake, LocalDisk, Pack, PackName, Store, add_to_catalog, catalog_copies,
-    put_catalog,
+    holds, put_catalog,
 };
 use fridrive_vault::{Vault, Version, read_packed};
 
@@ -517,9 +517,12 @@ fn a_change_that_does_not_open_is_left_out_with_every_one_after_it() {
         .path()
         .join(format!("{}.pack", catalog_names(&store)[2]));
     assert!(second.to_str().unwrap().contains("-002-001-001"));
+    assert!(holds(&store, &LIBRARY_KEY, &written).unwrap());
     let mut bytes = std::fs::read(&second).unwrap();
     bytes[100] ^= 1;
     std::fs::write(&second, bytes).unwrap();
+    // Its name still shows; only reading it back finds it damaged.
+    assert!(!holds(&store, &LIBRARY_KEY, &written).unwrap());
 
     let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
     let mut catalog = vec![7; 200_000];

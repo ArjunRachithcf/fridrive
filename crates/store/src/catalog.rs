@@ -30,7 +30,7 @@
 //! not whole or does not open; the Copy is read without it and those after
 //! it. Every step is padded to sizes a quarter apart, from 64 KB, so its
 //! size shows only roughly how large the Catalog is, or how much it
-//! changed, and not how much each change added (ADR 0005).
+//! changed in one put, and not how much one save added (ADR 0012).
 
 use std::collections::BTreeMap;
 
@@ -172,6 +172,24 @@ pub fn add_to_catalog(
         added,
         ..to.clone()
     }))
+}
+
+/// Whether `store` still holds every step `written` names, each of them
+/// opening: what [`add_to_catalog`] cannot tell from names alone. It reads
+/// the whole generation back, so a writer calls it seldom; a Copy it says
+/// is not held is put whole next. Fails only when the Store cannot be read.
+pub fn holds(store: &dyn Store, library_key: &[u8; 32], written: &Written) -> Result<bool> {
+    let held = held(store)?;
+    let Some(steps) = (held.get(&written.writer)).and_then(|g| g.get(&written.generation)) else {
+        return Ok(false);
+    };
+    if steps.len() != written.steps + 1 {
+        return Ok(false);
+    }
+    Ok(matches!(
+        read_generation(store, library_key, steps)?,
+        Ok(Some((_, None)))
+    ))
 }
 
 /// `copy` as one step holds it, padded.

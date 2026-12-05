@@ -16,7 +16,9 @@
 
 mod catalog;
 
-pub use catalog::{CatalogCopy, Found, Written, add_to_catalog, catalog_copies, put_catalog};
+pub use catalog::{
+    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, holds, put_catalog,
+};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
