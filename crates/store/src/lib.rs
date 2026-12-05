@@ -42,8 +42,19 @@ pub trait Store: Send + Sync {
     /// Removes the pack under `name`. Removing a pack that is not there
     /// changes nothing.
     fn delete(&self, name: &PackName) -> Result<()>;
-    /// The names of every pack the Store holds, in no particular order.
-    fn list(&self) -> Result<Vec<PackName>>;
+    /// Every pack the Store holds, with its length, in no particular
+    /// order. The lengths come with the listing on every Store (a file's
+    /// size, an object's), so a pack cut short in place is found without
+    /// reading it.
+    fn list(&self) -> Result<Vec<Listed>>;
+}
+
+/// A pack as `list` finds it in a Store.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Listed {
+    pub name: PackName,
+    /// Its length in bytes, as the Store holds it now.
+    pub len: u64,
 }
 
 /// The name a pack is kept under: 1 to 100 ASCII letters, digits, `-` and
@@ -86,8 +97,9 @@ pub enum Error {
     /// `put` found a different pack under the pack's name. Packs are never
     /// replaced, so this is either another pack with that name or the same
     /// pack damaged in the Store (a power cut on a disk without a journal).
-    /// Repair tells them apart: `get` what is there and compare its hash
-    /// with [`Pack::hash`]; only a damaged pack is `delete`d and put again.
+    /// Repair tells them apart (see the Mover): only a pack a Copy was
+    /// recorded on, so one this Device put whole, can be damaged; it is
+    /// `delete`d and put again, and anything else is left alone.
     Differs(PackName),
     Failed(String),
 }
@@ -299,7 +311,7 @@ impl Store for LocalDisk {
     /// Also removes what puts that stopped long ago left behind. Taken
     /// while no put runs, so no partial file in use is removed, whatever
     /// the disk's clock says.
-    fn list(&self) -> Result<Vec<PackName>> {
+    fn list(&self) -> Result<Vec<Listed>> {
         let _no_put = PUTTING.lock().unwrap_or_else(|p| p.into_inner());
         let mut names = Vec::new();
         for entry in std::fs::read_dir(self.folder()?).map_err(|e| self.io(e))? {
@@ -320,7 +332,8 @@ impl Store for LocalDisk {
             }
             let name = file_name.strip_suffix(PACK_EXT);
             if let Some(name) = name.and_then(|n| PackName::new(n).ok()) {
-                names.push(name);
+                let len = entry.metadata().map_err(|e| self.io(e))?.len();
+                names.push(Listed { name, len });
             }
         }
         Ok(names)
@@ -380,7 +393,14 @@ impl Store for Fake {
         Ok(())
     }
 
-    fn list(&self) -> Result<Vec<PackName>> {
-        Ok(self.packs()?.keys().cloned().collect())
+    fn list(&self) -> Result<Vec<Listed>> {
+        Ok(self
+            .packs()?
+            .iter()
+            .map(|(name, bytes)| Listed {
+                name: name.clone(),
+                len: bytes.len() as u64,
+            })
+            .collect())
     }
 }

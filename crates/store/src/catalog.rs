@@ -188,8 +188,8 @@ pub struct Found {
 /// Every part of a Catalog Copy that `store` holds.
 fn held(store: &dyn Store) -> Result<Held> {
     let mut held = Held::new();
-    for name in store.list()? {
-        if let Some(part) = Part::parse(name.as_str()) {
+    for listed in store.list()? {
+        if let Some(part) = Part::parse(listed.name.as_str()) {
             held.entry(part.writer.clone())
                 .or_default()
                 .entry(part.generation)

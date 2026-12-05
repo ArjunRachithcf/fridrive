@@ -246,7 +246,55 @@ async fn a_store_holding_a_different_pack_is_passed_over_for_that_version() {
 
     every_version_has(&home, 2, 2).await;
     assert!(files(&b, ".pack").contains_key(&next));
+    // Many checks later, the foreign file is still left alone.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(std::fs::read(a.join(&next)).unwrap(), b"not that pack");
+    assert_eq!(copies(&home), vec![2, 2]);
+}
+
+/// Damages one pack in place in the Store with `damage`, and waits for the
+/// Agent to find it and put it back whole, without being told.
+async fn a_damaged_pack_is_put_back(damage: fn(&mut Vec<u8>)) {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 2, 2).await;
+    let before = files(&disk, ".pack");
+    assert!(before.len() >= 2, "{:?}", before.keys());
+
+    // The last pack by name, so the checks reach it after the others.
+    let (name, bytes) = before.iter().next_back().unwrap();
+    let mut bytes = bytes.clone();
+    damage(&mut bytes);
+    std::fs::write(disk.join(name), &bytes).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while files(&disk, ".pack") != before {
+        assert!(Instant::now() < deadline, "{name} was never put back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    every_version_has(&home, 2, 2).await;
+    store_packs_are_whole(&home, &disk, true);
+}
+
+#[tokio::test]
+async fn a_pack_cut_short_in_a_store_is_noticed_and_put_back() {
+    a_damaged_pack_is_put_back(|bytes| bytes.truncate(bytes.len() / 2)).await;
+}
+
+#[tokio::test]
+async fn a_pack_changed_in_place_in_a_store_is_found_by_its_hash_and_put_back() {
+    a_damaged_pack_is_put_back(|bytes| {
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+    })
+    .await;
 }
 
 #[tokio::test]

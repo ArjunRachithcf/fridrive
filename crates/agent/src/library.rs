@@ -118,6 +118,7 @@ impl Library {
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
         mover::start(
+            home,
             catalog.clone(),
             vault.clone(),
             device,

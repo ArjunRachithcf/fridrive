@@ -679,6 +679,17 @@ impl Vault {
                 "pack {n} is still being filled; close it first"
             )));
         }
+        let mut bytes = vec![0; self.pack_len(n)? as usize];
+        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
+        Ok(Pack {
+            name: self.pack_name(n),
+            bytes,
+        })
+    }
+
+    /// The length of pack `n` in bytes, as `pack` gives it out, found in
+    /// the index without reading the pack.
+    pub fn pack_len(&self, n: u32) -> Result<u64> {
         let end: Option<i64> = self.index.query_row(
             "SELECT MAX(offset + len) FROM chunks WHERE pack = ?1",
             [n],
@@ -688,12 +699,7 @@ impl Vault {
         if !(0..=PACK_LIMIT_I64).contains(&end) {
             return Err(corrupt("an index entry points outside its pack"));
         }
-        let mut bytes = vec![0; end as usize];
-        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
-        Ok(Pack {
-            name: self.pack_name(n),
-            bytes,
-        })
+        Ok(end as u64)
     }
 
     /// The name pack `n` is kept under in every Store (see [`Pack::name`]),
