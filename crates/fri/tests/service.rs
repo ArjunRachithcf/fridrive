@@ -1,0 +1,165 @@
+//! `fri service`, against stand-ins for `systemctl` and `launchctl` that
+//! only record how they were called: no real service is ever loaded, and
+//! every file is written under a temporary HOME.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The Agent binary, built by cargo next to `fri`, where `fri service`
+/// looks for it.
+fn agent_exe() -> PathBuf {
+    let fri = PathBuf::from(env!("CARGO_BIN_EXE_fri"));
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "-q", "-p", "fridrive-agent"]);
+    if fri.parent().and_then(Path::file_name) == Some("release".as_ref()) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    fri.with_file_name("fridrive-agent").canonicalize().unwrap()
+}
+
+/// A temporary HOME whose PATH holds only stand-ins for the service tools.
+struct Machine {
+    root: tempfile::TempDir,
+}
+
+impl Machine {
+    /// Stand-ins that record their arguments and exit with `code`.
+    fn new(code: i32) -> Machine {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for tool in ["systemctl", "launchctl"] {
+            let script = bin.join(tool);
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> \"{}\"\nexit {code}\n",
+                    root.path().join("calls").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Machine { root }
+    }
+
+    fn home(&self) -> &Path {
+        self.root.path()
+    }
+
+    fn fri(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fri"))
+            .env_clear()
+            .env("PATH", self.home().join("bin"))
+            .env("HOME", self.home())
+            .env("FRIDRIVE_HOME", self.home().join("fridrive"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.home().join("calls")).unwrap_or_default()
+    }
+
+    fn job_file(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home()
+                .join("Library/LaunchAgents/org.fridrive.agent.plist")
+        } else {
+            self.home()
+                .join(".config/systemd/user/fridrive-agent.service")
+        }
+    }
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn install_runs_the_agent_at_login_and_after_a_crash() {
+    let agent = agent_exe();
+    let machine = Machine::new(0);
+    let out = machine.fri(&["service", "install"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let job = std::fs::read_to_string(machine.job_file()).unwrap();
+    let home = machine.home().join("fridrive");
+    let calls = machine.calls();
+    if cfg!(target_os = "macos") {
+        assert!(
+            job.contains(&format!("<string>{}</string>", agent.display())),
+            "{job}"
+        );
+        assert!(
+            job.contains(&format!("<string>{}</string>", home.display())),
+            "{job}"
+        );
+        assert!(job.contains("<key>RunAtLoad</key>\n\t<true/>"), "{job}");
+        assert!(
+            job.contains("<key>SuccessfulExit</key>\n\t\t<false/>"),
+            "{job}"
+        );
+        assert!(calls.contains("launchctl bootstrap gui/"), "{calls}");
+        assert!(
+            calls.contains(&machine.job_file().display().to_string()),
+            "{calls}"
+        );
+    } else {
+        assert!(
+            job.contains(&format!("ExecStart=\"{}\"", agent.display())),
+            "{job}"
+        );
+        assert!(
+            job.contains(&format!("Environment=\"FRIDRIVE_HOME={}\"", home.display())),
+            "{job}"
+        );
+        assert!(job.contains("Restart=on-failure"), "{job}");
+        assert!(job.contains("WantedBy=default.target"), "{job}");
+        assert_eq!(
+            calls,
+            "systemctl --user daemon-reload\n\
+             systemctl --user enable fridrive-agent.service\n\
+             systemctl --user restart fridrive-agent.service\n"
+        );
+    }
+}
+
+#[test]
+fn remove_stops_the_agent_and_deletes_the_job() {
+    let _ = agent_exe();
+    let machine = Machine::new(0);
+    assert!(machine.fri(&["service", "install"]).status.success());
+    std::fs::remove_file(machine.home().join("calls")).unwrap();
+
+    let out = machine.fri(&["service", "remove"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(!machine.job_file().exists());
+    let calls = machine.calls();
+    if cfg!(target_os = "macos") {
+        assert!(calls.starts_with("launchctl bootout gui/"), "{calls}");
+        assert!(calls.contains("/org.fridrive.agent"), "{calls}");
+    } else {
+        assert_eq!(
+            calls,
+            "systemctl --user disable --now fridrive-agent.service\n\
+             systemctl --user daemon-reload\n"
+        );
+    }
+
+    let again = machine.fri(&["service", "remove"]);
+    assert!(again.status.success());
+    assert!(text(again.stdout).contains("not installed"));
+}
+
+#[test]
+fn install_reports_a_service_manager_that_refuses() {
+    let _ = agent_exe();
+    let machine = Machine::new(1);
+    let out = machine.fri(&["service", "install"]);
+    assert!(!out.status.success());
+    let err = text(out.stderr);
+    assert!(err.contains("failed"), "{err}");
+}
