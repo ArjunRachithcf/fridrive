@@ -92,7 +92,8 @@ pub fn read(library: &str, library_key: &[u8; 32], folders: &[PathBuf]) -> Resul
             read.ops.push(ops);
         }
         read.warnings.extend(
-            (found.passed_over.into_iter()).map(|why| format!("{}: {why}", folder.display())),
+            (found.passed_over.into_iter().chain(found.left_out))
+                .map(|why| format!("{}: {why}", folder.display())),
         );
         if !again {
             read.stores.push((store, folder.clone()));

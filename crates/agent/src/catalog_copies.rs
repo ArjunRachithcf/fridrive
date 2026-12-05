@@ -25,20 +25,21 @@
 //! whole change log read (each lock taken only for its read, never during
 //! the put). A whole Copy can be at most 999 packs (about 16 GB).
 //!
-//! Additions are made after the steps the Store holds by name alone; a
-//! step damaged in place there is found by reading the Copy back, which
-//! is done at most every `CHECK` for each Store, even when nothing
-//! changes, and the Copy is then put whole. See ADR 0012.
+//! Each addition is read back once it is put, and the Copy is put whole
+//! next when it does not open; the steps before it are looked for by name
+//! only. Nothing is read back while nothing changes, so an idle Keeper
+//! wakes no disk: a step damaged in place later is passed by once the
+//! Copy is next put whole. See ADR 0012.
 //!
 //! The Vault's own Store is left out: it is this Device's disk, which holds
 //! the Catalog itself.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, StoreKind, Stores};
-use fridrive_store::{CatalogCopy, Store, Written, add_to_catalog, holds, put_catalog};
+use fridrive_store::{CatalogCopy, Store, Written, add_to_catalog, put_catalog};
 use fridrive_vault::{PackMap, Vault};
 
 use crate::health::Health;
@@ -50,10 +51,6 @@ const CATALOG_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long until a Store that failed is tried again.
 /// `FRIDRIVE_RETRY_MS` overrides it, as it does the Mover's.
 const RETRY: Duration = Duration::from_secs(60);
-/// How often, at most, each Store's Catalog Copy is read back, to find a
-/// change damaged in place there, which its name does not show, and put
-/// the Copy whole again. `FRIDRIVE_CATALOG_CHECK_MS` overrides it.
-const CHECK: Duration = Duration::from_secs(60 * 60);
 
 /// Puts the Catalog's Copies in this Device's Stores until the Agent stops.
 pub fn start(
@@ -67,9 +64,7 @@ pub fn start(
 ) {
     let wait = ms_from_env("FRIDRIVE_CATALOG_WAIT_MS", CATALOG_WAIT);
     let retry_after = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
-    let check_every = ms_from_env("FRIDRIVE_CATALOG_CHECK_MS", CHECK);
     let mut keeper = Keeper {
-        check_every,
         catalog: catalog.clone(),
         vault,
         device,
@@ -115,9 +110,7 @@ pub fn start(
                 if retry {
                     tokio::time::sleep(retry_after).await
                 } else {
-                    // Woken to read the Copies back even when nothing
-                    // changes.
-                    tokio::time::sleep(check_every).await
+                    std::future::pending().await
                 }
             };
             // The task holds the Catalog, so it lasts as long as the Agent.
@@ -131,8 +124,6 @@ pub fn start(
 }
 
 struct Keeper {
-    /// How often each Store's Copy is read back.
-    check_every: Duration,
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
     device: DeviceId,
@@ -157,8 +148,6 @@ struct Sent {
     frontier: Frontier,
     /// How many chunks of the Vault's map it was given.
     chunks: usize,
-    /// When the Store was last found to hold all of it.
-    checked: Instant,
 }
 
 /// The Catalog and the Vault's map as one round finds them.
@@ -192,6 +181,8 @@ impl Keeper {
                 return true;
             }
         };
+        self.sent
+            .retain(|id, _| stores.iter().any(|s| s.store == *id));
         let mut whole = None;
         let mut retry = false;
         for record in stores {
@@ -204,18 +195,14 @@ impl Keeper {
             // Taken out, and put back only once the Store holds what it
             // names: after a failed put, the Copy is put whole.
             let sent = match self.sent.remove(&record.store) {
-                Some(sent)
-                    if sent.frontier == now.frontier
-                        && sent.chunks == now.map.len()
-                        && sent.checked.elapsed() < self.check_every =>
-                {
+                Some(sent) if sent.frontier == now.frontier && sent.chunks == now.map.len() => {
                     self.sent.insert(record.store, sent);
                     continue;
                 }
                 sent => sent,
             };
             let store = local_disk(&self.library, record.store, path);
-            match self.put(&store, record.store, sent, &now, &mut whole) {
+            match self.put(&store, sent, &now, &mut whole) {
                 Ok(sent) => {
                     self.sent.insert(record.store, sent);
                     self.failed.remove(&record.store);
@@ -250,38 +237,17 @@ impl Keeper {
         retry
     }
 
-    /// Gives `store`, Store `id`, what it lacks of the Catalog's Copy: the
-    /// changes since `sent`, or else the whole Copy, made once a round
-    /// into `whole`. First reads the Copy back when it is due, and puts it
-    /// whole when the Store no longer holds all of it. Returns what the
-    /// Store holds now.
+    /// Gives `store` what it lacks of the Catalog's Copy: the changes since
+    /// `sent`, or else the whole Copy, made once a round into `whole`.
+    /// Returns what the Store holds now.
     fn put(
         &self,
         store: &dyn Store,
-        id: StoreId,
         sent: Option<Sent>,
         now: &Now,
         whole: &mut Option<CatalogCopy>,
     ) -> Result<Sent, Failed> {
-        let mut sent = sent.filter(|s| s.chunks <= now.map.len());
-        if let Some(due) = sent
-            .as_mut()
-            .filter(|s| s.checked.elapsed() >= self.check_every)
-        {
-            if holds(store, &self.library_key, &due.written).map_err(Failed::Store)? {
-                due.checked = Instant::now();
-            } else {
-                eprintln!(
-                    "fridrive-agent: Store {id} no longer holds all of the Catalog's Copy; \
-                     putting it whole"
-                );
-                sent = None;
-            }
-        }
-        if let Some(sent) = sent {
-            if sent.frontier == now.frontier && sent.chunks == now.map.len() {
-                return Ok(sent);
-            }
+        if let Some(sent) = sent.filter(|s| s.chunks <= now.map.len()) {
             let ops = (self.catalog.ops_after(&sent.frontier))
                 .map_err(|e| Failed::Catalog(e.to_string()))?;
             let changes = CatalogCopy {
@@ -295,7 +261,6 @@ impl Keeper {
                     written,
                     frontier: now.frontier.clone(),
                     chunks: now.map.len(),
-                    checked: sent.checked,
                 });
             }
         }
@@ -315,7 +280,6 @@ impl Keeper {
             written,
             frontier: now.frontier.clone(),
             chunks: now.map.len(),
-            checked: Instant::now(),
         })
     }
 

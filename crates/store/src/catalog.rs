@@ -139,12 +139,13 @@ pub fn put_catalog(
 /// next step of its generation: only their own packs are put. `None`, with
 /// nothing put, when the Copy is better put whole with [`put_catalog`]:
 /// the changes would take more room than the whole Copy they follow, or
-/// the Store no longer holds every step `to` names. Steps are only looked
-/// for by name, so nothing is fetched: one damaged in place is found when
-/// the Copy is read, and passed by once it is next put whole. Once this
-/// returns a `Written`, the Store holds the changes; if it fails, it may
-/// hold some of their parts, which are read as missing, so the Copy is put
-/// whole next.
+/// the Store no longer holds every step `to` names. The steps before are
+/// looked for by name only; the new one is read back once put, and this
+/// fails when it does not open. A step damaged in place later is found
+/// when the Copy is read, and passed by once it is next put whole. Once
+/// this returns a `Written`, the Store holds the changes; if it fails, it
+/// may hold some of their parts, which are read as left out, so the Copy
+/// is put whole next.
 pub fn add_to_catalog(
     store: &dyn Store,
     library_key: &[u8; 32],
@@ -166,30 +167,17 @@ pub fn add_to_catalog(
         return Ok(None);
     }
     let step = to.steps + 1;
-    put_step(store, library_key, to, step, &bytes)?;
+    let parts = put_step(store, library_key, to, step, &bytes)?;
+    if !matches!(read_step(store, library_key, &parts)?, Ok(Some(_))) {
+        return Err(Error::Failed(
+            "the Catalog's changes put in the Store do not read back".into(),
+        ));
+    }
     Ok(Some(Written {
         steps: step,
         added,
         ..to.clone()
     }))
-}
-
-/// Whether `store` still holds every step `written` names, each of them
-/// opening: what [`add_to_catalog`] cannot tell from names alone. It reads
-/// the whole generation back, so a writer calls it seldom; a Copy it says
-/// is not held is put whole next. Fails only when the Store cannot be read.
-pub fn holds(store: &dyn Store, library_key: &[u8; 32], written: &Written) -> Result<bool> {
-    let held = held(store)?;
-    let Some(steps) = (held.get(&written.writer)).and_then(|g| g.get(&written.generation)) else {
-        return Ok(false);
-    };
-    if steps.len() != written.steps + 1 {
-        return Ok(false);
-    }
-    Ok(matches!(
-        read_generation(store, library_key, steps)?,
-        Ok(Some((_, None)))
-    ))
 }
 
 /// `copy` as one step holds it, padded.
@@ -205,14 +193,14 @@ fn encoded(copy: &CatalogCopy) -> Vec<u8> {
 }
 
 /// Puts `bytes` as step `step` of the generation `of` names, cut into
-/// parts.
+/// parts; returns the parts.
 fn put_step(
     store: &dyn Store,
     library_key: &[u8; 32],
     of: &Written,
     step: usize,
     bytes: &[u8],
-) -> Result<()> {
+) -> Result<BTreeMap<usize, Part>> {
     let parts: Vec<&[u8]> = bytes.chunks(SEALED_LIMIT as usize).collect();
     if parts.len() > MAX_PARTS {
         return Err(Error::Failed(format!(
@@ -220,6 +208,7 @@ fn put_step(
             bytes.len()
         )));
     }
+    let mut put = BTreeMap::new();
     for (i, bytes) in parts.iter().enumerate() {
         let part = Part {
             writer: of.writer.clone(),
@@ -230,8 +219,9 @@ fn put_step(
         };
         let pack = Pack::seal(library_key, part.name(), bytes).map_err(failed)?;
         store.put(&pack)?;
+        put.insert(part.part, part);
     }
-    Ok(())
+    Ok(put)
 }
 
 /// The size `len` bytes are padded to, so a step's size shows only
@@ -249,7 +239,8 @@ fn padded(len: usize) -> usize {
 /// with every change added to it that opens. A generation whose whole Copy
 /// has a part missing, damaged or not sealed with `library_key` is passed
 /// over for the one before it, and said so in [`Found::passed_over`], as
-/// are changes left out and a Vault none of whose generations opens.
+/// is a Vault none of whose generations opens; changes left out are said
+/// so in [`Found::left_out`].
 /// Fails when the Store cannot be read, or when it holds parts of Catalog
 /// Copies and none opens: the key is wrong, no Copy is whole, or the Store
 /// changed them all.
@@ -270,7 +261,7 @@ pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found
                 Ok(Some((copy, left_out))) => {
                     found.copies.push(copy);
                     if let Some((step, why)) = left_out {
-                        found.passed_over.push(format!(
+                        found.left_out.push(format!(
                             "Catalog Copy {g} of Vault {writer} is read without its \
                              changes from {step} on: change {step} {why}"
                         ));
@@ -307,11 +298,14 @@ pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found
 pub struct Found {
     /// The newest readable Catalog Copy of each Vault, with its changes.
     pub copies: Vec<CatalogCopy>,
-    /// Every newer generation passed over, every change left out, and
-    /// every Vault with no readable Catalog Copy (whose Versions cannot be
-    /// read from this Store), each said in words, for recovery to warn
-    /// about.
+    /// Every newer generation passed over, and every Vault with no
+    /// readable Catalog Copy (whose Versions cannot be read from this
+    /// Store), each said in words, for recovery to warn about.
     pub passed_over: Vec<String>,
+    /// Every Copy read without some of the changes added to it, as when
+    /// its writer stopped while adding them, said in words. What the Copy
+    /// gives is right, but older than its writer's Catalog.
+    pub left_out: Vec<String>,
 }
 
 /// Every part of a Catalog Copy that `store` holds.

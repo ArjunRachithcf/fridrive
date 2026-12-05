@@ -728,7 +728,10 @@ impl Mover {
             // The maps of the Vaults whose Catalog Copies the Store holds,
             // read once it is needed. When any of them cannot be read, the
             // Store is not checked this time: a Copy another Vault wrote
-            // there cannot be told from one that lost its packs.
+            // there cannot be told from one that lost its packs. A Copy read
+            // without its last changes (`left_out`) still counts as read:
+            // its map then lacks only chunks placed since, so at worst a
+            // Copy held through them is recorded lost and put again.
             let mut maps: Option<Vec<PackMap>> = None;
             let mut lost_here = Vec::new();
             let mut unreadable = false;

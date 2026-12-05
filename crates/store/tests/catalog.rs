@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fridrive_store::{
     CatalogCopy, Error, Fake, LocalDisk, Pack, PackName, Store, add_to_catalog, catalog_copies,
-    holds, put_catalog,
+    put_catalog,
 };
 use fridrive_vault::{Vault, Version, read_packed};
 
@@ -451,6 +451,7 @@ fn changes_are_added_as_packs_of_their_own_and_read_back_after_the_whole_copy() 
                 map: vault.map().unwrap(),
             }],
             passed_over: vec![],
+            left_out: vec![],
         }
     );
     // The Device and its Vault are gone.
@@ -517,22 +518,19 @@ fn a_change_that_does_not_open_is_left_out_with_every_one_after_it() {
         .path()
         .join(format!("{}.pack", catalog_names(&store)[2]));
     assert!(second.to_str().unwrap().contains("-002-001-001"));
-    assert!(holds(&store, &LIBRARY_KEY, &written).unwrap());
     let mut bytes = std::fs::read(&second).unwrap();
     bytes[100] ^= 1;
     std::fs::write(&second, bytes).unwrap();
-    // Its name still shows; only reading it back finds it damaged.
-    assert!(!holds(&store, &LIBRARY_KEY, &written).unwrap());
 
     let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
     let mut catalog = vec![7; 200_000];
     catalog.extend_from_slice(b"one");
     assert_eq!(found.copies, vec![copy(&catalog)]);
-    assert_eq!(found.passed_over.len(), 1, "{:?}", found.passed_over);
+    assert_eq!(found.left_out.len(), 1, "{:?}", found.left_out);
     assert!(
-        found.passed_over[0].contains("without its changes from 2 on"),
+        found.left_out[0].contains("without its changes from 2 on"),
         "{:?}",
-        found.passed_over
+        found.left_out
     );
 
     // Once the Store no longer holds what the next change would follow,
@@ -563,10 +561,56 @@ fn a_change_cut_short_leaves_the_copy_it_follows_readable() {
     let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
     assert!(found.copies == vec![copy(noise(40_000_000, 7))]);
     assert!(
-        found.passed_over[0].contains("change 1 has parts missing"),
+        found.left_out[0].contains("change 1 has parts missing"),
         "{:?}",
-        found.passed_over
+        found.left_out
     );
+    assert_eq!(found.passed_over, Vec::<String>::new(), "the Copy was read");
+}
+
+/// A Store that gives back every pack changed once `garbling` is set.
+struct Garbling {
+    store: Fake,
+    garbling: std::sync::atomic::AtomicBool,
+}
+
+impl Store for Garbling {
+    fn put(&self, pack: &Pack) -> fridrive_store::Result<()> {
+        self.store.put(pack)
+    }
+    fn get(&self, name: &PackName) -> fridrive_store::Result<Option<Vec<u8>>> {
+        let mut held = self.store.get(name)?;
+        if self.garbling.load(Ordering::SeqCst)
+            && let Some(bytes) = held.as_mut()
+        {
+            bytes[100] ^= 1;
+        }
+        Ok(held)
+    }
+    fn delete(&self, name: &PackName) -> fridrive_store::Result<()> {
+        self.store.delete(name)
+    }
+    fn list(&self) -> fridrive_store::Result<Vec<fridrive_store::Listed>> {
+        self.store.list()
+    }
+}
+
+#[test]
+fn a_change_that_does_not_read_back_once_put_fails_the_addition() {
+    let store = Garbling {
+        store: Fake::default(),
+        garbling: false.into(),
+    };
+    let vault_dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(vault_dir.path(), &LIBRARY_KEY).unwrap();
+    let copy = |catalog: &[u8]| CatalogCopy {
+        catalog: catalog.to_vec(),
+        map: vault.map().unwrap(),
+    };
+    let written = put_catalog(&store, &LIBRARY_KEY, &copy(b"whole")).unwrap();
+    store.garbling.store(true, Ordering::SeqCst);
+    let err = add_to_catalog(&store, &LIBRARY_KEY, &written, &copy(b" one")).unwrap_err();
+    assert!(err.to_string().contains("do not read back"), "{err}");
 }
 
 #[test]

@@ -27,7 +27,7 @@ impl Drop for RunningAgent {
 }
 
 /// Starts an Agent that copies and puts the Catalog's Copies without
-/// waiting, and reads them back often.
+/// waiting.
 async fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
@@ -35,7 +35,6 @@ async fn start(home: &Path) -> RunningAgent {
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
-            .env("FRIDRIVE_CATALOG_CHECK_MS", "200")
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -200,16 +199,23 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     std::fs::write(&tax, b"as filed").unwrap();
     until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft", b"as filed"]).await;
     until_the_store_records_copies(&disk, &key, founder, 2, 2).await;
-    // Only the changes were added, not the whole Catalog put each time.
-    let added = (std::fs::read_dir(&disk).unwrap())
-        .filter_map(|e| e.unwrap().file_name().into_string().ok())
-        .filter(|name| name.starts_with("catalog-"))
-        .any(|name| name.split('-').nth(3).is_some_and(|step| step != "000"));
-    assert!(added, "no Catalog Copy was added to");
+    // Only the changes are added, not the whole Catalog put each time: a
+    // change more is made until the newest Copy has changes after it, so
+    // recovery below reads them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut min_copies = 2;
+    while !newest_copy_has_changes(&disk) {
+        assert!(Instant::now() < deadline, "no Catalog Copy was added to");
+        // A Rule set to what it is changes nothing, so it goes 3, 2, 3...
+        min_copies = 5 - min_copies;
+        client.set_rule(Rule { min_copies }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Every Device is lost.
     drop(client);
     drop(agent);
+    assert!(newest_copy_has_changes(&disk));
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::remove_dir_all(&watched).unwrap();
     let (catalog, _) = from_the_store(&disk, &key, founder).await;
@@ -232,64 +238,22 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     assert!(wrong.contains("Library key"), "{wrong}");
 }
 
-#[tokio::test]
-async fn a_catalog_copy_damaged_in_the_store_is_put_whole_again() {
-    let root = tempfile::tempdir().unwrap();
-    let real = std::fs::canonicalize(root.path()).unwrap();
-    let (home, watched, disk) = (real.join("home"), real.join("watched"), real.join("disk"));
-    std::fs::create_dir(&watched).unwrap();
-    std::fs::create_dir(&disk).unwrap();
-    let tax = watched.join("tax-return-2026.pdf");
-
-    let agent = start(&home).await;
-    let mut client = agent.client().await;
-    client.init().await.unwrap();
-    client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
-    std::fs::write(&tax, b"first draft").unwrap();
-    client.add(&watched).await.unwrap();
-    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let founder: [u8; 32] = std::fs::read(home.join("keys/device.key"))
-        .unwrap()
-        .try_into()
-        .unwrap();
-    until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft"]).await;
-    std::fs::write(&tax, b"as filed").unwrap();
-    until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft", b"as filed"]).await;
-
-    // The newest pack of the Catalog Copy is damaged in place: its name
-    // and size stay as they were.
-    let mut names: Vec<String> = (std::fs::read_dir(&disk).unwrap())
+/// Whether the newest generation of the Catalog Copy in `disk` has changes
+/// added after its whole Copy, by the names of its packs.
+fn newest_copy_has_changes(disk: &Path) -> bool {
+    // catalog-<vault>-<generation>-<step>-<part>-<parts>
+    let steps: Vec<(String, String)> = (std::fs::read_dir(disk).unwrap())
         .filter_map(|e| e.unwrap().file_name().into_string().ok())
         .filter(|name| name.starts_with("catalog-"))
+        .filter_map(|name| {
+            let fields: Vec<&str> = name.split('-').collect();
+            Some((fields.get(2)?.to_string(), fields.get(3)?.to_string()))
+        })
         .collect();
-    names.sort();
-    let newest = disk.join(names.pop().unwrap());
-    let mut bytes = std::fs::read(&newest).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 1;
-    std::fs::write(&newest, bytes).unwrap();
-
-    // Nothing changes in the Catalog, yet the Copy is read back and put
-    // whole, so the Store holds all of it again.
-    let marker = LocalDisk::id_in(&disk).unwrap().unwrap();
-    let store = LocalDisk::open(disk.clone(), &marker);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let found = catalog_copies(&store, &key).unwrap();
-        if found.passed_over.is_empty() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{:?}", found.passed_over);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        versions_in_the_store(&disk, &key, founder, &tax).await,
-        vec![b"first draft".to_vec(), b"as filed".to_vec()]
-    );
+    let newest = steps.iter().map(|(g, _)| g).max();
+    steps
+        .iter()
+        .any(|(g, step)| Some(g) == newest && step != "000")
 }
 
 fn from_the_store_with_a_wrong_key(disk: &Path) -> String {
