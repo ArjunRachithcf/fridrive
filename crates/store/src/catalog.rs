@@ -28,7 +28,18 @@
 //! before it: each writer keeps its newest generation that opens before
 //! the current one. Changes are read in order up to the first one that is
 //! not whole or does not open; the Copy is read without it and those after
-//! it. Every step is padded to sizes a quarter apart, from 64 KB, so its
+//! it.
+//!
+//! A part is sealed to its name only, so a Store that gives back an older
+//! pack once deleted under a name used again (one that caches, or lists
+//! late) could splice it into a newer Copy. So a new generation is
+//! numbered after the highest one the Store lists, even one deleted for
+//! not opening, and a name is never used twice. The one exception is
+//! names planted at the highest numbers: they cannot stop puts, so the
+//! number after the kept generation is then used again. A failed addition
+//! is never retried under its name; the Copy is put whole instead.
+//!
+//! Every step is padded to sizes a quarter apart, from 64 KB, so its
 //! size shows only roughly how large the Catalog is, or how much it
 //! changed in one put, and not how much one save added (ADR 0012).
 
@@ -120,9 +131,14 @@ pub fn put_catalog(
             }
         }
     }
-    let generation = kept
-        .map_or(Some(1), |g| g.checked_add(1))
-        .filter(|g| *g <= MAX_GENERATION)
+    // After the highest number listed, so no name is used twice; after the
+    // kept one only when planted names took the highest numbers.
+    let after = |g: Option<u64>| {
+        g.map_or(Some(1), |g| g.checked_add(1))
+            .filter(|g| *g <= MAX_GENERATION)
+    };
+    let generation = after(older.keys().next_back().copied())
+        .or_else(|| after(kept))
         .ok_or_else(|| Error::Failed("this Vault has no Catalog Copy numbers left".into()))?;
     let written = Written {
         writer,

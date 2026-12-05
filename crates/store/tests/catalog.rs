@@ -211,11 +211,13 @@ fn a_damaged_newest_catalog_copy_is_passed_over_for_the_one_before_it() {
     assert_eq!(found.passed_over.len(), 1, "{:?}", found.passed_over);
     assert!(found.passed_over[0].starts_with("Catalog Copy 2 "));
 
-    // The next put keeps the one that opens, not the damaged one.
+    // The next put keeps the one that opens, not the damaged one, and does
+    // not use the damaged one's names again: a Store giving back an old
+    // pack under them could splice it in.
     put_catalog(&store, &LIBRARY_KEY, &copy(b"third")).unwrap();
     let names = catalog_names(&store);
     assert_eq!(names.len(), 2);
-    assert!(names[0].contains("-00000001-") && names[1].contains("-00000002-"));
+    assert!(names[0].contains("-00000001-") && names[1].contains("-00000003-"));
     std::fs::write(disk.path().join(format!("{}.pack", names[1])), b"lost").unwrap();
     let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
     assert_eq!(found.copies, vec![copy(b"first")]);
