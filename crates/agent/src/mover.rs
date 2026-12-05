@@ -570,7 +570,8 @@ impl Mover {
             }
             let mut held: HashMap<&str, u64> =
                 held.iter().map(|l| (l.name.as_str(), l.len)).collect();
-            let held_before = held.clone();
+            // The Versions whose Copies here are recorded lost already.
+            let mut lost_versions = HashSet::new();
             // This Vault's packs held here that a Copy here needs, with
             // those Copies.
             let mut needed: BTreeMap<String, (u32, Vec<&Placement>)> = BTreeMap::new();
@@ -608,22 +609,20 @@ impl Mover {
                     .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
                 if let Err(e) = deleted {
                     self.store_failed(record.store, &e);
-                    // The Copies of the packs deleted already are lost,
-                    // though the rest of the Store is not checked now.
-                    let mut versions = HashSet::new();
-                    for gone in held_before.keys().filter(|n| !held.contains_key(*n)) {
-                        for copy in &needed[*gone].1 {
-                            if versions.insert(copy.version) {
-                                lost.push(Fact::CopyLost {
-                                    version: copy.version,
-                                    store: record.store,
-                                });
-                            }
-                        }
-                    }
+                    // The rest of the Store is not checked now.
                     continue 'stores;
                 }
                 held.remove(name.as_str());
+                // Its Copies are lost now, whatever the names check below
+                // can tell.
+                for copy in &needed[name].1 {
+                    if lost_versions.insert(copy.version) {
+                        lost.push(Fact::CopyLost {
+                            version: copy.version,
+                            store: record.store,
+                        });
+                    }
+                }
             }
             let held: HashSet<&str> = held.into_keys().collect();
             // The maps of the Vaults whose Catalog Copies the Store holds,
@@ -639,7 +638,9 @@ impl Mover {
                 let Some(names) = self.pack_names(copy) else {
                     continue;
                 };
-                if names.iter().all(|(_, name)| held.contains(name.as_str())) {
+                if lost_versions.contains(&copy.version)
+                    || names.iter().all(|(_, name)| held.contains(name.as_str()))
+                {
                     continue;
                 }
                 if maps.is_none() {
@@ -695,10 +696,13 @@ impl Mover {
     /// Whether the Vault's own pack `n` is whole, so a Store's pack that
     /// differs from it can be replaced by it: it still has the hash it was
     /// first given out with. A pack first given out before the Vault kept
-    /// hashes is whole when every Version with a chunk in it reads back.
+    /// hashes is whole when every chunk in it decrypts, as part of a
+    /// Version the Catalog knows; one that is part of none cannot be
+    /// checked, so the pack is not taken as whole.
     fn vault_whole(&mut self, n: u32, placements: &[Placement]) -> Result<(), String> {
         let given = lock(&self.vault).given_hash(n).map_err(|e| e.to_string())?;
         if given.is_none() {
+            let mut checked = HashSet::new();
             for placement in placements {
                 let needs = self
                     .pack_names(placement)
@@ -709,14 +713,17 @@ impl Mover {
                 let versions =
                     (self.catalog.read(Versions(placement.file))).map_err(|e| e.to_string())?;
                 let version = vault_version(&versions, placement.version)?;
-                let mut chunks = lock(&self.vault)
-                    .chunks(&version)
+                // The Vault is let go between Versions, so saves go on.
+                let ids = lock(&self.vault)
+                    .check_in_pack(n, &version)
                     .map_err(|e| e.to_string())?;
-                // The Vault is let go between chunks, so saves go on.
-                while (chunks.next(&lock(&self.vault)))
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {}
+                checked.extend(ids);
+            }
+            let ids = lock(&self.vault).chunks_in(n).map_err(|e| e.to_string())?;
+            if ids.iter().any(|id| !checked.contains(id)) {
+                return Err(format!(
+                    "pack {n} holds a chunk of no Version known, which cannot be checked"
+                ));
             }
         }
         // Refused when it no longer has the hash it was first given out

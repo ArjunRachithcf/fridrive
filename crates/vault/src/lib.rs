@@ -457,8 +457,12 @@ impl Vault {
                  one  INTEGER PRIMARY KEY CHECK (one = 1),
                  pack INTEGER NOT NULL
              );
+             -- Only a closed pack can have been given out: the pack being
+             -- filled, if any, is first given out from now on.
              INSERT OR IGNORE INTO hashed_from (one, pack)
-                 SELECT 1, COALESCE(MAX(pack), 0) + 1 FROM chunks;
+                 SELECT 1, COALESCE(tail, 0)
+                     + EXISTS (SELECT 1 FROM closed WHERE pack = tail)
+                 FROM (SELECT MAX(pack) AS tail FROM chunks);
              CREATE TABLE IF NOT EXISTS vault (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id  BLOB NOT NULL
@@ -732,6 +736,31 @@ impl Vault {
             return Ok(None);
         }
         self.kept_hash(n)
+    }
+
+    /// The ids of the chunks pack `n` holds. They are keyed hashes, so
+    /// they say nothing about the contents.
+    pub fn chunks_in(&self, n: u32) -> Result<Vec<[u8; 32]>> {
+        let mut stmt = self
+            .index
+            .prepare("SELECT id FROM chunks WHERE pack = ?1")?;
+        let ids = stmt
+            .query_map([n], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<[u8; 32]>>>()?;
+        Ok(ids)
+    }
+
+    /// Decrypts and checks each of `version`'s chunks held in pack `n`,
+    /// and returns their ids; fails on the first that is damaged.
+    pub fn check_in_pack(&self, n: u32, version: &Version) -> Result<Vec<[u8; 32]>> {
+        let keys = self.checked_keys(version)?;
+        let here: HashSet<[u8; 32]> = self.chunks_in(n)?.into_iter().collect();
+        let mut checked = Vec::new();
+        for id in version.chunks.iter().filter(|id| here.contains(*id)) {
+            self.chunk(&keys, id)?;
+            checked.push(*id);
+        }
+        Ok(checked)
     }
 
     fn kept_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
