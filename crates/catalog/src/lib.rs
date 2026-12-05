@@ -812,6 +812,11 @@ impl Catalog {
                 [],
             )?;
         }
+        // For `LastCopies`, which `fri status` reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
+            [],
+        )?;
         // A Catalog made before the change log: log what it holds.
         let has_records: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)

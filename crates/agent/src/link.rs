@@ -125,6 +125,9 @@ const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// place.
 const MAX_SYNCS: usize = 16;
 const MAX_DOWNLOADS: usize = 8;
+/// How long this Device's addresses must stay the same after changing
+/// before it syncs to tell the other Devices.
+const ADDRESSES_SETTLE: Duration = Duration::from_secs(3);
 /// How long a Device that was answered has to close the connection.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
@@ -358,6 +361,14 @@ impl Addresses {
         }
     }
 
+    /// Whether `device` was ever heard at an address.
+    fn knows(&self, device: DeviceId) -> bool {
+        self.known
+            .lock()
+            .expect("never poisoned")
+            .contains_key(&device)
+    }
+
     /// How to reach `device`: the addresses last heard, or only its key.
     fn of(&self, device: DeviceId) -> Result<EndpointAddr, String> {
         if let Some(addr) = self.known.lock().expect("never poisoned").get(&device) {
@@ -482,7 +493,19 @@ impl Links {
             tokio::select! {
                 open = changes.next() => if !open { return },
                 () = tokio::time::sleep(every) => {}
-                moved = addr.updated() => if moved.is_err() { return },
+                moved = addr.updated() => {
+                    if moved.is_err() {
+                        return;
+                    }
+                    // Addresses come and go in bursts (a new network, a
+                    // relay, a NAT's ports): synced once they settle.
+                    loop {
+                        tokio::select! {
+                            moved = addr.updated() => if moved.is_err() { return },
+                            () = tokio::time::sleep(ADDRESSES_SETTLE) => break,
+                        }
+                    }
+                }
                 woken = woke.changed() => match woken {
                     Ok(()) => self.endpoint.network_change().await,
                     Err(_) => return,
@@ -541,9 +564,17 @@ impl Links {
         }
         .await;
         match &synced {
-            Ok(()) => self.health.synced(device, true),
-            Err(e) => self.health.sync_failed(device, e),
-        };
+            Ok(()) => {
+                self.health.synced(device, true);
+            }
+            // A Device never heard from, such as one that just joined, or
+            // one whose address lookup is not ready yet at start, is not
+            // shown failing: it has not synced yet.
+            Err(e) if self.addresses.knows(device) => {
+                self.health.sync_failed(device, e);
+            }
+            Err(_) => {}
+        }
         synced
     }
 

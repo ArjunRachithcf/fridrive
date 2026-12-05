@@ -53,6 +53,11 @@ impl RunningAgent {
 /// Starts an Agent that copies small Versions at once, checks its Stores
 /// and tries a failed one again often, and syncs every `sync_ms`.
 async fn start(home: &Path, sync_ms: u64) -> RunningAgent {
+    start_with(home, sync_ms, &[]).await
+}
+
+/// `start`, with the environment variables `env` set too.
+async fn start_with(home: &Path, sync_ms: u64, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
@@ -61,6 +66,7 @@ async fn start(home: &Path, sync_ms: u64) -> RunningAgent {
             .env("FRIDRIVE_CHECK_MS", "100")
             .env("FRIDRIVE_RETRY_MS", "200")
             .env("FRIDRIVE_SYNC_MS", sync_ms.to_string())
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -202,8 +208,14 @@ async fn a_disk_unplugged_gets_what_it_missed_once_it_is_back() {
 }
 
 /// A Device with a new Library, and one more that joined it.
-async fn two_devices(a: &Path, b: &Path, sync_ms: u64) -> (RunningAgent, RunningAgent) {
-    let a_agent = start(a, sync_ms).await;
+/// `a_env` is set for A's Agent too.
+async fn two_devices(
+    a: &Path,
+    b: &Path,
+    sync_ms: u64,
+    a_env: &[(&str, &str)],
+) -> (RunningAgent, RunningAgent) {
+    let a_agent = start_with(a, sync_ms, a_env).await;
     let mut a_client = a_agent.client().await;
     a_client.init().await.unwrap();
     a_client.confirm_phrase().await.unwrap();
@@ -224,7 +236,7 @@ async fn files_on(agent: &RunningAgent) -> Vec<PathBuf> {
 #[tokio::test]
 async fn a_device_that_sleeps_catches_up_when_it_wakes() {
     let (a, b) = (dirs(), dirs());
-    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 300).await;
+    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 300, &[]).await;
     wait_until("A has synced with B", async || {
         let b_seen = other(&a_agent.status().await);
         b_seen.last_sync_ms.is_some() && b_seen.failing.is_none()
@@ -262,7 +274,7 @@ async fn a_device_that_sleeps_catches_up_when_it_wakes() {
 #[tokio::test]
 async fn a_device_back_on_another_address_is_reached_there() {
     let (a, b) = (dirs(), dirs());
-    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 300).await;
+    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 300, &[]).await;
     wait_until("A has synced with B", async || {
         other(&a_agent.status().await).last_sync_ms.is_some()
     })
@@ -292,6 +304,98 @@ async fn a_device_back_on_another_address_is_reached_there() {
     .await;
     wait_until("A shows B in sync", async || {
         other(&a_agent.status().await).failing.is_none()
+    })
+    .await;
+}
+
+/// How long the Agents in the next tests wait to sync, check their Stores
+/// or try a failed Store again on their own: longer than any test.
+const AN_HOUR: &str = "3600000";
+
+/// Moves the wall clock an Agent's wake watch reads an hour on, as a night
+/// asleep does; see `start_with`.
+fn sleep_a_night(clock: &Path) {
+    std::fs::write(clock, AN_HOUR).unwrap();
+}
+
+#[tokio::test]
+async fn waking_from_sleep_tries_a_store_again_at_once() {
+    let d = dirs();
+    let clock = d.home.with_file_name("clock");
+    let env = [
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_RETRY_MS", AN_HOUR),
+        ("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap()),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    client
+        .set_rule(fridrive_protocol::Rule { min_copies: 2 })
+        .await
+        .unwrap();
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    wait_until("the Rule is met", async || {
+        agent.status().await.files_short == 0
+    })
+    .await;
+
+    // Unplugged while a File is saved, then plugged in again during the
+    // night: the Agent would not try the disk again for an hour.
+    let away = d.disk.with_file_name("away");
+    std::fs::rename(&d.disk, &away).unwrap();
+    std::fs::create_dir(&d.disk).unwrap();
+    std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
+    wait_until("the disk is shown failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_some()
+    })
+    .await;
+    std::fs::remove_dir(&d.disk).unwrap();
+    std::fs::rename(&away, &d.disk).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(agent.status().await.files_short, 1, "tried before waking");
+
+    // Waking, it checks and tries the disk at once.
+    sleep_a_night(&clock);
+    wait_until("the disk has every Copy", async || {
+        let status = agent.status().await;
+        status.files_short == 0 && store_in(&status, &d.disk).failing.is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn waking_from_sleep_syncs_at_once() {
+    let (a, b) = (dirs(), dirs());
+    let clock = a.home.with_file_name("clock");
+    let a_env = [("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())];
+    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 3_600_000, &a_env).await;
+    wait_until("A has synced with B", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+
+    // A cannot reach B while B sleeps, and would not try again for an
+    // hour: the File saved is one change to its Catalog, so one try.
+    a_agent.client().await.add(&a.watched).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    b_agent.sleep();
+    let saved = a.watched.join("letter.txt");
+    std::fs::write(&saved, b"written while B slept").unwrap();
+    wait_until("A shows B cannot be reached", async || {
+        other(&a_agent.status().await).failing.is_some()
+    })
+    .await;
+    b_agent.wake();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(files_on(&b_agent).await.is_empty(), "synced before waking");
+
+    // A wakes too, and syncs at once.
+    sleep_a_night(&clock);
+    wait_until("B lists A's File", async || {
+        files_on(&b_agent).await == [saved.clone()]
     })
     .await;
 }

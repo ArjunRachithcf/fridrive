@@ -8,6 +8,10 @@
 //! `JUMP` further than the monotonic one, the Device slept (or its clock was
 //! set, which is worth syncing for too). The network it wakes on may be
 //! another, so the Links are told the network may have changed.
+//!
+//! Tests cannot put the Device to sleep or set its clock, so the wall
+//! clock read here is moved on by the milliseconds written in the file
+//! `FRIDRIVE_TEST_CLOCK_FILE` names, when it is set.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,10 +29,10 @@ pub fn start() -> watch::Sender<()> {
     let woke = watch::Sender::new(());
     let tell = woke.clone();
     tokio::spawn(async move {
-        let mut last = (Instant::now(), SystemTime::now());
+        let mut last = (Instant::now(), wall());
         loop {
             tokio::time::sleep(TICK).await;
-            let now = (Instant::now(), SystemTime::now());
+            let now = (Instant::now(), wall());
             if jumped(now.0 - last.0, last.1, now.1) {
                 eprintln!("fridrive-agent: woke up, or the clock was set; syncing again");
                 tell.send_replace(());
@@ -37,6 +41,15 @@ pub fn start() -> watch::Sender<()> {
         }
     });
     woke
+}
+
+/// The wall clock, moved on as `FRIDRIVE_TEST_CLOCK_FILE` says.
+fn wall() -> SystemTime {
+    let skew = std::env::var_os("FRIDRIVE_TEST_CLOCK_FILE")
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|ms| ms.trim().parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis);
+    SystemTime::now() + skew
 }
 
 /// Whether the wall clock, read at `before` and then at `now` while the
