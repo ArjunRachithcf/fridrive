@@ -74,6 +74,20 @@ fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
 
     let status = text(fri(b.path(), &["status"]).stdout);
     assert!(status.contains("Devices:  2"), "{status}");
+    // The Device asked, by the start of its key, and when they last synced.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(fri(b.path(), &["status"]).stdout);
+        let device = status.lines().find(|l| l.starts_with("  Device "));
+        if let Some(device) = device
+            && device.contains(": last synced 20")
+        {
+            assert_eq!(device.find(':'), Some("  Device ".len() + 8), "{device}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no sync shown: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

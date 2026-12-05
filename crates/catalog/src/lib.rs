@@ -13,7 +13,7 @@ mod log;
 
 pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -582,6 +582,23 @@ impl sealed::Run for Placements {
     }
 }
 
+/// When each Store last had a Copy put in it, by any Device: the newest
+/// time a Copy it still holds was recorded, in milliseconds since the Unix
+/// epoch. A Store holding no Copy is left out.
+pub struct LastCopies;
+
+impl Query for LastCopies {}
+
+impl sealed::Run for LastCopies {
+    type Output = HashMap<StoreId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<StoreId, u64>> {
+        let mut stmt =
+            db.prepare("SELECT store, max(recorded_ms) FROM copies WHERE held = 1 GROUP BY store")?;
+        let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// The canonical form of a path, as documented on `FileAt`. v1 runs on Mac
 /// and Linux, where a path is bytes.
 fn canonical(path: &Path) -> Result<Vec<u8>> {
@@ -795,6 +812,11 @@ impl Catalog {
                 [],
             )?;
         }
+        // For `LastCopies`, which `fri status` reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
+            [],
+        )?;
         // A Catalog made before the change log: log what it holds.
         let has_records: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)

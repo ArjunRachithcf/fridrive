@@ -10,8 +10,8 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
     Join, JoinCode, Line, PROTOCOL_VERSION, Recover, Recovered, Response, Restore, RpcError, Rule,
-    SHORT_LISTED, ShortFile, Status, StoreEntry, VersionEntry, VersionsOf, home, method, read_line,
-    socket_path,
+    SHORT_LISTED, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf,
+    home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,15 +22,17 @@ mod catalog_copies;
 mod disk;
 mod folders;
 mod get;
+mod health;
 mod library;
 mod link;
 mod mover;
 mod recover;
+mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Catalog, Fact, FileAt, FileId, Get, LibraryRule, Origin, Placements, StoreId, StoreKind,
-    Stores, Summary, Versions,
+    Catalog, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin, Placements,
+    StoreId, StoreKind, Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -80,6 +82,7 @@ impl Agent {
                 files: 0,
                 versions: 0,
                 health: Health::NoLibrary,
+                syncs: Vec::new(),
                 stores: Vec::new(),
                 rule: None,
                 files_short: 0,
@@ -89,6 +92,8 @@ impl Agent {
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
+        let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
         let problems = library.folders.problems();
@@ -102,11 +107,34 @@ impl Agent {
             } else {
                 Health::Incomplete
             },
+            syncs: (devices.into_iter())
+                .filter(|d| *d != library.device)
+                .map(|device| {
+                    let (last_sync_ms, failing) = library.health.device(device);
+                    SyncStatus {
+                        device: device.to_string(),
+                        last_sync_ms,
+                        failing,
+                    }
+                })
+                .collect(),
             stores: stores
                 .into_iter()
-                .map(|s| match s.kind {
-                    StoreKind::Vault { .. } => StoreEntry::Vault,
-                    StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path },
+                .map(|s| {
+                    let (kind, device) = match s.kind {
+                        StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
+                        StoreKind::LocalDisk { path, device } => {
+                            (StoreEntry::LocalDisk { path }, device)
+                        }
+                    };
+                    let here = device == library.device;
+                    StoreStatus {
+                        kind,
+                        device: (!here).then(|| device.to_string()),
+                        last_copy_ms: last_copies.get(&s.store).copied(),
+                        // Only this Device knows how its own Stores do.
+                        failing: here.then(|| library.health.store(s.store)).flatten(),
+                    }
                 })
                 .collect(),
             rule: rule.map(|r| Rule {

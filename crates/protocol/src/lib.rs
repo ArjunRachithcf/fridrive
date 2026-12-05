@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -264,14 +264,58 @@ pub struct Rule {
     pub min_copies: u32,
 }
 
-/// A Store, as `status` lists it.
+/// What a Store is, as `status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoreEntry {
-    /// This Device's Vault, in the Agent's home folder.
+    /// A Device's Vault, in its Agent's home folder.
     Vault,
-    /// A folder on a disk this Device reaches.
+    /// A folder on a disk a Device reaches.
     LocalDisk { path: PathBuf },
+}
+
+/// A Store and how it is doing, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreStatus {
+    #[serde(flatten)]
+    pub kind: StoreEntry,
+    /// The Device that reaches it, by its key, when that is not this one;
+    /// only that Device knows whether it can be used now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// When a Copy was last put in it, by any Device; milliseconds since
+    /// the Unix epoch. `None` while it holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_copy_ms: Option<u64>,
+    /// Since when this Device cannot use it, and why, such as a disk that
+    /// is not connected. Its Copies still count; the Agent keeps trying it
+    /// and puts in what it missed once it is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
+}
+
+/// Another Device of the Library and how syncing with it is going, as
+/// `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// The Device, by its key.
+    pub device: String,
+    /// When this Device and it last brought their Catalogs level, whichever
+    /// asked; milliseconds since the Unix epoch. `None` until they have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_ms: Option<u64>,
+    /// Since when this Device cannot reach it, and why, such as when it is
+    /// asleep or off the network. The Agent keeps trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
+}
+
+/// Something that has not worked since a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failing {
+    /// Milliseconds since the Unix epoch.
+    pub since_ms: u64,
+    pub why: String,
 }
 
 /// Parameters of the `versions` call: the File now (or, if it is in the
@@ -361,9 +405,12 @@ pub struct Status {
     pub files: u64,
     pub versions: u64,
     pub health: Health,
+    /// Every other Device of the Library, in the order they were approved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syncs: Vec<SyncStatus>,
     /// Every Store, in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stores: Vec<StoreEntry>,
+    pub stores: Vec<StoreStatus>,
     /// The Library's Rule, once one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,

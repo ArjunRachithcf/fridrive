@@ -106,6 +106,73 @@ fn a_local_disk_store_behaves_as_a_store() {
     behaves_as_a_store(&LocalDisk::create(disk.path().to_owned(), ID).unwrap());
 }
 
+/// While a Store is out, every call fails: it is never taken for a Store
+/// that holds nothing, which would make its Copies look lost. Once back,
+/// it holds what it held and takes more.
+fn rides_out_an_outage(store: &dyn Store, unplug: &dyn Fn(), plug: &dyn Fn()) {
+    let vault = tempfile::tempdir().unwrap();
+    let (small, large) = packs(vault.path());
+    let (small_name, large_name) = (PackName::of(&small).unwrap(), PackName::of(&large).unwrap());
+    store.put(&small).unwrap();
+
+    unplug();
+    assert!(store.list().is_err());
+    assert!(store.get(&small_name).is_err());
+    assert!(store.put(&large).is_err());
+    assert!(store.delete(&small_name).is_err());
+
+    plug();
+    assert_eq!(store.list().unwrap(), vec![small_name.clone()]);
+    assert_eq!(store.get(&large_name).unwrap(), None);
+    store.put(&large).unwrap();
+    assert_eq!(
+        sorted(store.list().unwrap()),
+        sorted(vec![small_name, large_name])
+    );
+}
+
+#[test]
+fn the_fake_store_rides_out_an_outage() {
+    let store = Fake::default();
+    rides_out_an_outage(&store, &|| store.unplug(), &|| store.plug());
+}
+
+/// A local-disk Store in a temporary folder, and where its disk goes when
+/// it is out.
+fn disk() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let mount = tempfile::tempdir().unwrap();
+    let (root, away) = (mount.path().join("disk"), mount.path().join("away"));
+    std::fs::create_dir(&root).unwrap();
+    (mount, root, away)
+}
+
+#[test]
+fn a_local_disk_store_rides_out_being_unplugged() {
+    let (_mount, root, away) = disk();
+    let store = LocalDisk::create(root.clone(), ID).unwrap();
+    // Its mountpoint is left as an empty folder.
+    let unplug = || {
+        std::fs::rename(&root, &away).unwrap();
+        std::fs::create_dir(&root).unwrap();
+    };
+    let plug = || {
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+    };
+    rides_out_an_outage(&store, &unplug, &plug);
+}
+
+#[test]
+fn a_local_disk_store_rides_out_being_unmounted() {
+    let (_mount, root, away) = disk();
+    let store = LocalDisk::create(root.clone(), ID).unwrap();
+    // Its mountpoint is gone too.
+    let unmount = || std::fs::rename(&root, &away).unwrap();
+    let mount = || std::fs::rename(&away, &root).unwrap();
+    rides_out_an_outage(&store, &unmount, &mount);
+    assert!(!away.exists());
+}
+
 #[test]
 fn a_local_disk_store_holds_its_marker_and_pack_files() {
     let disk = tempfile::tempdir().unwrap();

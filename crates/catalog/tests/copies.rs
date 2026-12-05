@@ -1,11 +1,13 @@
 //! Stores, the Library's Rule, and which Copies count toward it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LibraryId, LibraryRule, Origin,
-    Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
+    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LastCopies, LibraryId, LibraryRule,
+    Origin, Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -553,4 +555,86 @@ async fn a_lost_copy_no_longer_counts() {
         catalog.read(Placements).unwrap()[0].stores,
         vec![vault_store, disk_store]
     );
+}
+
+struct ManualClock(AtomicU64);
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn each_store_tells_when_it_last_had_a_copy_put_in_it() {
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let catalog = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[7; 32]),
+        clock.clone(),
+    )
+    .unwrap();
+    let (vault_store, disk_store, empty) = (StoreId::new(), StoreId::new(), StoreId::new());
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store: vault_store,
+                kind: vault(),
+            },
+            Fact::StoreAdded {
+                store: disk_store,
+                kind: disk("/mnt/disk"),
+            },
+            Fact::StoreAdded {
+                store: empty,
+                kind: disk("/mnt/empty"),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, first) = file_with_a_version(&catalog, "/w/a").await;
+    let (_, second) = file_with_a_version(&catalog, "/w/b").await;
+    let copy = |version, store| Fact::CopyAdded { version, store };
+    record(
+        &catalog,
+        vec![copy(first, vault_store), copy(first, disk_store)],
+    )
+    .await
+    .unwrap();
+    clock.0.store(2_000, Ordering::SeqCst);
+    record(&catalog, vec![copy(second, vault_store)])
+        .await
+        .unwrap();
+    // Recorded again, it was not put again.
+    clock.0.store(3_000, Ordering::SeqCst);
+    record(&catalog, vec![copy(first, disk_store)])
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.read(LastCopies).unwrap(),
+        HashMap::from([(vault_store, 2_000), (disk_store, 1_000)])
+    );
+
+    // A Copy lost no longer counts; one put back does, from then.
+    record(
+        &catalog,
+        vec![Fact::CopyLost {
+            version: first,
+            store: disk_store,
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        catalog.read(LastCopies).unwrap(),
+        HashMap::from([(vault_store, 2_000)])
+    );
+    clock.0.store(4_000, Ordering::SeqCst);
+    record(&catalog, vec![copy(first, disk_store)])
+        .await
+        .unwrap();
+    assert_eq!(catalog.read(LastCopies).unwrap()[&disk_store], 4_000);
 }

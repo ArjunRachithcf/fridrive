@@ -41,13 +41,15 @@ impl Drop for RunningAgent {
 }
 
 /// Starts a real Agent and waits until `fri status` reaches it. It copies
-/// small Versions to a Store without waiting for their pack to fill.
+/// small Versions to a Store without waiting for their pack to fill, and
+/// checks its Stores often.
 fn start(home: &Path) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CHECK_MS", "100")
             .spawn()
             .unwrap(),
     );
@@ -148,6 +150,39 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
         assert!(
             Instant::now() < deadline,
             "the Rule is still short: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // When each Store last had a Copy put in it.
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(
+        status.contains("  this Device's Vault: last Copy 20"),
+        "{status}"
+    );
+    let disk_shown = format!("  {} (local disk)", disk.display());
+    assert!(
+        status.contains(&format!("{disk_shown}: last Copy 20")),
+        "{status}"
+    );
+    assert!(!status.contains("cannot be used"), "{status}");
+
+    // Unplugged, its mountpoint left empty: shown with since when and why.
+    std::fs::rename(&disk, root.join("away")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(fri(&home, &["status"]).stdout);
+        let line = status.lines().find(|l| l.starts_with(&disk_shown));
+        if let Some(line) = line
+            && line.contains("; cannot be used since 20")
+        {
+            assert!(line.contains("is its disk connected?"), "{line}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the unplugged disk is not shown: {status}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }

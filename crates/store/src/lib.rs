@@ -23,7 +23,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub use fridrive_vault::{PACK_LIMIT, Pack, PackMap};
@@ -327,24 +327,40 @@ impl Store for LocalDisk {
     }
 }
 
-/// A Store in memory, for tests.
+/// A Store in memory, for tests. It can be unplugged, as a disk or a
+/// service goes away: every call then fails, as a real Store's does, and
+/// it holds what it held once plugged in again.
 #[derive(Default)]
 pub struct Fake {
     packs: Mutex<BTreeMap<PackName, Vec<u8>>>,
+    unplugged: AtomicBool,
 }
 
 impl Fake {
-    fn packs(&self) -> std::sync::MutexGuard<'_, BTreeMap<PackName, Vec<u8>>> {
-        self.packs
+    /// Every call fails from now until `plug`.
+    pub fn unplug(&self) {
+        self.unplugged.store(true, Ordering::SeqCst);
+    }
+
+    pub fn plug(&self) {
+        self.unplugged.store(false, Ordering::SeqCst);
+    }
+
+    fn packs(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<PackName, Vec<u8>>>> {
+        if self.unplugged.load(Ordering::SeqCst) {
+            return Err(Error::Failed("the fake Store is unplugged".into()));
+        }
+        Ok(self
+            .packs
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 }
 
 impl Store for Fake {
     fn put(&self, pack: &Pack) -> Result<()> {
         let name = PackName::of(pack)?;
-        let mut packs = self.packs();
+        let mut packs = self.packs()?;
         match packs.get(&name) {
             Some(held) if held == pack.bytes() => Ok(()),
             Some(_) => Err(different(&name)),
@@ -356,15 +372,15 @@ impl Store for Fake {
     }
 
     fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {
-        Ok(self.packs().get(name).cloned())
+        Ok(self.packs()?.get(name).cloned())
     }
 
     fn delete(&self, name: &PackName) -> Result<()> {
-        self.packs().remove(name);
+        self.packs()?.remove(name);
         Ok(())
     }
 
     fn list(&self) -> Result<Vec<PackName>> {
-        Ok(self.packs().keys().cloned().collect())
+        Ok(self.packs()?.keys().cloned().collect())
     }
 }

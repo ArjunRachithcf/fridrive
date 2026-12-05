@@ -1,0 +1,225 @@
+//! What this Device last saw of the other Devices and its Stores, for
+//! `fri status`: when it last synced with each other Device, and since when
+//! it cannot reach one, or use one of its Stores, and why.
+//!
+//! Kept in `<home>/health.json`, so a Store unplugged or a Device away
+//! since before the Agent restarted still shows since when. A Store's
+//! failure is cleared by the next put or check that reaches it, a Device's
+//! by the next sync this Device asks for and gets.
+//!
+//! The file is written, off the async threads, when a failure starts,
+//! changes or ends; a sync going through alone writes it at most once every
+//! `SYNCS_KEPT_EVERY`, so a busy Library does not write it at every sync.
+//! A stop loses at most that much of when the last syncs were.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use fridrive_catalog::{DeviceId, StoreId};
+use fridrive_protocol::Failing;
+use serde::{Deserialize, Serialize};
+
+/// How often, at most, the times of the last syncs alone are written.
+const SYNCS_KEPT_EVERY: Duration = Duration::from_secs(60);
+
+pub struct Health(Arc<Inner>);
+
+struct Inner {
+    path: PathBuf,
+    kept: Mutex<Kept>,
+    /// Held while the file is written, so writes never cross.
+    writing: Mutex<()>,
+    /// When the file was last written.
+    written: Mutex<Option<Instant>>,
+}
+
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    /// By Device, as hex.
+    #[serde(default)]
+    devices: BTreeMap<String, Link>,
+    /// By Store id.
+    #[serde(default)]
+    stores: BTreeMap<String, Outage>,
+}
+
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Link {
+    #[serde(default)]
+    last_sync_ms: Option<u64>,
+    #[serde(default)]
+    failing: Option<Outage>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Outage {
+    since_ms: u64,
+    why: String,
+}
+
+impl From<Outage> for Failing {
+    fn from(o: Outage) -> Failing {
+        Failing {
+            since_ms: o.since_ms,
+            why: o.why,
+        }
+    }
+}
+
+impl Health {
+    /// What `path` keeps; a missing or unreadable file is a clean slate.
+    pub fn open(path: PathBuf) -> Health {
+        let kept = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Health(Arc::new(Inner {
+            path,
+            kept: Mutex::new(kept),
+            writing: Mutex::new(()),
+            written: Mutex::new(None),
+        }))
+    }
+
+    /// When this Device last synced with `device`, and since when it cannot
+    /// reach it, if it cannot.
+    pub fn device(&self, device: DeviceId) -> (Option<u64>, Option<Failing>) {
+        let kept = self.lock();
+        let link = kept.devices.get(&device.to_string()).cloned();
+        let link = link.unwrap_or_default();
+        (link.last_sync_ms, link.failing.map(Failing::from))
+    }
+
+    /// Since when this Device cannot use `store`, if it cannot.
+    pub fn store(&self, store: StoreId) -> Option<Failing> {
+        self.lock()
+            .stores
+            .get(&store.to_string())
+            .cloned()
+            .map(Failing::from)
+    }
+
+    /// A sync with `device` went through. Only one this Device asked for
+    /// shows it can reach `device`, so only that clears a failure. Returns
+    /// whether one was cleared.
+    pub fn synced(&self, device: DeviceId, asked_here: bool) -> bool {
+        self.change(|kept| {
+            let link = kept.devices.entry(device.to_string()).or_default();
+            link.last_sync_ms = Some(now_ms());
+            asked_here && link.failing.take().is_some()
+        })
+    }
+
+    /// This Device cannot sync with `device`. Returns whether that is news:
+    /// it could before, or fails for another reason now.
+    pub fn sync_failed(&self, device: DeviceId, why: &str) -> bool {
+        self.change(|kept| {
+            let link = kept.devices.entry(device.to_string()).or_default();
+            failed(&mut link.failing, why)
+        })
+    }
+
+    /// `store` was used. Returns whether it was failing until now.
+    pub fn store_reached(&self, store: StoreId) -> bool {
+        self.change(|kept| kept.stores.remove(&store.to_string()).is_some())
+    }
+
+    /// `store` cannot be used. Returns whether that is news.
+    pub fn store_failed(&self, store: StoreId, why: &str) -> bool {
+        self.change(|kept| {
+            let mut outage = kept.stores.remove(&store.to_string());
+            let news = failed(&mut outage, why);
+            kept.stores.insert(store.to_string(), outage.expect("set"));
+            news
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
+        lock(&self.0.kept)
+    }
+
+    /// Changes what is kept, and has it written out when a failure
+    /// changed, or when only sync times did and `SYNCS_KEPT_EVERY` passed.
+    fn change<T>(&self, f: impl FnOnce(&mut Kept) -> T) -> T {
+        let (result, failures_changed, changed) = {
+            let mut kept = self.lock();
+            let before = kept.clone();
+            let result = f(&mut kept);
+            (result, !kept.same_failures(&before), *kept != before)
+        };
+        let due = lock(&self.0.written).is_none_or(|at| at.elapsed() >= SYNCS_KEPT_EVERY);
+        if failures_changed || (changed && due) {
+            *lock(&self.0.written) = Some(Instant::now());
+            let inner = self.0.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || inner.write())),
+                Err(_) => inner.write(),
+            }
+        }
+        result
+    }
+}
+
+impl Inner {
+    /// Writes what is kept now, whole, to the file. A file that cannot be
+    /// written is said each time; the Agent goes on without it.
+    fn write(&self) {
+        let _one_at_a_time = lock(&self.writing);
+        let json = serde_json::to_vec(&*lock(&self.kept)).expect("health serialises");
+        let aside = self.path.with_extension("json.new");
+        let written = std::fs::File::create(&aside)
+            .and_then(|mut f| {
+                f.write_all(&json)?;
+                f.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&aside, &self.path));
+        if let Err(e) = written {
+            eprintln!("fridrive-agent: cannot write {}: {e}", self.path.display());
+        }
+    }
+}
+
+impl Kept {
+    /// Whether `other` holds the same failures, whatever its sync times.
+    fn same_failures(&self, other: &Kept) -> bool {
+        let failures = |kept: &Kept| {
+            let devices: Vec<_> = (kept.devices.iter())
+                .filter_map(|(d, link)| Some((d.clone(), link.failing.clone()?)))
+                .collect();
+            (devices, kept.stores.clone())
+        };
+        failures(self) == failures(other)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Notes a failure for `why`, keeping since when it has been failing.
+/// Returns whether it is news.
+fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
+    match outage {
+        Some(o) if o.why == why => false,
+        Some(o) => {
+            o.why = why.to_owned();
+            true
+        }
+        None => {
+            *outage = Some(Outage {
+                since_ms: now_ms(),
+                why: why.to_owned(),
+            });
+            true
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
