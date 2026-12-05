@@ -23,14 +23,23 @@ commands:
                  for the next 10 minutes
   join <ticket>  ask the Device that showed this ticket to let this Device
                  into its Library; shows a code and waits until that
-                 Device approves it
+                 Device approves it. On a Device that stopped (see `fri
+                 status`), it joins again as a new Device, and approving
+                 it removes the old one
   approve <code> let the Device asking to join with this code into the
                  Library
+  devices        list the Devices in the Library
+  devices remove <device>
+                 remove a Device, named by its key or the start of it, from
+                 the Library for good, as when it was lost or its key was
+                 copied: nothing it does after counts, on any Device
   recover <store folder>...
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
                  standard input) and the Stores it kept Copies in; its
-                 Files are Placeholders here until `fri get` fetches them
+                 Files are Placeholders here until `fri get` fetches them.
+                 On a Device that stopped with no other Device to approve
+                 it joining again, it replaces the old Device
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state: when this Device last synced
                  with each other one, when each Store last had a Copy put
@@ -96,6 +105,10 @@ fn main() {
         Some("invite") if args.len() == 1 => runtime.block_on(invite()),
         Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
         Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1])),
+        Some("devices") if args.len() == 1 => runtime.block_on(devices()),
+        Some("devices") if args.len() == 3 && args[1] == "remove" => {
+            runtime.block_on(remove_device(&args[2]))
+        }
         Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..])),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if args.len() == 3 && args[1] == "add" => {
@@ -194,6 +207,28 @@ async fn approve(code: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let approved = agent.approve(code).await?;
     println!("Device {} joined the Library.", approved.device);
+    if let Some(replaced) = approved.replaced {
+        println!("It replaces Device {replaced}, which is removed from the Library.");
+    }
+    Ok(())
+}
+
+async fn devices() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    for entry in agent.devices().await?.devices {
+        let this = if entry.this { " (this Device)" } else { "" };
+        println!("{}{this}", entry.device);
+    }
+    Ok(())
+}
+
+async fn remove_device(device: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let removed = agent.remove_device(device).await?;
+    println!(
+        "Removed Device {} from the Library; nothing it does from now on counts.",
+        removed.device
+    );
     Ok(())
 }
 
@@ -514,6 +549,7 @@ fn render(status: &Status) -> String {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
         Health::Ok => "ok",
         Health::Incomplete => "some Files or folders are not being recorded",
+        Health::Stopped => "stopped: this Device records nothing",
     };
     let mut out = format!("Devices:  {}\n", status.devices);
     for sync in &status.syncs {
@@ -535,6 +571,9 @@ fn render(status: &Status) -> String {
     }
     if status.problems.len() > SHOWN {
         out.push_str(&format!("  and {} more\n", status.problems.len() - SHOWN));
+    }
+    if let Some(why) = &status.stopped {
+        out.push_str(&format!("  {why}\n"));
     }
     if status.health == Health::NoLibrary {
         return out;

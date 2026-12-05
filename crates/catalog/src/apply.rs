@@ -23,7 +23,26 @@ use crate::{
 /// `by` is this Device.
 pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
     match fact {
-        Fact::DeviceApproved { .. } => {}
+        Fact::DeviceApproved { device } => {
+            if exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)? {
+                return Err(Error(format!(
+                    "Device {device} was removed from the Library for good; \
+                     it can join again only as a new Device"
+                )));
+            }
+        }
+        Fact::DeviceRemoved { device } => {
+            if *device == by {
+                return Err(Error(
+                    "a Device cannot remove itself; remove it from another Device".into(),
+                ));
+            }
+            let current = exists(db, "SELECT 1 FROM devices WHERE id = ?1", &device.0)?
+                && !exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)?;
+            if !current {
+                return Err(Error(format!("Device {device} is not in the Library")));
+            }
+        }
         Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {
             known(db, *file)?
         }
@@ -197,6 +216,10 @@ pub(crate) fn body(db: &Connection, fact: Fact) -> Result<Body> {
             file,
             path,
         },
+        Fact::DeviceRemoved { device } => Body::Removed {
+            device,
+            upto: log::held(db, device)?,
+        },
         fact => Body::Fact(fact),
     })
 }
@@ -224,11 +247,23 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             };
             return Ok(n > 0);
         }
+        Body::Removed { device, .. } => {
+            let n = db.execute(
+                "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
+                params![device.0.as_slice(), at],
+            )?;
+            return Ok(n > 0);
+        }
         Body::Fact(fact) => fact,
     };
     let changed = match fact {
         Fact::DeviceApproved { device } => db.execute(
             "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
+            params![device.0.as_slice(), at],
+        )?,
+        // Logged as `Body::Removed`.
+        Fact::DeviceRemoved { device } => db.execute(
+            "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
             params![device.0.as_slice(), at],
         )?,
         Fact::FileAdded { file, path } => {

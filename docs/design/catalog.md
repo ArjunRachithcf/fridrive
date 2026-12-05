@@ -13,6 +13,8 @@ impl Catalog {
     fn frontier(&self) -> Result<Frontier>;               // what this Catalog holds, sent to a peer
     fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch>;
     async fn merge(&self, batch: OpBatch) -> Result<MergeReport>;
+    fn stopped(&self) -> Result<Option<Stopped>>;          // rolled back or removed: records nothing (ADR 0010)
+    fn stop(&self, why: Stopped) -> Result<()>;
 }
 ```
 

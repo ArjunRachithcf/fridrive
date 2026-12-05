@@ -1,0 +1,328 @@
+//! A Device whose Catalog is restored from a backup stops, and joins the
+//! Library again as a new Device; a Device removed stops too (ADR 0010).
+//! Through real Agents on this machine, reached on their direct addresses
+//! only.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
+use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, Status, socket_path};
+use fridrive_store::{LocalDisk, catalog_copies};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+/// An Agent that syncs often and puts the Catalog's Copies at once.
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_SYNC_MS", "200")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn status(agent: &RunningAgent) -> Status {
+    agent.client().await.status().await.unwrap()
+}
+
+async fn rule(agent: &RunningAgent) -> Option<u32> {
+    status(agent).await.rule.map(|r| r.min_copies)
+}
+
+fn rpc_code(err: ClientError) -> i64 {
+    match err {
+        ClientError::Rpc(RpcError { code, .. }) => code,
+        other => panic!("expected an RPC error, got {other}"),
+    }
+}
+
+fn device_of(home: &Path) -> String {
+    let key = std::fs::read(home.join("keys/device.key")).unwrap();
+    let key = iroh::SecretKey::from_bytes(&key.try_into().unwrap()).public();
+    data_encoding::HEXLOWER.encode(key.as_bytes())
+}
+
+/// Copies the Agent's folder `from`, stopped, to `to`, as a backup would.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        let into = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy(&path, &into);
+        } else if kind.is_file() {
+            std::fs::copy(&path, &into).unwrap();
+        }
+    }
+}
+
+/// Puts back the Catalog of the backup `from` in the Agent's folder `home`,
+/// keys and everything else left as they are.
+fn restore_catalog(from: &Path, home: &Path) {
+    for name in ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"] {
+        let _ = std::fs::remove_file(home.join(name));
+        if from.join(name).exists() {
+            std::fs::copy(from.join(name), home.join(name)).unwrap();
+        }
+    }
+}
+
+/// A Device with a new Library, and one more that joined it.
+async fn two_devices(a: &Path, b: &Path) -> (RunningAgent, RunningAgent) {
+    let a_agent = start(a).await;
+    let mut a_client = a_agent.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let b_agent = start(b).await;
+    let mut b_client = b_agent.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    (a_agent, b_agent)
+}
+
+#[tokio::test]
+async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, backup, copied] =
+        ["a", "b", "backup", "copied"].map(|name| root.path().join(name));
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    let old_b = device_of(&b_home);
+    let mut b_client = b.client().await;
+    b_client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    wait_until("A holds B's Rule", async || rule(&a).await == Some(2)).await;
+    drop(b_client);
+    drop(b);
+    copy(&b_home, &backup);
+
+    // B goes on after the backup, then its Catalog is restored from it.
+    let b = start(&b_home).await;
+    b.client()
+        .await
+        .set_rule(Rule { min_copies: 3 })
+        .await
+        .unwrap();
+    wait_until("A holds B's newer Rule", async || rule(&a).await == Some(3)).await;
+    drop(b);
+    restore_catalog(&backup, &b_home);
+    let b = start(&b_home).await;
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+    let stopped = status(&b).await.stopped.unwrap();
+    assert!(stopped.contains("rolled back"), "{stopped}");
+    assert!(stopped.contains("fri join"), "{stopped}");
+    // It records nothing more, and took in what A showed it.
+    let mut b_client = b.client().await;
+    let refused = b_client.set_rule(Rule { min_copies: 4 }).await.unwrap_err();
+    assert_eq!(rpc_code(refused), RpcError::INTERNAL);
+    assert_eq!(rule(&b).await, Some(3));
+
+    // It joins again, approved on A, which removes its old key.
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let approved = a_client.approve(&code).await.unwrap();
+    assert_eq!(approved.replaced.as_deref(), Some(old_b.as_str()));
+    b_client.join_finish().await.unwrap();
+    let new_b = device_of(&b_home);
+    assert_ne!(new_b, old_b);
+    assert_eq!(approved.device, new_b);
+    let on_b = status(&b).await;
+    assert_eq!(
+        (on_b.health, on_b.devices, on_b.rule),
+        (Health::Ok, 2, Some(Rule { min_copies: 3 }))
+    );
+    let listed: Vec<String> = (a_client.devices().await.unwrap().devices)
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    assert_eq!(listed, [device_of(&a_home), new_b]);
+    // The old Catalog and keys are kept, never deleted.
+    let replaced: Vec<PathBuf> = std::fs::read_dir(b_home.join("replaced"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(replaced.len(), 1);
+    assert!(replaced[0].join("library.sqlite").exists());
+    assert_eq!(device_of(&replaced[0]), old_b);
+    b_client.set_rule(Rule { min_copies: 1 }).await.unwrap();
+    wait_until("A holds the new B's Rule", async || {
+        rule(&a).await == Some(1)
+    })
+    .await;
+
+    // The old key, from another copy of the backup, is dead for good.
+    copy(&backup, &copied);
+    let ghost = start(&copied).await;
+    wait_until("the copy stops", async || {
+        status(&ghost).await.health == Health::Stopped
+    })
+    .await;
+    let stopped = status(&ghost).await.stopped.unwrap();
+    assert!(stopped.contains("removed"), "{stopped}");
+    assert_eq!(rule(&a).await, Some(1));
+}
+
+#[tokio::test]
+async fn a_device_removed_stops_and_is_synced_with_no_more() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    let mut a_client = a.client().await;
+    let (a_id, b_id) = (device_of(&a_home), device_of(&b_home));
+
+    let mine = rpc_code(a_client.remove_device(&a_id[..8]).await.unwrap_err());
+    assert_eq!(mine, RpcError::INVALID_PARAMS);
+    let unknown = rpc_code(a_client.remove_device("zz").await.unwrap_err());
+    assert_eq!(unknown, RpcError::NOT_FOUND);
+    let removed = a_client.remove_device(&b_id[..8]).await.unwrap();
+    assert_eq!(removed.device, b_id);
+    assert_eq!(status(&a).await.devices, 1);
+
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+    let stopped = status(&b).await.stopped.unwrap();
+    assert!(stopped.contains("removed"), "{stopped}");
+    // Nothing B did after counts on A.
+    a_client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rule(&b).await, None, "B is synced with no more");
+    assert!(status(&a).await.syncs.is_empty());
+}
+
+/// The Library rule in the Catalog Copies in `disk`, Library key `key`.
+async fn rule_in(disk: &Path, key: &[u8; 32]) -> Option<u32> {
+    let marker = LocalDisk::id_in(disk).ok()??;
+    let found = catalog_copies(&LocalDisk::open(disk.to_owned(), &marker), key).ok()?;
+    let derived = blake3::derive_key("fridrive 2026 library id", key);
+    let library = LibraryId(derived[..16].try_into().unwrap());
+    let mut newest = None;
+    for copy in found.copies {
+        let ops = OpBatch::from_bytes(&copy.catalog).ok()?;
+        // Read as the Device that wrote it, so its changes count.
+        let writer = ops.founders(library);
+        let reader = Catalog::open(
+            Db::Memory,
+            library,
+            DeviceKey::from_bytes(&[42; 32]),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let approvals = (writer.into_iter())
+            .map(|device| fridrive_catalog::Fact::DeviceApproved { device })
+            .collect();
+        reader
+            .record(fridrive_catalog::Origin::User, approvals)
+            .await
+            .unwrap();
+        reader.merge(ops).await.unwrap();
+        newest = reader.read(LibraryRule).unwrap().map(|r| r.min_copies);
+    }
+    newest
+}
+
+#[tokio::test]
+async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, disk, backup] = ["home", "disk", "backup"].map(|name| real.join(name));
+    std::fs::create_dir(&disk).unwrap();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    wait_until("the Store holds the Rule", async || {
+        rule_in(&disk, &key).await == Some(2)
+    })
+    .await;
+    drop(client);
+    drop(agent);
+    copy(&home, &backup);
+    let old = device_of(&home);
+
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.set_rule(Rule { min_copies: 3 }).await.unwrap();
+    wait_until("the Store holds the newer Rule", async || {
+        rule_in(&disk, &key).await == Some(3)
+    })
+    .await;
+    drop(client);
+    drop(agent);
+    restore_catalog(&backup, &home);
+
+    // The Store shows it a change of its own it lacks, before it writes.
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let stopped = client.status().await.unwrap();
+    assert_eq!(stopped.health, Health::Stopped);
+    assert!(stopped.stopped.unwrap().contains("fri recover"));
+    assert_eq!(
+        rule_in(&disk, &key).await,
+        Some(3),
+        "the Store's Copy is kept"
+    );
+
+    let recovered = client.recover(&phrase, std::slice::from_ref(&disk)).await;
+    recovered.unwrap();
+    let now = client.status().await.unwrap();
+    assert_eq!(now.health, Health::Ok);
+    assert_eq!(now.rule, Some(Rule { min_copies: 3 }));
+    let listed = client.devices().await.unwrap().devices;
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].this);
+    assert_ne!(listed[0].device, old);
+    assert!(home.join("replaced").read_dir().unwrap().next().is_some());
+}

@@ -47,7 +47,7 @@ impl Hlc {
     }
 }
 
-/// What an op says: a Fact, or one of two changes only the Catalog makes.
+/// What an op says: a Fact, or one of the changes only the Catalog makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Body {
     /// Any Fact but `FileMoved`, which is logged as `Moved`.
@@ -63,6 +63,9 @@ pub(crate) enum Body {
     /// A File known but at no path; only from logging a Catalog made
     /// before the log (`log_existing`).
     FileKept(FileId),
+    /// A `DeviceRemoved`, naming how many of the Device's ops count: as
+    /// many as the Device removing it held (see `standing`).
+    Removed { device: DeviceId, upto: u64 },
 }
 
 /// One change, signed by the Device that made it.
@@ -107,6 +110,10 @@ impl SignedOp {
 
     pub(crate) fn device(&self) -> DeviceId {
         self.device
+    }
+
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
     }
 
     pub(crate) fn at_ms(&self) -> u64 {
@@ -364,13 +371,37 @@ fn newest(db: &Connection) -> Result<Option<SignedOp>> {
 }
 
 /// How many ops of `device` the log holds; they are numbered 1 to this.
-fn held(db: &Connection, device: DeviceId) -> Result<u64> {
+pub(crate) fn held(db: &Connection, device: DeviceId) -> Result<u64> {
     let n: Option<i64> = db.query_row(
         "SELECT max(seq) FROM ops WHERE device = ?1",
         [device.0.as_slice()],
         |r| r.get(0),
     )?;
     Ok(n.unwrap_or(0) as u64)
+}
+
+/// The op of `device` numbered `seq`, if the log holds it.
+pub(crate) fn get(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<SignedOp>> {
+    Ok(db
+        .prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq = ?2"
+        ))?
+        .query_row(params![device.0.as_slice(), to_i64(seq, "op number")?], row)
+        .optional()?)
+}
+
+/// Where the first op of `device` numbered above `seq` stands, if the log
+/// holds one. A Device's ops are applied in the order it numbered them.
+pub(crate) fn first_after(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<Position>> {
+    let seq = to_i64(seq, "op number")?;
+    Ok(db
+        .query_row(
+            "SELECT ms, count, device, seq FROM ops WHERE device = ?1 AND seq > ?2
+             ORDER BY seq LIMIT 1",
+            params![device.0.as_slice(), seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?)
 }
 
 pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
@@ -692,6 +723,12 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&file.0);
             return w;
         }
+        Body::Removed { device, upto } => {
+            w.push(14);
+            w.extend_from_slice(&device.0);
+            put_u64(&mut w, *upto);
+            return w;
+        }
         Body::Moved {
             file,
             path,
@@ -722,6 +759,14 @@ fn encode(body: &Body) -> Vec<u8> {
                 file: *file,
                 path: path.clone(),
                 replaces: None,
+            });
+        }
+        // Logged as `Body::Removed`, which says how many of its ops count;
+        // never reached, and none would count.
+        Fact::DeviceRemoved { device } => {
+            return encode(&Body::Removed {
+                device: *device,
+                upto: 0,
             });
         }
         Fact::VersionAdded {
@@ -877,6 +922,11 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             let file = FileId(r.array()?);
             r.end()?;
             return Ok(Body::FileKept(file));
+        }
+        14 => {
+            let (device, upto) = (DeviceId(r.array()?), r.u64()?);
+            r.end()?;
+            return Ok(Body::Removed { device, upto });
         }
         13 => Fact::StoreReached {
             store: StoreId(r.array()?),

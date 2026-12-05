@@ -11,10 +11,13 @@
 mod apply;
 mod log;
 mod rewind;
+mod standing;
 
 pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
 
-use std::collections::{BTreeSet, HashMap};
+use standing::Standing;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -166,25 +169,25 @@ pub enum Origin {
 /// One thing that became true about the Library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
-    DeviceApproved {
-        device: DeviceId,
-    },
+    /// A Device is in the Library. Approving a removed Device is an error:
+    /// it was removed for good.
+    DeviceApproved { device: DeviceId },
+    /// A Device is out of the Library for good, as when its key was copied
+    /// from a backup (ADR 0010). Its changes this Device holds still count;
+    /// none it made after does, on any Device, whatever its clock says, and
+    /// none of those approves or removes anyone. Removing this Device
+    /// itself, or one not in the Library, is an error.
+    DeviceRemoved { device: DeviceId },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
     /// path again changes nothing; the same `file` at a different path, or a
     /// different File at a path another File holds, is an error.
-    FileAdded {
-        file: FileId,
-        path: PathBuf,
-    },
+    FileAdded { file: FileId, path: PathBuf },
     /// A File was renamed or moved; it keeps its identity. `path` follows
     /// the rules on `FileAt`. A File already at `path` is no longer at any
     /// path; it keeps its Versions.
     /// Moving a File the Catalog does not know is an error.
-    FileMoved {
-        file: FileId,
-        path: PathBuf,
-    },
+    FileMoved { file: FileId, path: PathBuf },
     /// A new, unchangeable Version of a File. `content` is the opaque blob the
     /// Vault returns; the Catalog keeps it without reading it. `path` is
     /// where the File was when this Version was made, so history shows what
@@ -201,29 +204,19 @@ pub enum Fact {
     /// A File was deleted: it goes to the Trash. It keeps its path and its
     /// Versions, so it can be put back where it was. Trashing a File already
     /// in the Trash changes nothing; it keeps the time it was first trashed.
-    FileTrashed {
-        file: FileId,
-    },
+    FileTrashed { file: FileId },
     /// A File in the Trash is back. Putting back a File that is not in the
     /// Trash changes nothing.
-    FilePutBack {
-        file: FileId,
-    },
+    FilePutBack { file: FileId },
     /// A new Store. Recording the same Store again changes nothing; its id
     /// with another kind, or a second Store of the same kind for the same
     /// Device (and folder), is an error.
-    StoreAdded {
-        store: StoreId,
-        kind: StoreKind,
-    },
+    StoreAdded { store: StoreId, kind: StoreKind },
     /// A local-disk Store is now reached at `path`, as when a drive is
     /// mounted somewhere else; it keeps its Copies. `path` follows the
     /// rules on `FileAt`. Another Store of the same Device at `path`, or a
     /// Store that is not a local disk, is an error.
-    StoreMoved {
-        store: StoreId,
-        path: PathBuf,
-    },
+    StoreMoved { store: StoreId, path: PathBuf },
     /// A local-disk Store is now reached by `device`, at `path`, as when a
     /// Library is recovered on a new Device; it keeps its Copies. `path`
     /// follows the rules on `FileAt`. Only `device` itself records it: one
@@ -236,32 +229,21 @@ pub enum Fact {
     },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
-    VaultReplaced {
-        store: StoreId,
-        vault: [u8; 16],
-    },
+    VaultReplaced { store: StoreId, vault: [u8; 16] },
     /// The Library's Rule: every Version should have at least `min_copies`
     /// Copies. One Rule covers every File until Categories arrive; setting
     /// it again replaces it. Zero is an error.
-    RuleSet {
-        min_copies: u32,
-    },
+    RuleSet { min_copies: u32 },
     /// A Store holds a Copy of a Version: every pack with its chunks is
     /// there, encrypted. Recording it again changes nothing; an unknown
     /// Version or Store is an error.
-    CopyAdded {
-        version: VersionId,
-        store: StoreId,
-    },
+    CopyAdded { version: VersionId, store: StoreId },
     /// A Store no longer holds a Copy of a Version, such as when a pack it
     /// needs is gone from the Store. The loss is kept, not forgotten, so a
     /// Copy recorded as held before it does not come back when Devices
     /// sync (ADR 0003); a `CopyAdded` after it does. Recording it again
     /// changes nothing; an unknown Version or Store is an error.
-    CopyLost {
-        version: VersionId,
-        store: StoreId,
-    },
+    CopyLost { version: VersionId, store: StoreId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,14 +286,15 @@ impl sealed::Run for Summary {
             Ok(n as u64)
         };
         Ok(SummaryOutput {
-            devices: count("devices")?,
+            devices: count("devices WHERE id NOT IN (SELECT device FROM removed)")?,
             files: count("files")?,
             versions: count("versions")?,
         })
     }
 }
 
-/// Every approved Device, in the order they were approved here.
+/// Every Device in the Library, approved and not removed, in the order
+/// they were approved here.
 pub struct Devices;
 
 impl Query for Devices {}
@@ -319,11 +302,43 @@ impl Query for Devices {}
 impl sealed::Run for Devices {
     type Output = Vec<DeviceId>;
     fn run(&self, db: &Connection) -> Result<Vec<DeviceId>> {
-        let mut stmt = db.prepare("SELECT id FROM devices ORDER BY rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT id FROM devices WHERE id NOT IN (SELECT device FROM removed)
+             ORDER BY rowid",
+        )?;
         Ok(stmt
             .query_map([], |r| r.get(0).map(DeviceId))?
             .collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// Every Device removed from the Library, in the order they were removed
+/// here.
+pub struct Removed;
+
+impl Query for Removed {}
+
+impl sealed::Run for Removed {
+    type Output = Vec<DeviceId>;
+    fn run(&self, db: &Connection) -> Result<Vec<DeviceId>> {
+        let mut stmt = db.prepare("SELECT device FROM removed ORDER BY rowid")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0).map(DeviceId))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Why this Device no longer writes to its Catalog (ADR 0010). Until it
+/// joins the Library again as a new Device, its Catalog still takes in
+/// other Devices' changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// Its Catalog was rolled back, as when restored from a backup while
+    /// its key survived: another Device or a Store showed it a change of
+    /// its own it did not hold, so its next change could reuse a number.
+    RolledBack,
+    /// Another Device removed it from the Library.
+    Removed,
 }
 
 /// The File now at this path, if any. A File in the Trash keeps its path,
@@ -670,6 +685,34 @@ fn place(db: &Connection, file: FileId) -> Result<Option<Option<Vec<u8>>>> {
         .optional()?)
 }
 
+/// Why the Device `me` stopped writing, if it did, `standing` being what
+/// its log gives.
+fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<Stopped>> {
+    if standing.removed(me) {
+        return Ok(Some(Stopped::Removed));
+    }
+    let why: Option<String> = db
+        .query_row("SELECT why FROM stopped", [], |r| r.get(0))
+        .optional()?;
+    Ok(why.map(|why| match why.as_str() {
+        "removed" => Stopped::Removed,
+        _ => Stopped::RolledBack,
+    }))
+}
+
+/// Notes that this Device stopped writing, unless it already had.
+fn mark_stopped(db: &Connection, why: Stopped) -> Result<()> {
+    let why = match why {
+        Stopped::RolledBack => "rolled back",
+        Stopped::Removed => "removed",
+    };
+    db.execute(
+        "INSERT OR IGNORE INTO stopped (one, why) VALUES (1, ?1)",
+        [why],
+    )?;
+    Ok(())
+}
+
 fn to_i64(n: u64, what: &str) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error(format!("{what} {n} is out of range")))
 }
@@ -780,9 +823,19 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS library (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS removed (
+                 device BLOB PRIMARY KEY,
+                 removed_at_ms INTEGER NOT NULL
+             );
+             -- Why this Device stopped writing, if it did; not an op.
+             CREATE TABLE IF NOT EXISTS stopped (
+                 one INTEGER PRIMARY KEY CHECK (one = 1),
+                 why TEXT NOT NULL
              );",
         )?;
         conn.execute_batch(log::SCHEMA)?;
+        conn.execute_batch(standing::SCHEMA)?;
         conn.execute_batch(rewind::SCHEMA)?;
         let kept: Option<[u8; 16]> = conn
             .query_row("SELECT id FROM library", [], |r| r.get(0))
@@ -840,7 +893,7 @@ impl Catalog {
         // that did not keep it.
         if !rewind::whole(&conn)? {
             let tx = conn.unchecked_transaction()?;
-            rewind::replay(&tx)?;
+            rewind::replay(&tx, key.device())?;
             tx.commit()?;
         }
         Ok(Catalog {
@@ -861,25 +914,54 @@ impl Catalog {
     /// what was recorded) are invariants on this Device's own writes.
     /// Changes merged from other Devices follow ADR 0003 instead: the newest
     /// change wins per field.
+    ///
+    /// A Device that stopped writing (`stopped`) records nothing.
     pub async fn record(&self, _by: Origin, facts: Vec<Fact>) -> Result<Receipt> {
+        let me = self.key.device();
         let mut db = self.lock();
         let tx = db.transaction()?;
+        let before = Standing::of(&standing::grants(&tx)?, me);
+        if let Some(why) = stopped(&tx, &before, me)? {
+            return Err(Error(match why {
+                Stopped::RolledBack => "this Device's Catalog was rolled back, so it \
+                                        stopped writing; join the Library again"
+                    .into(),
+                Stopped::Removed => "this Device was removed from the Library, so it \
+                                     stopped writing; join the Library again"
+                    .into(),
+            }));
+        }
         let now = self.clock.now_ms();
         to_i64(now, "clock time")?;
         let mut log = log::Writer::new(&tx, self.library, &self.key)?;
         let mut changed = false;
+        // Where the first removal recorded here is: whether it counts is
+        // known only once it is in the log.
+        let mut removal = None;
         for fact in &facts {
             let fact = canonical_fact(fact)?;
-            apply::check(&tx, &fact, self.key.device())?;
+            apply::check(&tx, &fact, me)?;
             let body = apply::body(&tx, fact)?;
-            rewind::during(&tx, Some(log.next(now)?))?;
-            if apply::apply(&tx, &body, now, self.key.device())? {
+            let at = log.next(now)?;
+            rewind::during(&tx, Some(at))?;
+            if apply::apply(&tx, &body, now, me)? {
                 log.append(&tx, &body, now, now)?;
                 changed = true;
+                if let log::Body::Removed { .. } = body {
+                    removal = removal.or(Some(at));
+                }
             }
         }
         rewind::during(&tx, None)?;
         if changed {
+            // A removal can be cut off by one already held, and an approval
+            // can make ops already held count, as when a Device approved
+            // only by a removed one is approved again.
+            let after = Standing::of(&standing::grants(&tx)?, me);
+            let from = standing::changed_from(&tx, &before, &after)?;
+            if let Some(from) = from.into_iter().chain(removal).min() {
+                rewind::again_from(&tx, from, &after)?;
+            }
             rewind::written(&tx)?;
         }
         tx.commit()?;
@@ -888,6 +970,23 @@ impl Catalog {
             self.changed.send_replace(());
         }
         Ok(Receipt { facts: facts.len() })
+    }
+
+    /// Why this Device stopped writing, if it did: once stopped, it stays
+    /// so. It stops when a change merged shows its Catalog was rolled back,
+    /// when a removal of it is merged, and when told with `stop`.
+    pub fn stopped(&self) -> Result<Option<Stopped>> {
+        let db = self.lock();
+        let standing = Standing::of(&standing::grants(&db)?, self.key.device());
+        stopped(&db, &standing, self.key.device())
+    }
+
+    /// Stops this Device writing, as when another Device says it was
+    /// removed. Never undone: the Device joins the Library again instead.
+    pub fn stop(&self, why: Stopped) -> Result<()> {
+        mark_stopped(&self.lock(), why)?;
+        self.changed.send_replace(());
+        Ok(())
     }
 
     /// What this Catalog holds of each Device's changes, for another
@@ -919,19 +1018,27 @@ impl Catalog {
     /// with the same number, it is not approved here (nor by an approval
     /// taken in with it), or a change is stamped more than an hour ahead of
     /// this Device's clock; the report says which. The other Devices'
-    /// changes are taken in. This Device is always approved here.
+    /// changes are taken in. This Device is always approved here. The
+    /// changes a removed Device made after its removal are taken in, as any
+    /// Catalog may have taken them in before the removal reached it, but
+    /// never count.
+    ///
+    /// A change of this Device's own that it does not hold means its
+    /// Catalog was rolled back: it stops writing (`stopped`).
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
+        let me = self.key.device();
         let mut db = self.lock();
         let tx = db.transaction()?;
+        let logged = standing::grants(&tx)?;
+        let before = Standing::of(&logged, me);
+        let was_stopped = stopped(&tx, &before, me)?.is_some();
         let (mut fresh, mut held_back, forged) =
             log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
-        let mut approved: BTreeSet<DeviceId> = BTreeSet::from([self.key.device()]);
-        {
-            let mut stmt = tx.prepare("SELECT id FROM devices")?;
-            for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
-                approved.insert(id?);
-            }
-        }
+        // Only the changes of Devices approved here, or by an approval
+        // taken in with them, are taken in, removed or not: whether they
+        // count is worked out from the whole log (`standing`), so the log
+        // grows the same whatever order changes arrive in.
+        let mut approved = standing::approved(&logged, me, &BTreeMap::new());
         let mut waiting: Vec<&SignedOp> = fresh.iter().collect();
         loop {
             let before = waiting.len();
@@ -954,20 +1061,39 @@ impl Catalog {
             device,
             reason: Reason::NotApproved,
         }));
+        let rolled_back = fresh.iter().any(|op| op.device() == me)
+            || (held_back.iter()).any(|h| h.device == me && h.reason == Reason::Reused);
+        if rolled_back {
+            mark_stopped(&tx, Stopped::RolledBack)?;
+        }
+        let in_order = log::keep(&tx, &fresh)?;
+        let after = Standing::of(&standing::grants(&tx)?, me);
+        // An op older than one applied, or a change to whose ops count,
+        // takes back the ops from there and applies them again, in order,
+        // with the fresh ones among them.
+        let from = match (in_order, standing::changed_from(&tx, &before, &after)?) {
+            (true, None) => None,
+            (false, None) => Some(fresh[0].position()?),
+            (_, Some(from)) => match fresh.first() {
+                Some(first) => Some(from.min(first.position()?)),
+                None => Some(from),
+            },
+        };
         let mut rewound = 0;
-        if log::keep(&tx, &fresh)? {
-            rewind::apply_all(&tx, &fresh)?;
-        } else {
-            // Older than an op applied: take back the ops after it and
-            // apply them again, in order, with the fresh ones among them.
-            rewound = rewind::again_from(&tx, fresh[0].position()?)? - fresh.len();
+        match from {
+            None => rewind::apply_all(&tx, &fresh, &after)?,
+            Some(from) => {
+                let applied = rewind::again_from(&tx, from, &after)?;
+                rewound = applied.saturating_sub(fresh.len());
+            }
         }
         if !fresh.is_empty() {
             rewind::written(&tx)?;
         }
+        let now_stopped = stopped(&tx, &after, me)?.is_some();
         tx.commit()?;
         drop(db);
-        if !fresh.is_empty() {
+        if !fresh.is_empty() || now_stopped != was_stopped {
             self.changed.send_replace(());
         }
         Ok(MergeReport {
