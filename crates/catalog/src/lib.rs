@@ -446,6 +446,19 @@ impl sealed::Run for Versions {
     }
 }
 
+/// The File a File is: the one it joined, if it did (`Answer::SameFile`),
+/// or else itself.
+pub struct Joined(pub FileId);
+
+impl Query for Joined {}
+
+impl sealed::Run for Joined {
+    type Output = FileId;
+    fn run(&self, db: &Connection) -> Result<FileId> {
+        joined(db, self.0)
+    }
+}
+
 /// What the Catalog knows about one File, if it knows it. For a File that
 /// joined another (`Answer::SameFile`), what it knows about that File.
 pub struct Get(pub FileId);
@@ -970,7 +983,7 @@ impl Catalog {
             |r| r.get(0),
         )?;
         if unique_paths {
-            conn.execute_batch(
+            let rebuilt = conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  BEGIN;
                  CREATE TABLE files_shared (
@@ -984,7 +997,12 @@ impl Catalog {
                  ALTER TABLE files_shared RENAME TO files;
                  COMMIT;
                  PRAGMA foreign_keys = ON;",
-            )?;
+            );
+            if let Err(e) = rebuilt {
+                // Left as it was; best effort, as the error is returned.
+                let _ = conn.execute_batch("ROLLBACK; PRAGMA foreign_keys = ON;");
+                return Err(e.into());
+            }
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS files_by_path ON files (path)",
@@ -1109,7 +1127,7 @@ impl Catalog {
                 Write::Fact(fact) => {
                     let fact = canonical_fact(&fact)?;
                     apply::check(&tx, &fact, me)?;
-                    apply::body(&tx, fact)?
+                    apply::body(&tx, fact, me)?
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };

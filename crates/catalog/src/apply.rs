@@ -245,14 +245,31 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
     Ok(())
 }
 
-/// How this Device logs `fact`, which `check` accepted.
-pub(crate) fn body(db: &Connection, fact: Fact) -> Result<Body> {
+/// How the Device `by` logs `fact`, which `check` accepted.
+pub(crate) fn body(db: &Connection, fact: Fact, by: DeviceId) -> Result<Body> {
     Ok(match fact {
-        Fact::FileMoved { file, path } => Body::Moved {
-            replaces: holder(db, bytes(&path))?.filter(|other| *other != file),
-            file,
-            path,
-        },
+        Fact::FileMoved { file, path } => {
+            // Of two Files at the path, the one this Device found there is
+            // the one on its disk, which the move replaced.
+            let found: Option<FileId> = db
+                .query_row(
+                    "SELECT asked.file FROM asked JOIN files ON files.id = asked.file
+                     WHERE files.path = ?1 AND asked.device = ?2 AND asked.answer IS NULL
+                     ORDER BY files.rowid LIMIT 1",
+                    params![bytes(&path), by.0.as_slice()],
+                    |r| r.get(0).map(FileId),
+                )
+                .optional()?;
+            let replaces = match found {
+                Some(found) => Some(found),
+                None => holder(db, bytes(&path))?,
+            };
+            Body::Moved {
+                replaces: replaces.filter(|other| *other != file),
+                file,
+                path,
+            }
+        }
         Fact::DeviceRemoved { device } => Body::Removed {
             device,
             upto: log::held(db, device)?,
@@ -332,12 +349,23 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if place(db, *file)?.is_some() {
                 return Ok(false);
             }
-            // Asked only beside a File known before this one, so no File
-            // is ever asked about beside itself (`joined` follows these).
-            let ask = file != beside && place(db, *beside)?.is_some();
+            let path = bytes(path);
+            let ask = asks(db, *file, path, *beside)?;
+            if !ask {
+                // `beside` left the path, or shares it with a File added
+                // unaware of it: this one is a File added unaware too, as
+                // in `FileAdded`. The newer takes the path; the others move
+                // aside, so no two Files share a path unasked.
+                for older in holders(db, path)? {
+                    db.execute(
+                        "UPDATE files SET path = ?2 WHERE id = ?1",
+                        params![older.0.as_slice(), free_name(db, path, "conflict")?],
+                    )?;
+                }
+            }
             db.execute(
                 "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
-                params![file.0.as_slice(), bytes(path), at],
+                params![file.0.as_slice(), path, at],
             )?;
             if ask {
                 db.execute(
@@ -646,6 +674,33 @@ fn put(
         "UPDATE files SET path = ?2 WHERE id = ?1",
         params![file.0.as_slice(), path],
     )?)
+}
+
+/// Whether `file`, found at `path` beside `beside`, is asked about: only
+/// beside another File, known before it, that is at `path` with no File
+/// there but those waiting beside it. Never beside itself, so `joined`
+/// never meets a File joined to itself.
+fn asks(db: &Connection, file: FileId, path: &[u8], beside: FileId) -> Result<bool> {
+    if file == beside {
+        return Ok(false);
+    }
+    let holders = holders(db, path)?;
+    if !holders.contains(&beside) {
+        return Ok(false);
+    }
+    for other in holders.into_iter().filter(|other| *other != beside) {
+        let waiting = db
+            .prepare_cached(
+                "SELECT 1 FROM asked WHERE file = ?1 AND beside = ?2 AND answer IS NULL",
+            )?
+            .query_row(params![other.0.as_slice(), beside.0.as_slice()], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !waiting {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Joins `file` to `into` (`Answer::SameFile`): its Versions become

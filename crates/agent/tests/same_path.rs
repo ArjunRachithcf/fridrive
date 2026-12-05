@@ -315,3 +315,44 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
     .await;
     assert_eq!(b.files().await[0].size, 8);
 }
+
+#[tokio::test]
+async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    // B's own notes were last modified a day ago: A's are newer.
+    let older = b"B's own, older notes";
+    std::fs::write(notes(&dirs), older).unwrap();
+    let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(notes(&dirs))
+        .unwrap()
+        .set_modified(day_ago)
+        .unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let id = b.client().await.review().await.unwrap().questions[0]
+        .id
+        .clone();
+    b.client()
+        .await
+        .answer(&id, SamePathAnswer::SameFile)
+        .await
+        .unwrap();
+    let on_b = b.files().await;
+    assert_eq!(on_b[0].size, 9);
+    assert!(on_b[0].placeholder, "A's newest is not on B yet: {on_b:?}");
+
+    // Restoring the newest is not reported done while B's disk still
+    // holds its older contents; it says what to do instead.
+    match restore(&b, &notes(&dirs)).await {
+        Err(ClientError::Rpc(RpcError { code, message })) => {
+            assert_eq!(code, RpcError::NOT_FOUND);
+            assert!(message.contains("not on this Device yet"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(notes(&dirs)).unwrap(), older);
+}

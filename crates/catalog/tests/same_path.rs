@@ -553,3 +553,120 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
         .unwrap();
     assert_eq!(catalog.read(ReviewQueue).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_file_found_beside_one_that_left_the_path_shares_it_with_no_one() {
+    // B's clock before A's moves, then after.
+    for b_ms in [2_500, 5_000] {
+        let (a, b) = two().await;
+        let f = FileId::new();
+        a.catalog
+            .record(
+                Origin::User,
+                vec![
+                    Fact::FileAdded {
+                        file: f,
+                        path: NOTES.into(),
+                    },
+                    version(f, NOTES, b"A's notes", 100),
+                ],
+            )
+            .await
+            .unwrap();
+        send(&a, &b).await;
+        // A moves its notes away and a draft into their place, while B,
+        // unaware, finds its own notes there.
+        a.clock.0.store(3_000, Ordering::SeqCst);
+        let w = FileId::new();
+        let moved = |file, path: &str| Fact::FileMoved {
+            file,
+            path: path.into(),
+        };
+        a.catalog
+            .record(Origin::User, vec![moved(f, "/home/u/old.txt")])
+            .await
+            .unwrap();
+        a.catalog
+            .record(
+                Origin::User,
+                vec![Fact::FileAdded {
+                    file: w,
+                    path: "/home/u/draft.txt".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        a.catalog
+            .record(Origin::User, vec![moved(w, NOTES)])
+            .await
+            .unwrap();
+        b.clock.0.store(b_ms, Ordering::SeqCst);
+        let y = FileId::new();
+        b.catalog
+            .record(
+                Origin::User,
+                vec![Fact::FileAddedBeside {
+                    file: y,
+                    path: NOTES.into(),
+                    beside: f,
+                }],
+            )
+            .await
+            .unwrap();
+        send(&a, &b).await;
+        send(&b, &a).await;
+
+        for catalog in [&a.catalog, &b.catalog] {
+            assert_eq!(shared_paths(catalog), Vec::<PathBuf>::new(), "{b_ms}");
+            // The newer takes the path; the other moved aside.
+            let at_notes = catalog.read(FileAt(NOTES.into())).unwrap();
+            assert_eq!(at_notes, Some(if b_ms > 3_000 { y } else { w }), "{b_ms}");
+        }
+        assert_eq!(
+            a.catalog.read(Files).unwrap(),
+            b.catalog.read(Files).unwrap()
+        );
+        assert_eq!(
+            a.catalog.read(ReviewQueue).unwrap(),
+            b.catalog.read(ReviewQueue).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_moved_over_the_one_this_device_found_replaces_that_one() {
+    let (a, b) = two().await;
+    let (f, g) = found_on_both(&a, &b).await;
+    // On B's disk the path holds G; B moves another of its files over it.
+    let z = FileId::new();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileAdded {
+                file: z,
+                path: "/home/u/z.txt".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileMoved {
+                file: z,
+                path: NOTES.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    send(&b, &a).await;
+    for catalog in [&a.catalog, &b.catalog] {
+        assert_eq!(catalog.read(Get(g)).unwrap().unwrap().path, None);
+        assert_eq!(catalog.read(FileAt(NOTES.into())).unwrap(), Some(z));
+        // A's File, which B never held, moves aside: kept, at a path.
+        let aside = catalog.read(Get(f)).unwrap().unwrap().path.unwrap();
+        assert_ne!(aside, PathBuf::from(NOTES));
+        assert_eq!(shared_paths(catalog), Vec::<PathBuf>::new());
+        assert_eq!(catalog.read(ReviewQueue).unwrap(), vec![]);
+    }
+}

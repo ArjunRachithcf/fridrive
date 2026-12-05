@@ -78,7 +78,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_catalog::{Catalog, Fact, FileAt, FileId, Get, Origin, StoreId, VersionId, Versions};
+use fridrive_catalog::{
+    Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
+};
 use fridrive_protocol::{Restored, shown_time};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
@@ -1579,24 +1581,22 @@ impl Source {
         // them; restore only where that is the File on this disk, so the
         // history the user picked a time from is the one restored.
         let listed = crate::get::at(&self.catalog, &path, Some(file))?;
-        let path_of = |file| -> Result<Option<PathBuf>, RestoreError> {
-            Ok(self
+        let joined = |file| self.catalog.read(Joined(file)).map_err(catalog);
+        if let Some(listed) = listed
+            && joined(listed)? != joined(file)?
+        {
+            let named = match self
                 .catalog
                 .read(Get(file))
                 .map_err(catalog)?
-                .and_then(|r| r.path))
-        };
-        let named = path_of(file)?;
-        if listed.is_some_and(|listed| listed != file)
-            && named != listed.map(path_of).transpose()?.flatten()
-        {
-            let named = match &named {
+                .and_then(|r| r.path)
+            {
                 Some(named) => format!("FriDrive lists it as {}", named.display()),
                 None => "FriDrive lists it at no path".into(),
             };
             return Err(RestoreError::NotFound(format!(
-                "{} on this Device is not the File FriDrive lists at that path ({named}, \
-                 as `fri review` answered); rename it to that name here to restore it",
+                "{} on this Device is not the File FriDrive lists at that path \
+                 ({named}); rename it to that name here to restore it",
                 path.display()
             )));
         }
@@ -1666,9 +1666,23 @@ impl Source {
             put_back: trashed,
             already_newest,
         };
-        // On disk, it was recorded above, so it holds the newest Version.
-        if already_newest && on_disk.is_some() {
+        // What is on disk was recorded above, so it is the newest Version,
+        // unless this File joined another (`Answer::SameFile`) whose newest
+        // came from another Device: then it is an older one.
+        if already_newest && on_disk.is_some() && self.holds(&path, &newest.content)? {
             return Ok(restored);
+        }
+        let placements = self.catalog.read(Placements).map_err(catalog)?;
+        let here = (placements.iter())
+            .find(|p| p.version == chosen.version)
+            .is_some_and(|p| p.stores.contains(&self.vault_store));
+        if !here {
+            return Err(RestoreError::NotFound(format!(
+                "the Version of {0} from {1} is not on this Device yet; `fri get {0} <to>` \
+                 downloads the newest, then restore again",
+                path.display(),
+                shown_time(chosen.recorded_ms)
+            )));
         }
 
         let stat = self.write_back(&path, &chosen.content, &root, on_disk)?;
@@ -1691,6 +1705,20 @@ impl Source {
         self.record(facts)?;
         self.remember(file, &path, stat)?;
         Ok(restored)
+    }
+
+    /// Whether the file at `path` holds the Version stored as `content`.
+    /// Read under that Version's key, so the same contents make the same
+    /// Version (and the chunks are in the Vault already).
+    fn holds(&self, path: &Path, content: &[u8]) -> Result<bool, RestoreError> {
+        let version: fridrive_vault::Version = serde_json::from_slice(content)
+            .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let read = lock(&self.vault)
+            .write(version.key(), file)
+            .map_err(|e| RestoreError::from(e.to_string()))?;
+        Ok(read == version)
     }
 
     /// The watched folder `path` is in, which must be there.
