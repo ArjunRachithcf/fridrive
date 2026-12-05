@@ -166,6 +166,10 @@ pub struct Join {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinCode {
     pub code: String,
+    /// The Device this one joins in place of, by its key, when its Library
+    /// stopped; the user names it when approving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// Parameters of the `approve` call: let the Device asking to join with
@@ -174,6 +178,11 @@ pub struct JoinCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approve {
     pub code: String,
+    /// The Device the one joining replaces, by its key or the start of it:
+    /// needed, and must match, when it replaces one, which approving
+    /// removes; refused otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacing: Option<String>,
 }
 
 /// Result of the `approve` call.
@@ -788,9 +797,14 @@ impl Client {
             .map(drop)
     }
 
-    pub async fn approve(&mut self, code: &str) -> Result<Approved, ClientError> {
+    pub async fn approve(
+        &mut self,
+        code: &str,
+        replacing: Option<&str>,
+    ) -> Result<Approved, ClientError> {
         let params = Approve {
             code: code.to_owned(),
+            replacing: replacing.map(str::to_owned),
         };
         self.call(
             method::APPROVE,

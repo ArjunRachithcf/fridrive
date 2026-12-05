@@ -118,7 +118,7 @@ async fn two_devices(a: &Path, b: &Path) -> (RunningAgent, RunningAgent) {
     let mut b_client = b_agent.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
-    a_client.approve(&code).await.unwrap();
+    a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
     (a_agent, b_agent)
 }
@@ -164,8 +164,16 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     // It joins again, approved on A, which removes its old key.
     let mut a_client = a.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;
-    let code = b_client.join(&ticket).await.unwrap().code;
-    let approved = a_client.approve(&code).await.unwrap();
+    let asked = b_client.join(&ticket).await.unwrap();
+    assert_eq!(asked.replaces.as_deref(), Some(old_b.as_str()));
+    let code = asked.code;
+    // Only once the user names the Device it replaces.
+    for wrong in [None, Some(&device_of(&a_home)[..8])] {
+        let refused = a_client.approve(&code, wrong).await.unwrap_err();
+        assert_eq!(rpc_code(refused), RpcError::JOIN_FAILED);
+    }
+    assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
+    let approved = a_client.approve(&code, Some(&old_b[..8])).await.unwrap();
     assert_eq!(approved.replaced.as_deref(), Some(old_b.as_str()));
     b_client.join_finish().await.unwrap();
     let new_b = device_of(&b_home);
@@ -198,17 +206,25 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     // The old key, from another copy of the backup, is dead for good.
     copy(&backup, &copied);
     let ghost = start(&copied).await;
-    wait_until("the copy stops", async || {
-        status(&ghost).await.health == Health::Stopped
+    wait_until("the copy is told it was removed", async || {
+        let problems = status(&ghost).await.problems;
+        problems
+            .iter()
+            .any(|p| p.contains("says this Device was removed"))
     })
     .await;
-    let stopped = status(&ghost).await.stopped.unwrap();
-    assert!(stopped.contains("removed"), "{stopped}");
+    ghost
+        .client()
+        .await
+        .set_rule(Rule { min_copies: 9 })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rule(&a).await, Some(1));
 }
 
 #[tokio::test]
-async fn a_device_removed_stops_and_is_synced_with_no_more() {
+async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     let root = tempfile::tempdir().unwrap();
     let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
     let (a, b) = two_devices(&a_home, &b_home).await;
@@ -223,12 +239,13 @@ async fn a_device_removed_stops_and_is_synced_with_no_more() {
     assert_eq!(removed.device, b_id);
     assert_eq!(status(&a).await.devices, 1);
 
-    wait_until("B stops", async || {
-        status(&b).await.health == Health::Stopped
+    // B stops if it saw the signed removal; told only, it just shows it.
+    wait_until("B learns", async || {
+        let on_b = status(&b).await;
+        on_b.health == Health::Stopped
+            || (on_b.problems.iter()).any(|p| p.contains("says this Device was removed"))
     })
     .await;
-    let stopped = status(&b).await.stopped.unwrap();
-    assert!(stopped.contains("removed"), "{stopped}");
     // Nothing B did after counts on A.
     a_client.set_rule(Rule { min_copies: 2 }).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -325,4 +342,51 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     assert!(listed[0].this);
     assert_ne!(listed[0].device, old);
     assert!(home.join("replaced").read_dir().unwrap().next().is_some());
+}
+
+#[tokio::test]
+async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_goes_on() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, d_home] = ["a", "b", "d"].map(|name| root.path().join(name));
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    let d = start(&d_home).await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let mut d_client = d.client().await;
+    let code = d_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    d_client.join_finish().await.unwrap();
+    let (b_id, d_id) = (device_of(&b_home), device_of(&d_home));
+    wait_until("B knows D", async || status(&b).await.devices == 3).await;
+
+    // B and D remove each other, each unaware of the other's removal:
+    // A holds only D's.
+    drop(b);
+    d_client.remove_device(&b_id[..8]).await.unwrap();
+    wait_until("A holds D's removal of B", async || {
+        status(&a).await.devices == 2
+    })
+    .await;
+    drop(d_client);
+    drop(d);
+    let b = start(&b_home).await;
+    wait_until("B is told it was removed", async || {
+        let problems = status(&b).await.problems;
+        problems
+            .iter()
+            .any(|p| p.contains("says this Device was removed"))
+    })
+    .await;
+    // Told, not shown a signed removal: B goes on.
+    assert_ne!(status(&b).await.health, Health::Stopped);
+    b.client().await.remove_device(&d_id[..8]).await.unwrap();
+
+    // A takes in B's removal of D: the two cut each other off, so neither
+    // counts, and B is synced with again.
+    wait_until("A counts B again", async || status(&a).await.devices == 3).await;
+    wait_until("B is in sync again", async || {
+        let on_b = status(&b).await;
+        on_b.health == Health::Ok && on_b.devices == 3
+    })
+    .await;
 }

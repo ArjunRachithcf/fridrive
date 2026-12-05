@@ -100,7 +100,14 @@ impl Agent {
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
-        let problems = library.folders.problems();
+        let mut problems = library.folders.problems();
+        for by in library.links.removed_by() {
+            problems.push(format!(
+                "Device {} says this Device was removed from the Library; if so, it \
+                 stops once it sees the removal, and joins again with `fri join`",
+                &by.to_string()[..8]
+            ));
+        }
         let stopped = library.stopped().map_err(internal)?;
         Ok(to_value(Status {
             protocol: PROTOCOL_VERSION,
@@ -442,6 +449,7 @@ impl Agent {
             .await
             .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
         let code = asked.code.clone();
+        let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
@@ -490,7 +498,10 @@ impl Agent {
             }
             Ok(())
         }));
-        Ok(to_value(JoinCode { code }))
+        Ok(to_value(JoinCode {
+            code,
+            replaces: replaces.map(|d| d.to_string()),
+        }))
     }
 
     /// Waits for the request `join` made to be approved and the Library to
@@ -510,13 +521,13 @@ impl Agent {
     }
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {
-        let Approve { code } = parse(params)?;
+        let Approve { code, replacing } = parse(params)?;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
             Some(library) => library.links.clone(),
             None => return Err(no_library()),
         };
-        match links.approve(&code).await {
+        match links.approve(&code, replacing.as_deref()).await {
             Ok((device, replaced)) => Ok(to_value(Approved {
                 device: device.to_string(),
                 replaced: replaced.map(|d| d.to_string()),

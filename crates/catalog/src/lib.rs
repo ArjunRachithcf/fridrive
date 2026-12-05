@@ -175,7 +175,9 @@ pub enum Fact {
     /// A Device is out of the Library for good, as when its key was copied
     /// from a backup (ADR 0010). Its changes this Device holds still count;
     /// none it made after does, on any Device, whatever its clock says, and
-    /// none of those approves or removes anyone. Removing this Device
+    /// none of those approves or removes anyone, except those another
+    /// Device had taken in before it learned of the removal, which `merge`
+    /// keeps by removing it again. Removing this Device
     /// itself, or one not in the Library, is an error.
     DeviceRemoved { device: DeviceId },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
@@ -694,23 +696,17 @@ fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<
     let why: Option<String> = db
         .query_row("SELECT why FROM stopped", [], |r| r.get(0))
         .optional()?;
-    Ok(why.map(|why| match why.as_str() {
-        "removed" => Stopped::Removed,
-        _ => Stopped::RolledBack,
-    }))
+    Ok(why.map(|_| Stopped::RolledBack))
 }
 
-/// Notes that this Device stopped writing, unless it already had.
-fn mark_stopped(db: &Connection, why: Stopped) -> Result<()> {
-    let why = match why {
-        Stopped::RolledBack => "rolled back",
-        Stopped::Removed => "removed",
-    };
-    db.execute(
-        "INSERT OR IGNORE INTO stopped (one, why) VALUES (1, ?1)",
-        [why],
-    )?;
-    Ok(())
+/// A write `Catalog::write` makes.
+enum Write {
+    Fact(Fact),
+    /// Removes a removed Device again, naming `upto` of its changes.
+    Raise {
+        device: DeviceId,
+        upto: u64,
+    },
 }
 
 fn to_i64(n: u64, what: &str) -> Result<i64> {
@@ -917,6 +913,13 @@ impl Catalog {
     ///
     /// A Device that stopped writing (`stopped`) records nothing.
     pub async fn record(&self, _by: Origin, facts: Vec<Fact>) -> Result<Receipt> {
+        let n = facts.len();
+        self.write(facts.into_iter().map(Write::Fact).collect())?;
+        Ok(Receipt { facts: n })
+    }
+
+    /// Records `writes` as `record` documents.
+    fn write(&self, writes: Vec<Write>) -> Result<()> {
         let me = self.key.device();
         let mut db = self.lock();
         let tx = db.transaction()?;
@@ -938,13 +941,26 @@ impl Catalog {
         // Where the first removal recorded here is: whether it counts is
         // known only once it is in the log.
         let mut removal = None;
-        for fact in &facts {
-            let fact = canonical_fact(fact)?;
-            apply::check(&tx, &fact, me)?;
-            let body = apply::body(&tx, fact)?;
+        for write in writes {
+            let body = match write {
+                Write::Fact(fact) => {
+                    let fact = canonical_fact(&fact)?;
+                    apply::check(&tx, &fact, me)?;
+                    apply::body(&tx, fact)?
+                }
+                Write::Raise { device, upto } => log::Body::Removed { device, upto },
+            };
+            // Removing a Device again counts when it names more of its
+            // changes, though the tables already show it removed.
+            let raises = match body {
+                log::Body::Removed { device, upto } => {
+                    before.cut_of(device).is_some_and(|cut| upto > cut)
+                }
+                _ => false,
+            };
             let at = log.next(now)?;
             rewind::during(&tx, Some(at))?;
-            if apply::apply(&tx, &body, now, me)? {
+            if apply::apply(&tx, &body, now, me)? || raises {
                 log.append(&tx, &body, now, now)?;
                 changed = true;
                 if let log::Body::Removed { .. } = body {
@@ -969,24 +985,16 @@ impl Catalog {
         if changed {
             self.changed.send_replace(());
         }
-        Ok(Receipt { facts: facts.len() })
+        Ok(())
     }
 
     /// Why this Device stopped writing, if it did: once stopped, it stays
     /// so. It stops when a change merged shows its Catalog was rolled back,
-    /// when a removal of it is merged, and when told with `stop`.
+    /// or a removal of it is merged; never on another Device's word alone.
     pub fn stopped(&self) -> Result<Option<Stopped>> {
         let db = self.lock();
         let standing = Standing::of(&standing::grants(&db)?, self.key.device());
         stopped(&db, &standing, self.key.device())
-    }
-
-    /// Stops this Device writing, as when another Device says it was
-    /// removed. Never undone: the Device joins the Library again instead.
-    pub fn stop(&self, why: Stopped) -> Result<()> {
-        mark_stopped(&self.lock(), why)?;
-        self.changed.send_replace(());
-        Ok(())
     }
 
     /// What this Catalog holds of each Device's changes, for another
@@ -1025,6 +1033,10 @@ impl Catalog {
     ///
     /// A change of this Device's own that it does not hold means its
     /// Catalog was rolled back: it stops writing (`stopped`).
+    ///
+    /// A removal that reaches this Catalog naming fewer of the removed
+    /// Device's changes than it already held is made again by this Device,
+    /// naming those it held (see `standing`), unless it stopped.
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
         let me = self.key.device();
         let mut db = self.lock();
@@ -1064,10 +1076,31 @@ impl Catalog {
         let rolled_back = fresh.iter().any(|op| op.device() == me)
             || (held_back.iter()).any(|h| h.device == me && h.reason == Reason::Reused);
         if rolled_back {
-            mark_stopped(&tx, Stopped::RolledBack)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO stopped (one, why) VALUES (1, 'rolled back')",
+                [],
+            )?;
         }
         let in_order = log::keep(&tx, &fresh)?;
         let after = Standing::of(&standing::grants(&tx)?, me);
+        // The changes of a Device removed that this Catalog held before it
+        // learned of the removal, made before it as far as this Catalog
+        // knows, and still to count.
+        let mut raises = Vec::new();
+        for device in fresh.iter().filter_map(|op| match op.body() {
+            Ok(log::Body::Removed { device, .. }) => Some(device),
+            _ => None,
+        }) {
+            let Some(cut) = after.cut_of(device) else {
+                continue;
+            };
+            let arrived = fresh.iter().filter(|op| op.device() == device).count() as u64;
+            let held = log::held(&tx, device)? - arrived;
+            let learned = before.cut_of(device).is_none_or(|was| cut < was);
+            if device != me && learned && held > cut && !raises.contains(&(device, held)) {
+                raises.push((device, held));
+            }
+        }
         // An op older than one applied, or a change to whose ops count,
         // takes back the ops from there and applies them again, in order,
         // with the fresh ones among them.
@@ -1095,6 +1128,14 @@ impl Catalog {
         drop(db);
         if !fresh.is_empty() || now_stopped != was_stopped {
             self.changed.send_replace(());
+        }
+        if !raises.is_empty() && !now_stopped {
+            let raises = raises.into_iter();
+            self.write(
+                raises
+                    .map(|(device, upto)| Write::Raise { device, upto })
+                    .collect(),
+            )?;
         }
         Ok(MergeReport {
             added: fresh.len(),

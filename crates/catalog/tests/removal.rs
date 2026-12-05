@@ -158,7 +158,7 @@ async fn nothing_a_removed_device_does_after_counts_whatever_its_clock_says() {
 }
 
 #[tokio::test]
-async fn a_removal_takes_back_what_the_device_did_after_it_wherever_it_was_taken_in() {
+async fn a_change_taken_in_before_the_removal_arrived_counts_everywhere() {
     let devices = library(3).await;
     let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
     rule(a, 2).await;
@@ -169,10 +169,11 @@ async fn a_removal_takes_back_what_the_device_did_after_it_wherever_it_was_taken
     rule(b, 5).await;
     send(b, c).await;
     assert_eq!(rule_of(c), Some(5));
-    let report = send(a, c).await;
-    assert!(report.rewound > 0, "{report:?}");
-    assert_eq!(rule_of(c), Some(2));
+    send(a, c).await;
+    assert_eq!(rule_of(c), Some(5));
     assert_eq!(c.catalog.read(Removed).unwrap(), vec![b.key.device()]);
+    send(c, a).await;
+    assert_eq!(rule_of(a), Some(5));
     assert_eq!(
         (rule_of(c), c.catalog.read(Devices).unwrap()),
         rebuilt(&c.catalog, 3).await
@@ -306,4 +307,29 @@ async fn removing_itself_a_stranger_or_twice_and_approving_a_removed_device_are_
         device: b.key.device(),
     };
     assert!(a.catalog.record(Origin::User, vec![back]).await.is_err());
+}
+
+#[tokio::test]
+async fn a_removal_by_a_device_behind_keeps_what_others_held_before_it() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    rule(b, 5).await;
+    send(b, c).await;
+    // A has not seen B's change when it removes B.
+    remove(a, b).await;
+    send(a, c).await;
+    assert_eq!(rule_of(c), Some(5), "C held it before it learned");
+    send(c, a).await;
+    assert_eq!(rule_of(a), Some(5));
+    // What B does once removed still counts nowhere.
+    b.clock.0.store(1, Ordering::SeqCst);
+    rule(b, 6).await;
+    for to in [a, c] {
+        send(b, to).await;
+        assert_eq!(rule_of(to), Some(5));
+    }
+    assert_eq!(
+        (rule_of(c), c.catalog.read(Devices).unwrap()),
+        rebuilt(&c.catalog, 3).await
+    );
 }

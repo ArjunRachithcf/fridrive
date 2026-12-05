@@ -26,8 +26,11 @@ commands:
                  Device approves it. On a Device that stopped (see `fri
                  status`), it joins again as a new Device, and approving
                  it removes the old one
-  approve <code> let the Device asking to join with this code into the
-                 Library
+  approve <code> [--replacing <device>]
+                 let the Device asking to join with this code into the
+                 Library; one joining in place of a Device that stopped is
+                 let in only with --replacing naming that Device, which is
+                 then removed
   devices        list the Devices in the Library
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
@@ -104,7 +107,10 @@ fn main() {
         Some("status") => runtime.block_on(status()),
         Some("invite") if args.len() == 1 => runtime.block_on(invite()),
         Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
-        Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1])),
+        Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1], None)),
+        Some("approve") if args.len() == 4 && args[2] == "--replacing" => {
+            runtime.block_on(approve(&args[1], Some(&args[3])))
+        }
         Some("devices") if args.len() == 1 => runtime.block_on(devices()),
         Some("devices") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_device(&args[2]))
@@ -190,11 +196,19 @@ async fn invite() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let code = agent.join(ticket).await?.code;
+    let asked = agent.join(ticket).await?;
+    let code = asked.code;
+    let approve = match &asked.replaces {
+        Some(old) => format!(
+            "fri approve {code} --replacing {}\n\nwhich removes this Device's old key, {old}",
+            &old[..8.min(old.len())]
+        ),
+        None => format!("fri approve {code}"),
+    };
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "Asked to join. On the other Device, run:\n\n  fri approve {code}\n\nWaiting for approval..."
+        "Asked to join. On the other Device, run:\n\n  {approve}\n\nWaiting for approval..."
     )?;
     out.flush()?;
     drop(out);
@@ -203,9 +217,9 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn approve(code: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let approved = agent.approve(code).await?;
+    let approved = agent.approve(code, replacing).await?;
     println!("Device {} joined the Library.", approved.device);
     if let Some(replaced) = approved.replaced {
         println!("It replaces Device {replaced}, which is removed from the Library.");

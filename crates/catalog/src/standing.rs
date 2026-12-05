@@ -7,7 +7,11 @@
 //! by an approval that counts. A removal names how many of the removed
 //! Device's changes count (`upto`, as many as the Device removing it held);
 //! none it made after counts, whatever its clock says, so none of those
-//! approves or removes anyone.
+//! approves or removes anyone. Of several removals of one Device, the one
+//! naming the most counts: every Device that learns of a removal while
+//! holding more of the removed Device's changes removes it again naming
+//! them (`Catalog::merge`), so no change some Device had taken in before
+//! the removal reached it is lost because the remover was behind.
 //!
 //! Removals can cut each other off, as when two Devices remove each other
 //! unaware of the other: one removal cuts off another when it removes that
@@ -94,7 +98,7 @@ impl Standing {
             let mut cut: BTreeMap<DeviceId, u64> = BTreeMap::new();
             for grant in &weighed {
                 if let What::Removes { device, upto } = grant.what {
-                    let upto = cut.get(&device).map_or(upto, |held| upto.min(*held));
+                    let upto = cut.get(&device).map_or(upto, |held| upto.max(*held));
                     cut.insert(device, upto);
                 }
             }
@@ -126,6 +130,11 @@ impl Standing {
 
     pub(crate) fn approved(&self, device: DeviceId) -> bool {
         self.approved.contains(&device)
+    }
+
+    /// How many of `device`'s changes count, if it was removed.
+    pub(crate) fn cut_of(&self, device: DeviceId) -> Option<u64> {
+        self.cut.get(&device).copied()
     }
 
     pub(crate) fn removed(&self, device: DeviceId) -> bool {

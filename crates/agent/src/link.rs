@@ -30,8 +30,11 @@
 //!   make the very Version the Catalog records.
 //!
 //! A Device not approved in the Library is refused on either before it
-//! sends or is sent anything. A removed one is told so (`REMOVED`), and
-//! stops writing when it hears it.
+//! sends or is sent anything. A removed one may still sync to hand over
+//! its changes, so a removal it made itself reaches the Library, but is
+//! sent none and is then told it was removed (`REMOVED`). That word alone,
+//! unsigned, never stops it: `fri status` shows it, and it stops only once
+//! a signed removal of it is in its Catalog.
 //!
 //! # Keeping in sync
 //!
@@ -61,8 +64,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, Removed, Stopped,
-    VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, Removed, VersionId,
+    Versions,
 };
 use fridrive_vault::Vault;
 use iroh::Watcher;
@@ -281,6 +284,8 @@ struct Shared {
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
+    /// The Devices that last said this one was removed.
+    removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
 }
 
 impl Default for Shared {
@@ -293,6 +298,7 @@ impl Default for Shared {
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
             refused: Mutex::default(),
+            removed_by: Mutex::default(),
         }
     }
 }
@@ -565,6 +571,13 @@ impl Links {
         }
     }
 
+    /// The Devices that, at their last sync with this one, said it was
+    /// removed from the Library. Unsigned, so only shown, never acted on.
+    pub fn removed_by(&self) -> Vec<DeviceId> {
+        let removed_by = self.shared.removed_by.lock().expect("never poisoned");
+        removed_by.iter().copied().collect()
+    }
+
     /// Whether `device` is still in the Library: a Device removed is synced
     /// with no more.
     fn current(&self, device: DeviceId) -> bool {
@@ -633,12 +646,17 @@ impl Links {
         // Taken before closing, which would make it this Device's own.
         let reason = conn.close_reason();
         conn.close(0u32.into(), b"done");
-        if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = &reason
-            && close.error_code == REMOVED.into()
-            && let Err(e) = self.catalog.stop(Stopped::Removed)
-        {
-            eprintln!("fridrive-agent: cannot note that this Device was removed: {e}");
-        }
+        let removed = matches!(
+            &reason,
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == REMOVED.into()
+        );
+        let mut removed_by = self.shared.removed_by.lock().expect("never poisoned");
+        match removed {
+            true => removed_by.insert(device),
+            false => synced.is_ok() && removed_by.remove(&device),
+        };
+        drop(removed_by);
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
@@ -667,15 +685,15 @@ impl Links {
         }
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
-        // Checked again here, just before choosing what to send: a Device
-        // removed while this sync was under way is sent nothing made since.
-        if !self.current(device_of(conn)) {
-            return Err(failed(&"that Device was removed from the Library"));
-        }
-        let lacking = self
-            .catalog
-            .ops_after_within(&theirs, self.batch_bytes)
-            .map_err(|e| failed(&e))?;
+        // Checked here, just before choosing what to send: a Device removed,
+        // even while this sync was under way, is sent nothing, though its
+        // own changes are taken in.
+        let lacking = match self.current(device_of(conn)) {
+            true => (self.catalog)
+                .ops_after_within(&theirs, self.batch_bytes)
+                .map_err(|e| failed(&e))?,
+            false => OpBatch::default(),
+        };
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
@@ -773,8 +791,15 @@ impl Links {
 
     /// Lets the Device asking to join with `code` into the Library, once it
     /// holds it. Returns that Device, and the Device it replaces, now
-    /// removed, if any.
-    pub async fn approve(&self, code: &str) -> Result<(DeviceId, Option<DeviceId>), Refusal> {
+    /// removed, if any. A request to replace a Device is approved only
+    /// when `replacing` names that Device (its key or the start of it), so
+    /// the user sees which Device goes before it does; a request that
+    /// replaces none, only when `replacing` is `None`.
+    pub async fn approve(
+        &self,
+        code: &str,
+        replacing: Option<&str>,
+    ) -> Result<(DeviceId, Option<DeviceId>), Refusal> {
         let code = digits(code);
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -783,7 +808,27 @@ impl Links {
                 .collect();
             match matching[..] {
                 [] => return Err(Refusal::NotFound),
-                [i] => waiting.remove(i),
+                [i] => {
+                    let named = replacing.map(|r| r.trim().to_lowercase());
+                    match (waiting[i].replaces, named) {
+                        (None, None) => {}
+                        (Some(old), Some(named))
+                            if !named.is_empty() && old.to_string().starts_with(&named) => {}
+                        (Some(old), _) => {
+                            return Err(Refusal::Failed(format!(
+                                "this Device joins in place of Device {old}, which approving \
+                                 it removes; to let it, run `fri approve {code} --replacing {}`",
+                                &old.to_string()[..8]
+                            )));
+                        }
+                        (None, Some(_)) => {
+                            return Err(Refusal::Failed(
+                                "this Device replaces none; approve it without --replacing".into(),
+                            ));
+                        }
+                    }
+                    waiting.remove(i)
+                }
                 _ => {
                     // Never guess between two requests.
                     waiting.retain(|w| w.code != code);
@@ -1027,16 +1072,11 @@ impl Serving {
     /// Library; one that is not is told so, or that it was removed, and
     /// the connection closed.
     fn approved(&self, conn: &Connection) -> Result<bool, String> {
-        let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
-        if devices.contains(&device_of(conn)) {
+        if self.links.current(device_of(conn)) {
             return Ok(true);
         }
-        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
-        match removed.contains(&device_of(conn)) {
-            true => conn.close(
-                REMOVED.into(),
-                b"this Device was removed from the Library; join it again",
-            ),
+        match self.was_removed(conn)? {
+            true => tell_removed(conn),
             false => conn.close(
                 NOT_APPROVED.into(),
                 b"this Device is not approved in the Library",
@@ -1045,9 +1085,16 @@ impl Serving {
         Ok(false)
     }
 
-    /// Syncs with an approved Device that asked to.
+    fn was_removed(&self, conn: &Connection) -> Result<bool, String> {
+        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
+        Ok(removed.contains(&device_of(conn)))
+    }
+
+    /// Syncs with an approved Device that asked to. A removed one hands
+    /// over its changes, is sent none, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
-        if !self.approved(conn)? {
+        let removed = !self.links.current(device_of(conn)) && self.was_removed(conn)?;
+        if !removed && !self.approved(conn)? {
             return Ok(());
         }
         let device = device_of(conn);
@@ -1062,6 +1109,10 @@ impl Serving {
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
+        if removed {
+            tell_removed(conn);
+            return Ok(());
+        }
         // Let go before answering: the asker's next sync, once it has the
         // answer, then never closes this one as one it gave up.
         drop(syncing);
@@ -1236,6 +1287,14 @@ pub struct Handed {
     pub ops: OpBatch,
     /// The Device that approved it.
     pub by: DeviceId,
+}
+
+/// Closes `conn`, telling the Device at the other end it was removed.
+fn tell_removed(conn: &Connection) {
+    conn.close(
+        REMOVED.into(),
+        b"this Device was removed from the Library; join it again",
+    );
 }
 
 /// Where the Device that gave `ticket` is.
