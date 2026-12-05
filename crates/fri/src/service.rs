@@ -7,19 +7,31 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use fridrive_protocol::home;
+use std::time::{Duration, Instant};
+
+use fridrive_protocol::{Client, EXIT_ALREADY_RUNNING, home, socket_path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const UNIT: &str = "fridrive-agent.service";
 const LABEL: &str = "org.fridrive.agent";
 
-pub fn install() -> Result<()> {
+pub async fn install() -> Result<()> {
     let agent = agent_exe()?;
     // Written into the job, so the Agent uses the folder this `fri` talks
     // to, whatever environment the OS starts it with.
     let home = home()?;
     let file = job_file()?;
+    // An Agent started some other way holds the lock, so the service's own
+    // could never start. Once installed, the Agent answering is the
+    // service's, which a reinstall replaces.
+    if !file.exists() && Client::connect(&socket_path(&home)).await.is_ok() {
+        return Err(format!(
+            "an Agent is already running for {}; stop it, then run `fri service install` again",
+            home.display()
+        )
+        .into());
+    }
     let job = if cfg!(target_os = "macos") {
         plist(
             &agent,
@@ -33,12 +45,16 @@ pub fn install() -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     std::fs::write(&file, job).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     if cfg!(target_os = "macos") {
-        // Unloads the job a previous install left, so this one replaces it.
-        let _ = Command::new("launchctl")
-            .args(["bootout", &launchd_target()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Unloads the job a previous install left, so this one replaces it,
+        // and waits until it is gone: bootstrap fails while it is not.
+        let target = launchd_target();
+        let _ = quietly("launchctl", &["bootout", &target]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while quietly("launchctl", &["print", &target]) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Undoes any `launchctl disable`, which would make bootstrap fail.
+        run("launchctl", &["enable", &target])?;
         run(
             "launchctl",
             &["bootstrap", &launchd_domain(), path_str(&file)?],
@@ -64,9 +80,7 @@ pub fn remove() -> Result<()> {
     }
     if cfg!(target_os = "macos") {
         // Fails when the job is already unloaded, which is what is wanted.
-        let _ = Command::new("launchctl")
-            .args(["bootout", &launchd_target()])
-            .status();
+        let _ = quietly("launchctl", &["bootout", &launchd_target()]);
     } else {
         run("systemctl", &["--user", "disable", "--now", UNIT])?;
     }
@@ -81,9 +95,11 @@ pub fn remove() -> Result<()> {
     Ok(())
 }
 
-/// The Agent installed next to this `fri`, as cargo builds and installs them.
+/// The Agent installed next to this `fri`, as cargo builds and installs
+/// them. Not resolved further, so a link that outlives upgrades, such as
+/// Homebrew's, stays the path the job runs.
 fn agent_exe() -> Result<PathBuf> {
-    let fri = std::env::current_exe()?.canonicalize()?;
+    let fri = std::env::current_exe()?;
     let agent = fri.with_file_name("fridrive-agent");
     if !agent.is_file() {
         return Err(format!(
@@ -133,6 +149,16 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Whether `program` succeeds, with its output hidden.
+fn quietly(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn launchd_domain() -> String {
     // SAFETY: getuid cannot fail and touches no memory.
     format!("gui/{}", unsafe { libc::getuid() })
@@ -143,17 +169,22 @@ fn launchd_target() -> String {
 }
 
 /// The systemd user unit. `Restart=on-failure` starts the Agent again after
-/// a crash but not after it is stopped; `default.target` starts it at login.
+/// a crash but not after it is stopped, nor when another Agent holds the
+/// lock; one that keeps failing is given up on after 5 starts in 5 minutes.
+/// `default.target` starts it at login.
 fn unit(agent: &Path, home: &Path) -> String {
     format!(
         "[Unit]\n\
          Description=FriDrive Agent\n\
+         StartLimitIntervalSec=300\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          ExecStart={}\n\
          Environment={}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
+         RestartPreventExitStatus={EXIT_ALREADY_RUNNING}\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",

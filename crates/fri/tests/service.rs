@@ -117,6 +117,9 @@ fn install_runs_the_agent_at_login_and_after_a_crash() {
             "{job}"
         );
         assert!(job.contains("Restart=on-failure"), "{job}");
+        // Another Agent holding the lock exits 3, which is not retried.
+        assert!(job.contains("RestartPreventExitStatus=3"), "{job}");
+        assert!(job.contains("StartLimitBurst=5"), "{job}");
         assert!(job.contains("WantedBy=default.target"), "{job}");
         assert_eq!(
             calls,
@@ -162,4 +165,41 @@ fn install_reports_a_service_manager_that_refuses() {
     assert!(!out.status.success());
     let err = text(out.stderr);
     assert!(err.contains("failed"), "{err}");
+}
+
+#[test]
+fn install_refuses_while_an_agent_started_by_hand_runs() {
+    let agent = agent_exe();
+    let machine = Machine::new(0);
+    let home = machine.home().join("fridrive");
+    let mut running = Command::new(&agent)
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !home.join("agent.sock").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Agent never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // A second Agent, as the service would start, exits 3, not as a crash.
+    let second = Command::new(&agent)
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .output()
+        .unwrap();
+    let out = machine.fri(&["service", "install"]);
+    let _ = running.kill();
+    let _ = running.wait();
+
+    assert_eq!(second.status.code(), Some(3));
+    assert!(!out.status.success());
+    let err = text(out.stderr);
+    assert!(err.contains("already running"), "{err}");
+    assert!(!machine.job_file().exists());
+    assert_eq!(machine.calls(), "");
 }

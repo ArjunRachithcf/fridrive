@@ -13,6 +13,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// and refuses to talk to an Agent that speaks another version.
 pub const PROTOCOL_VERSION: u32 = 5;
 
+/// The Agent's exit status when another Agent already runs for its folder,
+/// so a service manager can tell it from a crash and not restart it.
+pub const EXIT_ALREADY_RUNNING: i32 = 3;
+
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
 
