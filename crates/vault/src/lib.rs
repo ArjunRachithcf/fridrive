@@ -445,6 +445,20 @@ impl Vault {
              );
              -- Packs closed while they were the tail.
              CREATE TABLE IF NOT EXISTS closed (pack INTEGER PRIMARY KEY);
+             -- The hash of each pack when it was first given out.
+             CREATE TABLE IF NOT EXISTS hashes (
+                 pack INTEGER PRIMARY KEY,
+                 hash BLOB NOT NULL
+             );
+             -- The first pack whose hash was kept from its first giving
+             -- out; a pack before it was first given out by a Vault that
+             -- kept none.
+             CREATE TABLE IF NOT EXISTS hashed_from (
+                 one  INTEGER PRIMARY KEY CHECK (one = 1),
+                 pack INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO hashed_from (one, pack)
+                 SELECT 1, COALESCE(MAX(pack), 0) + 1 FROM chunks;
              CREATE TABLE IF NOT EXISTS vault (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id  BLOB NOT NULL
@@ -673,6 +687,10 @@ impl Vault {
     /// given out, so a Store never holds a pack that later grows: putting
     /// one again each time it grew would cost a whole upload per small File
     /// and show each File's size and time in the jumps.
+    ///
+    /// The pack's hash is kept the first time it is given out, and a pack
+    /// that no longer has it is refused, so damage on this disk is never
+    /// handed to a Store or another Device.
     pub fn pack(&self, n: u32) -> Result<Pack> {
         if self.tail.is_some_and(|(last, _)| last == n) && !self.tail_closed {
             return Err(Error(format!(
@@ -681,10 +699,46 @@ impl Vault {
         }
         let mut bytes = vec![0; self.pack_len(n)? as usize];
         File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
-        Ok(Pack {
+        let pack = Pack {
             name: self.pack_name(n),
             bytes,
-        })
+        };
+        match self.kept_hash(n)? {
+            Some(kept) if kept != pack.hash() => {
+                return Err(corrupt(&format!(
+                    "pack {n} has changed since it was first given out"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                self.index.execute(
+                    "INSERT OR IGNORE INTO hashes (pack, hash) VALUES (?1, ?2)",
+                    params![n, pack.hash()],
+                )?;
+            }
+        }
+        Ok(pack)
+    }
+
+    /// The hash pack `n` had when `pack` first gave it out, which every
+    /// Store it was put in was given, without reading the pack. `None`
+    /// when it has not been given out yet, or was first given out before
+    /// the Vault kept hashes, so its first hash is not known.
+    pub fn given_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
+        let from: u32 = self
+            .index
+            .query_row("SELECT pack FROM hashed_from", [], |r| r.get(0))?;
+        if n < from {
+            return Ok(None);
+        }
+        self.kept_hash(n)
+    }
+
+    fn kept_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .index
+            .query_row("SELECT hash FROM hashes WHERE pack = ?1", [n], |r| r.get(0))
+            .optional()?)
     }
 
     /// The length of pack `n` in bytes, as `pack` gives it out, found in

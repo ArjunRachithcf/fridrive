@@ -284,6 +284,35 @@ async fn a_damaged_pack_is_put_back(damage: fn(&mut Vec<u8>)) {
 }
 
 #[tokio::test]
+async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 2).await;
+
+    // The Store's pack is cut short, and the Vault's own is changed.
+    let (name, bytes) = files(&disk, ".pack").into_iter().next_back().unwrap();
+    let (_vault_id, n) = name.split_once('-').unwrap();
+    let in_vault = home.join("vault/packs").join(n);
+    let mut damaged = std::fs::read(&in_vault).unwrap();
+    damaged[10] ^= 0xff;
+    std::fs::write(&in_vault, &damaged).unwrap();
+    let cut = &bytes[..bytes.len() / 2];
+    std::fs::write(disk.join(&name), cut).unwrap();
+
+    // Many checks later, the Store's pack is still there as it was: it
+    // holds the only whole copy of the chunks before the cut.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(std::fs::read(disk.join(&name)).unwrap(), cut);
+    assert_eq!(copies(&home), vec![2]);
+}
+
+#[tokio::test]
 async fn a_pack_cut_short_in_a_store_is_noticed_and_put_back() {
     a_damaged_pack_is_put_back(|bytes| bytes.truncate(bytes.len() / 2)).await;
 }

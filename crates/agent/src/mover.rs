@@ -47,9 +47,10 @@
 //!
 //! - their lengths, which the listing gives, against the Vault's, so a
 //!   pack cut short or grown is found at the next check;
-//! - and the bytes of one of them, in turn, hashed against
-//!   [`fridrive_vault::Pack::hash`], so damage that keeps the length is
-//!   found within one check per such pack. The turn is kept in
+//! - and the bytes of one of them, in turn, hashed against the hash the
+//!   Vault kept when it first gave that pack out (see
+//!   [`fridrive_vault::Vault::given_hash`]), so damage that keeps the
+//!   length is found within one check per such pack. The turn is kept in
 //!   `checked-packs.json` beside the Library, so a restart does not start
 //!   it over. Each check reads at most one pack from each Store, so a
 //!   Store that is slow or costly to read (Proton) is never read whole.
@@ -60,9 +61,13 @@
 //! put found or left the very same bytes there, so anything else under
 //! that name came after and is damage. A file under the name of a pack no
 //! Copy in that Store needs, such as one that was there before the put
-//! and made it meet `Differs`, is never touched. When the bytes differ but
-//! a Version needing the pack no longer reads back from the Vault, the
-//! Vault's own pack is the damaged one, and the Store's is left alone.
+//! and made it meet `Differs`, is never touched.
+//!
+//! Nor is a Store's pack deleted unless the Vault's own is whole: it must
+//! still have the hash it was first given out with, or, for a pack first
+//! given out before the Vault kept hashes, every Version with a chunk in
+//! it must read back from the Vault. Otherwise the Store's pack, damaged
+//! or not, may be the only one left of some chunks, and it is kept.
 //!
 //! The moves of one batch run one after another, so a slow Store holds up
 //! the others; Stores that are slow by nature (Proton, ticket 05) need
@@ -538,7 +543,8 @@ impl Mover {
     fn lost(&mut self) -> Result<Vec<Fact>, String> {
         let placements = self.catalog.read(Placements).map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
-        'stores: for record in self.catalog.read(Stores).map_err(|e| e.to_string())? {
+        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        'stores: for record in stores.iter().cloned() {
             if !matches!(record.kind, StoreKind::LocalDisk { device, .. } if device == self.device)
             {
                 continue;
@@ -564,6 +570,7 @@ impl Mover {
             }
             let mut held: HashMap<&str, u64> =
                 held.iter().map(|l| (l.name.as_str(), l.len)).collect();
+            let held_before = held.clone();
             // This Vault's packs held here that a Copy here needs, with
             // those Copies.
             let mut needed: BTreeMap<String, (u32, Vec<&Placement>)> = BTreeMap::new();
@@ -583,6 +590,15 @@ impl Mover {
                 }
             };
             for name in &damaged {
+                let n = needed[name].0;
+                if let Err(e) = self.vault_whole(n, &placements) {
+                    eprintln!(
+                        "fridrive-agent: pack {name} in Store {} differs from this Device's, \
+                         but this Device's is damaged, so the Store's is kept: {e}",
+                        record.store
+                    );
+                    continue;
+                }
                 eprintln!(
                     "fridrive-agent: Store {} holds pack {name} damaged; putting it again",
                     record.store
@@ -592,6 +608,19 @@ impl Mover {
                     .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
                 if let Err(e) = deleted {
                     self.store_failed(record.store, &e);
+                    // The Copies of the packs deleted already are lost,
+                    // though the rest of the Store is not checked now.
+                    let mut versions = HashSet::new();
+                    for gone in held_before.keys().filter(|n| !held.contains_key(*n)) {
+                        for copy in &needed[*gone].1 {
+                            if versions.insert(copy.version) {
+                                lost.push(Fact::CopyLost {
+                                    version: copy.version,
+                                    store: record.store,
+                                });
+                            }
+                        }
+                    }
                     continue 'stores;
                 }
                 held.remove(name.as_str());
@@ -643,13 +672,63 @@ impl Mover {
                 lost.extend(lost_here);
             }
         }
+        self.keep_turns(&stores);
         Ok(lost)
     }
 
+    /// Keeps where each Store's turn is, for the Stores there still are,
+    /// replacing what was kept whole.
+    fn keep_turns(&mut self, stores: &[fridrive_catalog::StoreRecord]) {
+        let ids: HashSet<String> = stores.iter().map(|s| s.store.to_string()).collect();
+        self.turns.retain(|id, _| ids.contains(id));
+        let Ok(json) = serde_json::to_vec(&self.turns) else {
+            return;
+        };
+        let partial = self.turns_path.with_extension("partial");
+        let written = std::fs::write(&partial, json)
+            .and_then(|()| std::fs::rename(&partial, &self.turns_path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+    }
+
+    /// Whether the Vault's own pack `n` is whole, so a Store's pack that
+    /// differs from it can be replaced by it: it still has the hash it was
+    /// first given out with. A pack first given out before the Vault kept
+    /// hashes is whole when every Version with a chunk in it reads back.
+    fn vault_whole(&mut self, n: u32, placements: &[Placement]) -> Result<(), String> {
+        let given = lock(&self.vault).given_hash(n).map_err(|e| e.to_string())?;
+        if given.is_none() {
+            for placement in placements {
+                let needs = self
+                    .pack_names(placement)
+                    .is_some_and(|names| names.iter().any(|&(m, _)| m == n));
+                if !needs {
+                    continue;
+                }
+                let versions =
+                    (self.catalog.read(Versions(placement.file))).map_err(|e| e.to_string())?;
+                let version = vault_version(&versions, placement.version)?;
+                let mut chunks = lock(&self.vault)
+                    .chunks(&version)
+                    .map_err(|e| e.to_string())?;
+                // The Vault is let go between chunks, so saves go on.
+                while (chunks.next(&lock(&self.vault)))
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {}
+            }
+        }
+        // Refused when it no longer has the hash it was first given out
+        // with; kept now when it had none.
+        lock(&self.vault).pack(n).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Which of `needed`, this Vault's packs held in the Store `id` that
-    /// its Copies need, are damaged there: each whose length differs from
-    /// the Vault's, and the next in turn when its bytes differ. Fails only
-    /// when the Store does.
+    /// its Copies need, differ there from what the Store was given: each
+    /// whose length differs from the Vault's, and the next in turn when its
+    /// hash differs. Fails only when the Store does.
     fn damaged(
         &mut self,
         id: StoreId,
@@ -673,48 +752,27 @@ impl Mover {
         let next = (needed.range::<String, _>((Bound::Excluded(&after), Bound::Unbounded)))
             .chain(needed.iter())
             .find(|(name, _)| !damaged.contains(name));
-        let Some((name, (n, copies))) = next else {
+        let Some((name, (n, _))) = next else {
             return Ok(damaged);
         };
         self.turns.insert(key, name.clone());
-        if let Ok(json) = serde_json::to_vec(&self.turns) {
-            let _ = std::fs::write(&self.turns_path, json);
-        }
         let pack_name = PackName::new(name.as_str()).map_err(|e| e.to_string())?;
         let Some(bytes) = store.get(&pack_name).map_err(|e| e.to_string())? else {
             // Gone meanwhile: the names check finds it.
             return Ok(damaged);
         };
-        let ours = match lock(&self.vault).pack(*n) {
-            Ok(pack) => pack.hash(),
-            Err(e) => {
-                eprintln!("fridrive-agent: cannot check pack {name}: {e}");
-                return Ok(damaged);
-            }
+        // The hash the Store was given, kept by the Vault; read from the
+        // Vault's pack only when it was first given out before hashes were.
+        let given = match lock(&self.vault).given_hash(*n) {
+            Ok(Some(given)) => Ok(given),
+            Ok(None) => lock(&self.vault).pack(*n).map(|pack| pack.hash()),
+            Err(e) => Err(e),
         };
-        if *blake3::hash(&bytes).as_bytes() == ours {
-            return Ok(damaged);
+        match given {
+            Ok(given) if *blake3::hash(&bytes).as_bytes() != given => damaged.push(name.clone()),
+            Ok(_) => {}
+            Err(e) => eprintln!("fridrive-agent: cannot check pack {name}: {e}"),
         }
-        // The Store's bytes differ from the Vault's: only replaced when the
-        // Vault's pack is whole, as the Versions needing it read back.
-        for copy in copies {
-            let whole = self
-                .catalog
-                .read(Versions(copy.file))
-                .map_err(|e| e.to_string())
-                .and_then(|versions| vault_version(&versions, copy.version))
-                .and_then(|version| {
-                    (lock(&self.vault).read(&version, std::io::sink())).map_err(|e| e.to_string())
-                });
-            if let Err(e) = whole {
-                eprintln!(
-                    "fridrive-agent: pack {name} differs in Store {id}, but this Device's \
-                     own copy of it is damaged, so the Store's is kept: {e}"
-                );
-                return Ok(damaged);
-            }
-        }
-        damaged.push(name.clone());
         Ok(damaged)
     }
 

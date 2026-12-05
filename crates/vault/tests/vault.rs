@@ -466,3 +466,28 @@ fn chunk_by_chunk_reads_the_same_contents_and_refuses_an_altered_version() {
     let truncated: Version = serde_json::from_value(json).unwrap();
     assert!(vault.chunks(&truncated).is_err());
 }
+
+#[test]
+fn a_pack_changed_since_it_was_first_given_out_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let version = vault.write(&key, &b"small".repeat(1000)[..]).unwrap();
+    vault.close().unwrap();
+    let n = vault.packs(&version).unwrap()[0];
+    assert_eq!(vault.given_hash(n).unwrap(), None, "not given out yet");
+
+    let pack = vault.pack(n).unwrap();
+    assert_eq!(vault.given_hash(n).unwrap(), Some(pack.hash()));
+
+    let path = dir.path().join("packs").join(format!("{n:08}.pack"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[10] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = vault.pack(n).unwrap_err().to_string();
+    assert!(
+        err.contains("changed since it was first given out"),
+        "{err}"
+    );
+    assert_eq!(vault.given_hash(n).unwrap(), Some(pack.hash()));
+}
