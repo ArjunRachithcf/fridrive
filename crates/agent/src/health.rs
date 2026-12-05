@@ -4,7 +4,8 @@
 //!
 //! Kept in `<home>/health.json`, so a Store unplugged or a Device away
 //! since before the Agent restarted still shows since when. A Store's
-//! failure is cleared by the next put or check that reaches it, a Device's
+//! failure is cleared by the next put or check that reaches it (a Catalog
+//! Copy's put clears only the failure it found itself), a Device's
 //! by the next sync this Device asks for and gets.
 //!
 //! The file is written, off the async threads, when a failure starts,
@@ -127,6 +128,16 @@ impl Health {
         self.change(|kept| kept.stores.remove(&store.to_string()).is_some())
     }
 
+    /// `store` was used, after it failed for `why`: that failure is
+    /// cleared, and any other kept. Returns whether one was cleared.
+    pub fn store_cleared(&self, store: StoreId, why: &str) -> bool {
+        self.change(|kept| {
+            let id = store.to_string();
+            let failing = kept.stores.get(&id).is_some_and(|o| o.why == why);
+            failing && kept.stores.remove(&id).is_some()
+        })
+    }
+
     /// `store` cannot be used. Returns whether that is news.
     pub fn store_failed(&self, store: StoreId, why: &str) -> bool {
         self.change(|kept| {
@@ -222,4 +233,29 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_failing_for_another_reason_is_not_cleared() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let health = Health::open(path.clone());
+        let store = StoreId::new();
+
+        // The Catalog's Copy found the disk gone; the Mover then found it
+        // too full for a pack. A Catalog Copy put since clears nothing.
+        assert!(health.store_failed(store, "not there"));
+        assert!(health.store_failed(store, "disk full"));
+        assert!(!health.store_cleared(store, "not there"));
+        assert_eq!(health.store(store).unwrap().why, "disk full");
+
+        // What failed for that reason is cleared, and the file says so.
+        assert!(health.store_cleared(store, "disk full"));
+        assert_eq!(health.store(store), None);
+        assert_eq!(Health::open(path).store(store), None);
+    }
 }

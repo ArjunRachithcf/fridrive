@@ -193,6 +193,14 @@ impl LocalDisk {
         &self.root
     }
 
+    /// Fails unless the Store is there to be used now: its folder holds
+    /// this Store's marker. Reads only the marker, so it is cheap enough to
+    /// ask often, such as to find an unplugged disk while nothing is
+    /// written to it.
+    pub fn reach(&self) -> Result<()> {
+        self.folder().map(|_| ())
+    }
+
     /// The Store id in the marker of the folder `root`, if it has one.
     pub fn id_in(root: &Path) -> Result<Option<String>> {
         LocalDisk::open(root.to_owned(), "").marker()

@@ -221,7 +221,10 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     let mount = tempfile::tempdir().unwrap();
     let root = mount.path().join("FriDrive");
     std::fs::create_dir(&root).unwrap();
-    LocalDisk::create(root.clone(), ID).unwrap();
+    LocalDisk::create(root.clone(), ID)
+        .unwrap()
+        .reach()
+        .unwrap();
     let vault = tempfile::tempdir().unwrap();
     let (small, _) = packs(vault.path());
     let name = PackName::of(&small).unwrap();
@@ -232,8 +235,11 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     let err = store.put(&small).unwrap_err().to_string();
     assert!(err.contains("is its disk connected"), "{err}");
     assert!(!root.exists(), "the folder is never created");
+    let err = store.reach().unwrap_err().to_string();
+    assert!(err.contains("is its disk connected"), "{err}");
     std::fs::create_dir(&root).unwrap();
     for failed in [
+        store.reach().err(),
         store.put(&small).err(),
         store.get(&name).err(),
         store.list().err(),

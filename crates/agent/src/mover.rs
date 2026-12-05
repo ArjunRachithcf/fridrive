@@ -19,6 +19,14 @@
 //! when it is back. Its Copies keep counting meanwhile, and what it missed
 //! is put in once it is back, without anyone asking. When the Device wakes
 //! from sleep (see `wake`), every Store is checked and tried again at once.
+//!
+//! A disk unplugged while nothing is written to it is found without
+//! waiting for the next put or check: every `REACH` the Mover reads each
+//! Store's marker (`LocalDisk::reach`), and nothing else. A Store found
+//! gone that way is left out and shown failing as if a put had failed;
+//! once its marker reads again it is checked at once, which clears it.
+//! The reads are made between rounds, and only one that changed something
+//! starts a round, so a quiet Library is not planned again for them.
 //! A Store that holds a different pack under a name a Version needs is left
 //! out for that Version alone, for `RETRY`, so it goes to the next Store.
 //!
@@ -111,6 +119,10 @@ const BATCH: Duration = Duration::from_secs(10);
 /// How often the Stores are checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
+/// How often each Store's marker is read, to find a disk unplugged while
+/// nothing is written to it: well within a minute.
+/// `FRIDRIVE_REACH_MS` overrides it.
+const REACH: Duration = Duration::from_secs(30);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 
@@ -142,6 +154,7 @@ pub fn start(
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
     let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
+    let reach_every = ms_from_env("FRIDRIVE_REACH_MS", REACH);
     let turns_path = home.join(TURNS);
     let fresh = {
         let catalog = catalog.clone();
@@ -155,7 +168,10 @@ pub fn start(
             pack_wait,
             check_every,
             retry,
+            reach_every,
             checked: None,
+            reached_at: None,
+            gone: HashSet::new(),
             names_of: HashMap::new(),
             lens: HashMap::new(),
             turns: read_turns(&turns_path),
@@ -204,27 +220,56 @@ pub fn start(
                     continue;
                 }
             };
-            let wait = async {
-                match again {
-                    Some(after) => tokio::time::sleep(after).await,
-                    None => std::future::pending().await,
-                }
-            };
-            let woken = async {
-                if woke.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
-            // The task holds the Catalog, so it lasts as long as the Agent.
-            tokio::select! {
-                _ = changes.next() => {}
-                _ = stop.changed() => return,
-                () = wait => {}
-                () = woken => {
-                    // Checked and tried again now: a disk may have been
-                    // plugged in, or a network come back, while asleep.
-                    mover.unreachable.clear();
-                    mover.checked = None;
+            let again = again.map(|after| tokio::time::Instant::now() + after);
+            // Waits for the next round. The Stores' markers are read
+            // meanwhile, and a round follows only when a read changed
+            // something, so a quiet Library is not planned again for them.
+            loop {
+                let wait = async {
+                    match again {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let woken = async {
+                    if woke.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let reach = tokio::time::sleep(due(mover.reached_at, mover.reach_every));
+                // The task holds the Catalog, so it lasts as long as the Agent.
+                tokio::select! {
+                    _ = changes.next() => break,
+                    _ = stop.changed() => return,
+                    () = wait => break,
+                    () = woken => {
+                        // Checked and tried again now: a disk may have been
+                        // plugged in, or a network come back, while asleep.
+                        mover.unreachable.clear();
+                        mover.checked = None;
+                        break;
+                    }
+                    () = reach => {
+                        let ran = tokio::task::spawn_blocking(move || {
+                            let changed = mover.reach();
+                            (mover, changed)
+                        })
+                        .await;
+                        match ran {
+                            Ok((back, changed)) => {
+                                mover = back;
+                                if changed {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
+                                mover = fresh();
+                                tokio::time::sleep(retry).await;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -264,8 +309,13 @@ struct Mover {
     pack_wait: Duration,
     check_every: Duration,
     retry: Duration,
+    reach_every: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
+    /// When the Stores' markers were last read; `None` until the first time.
+    reached_at: Option<Instant>,
+    /// Stores whose marker could not be read, until it reads again.
+    gone: HashSet<StoreId>,
     /// The numbers and names of the packs each Version needs, as the Vault
     /// found them for a check. They never change: a Version's chunks stay in the packs
     /// they were written to, and a Vault made again comes with a new Mover.
@@ -421,6 +471,7 @@ impl Mover {
     /// log say so if it had failed.
     fn reached(&mut self, store: StoreId) {
         self.unreachable.remove(&store);
+        self.gone.remove(&store);
         if self.health.store_reached(store) {
             eprintln!("fridrive-agent: Store {store} can be used again");
         }
@@ -517,9 +568,46 @@ impl Mover {
 
     /// How long until the Stores are due to be checked; zero when they are.
     fn check_due(&self) -> Duration {
-        self.checked.map_or(Duration::ZERO, |at| {
-            self.check_every.saturating_sub(at.elapsed())
-        })
+        due(self.checked, self.check_every)
+    }
+
+    /// Reads the marker of each Store this Device reaches: one that does
+    /// not read is failing; one that reads again after that is due to be
+    /// checked now. Returns whether the Mover has to plan again: a Store
+    /// is newly left out, or due to be checked.
+    fn reach(&mut self) -> bool {
+        self.reached_at = Some(Instant::now());
+        let stores = match self.catalog.read(Stores) {
+            Ok(stores) => stores,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot reach the Stores: {e}");
+                return false;
+            }
+        };
+        self.gone.retain(|id| stores.iter().any(|s| s.store == *id));
+        let mut changed = false;
+        for record in stores {
+            let StoreKind::LocalDisk { device, path } = record.kind else {
+                continue;
+            };
+            if device != self.device {
+                continue;
+            }
+            match local_disk(&self.library, record.store, path).reach() {
+                Ok(()) => {
+                    if self.gone.remove(&record.store) {
+                        self.checked = None;
+                        changed = true;
+                    }
+                }
+                Err(e) => {
+                    self.gone.insert(record.store);
+                    changed |= !self.unreachable.contains_key(&record.store);
+                    self.store_failed(record.store, &e.to_string());
+                }
+            }
+        }
+        changed
     }
 
     /// Records as lost every Copy in a Store this Device reaches that lacks
@@ -831,6 +919,12 @@ impl Mover {
             StoreKind::Vault { .. } => Err("a Vault is only filled by its own Device".into()),
         }
     }
+}
+
+/// How long until something done every `every`, last done `at`, is due
+/// again; zero when it is, or was never done.
+fn due(at: Option<Instant>, every: Duration) -> Duration {
+    at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()))
 }
 
 /// The local-disk Store `id` of `library`, in the folder `path`.
