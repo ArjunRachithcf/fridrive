@@ -25,6 +25,8 @@
 //! Store's marker (`LocalDisk::reach`), and nothing else. A Store found
 //! gone that way is left out and shown failing as if a put had failed;
 //! once its marker reads again it is checked at once, which clears it.
+//! The reads are made between rounds, and only one that changed something
+//! starts a round, so a quiet Library is not planned again for them.
 //! A Store that holds a different pack under a name a Version needs is left
 //! out for that Version alone, for `RETRY`, so it goes to the next Store.
 //!
@@ -218,27 +220,56 @@ pub fn start(
                     continue;
                 }
             };
-            let wait = async {
-                match again {
-                    Some(after) => tokio::time::sleep(after).await,
-                    None => std::future::pending().await,
-                }
-            };
-            let woken = async {
-                if woke.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
-            // The task holds the Catalog, so it lasts as long as the Agent.
-            tokio::select! {
-                _ = changes.next() => {}
-                _ = stop.changed() => return,
-                () = wait => {}
-                () = woken => {
-                    // Checked and tried again now: a disk may have been
-                    // plugged in, or a network come back, while asleep.
-                    mover.unreachable.clear();
-                    mover.checked = None;
+            let again = again.map(|after| tokio::time::Instant::now() + after);
+            // Waits for the next round. The Stores' markers are read
+            // meanwhile, and a round follows only when a read changed
+            // something, so a quiet Library is not planned again for them.
+            loop {
+                let wait = async {
+                    match again {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let woken = async {
+                    if woke.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let reach = tokio::time::sleep(due(mover.reached_at, mover.reach_every));
+                // The task holds the Catalog, so it lasts as long as the Agent.
+                tokio::select! {
+                    _ = changes.next() => break,
+                    _ = stop.changed() => return,
+                    () = wait => break,
+                    () = woken => {
+                        // Checked and tried again now: a disk may have been
+                        // plugged in, or a network come back, while asleep.
+                        mover.unreachable.clear();
+                        mover.checked = None;
+                        break;
+                    }
+                    () = reach => {
+                        let ran = tokio::task::spawn_blocking(move || {
+                            let changed = mover.reach();
+                            (mover, changed)
+                        })
+                        .await;
+                        match ran {
+                            Ok((back, changed)) => {
+                                mover = back;
+                                if changed {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("fridrive-agent: the Mover failed, restarting it: {e}");
+                                mover = fresh();
+                                tokio::time::sleep(retry).await;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -340,9 +371,6 @@ impl Mover {
     /// Checks the Stores when due, then plans and carries out one batch of
     /// moves. Returns when to plan again, if before the next change.
     fn round(&mut self) -> Option<Duration> {
-        if due(self.reached_at, self.reach_every).is_zero() {
-            self.reach();
-        }
         if self.check_due().is_zero() {
             self.check();
         }
@@ -354,16 +382,10 @@ impl Mover {
                 Some(self.retry)
             }
         };
-        let reach_due = due(self.reached_at, self.reach_every);
-        [
-            again,
-            self.back_in_reach(),
-            Some(self.check_due()),
-            Some(reach_due),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        [again, self.back_in_reach(), Some(self.check_due())]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Carries out `moves`, for at most about `BATCH`, and records each
@@ -550,16 +572,20 @@ impl Mover {
     }
 
     /// Reads the marker of each Store this Device reaches: one that does
-    /// not read is failing; one that reads again after that is checked now.
-    fn reach(&mut self) {
+    /// not read is failing; one that reads again after that is due to be
+    /// checked now. Returns whether the Mover has to plan again: a Store
+    /// is newly left out, or due to be checked.
+    fn reach(&mut self) -> bool {
         self.reached_at = Some(Instant::now());
         let stores = match self.catalog.read(Stores) {
             Ok(stores) => stores,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot reach the Stores: {e}");
-                return;
+                return false;
             }
         };
+        self.gone.retain(|id| stores.iter().any(|s| s.store == *id));
+        let mut changed = false;
         for record in stores {
             let StoreKind::LocalDisk { device, path } = record.kind else {
                 continue;
@@ -571,14 +597,17 @@ impl Mover {
                 Ok(()) => {
                     if self.gone.remove(&record.store) {
                         self.checked = None;
+                        changed = true;
                     }
                 }
                 Err(e) => {
                     self.gone.insert(record.store);
+                    changed |= !self.unreachable.contains_key(&record.store);
                     self.store_failed(record.store, &e.to_string());
                 }
             }
         }
+        changed
     }
 
     /// Records as lost every Copy in a Store this Device reaches that lacks

@@ -9,9 +9,13 @@
 //! the Unix epoch after a change, as the Mover closes packs: one Copy then
 //! covers many saves, and when it is put says nothing about when a File
 //! was saved. A Store that cannot be reached, such as a disk not
-//! connected, is tried again after `RETRY`, and is shown failing in
-//! `fri status` (see `health`) at once, as when a put of a Version's pack
-//! fails; a Copy put there clears it, as any put that reaches it does.
+//! connected, is tried again after `RETRY`. When a put fails and the
+//! Store's marker does not read either, the Store is shown failing in
+//! `fri status` (see `health`) at once, with what the Mover would say of
+//! it; the next Copy put there clears that failure, and only that one, so
+//! the Keeper never clears what the Mover found, such as a disk too full
+//! for a pack. A put that fails while the Store is there, such as one for
+//! a Catalog too large, is only logged.
 //!
 //! The Copy is made and put whole each time: the whole change log and the
 //! whole map are read (each lock taken only for its read, never during the
@@ -63,6 +67,7 @@ pub fn start(
         health,
         written: HashMap::new(),
         failed: HashMap::new(),
+        unreached: HashMap::new(),
     };
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
@@ -124,6 +129,9 @@ struct Keeper {
     written: HashMap<StoreId, blake3::Hash>,
     /// Why each Store failed last, so each failure is logged once.
     failed: HashMap<StoreId, String>,
+    /// The Stores this Keeper showed failing, and why, so it clears only
+    /// those failures.
+    unreached: HashMap<StoreId, String>,
 }
 
 impl Keeper {
@@ -164,16 +172,18 @@ impl Keeper {
                 Ok(()) => {
                     self.written.insert(record.store, hash);
                     self.failed.remove(&record.store);
-                    if self.health.store_reached(record.store) {
+                    let cleared = (self.unreached.remove(&record.store))
+                        .is_some_and(|why| self.health.store_cleared(record.store, &why));
+                    if cleared {
                         eprintln!("fridrive-agent: Store {} can be used again", record.store);
                     }
                 }
                 Err(e) => {
                     let why = e.to_string();
-                    // A different pack under a Copy's name leaves the
-                    // Store usable, as it does for a Version's pack.
-                    if let fridrive_store::Error::Failed(_) = e {
-                        self.health.store_failed(record.store, &why);
+                    if let Err(gone) = store.reach() {
+                        let gone = gone.to_string();
+                        self.health.store_failed(record.store, &gone);
+                        self.unreached.insert(record.store, gone);
                     }
                     if self.failed.get(&record.store) != Some(&why) {
                         eprintln!(

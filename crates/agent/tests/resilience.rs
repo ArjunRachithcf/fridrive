@@ -469,7 +469,8 @@ async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
     std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
     shown_unplugged(&agent, &d).await;
 
-    // Plugged in again: the next Copy put there clears it.
+    // Plugged in again: the next Copy put there clears it, as nothing else
+    // reaches the disk during the test.
     plug(&d, &away);
     wait_until("the disk is no longer failing", async || {
         store_in(&agent.status().await, &d.disk).failing.is_none()
@@ -480,11 +481,12 @@ async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
 #[tokio::test]
 async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
     let d = dirs();
-    // No check, and no put tried again, during the test; only the
-    // markers are read.
+    // No timed check, no put tried again and no Catalog Copy put during
+    // the test; only the markers are read.
     let env = [
         ("FRIDRIVE_CHECK_MS", AN_HOUR),
         ("FRIDRIVE_RETRY_MS", AN_HOUR),
+        ("FRIDRIVE_CATALOG_WAIT_MS", AN_HOUR),
         ("FRIDRIVE_REACH_MS", "100"),
     ];
     let agent = start_with(&d.home, 60_000, &env).await;
@@ -497,10 +499,52 @@ async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
     let away = unplug(&d);
     shown_unplugged(&agent, &d).await;
 
-    // Plugged in again, nobody says so: it is checked, which clears it.
+    // Plugged in again, nobody says so: its marker reads again, so it is
+    // checked at once, which alone clears it here.
     plug(&d, &away);
     wait_until("the disk is no longer failing", async || {
         store_in(&agent.status().await, &d.disk).failing.is_none()
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dirs();
+    let env = [
+        ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", "100"),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    client
+        .set_rule(fridrive_protocol::Rule { min_copies: 1 })
+        .await
+        .unwrap();
+    // The disk is there, its marker reads, but it takes nothing: as with
+    // a Catalog too large for a Store, the Store is not what failed.
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&d.disk, read_only).unwrap();
+    if std::fs::write(d.disk.join("probe"), b"").is_ok() {
+        eprintln!("skipped: this user can write to a read-only folder");
+        return;
+    }
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let catalog_copies = std::fs::read_dir(&d.disk)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("catalog-")
+        })
+        .count();
+    assert_eq!(catalog_copies, 0, "the Catalog's Copy was refused");
+    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
+    let writable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&d.disk, writable).unwrap();
 }
