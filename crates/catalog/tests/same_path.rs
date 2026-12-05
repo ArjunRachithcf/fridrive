@@ -407,6 +407,21 @@ async fn a_file_added_unaware_at_a_path_with_a_question_moves_both_aside() {
         let queue = catalog.read(ReviewQueue).unwrap();
         assert_eq!((queue.len(), queue[0].file, queue[0].beside), (1, g, f));
     }
+    // No longer sharing a path, G keeps its name when they are answered
+    // different.
+    let aside = a.catalog.read(Get(g)).unwrap().unwrap().path;
+    a.catalog
+        .record(
+            Origin::User,
+            vec![Fact::Answered {
+                file: g,
+                answer: Answer::DifferentFiles,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.catalog.read(Get(g)).unwrap().unwrap().path, aside);
+    assert_eq!(a.catalog.read(ReviewQueue).unwrap(), vec![]);
 }
 
 #[tokio::test]

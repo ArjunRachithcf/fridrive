@@ -344,15 +344,7 @@ impl Folders {
         )
         .map_err(fail)?;
         index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
-        let seen: Option<Vec<u8>> = index
-            .query_row(
-                "SELECT file FROM seen WHERE path = ?1",
-                [path.as_os_str().as_bytes()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(fail)?;
-        Ok(seen.map(|file| FileId(file.try_into().unwrap_or([0; 16]))))
+        seen_at(&index, path)
     }
 
     /// Stops the thread, once it is done with what it is doing.
@@ -1328,27 +1320,13 @@ impl Source {
     /// The File at `path` on this Device: the one it last saw there, or
     /// else the one the Catalog has there.
     fn file_at(&self, path: &Path) -> Result<Option<FileId>, String> {
-        match self.seen_at(path)? {
+        match seen_at(&self.index, path)? {
             Some(file) => Ok(Some(file)),
             None => self
                 .catalog
                 .read(FileAt(path.to_owned()))
                 .map_err(|e| e.to_string()),
         }
-    }
-
-    /// The File this Device last saw at `path`, if any.
-    fn seen_at(&self, path: &Path) -> Result<Option<FileId>, String> {
-        let seen: Option<Vec<u8>> = self
-            .index
-            .query_row(
-                "SELECT file FROM seen WHERE path = ?1",
-                [path.as_os_str().as_bytes()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        Ok(seen.map(|file| FileId(file.try_into().unwrap_or([0; 16]))))
     }
 
     /// The File last seen elsewhere with this inode, whose old path is gone.
@@ -1597,6 +1575,31 @@ impl Source {
         let file = self.file_at(&path)?.ok_or_else(|| {
             RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
         })?;
+        // `fri versions` and `fri get` name Files as the Library lists
+        // them; restore only where that is the File on this disk, so the
+        // history the user picked a time from is the one restored.
+        let listed = crate::get::at(&self.catalog, &path, Some(file))?;
+        let path_of = |file| -> Result<Option<PathBuf>, RestoreError> {
+            Ok(self
+                .catalog
+                .read(Get(file))
+                .map_err(catalog)?
+                .and_then(|r| r.path))
+        };
+        let named = path_of(file)?;
+        if listed.is_some_and(|listed| listed != file)
+            && named != listed.map(path_of).transpose()?.flatten()
+        {
+            let named = match &named {
+                Some(named) => format!("FriDrive lists it as {}", named.display()),
+                None => "FriDrive lists it at no path".into(),
+            };
+            return Err(RestoreError::NotFound(format!(
+                "{} on this Device is not the File FriDrive lists at that path ({named}, \
+                 as `fri review` answered); rename it to that name here to restore it",
+                path.display()
+            )));
+        }
         let disk_missing = self
             .seen(file)?
             .and_then(|seen| seen.volume)
@@ -1796,6 +1799,19 @@ impl Source {
 /// exFAT on macOS) an empty file claims `to` (created only if nothing is
 /// there) and `from` is renamed over it, if the claim is still the one
 /// made: the contents appear whole, never half-copied.
+/// The File this Device last saw at `path`, if any, from `folders.sqlite`.
+fn seen_at(index: &Connection, path: &Path) -> Result<Option<FileId>, String> {
+    let seen: Option<[u8; 16]> = index
+        .query_row(
+            "SELECT file FROM seen WHERE path = ?1",
+            [path.as_os_str().as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("cannot read folders.sqlite: {e}"))?;
+    Ok(seen.map(FileId))
+}
+
 pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     let unsupported = |e: &std::io::Error, also: &[i32]| {
         e.kind() == std::io::ErrorKind::Unsupported

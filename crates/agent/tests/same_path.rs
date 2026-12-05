@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, RpcError, SamePathAnswer, Status, socket_path,
+    Client, ClientError, FileEntry, Restored, RpcError, SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -126,6 +126,23 @@ async fn versions_of(agent: &RunningAgent, path: &Path) -> Vec<u64> {
     versions.versions.iter().map(|v| v.size).collect()
 }
 
+/// What `fri get <path>` writes on `agent`.
+async fn got(agent: &RunningAgent, path: &Path) -> Vec<u8> {
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("got");
+    agent.client().await.get(path, &to).await.unwrap();
+    std::fs::read(to).unwrap()
+}
+
+/// `fri restore <path>` to now, which brings back the newest Version.
+async fn restore(agent: &RunningAgent, path: &Path) -> Result<Restored, ClientError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    agent.client().await.restore(path, now).await
+}
+
 fn notes(dirs: &Dirs) -> PathBuf {
     dirs.watched.join("notes.txt")
 }
@@ -187,8 +204,10 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
         .collect();
     sizes.sort();
     assert_eq!(sizes, vec![(notes(&dirs), 9), (notes(&dirs), 21)]);
-    // B's path commands reach the file on its disk.
+    // While it waits, B's path commands reach the file on its disk.
     assert_eq!(versions_of(&b, &notes(&dirs)).await, vec![21]);
+    assert_eq!(got(&b, &notes(&dirs)).await, b"B's own notes, longer");
+    assert!(restore(&b, &notes(&dirs)).await.unwrap().already_newest);
 
     // C hears of it and answers: two Files.
     wait_until("C sees the question", async || {
@@ -221,6 +240,17 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
         assert_eq!(versions_of(agent, &notes(&dirs)).await, vec![9]);
         assert_eq!(versions_of(agent, &renamed).await, vec![21]);
     }
+    assert_eq!(got(&b, &renamed).await, b"B's own notes, longer");
+    // B's file at that path is no longer the File listed there, whose
+    // history `fri versions` shows: restoring it is refused, never done
+    // from another history than the one shown.
+    match restore(&b, &notes(&dirs)).await {
+        Err(ClientError::Rpc(RpcError { code, message })) => {
+            assert_eq!(code, RpcError::NOT_FOUND);
+            assert!(message.contains("rename it"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
     // Answered once is answered.
     let again = c.client().await.answer(id, SamePathAnswer::SameFile).await;
     match again {
@@ -238,6 +268,14 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
     let size_of = |path: &Path| files.iter().find(|f| f.path == path).unwrap().size;
     assert_eq!(size_of(&renamed), 17);
     assert_eq!(size_of(&notes(&dirs)), 9);
+
+    // Renamed on B's disk as the Library names it, it is restored there.
+    std::fs::rename(notes(&dirs), &renamed).unwrap();
+    wait_until("B restores it under its new name", async || {
+        restore(&b, &renamed).await.is_ok()
+    })
+    .await;
+    assert_eq!(b.status().await.versions, 3);
 }
 
 #[tokio::test]
@@ -267,6 +305,7 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
     let history = b.client().await.versions(&notes(&dirs)).await.unwrap();
     let sizes: Vec<u64> = history.versions.iter().map(|v| v.size).collect();
     assert_eq!(sizes, vec![9, 20]);
+    assert!(restore(&b, &notes(&dirs)).await.unwrap().already_newest);
 
     // B's next save is a Version of the one File.
     std::fs::write(notes(&dirs), b"B, later").unwrap();

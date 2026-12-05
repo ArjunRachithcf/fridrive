@@ -332,11 +332,14 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if place(db, *file)?.is_some() {
                 return Ok(false);
             }
+            // Asked only beside a File known before this one, so no File
+            // is ever asked about beside itself (`joined` follows these).
+            let ask = file != beside && place(db, *beside)?.is_some();
             db.execute(
                 "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
                 params![file.0.as_slice(), bytes(path), at],
             )?;
-            if place(db, *beside)?.is_some() {
+            if ask {
                 db.execute(
                     "INSERT INTO asked (file, beside, device, asked_ms) VALUES (?1, ?2, ?3, ?4)",
                     params![file.0.as_slice(), beside.0.as_slice(), by.0.as_slice(), at],
@@ -365,8 +368,13 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             )?;
             match answer {
                 Answer::SameFile => join(db, *file, joined(db, FileId(beside))?)?,
+                // Renamed only while it still shares its path with the
+                // File there first, which may have moved since.
                 Answer::DifferentFiles => {
-                    if let Some(Some(at)) = place(db, *file)? {
+                    let first = joined(db, FileId(beside))?;
+                    if let Some(Some(at)) = place(db, *file)?
+                        && holders(db, &at)?.contains(&first)
+                    {
                         let short = &DeviceId(device).to_string()[..8];
                         db.execute(
                             "UPDATE files SET path = ?2 WHERE id = ?1",

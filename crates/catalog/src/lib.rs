@@ -775,11 +775,17 @@ fn holders(db: &Connection, path: &[u8]) -> Result<Vec<FileId>> {
 /// The File `file` is: the one it joined, if it did (`Answer::SameFile`).
 fn joined(db: &Connection, mut file: FileId) -> Result<FileId> {
     let mut stmt = db.prepare_cached("SELECT beside FROM asked WHERE file = ?1 AND answer = 0")?;
-    // A File joins only one recorded before it, so this ends.
+    // A File joins only one known before it (`FileAddedBeside`), so this
+    // ends; the set stops it on a cycle all the same, as a merged op is
+    // never checked.
+    let mut seen = std::collections::HashSet::from([file]);
     while let Some(into) = stmt
         .query_row([file.0.as_slice()], |r| r.get(0).map(FileId))
         .optional()?
     {
+        if !seen.insert(into) {
+            break;
+        }
         file = into;
     }
     Ok(file)
@@ -1321,5 +1327,79 @@ impl Catalog {
         self.db
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Changes `record` would refuse, signed by an approved Device as a
+    //! crafted Agent could: merged changes are never checked, so applying
+    //! them must still end.
+
+    use super::*;
+
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    const LIBRARY: LibraryId = LibraryId([3; 16]);
+
+    fn open(n: u8) -> Catalog {
+        let key = DeviceKey::from_bytes(&[n; 32]);
+        Catalog::open(Db::Memory, LIBRARY, key, Arc::new(Fixed)).unwrap()
+    }
+
+    /// Logs `facts` in `catalog` as its own, unchecked and unapplied.
+    fn craft(catalog: &Catalog, facts: Vec<Fact>) {
+        let db = catalog.lock();
+        let mut log = log::Writer::new(&db, catalog.library, &catalog.key).unwrap();
+        for fact in facts {
+            log.append(&db, &log::Body::Fact(fact), 1_000, 1_000)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_asked_about_beside_itself_never_hangs_a_catalog() {
+        let (a, b) = (open(1), open(2));
+        let approve = |c: &Catalog| Fact::DeviceApproved {
+            device: c.key.device(),
+        };
+        a.record(Origin::User, vec![approve(&a), approve(&b)])
+            .await
+            .unwrap();
+        b.record(Origin::User, vec![approve(&a)]).await.unwrap();
+        let x = FileId::new();
+        craft(
+            &b,
+            vec![
+                Fact::FileAddedBeside {
+                    file: x,
+                    path: "/home/u/notes.txt".into(),
+                    beside: x,
+                },
+                Fact::Answered {
+                    file: x,
+                    answer: Answer::SameFile,
+                },
+                Fact::VersionAdded {
+                    file: x,
+                    version: VersionId::new(),
+                    path: "/home/u/notes.txt".into(),
+                    content: b"x".to_vec(),
+                    size: 1,
+                    modified_ms: 1,
+                },
+            ],
+        );
+        let batch = b.ops_after(&a.frontier().unwrap()).unwrap();
+        a.merge(batch).await.unwrap();
+        assert_eq!(a.read(ReviewQueue).unwrap(), vec![]);
+        assert_eq!(a.read(Versions(x)).unwrap().len(), 1);
+        assert!(a.read(Get(x)).unwrap().unwrap().path.is_some());
     }
 }
