@@ -20,6 +20,15 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// Asserts `store` is there and takes writes. Its disk is the temporary
+/// folder's, which may be too full for a pack wherever the tests run.
+fn takes_writes(store: &LocalDisk) {
+    if let Err(e) = store.usable() {
+        let e = e.to_string();
+        assert!(e.contains("is full"), "{e}");
+    }
+}
+
 /// Writes `content` as a new File's Version and gives out its first pack,
 /// closed.
 fn pack_of(vault: &mut Vault, content: &[u8]) -> Pack {
@@ -223,7 +232,7 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     std::fs::create_dir(&root).unwrap();
     let created = LocalDisk::create(root.clone(), ID).unwrap();
     created.reach().unwrap();
-    created.usable().unwrap();
+    takes_writes(&created);
     let vault = tempfile::tempdir().unwrap();
     let (small, _) = packs(vault.path());
     let name = PackName::of(&small).unwrap();
@@ -258,7 +267,7 @@ fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
     use std::os::unix::fs::PermissionsExt;
     let disk = tempfile::tempdir().unwrap();
     let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
-    store.usable().unwrap();
+    takes_writes(&store);
 
     // As a disk remounted read-only: the marker reads, nothing is written.
     let read_only = std::fs::Permissions::from_mode(0o555);
@@ -275,7 +284,7 @@ fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
 
     // Writes work again: it is usable again.
     std::fs::set_permissions(disk.path(), writable).unwrap();
-    store.usable().unwrap();
+    takes_writes(&store);
 }
 
 #[test]

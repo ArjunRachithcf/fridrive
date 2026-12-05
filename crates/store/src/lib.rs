@@ -207,6 +207,14 @@ impl LocalDisk {
     /// nothing, so it is cheap enough to ask often, such as to find an
     /// unplugged or full disk while nothing is written to it, and leaves a
     /// disk that sleeps asleep.
+    ///
+    /// A disk with less room than `PACK_LIMIT` is full, though a small
+    /// pack would still fit: a Store is for packs, and a disk that close to
+    /// full takes the next large one only after something else is removed,
+    /// so it is better left out and said, once, than tried and failed at
+    /// every put. What the system does not say of a folder is not seen: a
+    /// user's quota, a disk out of inodes, or a network share's own limits
+    /// pass here and are found when a put fails, as before.
     pub fn usable(&self) -> Result<()> {
         let folder = self.folder()?;
         rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).map_err(|e| {

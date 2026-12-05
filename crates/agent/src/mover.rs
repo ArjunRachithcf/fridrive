@@ -24,11 +24,14 @@
 //! cable fault) while nothing is written to it is found without waiting
 //! for the next put or check: every `REACH` the Mover asks each Store
 //! whether it could take a pack (`LocalDisk::usable`), which reads its
-//! marker and what the system knows of its disk, and writes nothing. A
-//! Store found unusable that way is left out and shown failing as if a put
-//! had failed, and only that question clears it, so a check that still
-//! reads a disk that takes no writes never shows it fine for a while; once
-//! it is usable again it is checked at once, which clears it.
+//! marker and what the system knows of its disk, and writes nothing. It is
+//! asked too before the first check after the Mover starts, and when a
+//! put to a Store that is there fails. A Store found unusable is left out
+//! until it is usable, and shown failing as if a put had failed, saying
+//! the same whatever found it; only that question clears it, so a check
+//! that still reads a disk that takes no writes, as after a restart, never
+//! shows it fine for a while. Once it is usable again it is checked at
+//! once, which clears it.
 //! The reads are made between rounds, and only one that changed something
 //! starts a round, so a quiet Library is not planned again for them.
 //! A Store that holds a different pack under a name a Version needs is left
@@ -227,8 +230,9 @@ pub fn start(
             };
             let again = again.map(|after| tokio::time::Instant::now() + after);
             // Waits for the next round. The Stores are asked whether they
-            // are usable meanwhile, and a round follows only when a read changed
-            // something, so a quiet Library is not planned again for them.
+            // are usable meanwhile, and a round follows only when an answer
+            // changed something, so a quiet Library is not planned again
+            // for them.
             loop {
                 let wait = async {
                     match again {
@@ -378,6 +382,12 @@ impl Mover {
     /// Checks the Stores when due, then plans and carries out one batch of
     /// moves. Returns when to plan again, if before the next change.
     fn round(&mut self) -> Option<Duration> {
+        // Asked before the first check, so a Store `fri status` still shows
+        // failing from before a restart is not shown fine by the check
+        // that reads it.
+        if self.reached_at.is_none() {
+            self.reach();
+        }
         if self.check_due().is_zero() {
             self.check();
         }
@@ -454,13 +464,18 @@ impl Mover {
     }
 
     /// The Stores left out of the plan for now, and those left out for
-    /// one Version.
+    /// one Version. A Store found unusable stays out until it is usable,
+    /// however long that takes and whatever wakes the Mover.
     fn left_out(&mut self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         let retry = self.retry;
         self.unreachable.retain(|_, at| at.elapsed() < retry);
         self.refused.retain(|_, at| at.elapsed() < retry);
         (
-            self.unreachable.keys().copied().collect(),
+            (self.unreachable.keys().chain(&self.unusable))
+                .copied()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect(),
             self.refused.keys().copied().collect(),
         )
     }
@@ -489,8 +504,26 @@ impl Mover {
     }
 
     /// `store` failed: it is left out for a while, and `fri status` and,
-    /// once, the log say why.
+    /// once, the log say why. A Store that is there but could not take a
+    /// pack is found unusable at once, and said so as the Stores are asked
+    /// every `REACH` would say it, so what `fri status` says of it does not
+    /// change when they are next asked.
     fn store_failed(&mut self, store: StoreId, why: &str) {
+        let disk = self.store(store).ok();
+        let unusable = disk
+            .filter(|d| d.reach().is_ok())
+            .and_then(|d| d.usable().err());
+        match unusable {
+            Some(e) => {
+                self.unusable.insert(store);
+                self.fails(store, &e.to_string());
+            }
+            None => self.fails(store, why),
+        }
+    }
+
+    /// `store` is shown failing for `why`, and left out for a while.
+    fn fails(&mut self, store: StoreId, why: &str) {
         self.unreachable.insert(store, Instant::now());
         if self.health.store_failed(store, why) {
             eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
@@ -615,7 +648,7 @@ impl Mover {
                 Err(e) => {
                     self.unusable.insert(record.store);
                     changed |= !self.unreachable.contains_key(&record.store);
-                    self.store_failed(record.store, &e.to_string());
+                    self.fails(record.store, &e.to_string());
                 }
             }
         }
