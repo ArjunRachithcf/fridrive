@@ -252,6 +252,15 @@ pub enum Fact {
         version: VersionId,
         store: StoreId,
     },
+    /// The user chose `by` as the Device that took over from `old`, when
+    /// more than one claims to (`Successions`): only `by` counts from now
+    /// on, wherever this is taken in. The latest choice, by a Device that
+    /// is neither claimed nor claiming, wins. `by` not claiming `old` is an
+    /// error.
+    TakeoverSettled {
+        old: DeviceId,
+        by: DeviceId,
+    },
     /// A Store no longer holds a Copy of a Version, such as when a pack it
     /// needs is gone from the Store. The loss is kept, not forgotten, so a
     /// Copy recorded as held before it does not come back when Devices
@@ -316,10 +325,9 @@ impl sealed::Run for Summary {
 pub struct Devices;
 
 /// Which rows of `devices` `Devices` and `Summary` count: not a Device
-/// someone took over from, nor one of two claiming the same one.
-const CURRENT: &str = "id NOT IN (SELECT old FROM successors)
-     AND id NOT IN (SELECT new FROM successors WHERE old IN
-         (SELECT old FROM successors GROUP BY old HAVING count(*) > 1))";
+/// someone claims to take over from. A claimant that does not count is
+/// never approved (`apply::replay`).
+const CURRENT: &str = "id NOT IN (SELECT old FROM successors)";
 
 /// Every Device another claimed to take over from, because its Catalog was
 /// rolled back, in the order the first claim was taken in here.
@@ -329,9 +337,14 @@ pub struct Successions;
 pub struct Succession {
     /// The Device taken over from; its key is retired.
     pub old: DeviceId,
-    /// The Devices that claim to take over from it: one, or more when the
-    /// claims contest each other, and none of them is approved.
+    /// The Devices that claim to take over from it: one, or more when its
+    /// key was copied or stolen.
     pub by: Vec<DeviceId>,
+    /// The one that counts: the only one, or the one the user chose
+    /// (`Fact::TakeoverSettled`). `None` while the user has not chosen
+    /// between several: then none is approved, and nothing the claimed
+    /// Device or a claimant signed counts.
+    pub chosen: Option<DeviceId>,
 }
 
 impl Query for Successions {}
@@ -340,13 +353,30 @@ impl sealed::Run for Successions {
     type Output = Vec<Succession>;
     fn run(&self, db: &Connection) -> Result<Vec<Succession>> {
         let mut out: Vec<Succession> = Vec::new();
-        for claim in log::claims(db)? {
-            match out.iter_mut().find(|s| s.old == claim.old) {
-                Some(s) => s.by.push(claim.new),
-                None => out.push(Succession {
-                    old: claim.old,
-                    by: vec![claim.new],
-                }),
+        let mut stmt = db.prepare("SELECT old, new, won FROM successors ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                DeviceId(r.get(0)?),
+                DeviceId(r.get(1)?),
+                r.get::<_, bool>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (old, new, won) = row?;
+            let at = match out.iter().position(|s| s.old == old) {
+                Some(at) => at,
+                None => {
+                    out.push(Succession {
+                        old,
+                        by: Vec::new(),
+                        chosen: None,
+                    });
+                    out.len() - 1
+                }
+            };
+            out[at].by.push(new);
+            if won {
+                out[at].chosen = Some(new);
             }
         }
         Ok(out)
@@ -827,6 +857,7 @@ impl Catalog {
                  new BLOB NOT NULL,
                  upto INTEGER NOT NULL,
                  last BLOB NOT NULL,
+                 won INTEGER NOT NULL DEFAULT 0, -- the claim that counts
                  PRIMARY KEY (old, new)
              );",
         )?;
@@ -926,6 +957,12 @@ impl Catalog {
                 changed = true;
             }
         }
+        if facts
+            .iter()
+            .any(|f| matches!(f, Fact::TakeoverSettled { .. }))
+        {
+            apply::replay(&tx, self.key.device())?;
+        }
         tx.commit()?;
         drop(db);
         if changed {
@@ -984,10 +1021,10 @@ impl Catalog {
         let mut taken = taken.into_iter();
         fresh.retain(|_| taken.next().unwrap_or(false));
         held_back.extend(refused);
-        if log::keep(&tx, &fresh)? {
+        if log::keep(&tx, &fresh)? && apply::plain(&tx, &fresh)? {
             apply::apply_all(&tx, &fresh)?;
         } else {
-            apply::replay(&tx)?;
+            apply::replay(&tx, self.key.device())?;
         }
         tx.commit()?;
         drop(db);
@@ -1066,7 +1103,7 @@ impl Catalog {
             let tx = conn.transaction()?;
             let now = self.clock.now_ms();
             log::succeed(&old, &tx, self.library, &self.key, &next.key, now)?;
-            apply::replay(&tx)?;
+            apply::replay(&tx, next.key.device())?;
             tx.commit()?;
         }
         Ok(next)
@@ -1095,6 +1132,12 @@ impl Catalog {
         }
         self.merge(batch).await?;
         Ok(self.read(Devices)?.contains(&from))
+    }
+
+    /// The claims to take over from `device` this Catalog holds, for a
+    /// Device whose key they retired and that does not know it yet.
+    pub fn claims_on(&self, device: DeviceId) -> Result<OpBatch> {
+        Ok(OpBatch(log::claims_on(&self.lock(), self.library, device)?))
     }
 
     /// When this Device took over from another (`succeed`), its first

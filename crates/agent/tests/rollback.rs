@@ -154,6 +154,7 @@ async fn a_device_restored_from_a_backup_takes_a_new_key_when_another_device_sho
     drop(b_agent);
     let backup = back_up(&b.home);
     let old = device_of(&b.home);
+    let old_key = std::fs::read(b.home.join("keys/device.key")).unwrap();
 
     // B saves a File, and A takes it in; then B's Catalog is restored.
     let b_agent = start(&b.home).await;
@@ -172,7 +173,7 @@ async fn a_device_restored_from_a_backup_takes_a_new_key_when_another_device_sho
     // on its own: each ends up with every File.
     let after = b.watched.join("after.txt");
     std::fs::write(&after, b"made after").unwrap();
-    let _b_agent = start(&b.home).await;
+    let b_agent = start(&b.home).await;
     wait_until("each Device lists every File", async || {
         let (on_a, on_b) = (listed(&a.home).await, listed(&b.home).await);
         [&before, &after]
@@ -200,7 +201,8 @@ async fn a_device_restored_from_a_backup_takes_a_new_key_when_another_device_sho
         status.takeovers,
         [Takeover {
             old: old.clone(),
-            by: vec![new.clone()]
+            by: vec![new.clone()],
+            chosen: Some(new.clone()),
         }],
         "A tells the user"
     );
@@ -211,6 +213,13 @@ async fn a_device_restored_from_a_backup_takes_a_new_key_when_another_device_sho
         .filter(|s| s.kind == StoreEntry::Vault && s.device.is_none())
         .count();
     assert_eq!(own_vaults, 1, "B still has its Vault: {status:?}");
+
+    // The same backup restored again, old key and all: A tells B its key
+    // was retired, and B stops rather than record what never syncs.
+    drop(b_agent);
+    restore(&b.home, &backup);
+    std::fs::write(b.home.join("keys/device.key"), &old_key).unwrap();
+    stops_asking_to_join_again(&b.home).await;
 }
 
 #[tokio::test]
@@ -324,11 +333,25 @@ async fn a_backup_restored_again_with_its_old_key_stops_rather_than_take_over_tw
     let _ = agent.child.wait();
 
     // Restored again, old key and all.
+    drop(agent);
     restore(&d.home, &backup);
     std::fs::write(d.home.join("keys/device.key"), &old_key).unwrap();
-    agent = RunningAgent {
+    stops_asking_to_join_again(&d.home).await;
+    // Nothing was deleted or replaced.
+    assert_eq!(
+        std::fs::read(d.home.join("keys/device.key")).unwrap(),
+        old_key
+    );
+    assert!(d.home.join("library.sqlite").exists());
+    assert_retired(&d.home, &old);
+}
+
+/// Starts the Agent for `home` and waits until it stops, failing, having
+/// said the Device must join the Library again.
+async fn stops_asking_to_join_again(home: &Path) {
+    let mut agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
-            .env("FRIDRIVE_HOME", &d.home)
+            .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
@@ -348,11 +371,4 @@ async fn a_backup_restored_again_with_its_old_key_stops_rather_than_take_over_tw
     let mut said = String::new();
     std::io::Read::read_to_string(agent.child.stderr.as_mut().unwrap(), &mut said).unwrap();
     assert!(said.contains("join the Library again"), "{said}");
-    // Nothing was deleted or replaced.
-    assert_eq!(
-        std::fs::read(d.home.join("keys/device.key")).unwrap(),
-        old_key
-    );
-    assert!(d.home.join("library.sqlite").exists());
-    assert_retired(&d.home, &old);
 }

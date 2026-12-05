@@ -319,7 +319,9 @@ impl Library {
                 Founding::New => {}
                 Founding::Joined { ops, .. } => {
                     let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
-                    if report.forged > 0 || !report.held_back.is_empty() {
+                    // A retired key's changes past its claim never count.
+                    let refused = (report.held_back.iter()).any(|h| h.reason != Reason::Retired);
+                    if report.forged > 0 || refused {
                         return Err(format!(
                             "the Library handed over does not hold together ({report:?})"
                         ));
@@ -421,6 +423,8 @@ fn succeed(
     // Both closed cleanly before they are moved.
     drop(next);
     drop(catalog);
+    // The new key is on disk before the mark says to put it in place.
+    sync_dir(&keys_dir(home)).map_err(|e| format!("cannot sync {}: {e}", home.display()))?;
     // Whole or not there: written aside, then renamed into place.
     let mark = home.join(SUCCEEDING);
     let aside = home.join("succeeding.new");
@@ -563,7 +567,10 @@ async fn take_in(
             report.forged
         ));
     }
-    if let Some(held) = report.held_back.first() {
+    // A retired key's changes past its claim never count, so leaving them
+    // out loses nothing.
+    let held = (report.held_back.iter()).find(|h| h.reason != Reason::Retired);
+    if let Some(held) = held {
         let why = match held.reason {
             Reason::Ahead => {
                 "are dated more than an hour ahead of this Device's clock; \

@@ -131,6 +131,16 @@ pub mod method {
     pub const FILES: &str = "files";
     pub const GET: &str = "get";
     pub const RECOVER: &str = "recover";
+    pub const SETTLE: &str = "settle";
+}
+
+/// Parameters of the `settle` call: of the Devices that claim to take over
+/// from one whose key was retired (`Status::takeovers`), `device`, its key
+/// or the start of it as `status` shows it, is the one that is really the
+/// user's. Only it counts from then on, on every Device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settle {
+    pub device: String,
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -439,9 +449,13 @@ pub struct Takeover {
     /// The Device taken over from, by its key, now retired.
     pub old: String,
     /// The Devices that claim to take over from it: one, or more when a
-    /// key was copied or stolen, and then none of them is synced with
-    /// until the user joins the right one again.
+    /// key was copied or stolen.
     pub by: Vec<String>,
+    /// The one that counts: the only one, or the one chosen with `settle`.
+    /// `None` while several claim and none was chosen: then none is synced
+    /// with, and nothing the retired Device or a claimant made counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<String>,
 }
 
 /// The most Files `status` lists in `Status::short`.
@@ -745,6 +759,18 @@ impl Client {
         self.call::<Value>(method::JOIN_FINISH, Value::Null)
             .await
             .map(drop)
+    }
+
+    pub async fn settle(&mut self, device: &str) -> Result<(), ClientError> {
+        let params = Settle {
+            device: device.to_owned(),
+        };
+        self.call::<Value>(
+            method::SETTLE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn approve(&mut self, code: &str) -> Result<Approved, ClientError> {

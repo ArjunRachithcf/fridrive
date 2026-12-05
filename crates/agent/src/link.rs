@@ -93,6 +93,8 @@ const NO_INVITE: u32 = 4;
 const NOT_HELD: u32 = 5;
 const TOO_SLOW: u32 = 6;
 const REPLACED: u32 = 7;
+/// The Device's key was retired: another Device took over from it.
+const RETIRED: u32 = 8;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -654,6 +656,36 @@ impl Links {
         Ok(())
     }
 
+    /// Asks `device`, which said this Device's key was retired, for the
+    /// claims that retired it, and keeps them (`Catalog::check_own`): this
+    /// Catalog is then rolled back and replaced, so the Agent starts again
+    /// and stops there, telling the user to join again (see `library`).
+    async fn retired(&self, device: DeviceId) -> Result<(), String> {
+        let conn = connect(&self.endpoint, self.addresses.of(device)?, SUCCEED_ALPN).await?;
+        let failed = |e: &dyn std::fmt::Display| format!("asking why failed: {e}");
+        let claims = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
+            write_blob(&mut send, &OpBatch::default().to_bytes()).await?;
+            send.finish().map_err(|e| failed(&e))?;
+            let claims = tokio::time::timeout(ANSWER_WAIT, read_blob(&mut recv, MAX_SMALL))
+                .await
+                .map_err(|_| failed(&"the other Device never answered"))??;
+            OpBatch::from_bytes(&claims).map_err(|e| failed(&e))
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        let rolled_back = self
+            .catalog
+            .check_own(&claims?)
+            .map_err(|e| e.to_string())?;
+        if rolled_back {
+            crate::library::restart();
+        }
+        Err(format!(
+            "Device {device} says this Device's key was retired"
+        ))
+    }
+
     /// One round of `sync`: how many changes were new here, and there.
     async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64), String> {
         let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
@@ -674,6 +706,14 @@ impl Links {
         // Taken before closing, which would make it this Device's own.
         let reason = conn.close_reason();
         conn.close(0u32.into(), b"done");
+        let retired = matches!(
+            &reason,
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == RETIRED.into()
+        );
+        if synced.is_err() && retired {
+            self.retired(device).await?;
+        }
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
@@ -1012,15 +1052,27 @@ impl Serving {
 
     /// Whether the Device at the other end of `conn` is approved in the
     /// Library; one that is not is told so and the connection closed.
+    ///
+    /// A Device whose key was retired is told so apart (`RETIRED`), so it
+    /// asks for the claim that retired it (`fridrive/succeed/1`) and stops.
     fn approved(&self, conn: &Connection) -> Result<bool, String> {
         let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
-        if devices.contains(&device_of(conn)) {
+        let device = device_of(conn);
+        if devices.contains(&device) {
             return Ok(true);
         }
-        conn.close(
-            NOT_APPROVED.into(),
-            b"this Device is not approved in the Library",
-        );
+        let claims = self.catalog.claims_on(device).map_err(|e| e.to_string())?;
+        if claims.0.is_empty() {
+            conn.close(
+                NOT_APPROVED.into(),
+                b"this Device is not approved in the Library",
+            );
+        } else {
+            conn.close(
+                RETIRED.into(),
+                b"another Device took over from this one; its key is retired",
+            );
+        }
         Ok(false)
     }
 
@@ -1063,9 +1115,16 @@ impl Serving {
             .await
             .map_err(|_| "the other Device did not say what it wants".to_owned())??;
         let first = OpBatch::from_bytes(&first).map_err(|e| e.to_string())?;
-        let approved =
-            (self.catalog.take_introduction(device, first).await).map_err(|e| e.to_string())?;
-        write_paced(&mut send, if approved { b"y" } else { b"n" }).await?;
+        if first.0.is_empty() {
+            // Which claims retired the asker's key: nothing else is sent,
+            // and only to the Device the claims name.
+            let claims = self.catalog.claims_on(device).map_err(|e| e.to_string())?;
+            write_blob(&mut send, &claims.to_bytes()).await?;
+        } else {
+            let approved =
+                (self.catalog.take_introduction(device, first).await).map_err(|e| e.to_string())?;
+            write_paced(&mut send, if approved { b"y" } else { b"n" }).await?;
+        }
         send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())

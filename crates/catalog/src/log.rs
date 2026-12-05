@@ -718,6 +718,23 @@ impl<'k> Writer<'k> {
     }
 }
 
+/// The claims in the log on `device` (`Body::Succeeds`), each its
+/// signer's first op.
+pub(crate) fn claims_on(
+    db: &Connection,
+    library: LibraryId,
+    device: DeviceId,
+) -> Result<Vec<SignedOp>> {
+    let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM ops WHERE seq = 1"))?;
+    let firsts = stmt
+        .query_map([], row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(firsts
+        .into_iter()
+        .filter(|op| op.claim(library).is_some_and(|c| c.old == device))
+        .collect())
+}
+
 /// Every claim the Catalog holds (`Body::Succeeds`), in the order taken in.
 pub(crate) fn claims(db: &Connection) -> Result<Vec<Claim>> {
     let mut stmt = db.prepare("SELECT old, new, upto, last FROM successors ORDER BY rowid")?;
@@ -738,13 +755,20 @@ pub(crate) fn claims(db: &Connection) -> Result<Vec<Claim>> {
 /// taken in when its Device was approved here, or by an op taken in
 /// with it, and:
 ///
-/// - a Device someone claims to take over from (`Body::Succeeds`) is
-///   retired: its ops count only up to the number the claim names, and
-///   the op there must be the one named, so its key can add nothing more;
-/// - a claim is taken in when the Device it names was ever approved and
-///   signed it, approving its signer, unless another Device claims the
-///   same one: then both claims are kept, so every Catalog sees them, and
-///   both claimants' other ops are held back, until the user settles it.
+/// - a claim (`Body::Succeeds`) is taken in when the Device it names was
+///   approved and signed it. Its signer is approved with it when it is the
+///   one that counts (`winners`): the only claim on that Device, or the
+///   one the user chose (`Fact::TakeoverSettled`). Otherwise only the
+///   claim itself is taken, so every Catalog sees it, and the signer's
+///   other ops are held back;
+/// - a Device someone claims to take over from is retired: its ops are
+///   taken only as a run ending at the op a claim names, by number and
+///   signature, so each is the one its key signed before it was retired;
+///   none past it is, and none approves anyone.
+///
+/// None of a retired Device's ops, nor those of a claimant that does not
+/// count, is applied (`apply::replay`), so what was taken in here before a
+/// claim arrived changes nothing.
 pub(crate) fn admit(
     db: &Connection,
     library: LibraryId,
@@ -756,11 +780,21 @@ pub(crate) fn admit(
     for id in stmt.query_map([], |r| r.get(0).map(DeviceId))? {
         devices.insert(id?);
     }
+    let mut stmt = db.prepare("SELECT old, new FROM successors WHERE won = 1")?;
+    let mut chosen: BTreeMap<DeviceId, DeviceId> = stmt
+        .query_map([], |r| Ok((DeviceId(r.get(0)?), DeviceId(r.get(1)?))))?
+        .collect::<rusqlite::Result<_>>()?;
+    // A choice arriving with the ops it lets in; `replay` checks it holds.
+    for op in ops.iter().filter(|op| devices.contains(&op.device)) {
+        if let Ok(Body::Fact(Fact::TakeoverSettled { old, by })) = op.body() {
+            chosen.insert(old, by);
+        }
+    }
     let mut claims = claims(db)?;
     let mut held: BTreeMap<DeviceId, Reason> = BTreeMap::new();
     // Claims and refusals only grow, so this ends.
     loop {
-        let (taken, refused, found) = admit_with(library, &devices, &claims, &held, ops);
+        let (taken, refused, found) = admit_with(library, &devices, &claims, &chosen, &held, ops);
         let before = (claims.len(), held.len());
         for claim in found {
             if !claims.contains(&claim) {
@@ -789,6 +823,27 @@ pub(crate) fn admit(
     }
 }
 
+/// The claimant that counts for each Device claimed, given every claim and
+/// the user's choices (`chosen`): the one chosen, else the only one.
+pub(crate) fn winners(
+    claims: &[Claim],
+    chosen: &BTreeMap<DeviceId, DeviceId>,
+) -> BTreeMap<DeviceId, DeviceId> {
+    let mut by: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+    for c in claims {
+        by.entry(c.old).or_default().insert(c.new);
+    }
+    (by.into_iter())
+        .filter_map(|(old, news)| {
+            let won = match chosen.get(&old) {
+                Some(new) => news.contains(new).then_some(*new),
+                None => (news.len() == 1).then(|| *news.first().expect("one")),
+            };
+            Some((old, won?))
+        })
+        .collect()
+}
+
 /// One pass of `admit`, given what is known of the claims and the Devices
 /// held back as a whole (`held`). Returns which ops are taken, the Devices
 /// refused and why, and the claims found in `ops`.
@@ -796,29 +851,47 @@ fn admit_with(
     library: LibraryId,
     devices: &BTreeSet<DeviceId>,
     claims: &[Claim],
+    chosen: &BTreeMap<DeviceId, DeviceId>,
     held: &BTreeMap<DeviceId, Reason>,
     ops: &[SignedOp],
 ) -> (Vec<bool>, BTreeMap<DeviceId, Reason>, Vec<Claim>) {
-    let contested = |device: DeviceId| {
-        claims
-            .iter()
-            .any(|c| c.new == device && claims.iter().any(|o| o.old == c.old && o.new != device))
+    let won = winners(claims, chosen);
+    let counts = |device: DeviceId| {
+        (claims.iter().filter(|c| c.new == device)).all(|c| won.get(&c.old) == Some(&device))
     };
+    // How far each retired Device's ops in `ops` are taken: up to the op a
+    // claim names, when `ops` hold it as named; none otherwise.
+    let mut upto: BTreeMap<DeviceId, u64> = BTreeMap::new();
+    for c in claims {
+        let named = ops
+            .iter()
+            .any(|op| op.device == c.old && op.seq == c.upto && op.sig == c.last);
+        let to = upto.entry(c.old).or_insert(0);
+        if named {
+            *to = (*to).max(c.upto);
+        }
+    }
     let mut known = devices.clone();
     let mut taken = vec![false; ops.len()];
     let mut refused = held.clone();
     let mut found = Vec::new();
     loop {
         let mut changed = false;
+        // The claimant that counts is approved with the Device it claims.
+        for c in claims {
+            if known.contains(&c.old) && won.get(&c.old) == Some(&c.new) {
+                changed |= known.insert(c.new);
+            }
+        }
         for (i, op) in ops.iter().enumerate() {
             if taken[i] {
                 continue;
             }
             let device = op.device;
             if let Some(claim) = op.claim(library) {
-                // Taken even when contested, so every Catalog sees both.
+                // Taken even when it does not count, so every Catalog sees it.
                 if known.contains(&claim.old) && refused.get(&device) != Some(&Reason::Reused) {
-                    if !contested(device) {
+                    if counts(device) {
                         known.insert(device);
                     }
                     found.push(claim);
@@ -827,26 +900,25 @@ fn admit_with(
                 }
                 continue;
             }
-            if refused.contains_key(&device) || !known.contains(&device) {
-                continue;
-            }
-            if contested(device) {
+            if !counts(device) {
                 refused.insert(device, Reason::Contested);
                 continue;
             }
-            let bound = (claims.iter().filter(|c| c.old == device))
-                .map(|c| (op.seq > c.upto, op.seq == c.upto && op.sig != c.last))
-                .find(|(after, other)| *after || *other);
-            match bound {
-                Some((_, true)) => {
-                    refused.insert(device, Reason::Reused);
-                    continue;
-                }
-                Some((true, _)) => {
+            if !known.contains(&device) || refused.get(&device) == Some(&Reason::Reused) {
+                continue;
+            }
+            if let Some(to) = upto.get(&device) {
+                if op.seq > *to {
                     refused.insert(device, Reason::Retired);
-                    continue;
+                } else {
+                    taken[i] = true;
+                    changed = true;
                 }
-                _ => {}
+                // A retired Device approves no one.
+                continue;
+            }
+            if refused.contains_key(&device) {
+                continue;
             }
             taken[i] = true;
             changed = true;
@@ -996,14 +1068,10 @@ pub(crate) fn succeed(
         want += 1;
         kept.push(op.clone());
     }
-    // `old`'s ops elsewhere that `next` holds as they are need signing
-    // again only for a Catalog that took in `old`'s ops made here after the
-    // rollback instead, which refuses them; there is one only if some were.
-    let diverged = mine.range(shared + 1..).next().is_some();
-    let from = if diverged { shared + 1 } else { want };
-    let mut again: Vec<&SignedOp> = (mine.range(shared + 1..).map(|(_, op)| op))
-        .chain(returned.range(from..).map(|(_, op)| op))
-        .collect();
+    // Once claimed, `old`'s own ops are kept but never applied anywhere
+    // (`apply::replay`), whichever of them a Catalog holds, so each one
+    // either side knows is signed again: `new`'s copies are what counts.
+    let mut again: Vec<&SignedOp> = mine.values().chain(returned.values()).collect();
     again.sort_by_key(|op| (op.hlc, op.seq));
     let mut seen = std::collections::HashSet::new();
     again.retain(|op| seen.insert(op.sig));
@@ -1197,6 +1265,11 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&store.0);
             w.extend_from_slice(vault);
         }
+        Fact::TakeoverSettled { old, by } => {
+            w.push(15);
+            w.extend_from_slice(&old.0);
+            w.extend_from_slice(&by.0);
+        }
         Fact::RuleSet { min_copies } => {
             w.push(9);
             w.extend_from_slice(&min_copies.to_le_bytes());
@@ -1295,6 +1368,10 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             store: StoreId(r.array()?),
             device: DeviceId(r.array()?),
             path: r.path()?,
+        },
+        15 => Fact::TakeoverSettled {
+            old: DeviceId(r.array()?),
+            by: DeviceId(r.array()?),
         },
         14 => {
             let old = DeviceId(r.array()?);

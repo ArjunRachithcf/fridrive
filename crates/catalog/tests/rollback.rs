@@ -269,9 +269,13 @@ async fn a_retired_key_adds_nothing_more() {
 }
 
 #[tokio::test]
-async fn a_retired_key_cannot_name_another_successor_unseen() {
+async fn a_second_claim_counts_nowhere_until_the_user_chooses_and_every_catalog_agrees() {
     let (a, before, after, next) = taken_over().await;
-    // The old key names Device 33 too.
+    let c = device(3);
+    record(&a, 4_000, vec![Fact::DeviceApproved { device: id(3) }]).await;
+    record(&c, 1_000, vec![Fact::DeviceApproved { device: id(1) }]).await;
+    send(&a.catalog, &c.catalog).await;
+    // Whoever holds B's old key names Device 33 too.
     assert!(
         before
             .catalog
@@ -280,34 +284,107 @@ async fn a_retired_key_cannot_name_another_successor_unseen() {
     );
     let thief = before.catalog.succeed(Db::Memory, key(33)).unwrap();
     let claim = thief.introduction().unwrap().unwrap();
-    // Shown by a Device not approved, it is refused outright.
+    // Shown by a Device not approved, it is refused outright where B's key
+    // is retired.
     assert!(
         !a.catalog
             .take_introduction(id(33), claim.clone())
             .await
             .unwrap()
     );
-    assert!(!devices(&a.catalog).contains(&id(33)));
-    // Passed on by an approved Device that took it in before B's key was
-    // retired there, the claims contest each other: neither Device is
-    // approved, and the user is told.
-    a.catalog.merge(claim).await.unwrap();
-    let listed = devices(&a.catalog);
-    assert!(!listed.contains(&id(22)) && !listed.contains(&id(33)) && !listed.contains(&id(2)));
-    let successions = a.catalog.read(fridrive_catalog::Successions).unwrap();
-    assert_eq!(successions.len(), 1);
-    assert_eq!(successions[0].old, id(2));
-    assert_eq!(successions[0].by, [id(22), id(33)]);
+    // Passed on by an approved Device (as one where B's key was current
+    // would), it counts nowhere, and neither does 22's: the user is told.
+    for other in [&a.catalog, &c.catalog] {
+        other.merge(claim.clone()).await.unwrap();
+        let listed = devices(other);
+        assert!(
+            !listed.contains(&id(22)) && !listed.contains(&id(33)),
+            "{listed:?}"
+        );
+        let successions = other.read(fridrive_catalog::Successions).unwrap();
+        assert_eq!(successions.len(), 1);
+        assert_eq!(successions[0].old, id(2));
+        assert_eq!(successions[0].chosen, None);
+    }
     let fact = Fact::RuleSet { min_copies: 4 };
     next.record(Origin::User, vec![fact]).await.unwrap();
     let report = send(&next, &a.catalog).await;
     assert!(
-        report
-            .held_back
-            .iter()
-            .any(|h| h.device == id(22) && h.reason == Reason::Contested),
+        (report.held_back.iter()).any(|h| h.device == id(22) && h.reason == Reason::Contested),
         "{report:?}"
     );
+    // The user says 22 is theirs, on A; C learns it from A.
+    let settled = Fact::TakeoverSettled {
+        old: id(2),
+        by: id(22),
+    };
+    record(&a, 6_000, vec![settled]).await;
+    send(&next, &a.catalog).await;
+    send(&a.catalog, &c.catalog).await;
+    for other in [&a.catalog, &c.catalog] {
+        let listed = devices(other);
+        assert!(
+            listed.contains(&id(22)) && !listed.contains(&id(33)),
+            "{listed:?}"
+        );
+        let successions = other.read(fridrive_catalog::Successions).unwrap();
+        assert_eq!(successions[0].chosen, Some(id(22)));
+        let rule = other.read(fridrive_catalog::LibraryRule).unwrap().unwrap();
+        assert_eq!(rule.min_copies, 4, "22's changes count again");
+    }
+}
+
+#[tokio::test]
+async fn a_retired_key_cannot_slip_in_changes_or_approvals() {
+    // A approved B, C and D; B's Catalog is rolled back after A took in its
+    // second change, which C and D lack.
+    let (a, c, d) = (device(1), device(3), device(4));
+    let approvals = [1, 2, 3, 4].map(|n| Fact::DeviceApproved { device: id(n) });
+    record(&a, 1_000, approvals.to_vec()).await;
+    let (before, after, thief) = (device(2), device(2), device(2));
+    for b in [&before, &after, &thief] {
+        record(b, 1_000, vec![approvals[0].clone()]).await;
+    }
+    for other in [&c, &d] {
+        record(other, 1_000, vec![approvals[0].clone()]).await;
+        send(&before.catalog, &a.catalog).await;
+        send(&a.catalog, &other.catalog).await;
+    }
+    record(&before, 2_000, vec![Fact::RuleSet { min_copies: 2 }]).await;
+    send(&before.catalog, &a.catalog).await;
+    record(&after, 3_000, vec![Fact::RuleSet { min_copies: 3 }]).await;
+    send(&a.catalog, &after.catalog).await;
+    send(&a.catalog, &after.catalog).await;
+    let next = after.catalog.succeed(Db::Memory, key(22)).unwrap();
+    // Whoever holds B's key from the backup signs a different second
+    // change, approving Device 9; D takes it in before it hears of 22.
+    record(&thief, 5_000, vec![Fact::DeviceApproved { device: id(9) }]).await;
+    send(&thief.catalog, &d.catalog).await;
+    assert!(devices(&d.catalog).contains(&id(9)));
+    for other in [&a.catalog, &c.catalog, &d.catalog] {
+        let first = next.introduction().unwrap().unwrap();
+        assert!(other.take_introduction(id(22), first).await.unwrap());
+        if !std::ptr::eq(other, &c.catalog) {
+            send(&next, other).await;
+        }
+    }
+    // C, which knows the claim, refuses the forged change.
+    let report = send(&thief.catalog, &c.catalog).await;
+    assert!(
+        (report.held_back.iter()).any(|h| h.device == id(2) && h.reason == Reason::Retired),
+        "{report:?}"
+    );
+    assert!(!devices(&c.catalog).contains(&id(9)));
+    send(&next, &c.catalog).await;
+    // Every Catalog ends the same, D's forged change and its approval
+    // counting for nothing.
+    for other in [&a.catalog, &c.catalog, &d.catalog] {
+        let listed = devices(other);
+        assert!(!listed.contains(&id(9)), "{listed:?}");
+        assert!(listed.contains(&id(22)));
+        let rule = other.read(fridrive_catalog::LibraryRule).unwrap().unwrap();
+        assert_eq!(rule.min_copies, 3);
+    }
 }
 
 #[tokio::test]

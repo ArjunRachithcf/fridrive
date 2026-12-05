@@ -6,6 +6,7 @@
 //! newer File at a path takes it; a newer Rule replaces the older), and an
 //! op whose File, Version or Store is not known yet changes nothing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -172,6 +173,18 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("no Vault Store {store}")));
             }
         }
+        Fact::TakeoverSettled { old, by } => {
+            let claimed: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM successors WHERE old = ?1 AND new = ?2)",
+                params![old.0.as_slice(), by.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if !claimed {
+                return Err(Error(format!(
+                    "Device {by} does not claim to take over from Device {old}"
+                )));
+            }
+        }
         Fact::RuleSet { min_copies } => {
             if *min_copies == 0 {
                 return Err(Error("a Rule needs at least 1 Copy".into()));
@@ -226,23 +239,9 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         }
         // A claim, which `merge` took in; whether it holds (one claim on
         // `old`) is read from `successors`, whatever order claims arrive.
-        Body::Succeeds {
-            old, upto, last, ..
-        } => {
-            let n = db.execute(
-                "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
-                params![by.0.as_slice(), at],
-            )? + db.execute(
-                "INSERT OR IGNORE INTO successors (old, new, upto, last) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    old.0.as_slice(),
-                    by.0.as_slice(),
-                    to_i64(*upto, "op number")?,
-                    last.as_slice()
-                ],
-            )?;
-            return Ok(n > 0);
-        }
+        // What a claim, or the user's choice between claims, changes is
+        // worked out from the whole log (`replay`), never op by op.
+        Body::Succeeds { .. } | Body::Fact(Fact::TakeoverSettled { .. }) => return Ok(true),
         Body::Fact(fact) => fact,
     };
     let changed = match fact {
@@ -357,6 +356,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 params![store.0.as_slice(), at],
             )?
         }
+        Fact::TakeoverSettled { .. } => 0,
         Fact::RuleSet { min_copies } => db.execute(
             "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
              ON CONFLICT (one) DO UPDATE SET min_copies = excluded.min_copies
@@ -395,13 +395,144 @@ pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
 /// older than the newest one applied costs: fine for a Library of some
 /// hundred thousand records; past that, undo only the ops newer than the
 /// arrival and apply them again.
-pub(crate) fn replay(db: &Connection) -> Result<()> {
+///
+/// What counts is worked out from the whole log first, so it does not
+/// depend on the order ops arrived in or what else a Catalog took in
+/// before a claim (`Body::Succeeds`) reached it:
+///
+/// - a Device claimed is retired: none of its ops is applied, since the
+///   claimant that counts signed each again;
+/// - of the claims on one Device, the one that counts is the one the
+///   user chose last (`Fact::TakeoverSettled`, from a Device neither
+///   retired nor claiming), else the only one; any other claimant's ops
+///   are not applied, nor any claimant's while none counts;
+/// - only ops of Devices approved from `me`, this Device, by ops applied
+///   are applied; `me`'s always are.
+pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     db.execute_batch(
         "DELETE FROM copies; DELETE FROM trash; DELETE FROM versions;
          DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;
          DELETE FROM successors;",
     )?;
-    apply_all(db, &log::all(db)?)
+    let ops = log::all(db)?;
+    let bodies = ops.iter().map(SignedOp::body).collect::<Result<Vec<_>>>()?;
+    let mut claims: Vec<(usize, log::Claim)> = Vec::new();
+    for (i, (op, body)) in ops.iter().zip(&bodies).enumerate() {
+        if let Body::Succeeds {
+            old, upto, last, ..
+        } = body
+        {
+            let claim = log::Claim {
+                old: *old,
+                new: op.device(),
+                upto: *upto,
+                last: *last,
+            };
+            claims.push((i, claim));
+        }
+    }
+    let retired: BTreeSet<DeviceId> = claims.iter().map(|(_, c)| c.old).collect();
+    let claimants: BTreeSet<DeviceId> = claims.iter().map(|(_, c)| c.new).collect();
+    let plain = |d: DeviceId| d == me || !(retired.contains(&d) || claimants.contains(&d));
+    // Approved from `me` by Devices that neither are claimed nor claim.
+    let first = approved(&ops, &bodies, BTreeSet::from([me]), &plain, &|_| None);
+    let mut chosen: BTreeMap<DeviceId, DeviceId> = BTreeMap::new();
+    for (op, body) in ops.iter().zip(&bodies) {
+        if let Body::Fact(Fact::TakeoverSettled { old, by }) = body
+            && first.contains(&op.device())
+            && plain(op.device())
+            && claims.iter().any(|(_, c)| c.old == *old && c.new == *by)
+        {
+            chosen.insert(*old, *by);
+        }
+    }
+    let all: Vec<log::Claim> = claims.iter().map(|(_, c)| c.clone()).collect();
+    let won = log::winners(&all, &chosen);
+    let counts = |d: DeviceId| plain(d) || won.values().any(|w| *w == d);
+    let approved = approved(&ops, &bodies, first, &counts, &|old| won.get(&old).copied());
+    for (op, body) in ops.iter().zip(&bodies) {
+        let by = op.device();
+        if by == me || (approved.contains(&by) && !retired.contains(&by) && counts(by)) {
+            apply(db, body, op.at_ms(), by)?;
+        }
+    }
+    for (i, claim) in &claims {
+        let wins = won.get(&claim.old) == Some(&claim.new) && approved.contains(&claim.old);
+        db.execute(
+            "INSERT OR IGNORE INTO successors (old, new, upto, last, won)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                claim.old.0.as_slice(),
+                claim.new.0.as_slice(),
+                to_i64(claim.upto, "op number")?,
+                claim.last.as_slice(),
+                wins
+            ],
+        )?;
+        if wins {
+            db.execute(
+                "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
+                params![
+                    claim.new.0.as_slice(),
+                    to_i64(ops[*i].at_ms(), "clock time")?
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The Devices approved from `start` by the `DeviceApproved` ops of
+/// Devices `may` lets approve, and through the claimant `claimed` names
+/// for each Device approved (it counts, so it is approved with it).
+fn approved(
+    ops: &[SignedOp],
+    bodies: &[Body],
+    start: BTreeSet<DeviceId>,
+    may: &dyn Fn(DeviceId) -> bool,
+    claimed: &dyn Fn(DeviceId) -> Option<DeviceId>,
+) -> BTreeSet<DeviceId> {
+    let mut approved = start;
+    loop {
+        let before = approved.len();
+        for (op, body) in ops.iter().zip(bodies) {
+            if let Body::Fact(Fact::DeviceApproved { device }) = body
+                && approved.contains(&op.device())
+                && may(op.device())
+            {
+                approved.insert(*device);
+            }
+        }
+        let by: Vec<DeviceId> = approved.iter().filter_map(|d| claimed(*d)).collect();
+        approved.extend(by);
+        if approved.len() == before {
+            return approved;
+        }
+    }
+}
+
+/// Whether applying `ops` one by one, after every op applied so far, gives
+/// what `replay` would: none is a claim or a choice between claims, nor
+/// made by a Device claimed or claiming that does not count.
+pub(crate) fn plain(db: &Connection, ops: &[SignedOp]) -> Result<bool> {
+    for op in ops {
+        if matches!(
+            op.body()?,
+            Body::Succeeds { .. } | Body::Fact(Fact::TakeoverSettled { .. })
+        ) {
+            return Ok(false);
+        }
+        let claimed: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM successors WHERE old = ?1)
+                 OR EXISTS (SELECT 1 FROM successors WHERE new = ?1 AND won = 0)",
+            [op.device().0.as_slice()],
+            |r| r.get(0),
+        )?;
+        if claimed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Logs the records of a Catalog made before the change log, so that
@@ -567,13 +698,14 @@ fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The Device that took over from `device`, and from it in turn, as far
-/// as the Catalog knows (`Body::Succeeds`); `device` itself when none did,
-/// or when two claim to (the user settles that).
+/// as the Catalog knows (`Body::Succeeds`): the claimant that counts;
+/// `device` itself when none does.
 pub(crate) fn successor(db: &Connection, device: DeviceId) -> Result<DeviceId> {
     let mut current = device;
     // A loop would mean keys were shared between Devices; it ends anyway.
     for _ in 0..64 {
-        let mut stmt = db.prepare_cached("SELECT new FROM successors WHERE old = ?1")?;
+        let mut stmt =
+            db.prepare_cached("SELECT new FROM successors WHERE old = ?1 AND won = 1")?;
         let by = stmt
             .query_map([current.0.as_slice()], |r| r.get(0).map(DeviceId))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

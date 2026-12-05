@@ -10,8 +10,8 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
     Join, JoinCode, Line, PROTOCOL_VERSION, Recover, Recovered, Response, Restore, RpcError, Rule,
-    SHORT_LISTED, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Takeover, VersionEntry,
-    VersionsOf, home, method, read_line, socket_path,
+    SHORT_LISTED, Settle, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Takeover,
+    VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,8 +31,8 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Catalog, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin, Placements,
-    StoreId, StoreKind, Stores, Successions, Summary, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin,
+    Placements, StoreId, StoreKind, Stores, Successions, Summary, Versions,
 };
 use library::Library;
 
@@ -66,6 +66,7 @@ impl Agent {
             method::FILES => self.files().await,
             method::GET => self.get(params).await,
             method::RECOVER => self.recover(params).await,
+            method::SETTLE => self.settle(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -103,6 +104,7 @@ impl Agent {
             .map(|s| Takeover {
                 old: s.old.to_string(),
                 by: s.by.iter().map(ToString::to_string).collect(),
+                chosen: s.chosen.map(|d| d.to_string()),
             })
             .collect();
         Ok(to_value(Status {
@@ -467,6 +469,31 @@ impl Agent {
             Ok(Err(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
             Err(e) => Err(rpc_error(RpcError::JOIN_FAILED, e.to_string())),
         }
+    }
+
+    /// Records which of the Devices claiming to take over from a retired
+    /// one is the user's (`Fact::TakeoverSettled`).
+    async fn settle(&self, params: Value) -> Result<Value, RpcError> {
+        let Settle { device } = parse(params)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let claims = library.catalog.read(Successions).map_err(internal)?;
+        let matching: Vec<(DeviceId, DeviceId)> = (claims.iter())
+            .flat_map(|s| s.by.iter().map(|by| (s.old, *by)))
+            .filter(|(_, by)| !device.is_empty() && by.to_string().starts_with(&device))
+            .collect();
+        let [(old, by)] = matching[..] else {
+            return Err(rpc_error(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "{device:?} names no one Device claiming to take over from another; \
+                     `fri status` lists them"
+                ),
+            ));
+        };
+        let settled = Fact::TakeoverSettled { old, by };
+        (library.catalog.record(Origin::User, vec![settled]).await).map_err(internal)?;
+        Ok(Value::Null)
     }
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {

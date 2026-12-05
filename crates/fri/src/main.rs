@@ -26,6 +26,9 @@ commands:
                  Device approves it
   approve <code> let the Device asking to join with this code into the
                  Library
+  settle <device>
+                 when `status` shows several Devices claiming to take over
+                 from one, say which of them is really yours
   recover <store folder>...
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
@@ -96,6 +99,7 @@ fn main() {
         Some("invite") if args.len() == 1 => runtime.block_on(invite()),
         Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
         Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1])),
+        Some("settle") if args.len() == 2 => runtime.block_on(settle(&args[1])),
         Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..])),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if args.len() == 3 && args[1] == "add" => {
@@ -129,6 +133,13 @@ fn main() {
         eprintln!("fri: {e}");
         std::process::exit(1);
     }
+}
+
+async fn settle(device: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    agent.settle(device).await?;
+    println!("Device {device} now counts; the others claiming the same Device never will.");
+    Ok(())
 }
 
 async fn init() -> Result<(), Box<dyn std::error::Error>> {
@@ -527,18 +538,17 @@ fn render(status: &Status) -> String {
     }
     for takeover in &status.takeovers {
         let old = short(&takeover.old);
-        match &takeover.by[..] {
-            [by] => out.push_str(&format!(
+        match (&takeover.chosen, &takeover.by[..]) {
+            (Some(by), _) => out.push_str(&format!(
                 "  Device {} took over from Device {old}, whose Catalog was rolled back \
                  (restored from a backup); if no Device of yours was restored, its key \
                  may be stolen\n",
                 short(by)
             )),
-            by => out.push_str(&format!(
+            (None, by) => out.push_str(&format!(
                 "  Devices {} each claim to take over from Device {old}, so none of them \
-                 is synced with: its key was copied or stolen. On the Device that is \
-                 really yours, stop the Agent, move its FriDrive folder aside, start the \
-                 Agent and join again (`fri invite` here, `fri join` there)\n",
+                 is synced with: its key was copied or stolen. Run `fri settle <device>` \
+                 with the one that is really yours\n",
                 by.iter().map(|d| short(d)).collect::<Vec<_>>().join(", ")
             )),
         }
