@@ -69,7 +69,7 @@ async fn from_the_store(disk: &Path, key: &[u8; 32], founder: [u8; 32]) -> (Cata
         .await
         .unwrap();
     let mut maps = Vec::new();
-    for copy in catalog_copies(&store, key).unwrap() {
+    for copy in catalog_copies(&store, key).unwrap().copies {
         let report = catalog
             .merge(OpBatch::from_bytes(&copy.catalog).unwrap())
             .await

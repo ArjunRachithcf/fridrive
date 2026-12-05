@@ -46,15 +46,19 @@ const MAX_PARTS: usize = 999;
 /// The smallest size a Catalog Copy is padded to; each larger size is a
 /// quarter more, rounded up to a multiple of this.
 const PAD_STEP: usize = 64 * 1024;
+/// The highest generation, so its number fits its eight digits: a name
+/// with more is not a Catalog Copy's, and is left alone.
+const MAX_GENERATION: u64 = 99_999_999;
 
 /// Each Vault's generations, by number, each with its parts by number.
 type Held = BTreeMap<String, BTreeMap<u64, BTreeMap<usize, Part>>>;
 
-/// Puts `copy` in `store` as a new generation of its Vault's Catalog Copy,
-/// then removes that Vault's older generations but the newest whole one,
-/// kept to fall back on should the new one turn out unreadable. Once this
-/// returns, the Store holds `copy` whole; if it fails, the Store still
-/// holds the generations before it.
+/// Puts `copy` in `store` as a new generation of its Vault's Catalog Copy.
+/// Of the Vault's generations before it, only the newest that opens is
+/// kept, to fall back on should the new one turn out unreadable; finding
+/// it reads that generation back once. Once this returns, the Store holds
+/// `copy` whole; if it fails, the Store still holds the newest generation
+/// before it that opens.
 pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy) -> Result<()> {
     let writer = hex(&copy.map.vault());
     let map = copy.map.to_bytes();
@@ -71,8 +75,28 @@ pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy
             bytes.len()
         )));
     }
+    // The newest generation that opens is kept to fall back on; every
+    // other one is removed first, so nothing planted or damaged under this
+    // Vault's names outlives it or holds its generation numbers back.
     let older = held(store)?.remove(&writer).unwrap_or_default();
-    let generation = older.keys().next_back().map_or(1, |g| g + 1);
+    let mut kept = None;
+    for (g, parts) in older.iter().rev().filter(|(_, p)| whole(p)) {
+        if let Ok(Some(_)) = read_whole(store, library_key, parts)? {
+            kept = Some(*g);
+            break;
+        }
+    }
+    for (g, parts) in &older {
+        if Some(*g) != kept {
+            for part in parts.values() {
+                store.delete(&PackName::new(part.name())?)?;
+            }
+        }
+    }
+    let generation = kept
+        .map_or(Some(1), |g| g.checked_add(1))
+        .filter(|g| *g <= MAX_GENERATION)
+        .ok_or_else(|| Error::Failed("this Vault has no Catalog Copy numbers left".into()))?;
     for (i, bytes) in parts.iter().enumerate() {
         let part = Part {
             writer: writer.clone(),
@@ -82,16 +106,6 @@ pub fn put_catalog(store: &dyn Store, library_key: &[u8; 32], copy: &CatalogCopy
         };
         let pack = Pack::seal(library_key, part.name(), bytes).map_err(failed)?;
         store.put(&pack)?;
-    }
-    let kept = (older.iter().rev())
-        .find(|(_, parts)| whole(parts))
-        .map(|(g, _)| *g);
-    for (g, parts) in older {
-        if Some(g) != kept {
-            for part in parts.values() {
-                store.delete(&PackName::new(part.name())?)?;
-            }
-        }
     }
     Ok(())
 }
@@ -108,34 +122,67 @@ fn padded(len: usize) -> usize {
 
 /// The newest readable Catalog Copy of each Vault that put one in `store`.
 /// A generation with a part missing, damaged or not sealed with
-/// `library_key` is passed over for the one before it. Fails when the Store
-/// cannot be read, or when it holds Catalog Copies and none opens: the key
-/// is wrong, or the Store changed them all.
+/// `library_key` is passed over for the one before it, and said so in
+/// [`Found::passed_over`], as is a Vault none of whose generations opens.
+/// Fails when the Store cannot be read, or when it holds parts of Catalog
+/// Copies and none opens: the key is wrong, no Copy is whole, or the Store
+/// changed them all.
 ///
 /// A Store can hide a Vault's newest generations, so the newest one here
 /// may not be the newest written, and a Device recovering from one Store
 /// alone cannot tell. The Catalog's changes are signed, so nothing is
 /// forged, but the changes after the generation read are missing until
 /// another Store or Device gives them.
-pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Vec<CatalogCopy>> {
-    let mut copies = Vec::new();
+pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found> {
+    let mut found = Found::default();
     let mut unreadable = None;
-    for generations in held(store)?.into_values() {
-        for parts in generations.values().rev().filter(|p| whole(p)) {
-            match read_whole(store, library_key, parts)? {
-                Ok(Some(copy)) => {
-                    copies.push(copy);
-                    break;
+    let held = held(store)?;
+    for (writer, generations) in &held {
+        let mut read = false;
+        for (g, parts) in generations.iter().rev() {
+            let why = if !whole(parts) {
+                "has parts missing".to_owned()
+            } else {
+                match read_whole(store, library_key, parts)? {
+                    Ok(Some(copy)) => {
+                        found.copies.push(copy);
+                        read = true;
+                        break;
+                    }
+                    Ok(None) => "lost a part while being read".to_owned(),
+                    Err(why) => {
+                        unreadable = Some(why.clone());
+                        why
+                    }
                 }
-                Ok(None) => {}
-                Err(why) => unreadable = Some(why),
-            }
+            };
+            found
+                .passed_over
+                .push(format!("Catalog Copy {g} of Vault {writer} {why}"));
+        }
+        if !read {
+            found
+                .passed_over
+                .push(format!("Vault {writer} has no readable Catalog Copy"));
         }
     }
-    match unreadable {
-        Some(why) if copies.is_empty() => Err(Error::Failed(why)),
-        _ => Ok(copies),
+    if found.copies.is_empty() && !held.is_empty() {
+        return Err(Error::Failed(unreadable.unwrap_or_else(|| {
+            "the Store holds no whole Catalog Copy".to_owned()
+        })));
     }
+    Ok(found)
+}
+
+/// What `catalog_copies` found in a Store.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The newest readable Catalog Copy of each Vault.
+    pub copies: Vec<CatalogCopy>,
+    /// Every newer generation passed over, and every Vault with no
+    /// readable Catalog Copy (whose Versions cannot be read from this
+    /// Store), each said in words, for recovery to warn about.
+    pub passed_over: Vec<String>,
 }
 
 /// Every part of a Catalog Copy that `store` holds.
@@ -227,7 +274,7 @@ impl Part {
                 .all(|b| b.is_ascii_digit())
                 .then(|| s.parse().ok())?
         };
-        let generation = number(fields.next()?)?;
+        let generation = number(fields.next()?).filter(|g| *g <= MAX_GENERATION)?;
         let part = number(fields.next()?)? as usize;
         let parts = number(fields.next()?)? as usize;
         let ok = fields.next().is_none()

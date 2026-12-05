@@ -49,6 +49,7 @@ fn copied(dir: &std::path::Path, store: &dyn Store, contents: &[&[u8]]) -> (Vaul
 fn read_back(store: &dyn Store, key: &[u8; 32], version: &Version) -> Vec<u8> {
     let maps: Vec<_> = catalog_copies(store, key)
         .unwrap()
+        .copies
         .into_iter()
         .map(|c| c.map)
         .collect();
@@ -90,7 +91,10 @@ fn a_new_device_reads_the_catalog_and_every_version_back(store: &dyn Store) {
     drop(vault);
     drop(dir);
 
-    assert_eq!(catalog_copies(store, &LIBRARY_KEY).unwrap(), vec![copy]);
+    assert_eq!(
+        catalog_copies(store, &LIBRARY_KEY).unwrap().copies,
+        vec![copy]
+    );
     assert_eq!(
         read_back(store, &LIBRARY_KEY, &versions[0]),
         b"tax return 2026"
@@ -167,7 +171,7 @@ fn the_newest_catalog_copy_is_read_and_the_one_before_it_kept() {
     put_catalog(&store, &LIBRARY_KEY, &copy(b"first")).unwrap();
     put_catalog(&store, &LIBRARY_KEY, &copy(b"second")).unwrap();
     assert_eq!(
-        catalog_copies(&store, &LIBRARY_KEY).unwrap(),
+        catalog_copies(&store, &LIBRARY_KEY).unwrap().copies,
         vec![copy(b"second")]
     );
     assert_eq!(catalog_names(&store).len(), 2, "the first is kept");
@@ -201,10 +205,55 @@ fn a_damaged_newest_catalog_copy_is_passed_over_for_the_one_before_it() {
     let mut bytes = std::fs::read(&newest).unwrap();
     bytes[100] ^= 1;
     std::fs::write(&newest, bytes).unwrap();
+    let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
+    assert_eq!(found.copies, vec![copy(b"first")]);
+    assert_eq!(found.passed_over.len(), 1, "{:?}", found.passed_over);
+    assert!(found.passed_over[0].starts_with("Catalog Copy 2 "));
+
+    // The next put keeps the one that opens, not the damaged one.
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"third")).unwrap();
+    let names = catalog_names(&store);
+    assert_eq!(names.len(), 2);
+    assert!(names[0].contains("-00000001-") && names[1].contains("-00000002-"));
+    std::fs::write(disk.path().join(format!("{}.pack", names[1])), b"lost").unwrap();
+    let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
+    assert_eq!(found.copies, vec![copy(b"first")]);
+}
+
+#[test]
+fn a_planted_generation_number_holds_no_put_back() {
+    let (disk, store, _dir, vault) = on_a_disk();
+    let copy = CatalogCopy {
+        catalog: b"log".to_vec(),
+        map: vault.map().unwrap(),
+    };
+    let own = hex(&vault.id());
+    for g in ["99999999", "18446744073709551615"] {
+        let planted = format!("catalog-{own}-{g}-001-001.pack");
+        std::fs::write(disk.path().join(planted), b"planted").unwrap();
+    }
+    put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
+    put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
     assert_eq!(
-        catalog_copies(&store, &LIBRARY_KEY).unwrap(),
-        vec![copy(b"first")]
+        catalog_copies(&store, &LIBRARY_KEY).unwrap().copies,
+        vec![copy]
     );
+}
+
+#[test]
+fn a_store_with_no_whole_catalog_copy_says_so() {
+    let (disk, store, _dir, vault) = on_a_disk();
+    let own = hex(&vault.id());
+    let half = format!("catalog-{own}-00000001-001-002.pack");
+    std::fs::write(disk.path().join(half), b"half").unwrap();
+    let err = catalog_copies(&store, &LIBRARY_KEY)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no whole Catalog Copy"), "{err}");
+}
+
+fn hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]
@@ -217,7 +266,15 @@ fn a_stray_catalog_pack_hides_no_other_catalog_copy() {
     put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
     let stray = format!("catalog-{}-00000001-001-001.pack", "ab".repeat(16));
     std::fs::write(disk.path().join(stray), b"not a Catalog Copy").unwrap();
-    assert_eq!(catalog_copies(&store, &LIBRARY_KEY).unwrap(), vec![copy]);
+    let found = catalog_copies(&store, &LIBRARY_KEY).unwrap();
+    assert_eq!(found.copies, vec![copy]);
+    let stray_vault = format!("Vault {} has no readable", "ab".repeat(16));
+    assert!(
+        found
+            .passed_over
+            .iter()
+            .any(|p| p.starts_with(&stray_vault))
+    );
 }
 
 #[test]
@@ -277,7 +334,7 @@ fn a_catalog_larger_than_a_pack_is_cut_into_parts_and_one_cut_short_is_passed_ov
     };
     put_catalog(&store, &LIBRARY_KEY, &large).unwrap();
     assert_eq!(catalog_names(&store).len(), 2);
-    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap() == vec![large.clone()]);
+    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap().copies == vec![large.clone()]);
 
     // The next one stops after its first part.
     store.left.store(1, Ordering::SeqCst);
@@ -287,14 +344,14 @@ fn a_catalog_larger_than_a_pack_is_cut_into_parts_and_one_cut_short_is_passed_ov
     };
     assert!(put_catalog(&store, &LIBRARY_KEY, &larger).is_err());
     assert_eq!(catalog_names(&store).len(), 3);
-    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap() == vec![large]);
+    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap().copies == vec![large]);
 
     // Once a later one is whole, the one cut short is removed, and the
     // whole one before it kept.
     store.left.store(usize::MAX, Ordering::SeqCst);
     put_catalog(&store, &LIBRARY_KEY, &larger).unwrap();
     assert_eq!(catalog_names(&store).len(), 4);
-    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap() == vec![larger]);
+    assert!(catalog_copies(&store, &LIBRARY_KEY).unwrap().copies == vec![larger]);
 }
 
 #[test]
@@ -310,7 +367,10 @@ fn every_vault_keeps_its_own_catalog_copy_in_a_store() {
         };
         put_catalog(&store, &LIBRARY_KEY, &copy).unwrap();
     }
-    assert_eq!(catalog_copies(&store, &LIBRARY_KEY).unwrap().len(), 2);
+    assert_eq!(
+        catalog_copies(&store, &LIBRARY_KEY).unwrap().copies.len(),
+        2
+    );
     assert_eq!(read_back(&store, &LIBRARY_KEY, &versions_a[0]), b"from a");
     assert_eq!(read_back(&store, &LIBRARY_KEY, &versions_b[0]), b"from b");
 }
