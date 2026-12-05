@@ -28,6 +28,11 @@
 //! kept, so a check costs one listing per Store and no Vault lookups for
 //! Versions already checked.
 //!
+//! A Version another Vault put in the Store, as one a Library recovered
+//! on this Device holds there, counts as held when the packs that Vault's
+//! map in the Store's Catalog Copies (see `catalog_copies`) places its
+//! chunks in are all there, whatever this Vault holds of it.
+//!
 //! Only names are compared, so a pack damaged in place (truncated by a
 //! power cut, say) is not found: its Copy keeps counting, and a later
 //! Version needing that pack meets `Differs` and goes to another Store.
@@ -57,7 +62,7 @@ use fridrive_catalog::{
     Stores, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
-use fridrive_store::{LocalDisk, PackName, Store};
+use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
 
 /// The schedule the pack being filled is closed on.
@@ -82,7 +87,13 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 }
 
 /// Plans and carries out moves until the Agent stops.
-pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, library: String) {
+pub fn start(
+    catalog: Arc<Catalog>,
+    vault: Arc<Mutex<Vault>>,
+    device: DeviceId,
+    library: String,
+    library_key: [u8; 32],
+) {
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
     let fresh = {
@@ -92,6 +103,7 @@ pub fn start(catalog: Arc<Catalog>, vault: Arc<Mutex<Vault>>, device: DeviceId, 
             vault: vault.clone(),
             device,
             library: library.clone(),
+            library_key,
             pack_wait,
             check_every,
             checked: None,
@@ -171,6 +183,8 @@ struct Mover {
     device: DeviceId,
     /// The Library's id, which every Store's marker starts with.
     library: String,
+    /// Opens the Catalog Copies in the Stores.
+    library_key: [u8; 32],
     pack_wait: Duration,
     check_every: Duration,
     /// When the Stores were last checked; `None` until the first check.
@@ -454,25 +468,57 @@ impl Mover {
                 continue;
             }
             // Not reachable, such as a disk not connected: not checked.
-            let Ok(held) = self
-                .store(record.store)
-                .and_then(|s| s.list().map_err(|e| e.to_string()))
-            else {
+            let Ok(store) = self.store(record.store) else {
+                continue;
+            };
+            let Ok(held) = store.list() else {
                 continue;
             };
             let held: HashSet<&str> = held.iter().map(PackName::as_str).collect();
+            // The maps of the Vaults whose Catalog Copies the Store holds,
+            // read once it is needed. When any of them cannot be read, the
+            // Store is not checked this time: a Copy another Vault wrote
+            // there cannot be told from one that lost its packs.
+            let mut maps: Option<Vec<PackMap>> = None;
+            let mut lost_here = Vec::new();
+            let mut unreadable = false;
             for copy in copies {
                 // A Version this Vault does not hold cannot be checked, nor
                 // copied again, from this Device.
                 let Some(names) = self.pack_names(copy) else {
                     continue;
                 };
-                if names.iter().any(|name| !held.contains(name.as_str())) {
-                    lost.push(Fact::CopyLost {
+                if names.iter().all(|name| held.contains(name.as_str())) {
+                    continue;
+                }
+                if maps.is_none() {
+                    match catalog_copies(&store, &self.library_key) {
+                        Ok(found) if found.passed_over.is_empty() => {
+                            maps = Some(found.copies.into_iter().map(|c| c.map).collect());
+                        }
+                        _ => {
+                            unreadable = true;
+                            break;
+                        }
+                    }
+                }
+                let maps = maps.as_deref().unwrap_or_default();
+                let versions = self
+                    .catalog
+                    .read(Versions(copy.file))
+                    .map_err(|e| e.to_string())?;
+                let another = vault_version(&versions, copy.version).is_ok_and(|version| {
+                    fridrive_vault::mapped_into(&version, maps, |name| held.contains(name))
+                });
+                if !another {
+                    lost_here.push(Fact::CopyLost {
                         version: copy.version,
                         store: record.store,
                     });
                 }
+            }
+            if !unreadable {
+                lost.extend(lost_here);
             }
         }
         Ok(lost)

@@ -174,6 +174,25 @@ impl OpBatch {
         w
     }
 
+    /// The Devices that made a Library, as far as this batch tells: each
+    /// one's first change, signed by it for `library`, approves itself.
+    /// A Device that joined approved the Device that let it in first, so
+    /// every Device's approvals lead back to these.
+    pub fn founders(&self, library: LibraryId) -> Vec<DeviceId> {
+        let mut founders = Vec::new();
+        for op in &self.0 {
+            let approves_itself = matches!(
+                op.body(),
+                Ok(Body::Fact(Fact::DeviceApproved { device })) if device == op.device
+            );
+            let first = op.seq == 1 && approves_itself && op.verified(library);
+            if first && !founders.contains(&op.device) {
+                founders.push(op.device);
+            }
+        }
+        founders
+    }
+
     /// Reads a batch made by `to_bytes`. Signatures are checked by `merge`.
     pub fn from_bytes(bytes: &[u8]) -> Result<OpBatch> {
         let mut r = Reader(bytes);
@@ -706,6 +725,16 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&store.0);
             put_bytes(&mut w, path.as_os_str().as_bytes());
         }
+        Fact::StoreReached {
+            store,
+            device,
+            path,
+        } => {
+            w.push(13);
+            w.extend_from_slice(&store.0);
+            w.extend_from_slice(&device.0);
+            put_bytes(&mut w, path.as_os_str().as_bytes());
+        }
         Fact::VaultReplaced { store, vault } => {
             w.push(8);
             w.extend_from_slice(&store.0);
@@ -805,6 +834,11 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             r.end()?;
             return Ok(Body::FileKept(file));
         }
+        13 => Fact::StoreReached {
+            store: StoreId(r.array()?),
+            device: DeviceId(r.array()?),
+            path: r.path()?,
+        },
         other => return Err(Error(format!("unknown op kind {other}"))),
     };
     r.end()?;

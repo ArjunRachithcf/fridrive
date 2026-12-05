@@ -223,6 +223,16 @@ pub enum Fact {
         store: StoreId,
         path: PathBuf,
     },
+    /// A local-disk Store is now reached by `device`, at `path`, as when a
+    /// Library is recovered on a new Device; it keeps its Copies. `path`
+    /// follows the rules on `FileAt`. Only `device` itself records it: one
+    /// signed by another Device changes nothing. Another Store of `device`
+    /// at `path`, or a Store that is not a local disk, is an error.
+    StoreReached {
+        store: StoreId,
+        device: DeviceId,
+        path: PathBuf,
+    },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced {
@@ -607,6 +617,7 @@ fn canonical_fact(fact: &Fact) -> Result<Fact> {
         | Fact::FileMoved { path, .. }
         | Fact::VersionAdded { path, .. }
         | Fact::StoreMoved { path, .. }
+        | Fact::StoreReached { path, .. }
         | Fact::StoreAdded {
             kind: StoreKind::LocalDisk { path, .. },
             ..
@@ -823,9 +834,9 @@ impl Catalog {
         let mut changed = false;
         for fact in &facts {
             let fact = canonical_fact(fact)?;
-            apply::check(&tx, &fact)?;
+            apply::check(&tx, &fact, self.key.device())?;
             let body = apply::body(&tx, fact)?;
-            if apply::apply(&tx, &body, now)? {
+            if apply::apply(&tx, &body, now, self.key.device())? {
                 log.append(&tx, &body, now, now)?;
                 changed = true;
             }

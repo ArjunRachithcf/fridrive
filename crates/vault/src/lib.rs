@@ -235,6 +235,22 @@ impl PackMap {
     }
 }
 
+/// Whether every chunk of `version` is in a pack that `maps` place it in
+/// and `held` names, by pack name: how a Store's packs are checked for a
+/// Version another Vault wrote there. Only names are looked at.
+pub fn mapped_into(version: &Version, maps: &[PackMap], held: impl Fn(&str) -> bool) -> bool {
+    let mut found: HashSet<&[u8; 32]> = HashSet::new();
+    let wanted: HashSet<&[u8; 32]> = version.chunks.iter().collect();
+    for map in maps {
+        for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
+            if !found.contains(&c.id) && held(&pack_name(&map.vault, c.pack)) {
+                found.insert(&c.id);
+            }
+        }
+    }
+    found.len() == wanted.len()
+}
+
 /// Writes the contents of `version` to `out`, read from packs a Store
 /// holds rather than from a Vault: `maps` say which pack holds each chunk,
 /// and `pack` fetches a pack by name (`Ok(None)` when the Store has no

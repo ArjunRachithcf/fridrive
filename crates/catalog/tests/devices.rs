@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, LibraryId, Origin, Summary, SummaryOutput,
+    Catalog, Clock, Db, DeviceKey, Fact, Frontier, LibraryId, Origin, Summary, SummaryOutput,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -74,4 +74,36 @@ async fn records_survive_reopening() {
     )
     .unwrap();
     assert_eq!(catalog.read(Summary).unwrap().devices, 1);
+}
+
+#[tokio::test]
+async fn the_device_that_made_a_library_is_its_founder() {
+    let open = |n: u8| {
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        let key = DeviceKey::from_bytes(&[n; 32]);
+        (
+            Catalog::open(Db::Memory, LIBRARY, key, clock).unwrap(),
+            DeviceKey::from_bytes(&[n; 32]).device(),
+        )
+    };
+    let ((made, founder), (joined, joiner)) = (open(1), open(2));
+    made.record(Origin::User, vec![Fact::DeviceApproved { device: founder }])
+        .await
+        .unwrap();
+    made.record(Origin::User, vec![Fact::DeviceApproved { device: joiner }])
+        .await
+        .unwrap();
+    // A Device that joined approves the one that let it in first.
+    joined
+        .record(Origin::User, vec![Fact::DeviceApproved { device: founder }])
+        .await
+        .unwrap();
+    joined
+        .merge(made.ops_after(&Frontier::default()).unwrap())
+        .await
+        .unwrap();
+    let all = joined.ops_after(&Frontier::default()).unwrap();
+    assert_eq!(all.founders(LIBRARY), vec![founder]);
+    // Only for the Library it was signed for.
+    assert!(all.founders(LibraryId([4; 16])).is_empty());
 }

@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
@@ -68,6 +68,19 @@ pub fn shown_time(ms: u64) -> String {
     }
 }
 
+/// Overwrites every string in `value` with zeros, as for parameters that
+/// held the Recovery phrase. Best effort: copies made while parsing or
+/// buffering are not reached.
+pub fn wipe(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(fields) => fields.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
 /// An absolute path with symbolic links resolved (`/var` becomes
 /// `/private/var` on macOS), the way the Agent keeps watched folders: the
 /// part that exists is resolved and the rest, such as a deleted File's
@@ -113,6 +126,7 @@ pub mod method {
     pub const APPROVE: &str = "approve";
     pub const FILES: &str = "files";
     pub const GET: &str = "get";
+    pub const RECOVER: &str = "recover";
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -191,9 +205,36 @@ pub struct Got {
     pub to: PathBuf,
     pub size: u64,
     /// The Device it was downloaded from, by its key; `None` when this
-    /// Device's Vault held it already.
+    /// Device's Vault held it already or a Store gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The folder of the Store it was read from, when a Store gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<PathBuf>,
+}
+
+/// Parameters of the `recover` call, on a Device without a Library:
+/// rebuild the Library whose Recovery phrase is `phrase` from the Stores
+/// in `stores`, absolute paths of folders such as ones on external drives.
+/// Every Catalog Copy in every Store given is taken in, so a Store that
+/// holds an older one rolls nothing back. A wrong phrase, or a folder that
+/// is not one of its Library's Stores, fails with `RECOVER_FAILED` and
+/// changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recover {
+    pub phrase: Vec<String>,
+    pub stores: Vec<PathBuf>,
+}
+
+/// Result of the `recover` call. The Files are Placeholders on this
+/// Device: `get` reads each from a Store when it is asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovered {
+    pub files: u64,
+    pub versions: u64,
+    /// What was left out, such as a Catalog Copy a Store holds damaged,
+    /// each said in words.
+    pub warnings: Vec<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
@@ -415,7 +456,7 @@ impl RpcError {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL: i64 = -32603;
-    /// `init` or `join` on a Device that already has a Library.
+    /// `init`, `join` or `recover` on a Device that already has a Library.
     pub const LIBRARY_EXISTS: i64 = -32001;
     /// A call that needs a Library, on a Device without one.
     pub const NO_LIBRARY: i64 = -32002;
@@ -429,6 +470,9 @@ impl RpcError {
     pub const JOIN_FAILED: i64 = -32005;
     /// No Device that holds what was asked for could be reached.
     pub const UNREACHABLE: i64 = -32006;
+    /// A recovery that did not go through: the Recovery phrase is wrong, or
+    /// a folder given is not one of its Library's Stores. Nothing changed.
+    pub const RECOVER_FAILED: i64 = -32007;
 }
 
 #[derive(Debug)]
@@ -511,16 +555,23 @@ impl Client {
     ) -> Result<T, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
-        let request = Request {
+        let mut request = Request {
             jsonrpc: "2.0".into(),
             id: id.into(),
             method: method.into(),
             params,
         };
-        let mut line = serde_json::to_string(&request).expect("a request always serialises");
-        line.push('\n');
+        // Wiped once sent: a request can carry the Recovery phrase.
+        let line = zeroize::Zeroizing::new(
+            serde_json::to_string(&request).expect("a request always serialises"),
+        );
+        wipe(&mut request.params);
         self.writer
             .write_all(line.as_bytes())
+            .await
+            .map_err(ClientError::Io)?;
+        self.writer
+            .write_all(b"\n")
             .await
             .map_err(ClientError::Io)?;
 
@@ -655,6 +706,20 @@ impl Client {
             serde_json::to_value(params).expect("serialises"),
         )
         .await
+    }
+
+    pub async fn recover(
+        &mut self,
+        phrase: &[String],
+        stores: &[PathBuf],
+    ) -> Result<Recovered, ClientError> {
+        let mut params = Recover {
+            phrase: phrase.to_vec(),
+            stores: stores.to_vec(),
+        };
+        let value = serde_json::to_value(&params).expect("serialises");
+        zeroize::Zeroize::zeroize(&mut params.phrase);
+        self.call(method::RECOVER, value).await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {
