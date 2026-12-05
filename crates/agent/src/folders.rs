@@ -189,6 +189,9 @@ enum Msg {
         at_ms: u64,
         reply: oneshot::Sender<Result<Restored, RestoreError>>,
     },
+    /// The Library is closing: stop watching, letting go of the Catalog
+    /// and the Vault.
+    Stop,
 }
 
 /// Why a restore did not happen.
@@ -318,6 +321,11 @@ impl Folders {
             .send(Msg::Restore { path, at_ms, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    /// Stops the thread, once it is done with what it is doing.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Msg::Stop);
     }
 
     /// Every folder added to be watched, whether it is there or not.
@@ -711,6 +719,7 @@ impl Source {
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.restore(path, at_ms));
                 }
+                Ok(Msg::Stop) => return,
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
                     if !self.missing.is_empty() {
                         self.look_at_folders(self.missing.iter().cloned().collect());

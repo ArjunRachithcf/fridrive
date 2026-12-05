@@ -17,13 +17,14 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::Result;
 use crate::log::{self, Position, SignedOp};
+use crate::standing::{self, Standing};
+use crate::{DeviceId, Result};
 
 /// The tables ops change. Every write to them goes through `apply` with an
 /// op `during`, or the rewind log no longer reverses them.
-pub(crate) const TABLES: [&str; 7] = [
-    "devices", "files", "versions", "trash", "stores", "rule", "copies",
+pub(crate) const TABLES: [&str; 8] = [
+    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies",
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -137,11 +138,11 @@ pub(crate) fn during(db: &Connection, at: Option<Position>) -> Result<()> {
 }
 
 /// Takes back the ops applied at or after `from` and applies the log from
-/// there again, with the ops just added among them. Returns how many ops
-/// it applied.
-pub(crate) fn again_from(db: &Connection, from: Position) -> Result<usize> {
+/// there again, with the ops just added among them, as `standing` says.
+/// Returns how many ops it went through.
+pub(crate) fn again_from(db: &Connection, from: Position, standing: &Standing) -> Result<usize> {
     back_to(db, from)?;
-    apply_from(db, Some(from))
+    apply_from(db, Some(from), standing)
 }
 
 /// Takes back every change of the ops applied at or after `from`, newest
@@ -172,38 +173,45 @@ fn back_to(db: &Connection, from: Position) -> Result<()> {
     Ok(())
 }
 
-/// Applies the ops at or after `from`, or every op, in order, writing down
-/// how to take each back. Returns how many it applied.
-fn apply_from(db: &Connection, from: Option<Position>) -> Result<usize> {
+/// Applies the ops at or after `from`, or every op, in order, as
+/// `standing` says, writing down how to take each back. Returns how many
+/// it went through.
+fn apply_from(db: &Connection, from: Option<Position>, standing: &Standing) -> Result<usize> {
     let mut applied = 0;
     log::each(db, from, |op| {
         applied += 1;
-        apply(db, &op)
+        apply(db, &op, standing)
     })?;
     during(db, None)?;
     Ok(applied)
 }
 
-/// Applies `ops`, which come after every op applied so far, in order,
-/// writing down how to take each back.
-pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
+/// Applies `ops`, which come after every op applied so far, in order, as
+/// `standing` says, writing down how to take each back.
+pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp], standing: &Standing) -> Result<()> {
     for op in ops {
-        apply(db, op)?;
+        apply(db, op, standing)?;
     }
     during(db, None)
 }
 
-fn apply(db: &Connection, op: &SignedOp) -> Result<()> {
+/// Applies `op`, unless it does not count.
+fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
+    let body = op.body()?;
+    if !standing.counts(op.device(), op.seq(), &body) {
+        return Ok(());
+    }
     during(db, Some(op.position()?))?;
-    crate::apply::apply(db, &op.body()?, op.at_ms(), op.device())?;
+    crate::apply::apply(db, &body, op.at_ms(), op.device())?;
     Ok(())
 }
 
-/// Builds the tables again from the whole log, and the rewind log with them.
-pub(crate) fn replay(db: &Connection) -> Result<()> {
+/// Builds the tables again from the whole log, in the Catalog of the Device
+/// `me`, and the rewind log with them.
+pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     during(db, None)?;
     for table in [
-        "copies", "trash", "versions", "files", "stores", "rule", "devices", "rewind",
+        "copies", "trash", "versions", "files", "stores", "rule", "removed", "devices", "rewind",
     ] {
         // In parts: SQLite keeps every row a statement changes in memory
         // until it ends (`temp_store`).
@@ -211,7 +219,8 @@ pub(crate) fn replay(db: &Connection) -> Result<()> {
             format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT 10000)");
         while db.execute(&delete, [])? > 0 {}
     }
-    apply_from(db, None)?;
+    let standing = Standing::of(&standing::grants(db)?, me);
+    apply_from(db, None, &standing)?;
     written(db)
 }
 

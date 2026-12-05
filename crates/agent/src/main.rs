@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddStore, Approve, Approved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite,
-    Join, JoinCode, Line, PROTOCOL_VERSION, Recover, Recovered, Response, Restore, RpcError, Rule,
-    SHORT_LISTED, ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf,
-    home, method, read_line, socket_path,
+    Add, AddStore, Approve, Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList,
+    FileVersions, GetFile, Health, Hello, Init, Invite, Join, JoinCode, Line, PROTOCOL_VERSION,
+    Recover, Recovered, RemoveDevice, Response, Restore, RpcError, Rule, SHORT_LISTED, ShortFile,
+    Status, StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line,
+    socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,8 +32,8 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Catalog, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin, Placements,
-    StoreId, StoreKind, Stores, Summary, Versions,
+    Catalog, DeviceKey, Devices, Fact, FileAt, FileId, Get, LastCopies, LibraryRule, Origin,
+    Placements, StoreId, StoreKind, Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -66,6 +67,8 @@ impl Agent {
             method::FILES => self.files().await,
             method::GET => self.get(params).await,
             method::RECOVER => self.recover(params).await,
+            method::DEVICES => self.devices().await,
+            method::REMOVE_DEVICE => self.remove_device(params).await,
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -88,6 +91,7 @@ impl Agent {
                 files_short: 0,
                 short: Vec::new(),
                 problems: Vec::new(),
+                stopped: None,
             }));
         };
         let summary = library.catalog.read(Summary).map_err(internal)?;
@@ -96,13 +100,23 @@ impl Agent {
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
-        let problems = library.folders.problems();
+        let mut problems = library.folders.problems();
+        for by in library.links.removed_by() {
+            problems.push(format!(
+                "Device {} says this Device was removed from the Library; if so, it \
+                 stops once it sees the removal, and joins again with `fri join`",
+                &by.to_string()[..8]
+            ));
+        }
+        let stopped = library.stopped().map_err(internal)?;
         Ok(to_value(Status {
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
             versions: summary.versions,
-            health: if problems.is_empty() {
+            health: if stopped.is_some() {
+                Health::Stopped
+            } else if problems.is_empty() {
                 Health::Ok
             } else {
                 Health::Incomplete
@@ -143,6 +157,7 @@ impl Agent {
             files_short,
             short,
             problems,
+            stopped,
         }))
     }
 
@@ -393,22 +408,48 @@ impl Agent {
 
     /// Asks another Device to let this one join its Library; replies with
     /// the code once that Device holds the request. A request already out
-    /// is dropped.
+    /// is dropped. A Library that stopped joins again as a new Device, in
+    /// place of the old one (ADR 0010).
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
         if let Some(earlier) = joining.take() {
             earlier.abort();
         }
-        if self.library.lock().await.is_some() {
-            return Err(library_exists());
-        }
-        Library::can_found(&self.home).map_err(internal)?;
         let device_key = library::random_key().map_err(internal)?;
-        let asked = link::Joining::ask(&device_key, &ticket)
+        let new = DeviceKey::from_bytes(&device_key).device();
+        let replacing = match self.library.lock().await.as_ref() {
+            None => {
+                Library::can_found(&self.home).map_err(internal)?;
+                None
+            }
+            Some(library) if library.stopped().map_err(internal)?.is_none() => {
+                return Err(library_exists());
+            }
+            Some(library) => Some((
+                library.links.clone(),
+                library.device,
+                library.replaced_by(new),
+            )),
+        };
+        let replacing = match replacing {
+            None => None,
+            Some((links, old, signed)) => {
+                // So the Device asked holds every change this one made
+                // before it removes it.
+                if let Ok(to) = link::ticket_addr(&ticket)
+                    && let Err(e) = links.sync_with(to).await
+                {
+                    eprintln!("fridrive-agent: {e}");
+                }
+                Some((old, signed))
+            }
+        };
+        let asked = link::Joining::ask(&device_key, &ticket, replacing)
             .await
             .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
         let code = asked.code.clone();
+        let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
@@ -418,18 +459,34 @@ impl Agent {
                     // stops it between making the Library and filling `slot`.
                     let found = tokio::spawn(async move {
                         let mut slot = slot.lock().await;
-                        if slot.is_some() {
-                            return Err("this Device made a Library of its own meanwhile".into());
-                        }
-                        let library = Library::join(
+                        let aside = match (replacing, slot.as_ref()) {
+                            (None, None) => None,
+                            (Some((old, _)), Some(library)) if library.device == old => {
+                                Some(set_aside(&home, &mut slot).await?)
+                            }
+                            _ => {
+                                return Err(
+                                    "this Device made a Library of its own meanwhile".into()
+                                );
+                            }
+                        };
+                        let joined = Library::join(
                             &home,
                             handed.library_key,
                             device_key,
                             handed.by,
                             handed.ops,
                         )
-                        .await?;
-                        Ok(slot.insert(library).links.clone())
+                        .await;
+                        match joined {
+                            Ok(library) => Ok(slot.insert(library).links.clone()),
+                            Err(e) => {
+                                if let Some(aside) = aside {
+                                    *slot = bring_back(&home, &aside).await;
+                                }
+                                Err(e)
+                            }
+                        }
                     });
                     found.await.map_err(|e| e.to_string())?
                 })
@@ -441,7 +498,10 @@ impl Agent {
             }
             Ok(())
         }));
-        Ok(to_value(JoinCode { code }))
+        Ok(to_value(JoinCode {
+            code,
+            replaces: replaces.map(|d| d.to_string()),
+        }))
     }
 
     /// Waits for the request `join` made to be approved and the Library to
@@ -461,15 +521,16 @@ impl Agent {
     }
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {
-        let Approve { code } = parse(params)?;
+        let Approve { code, replacing } = parse(params)?;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
             Some(library) => library.links.clone(),
             None => return Err(no_library()),
         };
-        match links.approve(&code).await {
-            Ok(device) => Ok(to_value(Approved {
+        match links.approve(&code, replacing.as_deref()).await {
+            Ok((device, replaced)) => Ok(to_value(Approved {
                 device: device.to_string(),
+                replaced: replaced.map(|d| d.to_string()),
             })),
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
@@ -520,10 +581,16 @@ impl Agent {
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         // Held throughout, so no other Library is made meanwhile.
         let mut library = self.library.lock().await;
-        if library.is_some() {
-            return Err(library_exists());
-        }
-        Library::can_found(&self.home).map_err(failed)?;
+        // A Library that stopped with no other Device to let it join again
+        // is replaced (ADR 0010).
+        let replaces = match library.as_ref() {
+            None => {
+                Library::can_found(&self.home).map_err(failed)?;
+                None
+            }
+            Some(old) if old.stopped().map_err(internal)?.is_some() => Some(old.device),
+            Some(_) => return Err(library_exists()),
+        };
         let library_key = recover::key_of(&phrase).map_err(failed)?;
         let home = std::fs::canonicalize(&self.home).map_err(internal)?;
         let mut folders = Vec::new();
@@ -550,10 +617,21 @@ impl Agent {
             .await
             .map_err(internal)?
             .map_err(failed)?;
-        let (recovered, warnings) =
-            Library::recover(&self.home, library_key, read.ops, read.stores)
-                .await
-                .map_err(failed)?;
+        let aside = match replaces {
+            Some(_) => Some(set_aside(&self.home, &mut library).await.map_err(failed)?),
+            None => None,
+        };
+        let recovered =
+            Library::recover(&self.home, library_key, read.ops, read.stores, replaces).await;
+        let (recovered, warnings) = match recovered {
+            Ok(recovered) => recovered,
+            Err(e) => {
+                if let Some(aside) = aside {
+                    *library = bring_back(&self.home, &aside).await;
+                }
+                return Err(failed(e));
+            }
+        };
         // In the slot first, so the running Library is never dropped.
         let recovered = library.insert(recovered);
         let summary = recovered.catalog.read(Summary).map_err(internal)?;
@@ -561,6 +639,61 @@ impl Agent {
             files: summary.files,
             versions: summary.versions,
             warnings: read.warnings.into_iter().chain(warnings).collect(),
+        }))
+    }
+
+    async fn devices(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        Ok(to_value(DeviceList {
+            devices: (devices.into_iter())
+                .map(|device| DeviceEntry {
+                    device: device.to_string(),
+                    this: device == library.device,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Removes the Device whose key starts with the digits given.
+    async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
+        let RemoveDevice { device } = parse(params)?;
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let start = device.trim().to_lowercase();
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        let matching: Vec<_> = (devices.into_iter())
+            .filter(|d| !start.is_empty() && d.to_string().starts_with(&start))
+            .collect();
+        let removed = match matching[..] {
+            [] => {
+                return Err(rpc_error(
+                    RpcError::NOT_FOUND,
+                    format!("no Device in the Library starts with {device:?}"),
+                ));
+            }
+            [one] if one == library.device => {
+                return Err(invalid(
+                    "this is the Device asked; remove it from another Device".into(),
+                ));
+            }
+            [one] => one,
+            _ => {
+                return Err(invalid(format!(
+                    "more than one Device starts with {device:?}; give more of its key"
+                )));
+            }
+        };
+        let facts = library::removal(&library.catalog, removed).map_err(internal)?;
+        library
+            .catalog
+            .record(Origin::User, facts)
+            .await
+            .map_err(internal)?;
+        Ok(to_value(DeviceRemoved {
+            device: removed.to_string(),
         }))
     }
 
@@ -593,6 +726,36 @@ impl Agent {
             .ok_or_else(|| internal("there is no Library on this Device"))?;
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
+    }
+}
+
+/// Closes the Library in `slot`, whose Device stopped and is being
+/// replaced, and moves its Catalog and keys aside; returns where. On
+/// failure it stays in `slot`.
+async fn set_aside(home: &Path, slot: &mut Option<Library>) -> Result<PathBuf, String> {
+    let library = slot.as_ref().expect("a Library to set aside");
+    library.close().await?;
+    let device = library.device;
+    drop(slot.take());
+    library::put_aside(home, device)
+}
+
+/// Puts back the Library `set_aside` moved to `aside`, when the one
+/// replacing it could not be made, and opens it again.
+async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
+    if let Err(e) = library::put_back(home, aside) {
+        eprintln!(
+            "fridrive-agent: {e}; the old Library is in {}",
+            aside.display()
+        );
+        return None;
+    }
+    match Library::open(home).await {
+        Ok(library) => library,
+        Err(e) => {
+            eprintln!("fridrive-agent: cannot open the Library put back: {e}");
+            None
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -131,6 +131,8 @@ pub mod method {
     pub const FILES: &str = "files";
     pub const GET: &str = "get";
     pub const RECOVER: &str = "recover";
+    pub const DEVICES: &str = "devices";
+    pub const REMOVE_DEVICE: &str = "remove_device";
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -147,6 +149,12 @@ pub struct Invite {
 /// Device that gave `ticket` to let this one join its Library. The Agent
 /// replies once that Device has the request; the join then waits for it to
 /// be approved, which `join_finish` reports.
+///
+/// On a Device whose Library stopped (`Health::Stopped`), it joins that
+/// Library again as a new Device: the request says, under the old key's
+/// signature, which Device it replaces, and approving it removes that one.
+/// Once the new Library is here, the old keys and Catalog are moved to
+/// `replaced/` in the Agent's folder, never deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Join {
     pub ticket: String,
@@ -158,6 +166,10 @@ pub struct Join {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinCode {
     pub code: String,
+    /// The Device this one joins in place of, by its key, when its Library
+    /// stopped; the user names it when approving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// Parameters of the `approve` call: let the Device asking to join with
@@ -166,12 +178,54 @@ pub struct JoinCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approve {
     pub code: String,
+    /// The Device the one joining replaces, by its key or the start of it:
+    /// needed, and must match, when it replaces one, which approving
+    /// removes; refused otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacing: Option<String>,
 }
 
 /// Result of the `approve` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approved {
     /// The Device now in the Library, by its key.
+    pub device: String,
+    /// The Device it replaces, by its key, now removed from the Library,
+    /// when it joined again in place of one that stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
+}
+
+/// Result of the `devices` call: every Device in the Library, in the order
+/// they were approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceList {
+    pub devices: Vec<DeviceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEntry {
+    /// The Device, by its key.
+    pub device: String,
+    /// Whether it is the Device asked.
+    pub this: bool,
+}
+
+/// Parameters of the `remove_device` call: remove a Device from the
+/// Library for good, named by its key or the start of it, as `devices`
+/// lists it. Its changes made before still count; none made after does,
+/// on any Device, and its Vault's Copies no longer count toward the Rule.
+/// It cannot sync with the other Devices again; it can come back only by
+/// joining as a new Device. This Device cannot remove itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveDevice {
+    pub device: String,
+}
+
+/// Result of the `remove_device` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRemoved {
+    /// The Device removed, by its whole key.
     pub device: String,
 }
 
@@ -217,7 +271,9 @@ pub struct Got {
     pub store: Option<PathBuf>,
 }
 
-/// Parameters of the `recover` call, on a Device without a Library:
+/// Parameters of the `recover` call, on a Device without a Library, or
+/// whose Library stopped (`Health::Stopped`), whose old keys and Catalog
+/// are then moved to `replaced/` and whose old Device is removed:
 /// rebuild the Library whose Recovery phrase is `phrase` from the Stores
 /// in `stores`, absolute paths of folders such as ones on external drives.
 /// Every Catalog Copy in every Store given is taken in, so a Store that
@@ -427,6 +483,10 @@ pub struct Status {
     /// With `Health::Incomplete`, what is wrong, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// With `Health::Stopped`, why this Device stopped writing and what to
+    /// do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 /// The most Files `status` lists in `Status::short`.
@@ -454,6 +514,10 @@ pub enum Health {
     Ok,
     /// Something added is not fully watched; see `Status::problems`.
     Incomplete,
+    /// This Device stopped writing to the Library, as when its Catalog was
+    /// restored from a backup or another Device removed it; see
+    /// `Status::stopped`. It records nothing until it joins again.
+    Stopped,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -507,7 +571,8 @@ impl RpcError {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL: i64 = -32603;
-    /// `init`, `join` or `recover` on a Device that already has a Library.
+    /// `init`, `join` or `recover` on a Device that already has a Library,
+    /// one that has not stopped for `join` and `recover`.
     pub const LIBRARY_EXISTS: i64 = -32001;
     /// A call that needs a Library, on a Device without one.
     pub const NO_LIBRARY: i64 = -32002;
@@ -732,12 +797,32 @@ impl Client {
             .map(drop)
     }
 
-    pub async fn approve(&mut self, code: &str) -> Result<Approved, ClientError> {
+    pub async fn approve(
+        &mut self,
+        code: &str,
+        replacing: Option<&str>,
+    ) -> Result<Approved, ClientError> {
         let params = Approve {
             code: code.to_owned(),
+            replacing: replacing.map(str::to_owned),
         };
         self.call(
             method::APPROVE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn devices(&mut self) -> Result<DeviceList, ClientError> {
+        self.call(method::DEVICES, Value::Null).await
+    }
+
+    pub async fn remove_device(&mut self, device: &str) -> Result<DeviceRemoved, ClientError> {
+        let params = RemoveDevice {
+            device: device.to_owned(),
+        };
+        self.call(
+            method::REMOVE_DEVICE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

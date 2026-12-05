@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 46b658a882e9f9a139ceeaf75dc79e88b7351c2ff9d3c52688a05ff7c9dcbc3c # shrinks to steps = [Write(0, Remove(1))]
+cc 62ed6ef00912d96ab267ba8a52de85a0f906b09b7cd3b0d5e6908841d51ef5fd # shrinks to steps = [Write(0, Remove(2)), Write(2, Remove(0)), Send { from: 2, to: 0, seed: 4475399747211586296 }, Write(0, AddFile(0)), Write(0, Remove(1)), Send { from: 2, to: 0, seed: 0 }]

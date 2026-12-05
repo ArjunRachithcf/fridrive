@@ -171,12 +171,15 @@ async fn a_device_joins_only_once_approved_with_its_code() {
     } else {
         "000-000"
     };
-    let (err, _) = rpc_code(a_client.approve(wrong).await.unwrap_err());
+    let (err, _) = rpc_code(a_client.approve(wrong, None).await.unwrap_err());
     assert_eq!(err, RpcError::NOT_FOUND);
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
 
     // Typed without the dash, it still matches.
-    let approved = a_client.approve(&code.replace('-', "")).await.unwrap();
+    let approved = a_client
+        .approve(&code.replace('-', ""), None)
+        .await
+        .unwrap();
     b_client.join_finish().await.unwrap();
 
     let b_status = b_client.status().await.unwrap();
@@ -314,9 +317,9 @@ async fn one_invite_lets_one_device_in() {
     let b_code = b_client.join(&ticket).await.unwrap().code;
     let c_code = c_client.join(&ticket).await.unwrap().code;
 
-    a_client.approve(&b_code).await.unwrap();
+    a_client.approve(&b_code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
-    let (err, why) = rpc_code(a_client.approve(&c_code).await.unwrap_err());
+    let (err, why) = rpc_code(a_client.approve(&c_code, None).await.unwrap_err());
     assert_eq!(err, RpcError::JOIN_FAILED);
     assert!(why.contains("invite"), "{why}");
     let finished = tokio::time::timeout(Duration::from_secs(60), c_client.join_finish());

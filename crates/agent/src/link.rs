@@ -17,6 +17,9 @@
 //!   root key and its Catalog's changes; the new Device answers `ok` once
 //!   it holds the Library. A Device approved that never takes the Library
 //!   holds nothing: its random Device key is gone with the request.
+//!   A Device whose Library stopped (ADR 0010) asks with `rejn` instead,
+//!   followed by its old key and that key's signature over the new one
+//!   for this Library; approving it also removes the old Device.
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
@@ -27,7 +30,11 @@
 //!   make the very Version the Catalog records.
 //!
 //! A Device not approved in the Library is refused on either before it
-//! sends or is sent anything.
+//! sends or is sent anything. A removed one may still sync to hand over
+//! its changes, so a removal it made itself reaches the Library, but is
+//! sent none and is then told it was removed (`REMOVED`). That word alone,
+//! unsigned, never stops it: `fri status` shows it, and it stops only once
+//! a signed removal of it is in its Catalog.
 //!
 //! # Keeping in sync
 //!
@@ -57,7 +64,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, Removed, VersionId,
+    Versions,
 };
 use fridrive_vault::Vault;
 use iroh::Watcher;
@@ -84,6 +92,7 @@ const NO_INVITE: u32 = 4;
 const NOT_HELD: u32 = 5;
 const TOO_SLOW: u32 = 6;
 const REPLACED: u32 = 7;
+const REMOVED: u32 = 8;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -275,6 +284,8 @@ struct Shared {
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
+    /// The Devices that last said this one was removed.
+    removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
 }
 
 impl Default for Shared {
@@ -287,6 +298,7 @@ impl Default for Shared {
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
             refused: Mutex::default(),
+            removed_by: Mutex::default(),
         }
     }
 }
@@ -331,6 +343,8 @@ struct Waiting {
     id: u64,
     code: String,
     device: DeviceId,
+    /// The Device it replaces, whose key signed that it does.
+    replaces: Option<DeviceId>,
     /// The secret of the invite it came with.
     invite: [u8; 16],
     /// Takes where to say whether the new Device got the Library.
@@ -416,13 +430,16 @@ pub struct Links {
     health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
     batch_bytes: usize,
+    /// Says when the Library closes.
+    stop: watch::Receiver<bool>,
 }
 
 impl Links {
     /// Binds this Device's endpoint, answers other Devices and keeps this
     /// Catalog in sync with theirs, telling `health` how each sync goes and
-    /// syncing again at once when `woke` says the Device woke from sleep.
-    /// Addresses are kept in `home`.
+    /// syncing again at once when `woke` says the Device woke from sleep,
+    /// until `stop` says the Library closes. Addresses are kept in `home`.
+    #[allow(clippy::too_many_arguments)] // each is a part of the Library
     pub async fn start(
         home: &Path,
         device_key: &[u8; 32],
@@ -431,6 +448,7 @@ impl Links {
         vault: Arc<Mutex<Vault>>,
         health: Arc<Health>,
         woke: watch::Receiver<()>,
+        stop: watch::Receiver<bool>,
     ) -> Result<Links, String> {
         let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
         let endpoint = bind(device_key, alpns).await?;
@@ -446,6 +464,7 @@ impl Links {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .map_or(MAX_OPS, |n: usize| n.min(MAX_OPS)),
+            stop,
         };
         let serving = Serving {
             catalog,
@@ -463,6 +482,12 @@ impl Links {
         DeviceId(*self.endpoint.id().as_bytes())
     }
 
+    /// Closes this Device's endpoint, ending every Link, once the Library
+    /// said it closes.
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+
     /// Wakes a worker for each other approved Device after every change to
     /// the Catalog, every `SYNC_EVERY`, when this Device's addresses change
     /// and when it wakes from sleep, starting one for each Device approved
@@ -473,6 +498,7 @@ impl Links {
         let mut changes = self.catalog.changes();
         let mut addr = self.endpoint.watch_addr();
         let mut workers: HashMap<DeviceId, tokio::sync::watch::Sender<()>> = HashMap::new();
+        let mut stop = self.stop.clone();
         loop {
             match self.catalog.read(Devices) {
                 Ok(devices) => {
@@ -492,6 +518,7 @@ impl Links {
             }
             tokio::select! {
                 open = changes.next() => if !open { return },
+                _ = stop.changed() => return,
                 () = tokio::time::sleep(every) => {}
                 moved = addr.updated() => {
                     if moved.is_err() {
@@ -519,8 +546,12 @@ impl Links {
     /// starts being reached, not at every try.
     async fn sync_worker(self, device: DeviceId, mut woken: tokio::sync::watch::Receiver<()>) {
         let mut failing = false;
+        let mut stop = self.stop.clone();
         loop {
             woken.borrow_and_update();
+            if !self.current(device) {
+                return;
+            }
             match self.sync(device).await {
                 Ok(()) if failing => {
                     failing = false;
@@ -533,10 +564,24 @@ impl Links {
                 }
                 Err(_) => {}
             }
-            if woken.changed().await.is_err() {
-                return;
+            tokio::select! {
+                woke = woken.changed() => if woke.is_err() { return },
+                _ = stop.changed() => return,
             }
         }
+    }
+
+    /// The Devices that, at their last sync with this one, said it was
+    /// removed from the Library. Unsigned, so only shown, never acted on.
+    pub fn removed_by(&self) -> Vec<DeviceId> {
+        let removed_by = self.shared.removed_by.lock().expect("never poisoned");
+        removed_by.iter().copied().collect()
+    }
+
+    /// Whether `device` is still in the Library: a Device removed is synced
+    /// with no more.
+    fn current(&self, device: DeviceId) -> bool {
+        (self.catalog.read(Devices)).is_ok_and(|current| current.contains(&device))
     }
 
     /// Keeps `to` as where its Device is, and syncs with it.
@@ -555,6 +600,9 @@ impl Links {
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
         let synced = async {
             for _ in 0..MAX_ROUNDS {
+                if !self.current(device) {
+                    return Err("that Device was removed from the Library".to_owned());
+                }
                 let (here, there) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
                     break;
@@ -598,6 +646,17 @@ impl Links {
         // Taken before closing, which would make it this Device's own.
         let reason = conn.close_reason();
         conn.close(0u32.into(), b"done");
+        let removed = matches!(
+            &reason,
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == REMOVED.into()
+        );
+        let mut removed_by = self.shared.removed_by.lock().expect("never poisoned");
+        match removed {
+            true => removed_by.insert(device),
+            false => synced.is_ok() && removed_by.remove(&device),
+        };
+        drop(removed_by);
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
@@ -626,10 +685,15 @@ impl Links {
         }
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
-        let lacking = self
-            .catalog
-            .ops_after_within(&theirs, self.batch_bytes)
-            .map_err(|e| failed(&e))?;
+        // Checked here, just before choosing what to send: a Device removed,
+        // even while this sync was under way, is sent nothing, though its
+        // own changes are taken in.
+        let lacking = match self.current(device_of(conn)) {
+            true => (self.catalog)
+                .ops_after_within(&theirs, self.batch_bytes)
+                .map_err(|e| failed(&e))?,
+            false => OpBatch::default(),
+        };
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
@@ -726,8 +790,16 @@ impl Links {
     }
 
     /// Lets the Device asking to join with `code` into the Library, once it
-    /// holds it. Returns that Device.
-    pub async fn approve(&self, code: &str) -> Result<DeviceId, Refusal> {
+    /// holds it. Returns that Device, and the Device it replaces, now
+    /// removed, if any. A request to replace a Device is approved only
+    /// when `replacing` names that Device (its key or the start of it), so
+    /// the user sees which Device goes before it does; a request that
+    /// replaces none, only when `replacing` is `None`.
+    pub async fn approve(
+        &self,
+        code: &str,
+        replacing: Option<&str>,
+    ) -> Result<(DeviceId, Option<DeviceId>), Refusal> {
         let code = digits(code);
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -736,7 +808,27 @@ impl Links {
                 .collect();
             match matching[..] {
                 [] => return Err(Refusal::NotFound),
-                [i] => waiting.remove(i),
+                [i] => {
+                    let named = replacing.map(|r| r.trim().to_lowercase());
+                    match (waiting[i].replaces, named) {
+                        (None, None) => {}
+                        (Some(old), Some(named))
+                            if !named.is_empty() && old.to_string().starts_with(&named) => {}
+                        (Some(old), _) => {
+                            return Err(Refusal::Failed(format!(
+                                "this Device joins in place of Device {old}, which approving \
+                                 it removes; to let it, run `fri approve {code} --replacing {}`",
+                                &old.to_string()[..8]
+                            )));
+                        }
+                        (None, Some(_)) => {
+                            return Err(Refusal::Failed(
+                                "this Device replaces none; approve it without --replacing".into(),
+                            ));
+                        }
+                    }
+                    waiting.remove(i)
+                }
                 _ => {
                     // Never guess between two requests.
                     waiting.retain(|w| w.code != code);
@@ -762,7 +854,7 @@ impl Links {
             .await
             .map_err(|_| gone())?
             .map_err(Refusal::Failed)?;
-        Ok(request.device)
+        Ok((request.device, request.replaces))
     }
 }
 
@@ -828,9 +920,19 @@ impl Serving {
             let mut hello = [0; 20];
             recv.read_exact(&mut hello).await.ok()?;
             let invite: [u8; 16] = hello[4..].try_into().expect("16 bytes");
-            (&hello[..4] == b"join").then_some((send, recv, invite))
+            let replacing = match &hello[..4] {
+                b"join" => None,
+                b"rejn" => {
+                    let mut claim = [0; 96];
+                    recv.read_exact(&mut claim).await.ok()?;
+                    Some(claim)
+                }
+                _ => return None,
+            };
+            Some((send, recv, invite, replacing))
         };
-        let Ok(Some((mut send, mut recv, invite))) = tokio::time::timeout(HELLO_WAIT, hello).await
+        let Ok(Some((mut send, mut recv, invite, replacing))) =
+            tokio::time::timeout(HELLO_WAIT, hello).await
         else {
             conn.close(0u32.into(), b"not a request to join");
             return Ok(());
@@ -842,6 +944,16 @@ impl Serving {
             );
             return Ok(());
         }
+        let replaces = match replacing {
+            None => None,
+            Some(claim) => match self.replaced(device, &claim) {
+                Ok(old) => Some(old),
+                Err(why) => {
+                    conn.close(NO_INVITE.into(), why.as_bytes());
+                    return Ok(());
+                }
+            },
+        };
         let code = digits(&join_code(conn)?);
         let (approve, approved) = oneshot::channel();
         let id = {
@@ -858,6 +970,7 @@ impl Serving {
                 id,
                 code,
                 device,
+                replaces,
                 invite,
                 approve,
             });
@@ -880,21 +993,51 @@ impl Serving {
         let Some(done) = done else {
             return Ok(());
         };
-        let handed = self.hand_over(device, &mut send, &mut recv).await;
+        let handed = self.hand_over(device, replaces, &mut send, &mut recv).await;
         let _ = done.send(handed.clone());
         handed
     }
 
-    /// Approves `device` and sends it the Library, so the changes it makes
-    /// as soon as it holds it are taken in here.
+    /// The Device a request to join from `device` replaces, from `claim`:
+    /// that Device's key, then its signature that `device` replaces it in
+    /// this Library. It must be a Device of this Library other than this
+    /// one, current or already removed.
+    fn replaced(&self, device: DeviceId, claim: &[u8; 96]) -> Result<DeviceId, String> {
+        let old = DeviceId(claim[..32].try_into().expect("32 bytes"));
+        let sig = ed25519_dalek::Signature::from_bytes(claim[32..].try_into().expect("64 bytes"));
+        let library = crate::library::library_id(&self.library_key);
+        let signed = ed25519_dalek::VerifyingKey::from_bytes(&old.0)
+            .and_then(|key| key.verify_strict(&crate::library::replacement(library, device), &sig));
+        let read = |e: fridrive_catalog::Error| e.to_string();
+        let known = self.catalog.read(Devices).map_err(read)?.contains(&old)
+            || self.catalog.read(Removed).map_err(read)?.contains(&old);
+        if signed.is_err() || !known || old == self.links.device() {
+            return Err(
+                "this Device asks to replace one that is not in the Library, \
+                        or cannot show it may"
+                    .into(),
+            );
+        }
+        Ok(old)
+    }
+
+    /// Approves `device`, removing the Device it `replaces` if that is
+    /// still in the Library, and sends it the Library, so the changes it
+    /// makes as soon as it holds it are taken in here.
     async fn hand_over(
         &self,
         device: DeviceId,
+        replaces: Option<DeviceId>,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(), String> {
+        let mut facts = vec![Fact::DeviceApproved { device }];
+        let current = self.catalog.read(Devices).map_err(|e| e.to_string())?;
+        if let Some(old) = replaces.filter(|old| current.contains(old)) {
+            facts.extend(crate::library::removal(&self.catalog, old)?);
+        }
         self.catalog
-            .record(Origin::User, vec![Fact::DeviceApproved { device }])
+            .record(Origin::User, facts)
             .await
             .map_err(|e| e.to_string())?;
         let handed = async {
@@ -926,22 +1069,32 @@ impl Serving {
     }
 
     /// Whether the Device at the other end of `conn` is approved in the
-    /// Library; one that is not is told so and the connection closed.
+    /// Library; one that is not is told so, or that it was removed, and
+    /// the connection closed.
     fn approved(&self, conn: &Connection) -> Result<bool, String> {
-        let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
-        if devices.contains(&device_of(conn)) {
+        if self.links.current(device_of(conn)) {
             return Ok(true);
         }
-        conn.close(
-            NOT_APPROVED.into(),
-            b"this Device is not approved in the Library",
-        );
+        match self.was_removed(conn)? {
+            true => tell_removed(conn),
+            false => conn.close(
+                NOT_APPROVED.into(),
+                b"this Device is not approved in the Library",
+            ),
+        }
         Ok(false)
     }
 
-    /// Syncs with an approved Device that asked to.
+    fn was_removed(&self, conn: &Connection) -> Result<bool, String> {
+        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
+        Ok(removed.contains(&device_of(conn)))
+    }
+
+    /// Syncs with an approved Device that asked to. A removed one hands
+    /// over its changes, is sent none, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
-        if !self.approved(conn)? {
+        let removed = !self.links.current(device_of(conn)) && self.was_removed(conn)?;
+        if !removed && !self.approved(conn)? {
             return Ok(());
         }
         let device = device_of(conn);
@@ -956,6 +1109,10 @@ impl Serving {
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
+        if removed {
+            tell_removed(conn);
+            return Ok(());
+        }
         // Let go before answering: the asker's next sync, once it has the
         // answer, then never closes this one as one it gave up.
         drop(syncing);
@@ -1132,17 +1289,38 @@ pub struct Handed {
     pub by: DeviceId,
 }
 
+/// Closes `conn`, telling the Device at the other end it was removed.
+fn tell_removed(conn: &Connection) {
+    conn.close(
+        REMOVED.into(),
+        b"this Device was removed from the Library; join it again",
+    );
+}
+
+/// Where the Device that gave `ticket` is.
+pub fn ticket_addr(ticket: &str) -> Result<EndpointAddr, String> {
+    Ok(read_ticket(ticket)?.0)
+}
+
 impl Joining {
     /// Asks the Device that gave `ticket`, as the Device whose key is
-    /// `device_key`.
-    pub async fn ask(device_key: &[u8; 32], ticket: &str) -> Result<Joining, String> {
+    /// `device_key`, in place of the Device `replacing` names with its
+    /// signature (`Library::replaced_by`), if any.
+    pub async fn ask(
+        device_key: &[u8; 32],
+        ticket: &str,
+        replacing: Option<(DeviceId, [u8; 64])>,
+    ) -> Result<Joining, String> {
         let (to, invite) = read_ticket(ticket)?;
         let endpoint = bind(device_key, Vec::new()).await?;
         let asked = async {
             let conn = connect(&endpoint, to.clone(), JOIN_ALPN).await?;
             let failed = |e: &dyn std::fmt::Display| format!("asking to join failed: {e}");
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let hello = [b"join".as_slice(), &invite].concat();
+            let hello = match replacing {
+                None => [b"join".as_slice(), &invite].concat(),
+                Some((old, sig)) => [b"rejn".as_slice(), &invite, &old.0, &sig].concat(),
+            };
             send.write_all(&hello).await.map_err(|e| failed(&e))?;
             let code = join_code(&conn)?;
             // Once the other Device holds the request, so the code can be

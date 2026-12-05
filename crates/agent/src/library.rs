@@ -17,6 +17,10 @@
 //! <home>/downloads/         Versions being downloaded, emptied at start
 //!                           (see `get`)
 //! <home>/vault/             the Vault
+//! <home>/replaced/<device>-<ms>/
+//!                           the Catalog and keys of a Device that stopped
+//!                           (ADR 0010) and was replaced by joining again or
+//!                           recovering; kept, never deleted
 //! ```
 //!
 //! The keys sit in files readable only by the user for now; moving them to
@@ -28,9 +32,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, Reason,
-    StoreId, StoreKind, Stores, SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin, Placements,
+    Reason, Stopped, StoreId, StoreKind, Stores, SystemClock,
 };
+use fridrive_store::catalog_copies;
+use tokio::sync::watch;
 
 use fridrive_vault::Vault;
 
@@ -59,6 +65,10 @@ pub struct Library {
     pub downloads: PathBuf,
     /// The Library root key, which opens the Copies in every Store.
     pub library_key: [u8; 32],
+    /// This Device's key, which signs that a new Device replaces it.
+    device_key: [u8; 32],
+    /// Tells the Library's tasks to stop, for `close`.
+    stop: watch::Sender<bool>,
     home: PathBuf,
 }
 
@@ -73,6 +83,8 @@ enum Founding {
     Recovered {
         ops: Vec<OpBatch>,
         stores: Vec<(StoreId, PathBuf)>,
+        /// The Device that stopped here, if any, removed once recovered.
+        replaces: Option<DeviceId>,
     },
 }
 
@@ -101,8 +113,19 @@ impl Library {
             .mode(0o700)
             .create(&downloads)
             .map_err(|e| format!("cannot create {}: {e}", downloads.display()))?;
-        let vault_store = vault_store(&catalog, device, vault.id()).await?;
+        // A change of its own in a Store's Catalog Copy that this Catalog
+        // lacks shows it was rolled back: found before anything is written.
+        take_in_stores(&catalog, device, &library_key).await;
+        if catalog.stopped().map_err(|e| e.to_string())?.is_none() {
+            vault_store(&catalog, device, vault.id()).await?;
+        }
+        let vault_store = (catalog.read(Stores).map_err(|e| e.to_string())?)
+            .into_iter()
+            .find(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
+            .map(|s| s.store)
+            .unwrap_or_else(StoreId::new);
         let vault = Arc::new(Mutex::new(vault));
+        let stop = watch::Sender::new(false);
         let health = Arc::new(Health::open(home.join("health.json")));
         let woke = wake::start();
         let links = Links::start(
@@ -113,6 +136,7 @@ impl Library {
             vault.clone(),
             health.clone(),
             woke.subscribe(),
+            stop.subscribe(),
         )
         .await?;
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
@@ -126,6 +150,7 @@ impl Library {
             library_key,
             health.clone(),
             woke.subscribe(),
+            stop.subscribe(),
         );
         catalog_copies::start(
             catalog.clone(),
@@ -133,6 +158,7 @@ impl Library {
             device,
             id.clone(),
             library_key,
+            stop.subscribe(),
         );
         Ok(Some(Library {
             catalog,
@@ -145,8 +171,73 @@ impl Library {
             vault_store,
             downloads,
             library_key,
+            device_key,
+            stop,
             home: home.to_owned(),
         }))
+    }
+
+    /// Stops every task of this Library and closes its Catalog and Vault,
+    /// so its files can be moved. Fails, leaving it stopping, if a task
+    /// does not let go within `CLOSE_WAIT`.
+    pub async fn close(&self) -> Result<(), String> {
+        self.stop.send_replace(true);
+        self.folders.stop();
+        self.links.close().await;
+        let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
+        // Held here twice: by the Library and by its Links.
+        while Arc::strong_count(&self.catalog) > 2 || Arc::strong_count(&self.vault) > 1 {
+            if tokio::time::Instant::now() > deadline {
+                return Err("the Library is still busy; try again".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    /// Why this Device stopped writing, if it did, and what to do, in
+    /// words.
+    pub fn stopped(&self) -> Result<Option<String>, String> {
+        let Some(why) = self.catalog.stopped().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let why = match why {
+            Stopped::RolledBack => {
+                "this Device's Catalog was rolled back, as when restored from a backup, \
+                 so it stopped writing rather than reuse its change numbers"
+            }
+            Stopped::Removed => "another Device removed this one from the Library",
+            Stopped::NotApproved => {
+                "the Device that let this one into the Library was removed before it \
+                 did, so no approval of this Device counts and it stopped writing"
+            }
+        };
+        let others: Vec<String> = (self.catalog.read(Devices).map_err(|e| e.to_string())?)
+            .into_iter()
+            .filter(|d| *d != self.device)
+            .map(|d| d.to_string()[..8].to_owned())
+            .collect();
+        Ok(Some(match others.is_empty() {
+            false => format!(
+                "{why}. Join the Library again as a new Device: run `fri invite` on \
+                 another Device ({}) and `fri join <ticket>` here; approving it there \
+                 removes this Device's old key",
+                others.join(", ")
+            ),
+            true => format!(
+                "{why}, and no other Device is left to let it join again. Run \
+                 `fri recover <store folder>...` here with the Recovery phrase"
+            ),
+        }))
+    }
+
+    /// This Device's key's signature that the Device `new` replaces it in
+    /// the Library `library`.
+    pub fn replaced_by(&self, new: DeviceId) -> [u8; 64] {
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_key);
+        key.sign(&replacement(library_id(&self.library_key), new))
+            .to_bytes()
     }
 
     /// Creates a new Library in `home`. Either every part of it is in place
@@ -159,7 +250,8 @@ impl Library {
     }
 
     /// Takes in the Library the Device `by` handed over, as the Device whose
-    /// key is `device`, the same way `create` makes one.
+    /// key is `device`, the same way `create` makes one. A Library that
+    /// stopped must be put aside (`put_aside`) first.
     pub async fn join(
         home: &Path,
         library_key: [u8; 32],
@@ -184,13 +276,21 @@ impl Library {
     /// in: every Catalog Copy opens only with the Library key, which only
     /// the Library's own Devices held. Each Store is now reached by this
     /// Device, at its folder here.
+    ///
+    /// `replaces` is the Device that stopped here, put aside (`put_aside`)
+    /// first, if any: it is removed from the Library.
     pub async fn recover(
         home: &Path,
         library_key: [u8; 32],
         ops: Vec<OpBatch>,
         stores: Vec<(StoreId, PathBuf)>,
+        replaces: Option<DeviceId>,
     ) -> Result<(Library, Vec<String>), String> {
-        let recovered = Founding::Recovered { ops, stores };
+        let recovered = Founding::Recovered {
+            ops,
+            stores,
+            replaces,
+        };
         Library::found(home, library_key, random_key()?, recovered).await
     }
 
@@ -283,8 +383,17 @@ impl Library {
                         ));
                     }
                 }
-                Founding::Recovered { ops, stores } => {
+                Founding::Recovered {
+                    ops,
+                    stores,
+                    replaces,
+                } => {
                     warnings = take_in(&catalog, ops, this, stores).await?;
+                    let current = catalog.read(Devices).map_err(|e| e.to_string())?;
+                    if let Some(old) = replaces.filter(|old| current.contains(old)) {
+                        let facts = removal(&catalog, old)?;
+                        (catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
+                    }
                 }
             }
             drop(catalog); // closes SQLite cleanly before the rename
@@ -326,6 +435,120 @@ impl Library {
 }
 
 const PHRASE_SHOWN: &str = "phrase-shown";
+
+/// How long `close` waits for the Library's tasks to let go.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the old key of a Device that stopped signs, so a new Device it
+/// is replaced by can show it.
+pub(crate) fn replacement(library: LibraryId, new: DeviceId) -> Vec<u8> {
+    [b"fridrive replace".as_slice(), &library.0, &new.0].concat()
+}
+
+/// The Facts that remove `device` from the Library: its removal, and the
+/// loss of its Vault's Copies, which no Device serves any more.
+pub(crate) fn removal(catalog: &Catalog, device: DeviceId) -> Result<Vec<Fact>, String> {
+    let vaults: Vec<StoreId> = (catalog.read(Stores).map_err(|e| e.to_string())?)
+        .into_iter()
+        .filter(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
+        .map(|s| s.store)
+        .collect();
+    let mut facts = vec![Fact::DeviceRemoved { device }];
+    for placement in catalog.read(Placements).map_err(|e| e.to_string())? {
+        facts.extend(
+            (placement.stores.iter())
+                .filter(|store| vaults.contains(store))
+                .map(|&store| Fact::CopyLost {
+                    version: placement.version,
+                    store,
+                }),
+        );
+    }
+    Ok(facts)
+}
+
+/// Takes in the Catalog Copies in the local-disk Stores `device` reaches,
+/// so a Catalog rolled back finds out before it writes. A Store that
+/// cannot be read is left for the Catalog's Copies keeper to report.
+async fn take_in_stores(catalog: &Catalog, device: DeviceId, library_key: &[u8; 32]) {
+    let Ok(stores) = catalog.read(Stores) else {
+        return;
+    };
+    let id = library_id(library_key).to_string();
+    let key = *library_key;
+    let read = tokio::task::spawn_blocking(move || {
+        let mut found = Vec::new();
+        for store in stores {
+            let StoreKind::LocalDisk { device: of, path } = store.kind else {
+                continue;
+            };
+            if of != device {
+                continue;
+            }
+            let disk = crate::mover::local_disk(&id, store.store, path);
+            if let Ok(copies) = catalog_copies(&disk, &key) {
+                found.extend(copies.copies.into_iter().map(|c| c.catalog));
+            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+    for bytes in read {
+        if let Ok(ops) = OpBatch::from_bytes(&bytes)
+            && let Err(e) = catalog.merge(ops).await
+        {
+            eprintln!("fridrive-agent: cannot take in a Store's Catalog Copy: {e}");
+        }
+    }
+}
+
+/// Moves the Catalog and keys of the Library in `home`, whose Device
+/// `device` stopped and is being replaced, to `replaced/`, so a new one can
+/// be made; returns where. Nothing is deleted or overwritten. The Library
+/// must be closed.
+pub fn put_aside(home: &Path, device: DeviceId) -> Result<PathBuf, String> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let aside = home.join("replaced").join(format!("{device}-{ms}"));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&aside)
+        .map_err(|e| format!("cannot create {}: {e}", aside.display()))?;
+    for name in AWAY {
+        let from = home.join(name);
+        if exists(&from)? {
+            std::fs::rename(&from, aside.join(name))
+                .map_err(|e| format!("cannot move {} aside: {e}", from.display()))?;
+        }
+    }
+    Ok(aside)
+}
+
+/// Puts back what `put_aside` moved to `aside`, when the Library replacing
+/// it could not be made.
+pub fn put_back(home: &Path, aside: &Path) -> Result<(), String> {
+    for name in AWAY {
+        let from = aside.join(name);
+        if exists(&from)? {
+            std::fs::rename(&from, home.join(name))
+                .map_err(|e| format!("cannot put {} back: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// What `put_aside` moves: the Catalog, with what SQLite may have left
+/// beside it, and the keys. The Vault and the watched folders stay, for
+/// the new Device.
+const AWAY: [&str; 4] = [
+    "library.sqlite",
+    "library.sqlite-wal",
+    "library.sqlite-shm",
+    "keys",
+];
 
 /// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
 /// recovered on the Device `this`, which then reaches each of `stores` at

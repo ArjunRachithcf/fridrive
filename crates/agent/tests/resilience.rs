@@ -223,7 +223,7 @@ async fn two_devices(
     let mut b_client = b_agent.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
-    a_client.approve(&code).await.unwrap();
+    a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
     (a_agent, b_agent)
 }

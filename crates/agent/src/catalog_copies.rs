@@ -45,6 +45,7 @@ pub fn start(
     device: DeviceId,
     library: String,
     library_key: [u8; 32],
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let wait = ms_from_env("FRIDRIVE_CATALOG_WAIT_MS", CATALOG_WAIT);
     let mut keeper = Keeper {
@@ -60,7 +61,18 @@ pub fn start(
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
         loop {
-            tokio::time::sleep_until(next_close(wait).into()).await;
+            tokio::select! {
+                () = tokio::time::sleep_until(next_close(wait).into()) => {}
+                _ = stop.changed() => return,
+            }
+            // A Device that stopped writing leaves the Stores' Copies as
+            // they are: they may hold changes of its own it lacks.
+            if catalog.stopped().ok().flatten().is_some() {
+                tokio::select! {
+                    _ = changes.next() => continue,
+                    _ = stop.changed() => return,
+                }
+            }
             let ran = tokio::task::spawn_blocking(move || {
                 let retry = keeper.round();
                 (keeper, retry)
@@ -86,6 +98,7 @@ pub fn start(
             // The task holds the Catalog, so it lasts as long as the Agent.
             tokio::select! {
                 _ = changes.next() => {}
+                _ = stop.changed() => return,
                 () = wait => {}
             }
         }

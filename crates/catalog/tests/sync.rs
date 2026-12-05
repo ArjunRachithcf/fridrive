@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack, LibraryId,
-    LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, StoreId, StoreKind, Stores,
-    Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
+    LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, Removed, StoreId,
+    StoreKind, Stores, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -88,7 +88,8 @@ const DISKS: [&str; 2] = ["/mnt/x", "/mnt/y"];
 /// Everything a Catalog answers about the records written in a run.
 fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
     let mut out = format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        catalog.read(Removed).unwrap(),
         catalog.read(Summary).unwrap(),
         catalog.read(Stores).unwrap(),
         catalog.read(LibraryRule).unwrap(),
@@ -124,6 +125,7 @@ async fn rebuilt(catalog: &Catalog, n: u8, ids: &Ids) -> String {
 
 #[derive(Default)]
 struct Ids {
+    devices: Vec<DeviceId>,
     files: Vec<FileId>,
     versions: Vec<VersionId>,
     stores: Vec<StoreId>,
@@ -143,6 +145,7 @@ enum Write {
     CopyAdded(usize, usize),
     CopyLost(usize, usize),
     Rule(u32),
+    Remove(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +163,13 @@ enum Step {
 }
 
 fn write() -> impl Strategy<Value = Write> {
+    prop_oneof![
+        12 => any_write(),
+        1 => (0..3usize).prop_map(Write::Remove),
+    ]
+}
+
+fn any_write() -> impl Strategy<Value = Write> {
     let i = || 0..8usize;
     prop_oneof![
         (0..PATHS.len()).prop_map(Write::AddFile),
@@ -263,6 +273,9 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
             store: pick(&ids.stores, *s)?,
         },
         Write::Rule(n) => Fact::RuleSet { min_copies: *n },
+        Write::Remove(d) => Fact::DeviceRemoved {
+            device: pick(&ids.devices, *d)?,
+        },
     })
 }
 
@@ -286,7 +299,10 @@ fn shuffled<T: Clone>(items: &[T], mut seed: u64) -> Vec<T> {
 
 async fn run(steps: Vec<Step>) {
     let devices = library(3).await;
-    let mut ids = Ids::default();
+    let mut ids = Ids {
+        devices: devices.iter().map(|d| d.key.device()).collect(),
+        ..Ids::default()
+    };
     for step in steps {
         match step {
             Step::Write(d, write) => {
@@ -670,6 +686,7 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
         files: vec![FileId::new(), FileId::new()],
         versions: vec![VersionId::new(), VersionId::new()],
         stores: vec![StoreId::new(), StoreId::new()],
+        ..Ids::default()
     };
     catalog_from_before_the_log(&path, &key, &ids);
     let clock = Arc::new(ManualClock(AtomicU64::new(9_000)));

@@ -137,6 +137,7 @@ pub fn start(
     library_key: [u8; 32],
     health: Arc<Health>,
     mut woke: watch::Receiver<()>,
+    mut stop: watch::Receiver<bool>,
 ) {
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
     let check_every = ms_from_env("FRIDRIVE_CHECK_MS", CHECK);
@@ -173,6 +174,16 @@ pub fn start(
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
         loop {
+            if *stop.borrow() {
+                return;
+            }
+            // A Device that stopped writing records no Copy, so it puts none.
+            if catalog.stopped().ok().flatten().is_some() {
+                tokio::select! {
+                    _ = changes.next() => continue,
+                    _ = stop.changed() => return,
+                }
+            }
             let ran = tokio::task::spawn_blocking(move || {
                 let again = mover.round();
                 (mover, again)
@@ -207,6 +218,7 @@ pub fn start(
             // The task holds the Catalog, so it lasts as long as the Agent.
             tokio::select! {
                 _ = changes.next() => {}
+                _ = stop.changed() => return,
                 () = wait => {}
                 () = woken => {
                     // Checked and tried again now: a disk may have been
