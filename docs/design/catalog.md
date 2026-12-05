@@ -6,7 +6,7 @@ Chosen after designing it three ways (`catalog-a-minimal.md`, `catalog-b-flexibl
 impl Catalog {
     fn open(db: Db, library: LibraryId, key: DeviceKey, clock: Arc<dyn Clock>) -> Result<Catalog>; // every op names its Library
     async fn record(&self, by: Origin, facts: Vec<Fact>) -> Result<Receipt>; // every write, one Action
-    fn read<Q: Query>(&self, q: Q) -> Result<Q::Output>;  // Summary, FileAt, Versions, Get; later Search, ReviewQueue, Actions, Placements
+    fn read<Q: Query>(&self, q: Q) -> Result<Q::Output>;  // Summary, FileAt, Versions, Get, ReviewQueue; later Search, Actions, Placements
     fn changes(&self) -> Changes;                         // coalesced stream; Lagged means re-read
     async fn claim(&self, kinds: &[JobKind]) -> Result<Option<Lease>>;
     async fn undo(&self, action: ActionId) -> Result<UndoReport>;

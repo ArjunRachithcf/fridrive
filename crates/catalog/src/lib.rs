@@ -3,7 +3,8 @@
 //! the SQLite schema stays inside this crate.
 //!
 //! This cut holds Devices, Files, their Versions, which Files are in the
-//! Trash, the Stores, the Library's Rule and the Copies each Store holds,
+//! Trash, the Stores, the Library's Rule, the Copies each Store holds and
+//! the Review queue's questions about two Files found at one path,
 //! tells listeners when it changes, and keeps every change in a signed log
 //! that Devices exchange with `ops_after` and `merge` (ADR 0003). Jobs,
 //! Undo and Trash expiry arrive with the tickets that need them.
@@ -185,6 +186,23 @@ pub enum Fact {
     /// path again changes nothing; the same `file` at a different path, or a
     /// different File at a path another File holds, is an error.
     FileAdded { file: FileId, path: PathBuf },
+    /// A File appeared at `path` on this Device where the Catalog holds
+    /// `beside`, a File this Device never held, with other contents
+    /// (ADR 0011). Both stay at `path`, and neither takes the other's
+    /// Versions; the Review queue asks whether they are one File
+    /// (`ReviewQueue`). A `file` the Catalog knows, or a `beside` that is
+    /// not at `path`, is an error.
+    FileAddedBeside {
+        file: FileId,
+        path: PathBuf,
+        beside: FileId,
+    },
+    /// The user's answer to the Review queue's question about `file`, found
+    /// beside another File (`FileAddedBeside`). The first answer in the
+    /// order changes apply is the one every Device keeps; any later one
+    /// changes nothing. Answering a question the Catalog does not hold, or
+    /// one already answered, is an error.
+    Answered { file: FileId, answer: Answer },
     /// A File was renamed or moved; it keeps its identity. `path` follows
     /// the rules on `FileAt`. A File already at `path` is no longer at any
     /// path; it keeps its Versions.
@@ -248,6 +266,20 @@ pub enum Fact {
     CopyLost { version: VersionId, store: StoreId },
 }
 
+/// What the user says about two Files found at one path (ADR 0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// They are one File: the File found second joins the one found first.
+    /// Their Versions become one history, the one modified last the
+    /// newest, and the File found second is that File from then on: a
+    /// change any Device records to it is recorded to the File it joined.
+    SameFile,
+    /// They are two Files: the one found second is renamed
+    /// `name (<Device>).ext`, after the first 8 digits of the key of the
+    /// Device it was found on.
+    DifferentFiles,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     /// How many Facts were submitted, including replays that changed nothing.
@@ -267,7 +299,7 @@ mod sealed {
 
 /// How many Devices, Files and Versions the Library has. Every File counts,
 /// including one in the Trash or no longer at any path: it still has its
-/// Versions.
+/// Versions. A File that joined another (`Answer::SameFile`) is that File.
 pub struct Summary;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,7 +321,7 @@ impl sealed::Run for Summary {
         };
         Ok(SummaryOutput {
             devices: count("devices WHERE id NOT IN (SELECT device FROM removed)")?,
-            files: count("files")?,
+            files: count("files WHERE id NOT IN (SELECT file FROM asked WHERE answer = 0)")?,
             versions: count("versions")?,
         })
     }
@@ -356,6 +388,9 @@ pub enum Stopped {
 /// are dropped, and on macOS the name is put in Unicode NFC, since APFS
 /// treats NFC and NFD spellings as one name. Case is never folded: APFS
 /// volumes can be case-sensitive.
+///
+/// Two Files can be at one path while the Review queue asks about them
+/// (`FileAddedBeside`); this gives the one that was there first.
 pub struct FileAt(pub PathBuf);
 
 impl Query for FileAt {}
@@ -369,6 +404,8 @@ impl sealed::Run for FileAt {
 
 /// A File's Versions, oldest first, in the order of the changes that
 /// recorded them; a clock that goes backwards does not reorder history.
+/// Those of a File that joined another (`Answer::SameFile`) are that
+/// File's.
 pub struct Versions(pub FileId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,8 +429,9 @@ impl sealed::Run for Versions {
             "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
              WHERE file = ?1 ORDER BY seq",
         )?;
+        let file = joined(db, self.0)?;
         Ok(stmt
-            .query_map([self.0.0.as_slice()], |r| {
+            .query_map([file.0.as_slice()], |r| {
                 Ok(Version {
                     version: VersionId(r.get(0)?),
                     path: PathBuf::from(OsString::from_vec(r.get(1)?)),
@@ -407,7 +445,8 @@ impl sealed::Run for Versions {
     }
 }
 
-/// What the Catalog knows about one File, if it knows it.
+/// What the Catalog knows about one File, if it knows it. For a File that
+/// joined another (`Answer::SameFile`), what it knows about that File.
 pub struct Get(pub FileId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,7 +468,7 @@ impl sealed::Run for Get {
                 "SELECT files.path, trash.trashed_ms FROM files
                  LEFT JOIN trash ON trash.file = files.id
                  WHERE files.id = ?1",
-                [self.0.0.as_slice()],
+                [joined(db, self.0)?.0.as_slice()],
                 |r| {
                     Ok(FileRecord {
                         path: r
@@ -469,6 +508,51 @@ impl sealed::Run for Files {
                 Ok(Listed {
                     file: FileId(r.get(0)?),
                     path: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The Review queue: every question waiting for the user, oldest first.
+/// For now each asks whether two Files found at one path are one File
+/// (`FileAddedBeside`, ADR 0011).
+pub struct ReviewQueue;
+
+/// Two Files found at one path; `Fact::Answered` answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The File found second, which the question is about.
+    pub file: FileId,
+    /// The File that was there first.
+    pub beside: FileId,
+    /// Where `file` is, in canonical form.
+    pub path: PathBuf,
+    /// The Device that found `file`.
+    pub device: DeviceId,
+    /// When it was found, by that Device's clock.
+    pub asked_ms: u64,
+}
+
+impl Query for ReviewQueue {}
+
+impl sealed::Run for ReviewQueue {
+    type Output = Vec<Question>;
+    fn run(&self, db: &Connection) -> Result<Vec<Question>> {
+        let mut stmt = db.prepare(
+            "SELECT asked.file, asked.beside, files.path, asked.device, asked.asked_ms
+             FROM asked JOIN files ON files.id = asked.file
+             WHERE asked.answer IS NULL AND files.path IS NOT NULL
+             ORDER BY asked.rowid",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Question {
+                    file: FileId(r.get(0)?),
+                    beside: FileId(r.get(1)?),
+                    path: PathBuf::from(OsString::from_vec(r.get(2)?)),
+                    device: DeviceId(r.get(3)?),
+                    asked_ms: r.get::<_, i64>(4)? as u64,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -653,6 +737,7 @@ fn canonical_fact(fact: &Fact) -> Result<Fact> {
     match &mut fact {
         Fact::FileAdded { path, .. }
         | Fact::FileMoved { path, .. }
+        | Fact::FileAddedBeside { path, .. }
         | Fact::VersionAdded { path, .. }
         | Fact::StoreMoved { path, .. }
         | Fact::StoreReached { path, .. }
@@ -669,13 +754,26 @@ fn shown(path: &[u8]) -> String {
     Path::new(OsStr::from_bytes(path)).display().to_string()
 }
 
-/// The File at a canonical path, if any.
+/// The File at a canonical path, if any: of two there (`FileAddedBeside`),
+/// the first.
 fn holder(db: &Connection, path: &[u8]) -> Result<Option<FileId>> {
     Ok(db
-        .query_row("SELECT id FROM files WHERE path = ?1", [path], |r| {
-            r.get(0).map(FileId)
-        })
+        .prepare_cached("SELECT id FROM files WHERE path = ?1 ORDER BY rowid LIMIT 1")?
+        .query_row([path], |r| r.get(0).map(FileId))
         .optional()?)
+}
+
+/// The File `file` is: the one it joined, if it did (`Answer::SameFile`).
+fn joined(db: &Connection, mut file: FileId) -> Result<FileId> {
+    let mut stmt = db.prepare_cached("SELECT beside FROM asked WHERE file = ?1 AND answer = 0")?;
+    // A File joins only one recorded before it, so this ends.
+    while let Some(into) = stmt
+        .query_row([file.0.as_slice()], |r| r.get(0).map(FileId))
+        .optional()?
+    {
+        file = into;
+    }
+    Ok(file)
 }
 
 /// Where a File is: `None` when the Catalog does not know it, `Some(None)`
@@ -785,7 +883,9 @@ impl Catalog {
              );
              CREATE TABLE IF NOT EXISTS files (
                  id BLOB PRIMARY KEY,
-                 path BLOB UNIQUE, -- NULL once another File moved onto it
+                 -- NULL once another File moved onto it. Two Files share a
+                 -- path only while the Review queue asks about them.
+                 path BLOB,
                  added_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS versions (
@@ -830,11 +930,50 @@ impl Catalog {
                  device BLOB PRIMARY KEY,
                  removed_at_ms INTEGER NOT NULL
              );
+             -- A File found at a path beside one its Device never held,
+             -- and the answer to whether they are one (ADR 0011).
+             CREATE TABLE IF NOT EXISTS asked (
+                 file BLOB PRIMARY KEY REFERENCES files (id),
+                 beside BLOB NOT NULL REFERENCES files (id),
+                 device BLOB NOT NULL,  -- the Device that found it
+                 asked_ms INTEGER NOT NULL,
+                 answer INTEGER         -- NULL waiting, 0 same, 1 different
+             );
              -- Why this Device stopped writing, if it did; not an op.
              CREATE TABLE IF NOT EXISTS stopped (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  why TEXT NOT NULL
              );",
+        )?;
+        // A Catalog made before two Files could share a path. SQLite's
+        // way to change a constraint: a new table, the rows copied with
+        // their rowids, renamed in place.
+        let unique_paths: bool = conn.query_row(
+            "SELECT count(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'files' AND sql LIKE '%path BLOB UNIQUE%'",
+            [],
+            |r| r.get(0),
+        )?;
+        if unique_paths {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 BEGIN;
+                 CREATE TABLE files_shared (
+                     id BLOB PRIMARY KEY,
+                     path BLOB,
+                     added_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO files_shared (rowid, id, path, added_at_ms)
+                     SELECT rowid, id, path, added_at_ms FROM files;
+                 DROP TABLE files;
+                 ALTER TABLE files_shared RENAME TO files;
+                 COMMIT;
+                 PRAGMA foreign_keys = ON;",
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS files_by_path ON files (path)",
+            [],
         )?;
         conn.execute_batch(log::SCHEMA)?;
         conn.execute_batch(standing::SCHEMA)?;

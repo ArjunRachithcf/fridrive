@@ -23,8 +23,8 @@ use crate::{DeviceId, Result};
 
 /// The tables ops change. Every write to them goes through `apply` with an
 /// op `during`, or the rewind log no longer reverses them.
-pub(crate) const TABLES: [&str; 8] = [
-    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies",
+pub(crate) const TABLES: [&str; 9] = [
+    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies", "asked",
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -211,7 +211,8 @@ fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
 pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     during(db, None)?;
     for table in [
-        "copies", "trash", "versions", "files", "stores", "rule", "removed", "devices", "rewind",
+        "asked", "copies", "trash", "versions", "files", "stores", "rule", "removed", "devices",
+        "rewind",
     ] {
         // In parts: SQLite keeps every row a statement changes in memory
         // until it ends (`temp_store`).

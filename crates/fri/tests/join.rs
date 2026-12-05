@@ -173,3 +173,47 @@ fn approving_a_code_nobody_asked_with_says_so() {
     let err = text(out.stderr);
     assert!(err.contains("no Device is asking to join"), "{err}");
 }
+
+#[test]
+fn two_devices_with_different_files_at_one_path_are_asked_and_answered() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a_agent, _b_agent) = (start(a.path()), start(b.path()));
+    join(a.path(), b.path());
+    // One folder both Devices watch, in turn: the same path on each.
+    let folder = tempfile::tempdir().unwrap();
+    let watched = std::fs::canonicalize(folder.path()).unwrap();
+    let saved = watched.join("note.txt");
+    std::fs::write(&saved, b"written on A").unwrap();
+    let add = |home: &Path| fri(home, &["add", watched.to_str().unwrap()]);
+    assert!(add(a.path()).status.success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !text(fri(b.path(), &["files"]).stdout).contains("note.txt") {
+        assert!(Instant::now() < deadline, "B never listed A's File");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(a_agent);
+    std::fs::write(&saved, b"written on B, too").unwrap();
+    assert!(add(b.path()).status.success());
+
+    let status = text(fri(b.path(), &["status"]).stdout);
+    assert!(status.contains("Review:   1 question waiting"), "{status}");
+    let review = text(fri(b.path(), &["review"]).stdout);
+    assert!(review.contains("1 question waits"), "{review}");
+    assert!(
+        review.contains(&format!("{} is on two Devices", saved.display())),
+        "{review}"
+    );
+    let id = after(&review, "fri review ");
+    let answered = fri(b.path(), &["review", &id, "different"]);
+    assert!(answered.status.success(), "{}", text(answered.stderr));
+    let shown = text(answered.stdout);
+    assert!(shown.contains("note ("), "{shown}");
+
+    let status = text(fri(b.path(), &["status"]).stdout);
+    assert!(!status.contains("Review:"), "{status}");
+    let review = text(fri(b.path(), &["review"]).stdout);
+    assert!(review.contains("Nothing waits"), "{review}");
+    let listed = text(fri(b.path(), &["files"]).stdout);
+    assert_eq!(listed.matches("note").count(), 2, "{listed}");
+    assert!(!fri(b.path(), &["review", &id, "maybe"]).status.success());
+}

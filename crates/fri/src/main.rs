@@ -5,8 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Rule, Status,
-    StoreEntry, home, shown_time, socket_path,
+    Client, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Review, Rule,
+    SamePathAnswer, Status, StoreEntry, home, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -68,6 +68,15 @@ commands:
                  stays on this Device
   versions <file>
                  list a File's Versions, oldest first
+  review         list the questions FriDrive could not settle on its own,
+                 such as two Devices with different files at one path;
+                 both are kept until answered, and nothing waits on them
+  review <id> same | different
+                 answer one, named by its id or the start of it: `same`
+                 makes them one File, the one modified last its newest
+                 Version; `different` keeps two Files and renames the one
+                 found second after its Device. The answer reaches every
+                 Device
   restore <file> --at <time>
                  bring back the newest Version FriDrive had recorded by
                  that time; the one it has now stays in history. A File in
@@ -133,6 +142,8 @@ fn main() {
             runtime.block_on(get(&args[1], args.get(2).map(String::as_str)))
         }
         Some("versions") if args.len() == 2 => runtime.block_on(versions(&args[1])),
+        Some("review") if args.len() == 1 => runtime.block_on(review()),
+        Some("review") if args.len() == 3 => runtime.block_on(answer(&args[1], &args[2])),
         Some("restore") if args.len() == 4 && args[2] == "--at" => {
             runtime.block_on(restore(&args[1], &args[3]))
         }
@@ -247,6 +258,61 @@ async fn remove_device(device: &str) -> Result<(), Box<dyn std::error::Error>> {
          unaware, both are removed.",
         removed.device
     );
+    Ok(())
+}
+
+async fn review() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    print!("{}", render_review(&agent.review().await?));
+    Ok(())
+}
+
+fn render_review(review: &Review) -> String {
+    let mut out = match review.questions.len() {
+        0 => return "Nothing waits in the Review queue.\n".into(),
+        1 => "1 question waits in the Review queue.\n".to_string(),
+        n => format!("{n} questions wait in the Review queue.\n"),
+    };
+    for q in &review.questions {
+        let id = short(&q.id);
+        let found = format!("found on Device {}:", short(&q.device));
+        let width = found.len();
+        out.push_str(&format!(
+            "\n{} is on two Devices, with different contents.\n\
+             \x20 {found} {} bytes, modified {}\n\
+             \x20 {:<width$} {} bytes, modified {}\n\
+             \x20 one File:  fri review {id} same\n\
+             \x20 two Files: fri review {id} different\n",
+            q.path.display(),
+            q.found.size,
+            shown_time(q.found.modified_ms),
+            "there first:",
+            q.there_first.size,
+            shown_time(q.there_first.modified_ms),
+        ));
+    }
+    out
+}
+
+async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let answer = match answer {
+        "same" => SamePathAnswer::SameFile,
+        "different" => SamePathAnswer::DifferentFiles,
+        other => return Err(format!("answer `same` or `different`, not {other:?}").into()),
+    };
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let answered = agent.answer(id, answer).await?;
+    match answer {
+        SamePathAnswer::SameFile => println!(
+            "One File now, at {}: the one modified last is its newest Version, the \
+             other an older one.",
+            answered.path.display()
+        ),
+        SamePathAnswer::DifferentFiles => println!(
+            "Two Files: the one found second is now {}.",
+            answered.path.display()
+        ),
+    }
     Ok(())
 }
 
@@ -592,6 +658,13 @@ fn render(status: &Status) -> String {
     }
     if let Some(why) = &status.stopped {
         out.push_str(&format!("  {why}\n"));
+    }
+    match status.questions {
+        0 => {}
+        1 => out.push_str("Review:   1 question waiting; `fri review` shows it\n"),
+        n => out.push_str(&format!(
+            "Review:   {n} questions waiting; `fri review` shows them\n"
+        )),
     }
     if status.health == Health::NoLibrary {
         return out;

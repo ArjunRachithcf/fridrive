@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -133,6 +133,8 @@ pub mod method {
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
     pub const REMOVE_DEVICE: &str = "remove_device";
+    pub const REVIEW: &str = "review";
+    pub const ANSWER: &str = "answer";
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -227,6 +229,69 @@ pub struct RemoveDevice {
 pub struct DeviceRemoved {
     /// The Device removed, by its whole key.
     pub device: String,
+}
+
+/// Result of the `review` call: the Review queue, the questions FriDrive
+/// could not settle on its own, oldest first. Nothing waits on them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub questions: Vec<SamePath>,
+}
+
+/// Two Files found at one path on two Devices with different contents
+/// (ADR 0011): are they one File? Both are kept until it is answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamePath {
+    /// The question, named by the File found second; `answer` takes it or
+    /// the start of it.
+    pub id: String,
+    pub path: PathBuf,
+    /// The Device the File found second was found on, by its key.
+    pub device: String,
+    /// When it was found, in milliseconds since the Unix epoch.
+    pub asked_ms: u64,
+    /// The newest Version of the File found second.
+    pub found: Newest,
+    /// The newest Version of the File that was there first.
+    pub there_first: Newest,
+}
+
+/// A File's newest Version, as `review` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Newest {
+    pub size: u64,
+    /// The file's modified time, in milliseconds since the Unix epoch.
+    pub modified_ms: u64,
+}
+
+/// Parameters of the `answer` call: answers the question `id` names (as
+/// `review` lists it, or the start of it). The answer syncs to every
+/// Device; if two Devices answer at once, the first answer counts
+/// everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerQuestion {
+    pub id: String,
+    pub answer: SamePathAnswer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamePathAnswer {
+    /// One File: the one modified last becomes its newest Version, the
+    /// other is kept as an older Version.
+    SameFile,
+    /// Two Files: both stay, and the one found second is renamed
+    /// `name (<Device>).ext`, after the start of the key of the Device it
+    /// was found on.
+    DifferentFiles,
+}
+
+/// Result of the `answer` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    /// Where the File found second is now: its new name, or, joined, the
+    /// path of the one File.
+    pub path: PathBuf,
 }
 
 /// Result of the `files` call: every File at a path and not in the Trash,
@@ -480,6 +545,9 @@ pub struct Status {
     /// Versions were recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub short: Vec<ShortFile>,
+    /// How many questions wait in the Review queue; `review` lists them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub questions: u64,
     /// With `Health::Incomplete`, what is wrong, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
@@ -823,6 +891,26 @@ impl Client {
         };
         self.call(
             method::REMOVE_DEVICE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn review(&mut self) -> Result<Review, ClientError> {
+        self.call(method::REVIEW, Value::Null).await
+    }
+
+    pub async fn answer(
+        &mut self,
+        id: &str,
+        answer: SamePathAnswer,
+    ) -> Result<Answered, ClientError> {
+        let params = AnswerQuestion {
+            id: id.to_owned(),
+            answer,
+        };
+        self.call(
+            method::ANSWER,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

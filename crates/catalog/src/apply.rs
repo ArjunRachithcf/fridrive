@@ -5,6 +5,9 @@
 //! the same way everywhere, so a clash resolves in clock order instead (a
 //! newer File at a path takes it; a newer Rule replaces the older), and an
 //! op whose File, Version or Store is not known yet changes nothing.
+//!
+//! A File that joined another (`Answer::SameFile`) is that File: a change
+//! to it is made to the File it joined (`joined`).
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -14,8 +17,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::log::{self, Body};
 use crate::{
-    DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId, StoreKind,
-    VAULT, VersionId, holder, place, shown, to_i64,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId,
+    StoreKind, VAULT, VersionId, holder, joined, place, shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -71,6 +74,39 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 }
             }
         }
+        Fact::FileAddedBeside { file, path, beside } => {
+            if place(db, *file)?.is_some() {
+                return Err(Error(format!("File {file} is already recorded")));
+            }
+            if place(db, *beside)?.flatten().as_deref() != Some(bytes(path)) {
+                return Err(Error(format!(
+                    "File {beside} is not at {}",
+                    shown(bytes(path))
+                )));
+            }
+        }
+        Fact::Answered { file, .. } => {
+            let answer: Option<Option<i64>> = db
+                .query_row(
+                    "SELECT answer FROM asked WHERE file = ?1",
+                    [file.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match answer {
+                None => {
+                    return Err(Error(format!(
+                        "the Review queue holds no question about File {file}"
+                    )));
+                }
+                Some(Some(_)) => {
+                    return Err(Error(format!(
+                        "the question about File {file} was already answered"
+                    )));
+                }
+                Some(None) => {}
+            }
+        }
         Fact::VersionAdded {
             file,
             version,
@@ -80,6 +116,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
             modified_ms,
         } => {
             known(db, *file)?;
+            let file = &joined(db, *file)?;
             let same: Option<bool> = db
                 .query_row(
                     "SELECT file = ?2 AND path = ?3 AND content = ?4
@@ -241,9 +278,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             path,
             replaces,
         } => {
-            let n = match place(db, *file)? {
+            let file = joined(db, *file)?;
+            let n = match place(db, file)? {
                 None => 0,
-                Some(at) => put(db, *file, at, bytes(path), *replaces)?,
+                Some(at) => put(db, file, at, bytes(path), *replaces)?,
             };
             return Ok(n > 0);
         }
@@ -277,7 +315,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     if let Some(older) = holder(db, path)? {
                         db.execute(
                             "UPDATE files SET path = ?2 WHERE id = ?1",
-                            params![older.0.as_slice(), aside(db, path)?],
+                            params![older.0.as_slice(), free_name(db, path, "conflict")?],
                         )?;
                     }
                     db.execute(
@@ -288,11 +326,63 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 Some(at) => put(db, *file, at, path, None)?,
             }
         }
+        Fact::FileAddedBeside { file, path, beside } => {
+            if place(db, *file)?.is_some() {
+                return Ok(false);
+            }
+            db.execute(
+                "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
+                params![file.0.as_slice(), bytes(path), at],
+            )?;
+            if place(db, *beside)?.is_some() {
+                db.execute(
+                    "INSERT INTO asked (file, beside, device, asked_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![file.0.as_slice(), beside.0.as_slice(), by.0.as_slice(), at],
+                )?;
+            }
+            1
+        }
+        Fact::Answered { file, answer } => {
+            let waiting: Option<([u8; 16], [u8; 32])> = db
+                .query_row(
+                    "SELECT beside, device FROM asked WHERE file = ?1 AND answer IS NULL",
+                    [file.0.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((beside, device)) = waiting else {
+                return Ok(false);
+            };
+            let code = match answer {
+                Answer::SameFile => 0,
+                Answer::DifferentFiles => 1,
+            };
+            db.execute(
+                "UPDATE asked SET answer = ?2 WHERE file = ?1",
+                params![file.0.as_slice(), code],
+            )?;
+            match answer {
+                Answer::SameFile => join(db, *file, joined(db, FileId(beside))?)?,
+                Answer::DifferentFiles => {
+                    if let Some(Some(at)) = place(db, *file)? {
+                        let short = &DeviceId(device).to_string()[..8];
+                        db.execute(
+                            "UPDATE files SET path = ?2 WHERE id = ?1",
+                            params![file.0.as_slice(), free_name(db, &at, short)?],
+                        )?;
+                    }
+                }
+            }
+            1
+        }
         // Logged as `Body::Moved`, which says what it replaced.
-        Fact::FileMoved { file, path } => match place(db, *file)? {
-            None => 0,
-            Some(at) => put(db, *file, at, bytes(path), None)?,
-        },
+        Fact::FileMoved { file, path } => {
+            let file = joined(db, *file)?;
+            match place(db, file)? {
+                None => 0,
+                Some(at) => put(db, file, at, bytes(path), None)?,
+            }
+        }
         Fact::VersionAdded {
             file,
             version,
@@ -301,6 +391,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             size,
             modified_ms,
         } => {
+            let file = &joined(db, *file)?;
             if place(db, *file)?.is_none() {
                 return Ok(false);
             }
@@ -321,7 +412,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             )?
         }
         Fact::FileTrashed { file } => {
-            if place(db, *file)?.is_none() {
+            let file = joined(db, *file)?;
+            if place(db, file)?.is_none() {
                 return Ok(false);
             }
             db.execute(
@@ -329,9 +421,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 params![file.0.as_slice(), at],
             )?
         }
-        Fact::FilePutBack { file } => {
-            db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
-        }
+        Fact::FilePutBack { file } => db.execute(
+            "DELETE FROM trash WHERE file = ?1",
+            [joined(db, *file)?.0.as_slice()],
+        )?,
         Fact::StoreAdded { store, kind } => {
             let (name, device, path, vault) = columns(kind);
             db.execute(
@@ -528,7 +621,7 @@ fn put(
     if let Some(other) = holder(db, path)?.filter(|other| *other != file) {
         let to = match replaces == Some(other) {
             true => None,
-            false => Some(aside(db, path)?),
+            false => Some(free_name(db, path, "conflict")?),
         };
         db.execute(
             "UPDATE files SET path = ?2 WHERE id = ?1",
@@ -541,9 +634,57 @@ fn put(
     )?)
 }
 
-/// The first free path beside `path` named after it: `notes (conflict).txt`,
-/// then `notes (conflict 2).txt`, and so on.
-fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
+/// Joins `file` to `into` (`Answer::SameFile`): its Versions become
+/// `into`'s, the one modified last the newest, and it is at no path.
+/// `into` is in the Trash only if both were.
+fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
+    if file == into {
+        return Ok(());
+    }
+    let newest = |f: FileId| -> Result<Option<(i64, i64)>> {
+        Ok(db
+            .query_row(
+                "SELECT seq, modified_ms FROM versions WHERE file = ?1
+                 ORDER BY seq DESC LIMIT 1",
+                [f.0.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    };
+    let (theirs, ours) = (newest(into)?, newest(file)?);
+    db.execute(
+        "UPDATE versions SET file = ?2 WHERE file = ?1",
+        params![file.0.as_slice(), into.0.as_slice()],
+    )?;
+    if let (Some((a, a_ms)), Some((b, b_ms))) = (theirs, ours) {
+        // On a tie the one recorded last stays the newest.
+        let behind = match a_ms.cmp(&b_ms) {
+            std::cmp::Ordering::Greater if a < b => Some(a),
+            std::cmp::Ordering::Less if b < a => Some(b),
+            _ => None,
+        };
+        if let Some(seq) = behind {
+            db.execute(
+                "UPDATE versions SET seq = (SELECT max(seq) + 1 FROM versions) WHERE seq = ?1",
+                [seq],
+            )?;
+        }
+    }
+    let trashed = |f: FileId| exists(db, "SELECT 1 FROM trash WHERE file = ?1", &f.0);
+    if !trashed(file)? {
+        db.execute("DELETE FROM trash WHERE file = ?1", [into.0.as_slice()])?;
+    }
+    db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
+    db.execute(
+        "UPDATE files SET path = NULL WHERE id = ?1",
+        [file.0.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// The first free path beside `path` named after it with `label`, such as
+/// `notes (conflict).txt`, then `notes (conflict 2).txt`, and so on.
+fn free_name(db: &Connection, path: &[u8], label: &str) -> Result<Vec<u8>> {
     let slash = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
     let (dir, name) = path.split_at(slash);
     // Before the last dot, or before `.tar.gz` and the like; a leading dot,
@@ -556,8 +697,8 @@ fn aside(db: &Connection, path: &[u8]) -> Result<Vec<u8>> {
     let (stem, ext) = name.split_at(dot);
     for n in 1u64.. {
         let label = match n {
-            1 => " (conflict)".to_string(),
-            n => format!(" (conflict {n})"),
+            1 => format!(" ({label})"),
+            n => format!(" ({label} {n})"),
         };
         let candidate = [dir, stem, label.as_bytes(), ext].concat();
         if holder(db, &candidate)?.is_none() {

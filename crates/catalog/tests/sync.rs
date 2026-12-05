@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, Removed, StoreId,
-    StoreKind, Stores, Summary, VersionId, Versions,
+    Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
+    LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, Removed, ReviewQueue,
+    StoreId, StoreKind, Stores, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -88,7 +88,8 @@ const DISKS: [&str; 2] = ["/mnt/x", "/mnt/y"];
 /// Everything a Catalog answers about the records written in a run.
 fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
     let mut out = format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        catalog.read(ReviewQueue).unwrap(),
         catalog.read(Removed).unwrap(),
         catalog.read(Summary).unwrap(),
         catalog.read(Stores).unwrap(),
@@ -134,6 +135,10 @@ struct Ids {
 #[derive(Debug, Clone)]
 enum Write {
     AddFile(usize),
+    /// A new File beside the `n`th one, at its path.
+    AddBeside(usize),
+    /// Answers the question about the `n`th File; true for the same File.
+    Answer(usize, bool),
     Move(usize, usize),
     AddVersion(usize, u8),
     Trash(usize),
@@ -173,6 +178,8 @@ fn any_write() -> impl Strategy<Value = Write> {
     let i = || 0..8usize;
     prop_oneof![
         (0..PATHS.len()).prop_map(Write::AddFile),
+        i().prop_map(Write::AddBeside),
+        (i(), any::<bool>()).prop_map(|(f, same)| Write::Answer(f, same)),
         (i(), 0..PATHS.len()).prop_map(|(f, p)| Write::Move(f, p)),
         (i(), any::<u8>()).prop_map(|(f, b)| Write::AddVersion(f, b)),
         i().prop_map(Write::Trash),
@@ -212,6 +219,20 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
                 path: PATHS[*p].into(),
             }
         }
+        Write::AddBeside(f) => {
+            let beside = pick(&ids.files, *f)?;
+            let path = device.catalog.read(Get(beside)).unwrap()?.path?;
+            let file = FileId::new();
+            ids.files.push(file);
+            Fact::FileAddedBeside { file, path, beside }
+        }
+        Write::Answer(f, same) => Fact::Answered {
+            file: pick(&ids.files, *f)?,
+            answer: match same {
+                true => Answer::SameFile,
+                false => Answer::DifferentFiles,
+            },
+        },
         Write::Move(f, p) => Fact::FileMoved {
             file: pick(&ids.files, *f)?,
             path: PATHS[*p].into(),

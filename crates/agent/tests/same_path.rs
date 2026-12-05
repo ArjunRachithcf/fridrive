@@ -1,0 +1,265 @@
+//! Two Devices with a file at the same path (ADR 0011), through real Agents
+//! on this machine: the Devices share one watched folder, used by one at a
+//! time, so the same path holds what each found there.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use fridrive_protocol::{
+    Client, ClientError, FileEntry, RpcError, SamePathAnswer, Status, socket_path,
+};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+
+    async fn status(&self) -> Status {
+        self.client().await.status().await.unwrap()
+    }
+
+    async fn files(&self) -> Vec<FileEntry> {
+        self.client().await.files().await.unwrap().files
+    }
+
+    /// This Device's key.
+    async fn key(&self) -> String {
+        let devices = self.client().await.devices().await.unwrap().devices;
+        devices.into_iter().find(|d| d.this).unwrap().device
+    }
+}
+
+async fn start(home: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Homes for `n` Devices and the one folder they watch, resolved.
+struct Dirs {
+    _root: tempfile::TempDir,
+    homes: Vec<PathBuf>,
+    watched: PathBuf,
+}
+
+fn dirs(n: usize) -> Dirs {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let homes: Vec<PathBuf> = (0..n).map(|i| real.join(format!("h{i}"))).collect();
+    let watched = real.join("watched");
+    for dir in homes.iter().chain([&watched]) {
+        std::fs::create_dir(dir).unwrap();
+    }
+    Dirs {
+        _root: root,
+        homes,
+        watched,
+    }
+}
+
+/// A first Device that made the Library and recorded `notes.txt` with
+/// `contents`, then each other Device, joined through the one before it
+/// (so the two reach each other) and holding that File.
+async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
+    let first = start(&dirs.homes[0]).await;
+    let mut client = first.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    std::fs::write(dirs.watched.join("notes.txt"), contents).unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    let mut agents = vec![first];
+    for home in &dirs.homes[1..] {
+        let agent = start(home).await;
+        let mut joining = agent.client().await;
+        let mut before = agents.last().unwrap().client().await;
+        let ticket = before.invite().await.unwrap().ticket;
+        let code = joining.join(&ticket).await.unwrap().code;
+        before.approve(&code, None).await.unwrap();
+        joining.join_finish().await.unwrap();
+        wait_until("the new Device holds the File", async || {
+            agent.files().await.len() == 1
+        })
+        .await;
+        agents.push(agent);
+    }
+    agents
+}
+
+fn notes(dirs: &Dirs) -> PathBuf {
+    dirs.watched.join("notes.txt")
+}
+
+#[tokio::test]
+async fn a_file_like_the_one_another_device_has_there_joins_it() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"the very same words").await;
+    let b = agents.pop().unwrap();
+    // A stops, and B finds the same file at the same path.
+    drop(agents);
+    b.client().await.add(&dirs.watched).await.unwrap();
+
+    let status = b.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (1, 1, 0));
+    let on_b = b.files().await;
+    assert_eq!(on_b.len(), 1);
+    assert!(!on_b[0].placeholder, "B's Vault holds it now: {on_b:?}");
+
+    // A, back, sees no new Version and still holds its File.
+    let a = start(&dirs.homes[0]).await;
+    let b_key = b.key().await;
+    wait_until("A hears that B's Vault holds a Copy", async || {
+        a.status()
+            .await
+            .stores
+            .iter()
+            .any(|s| s.device.as_deref() == Some(&b_key) && s.last_copy_ms.is_some())
+    })
+    .await;
+    let status = a.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (1, 1, 0));
+    assert!(!a.files().await[0].placeholder);
+}
+
+#[tokio::test]
+async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
+    let dirs = dirs(3);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let (c, b) = (agents.pop().unwrap(), agents.pop().unwrap());
+    // B and C reach each other without A.
+    let b_key = b.key().await;
+    wait_until("C has synced with B", async || {
+        let status = c.status().await;
+        status
+            .syncs
+            .iter()
+            .any(|s| s.device == b_key && s.last_sync_ms.is_some())
+    })
+    .await;
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes, longer").unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+
+    let status = b.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (2, 2, 1));
+    let mut sizes: Vec<(PathBuf, u64)> = (b.files().await.into_iter())
+        .map(|f| (f.path, f.size))
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, vec![(notes(&dirs), 9), (notes(&dirs), 21)]);
+
+    // C hears of it and answers: two Files.
+    wait_until("C sees the question", async || {
+        c.status().await.questions == 1
+    })
+    .await;
+    let review = c.client().await.review().await.unwrap();
+    let [question] = &review.questions[..] else {
+        panic!("{review:?}");
+    };
+    assert_eq!(question.path, notes(&dirs));
+    assert_eq!(question.device, b_key);
+    assert_eq!((question.found.size, question.there_first.size), (21, 9));
+    let id = &question.id[..8];
+    let answered = c
+        .client()
+        .await
+        .answer(id, SamePathAnswer::DifferentFiles)
+        .await
+        .unwrap();
+    let renamed = dirs.watched.join(format!("notes ({}).txt", &b_key[..8]));
+    assert_eq!(answered.path, renamed);
+
+    wait_until("B has the answer", async || b.status().await.questions == 0).await;
+    let mut paths: Vec<PathBuf> = (b.files().await.into_iter()).map(|f| f.path).collect();
+    paths.sort();
+    assert_eq!(paths, vec![renamed.clone(), notes(&dirs)]);
+    // Answered once is answered.
+    let again = c.client().await.answer(id, SamePathAnswer::SameFile).await;
+    match again {
+        Err(ClientError::Rpc(RpcError { code, .. })) => assert_eq!(code, RpcError::NOT_FOUND),
+        other => panic!("{other:?}"),
+    }
+
+    // B goes on saving its file; it is B's File that changes, not A's.
+    std::fs::write(notes(&dirs), b"B's notes, edited").unwrap();
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+    let files = b.files().await;
+    let size_of = |path: &Path| files.iter().find(|f| f.path == path).unwrap().size;
+    assert_eq!(size_of(&renamed), 17);
+    assert_eq!(size_of(&notes(&dirs)), 9);
+}
+
+#[tokio::test]
+async fn same_file_makes_one_file_with_the_newer_one_newest() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes, newer").unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let review = b.client().await.review().await.unwrap();
+    let id = review.questions[0].id.clone();
+
+    let answered = b
+        .client()
+        .await
+        .answer(&id, SamePathAnswer::SameFile)
+        .await
+        .unwrap();
+    assert_eq!(answered.path, notes(&dirs));
+    let status = b.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (1, 2, 0));
+    let on_b = b.files().await;
+    assert_eq!(on_b.len(), 1);
+    assert_eq!(on_b[0].size, 20);
+    assert!(!on_b[0].placeholder);
+    let history = b.client().await.versions(&notes(&dirs)).await.unwrap();
+    let sizes: Vec<u64> = history.versions.iter().map(|v| v.size).collect();
+    assert_eq!(sizes, vec![9, 20]);
+
+    // B's next save is a Version of the one File.
+    std::fs::write(notes(&dirs), b"B, later").unwrap();
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+    assert_eq!(b.files().await[0].size, 8);
+}
