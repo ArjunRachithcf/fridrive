@@ -670,3 +670,51 @@ async fn a_file_moved_over_the_one_this_device_found_replaces_that_one() {
         assert_eq!(catalog.read(ReviewQueue).unwrap(), vec![]);
     }
 }
+
+#[tokio::test]
+async fn after_different_files_a_move_over_the_old_path_never_drops_the_file_there_first() {
+    let (a, b) = two().await;
+    let (f, g) = found_on_both(&a, &b).await;
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::Answered {
+                file: g,
+                answer: Answer::DifferentFiles,
+            }],
+        )
+        .await
+        .unwrap();
+    // B's disk still holds G at the old path; B moves another file over it.
+    let z = FileId::new();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileAdded {
+                file: z,
+                path: "/home/u/z.txt".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::FileMoved {
+                file: z,
+                path: NOTES.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    send(&b, &a).await;
+    for catalog in [&a.catalog, &b.catalog] {
+        assert_eq!(catalog.read(FileAt(NOTES.into())).unwrap(), Some(z));
+        // F, which B never held, moves aside and stays listed.
+        let listed: Vec<FileId> = (catalog.read(Files).unwrap().into_iter())
+            .map(|l| l.file)
+            .collect();
+        assert!(listed.contains(&f) && listed.contains(&g), "{listed:?}");
+        assert_eq!(shared_paths(catalog), Vec::<PathBuf>::new());
+    }
+}

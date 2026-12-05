@@ -249,13 +249,20 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
 pub(crate) fn body(db: &Connection, fact: Fact, by: DeviceId) -> Result<Body> {
     Ok(match fact {
         Fact::FileMoved { file, path } => {
-            // Of two Files at the path, the one this Device found there is
-            // the one on its disk, which the move replaced.
+            // A File this Device found beside another at the path is the
+            // one on its disk, which the move replaced: while the question
+            // waits, and after `Answer::DifferentFiles` renamed it in the
+            // Library but not on its disk. The File there first, which
+            // this Device never held, is not replaced, and moves aside.
             let found: Option<FileId> = db
                 .query_row(
-                    "SELECT asked.file FROM asked JOIN files ON files.id = asked.file
-                     WHERE files.path = ?1 AND asked.device = ?2 AND asked.answer IS NULL
-                     ORDER BY files.rowid LIMIT 1",
+                    "SELECT asked.file FROM asked
+                     JOIN files AS found ON found.id = asked.file
+                     JOIN files AS first ON first.id = asked.beside
+                     WHERE asked.device = ?2
+                       AND ((asked.answer IS NULL AND found.path = ?1)
+                            OR (asked.answer = 1 AND first.path = ?1))
+                     ORDER BY asked.rowid DESC LIMIT 1",
                     params![bytes(&path), by.0.as_slice()],
                     |r| r.get(0).map(FileId),
                 )
@@ -350,6 +357,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 return Ok(false);
             }
             let path = bytes(path);
+            // Beside the File it is, should it have joined another.
+            let beside = &joined(db, *beside)?;
             let ask = asks(db, *file, path, *beside)?;
             if !ask {
                 // `beside` left the path, or shares it with a File added

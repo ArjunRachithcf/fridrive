@@ -350,7 +350,7 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     match restore(&b, &notes(&dirs)).await {
         Err(ClientError::Rpc(RpcError { code, message })) => {
             assert_eq!(code, RpcError::NOT_FOUND);
-            assert!(message.contains("not on this Device yet"), "{message}");
+            assert!(message.contains("`fri get"), "{message}");
         }
         other => panic!("{other:?}"),
     }

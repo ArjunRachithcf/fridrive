@@ -1669,7 +1669,10 @@ impl Source {
         // What is on disk was recorded above, so it is the newest Version,
         // unless this File joined another (`Answer::SameFile`) whose newest
         // came from another Device: then it is an older one.
-        if already_newest && on_disk.is_some() && self.holds(&path, &newest.content)? {
+        if already_newest
+            && on_disk.is_some_and(|stat| stat.size == newest.size)
+            && self.holds(&path, &newest.content)?
+        {
             return Ok(restored);
         }
         let placements = self.catalog.read(Placements).map_err(catalog)?;
@@ -1677,9 +1680,15 @@ impl Source {
             .find(|p| p.version == chosen.version)
             .is_some_and(|p| p.stores.contains(&self.vault_store));
         if !here {
+            let how = match already_newest {
+                true => format!(
+                    "; `fri get {} <to>` downloads it, then restore again",
+                    path.display()
+                ),
+                false => ", and only its newest Version can be downloaded for now".into(),
+            };
             return Err(RestoreError::NotFound(format!(
-                "the Version of {0} from {1} is not on this Device yet; `fri get {0} <to>` \
-                 downloads the newest, then restore again",
+                "the Version of {} from {} is not on this Device{how}",
                 path.display(),
                 shown_time(chosen.recorded_ms)
             )));
