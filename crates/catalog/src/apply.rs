@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::log::{self, Body, SignedOp};
+use crate::log::{self, Body};
 use crate::{
     DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId, StoreKind,
     VAULT, VersionId, holder, place, shown, to_i64,
@@ -325,13 +325,24 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Ok(false);
             }
-            db.execute(
+            let mut changed = db.execute(
                 "UPDATE stores SET vault = ?2 WHERE id = ?1 AND vault != ?2",
                 params![store.0.as_slice(), vault],
-            )? + db.execute(
-                "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE store = ?1 AND held = 1",
-                params![store.0.as_slice(), at],
-            )?
+            )?;
+            // A row at a time: with the rewind log's triggers, SQLite
+            // keeps every row a statement changes in memory until it ends.
+            let held: Vec<i64> = db
+                .prepare("SELECT rowid FROM copies WHERE store = ?1 AND held = 1")?
+                .query_map([store.0.as_slice()], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for rowid in held {
+                changed += db
+                    .prepare_cached(
+                        "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE rowid = ?1",
+                    )?
+                    .execute(params![rowid, at])?;
+            }
+            changed
         }
         Fact::RuleSet { min_copies } => db.execute(
             "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
@@ -359,28 +370,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
     Ok(changed > 0)
 }
 
-/// Applies `ops`, which come after every op applied so far, in order.
-pub(crate) fn apply_all(db: &Connection, ops: &[SignedOp]) -> Result<()> {
-    for op in ops {
-        apply(db, &op.body()?, op.at_ms(), op.device())?;
-    }
-    Ok(())
-}
-
-/// Builds the tables again from the whole log. This is what merging an op
-/// older than the newest one applied costs: fine for a Library of some
-/// hundred thousand records; past that, undo only the ops newer than the
-/// arrival and apply them again.
-pub(crate) fn replay(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "DELETE FROM copies; DELETE FROM trash; DELETE FROM versions;
-         DELETE FROM files; DELETE FROM stores; DELETE FROM rule; DELETE FROM devices;",
-    )?;
-    apply_all(db, &log::all(db)?)
-}
-
 /// Logs the records of a Catalog made before the change log, so that
-/// replaying the log gives them back as they are, times included.
+/// applying the log gives them back as they are, times included.
 pub(crate) fn log_existing(
     db: &Connection,
     library: LibraryId,
