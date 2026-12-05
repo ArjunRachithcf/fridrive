@@ -4,9 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{Client, ClientError, FileEntry, RpcError, socket_path};
+use iroh::endpoint::presets::Empty;
+use iroh::{Endpoint, EndpointAddr, RelayMode};
+use rustls::crypto::aws_lc_rs::{self, kx_group};
 
 struct RunningAgent {
     child: Child,
@@ -95,8 +99,12 @@ fn paths(files: &[FileEntry]) -> Vec<&Path> {
     files.iter().map(|f| f.path.as_path()).collect()
 }
 
-async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+async fn wait_until(what: &str, done: impl AsyncFnMut() -> bool) {
+    wait_within(Duration::from_secs(30), what, done).await;
+}
+
+async fn wait_within(within: Duration, what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + within;
     while !done().await {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -246,4 +254,53 @@ async fn changes_on_either_device_reach_the_other_and_both_converge_after_offlin
         .find(|f| f.path == a.watched.join("a1"))
         .unwrap();
     assert_eq!(a1.size, b"from A, edited".len() as u64);
+}
+
+/// The address in a ticket from `fri invite`: `fri`, then the base32 of
+/// `{"addr": <iroh address>, ...}` as JSON.
+fn address(ticket: &str) -> EndpointAddr {
+    let body = ticket.strip_prefix("fri").unwrap().to_uppercase();
+    let json = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    serde_json::from_value(json["addr"].take()).unwrap()
+}
+
+#[tokio::test]
+async fn a_device_restarted_mid_sync_syncs_again_at_once() {
+    let (a, b) = (dirs(), dirs());
+    let (a_agent, b_agent) = two_devices(&a, &b).await;
+    let mut a_client = a_agent.client().await;
+    let to_a = address(&a_client.invite().await.unwrap().ticket);
+    drop(b_agent);
+
+    // B as it was when it stopped: a sync to A begun, then nothing more,
+    // the connection never closed (as when a Device is killed or loses
+    // its network mid-sync).
+    let key = std::fs::read(b.home.join("keys/device.key")).unwrap();
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![kx_group::X25519MLKEM768];
+    let old_b = Endpoint::builder(Empty)
+        .crypto_provider(Arc::new(provider))
+        .secret_key(iroh::SecretKey::from_bytes(&key.try_into().unwrap()))
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let cut_off = old_b.connect(to_a, b"fridrive/sync/1").await.unwrap();
+    let (mut send, mut recv) = cut_off.open_bi().await.unwrap();
+    // The length of an address that never comes.
+    send.write_all(&100u64.to_le_bytes()).await.unwrap();
+    // A is serving it once it sends its own address.
+    recv.read_exact(&mut [0; 8]).await.unwrap();
+
+    std::fs::write(a.watched.join("a1"), b"while B was away").unwrap();
+    a_client.add(&a.watched).await.unwrap();
+    let b_agent = start(&b.home).await;
+    let mut b_client = b_agent.client().await;
+    // Well within the time A would wait for the sync cut off to move.
+    wait_within(Duration::from_secs(10), "B lists A's File", async || {
+        !files(&mut b_client).await.is_empty()
+    })
+    .await;
+    drop(cut_off);
 }

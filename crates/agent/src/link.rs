@@ -71,6 +71,7 @@ const TOO_MANY_REQUESTS: u32 = 3;
 const NO_INVITE: u32 = 4;
 const NOT_HELD: u32 = 5;
 const TOO_SLOW: u32 = 6;
+const REPLACED: u32 = 7;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -252,8 +253,10 @@ struct Shared {
     joins: Arc<tokio::sync::Semaphore>,
     syncs: Arc<tokio::sync::Semaphore>,
     downloads: Arc<tokio::sync::Semaphore>,
-    /// The Devices a sync is being served to: one each at a time.
-    syncing: Mutex<std::collections::HashSet<DeviceId>>,
+    /// The sync being served to each Device: one each at a time, the
+    /// newest, since a Device syncs with another one at a time and so has
+    /// given up any earlier one (it was cut off, or restarted).
+    syncing: Mutex<HashMap<DeviceId, Connection>>,
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
@@ -273,16 +276,16 @@ impl Default for Shared {
     }
 }
 
-/// Marks a sync being served to a Device until dropped.
-struct Syncing<'a>(&'a Shared, DeviceId);
+/// Marks a sync being served to a Device until dropped, unless a newer
+/// one took its place.
+struct Syncing<'a>(&'a Shared, DeviceId, usize);
 
 impl Drop for Syncing<'_> {
     fn drop(&mut self) {
-        self.0
-            .syncing
-            .lock()
-            .expect("never poisoned")
-            .remove(&self.1);
+        let mut syncing = self.0.syncing.lock().expect("never poisoned");
+        if syncing.get(&self.1).map(Connection::stable_id) == Some(self.2) {
+            syncing.remove(&self.1);
+        }
     }
 }
 
@@ -526,8 +529,10 @@ impl Links {
             Ok((here, u64::from_le_bytes(added)))
         }
         .await;
+        // Taken before closing, which would make it this Device's own.
+        let reason = conn.close_reason();
         conn.close(0u32.into(), b"done");
-        synced.map_err(|e: String| match conn.close_reason() {
+        synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
         })
@@ -874,20 +879,15 @@ impl Serving {
             return Ok(());
         }
         let device = device_of(conn);
-        if !self
-            .shared
-            .syncing
-            .lock()
-            .expect("never poisoned")
-            .insert(device)
-        {
-            conn.close(
-                TOO_MANY_REQUESTS.into(),
-                b"a sync with this Device is running",
+        let earlier =
+            (self.shared.syncing.lock().expect("never poisoned")).insert(device, conn.clone());
+        if let Some(earlier) = earlier {
+            earlier.close(
+                REPLACED.into(),
+                b"a newer sync with this Device took its place",
             );
-            return Ok(());
         }
-        let syncing = Syncing(&self.shared, device);
+        let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
         let added = self.links.exchange(conn, &mut send, &mut recv).await?;
         // Let go before answering: the asker syncs one at a time, so its
