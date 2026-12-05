@@ -715,10 +715,14 @@ fn lock(home: &Path) -> Result<File, String> {
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "another Agent is already running for {}",
-            home.display()
-        )),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            // Nothing is open yet that exiting here would leave behind.
+            eprintln!(
+                "fridrive-agent: another Agent is already running for {}",
+                home.display()
+            );
+            std::process::exit(fridrive_protocol::EXIT_ALREADY_RUNNING);
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
     }
 }

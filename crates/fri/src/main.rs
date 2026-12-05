@@ -13,6 +13,8 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use zeroize::{Zeroize, Zeroizing};
 
+mod service;
+
 const USAGE: &str = "usage: fri <command>
 
 commands:
@@ -57,6 +59,13 @@ commands:
                  the Trash is put back first. The restored file keeps the
                  permissions of the one it replaces, not its owner, extended
                  attributes or ACLs.
+  service install
+                 run the Agent now, at every login, and again after a
+                 crash: a systemd user service on Linux, a launchd job on
+                 the Mac; it uses the FriDrive folder this fri uses. On
+                 Linux it stops at logout unless lingering is on
+                 (`loginctl enable-linger`), as a headless machine needs
+  service remove stop the Agent and stop starting it at login
 
 Versions are timed by when FriDrive recorded them, not by the file's
 modified time: changes made while the Agent was stopped are recorded, and
@@ -105,6 +114,10 @@ fn main() {
         Some("restore") if args.len() == 4 && args[2] == "--at" => {
             runtime.block_on(restore(&args[1], &args[3]))
         }
+        Some("service") if args.len() == 2 && args[1] == "install" => {
+            runtime.block_on(service::install())
+        }
+        Some("service") if args.len() == 2 && args[1] == "remove" => service::remove(),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
