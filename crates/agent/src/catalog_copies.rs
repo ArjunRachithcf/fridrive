@@ -12,10 +12,13 @@
 //! connected, is left as the Mover leaves it (see `backoff`): tried again
 //! after a minute, then twice as long after each try that fails again, up
 //! to an hour, and at once when the Mover finds it works again, as a disk
-//! plugged back in, or the Device wakes. When a put fails and the Store's
-//! marker does not read either, the Store is shown failing in
-//! `fri status` (see `health`) at once, with what the Mover would say of
-//! it; the next Copy put there clears that failure, and only that one, so
+//! plugged back in, or the Device wakes. A Copy put there has it tried
+//! again at once by the Mover too, unless the Mover's last put there
+//! failed: a Proton account with a few MB left takes a Catalog Copy but
+//! not the packs, and is not tried every few minutes for that (fair use).
+//! When a put fails and the Store's marker does not read either, the
+//! Store is shown failing in `fri status` (see `health`) at once, with
+//! what the Mover would say of it; the next Copy put there clears that failure, and only that one, so
 //! the Keeper never clears what the Mover found, such as a disk too full
 //! for a pack. A put that fails while the Store is there, such as one for
 //! a Catalog too large, is only logged.
@@ -220,7 +223,11 @@ impl Keeper {
                 Ok(sent) => {
                     self.sent.insert(record.store, sent);
                     self.failed.remove(&record.store);
-                    self.retries.worked(record.store);
+                    // A Store that takes a Catalog Copy but not the
+                    // Mover's last put is left out as the Mover left it.
+                    if !self.health.put_failing(record.store) {
+                        self.retries.worked(record.store);
+                    }
                     let cleared = (self.unreached.remove(&record.store))
                         .is_some_and(|why| self.health.store_cleared(record.store, &why));
                     if cleared {

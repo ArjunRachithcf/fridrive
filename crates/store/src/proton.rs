@@ -22,7 +22,8 @@
 //!
 //! A pack is removed by moving it to Proton's trash, which empties itself
 //! after 30 days; FriDrive never deletes anything in the trash, where it
-//! could not tell its own packs from the user's files by path alone.
+//! could not tell its own packs from the user's files by path alone
+//! (ADR 0013).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
