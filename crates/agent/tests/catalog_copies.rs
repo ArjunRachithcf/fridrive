@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, Fact, Files, LibraryId, OpBatch, Origin, Placements, SystemClock,
-    Versions,
+    Catalog, Db, DeviceKey, Fact, Files, LibraryId, LibraryRule, OpBatch, Origin, Placements,
+    SystemClock, Versions,
 };
 use fridrive_protocol::{Client, Rule, socket_path};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
@@ -199,10 +199,41 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     std::fs::write(&tax, b"as filed").unwrap();
     until_the_store_holds(&disk, &key, founder, &tax, &[b"first draft", b"as filed"]).await;
     until_the_store_records_copies(&disk, &key, founder, 2, 2).await;
+    // Only the changes are added, not the whole Catalog put each time: the
+    // Rule is changed until its newest value is in a change added after
+    // the whole Copy, and not in the whole Copy, so recovery below must
+    // read the changes to give it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut min_copies = 2;
+    loop {
+        // A Rule set to what it is changes nothing, so it goes 3, 2, 3...
+        min_copies = 5 - min_copies;
+        client.set_rule(Rule { min_copies }).await.unwrap();
+        while rule_in_the_store(&disk, &key, founder, false).await != Some(min_copies) {
+            assert!(
+                Instant::now() < deadline,
+                "the Rule never reached the Store"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if rule_in_the_store(&disk, &key, founder, true).await != Some(min_copies) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no Catalog Copy was added to");
+    }
 
     // Every Device is lost.
     drop(client);
     drop(agent);
+    assert_eq!(
+        rule_in_the_store(&disk, &key, founder, false).await,
+        Some(min_copies),
+        "recovery reads the changes added to the whole Copy"
+    );
+    assert_ne!(
+        rule_in_the_store(&disk, &key, founder, true).await,
+        Some(min_copies)
+    );
     std::fs::remove_dir_all(&home).unwrap();
     std::fs::remove_dir_all(&watched).unwrap();
     let (catalog, _) = from_the_store(&disk, &key, founder).await;
@@ -223,6 +254,35 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     }
     let wrong = from_the_store_with_a_wrong_key(&disk);
     assert!(wrong.contains("Library key"), "{wrong}");
+}
+
+/// The Rule the Catalog Copies in `disk` give a new Device. With
+/// `whole_only`, from a copy of the Store without the changes added after
+/// each whole Copy (packs `catalog-<vault>-<generation>-<step>-...` whose
+/// step is not 000).
+async fn rule_in_the_store(
+    disk: &Path,
+    key: &[u8; 32],
+    founder: [u8; 32],
+    whole_only: bool,
+) -> Option<u32> {
+    let copied = tempfile::tempdir().unwrap();
+    let from = if whole_only {
+        for entry in std::fs::read_dir(disk).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let added = name.starts_with("catalog-") && name.split('-').nth(3) != Some("000");
+            let kept = name == "fridrive-store" || name.ends_with(".pack");
+            // A pack removed meanwhile is left out too.
+            if kept && !added {
+                let _ = std::fs::copy(disk.join(&name), copied.path().join(&name));
+            }
+        }
+        copied.path()
+    } else {
+        disk
+    };
+    let (catalog, _) = from_the_store(from, key, founder).await;
+    catalog.read(LibraryRule).unwrap().map(|r| r.min_copies)
 }
 
 fn from_the_store_with_a_wrong_key(disk: &Path) -> String {

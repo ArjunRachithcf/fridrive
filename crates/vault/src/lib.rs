@@ -194,6 +194,33 @@ impl PackMap {
         self.vault
     }
 
+    /// How many chunks it places.
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// The chunks it places after its first `n`: what a map taken from
+    /// [`Vault::map`] adds to one taken earlier that placed `n`.
+    pub fn after(&self, n: usize) -> PackMap {
+        PackMap {
+            vault: self.vault,
+            chunks: self.chunks.get(n..).unwrap_or_default().to_vec(),
+        }
+    }
+
+    /// Adds the chunks `more` places, which must be of the same Vault.
+    pub fn extend(&mut self, more: PackMap) -> Result<()> {
+        if more.vault != self.vault {
+            return Err(Error("the maps are of different Vaults".into()));
+        }
+        self.chunks.extend(more.chunks);
+        Ok(())
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Vec::with_capacity(16 + 8 + self.chunks.len() * MAPPED_LEN);
         w.extend_from_slice(&self.vault);
@@ -794,6 +821,11 @@ impl Vault {
     /// Where every chunk of this Vault's closed packs is: the map a Device
     /// with none of this Vault needs to read its packs from a Store. A pack
     /// still being filled is left out, as no Store holds it yet.
+    ///
+    /// A map only grows at its end: chunks are never moved or removed, a
+    /// closed pack takes no more, and the pack being filled is always the
+    /// newest, so a map taken later starts with every one taken before it
+    /// ([`PackMap::after`]).
     pub fn map(&self) -> Result<PackMap> {
         let open = self.filling().map_or(0, i64::from);
         let mut stmt = self.index.prepare(
