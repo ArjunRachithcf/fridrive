@@ -1059,6 +1059,9 @@ impl Catalog {
             Db::File(path) => Connection::open(path)?,
             Db::Memory => Connection::open_in_memory()?,
         };
+        // A write waits for another connection to the file (a check, the
+        // `fri` tools, a test) instead of failing at once as locked.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;

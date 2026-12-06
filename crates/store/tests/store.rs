@@ -557,3 +557,16 @@ fn a_proton_file_with_no_finished_upload_is_never_taken_for_the_pack() {
     std::fs::remove_file(account.path().join("draft")).unwrap();
     store.put(&small).unwrap();
 }
+
+#[test]
+fn a_proton_pack_without_a_finished_upload_is_listed_as_not_held() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    std::fs::write(account.path().join("draft"), b"").unwrap();
+    assert!(store.list().unwrap().is_empty());
+    std::fs::remove_file(account.path().join("draft")).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+}

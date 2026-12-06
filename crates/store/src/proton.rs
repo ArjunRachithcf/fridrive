@@ -381,10 +381,10 @@ impl Store for ProtonDrive {
                 continue;
             }
             let name = file_name.strip_suffix(PACK_EXT);
-            if let Some(name) = name.and_then(|n| PackName::new(n).ok()) {
-                let len = node["activeRevision"]["claimedSize"]
-                    .as_u64()
-                    .ok_or_else(|| unexpected(&out))?;
+            // A pack without a finished upload, or without a size, is not
+            // held; it does not stop the rest being listed.
+            let len = node["activeRevision"]["claimedSize"].as_u64();
+            if let (Some(name), Some(len)) = (name.and_then(|n| PackName::new(n).ok()), len) {
                 listed.push(Listed { name, len });
             }
         }

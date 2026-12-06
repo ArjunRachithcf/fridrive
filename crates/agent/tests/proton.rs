@@ -607,3 +607,82 @@ fn library_id(home: &Path) -> LibraryId {
     let derived = blake3::derive_key("fridrive 2026 library id", &key);
     LibraryId(derived[..16].try_into().unwrap())
 }
+
+/// Runs an Agent until one Version is in the Vault and Proton, then stops
+/// it, leaving the Proton check time it kept.
+async fn checked_once(dirs: &Dirs) -> (std::path::PathBuf, String, u64) {
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    drop(client);
+    drop(agent);
+    let kept = dirs.home.join("checked-stores.json");
+    let checks: std::collections::HashMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    let store = checks.keys().next().unwrap().clone();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    (kept, store, now_ms)
+}
+
+fn kept_check(kept: &Path, store: &str) -> u64 {
+    let checks: std::collections::HashMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(kept).unwrap()).unwrap();
+    checks[store]
+}
+
+#[tokio::test]
+async fn a_proton_check_that_could_not_list_counts_as_not_done() {
+    let dirs = dirs();
+    let (kept, store, now_ms) = checked_once(&dirs).await;
+    let two_days = 2 * 24 * 60 * 60 * 1000;
+    let back = serde_json::json!({ store.clone(): now_ms - two_days });
+    std::fs::write(&kept, serde_json::to_vec(&back).unwrap()).unwrap();
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    assert_eq!(kept_check(&kept, &store), now_ms - two_days);
+
+    // Back in reach: checked within a retry, not a day later.
+    let gone = packs(&dirs.proton());
+    std::fs::remove_file(dirs.proton().join(&gone[0].0)).unwrap();
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while packs(&dirs.proton()) != gone {
+        assert!(Instant::now() < deadline, "Proton was not checked again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(kept_check(&kept, &store) >= now_ms);
+}
+
+#[tokio::test]
+async fn a_proton_check_time_ahead_of_the_clock_is_taken_as_now() {
+    let dirs = dirs();
+    let (kept, store, now_ms) = checked_once(&dirs).await;
+    // Kept while the clock ran a year fast, since set right.
+    let year = 365 * 24 * 60 * 60 * 1000;
+    let ahead = serde_json::json!({ store.clone(): now_ms + year });
+    std::fs::write(&kept, serde_json::to_vec(&ahead).unwrap()).unwrap();
+
+    let _agent = start(&dirs.home, &dirs.cli).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while kept_check(&kept, &store) > now_ms + year / 2 {
+        assert!(Instant::now() < deadline, "the time ahead was kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

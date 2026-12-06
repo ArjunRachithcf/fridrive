@@ -164,6 +164,9 @@ const LEASE: Duration = Duration::from_secs(40 * 60);
 /// put: longer than one pack's upload may take (`ProtonDrive`'s 30
 /// minutes), so the lease holds through any one put.
 const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
+/// How soon a write or read of the Catalog that failed, as when it was busy
+/// a long while, is tried again: soon, as nothing is wrong with the Store.
+const CATALOG_RETRY: Duration = Duration::from_secs(1);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 /// Where when each Proton Store was last checked is kept, in the home, in
@@ -553,6 +556,12 @@ impl Shared {
         let mut turns = lock(&self.turns);
         turns.retain(|id, _| ids.contains(id));
         write_json(&self.turns_path, &*turns);
+        drop(turns);
+        let mut checks = lock(&self.checks);
+        if checks.keys().any(|id| !ids.contains(id)) {
+            checks.retain(|id, _| ids.contains(id));
+            write_json(&self.checks_path, &*checks);
+        }
     }
 
     /// Records that the Proton Store `store` was checked now.
@@ -564,9 +573,18 @@ impl Shared {
 
     /// How long until the Proton Store `store` is due to be checked again,
     /// `every` after its last check, whatever ran or slept between.
+    /// A time ahead of the clock, kept while the clock ran fast, is taken
+    /// as now and kept so, so a clock set back puts the check off by at
+    /// most one interval.
     fn proton_due(&self, store: StoreId, every: Duration) -> Duration {
-        let last = lock(&self.checks).get(&store.to_string()).copied();
-        let since = Duration::from_millis(now_ms().saturating_sub(last.unwrap_or(0)));
+        let now = now_ms();
+        let mut checks = lock(&self.checks);
+        let last = checks.get(&store.to_string()).copied().unwrap_or(0);
+        if last > now {
+            checks.insert(store.to_string(), now);
+            write_json(&self.checks_path, &*checks);
+        }
+        let since = Duration::from_millis(now.saturating_sub(last.min(now)));
         every.saturating_sub(since)
     }
 }
@@ -692,9 +710,15 @@ impl Mover {
         for (&(version, store), &job) in &open {
             let needed = match (snapshot.rule, vault, placements.get(&version)) {
                 (Some(rule), Some(vault), Some(p)) => {
+                    let held = u32::try_from(p.stores.len()).unwrap_or(u32::MAX);
+                    let offsite =
+                        (snapshot.stores.iter()).any(|s| s.store == store && s.kind.offsite());
                     p.stores.contains(&vault.store)
                         && !p.stores.contains(&store)
                         && rule.missing(p, &snapshot.stores) > 0
+                        // Only the offsite Copy lacking: only an offsite
+                        // Store's Job is still needed.
+                        && (held < rule.min_copies || offsite)
                 }
                 _ => false,
             };
@@ -707,7 +731,7 @@ impl Mover {
                 .block_on(self.shared.catalog.record(Origin::Automatic, facts));
             if let Err(e) = recorded {
                 failed.push(format!("cannot record the Copy Jobs: {e}"));
-                again = Some(self.shared.retry);
+                again = Some(CATALOG_RETRY);
             }
         }
         for why in failed.iter().filter(|why| !self.failed.contains(why)) {
@@ -803,6 +827,8 @@ enum Failed {
     Differs(String),
     /// Another Device claimed the Job, or it ended.
     Lost,
+    /// The Catalog could not be read or written; tried again soon.
+    Catalog(String),
     Other(String),
 }
 
@@ -904,7 +930,7 @@ impl Worker {
             Ok(None) => return Next::After(shared.retry.min(check_due)),
             Err(e) => {
                 self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
-                return Next::After(shared.retry);
+                return Next::After(CATALOG_RETRY);
             }
         };
         let JobKind::Copy { version, .. } = lease.job.kind;
@@ -933,6 +959,15 @@ impl Worker {
                 shared.replan.notify_one();
                 Next::Again
             }
+            Err(Failed::Catalog(e)) => {
+                // The Job stays claimed by this Device and is taken up
+                // again, not passed over.
+                self.say(format!(
+                    "cannot copy a Version to Store {}: {e}",
+                    self.store
+                ));
+                Next::After(CATALOG_RETRY)
+            }
             Err(Failed::Other(e)) => {
                 self.say(format!(
                     "cannot copy a Version to Store {}: {e}",
@@ -956,7 +991,14 @@ impl Worker {
     /// disk is due at once when it is usable again, or the Device woke.
     fn check_due(&mut self, store: &Reached) -> Duration {
         if matches!(store, Reached::Proton(_)) {
-            return self.shared.proton_due(self.store, self.check_every);
+            let left = self.shared.proton_due(self.store, self.check_every);
+            // A check that could not list the Store is tried again after
+            // `RETRY`, not at every step.
+            return if left.is_zero() {
+                due(self.checked, self.shared.retry)
+            } else {
+                left
+            };
         }
         {
             let mut state = lock(&self.shared.state);
@@ -974,10 +1016,11 @@ impl Worker {
     /// lease as it goes, then records the Copy and ends the Job.
     fn carry_out(&mut self, store: &Reached, mut lease: Lease) -> Result<(), Failed> {
         let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
+        let in_catalog = |e: fridrive_catalog::Error| Failed::Catalog(e.to_string());
         let catalog = self.shared.catalog.clone();
         let JobKind::Copy { version, store: to } = lease.job.kind;
         let recorded = (catalog.read(VersionById(version)))
-            .map_err(|e| other(&e))?
+            .map_err(in_catalog)?
             .ok_or_else(|| other(&"the Catalog has no such Version"))?;
         let stored: fridrive_vault::Version =
             serde_json::from_slice(&recorded.content).map_err(|e| other(&e))?;
@@ -1024,7 +1067,7 @@ impl Worker {
         // Copy is there all the same.
         handle
             .block_on(catalog.finish(lease, vec![copy]))
-            .map_err(|e| other(&e))?;
+            .map_err(in_catalog)?;
         Ok(())
     }
 
@@ -1036,7 +1079,7 @@ impl Worker {
             if lease.until_ms.saturating_sub(now_ms()) < RENEW_BELOW.as_millis() as u64 {
                 let renewed = tokio::runtime::Handle::current()
                     .block_on(self.shared.catalog.renew(lease, LEASE))
-                    .map_err(|e| other(&e))?;
+                    .map_err(|e| Failed::Catalog(e.to_string()))?;
                 if !renewed {
                     return Err(Failed::Lost);
                 }
@@ -1057,9 +1100,6 @@ impl Worker {
     /// Records as lost every Copy in the Store that lacks one of its packs.
     fn check(&mut self, record: &StoreRecord, store: &Reached) {
         self.checked = Some(Instant::now());
-        if matches!(store, Reached::Proton(_)) {
-            self.shared.proton_checked(self.store);
-        }
         let lost = match self.lost(record, store) {
             Ok(lost) => lost,
             Err(e) => {
@@ -1103,6 +1143,11 @@ impl Worker {
                 return Ok(lost);
             }
         };
+        // Counts as checked only once listed: a Proton Store out of reach
+        // when due is checked again once a retry is due, not a day later.
+        if matches!(store, Reached::Proton(_)) {
+            shared.proton_checked(record.store);
+        }
         shared.reached(record.store);
         let copies: Vec<&Placement> = placements
             .iter()
