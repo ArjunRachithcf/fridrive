@@ -263,6 +263,30 @@ impl Frontier {
         w
     }
 
+    /// What a Catalog holding this Frontier holds once it takes in `batch`,
+    /// a batch `ops_after` or `ops_after_within` made for it: each Device's
+    /// ops come as a run with no gap, so the newest of each is how far it
+    /// goes.
+    pub fn with(&self, batch: &OpBatch) -> Frontier {
+        let mut held = self.0.clone();
+        for op in &batch.0 {
+            let n = held.entry(op.device).or_default();
+            *n = (*n).max(op.seq);
+        }
+        Frontier(held)
+    }
+
+    /// Whether a Catalog holding this Frontier holds every op `other` names.
+    pub fn includes(&self, other: &Frontier) -> bool {
+        (other.0.iter()).all(|(device, n)| self.0.get(device).is_some_and(|held| held >= n))
+    }
+
+    /// How many ops of `batch` a Catalog holding this Frontier lacks.
+    pub fn lacks(&self, batch: &OpBatch) -> usize {
+        let held = |op: &SignedOp| op.seq <= self.0.get(&op.device).copied().unwrap_or(0);
+        batch.0.iter().filter(|op| !held(op)).count()
+    }
+
     /// Reads a Frontier made by `to_bytes`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Frontier> {
         let mut r = Reader(bytes);

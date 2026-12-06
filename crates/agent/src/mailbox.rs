@@ -3,7 +3,7 @@
 //! They leave each other letters of Catalog changes in a Proton Drive Store
 //! both reach, so the Library still converges. A Version's contents need
 //! no letter: its Copies are in the Store already, and `get` reads them
-//! there (see `get`).
+//! there (see `get`). See ADR 0014.
 //!
 //! # Which Stores
 //!
@@ -24,9 +24,9 @@
 //! the key of the Device that wrote it, over its name and contents, so it
 //! is known to come from that Device and not from another holder of the
 //! Library key (the Recovery phrase, a Device removed). It holds who wrote
-//! it and to whom, the writer's Frontier, and changes the Device it is for
-//! lacks; it is padded as a Catalog Copy's changes are (ADR 0012), and is
-//! at most one pack:
+//! it and to whom, the writer's Frontier, whether the writer asks to be
+//! told what the reader holds, and changes the reader lacks; it is padded
+//! as a Catalog Copy's changes are (ADR 0012), and is at most one pack:
 //!
 //! ```text
 //! mail-<to>-<from>-<random>
@@ -40,30 +40,34 @@
 //!
 //! # A round
 //!
-//! Every `MAIL_EVERY` since the Unix epoch, as Catalog Copies are put, and
-//! only while some Device is unreached and once more after (to take in the
-//! letters still waiting), this Device lists each mailbox
-//! Store once and:
+//! Every `MAIL_EVERY` since the Unix epoch, as Catalog Copies are put,
+//! while some Device is unreached, once more after (and once when the Agent
+//! starts), this Device lists each mailbox Store once and:
 //!
-//! 1. takes in every letter for it from a Device of the Library, or one
-//!    removed from it (whose changes `merge` takes in or refuses as over a
-//!    Link), then moves it to the Store's trash;
-//! 2. writes each unreached Device a letter, unless it would say nothing
-//!    new: the changes after what that Device is known to hold, which are
-//!    the ones after this Device's last letter to it, or else after its
-//!    own last letter's Frontier, or else after the last sync level with
-//!    it; with none known, only this Device's Frontier, so the next letter
-//!    back can carry what this one lacks. A letter goes whenever this
-//!    Catalog changed since the last one, so taking in a letter is
-//!    answered, and the other Device learns what to send next;
-//! 3. removes the letters it wrote to Devices no longer in the Library.
+//! 1. takes in every letter for it, then moves it to the Store's trash.
+//!    One that does not open, is for another Device or is not signed by
+//!    the Device it names is trashed unread; one from a Device the Catalog
+//!    does not list (yet) is left until the Devices change. Letters from a
+//!    Device removed are taken in, and `merge` takes in or refuses their
+//!    changes as over a Link (ADR 0010);
+//! 2. writes each unreached Device a letter when there are changes it
+//!    lacks that no letter carried yet, or when its own letter needs an
+//!    answer: it carried something this Device lacked (whether taken in or
+//!    held back, as when a letter between was lost), or asked. So each
+//!    change goes out once while the other Device is away, however long,
+//!    and nothing more is written until it answers; its answer says what
+//!    it holds, and the next letter carries whatever it still lacks. With
+//!    nothing known of what it holds (since the Agent started, no letter
+//!    and no sync level with it), the one letter is a question;
+//! 3. moves to the trash its own letters to Devices no longer in the
+//!    Library, and to Devices it has synced level with directly since, so
+//!    no letter outlives the outage it was for.
 //!
 //! A letter read twice, as one restored from the trash, changes nothing:
 //! the changes are signed and taken in once, and an older Frontier only
-//! makes the next letter carry more. A Device that is reached again is
-//! synced directly, and written to no more.
+//! makes the next letter carry more.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,7 +94,7 @@ const MAGIC: &[u8] = b"fridrive letter 1\n";
 /// What a letter's signature covers before its name and contents.
 const SIGNED: &[u8] = b"fridrive letter 1 signed\0";
 /// The most bytes of changes one letter carries; the rest go in the next
-/// ones, once the other Device says what it took in.
+/// ones.
 const LETTER_OPS: usize = SEALED_LIMIT as usize - (1 << 20);
 
 /// Reads and writes letters until `stop` says the Library closes.
@@ -117,8 +121,12 @@ pub fn start(
         peers: HashMap::new(),
         reached: HashSet::new(),
         refused: HashSet::new(),
+        unknown: HashSet::new(),
+        devices: BTreeSet::new(),
         failed: HashMap::new(),
-        apart: false,
+        // So the first round takes in, or clears away, what an earlier run
+        // left.
+        apart: true,
     };
     tokio::spawn(async move {
         loop {
@@ -154,11 +162,18 @@ struct Mailbox {
     peers: HashMap<DeviceId, Peer>,
     /// Other Devices' Proton Stores whose marker this Device's CLI read.
     reached: HashSet<StoreId>,
-    /// Letters that did not open, so they are not fetched again.
+    /// Letters this Agent could not take in, so they are not fetched again
+    /// while it runs: ones the trash did not take, and ones `merge` failed
+    /// on.
     refused: HashSet<PackName>,
+    /// Letters from a Device the Catalog does not list, left until
+    /// `devices` changes.
+    unknown: HashSet<PackName>,
+    /// The Devices the Catalog listed at the last round.
+    devices: BTreeSet<DeviceId>,
     /// Why each Store failed last, so each failure is logged once.
     failed: HashMap<StoreId, String>,
-    /// Whether the last round found a Device unreached.
+    /// Whether the next round runs even with no Device unreached.
     apart: bool,
 }
 
@@ -168,11 +183,13 @@ struct Peer {
     /// What it holds at least: the Frontier in its last letter, or this
     /// Catalog's when they were last level.
     holds: Option<Frontier>,
-    /// This Catalog's Frontier when its last letter to it held every change
-    /// after `holds`; the next letter carries the changes after it.
+    /// What it holds once it takes in every letter written to it since
+    /// `holds`; the next letter carries the changes after it.
     sent: Option<Frontier>,
-    /// This Catalog's Frontier in its last letter to it.
-    said: Option<Frontier>,
+    /// Whether its last letter needs an answer.
+    answer: bool,
+    /// Whether this Device asked it what it holds, knowing nothing.
+    asked: bool,
 }
 
 /// One letter, opened.
@@ -180,6 +197,8 @@ struct Letter {
     from: DeviceId,
     to: DeviceId,
     frontier: Frontier,
+    /// Whether the writer asks to be told what the reader holds.
+    asks: bool,
     ops: OpBatch,
 }
 
@@ -193,24 +212,25 @@ impl Mailbox {
             eprintln!("fridrive-agent: cannot read the Devices to write to");
             return;
         };
+        let listed: BTreeSet<DeviceId> = devices.iter().copied().collect();
+        if listed != self.devices {
+            self.unknown.clear();
+            self.devices = listed;
+        }
         let unreached: Vec<DeviceId> = (self.links.unreached().into_iter())
             .filter(|d| *d != self.device && devices.contains(d))
             .collect();
         self.peers.retain(|d, _| unreached.contains(d));
         // Once every Device is reached again, one more round takes in the
-        // letters still waiting, so none is left in the Store.
+        // letters still waiting and clears away this Device's own.
         if unreached.is_empty() && !std::mem::take(&mut self.apart) {
             return;
         }
         self.apart = !unreached.is_empty();
         for &device in &unreached {
-            self.peers.entry(device).or_insert_with(|| {
-                let level = self.links.level_with(device);
-                Peer {
-                    holds: level.clone(),
-                    sent: None,
-                    said: level,
-                }
+            self.peers.entry(device).or_insert_with(|| Peer {
+                holds: self.links.level_with(device),
+                ..Peer::default()
             });
         }
         let stores = self.stores().await;
@@ -232,7 +252,7 @@ impl Mailbox {
         // 1. The letters for this Device.
         for (id, store, listed) in &lists {
             for name in names(listed, |to, _| to == mine) {
-                if self.refused.contains(&name) {
+                if self.refused.contains(&name) || self.unknown.contains(&name) {
                     continue;
                 }
                 let got = blocking(store.clone(), {
@@ -249,79 +269,102 @@ impl Mailbox {
                         break;
                     }
                 };
-                let letter = open(&self.library_key, &name, &bytes)
-                    .and_then(|l| match l.to == self.device {
+                let letter = open(&self.library_key, &name, &bytes).and_then(|l| {
+                    match l.to == self.device {
                         true => Ok(l),
                         false => Err("it is for another Device".into()),
-                    })
-                    .and_then(
-                        |l| match devices.contains(&l.from) || removed.contains(&l.from) {
-                            true => Ok(l),
-                            false => Err("it is from no Device of this Library".into()),
-                        },
-                    );
+                    }
+                });
                 let letter = match letter {
                     Ok(letter) => letter,
                     Err(why) => {
+                        // Under this Device's tag, yet no letter it can
+                        // read: put aside, never read again.
                         eprintln!(
-                            "fridrive-agent: letter {name} in Store {id} not taken in: {why}"
+                            "fridrive-agent: letter {name} in Store {id} put in the trash unread: {why}"
                         );
+                        self.trash(*id, store, &name).await;
+                        continue;
+                    }
+                };
+                if !devices.contains(&letter.from) && !removed.contains(&letter.from) {
+                    eprintln!(
+                        "fridrive-agent: letter {name} in Store {id} is from Device {}, \
+                         which this Catalog does not list yet; left for now",
+                        letter.from
+                    );
+                    self.unknown.insert(name);
+                    continue;
+                }
+                let before = self.catalog.frontier().ok();
+                let news = before.is_none_or(|before| before.lacks(&letter.ops) > 0);
+                let report = match self.catalog.merge(letter.ops).await {
+                    Ok(report) => report,
+                    Err(e) => {
+                        eprintln!("fridrive-agent: cannot take in letter {name}: {e}");
                         self.refused.insert(name);
                         continue;
                     }
                 };
-                match self.catalog.merge(letter.ops).await {
-                    Ok(report) => {
-                        if report.forged > 0 || !report.held_back.is_empty() {
-                            eprintln!(
-                                "fridrive-agent: changes from Device {} not taken in: {report:?}",
-                                letter.from
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("fridrive-agent: cannot take in letter {name}: {e}");
-                        continue;
-                    }
+                if report.forged > 0 || !report.held_back.is_empty() {
+                    eprintln!(
+                        "fridrive-agent: changes from Device {} not taken in: {report:?}",
+                        letter.from
+                    );
                 }
                 if let Some(peer) = self.peers.get_mut(&letter.from) {
-                    peer.holds = Some(letter.frontier);
-                    peer.sent = None;
+                    // A letter older than one already taken in, as one given
+                    // back from the trash, says nothing of what it holds now.
+                    let older = (peer.holds.as_ref()).is_some_and(|holds| {
+                        holds.includes(&letter.frontier) && !letter.frontier.includes(holds)
+                    });
+                    if !older {
+                        peer.holds = Some(letter.frontier);
+                        peer.sent = None;
+                    }
+                    peer.answer |= news || letter.asks;
                 }
-                let deleted = blocking(store.clone(), {
-                    let name = name.clone();
-                    move |s| s.delete(&name)
-                })
-                .await;
-                if let Err(e) = deleted {
-                    self.store_failed(*id, &e.to_string());
-                }
+                self.trash(*id, store, &name).await;
             }
         }
         if lists.is_empty() {
             return;
         }
-        // 2. A letter to each unreached Device that would say something new.
+        // 2. A letter to each unreached Device that needs one.
         for &to in &unreached {
             if let Err(e) = self.write(to, &lists).await {
                 eprintln!("fridrive-agent: cannot write to Device {to}: {e}");
             }
         }
-        // 3. Letters to Devices no longer in the Library.
-        let current: HashSet<String> = (devices.iter())
+        // 3. Its own letters to Devices no longer in the Library, or
+        // synced level with directly since.
+        let waiting: HashSet<String> = (devices.iter())
+            .filter(|d| unreached.contains(d) || self.links.level_with(**d).is_none())
             .map(|d| tag(&self.library_key, *d))
             .collect();
         for (id, store, listed) in &lists {
-            for name in names(listed, |to, from| from == mine && !current.contains(to)) {
-                if let Err(e) = blocking(store.clone(), move |s| s.delete(&name)).await {
-                    self.store_failed(*id, &e.to_string());
-                }
+            for name in names(listed, |to, from| from == mine && !waiting.contains(to)) {
+                self.trash(*id, store, &name).await;
             }
         }
     }
 
-    /// Writes `to` a letter, in every Store of `lists`, unless it would say
-    /// nothing new.
+    /// Moves the letter `name` in `store` to its trash; one the trash does
+    /// not take is not fetched again while this Agent runs.
+    async fn trash(&mut self, id: StoreId, store: &Arc<ProtonDrive>, name: &PackName) {
+        let gone = blocking(store.clone(), {
+            let name = name.clone();
+            move |s| s.delete(&name)
+        })
+        .await;
+        if let Err(e) = gone {
+            self.refused.insert(name.clone());
+            self.store_failed(id, &e);
+        }
+    }
+
+    /// Writes `to` a letter, in every Store of `lists`, when it lacks
+    /// changes no letter carried yet or its last letter needs an answer.
     async fn write(
         &mut self,
         to: DeviceId,
@@ -330,28 +373,26 @@ impl Mailbox {
         let peer = self.peers.entry(to).or_default();
         // Taken first, so the changes read after it hold every one it names.
         let ours = self.catalog.frontier().map_err(|e| e.to_string())?;
-        let (ops, whole) = match peer.sent.as_ref().or(peer.holds.as_ref()) {
-            None => (OpBatch::default(), false),
+        let (ops, covers, asks) = match peer.sent.as_ref().or(peer.holds.as_ref()) {
+            // Nothing known of what it holds: ask, once.
+            None if peer.asked => return Ok(()),
+            None => (OpBatch::default(), None, true),
             Some(after) => {
-                let all = self.catalog.ops_after(after).map_err(|e| e.to_string())?;
-                match all.to_bytes().len() <= LETTER_OPS {
-                    true => (all, true),
-                    false => (
-                        (self.catalog)
-                            .ops_after_within(after, LETTER_OPS)
-                            .map_err(|e| e.to_string())?,
-                        false,
-                    ),
+                let ops = (self.catalog)
+                    .ops_after_within(after, LETTER_OPS)
+                    .map_err(|e| e.to_string())?;
+                if after.lacks(&ops) == 0 && !peer.answer {
+                    return Ok(());
                 }
+                let covers = after.with(&ops);
+                (ops, Some(covers), false)
             }
         };
-        if ops.0.is_empty() && peer.said.as_ref() == Some(&ours) {
-            return Ok(());
-        }
         let letter = Letter {
             from: self.device,
             to,
-            frontier: ours.clone(),
+            frontier: ours,
+            asks,
             ops,
         };
         let pack = seal(&self.library_key, &self.device_key, &letter)?;
@@ -368,10 +409,11 @@ impl Mailbox {
             return Err(why.join("; "));
         }
         let peer = self.peers.entry(to).or_default();
-        if whole {
-            peer.sent = Some(ours.clone());
+        if covers.is_some() {
+            peer.sent = covers;
         }
-        peer.said = Some(ours);
+        peer.answer = false;
+        peer.asked |= asks;
         Ok(())
     }
 
@@ -489,6 +531,7 @@ fn seal(library_key: &[u8; 32], device_key: &[u8; 32], letter: &Letter) -> Resul
     let ops = letter.ops.to_bytes();
     let mut body = letter.from.0.to_vec();
     body.extend_from_slice(&letter.to.0);
+    body.push(u8::from(letter.asks));
     body.extend_from_slice(&(frontier.len() as u64).to_le_bytes());
     body.extend_from_slice(&frontier);
     body.extend_from_slice(&(ops.len() as u64).to_le_bytes());
@@ -518,6 +561,11 @@ fn open(library_key: &[u8; 32], name: &PackName, held: &[u8]) -> Result<Letter, 
     };
     let from = DeviceId(take(32)?.try_into().expect("32 bytes"));
     let to = DeviceId(take(32)?.try_into().expect("32 bytes"));
+    let asks = match take(1)?[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(bad()),
+    };
     let len = u64::from_le_bytes(take(8)?.try_into().expect("8 bytes"));
     let frontier = take(usize::try_from(len).map_err(|_| bad())?)?;
     let frontier = Frontier::from_bytes(frontier).map_err(|_| bad())?;
@@ -537,6 +585,7 @@ fn open(library_key: &[u8; 32], name: &PackName, held: &[u8]) -> Result<Letter, 
         from,
         to,
         frontier,
+        asks,
         ops,
     })
 }
@@ -562,6 +611,7 @@ mod tests {
             from: device(from),
             to: device(&B),
             frontier: Frontier::default(),
+            asks: true,
             ops: OpBatch::default(),
         }
     }
@@ -576,6 +626,7 @@ mod tests {
         let opened = open(&LIBRARY, &name(&pack), pack.bytes()).unwrap();
         assert_eq!((opened.from, opened.to), (device(&A), device(&B)));
         assert_eq!(opened.frontier, Frontier::default());
+        assert!(opened.asks);
         // Named by tags, never by the Devices' keys.
         let (to, from) = (tag(&LIBRARY, device(&B)), tag(&LIBRARY, device(&A)));
         assert!(pack.name().starts_with(&format!("mail-{to}-{from}-")));

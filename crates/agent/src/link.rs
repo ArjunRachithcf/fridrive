@@ -67,7 +67,7 @@
 //!
 //! Tests cannot cut a Link between two Agents on one machine, so while the
 //! file `FRIDRIVE_TEST_NO_LINKS_FILE` names exists, this Device reaches no
-//! other one.
+//! other one (debug builds only).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -210,6 +210,9 @@ async fn bind(device_key: &[u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, St
 }
 
 async fn connect(endpoint: &Endpoint, to: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
+    // Only in debug builds, which tests use: a release build has no switch
+    // that cuts its Links.
+    #[cfg(debug_assertions)]
     if std::env::var_os("FRIDRIVE_TEST_NO_LINKS_FILE").is_some_and(|f| Path::new(&f).exists()) {
         return Err("cannot reach the other Device: Links are cut for a test".to_owned());
     }

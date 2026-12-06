@@ -146,6 +146,79 @@ impl Shared {
         letters.sort();
         letters
     }
+
+    fn store(&self) -> PathBuf {
+        self.account.join("drive/my-files/FriDrive")
+    }
+
+    /// The names of the letters in the Store itself, not its trash.
+    fn in_store(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.store())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("mail-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// How many letters are in the trash.
+    fn trashed(&self) -> usize {
+        std::fs::read_dir(self.account.join("trash"))
+            .unwrap()
+            .filter(|e| {
+                (e.as_ref().unwrap().file_name().to_str()).is_some_and(|n| n.starts_with("mail-"))
+            })
+            .count()
+    }
+
+    /// How many times the CLI downloaded `name`.
+    fn downloads_of(&self, name: &str) -> usize {
+        let calls = std::fs::read_to_string(self.account.join("calls")).unwrap();
+        (calls.lines())
+            .filter(|l| l.starts_with("filesystem download") && l.contains(name))
+            .count()
+    }
+
+    /// Cuts every Link, and waits until each Device shows it cannot reach
+    /// the other.
+    async fn cut(&self, a: &RunningAgent, b: &RunningAgent) {
+        wait_until("A and B have synced", async || {
+            other(&a.status().await).last_sync_ms.is_some()
+                && other(&b.status().await).last_sync_ms.is_some()
+        })
+        .await;
+        std::fs::write(&self.no_links, b"").unwrap();
+        wait_until("each shows the other cannot be reached", async || {
+            other(&a.status().await).failing.is_some() && other(&b.status().await).failing.is_some()
+        })
+        .await;
+    }
+}
+
+impl RunningAgent {
+    /// Stops the Agent where it is, as a Device asleep or off: it does
+    /// nothing until `wake`.
+    fn sleep(&self) {
+        // SAFETY: a signal to a child process this test started.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGSTOP) },
+            0
+        );
+    }
+
+    fn wake(&self) {
+        // SAFETY: as in `sleep`.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) },
+            0
+        );
+    }
+}
+
+/// Waits a while, many rounds of letters long.
+async fn rounds() {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
 }
 
 fn now_ms() -> u64 {
@@ -269,6 +342,130 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(s.letters().len(), written);
+    // And none is left in the Store.
+    assert_eq!(s.in_store(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_again() {
+    let s = shared();
+    let (a_agent, b_agent) = s.two_devices().await;
+    s.cut(&a_agent, &b_agent).await;
+
+    // B is off. A's changes (the File, then its Copies) each go out once,
+    // and no more letters are written while nothing else changes.
+    b_agent.sleep();
+    let first = s.a.watched.join("first.txt");
+    std::fs::write(&first, b"written while B was off").unwrap();
+    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    let lost = settled(&s, &a_agent).await;
+    assert!((1..=4).contains(&lost.len()), "{lost:?}");
+
+    // Those letters are lost (someone removed them); A's next change goes
+    // out alone, and B, finding changes missing before it, says so and gets
+    // them all.
+    for name in &lost {
+        std::fs::rename(s.store().join(name), s.b.elsewhere.join(name)).unwrap();
+    }
+    let second = s.a.watched.join("second.txt");
+    std::fs::write(&second, b"and this one later").unwrap();
+    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    let next = settled(&s, &a_agent).await;
+    assert!((1..=4).contains(&next.len()), "{next:?}");
+    b_agent.wake();
+    wait_until("B lists both of A's Files", async || {
+        let on_b = files_on(&b_agent).await;
+        on_b.contains(&first) && on_b.contains(&second)
+    })
+    .await;
+    // Once level, the letters stop: a handful, not one per round.
+    rounds().await;
+    let trashed = s.trashed();
+    rounds().await;
+    assert_eq!(s.trashed(), trashed);
+    assert!(trashed <= next.len() + 8, "{trashed} letters");
+    assert_eq!(s.in_store(), Vec::<String>::new());
+
+    // A letter given back from the trash is taken in again, changes
+    // nothing and is answered by none; one under B's name that does not
+    // open is put in the trash unread, and fetched once.
+    let back = s.b.elsewhere.join(&lost[0]);
+    std::fs::rename(&back, s.store().join(&lost[0])).unwrap();
+    let (to, from) = split(&lost[0]);
+    let junk = format!("mail-{to}-{from}-0000000000000000.pack");
+    std::fs::write(s.store().join(&junk), b"not a letter").unwrap();
+    wait_until("B took in or put aside both", async || {
+        s.in_store().is_empty()
+    })
+    .await;
+    rounds().await;
+    assert_eq!(s.in_store(), Vec::<String>::new());
+    assert_eq!(s.trashed(), trashed + 2);
+    assert_eq!(s.downloads_of(&junk), 1);
+    let on_b = files_on(&b_agent).await;
+    assert!(on_b.contains(&first) && on_b.contains(&second), "{on_b:?}");
+}
+
+#[tokio::test]
+async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
+    let s = shared();
+    let (a_agent, b_agent) = s.two_devices().await;
+    wait_until("A and B have synced", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+            && other(&b_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+    // B is off before the Links are cut, so it never finds A unreached
+    // and never looks in the mailbox.
+    b_agent.sleep();
+    std::fs::write(&s.no_links, b"").unwrap();
+    wait_until("A shows B cannot be reached", async || {
+        other(&a_agent.status().await).failing.is_some()
+    })
+    .await;
+    let saved = s.a.watched.join("while-off.txt");
+    std::fs::write(&saved, b"written while B was off").unwrap();
+    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    let waiting = settled(&s, &a_agent).await;
+    assert!(!waiting.is_empty());
+
+    // B comes back on a Link that works, before it ever reads them.
+    std::fs::remove_file(&s.no_links).unwrap();
+    b_agent.wake();
+    wait_until("B lists A's File", async || {
+        files_on(&b_agent).await.contains(&saved)
+    })
+    .await;
+    wait_until("A cleared its letters away", async || {
+        s.in_store().is_empty()
+    })
+    .await;
+    // Those, and any A wrote before it found B back, are in the trash.
+    assert!(s.trashed() >= waiting.len());
+}
+
+/// The letters in the Store once A has placed every Copy and the letters
+/// stopped changing.
+async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {
+    wait_until("A placed every Copy", async || {
+        a.status().await.files_short == 0
+    })
+    .await;
+    let mut now = s.in_store();
+    loop {
+        rounds().await;
+        let later = s.in_store();
+        if later == now {
+            return now;
+        }
+        now = later;
+    }
+}
+
+/// The tags in a letter's name, `mail-<to>-<from>-<random>.pack`.
+fn split(name: &str) -> (&str, &str) {
+    let mut parts = name.strip_prefix("mail-").unwrap().split('-');
+    (parts.next().unwrap(), parts.next().unwrap())
 }
 
 fn in_sync_since(seen: &SyncStatus, ms: u64) -> bool {
