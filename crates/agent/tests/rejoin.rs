@@ -131,7 +131,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let (a, b) = two_devices(&a_home, &b_home).await;
     let old_b = device_of(&b_home);
     let mut b_client = b.client().await;
-    b_client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    b_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     wait_until("A holds B's Rule", async || rule(&a).await == Some(2)).await;
     drop(b_client);
     drop(b);
@@ -141,7 +147,10 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let b = start(&b_home).await;
     b.client()
         .await
-        .set_rule(Rule { min_copies: 3 })
+        .set_rule(Rule {
+            min_copies: 3,
+            offsite: false,
+        })
         .await
         .unwrap();
     wait_until("A holds B's newer Rule", async || rule(&a).await == Some(3)).await;
@@ -157,7 +166,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     assert!(stopped.contains("fri join"), "{stopped}");
     // It records nothing more, and took in what A showed it.
     let mut b_client = b.client().await;
-    let refused = b_client.set_rule(Rule { min_copies: 4 }).await.unwrap_err();
+    let refused = b_client
+        .set_rule(Rule {
+            min_copies: 4,
+            offsite: false,
+        })
+        .await
+        .unwrap_err();
     assert_eq!(rpc_code(refused), RpcError::INTERNAL);
     assert_eq!(rule(&b).await, Some(3));
 
@@ -182,7 +197,14 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let on_b = status(&b).await;
     assert_eq!(
         (on_b.health, on_b.devices, on_b.rule),
-        (Health::Ok, 2, Some(Rule { min_copies: 3 }))
+        (
+            Health::Ok,
+            2,
+            Some(Rule {
+                min_copies: 3,
+                offsite: false
+            })
+        )
     );
     let listed: Vec<String> = (a_client.devices().await.unwrap().devices)
         .into_iter()
@@ -197,7 +219,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     assert_eq!(replaced.len(), 1);
     assert!(replaced[0].join("library.sqlite").exists());
     assert_eq!(device_of(&replaced[0]), old_b);
-    b_client.set_rule(Rule { min_copies: 1 }).await.unwrap();
+    b_client
+        .set_rule(Rule {
+            min_copies: 1,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     wait_until("A holds the new B's Rule", async || {
         rule(&a).await == Some(1)
     })
@@ -216,7 +244,10 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     ghost
         .client()
         .await
-        .set_rule(Rule { min_copies: 9 })
+        .set_rule(Rule {
+            min_copies: 9,
+            offsite: false,
+        })
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -247,7 +278,13 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     })
     .await;
     // Nothing B did after counts on A.
-    a_client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    a_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rule(&b).await, None, "B is synced with no more");
     assert!(status(&a).await.syncs.is_empty());
@@ -295,7 +332,13 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     let phrase = client.init().await.unwrap().recovery_phrase;
     client.confirm_phrase().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
         .unwrap()
         .try_into()
@@ -311,7 +354,13 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
 
     let agent = start(&home).await;
     let mut client = agent.client().await;
-    client.set_rule(Rule { min_copies: 3 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 3,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     wait_until("the Store holds the newer Rule", async || {
         rule_in(&disk, &key).await == Some(3)
     })
@@ -336,7 +385,13 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     recovered.unwrap();
     let now = client.status().await.unwrap();
     assert_eq!(now.health, Health::Ok);
-    assert_eq!(now.rule, Some(Rule { min_copies: 3 }));
+    assert_eq!(
+        now.rule,
+        Some(Rule {
+            min_copies: 3,
+            offsite: false
+        })
+    );
     let listed = client.devices().await.unwrap().devices;
     assert_eq!(listed.len(), 1);
     assert!(listed[0].this);

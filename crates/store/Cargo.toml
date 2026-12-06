@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 fridrive-vault = { path = "../vault" }
 rustix = { version = "1.1.6", features = ["fs"] }
+serde_json = "1.0.154"
+sha1_smol = "1.0.1"
 
 [dev-dependencies]
 blake3 = "1.8.9"

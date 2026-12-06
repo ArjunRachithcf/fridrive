@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddStore, AnswerQuestion, Answered, Approve, Approved, DeviceEntry, DeviceList,
-    DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join, JoinCode,
-    Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore, Review,
-    RpcError, Rule, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
+    Add, AddProtonStore, AddStore, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
+    DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
+    JoinCode, Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore,
+    Review, RpcError, Rule, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
     StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
@@ -27,13 +27,14 @@ mod health;
 mod library;
 mod link;
 mod mover;
+mod reached;
 mod recover;
 mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceKey, Devices, Fact, FileId, Get, LastCopies, LibraryRule, Origin,
-    Placements, ReviewQueue, StoreId, StoreKind, Stores, Summary, Versions,
+    Answer, Catalog, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies, LibraryRule,
+    Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use library::Library;
 
@@ -59,6 +60,7 @@ impl Agent {
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
             method::ADD_STORE => self.add_store(params).await,
+            method::ADD_PROTON_STORE => self.add_proton_store(params).await,
             method::SET_RULE => self.set_rule(params).await,
             method::INVITE => self.invite().await,
             method::JOIN => self.join(params).await,
@@ -103,7 +105,12 @@ impl Agent {
         let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
-        let (files_short, short) = short_files(&library.catalog, rule).map_err(internal)?;
+        let jobs = library.catalog.read(Jobs).map_err(internal)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let (files_short, short) =
+            short_files(&library.catalog, rule, &stores).map_err(internal)?;
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
             problems.push(format!(
@@ -145,9 +152,21 @@ impl Agent {
                         StoreKind::LocalDisk { path, device } => {
                             (StoreEntry::LocalDisk { path }, device)
                         }
+                        StoreKind::Proton { folder, device } => {
+                            (StoreEntry::Proton { folder }, device)
+                        }
                     };
                     let here = device == library.device;
+                    let to_put: Vec<_> = (jobs.iter())
+                        .filter(
+                            |j| matches!(j.kind, JobKind::Copy { store, .. } if store == s.store),
+                        )
+                        .collect();
                     StoreStatus {
+                        copies_to_put: to_put.len() as u64,
+                        putting: to_put
+                            .iter()
+                            .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
                         kind,
                         device: (!here).then(|| device.to_string()),
                         last_copy_ms: last_copies.get(&s.store).copied(),
@@ -158,6 +177,7 @@ impl Agent {
                 .collect(),
             rule: rule.map(|r| Rule {
                 min_copies: r.min_copies,
+                offsite: r.offsite,
             }),
             files_short,
             short,
@@ -385,8 +405,70 @@ impl Agent {
         Ok(Value::Null)
     }
 
+    /// Adds a folder in Proton Drive as a Store this Device reaches. The
+    /// Proton Drive CLI is run without the Library held: each call takes
+    /// seconds.
+    async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
+        let AddProtonStore { folder } = parse(params)?;
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        let (id, device, stores) = {
+            let library = self.library.lock().await;
+            let library = library.as_ref().ok_or_else(no_library)?;
+            let stores = library.catalog.read(Stores).map_err(internal)?;
+            (library.id.clone(), library.device, stores)
+        };
+        let kind = StoreKind::Proton {
+            device,
+            folder: folder.clone(),
+        };
+        if stores.iter().any(|s| s.kind == kind) {
+            return Ok(Value::Null);
+        }
+        let failed = |e: fridrive_store::Error| match e {
+            fridrive_store::Error::SignedOut => rpc_error(RpcError::SIGNED_OUT, e.to_string()),
+            e => invalid(e.to_string()),
+        };
+        let cli = fridrive_protocol::proton_cli();
+        let (library_id, recorded) = (id.clone(), stores.clone());
+        let store = tokio::task::spawn_blocking(move || {
+            // A marker this Library wrote for a Store it never recorded
+            // (the Agent stopped in between) is taken up again.
+            let marked = fridrive_store::ProtonDrive::id_in(cli.clone(), &folder)?;
+            let unrecorded = marked
+                .and_then(|marker| {
+                    let (of, store) = marker.split_once(' ')?;
+                    (of == library_id).then(|| store.parse::<StoreId>().ok())?
+                })
+                .filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
+            let store = unrecorded.unwrap_or_else(StoreId::new);
+            fridrive_store::ProtonDrive::create(
+                cli,
+                &folder,
+                &reached::marker(&library_id, store),
+            )?;
+            Ok(store)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(failed)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        if library.id != id {
+            return Err(internal("the Library changed while the Store was added"));
+        }
+        library
+            .catalog
+            .record(Origin::User, vec![Fact::StoreAdded { store, kind }])
+            .await
+            .map_err(internal)?;
+        Ok(Value::Null)
+    }
+
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
-        let Rule { min_copies } = parse(params)?;
+        let Rule {
+            min_copies,
+            offsite,
+        } = parse(params)?;
         if min_copies == 0 {
             return Err(rpc_error(
                 RpcError::INVALID_PARAMS,
@@ -397,7 +479,13 @@ impl Agent {
         let library = library.as_ref().ok_or_else(no_library)?;
         library
             .catalog
-            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .record(
+                Origin::User,
+                vec![Fact::RuleSet {
+                    min_copies,
+                    offsite,
+                }],
+            )
             .await
             .map_err(internal)?;
         Ok(Value::Null)
@@ -844,6 +932,7 @@ async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
+    stores: &[StoreRecord],
 ) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
     let Some(rule) = rule else {
         return Ok((0, Vec::new()));
@@ -851,11 +940,10 @@ fn short_files(
     let mut order = Vec::new();
     let mut fewest: HashMap<FileId, u32> = HashMap::new();
     for placement in catalog.read(Placements)? {
-        let missing = rule.missing(&placement);
-        if missing == 0 {
+        if rule.missing(&placement, stores) == 0 {
             continue;
         }
-        let copies = rule.min_copies - missing;
+        let copies = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
         let held = fewest.entry(placement.file).or_insert_with(|| {
             order.push(placement.file);
             copies

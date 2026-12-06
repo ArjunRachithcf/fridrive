@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# A stand-in for the Proton Drive CLI (`proton-drive`) in tests, so no
+# test ever reaches a real Proton account. It answers the commands
+# FriDrive runs, with `--json`, as cli-drive 0.9.0 does.
+#
+# A test links it into a folder of its own, the fake account, and runs
+# the link: the account is the folder the link is in (or $FAKE_PROTON),
+# and its files are in drive/ there. A link, not a script that sets the
+# folder, as a test writing a script while another starts a program can
+# fail to run it ("Text file busy"). Files in the account steer it:
+#   signed-in  present once `auth login` ran (the browser sign-in);
+#              without it every other command says to log in first
+#   offline    every command fails, as without a network
+#   hold       uploads wait while it is there, as a slow upload does
+# Each command run is added to calls there.
+
+set -u
+root="${FAKE_PROTON:-$(dirname "$0")}"
+drive="$root/drive"
+mkdir -p "$drive/my-files" "$root/trash"
+
+args=()
+for a in "$@"; do
+  [ "$a" = --json ] || args+=("$a")
+done
+set -- "${args[@]}"
+echo "$*" >> "$root/calls"
+
+if [ "$*" = "auth login" ]; then
+  touch "$root/signed-in"
+  echo "Signed in"
+  exit 0
+fi
+[ -e "$root/signed-in" ] || { echo "You need to login first" >&2; exit 1; }
+[ -e "$root/offline" ] && { echo "Error: fetch failed (offline)" >&2; exit 1; }
+
+# The local path of the remote path $1, or `Node not found` naming its
+# first part that is not there.
+resolve() {
+  local cur="$drive" part
+  local IFS=/
+  for part in ${1#/}; do
+    cur="$cur/$part"
+    if [ ! -e "$cur" ]; then
+      echo "Node not found: $part" >&2
+      return 1
+    fi
+  done
+  echo "$cur"
+}
+
+sha1() {
+  if command -v sha1sum > /dev/null; then
+    sha1sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 1 "$1" | cut -d' ' -f1
+  fi
+}
+
+node() {
+  local name
+  name=$(basename "$1")
+  if [ -d "$1" ]; then
+    printf '{"name":{"ok":true,"value":"%s"},"type":"folder"}' "$name"
+  else
+    printf '{"name":{"ok":true,"value":"%s"},"type":"file","activeRevision":{"claimedSize":%s,"claimedDigests":{"sha1":"%s"}}}' \
+      "$name" "$(wc -c < "$1" | tr -d ' ')" "$(sha1 "$1")"
+  fi
+}
+
+transfer() {
+  printf '{"transferredItems":%s,"transferredBytes":0,"skippedItems":%s,"failedItems":0,"failures":[]}\n' "$1" "$2"
+}
+
+case "$1 $2" in
+  "filesystem list")
+    [ "$3" = -t ] && shift 2
+    dir=$(resolve "$3") || exit 1
+    echo "["
+    first=1
+    for f in "$dir"/*; do
+      [ -e "$f" ] || continue
+      [ "${4:-}" = file ] && [ -d "$f" ] && continue
+      [ $first = 1 ] || echo ","
+      first=0
+      node "$f"
+    done
+    echo
+    echo "]"
+    ;;
+  "filesystem info")
+    f=$(resolve "$3") || exit 1
+    node "$f"
+    echo
+    ;;
+  "filesystem create-folder")
+    dir=$(resolve "$3") || exit 1
+    if [ -e "$dir/$4" ]; then
+      echo "A file or folder with that name already exists" >&2
+      exit 1
+    fi
+    mkdir "$dir/$4"
+    node "$dir/$4"
+    echo
+    ;;
+  "filesystem upload")
+    # upload -f skip -t <local> <parent>
+    local_file="$6"
+    dir=$(resolve "$7") || exit 1
+    target="$dir/$(basename "$local_file")"
+    if [ -e "$target" ]; then
+      transfer 0 1
+      exit 0
+    fi
+    while [ -e "$root/hold" ]; do sleep 0.05; done
+    tmp="$root/uploading.$$"
+    cp "$local_file" "$tmp" && mv "$tmp" "$target"
+    transfer 1 0
+    ;;
+  "filesystem download")
+    # download -f remove <path> <local folder>; what is not there is said
+    # after a report that nothing moved, as the real CLI does.
+    f=$(resolve "$5") || { transfer 0 0; exit 1; }
+    cp "$f" "$6/"
+    transfer 1 0
+    ;;
+  "filesystem trash")
+    f=$(resolve "$3") || exit 1
+    mv "$f" "$root/trash/$(basename "$f").$$"
+    echo "[]"
+    ;;
+  *)
+    echo "Command not found: $*" >&2
+    exit 1
+    ;;
+esac

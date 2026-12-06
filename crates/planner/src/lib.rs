@@ -5,7 +5,9 @@
 //! This cut meets the Library's Rule from this Device: a Version short of
 //! Copies gets one in each Store this Device reaches that lacks it, in the
 //! order the Stores were added, skipping those it cannot reach now and
-//! those that refused that Version, until the Rule is met. The Copy comes from
+//! those that refused that Version, until the Rule is met; when the Rule
+//! asks for an offsite Copy and none is held, the first offsite Store this
+//! Device reaches is picked first. The Copy comes from
 //! this Device's Vault, the only place its packs can be made; a Version the
 //! Vault does not hold waits for a Device that does.
 
@@ -41,16 +43,15 @@ pub struct Move {
 }
 
 /// The moves that bring every Version up to the Rule, as far as this
-/// Device's Stores allow, in the order the Versions were recorded.
+/// Device's Stores allow, in the order the Versions were recorded. A
+/// Version that lacks the offsite Copy the Rule asks for gets it in the
+/// first offsite Store first, then as many more as it is short of in the
+/// other Stores, in order.
 pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
     };
-    let mine = |kind: &StoreKind| match kind {
-        StoreKind::Vault { device, .. } | StoreKind::LocalDisk { device, .. } => {
-            *device == snapshot.device
-        }
-    };
+    let mine = |kind: &StoreKind| kind.device() == snapshot.device;
     let Some(vault) = snapshot
         .stores
         .iter()
@@ -58,31 +59,48 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
     else {
         return Vec::new();
     };
-    let targets: Vec<StoreId> = snapshot
+    let targets: Vec<&StoreRecord> = snapshot
         .stores
         .iter()
         .filter(|s| s.store != vault.store && mine(&s.kind))
         .filter(|s| !snapshot.unreachable.contains(&s.store))
-        .map(|s| s.store)
         .collect();
     let mut moves = Vec::new();
     for placement in &snapshot.placements {
         if !placement.stores.contains(&vault.store) {
             continue;
         }
-        let missing = rule.missing(placement) as usize;
-        moves.extend(
-            targets
-                .iter()
-                .filter(|to| !placement.stores.contains(to))
-                .filter(|to| !snapshot.refused.contains(&(placement.version, **to)))
-                .take(missing)
-                .map(|&to| Move {
-                    file: placement.file,
-                    version: placement.version,
-                    to,
-                }),
-        );
+        if rule.missing(placement, &snapshot.stores) == 0 {
+            continue;
+        }
+        let open: Vec<&StoreRecord> = targets
+            .iter()
+            .filter(|s| !placement.stores.contains(&s.store))
+            .filter(|s| !snapshot.refused.contains(&(placement.version, s.store)))
+            .copied()
+            .collect();
+        let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
+        let mut wanted = rule.min_copies.saturating_sub(held) as usize;
+        let mut picks: Vec<StoreId> = Vec::new();
+        if rule.lacks_offsite(placement, &snapshot.stores)
+            && let Some(offsite) = open.iter().find(|s| s.kind.offsite())
+        {
+            picks.push(offsite.store);
+            wanted = wanted.max(1);
+        }
+        for s in &open {
+            if picks.len() >= wanted {
+                break;
+            }
+            if !picks.contains(&s.store) {
+                picks.push(s.store);
+            }
+        }
+        moves.extend(picks.into_iter().map(|to| Move {
+            file: placement.file,
+            version: placement.version,
+            to,
+        }));
     }
     moves
 }

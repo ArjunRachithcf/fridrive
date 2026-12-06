@@ -2,38 +2,52 @@
 //! from this Device's Vault into a Store and recording each finished Copy
 //! in the Catalog.
 //!
-//! The Planner reruns after every change to the Catalog, after each batch
-//! of moves (`BATCH`, checked between packs, so a large Version is copied
-//! over several batches), so a new Version or a changed Rule is taken up
-//! while a long job runs, and after a wait when a move could not be done
-//! yet. A
-//! Copy is recorded only once every pack it needs is in the Store, and
-//! putting a pack the Store already holds changes nothing: when the Agent
-//! is killed mid-copy, nothing is recorded that is not there, and the next
-//! run puts what is missing and records the Copy.
+//! # Jobs, one worker per Store
+//!
+//! Every move is a Copy Job in the Catalog (ADR 0006), so what waits to be
+//! put, and where, is a record that syncs and survives a restart, and
+//! `fri status` shows it. The planning side reruns the Planner after every
+//! change to the Catalog, and after a wait when a move could not be done
+//! yet; each move that has no Job yet becomes one, and each Job of this
+//! Device's Stores whose Version no longer needs it (it met the Rule, its
+//! Store holds it already, or this Vault lost it) ends.
+//!
+//! Each Store this Device reaches has a worker of its own, which claims
+//! that Store's Jobs one at a time, in the order they were wanted, with a
+//! lease of `LEASE`, renewed between packs. So a slow Store, such as
+//! Proton Drive, never holds up the others. A Job is safe to repeat:
+//! putting a pack the Store already holds changes nothing, and a Copy is
+//! recorded, ending its Job in the same write, only once every pack it
+//! needs is in the Store. When the Agent is killed midway, the Job stays
+//! claimed by this Device, which takes it up again at once when it starts;
+//! the packs already there are not sent again.
 //!
 //! A Store that fails, such as a disk that is not connected, is left out
-//! of the plan for `RETRY`, so its moves go to the next Store at once, and
-//! is shown failing in `fri status` (see `health`) until a put or a check
-//! reaches it again; it is said in the log once when it fails and once
-//! when it is back. Its Copies keep counting meanwhile, and what it missed
-//! is put in once it is back, without anyone asking. When the Device wakes
+//! of the plan for `RETRY`, so its Versions get Jobs in the next Store at
+//! once, and is shown failing in `fri status` (see `health`) until a put or
+//! a check reaches it again; it is said in the log once when it fails and
+//! once when it is back. Its Jobs wait, and its Copies keep counting
+//! meanwhile; what it missed is put in once it is back, without anyone
+//! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is checked and tried again at once.
 //!
 //! A disk unplugged, full, or refusing writes (mounted read-only after a
 //! cable fault) while nothing is written to it is found without waiting
-//! for the next put or check: every `REACH` the Mover asks each Store
+//! for the next put or check: every `REACH` the Mover asks each disk
 //! whether it could take a pack (`LocalDisk::usable`), which reads its
 //! marker and what the system knows of its disk, and writes nothing. It is
 //! asked too before the first check after the Mover starts or the Device
-//! wakes, and when a put to a Store that is there fails. A Store found unusable is left out
-//! until it is usable, and shown failing as if a put had failed, saying
-//! the same whatever found it; only that question clears it, so a check
-//! that still reads a disk that takes no writes, as after a restart, never
-//! shows it fine for a while. Once it is usable again it is checked at
-//! once, which clears it.
-//! The reads are made between rounds, and only one that changed something
-//! starts a round, so a quiet Library is not planned again for them.
+//! wakes, and when a put to a disk that is there fails. A Store found
+//! unusable is left out until it is usable, and shown failing as if a put
+//! had failed, saying the same whatever found it; only that question
+//! clears it, so a check that still reads a disk that takes no writes, as
+//! after a restart, never shows it fine for a while. Once it is usable
+//! again it is checked at once, which clears it. The reads are made
+//! between rounds, and only one that changed something starts a round, so
+//! a quiet Library is not planned again for them. Proton Drive cannot be
+//! asked without a call over the network, so it is found failing only when
+//! a put or a check fails.
+//!
 //! A Store that holds a different pack under a name a Version needs is left
 //! out for that Version alone, for `RETRY`, so it goes to the next Store.
 //!
@@ -84,18 +98,14 @@
 //! it must read back from the Vault. Otherwise the Store's pack, damaged
 //! or not, may be the only one left of some chunks, and it is kept.
 //!
-//! The moves of one batch run one after another, so a slow Store holds up
-//! the others; Stores that are slow by nature (Proton, ticket 05) need
-//! their own workers. Moves are not yet Catalog Jobs (ADR 0006), so only
-//! this Device carries out its own plan.
-//!
 //! # The pack being filled
 //!
 //! A small Version shares the Vault's pack being filled with the Versions
 //! saved after it, and only a closed pack is given to a Store (ADR 0005).
-//! The Mover closes that pack at the next multiple of `PACK_WAIT` since the
-//! Unix epoch after a move first needs it, on a schedule no save moves, so
-//! when a pack closes says nothing about when a File in it was saved.
+//! A move that needs that pack gets its Job once the pack is closed: the
+//! Mover closes it at the next multiple of `PACK_WAIT` since the Unix epoch
+//! after a move first needs it, on a schedule no save moves, so when a
+//! pack closes says nothing about when a File in it was saved.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
@@ -104,15 +114,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, LibraryRule, Origin, Placement, Placements, StoreId, StoreKind,
-    Stores, VersionId, Versions,
+    Catalog, DeviceId, Fact, JobId, JobKind, Jobs, Lease, LibraryRule, Origin, Placement,
+    Placements, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::health::Health;
+use crate::reached::{Reached, marker};
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
@@ -121,16 +132,17 @@ const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
 /// that failed for another reason are tried again.
 /// `FRIDRIVE_RETRY_MS` overrides it.
 const RETRY: Duration = Duration::from_secs(60);
-/// How long one batch of moves runs before the Planner looks again.
-const BATCH: Duration = Duration::from_secs(10);
 /// How often the Stores are checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
-/// How often each Store is asked whether it could take a pack, to find a
-/// disk unplugged, full or refusing writes while nothing is written to
-/// it: well within a minute.
+/// How often each disk is asked whether it could take a pack, to find one
+/// unplugged, full or refusing writes while nothing is written to it: well
+/// within a minute.
 /// `FRIDRIVE_REACH_MS` overrides it.
 const REACH: Duration = Duration::from_secs(30);
+/// How long a worker holds a Job before another Device may claim it; it is
+/// renewed between packs once half of it has passed.
+const LEASE: Duration = Duration::from_secs(10 * 60);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 
@@ -164,32 +176,33 @@ pub fn start(
     let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
     let reach_every = ms_from_env("FRIDRIVE_REACH_MS", REACH);
     let turns_path = home.join(TURNS);
+    let shared = Arc::new(Shared {
+        catalog: catalog.clone(),
+        vault,
+        device,
+        library,
+        health,
+        retry,
+        state: Mutex::new(State::default()),
+        replan: Notify::new(),
+        workers: Mutex::new(HashMap::new()),
+        stop: stop.clone(),
+    });
     let fresh = {
-        let catalog = catalog.clone();
+        let shared = shared.clone();
         move || Mover {
-            catalog: catalog.clone(),
-            vault: vault.clone(),
-            device,
-            library: library.clone(),
+            shared: shared.clone(),
             library_key,
-            health: health.clone(),
             pack_wait,
             check_every,
-            retry,
             reach_every,
             checked: None,
             reached_at: None,
-            unusable: HashSet::new(),
             names_of: HashMap::new(),
             lens: HashMap::new(),
             turns: read_turns(&turns_path),
             turns_path: turns_path.clone(),
             waiting: None,
-            put: HashMap::new(),
-            carried: HashMap::new(),
-            cut_short: false,
-            unreachable: HashMap::new(),
-            refused: HashMap::new(),
             failed: Vec::new(),
         }
     };
@@ -229,7 +242,7 @@ pub fn start(
                 }
             };
             let again = again.map(|after| tokio::time::Instant::now() + after);
-            // Waits for the next round. The Stores are asked whether they
+            // Waits for the next round. The disks are asked whether they
             // are usable meanwhile, and a round follows only when an answer
             // changed something, so a quiet Library is not planned again
             // for them.
@@ -251,11 +264,14 @@ pub fn start(
                     _ = changes.next() => break,
                     _ = stop.changed() => return,
                     () = wait => break,
+                    // A worker found its Store failing, or refusing a
+                    // Version: planned again without it.
+                    () = shared.replan.notified() => break,
                     () = woken => {
                         // Asked, checked and tried again now: a disk may
                         // have been plugged in, or a network come back,
                         // while asleep.
-                        mover.unreachable.clear();
+                        lock(&shared.state).unreachable.clear();
                         mover.reached_at = None;
                         mover.checked = None;
                         break;
@@ -306,29 +322,192 @@ fn snapshot(
     })
 }
 
-struct Mover {
+/// What the planning side and the workers share.
+struct Shared {
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
-    /// This Device; only the Stores it reaches are checked.
+    /// This Device; only the Stores it reaches are filled and checked.
     device: DeviceId,
     /// The Library's id, which every Store's marker starts with.
     library: String,
-    /// Opens the Catalog Copies in the Stores.
-    library_key: [u8; 32],
     /// Where `fri status` learns how each Store does.
     health: Arc<Health>,
-    pack_wait: Duration,
-    check_every: Duration,
     retry: Duration,
-    reach_every: Duration,
-    /// When the Stores were last checked; `None` until the first check.
-    checked: Option<Instant>,
-    /// When the Stores were last asked whether they are usable; `None`
-    /// until the first time.
-    reached_at: Option<Instant>,
+    state: Mutex<State>,
+    /// Wakes the planning side when a worker found its Store failing, or
+    /// refusing a Version.
+    replan: Notify,
+    /// Each worker, by its Store, and how to wake it.
+    workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
+    stop: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Stores that failed, and when.
+    unreachable: HashMap<StoreId, Instant>,
     /// Stores found unusable when asked every `REACH`, until they are
     /// usable again: only that clears their failure.
     unusable: HashSet<StoreId>,
+    /// Stores that hold a different pack under a name a Version needs, and
+    /// when that was found.
+    refused: HashMap<(VersionId, StoreId), Instant>,
+    /// How many times a check found packs gone from each Store, so its
+    /// worker forgets which packs it put there.
+    gone: HashMap<StoreId, u64>,
+}
+
+impl Shared {
+    /// The Stores left out of the plan for now, and those left out for
+    /// one Version. A Store found unusable stays out until it is usable,
+    /// however long that takes and whatever wakes the Mover.
+    fn left_out(&self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
+        let retry = self.retry;
+        let mut state = lock(&self.state);
+        state.unreachable.retain(|_, at| at.elapsed() < retry);
+        state.refused.retain(|_, at| at.elapsed() < retry);
+        (
+            (state.unreachable.keys().chain(&state.unusable))
+                .copied()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect(),
+            state.refused.keys().copied().collect(),
+        )
+    }
+
+    /// How long until `store` is used again, if it is left out now.
+    fn out_for(&self, store: StoreId) -> Option<Duration> {
+        let state = lock(&self.state);
+        if state.unusable.contains(&store) {
+            return Some(self.retry);
+        }
+        let at = state.unreachable.get(&store)?;
+        Some(self.retry.saturating_sub(at.elapsed())).filter(|left| !left.is_zero())
+    }
+
+    /// The Versions `store` is left out for.
+    fn refused_in(&self, store: StoreId) -> HashSet<VersionId> {
+        let retry = self.retry;
+        let state = lock(&self.state);
+        (state.refused.iter())
+            .filter(|((_, s), at)| *s == store && at.elapsed() < retry)
+            .map(|((version, _), _)| *version)
+            .collect()
+    }
+
+    /// When the first Store left out is planned for again.
+    fn back_in_reach(&self) -> Option<Duration> {
+        let state = lock(&self.state);
+        let since = (state.unreachable.values())
+            .chain(state.refused.values())
+            .map(Instant::elapsed)
+            .max()?;
+        Some(self.retry.saturating_sub(since))
+    }
+
+    /// `store` was used: it is planned for again, and `fri status` and the
+    /// log say so if it had failed. A Store found unusable every `REACH`
+    /// stays as it is until found usable: a check reads a disk that takes
+    /// no writes as well as any other.
+    fn reached(&self, store: StoreId) {
+        let mut state = lock(&self.state);
+        if state.unusable.contains(&store) {
+            return;
+        }
+        state.unreachable.remove(&store);
+        drop(state);
+        if self.health.store_reached(store) {
+            eprintln!("fridrive-agent: Store {store} can be used again");
+        }
+    }
+
+    /// `store` failed: it is left out for a while, and `fri status` and,
+    /// once, the log say why. A disk that is there but takes no writes is
+    /// found unusable at once, and said so as the disks are asked every
+    /// `REACH` would say it, so what `fri status` says of it does not
+    /// change when they are next asked. Whether it is full is left to that
+    /// question: a disk that just refused a large pack may not have given
+    /// back its room yet, and would be shown full for a moment.
+    fn store_failed(&self, id: StoreId, store: Option<&Reached>, why: &str) {
+        let unusable = store
+            .filter(|s| matches!(s, Reached::Disk(_)) && s.reach().is_ok())
+            .and_then(|s| s.writable())
+            .and_then(Result::err);
+        match unusable {
+            Some(e) => {
+                lock(&self.state).unusable.insert(id);
+                self.fails(id, &e.to_string());
+            }
+            None => self.fails(id, why),
+        }
+    }
+
+    /// `store` is shown failing for `why`, and left out for a while.
+    fn fails(&self, store: StoreId, why: &str) {
+        lock(&self.state).unreachable.insert(store, Instant::now());
+        if self.health.store_failed(store, why) {
+            eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
+        }
+    }
+
+    /// Packs may be gone from `store`: its worker puts each again rather
+    /// than take it as there.
+    fn lost_packs(&self, store: StoreId) {
+        *lock(&self.state).gone.entry(store).or_default() += 1;
+    }
+
+    /// The Store `id`, as the Catalog last recorded it, if this Device
+    /// reaches it.
+    fn store(&self, id: StoreId) -> Result<Option<Reached>, String> {
+        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        Ok(stores
+            .iter()
+            .find(|s| s.store == id)
+            .and_then(|record| Reached::of(&self.library, record, self.device)))
+    }
+
+    /// Makes sure each Store this Device reaches among `stores` has a
+    /// worker, and wakes each.
+    fn wake_workers(self: &Arc<Self>, stores: &[StoreRecord]) {
+        let mut workers = lock(&self.workers);
+        workers.retain(|_, wake| !wake.is_closed());
+        for record in stores {
+            if Reached::of(&self.library, record, self.device).is_none() {
+                continue;
+            }
+            if let Some(wake) = workers.get(&record.store) {
+                wake.send_replace(());
+                continue;
+            }
+            let (wake, woken) = watch::channel(());
+            let worker = Worker {
+                shared: self.clone(),
+                store: record.store,
+                put: HashMap::new(),
+                gone: 0,
+                said: None,
+                skipped: HashMap::new(),
+            };
+            tokio::runtime::Handle::current().spawn(work(worker, woken, self.stop.clone()));
+            workers.insert(record.store, wake);
+        }
+    }
+}
+
+/// The planning side: checks the Stores, plans, and turns moves into Jobs.
+struct Mover {
+    shared: Arc<Shared>,
+    /// Opens the Catalog Copies in the Stores.
+    library_key: [u8; 32],
+    pack_wait: Duration,
+    check_every: Duration,
+    reach_every: Duration,
+    /// When the Stores were last checked; `None` until the first check.
+    checked: Option<Instant>,
+    /// When the disks were last asked whether they are usable; `None`
+    /// until the first time.
+    reached_at: Option<Instant>,
     /// The numbers and names of the packs each Version needs, as the Vault
     /// found them for a check. They never change: a Version's chunks stay in the packs
     /// they were written to, and a Vault made again comes with a new Mover.
@@ -340,49 +519,17 @@ struct Mover {
     turns: HashMap<String, String>,
     turns_path: PathBuf,
     /// The pack being filled that a move is waiting for, and when it
-    /// closes. Kept until that pack closes, so no run puts its close off.
+    /// closes. Kept until that pack closes, so no round puts its close off.
     /// An `Instant`, so a wall clock set back does not hold it open.
     waiting: Option<(u32, Instant)>,
-    /// The packs this run put to each Store, and their names.
-    put: HashMap<(StoreId, u32), PackName>,
-    /// What the last run put, when it was cut short part-way through a
-    /// Version, so this run goes on from there instead of comparing each
-    /// pack put already. The Store is listed before a Copy counts on them,
-    /// as it may have moved or lost them since.
-    carried: HashMap<(StoreId, u32), PackName>,
-    /// Whether the last run stopped part-way through a Version.
-    cut_short: bool,
-    /// Stores that failed, and when.
-    unreachable: HashMap<StoreId, Instant>,
-    /// Stores that hold a different pack under a name a Version needs, and
-    /// when that was found.
-    refused: HashMap<(VersionId, StoreId), Instant>,
-    /// What else went wrong in the last run, so each problem is logged once.
+    /// What else went wrong in the last round, so each problem is logged once.
     failed: Vec<String>,
 }
 
-/// Whether a move was done or has to wait.
-enum Done {
-    Yes,
-    /// For the pack being filled, this much longer.
-    Wait(Duration),
-    /// The batch ran out part-way through the Version's packs.
-    CutShort,
-}
-
-/// Why a move failed.
-enum Failed {
-    /// The Store failed; it is left out for a while.
-    Store(String),
-    /// The Store holds a different pack under a name the Version needs; it
-    /// is left out for that Version for a while.
-    Differs(String),
-    Other(String),
-}
-
 impl Mover {
-    /// Checks the Stores when due, then plans and carries out one batch of
-    /// moves. Returns when to plan again, if before the next change.
+    /// Checks the Stores when due, then plans, records the Jobs the plan
+    /// needs and wakes the workers. Returns when to plan again, if before
+    /// the next change.
     fn round(&mut self) -> Option<Duration> {
         // Asked before the first check, so a Store `fri status` still shows
         // failing from before a restart is not shown fine by the check
@@ -393,69 +540,103 @@ impl Mover {
         if self.check_due().is_zero() {
             self.check();
         }
-        let (unreachable, refused) = self.left_out();
-        let again = match snapshot(&self.catalog, self.device, unreachable, refused) {
-            Ok(snapshot) => self.run(&plan(&snapshot)),
+        let (unreachable, refused) = self.shared.left_out();
+        let again = match snapshot(
+            &self.shared.catalog,
+            self.shared.device,
+            unreachable,
+            refused,
+        ) {
+            Ok(snapshot) => {
+                let again = self.want(&snapshot, &plan(&snapshot));
+                self.shared.wake_workers(&snapshot.stores);
+                again
+            }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
-                Some(self.retry)
+                Some(self.shared.retry)
             }
         };
-        [again, self.back_in_reach(), Some(self.check_due())]
+        [again, self.shared.back_in_reach(), Some(self.check_due())]
             .into_iter()
             .flatten()
             .min()
     }
 
-    /// Carries out `moves`, for at most about `BATCH`, and records each
-    /// finished Copy. Returns when to plan again, if before the next change.
-    fn run(&mut self, moves: &[Move]) -> Option<Duration> {
-        let ends = Instant::now() + BATCH;
+    /// Records a Job for each of `moves` that has none, once the packs it
+    /// needs are closed, and ends each Job of this Device's Stores that no
+    /// Version needs any more. Returns when to look again, if before the
+    /// next change: when the pack a move waits for closes.
+    fn want(&mut self, snapshot: &Snapshot, moves: &[Move]) -> Option<Duration> {
         let mut again: Option<Duration> = None;
-        let mut soon = |after: Duration| again = Some(again.map_or(after, |a| a.min(after)));
         let mut failed = Vec::new();
-        let put = std::mem::take(&mut self.put);
-        self.carried = if self.cut_short { put } else { HashMap::new() };
-        self.cut_short = false;
-        for m in moves {
-            if Instant::now() >= ends {
-                soon(Duration::ZERO);
-                break;
+        let jobs = match self.shared.catalog.read(Jobs) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read the Jobs: {e}");
+                return Some(self.shared.retry);
             }
-            if self.unreachable.contains_key(&m.to) || self.refused.contains_key(&(m.version, m.to))
-            {
+        };
+        let mine: HashSet<StoreId> = (snapshot.stores.iter())
+            .filter(|s| Reached::of(&self.shared.library, s, self.shared.device).is_some())
+            .map(|s| s.store)
+            .collect();
+        let open: HashMap<(VersionId, StoreId), JobId> = (jobs.iter())
+            .filter_map(|j| match j.kind {
+                JobKind::Copy { version, store } if mine.contains(&store) => {
+                    Some(((version, store), j.job))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut facts = Vec::new();
+        for m in moves {
+            if open.contains_key(&(m.version, m.to)) {
                 continue;
             }
-            match self.carry_out(m, ends) {
-                Ok(Done::Yes) => self.reached(m.to),
-                Ok(Done::Wait(wait)) => soon(wait),
-                Ok(Done::CutShort) => {
-                    self.reached(m.to);
-                    self.cut_short = true;
-                    soon(Duration::ZERO);
-                    break;
-                }
-                Err(Failed::Store(e)) => {
-                    self.store_failed(m.to, &e);
-                    // Planned again at once, without it.
-                    soon(Duration::ZERO);
-                }
-                Err(Failed::Differs(e)) => {
-                    eprintln!(
-                        "fridrive-agent: Store {} holds a different pack for Version {}, \
-                         trying others: {e}",
-                        m.to, m.version
-                    );
-                    self.refused.insert((m.version, m.to), Instant::now());
-                    soon(Duration::ZERO);
-                }
-                Err(Failed::Other(e)) => {
+            match self.closed(m) {
+                Ok(None) => facts.push(Fact::JobWanted {
+                    job: JobId::new(),
+                    kind: JobKind::Copy {
+                        version: m.version,
+                        store: m.to,
+                    },
+                }),
+                Ok(Some(wait)) => again = Some(again.map_or(wait, |a| a.min(wait))),
+                Err(e) => {
                     let why = format!("cannot copy a Version to Store {}: {e}", m.to);
                     if !failed.contains(&why) {
                         failed.push(why);
                     }
-                    soon(self.retry);
+                    again = Some(self.shared.retry);
                 }
+            }
+        }
+        let vault = (snapshot.stores.iter()).find(
+            |s| matches!(s.kind, StoreKind::Vault { device, .. } if device == self.shared.device),
+        );
+        let placements: HashMap<VersionId, &Placement> = (snapshot.placements.iter())
+            .map(|p| (p.version, p))
+            .collect();
+        for (&(version, store), &job) in &open {
+            let needed = match (snapshot.rule, vault, placements.get(&version)) {
+                (Some(rule), Some(vault), Some(p)) => {
+                    p.stores.contains(&vault.store)
+                        && !p.stores.contains(&store)
+                        && rule.missing(p, &snapshot.stores) > 0
+                }
+                _ => false,
+            };
+            if !needed {
+                facts.push(Fact::JobEnded { job });
+            }
+        }
+        if !facts.is_empty() {
+            let recorded = tokio::runtime::Handle::current()
+                .block_on(self.shared.catalog.record(Origin::Automatic, facts));
+            if let Err(e) = recorded {
+                failed.push(format!("cannot record the Copy Jobs: {e}"));
+                again = Some(self.shared.retry);
             }
         }
         for why in failed.iter().filter(|why| !self.failed.contains(why)) {
@@ -465,153 +646,30 @@ impl Mover {
         again
     }
 
-    /// The Stores left out of the plan for now, and those left out for
-    /// one Version. A Store found unusable stays out until it is usable,
-    /// however long that takes and whatever wakes the Mover.
-    fn left_out(&mut self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
-        let retry = self.retry;
-        self.unreachable.retain(|_, at| at.elapsed() < retry);
-        self.refused.retain(|_, at| at.elapsed() < retry);
-        (
-            (self.unreachable.keys().chain(&self.unusable))
-                .copied()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect(),
-            self.refused.keys().copied().collect(),
-        )
-    }
-
-    /// When the first Store left out is planned for again.
-    fn back_in_reach(&self) -> Option<Duration> {
-        let since = (self.unreachable.values())
-            .chain(self.refused.values())
-            .map(Instant::elapsed)
-            .max()?;
-        Some(self.retry.saturating_sub(since))
-    }
-
-    /// `store` was used: it is planned for again, and `fri status` and the
-    /// log say so if it had failed. A Store found unusable every `REACH`
-    /// stays as it is until found usable: a check reads a disk that takes
-    /// no writes as well as any other.
-    fn reached(&mut self, store: StoreId) {
-        if self.unusable.contains(&store) {
-            return;
-        }
-        self.unreachable.remove(&store);
-        if self.health.store_reached(store) {
-            eprintln!("fridrive-agent: Store {store} can be used again");
-        }
-    }
-
-    /// `store` failed: it is left out for a while, and `fri status` and,
-    /// once, the log say why. A Store that is there but takes no writes is
-    /// found unusable at once, and said so as the Stores are asked every
-    /// `REACH` would say it, so what `fri status` says of it does not
-    /// change when they are next asked. Whether it is full is left to that
-    /// question: a disk that just refused a large pack may not have given
-    /// back its room yet, and would be shown full for a moment.
-    fn store_failed(&mut self, store: StoreId, why: &str) {
-        let disk = self.store(store).ok();
-        let unusable = disk
-            .filter(|d| d.reach().is_ok())
-            .and_then(|d| d.writable().err());
-        match unusable {
-            Some(e) => {
-                self.unusable.insert(store);
-                self.fails(store, &e.to_string());
+    /// Closes the Vault's pack being filled when `m`'s Version needs it and
+    /// its time has come. Returns how much longer it stays open, if it does.
+    fn closed(&mut self, m: &Move) -> Result<Option<Duration>, String> {
+        let versions = self
+            .shared
+            .catalog
+            .read(Versions(m.file))
+            .map_err(|e| e.to_string())?;
+        let version = vault_version(&versions, m.version)?;
+        let mut vault = lock(&self.shared.vault);
+        let packs = vault.packs(&version).map_err(|e| e.to_string())?;
+        if let Some(filling) = vault.filling().filter(|n| packs.contains(n)) {
+            let closes = match self.waiting {
+                Some((n, closes)) if n == filling => closes,
+                _ => self.waiting.insert((filling, next_close(self.pack_wait))).1,
+            };
+            let left = closes.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                return Ok(Some(left));
             }
-            None => self.fails(store, why),
+            vault.close().map_err(|e| e.to_string())?;
+            self.waiting = None;
         }
-    }
-
-    /// `store` is shown failing for `why`, and left out for a while.
-    fn fails(&mut self, store: StoreId, why: &str) {
-        self.unreachable.insert(store, Instant::now());
-        if self.health.store_failed(store, why) {
-            eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
-        }
-    }
-
-    /// Puts every pack `m`'s Version needs into its Store, then records the
-    /// Copy; stops part-way once `ends` has passed.
-    fn carry_out(&mut self, m: &Move, ends: Instant) -> Result<Done, Failed> {
-        let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
-        let store = self.store(m.to).map_err(|e| other(&e))?;
-        let versions = self.catalog.read(Versions(m.file)).map_err(|e| other(&e))?;
-        let version = vault_version(&versions, m.version).map_err(|e| other(&e))?;
-        let packs = {
-            let mut vault = lock(&self.vault);
-            let packs = vault.packs(&version).map_err(|e| other(&e))?;
-            if let Some(filling) = vault.filling().filter(|n| packs.contains(n)) {
-                let closes = match self.waiting {
-                    Some((n, closes)) if n == filling => closes,
-                    _ => self.waiting.insert((filling, next_close(self.pack_wait))).1,
-                };
-                let left = closes.saturating_duration_since(Instant::now());
-                if !left.is_zero() {
-                    return Ok(Done::Wait(left));
-                }
-                vault.close().map_err(|e| other(&e))?;
-                self.waiting = None;
-            }
-            packs
-        };
-        let mut remembered = Vec::new();
-        let mut packs: VecDeque<u32> = packs.into();
-        loop {
-            while let Some(n) = packs.pop_front() {
-                if self.put.contains_key(&(m.to, n)) {
-                    continue;
-                }
-                if let Some(name) = self.carried.remove(&(m.to, n)) {
-                    remembered.push((n, name));
-                    continue;
-                }
-                if Instant::now() >= ends {
-                    // Kept for the next run, with what this one put.
-                    self.put
-                        .extend(remembered.drain(..).map(|(n, name)| ((m.to, n), name)));
-                    return Ok(Done::CutShort);
-                }
-                // Not held while the Store writes, so the Vault takes new
-                // Versions meanwhile.
-                let pack = lock(&self.vault).pack(n).map_err(|e| other(&e))?;
-                store.put(&pack).map_err(|e| match e {
-                    fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
-                    fridrive_store::Error::Failed(why) => Failed::Store(why),
-                })?;
-                let name = PackName::of(&pack).map_err(|e| other(&e))?;
-                self.put.insert((m.to, n), name);
-            }
-            if remembered.is_empty() {
-                break;
-            }
-            // What an earlier run put must still be there: the Store may
-            // have moved, or lost packs, since.
-            let held: HashSet<PackName> = store
-                .list()
-                .map_err(|e| Failed::Store(e.to_string()))?
-                .into_iter()
-                .map(|l| l.name)
-                .collect();
-            for (n, name) in remembered.drain(..) {
-                if held.contains(&name) {
-                    self.put.insert((m.to, n), name);
-                } else {
-                    packs.push_back(n);
-                }
-            }
-        }
-        let copy = Fact::CopyAdded {
-            version: m.version,
-            store: m.to,
-        };
-        tokio::runtime::Handle::current()
-            .block_on(self.catalog.record(Origin::Automatic, vec![copy]))
-            .map_err(|e| other(&e))?;
-        Ok(Done::Yes)
+        Ok(None)
     }
 
     /// How long until the Stores are due to be checked; zero when they are.
@@ -619,40 +677,43 @@ impl Mover {
         due(self.checked, self.check_every)
     }
 
-    /// Asks each Store this Device reaches whether it could take a pack:
+    /// Asks each disk this Device reaches whether it could take a pack:
     /// one that could not is failing; one that can again after that is due
     /// to be checked now. Returns whether the Mover has to plan again: a Store
     /// is newly left out, or due to be checked.
     fn reach(&mut self) -> bool {
         self.reached_at = Some(Instant::now());
-        let stores = match self.catalog.read(Stores) {
+        let stores = match self.shared.catalog.read(Stores) {
             Ok(stores) => stores,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot reach the Stores: {e}");
                 return false;
             }
         };
-        self.unusable
+        lock(&self.shared.state)
+            .unusable
             .retain(|id| stores.iter().any(|s| s.store == *id));
         let mut changed = false;
         for record in stores {
-            let StoreKind::LocalDisk { device, path } = record.kind else {
+            let Some(store) = Reached::of(&self.shared.library, &record, self.shared.device) else {
                 continue;
             };
-            if device != self.device {
+            let Some(usable) = store.usable() else {
                 continue;
-            }
-            match local_disk(&self.library, record.store, path).usable() {
+            };
+            match usable {
                 Ok(()) => {
-                    if self.unusable.remove(&record.store) {
+                    if lock(&self.shared.state).unusable.remove(&record.store) {
                         self.checked = None;
                         changed = true;
                     }
                 }
                 Err(e) => {
-                    self.unusable.insert(record.store);
-                    changed |= !self.unreachable.contains_key(&record.store);
-                    self.fails(record.store, &e.to_string());
+                    let mut state = lock(&self.shared.state);
+                    state.unusable.insert(record.store);
+                    changed |= !state.unreachable.contains_key(&record.store);
+                    drop(state);
+                    self.shared.fails(record.store, &e.to_string());
                 }
             }
         }
@@ -679,10 +740,11 @@ impl Mover {
                     "fridrive-agent: Store {store} lost a pack of Version {version}; \
                      copying it again"
                 );
+                self.shared.lost_packs(*store);
             }
         }
         let recorded = tokio::runtime::Handle::current()
-            .block_on(self.catalog.record(Origin::Automatic, lost));
+            .block_on(self.shared.catalog.record(Origin::Automatic, lost));
         if let Err(e) = recorded {
             eprintln!("fridrive-agent: cannot record lost Copies: {e}");
         }
@@ -690,26 +752,24 @@ impl Mover {
 
     /// The Copies in this Device's reachable Stores that lack a pack.
     fn lost(&mut self) -> Result<Vec<Fact>, String> {
-        let placements = self.catalog.read(Placements).map_err(|e| e.to_string())?;
+        let catalog = self.shared.catalog.clone();
+        let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
-        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
         'stores: for record in stores.iter().cloned() {
-            if !matches!(record.kind, StoreKind::LocalDisk { device, .. } if device == self.device)
-            {
-                continue;
-            }
-            let Ok(store) = self.store(record.store) else {
+            let Some(store) = Reached::of(&self.shared.library, &record, self.shared.device) else {
                 continue;
             };
             // Not reachable, such as a disk not connected: not checked.
             let held = match store.list() {
                 Ok(held) => held,
                 Err(e) => {
-                    self.store_failed(record.store, &e.to_string());
+                    self.shared
+                        .store_failed(record.store, Some(&store), &e.to_string());
                     continue;
                 }
             };
-            self.reached(record.store);
+            self.shared.reached(record.store);
             let copies: Vec<&Placement> = placements
                 .iter()
                 .filter(|p| p.stores.contains(&record.store))
@@ -735,7 +795,7 @@ impl Mover {
             let damaged = match self.damaged(record.store, &store, &needed, &held) {
                 Ok(damaged) => damaged,
                 Err(e) => {
-                    self.store_failed(record.store, &e);
+                    self.shared.store_failed(record.store, Some(&store), &e);
                     continue;
                 }
             };
@@ -757,7 +817,7 @@ impl Mover {
                     .map_err(|e| e.to_string())
                     .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
                 if let Err(e) = deleted {
-                    self.store_failed(record.store, &e);
+                    self.shared.store_failed(record.store, Some(&store), &e);
                     // The rest of the Store is not checked now.
                     continue 'stores;
                 }
@@ -807,8 +867,7 @@ impl Mover {
                     }
                 }
                 let maps = maps.as_deref().unwrap_or_default();
-                let versions = self
-                    .catalog
+                let versions = catalog
                     .read(Versions(copy.file))
                     .map_err(|e| e.to_string())?;
                 let another = vault_version(&versions, copy.version).is_ok_and(|version| {
@@ -831,7 +890,7 @@ impl Mover {
 
     /// Keeps where each Store's turn is, for the Stores there still are,
     /// replacing what was kept whole.
-    fn keep_turns(&mut self, stores: &[fridrive_catalog::StoreRecord]) {
+    fn keep_turns(&mut self, stores: &[StoreRecord]) {
         let ids: HashSet<String> = stores.iter().map(|s| s.store.to_string()).collect();
         self.turns.retain(|id, _| ids.contains(id));
         let Ok(json) = serde_json::to_vec(&self.turns) else {
@@ -852,7 +911,8 @@ impl Mover {
     /// Version the Catalog knows; one that is part of none cannot be
     /// checked, so the pack is not taken as whole.
     fn vault_whole(&mut self, n: u32, placements: &[Placement]) -> Result<(), String> {
-        let given = lock(&self.vault).given_hash(n).map_err(|e| e.to_string())?;
+        let vault = self.shared.vault.clone();
+        let given = lock(&vault).given_hash(n).map_err(|e| e.to_string())?;
         if given.is_none() {
             let mut checked = HashSet::new();
             for placement in placements {
@@ -862,16 +922,16 @@ impl Mover {
                 if !needs {
                     continue;
                 }
-                let versions =
-                    (self.catalog.read(Versions(placement.file))).map_err(|e| e.to_string())?;
+                let versions = (self.shared.catalog.read(Versions(placement.file)))
+                    .map_err(|e| e.to_string())?;
                 let version = vault_version(&versions, placement.version)?;
                 // The Vault is let go between Versions, so saves go on.
-                let ids = lock(&self.vault)
+                let ids = lock(&vault)
                     .check_in_pack(n, &version)
                     .map_err(|e| e.to_string())?;
                 checked.extend(ids);
             }
-            let ids = lock(&self.vault).chunks_in(n).map_err(|e| e.to_string())?;
+            let ids = lock(&vault).chunks_in(n).map_err(|e| e.to_string())?;
             if ids.iter().any(|id| !checked.contains(id)) {
                 return Err(format!(
                     "pack {n} holds a chunk of no Version known, which cannot be checked"
@@ -880,7 +940,7 @@ impl Mover {
         }
         // Refused when it no longer has the hash it was first given out
         // with; kept now when it had none.
-        lock(&self.vault).pack(n).map_err(|e| e.to_string())?;
+        lock(&vault).pack(n).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -891,7 +951,7 @@ impl Mover {
     fn damaged(
         &mut self,
         id: StoreId,
-        store: &LocalDisk,
+        store: &Reached,
         needed: &BTreeMap<String, (u32, Vec<&Placement>)>,
         held: &HashMap<&str, u64>,
     ) -> Result<Vec<String>, String> {
@@ -922,9 +982,10 @@ impl Mover {
         };
         // The hash the Store was given, kept by the Vault; read from the
         // Vault's pack only when it was first given out before hashes were.
-        let given = match lock(&self.vault).given_hash(*n) {
+        let vault = &self.shared.vault;
+        let given = match lock(vault).given_hash(*n) {
             Ok(Some(given)) => Ok(given),
-            Ok(None) => lock(&self.vault).pack(*n).map(|pack| pack.hash()),
+            Ok(None) => lock(vault).pack(*n).map(|pack| pack.hash()),
             Err(e) => Err(e),
         };
         match given {
@@ -938,7 +999,7 @@ impl Mover {
     /// The length of the Vault's closed pack `n`, found once.
     fn pack_len(&mut self, n: u32) -> Option<u64> {
         if !self.lens.contains_key(&n) {
-            let len = lock(&self.vault).pack_len(n).ok()?;
+            let len = lock(&self.shared.vault).pack_len(n).ok()?;
             self.lens.insert(n, len);
         }
         self.lens.get(&n).copied()
@@ -948,9 +1009,9 @@ impl Mover {
     /// the Vault once per Version; `None` when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {
-            let versions = self.catalog.read(Versions(copy.file)).ok()?;
+            let versions = self.shared.catalog.read(Versions(copy.file)).ok()?;
             let version = vault_version(&versions, copy.version).ok()?;
-            let vault = lock(&self.vault);
+            let vault = lock(&self.shared.vault);
             let names = (vault.packs(&version).ok()?.into_iter())
                 .map(|n| (n, vault.pack_name(n)))
                 .collect();
@@ -958,18 +1019,224 @@ impl Mover {
         }
         self.names_of.get(&copy.version).map(Vec::as_slice)
     }
+}
 
-    /// The Store `id`, as the Catalog last recorded it.
-    fn store(&self, id: StoreId) -> Result<LocalDisk, String> {
-        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
-        let record = stores
-            .into_iter()
-            .find(|s| s.store == id)
-            .ok_or("the Catalog has no such Store")?;
-        match record.kind {
-            StoreKind::LocalDisk { path, .. } => Ok(local_disk(&self.library, id, path)),
-            StoreKind::Vault { .. } => Err("a Vault is only filled by its own Device".into()),
+/// What a worker does next.
+enum Next {
+    /// Claim the next Job now.
+    Again,
+    /// Wait to be woken: no Job is free.
+    Idle,
+    /// Wait to be woken, or this long.
+    After(Duration),
+    /// This Device no longer reaches the Store.
+    Gone,
+}
+
+/// Why a Job was not done.
+enum Failed {
+    /// The Store failed; it is left out for a while.
+    Store(String),
+    /// The Store holds a different pack under a name the Version needs; it
+    /// is left out for that Version for a while.
+    Differs(String),
+    /// Another Device claimed the Job, or it ended.
+    Lost,
+    Other(String),
+}
+
+/// Carries out the Copy Jobs of one Store, one at a time.
+struct Worker {
+    shared: Arc<Shared>,
+    store: StoreId,
+    /// The packs this worker put in its Store, and their names, so a pack
+    /// several Versions share is put once. Forgotten when the Store fails
+    /// or a check finds packs gone from it.
+    put: HashMap<u32, PackName>,
+    /// `State::gone` for this Store when `put` was last trusted.
+    gone: u64,
+    /// The last problem logged, so each is logged once.
+    said: Option<String>,
+    /// Jobs that failed for another reason than the Store, and when, so
+    /// the others go first until `RETRY` has passed.
+    skipped: HashMap<JobId, Instant>,
+}
+
+/// Runs `worker` until the Agent stops or this Device no longer reaches
+/// its Store; `woken` says there may be Jobs.
+async fn work(mut worker: Worker, mut woken: watch::Receiver<()>, mut stop: watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            return;
         }
+        woken.borrow_and_update();
+        let ran = tokio::task::spawn_blocking(move || {
+            let next = worker.step();
+            (worker, next)
+        })
+        .await;
+        let wait = match ran {
+            Ok((back, next)) => {
+                worker = back;
+                match next {
+                    Next::Again => continue,
+                    Next::Idle => None,
+                    Next::After(after) => Some(after),
+                    Next::Gone => return,
+                }
+            }
+            // A bug, not the Store: the planning side starts another.
+            Err(e) => {
+                eprintln!("fridrive-agent: a Store's worker failed: {e}");
+                return;
+            }
+        };
+        let wait = async {
+            match wait {
+                Some(after) => tokio::time::sleep(after).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = woken.changed() => {}
+            _ = stop.changed() => return,
+            () = wait => {}
+        }
+    }
+}
+
+impl Worker {
+    /// Claims this Store's next Job and carries it out.
+    fn step(&mut self) -> Next {
+        let shared = self.shared.clone();
+        let store = match shared.store(self.store) {
+            Ok(Some(store)) => store,
+            Ok(None) => return Next::Gone,
+            Err(e) => {
+                self.say(format!("cannot read Store {}: {e}", self.store));
+                return Next::After(shared.retry);
+            }
+        };
+        if let Some(wait) = shared.out_for(self.store) {
+            return Next::After(wait);
+        }
+        let gone = lock(&shared.state).gone.get(&self.store).copied();
+        if gone.unwrap_or(0) != self.gone {
+            self.put.clear();
+            self.gone = gone.unwrap_or(0);
+        }
+        let refused = shared.refused_in(self.store);
+        self.skipped.retain(|_, at| at.elapsed() < shared.retry);
+        let pick = |job: &fridrive_catalog::Job| {
+            matches!(job.kind, JobKind::Copy { version, store }
+                if store == self.store && !refused.contains(&version))
+                && !self.skipped.contains_key(&job.job)
+        };
+        let claimed = tokio::runtime::Handle::current().block_on(shared.catalog.claim(pick, LEASE));
+        let lease = match claimed {
+            Ok(Some(lease)) => lease,
+            Ok(None) if self.skipped.is_empty() => return Next::Idle,
+            Ok(None) => return Next::After(shared.retry),
+            Err(e) => {
+                self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
+                return Next::After(shared.retry);
+            }
+        };
+        let JobKind::Copy { version, .. } = lease.job.kind;
+        match self.carry_out(&store, lease) {
+            Ok(()) => {
+                shared.reached(self.store);
+                self.said = None;
+                Next::Again
+            }
+            Err(Failed::Lost) => Next::Again,
+            Err(Failed::Store(e)) => {
+                self.put.clear();
+                shared.store_failed(self.store, Some(&store), &e);
+                shared.replan.notify_one();
+                Next::After(shared.retry)
+            }
+            Err(Failed::Differs(e)) => {
+                eprintln!(
+                    "fridrive-agent: Store {} holds a different pack for Version {version}, \
+                     trying others: {e}",
+                    self.store
+                );
+                lock(&shared.state)
+                    .refused
+                    .insert((version, self.store), Instant::now());
+                shared.replan.notify_one();
+                Next::Again
+            }
+            Err(Failed::Other(e)) => {
+                self.say(format!(
+                    "cannot copy a Version to Store {}: {e}",
+                    self.store
+                ));
+                self.skipped.insert(lease.job.job, Instant::now());
+                Next::Again
+            }
+        }
+    }
+
+    /// Logs `why`, unless it was the last thing logged.
+    fn say(&mut self, why: String) {
+        if self.said.as_ref() != Some(&why) {
+            eprintln!("fridrive-agent: {why}");
+            self.said = Some(why);
+        }
+    }
+
+    /// Puts every pack the Job's Version needs into `store`, renewing the
+    /// lease as it goes, then records the Copy and ends the Job.
+    fn carry_out(&mut self, store: &Reached, mut lease: Lease) -> Result<(), Failed> {
+        let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
+        let catalog = self.shared.catalog.clone();
+        let JobKind::Copy { version, store: to } = lease.job.kind;
+        let recorded = (catalog.read(VersionById(version)))
+            .map_err(|e| other(&e))?
+            .ok_or_else(|| other(&"the Catalog has no such Version"))?;
+        let stored: fridrive_vault::Version =
+            serde_json::from_slice(&recorded.content).map_err(|e| other(&e))?;
+        let packs = {
+            let mut vault = lock(&self.shared.vault);
+            let packs = vault.packs(&stored).map_err(|e| other(&e))?;
+            // Closed before its Job was wanted; a Vault taken back to an
+            // older state, as from a backup, may have it open again.
+            if vault.filling().is_some_and(|n| packs.contains(&n)) {
+                vault.close().map_err(|e| other(&e))?;
+            }
+            packs
+        };
+        let handle = tokio::runtime::Handle::current();
+        let mut packs: VecDeque<u32> = packs.into();
+        while let Some(n) = packs.pop_front() {
+            if self.put.contains_key(&n) {
+                continue;
+            }
+            if lease.until_ms.saturating_sub(now_ms()) < (LEASE / 2).as_millis() as u64 {
+                let renewed = handle
+                    .block_on(catalog.renew(&mut lease, LEASE))
+                    .map_err(|e| other(&e))?;
+                if !renewed {
+                    return Err(Failed::Lost);
+                }
+            }
+            // Not held while the Store writes, so the Vault takes new
+            // Versions meanwhile.
+            let pack = lock(&self.shared.vault).pack(n).map_err(|e| other(&e))?;
+            store.put(&pack).map_err(|e| match e {
+                fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
+                e => Failed::Store(e.to_string()),
+            })?;
+            let name = PackName::of(&pack).map_err(|e| other(&e))?;
+            self.put.insert(n, name);
+        }
+        let copy = Fact::CopyAdded { version, store: to };
+        handle
+            .block_on(catalog.finish(lease, vec![copy]))
+            .map_err(|e| other(&e))?;
+        Ok(())
     }
 }
 
@@ -980,8 +1247,8 @@ fn due(at: Option<Instant>, every: Duration) -> Duration {
 }
 
 /// The local-disk Store `id` of `library`, in the folder `path`.
-pub(crate) fn local_disk(library: &str, id: StoreId, path: std::path::PathBuf) -> LocalDisk {
-    LocalDisk::open(path, &format!("{library} {id}"))
+pub(crate) fn local_disk(library: &str, id: StoreId, path: PathBuf) -> LocalDisk {
+    LocalDisk::open(path, &marker(library, id))
 }
 
 /// What the Vault needs to find the packs of `version`, one of `versions`.
@@ -1021,6 +1288,13 @@ pub(crate) fn next_close(every: Duration) -> Instant {
     Instant::now() + Duration::from_millis(left as u64)
 }
 
-fn lock(vault: &Mutex<Vault>) -> MutexGuard<'_, Vault> {
-    vault.lock().unwrap_or_else(|p| p.into_inner())
+/// Milliseconds since the Unix epoch, as the Catalog's clock gives them.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }

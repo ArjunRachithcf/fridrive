@@ -155,7 +155,13 @@ async fn with_two_stores_and_a_rule_of_two_every_version_ends_up_with_two_copies
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
 
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
@@ -181,7 +187,13 @@ async fn killing_the_agent_mid_copy_loses_nothing_and_the_next_run_finishes() {
     client.add_store(&disk, true).await.unwrap();
 
     // The Rule starts the copying; the Agent is killed once it is under way.
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while files(&disk, ".pack").is_empty() && files(&disk, ".partial").is_empty() {
         assert!(Instant::now() < deadline, "copying never started");
@@ -213,7 +225,13 @@ async fn a_disk_that_is_not_connected_is_passed_over_for_one_that_is() {
     std::fs::remove_dir_all(&unplugged).unwrap();
     std::fs::create_dir(&unplugged).unwrap();
 
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     client.add(&watched).await.unwrap();
 
@@ -232,7 +250,13 @@ async fn a_store_holding_a_different_pack_is_passed_over_for_that_version() {
     client.init().await.unwrap();
     client.add_store(&a, true).await.unwrap();
     client.add_store(&b, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     client.add(&watched).await.unwrap();
     every_version_has(&home, 1, 2).await;
@@ -260,7 +284,13 @@ async fn a_damaged_pack_is_put_back(damage: fn(&mut Vec<u8>)) {
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
     client.add(&watched).await.unwrap();
@@ -290,7 +320,13 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
     client.add(&watched).await.unwrap();
     every_version_has(&home, 1, 2).await;
@@ -333,7 +369,13 @@ async fn a_pack_deleted_from_a_store_is_noticed_and_put_back() {
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     std::fs::write(watched.join("photo.jpg"), noise(20_000_000, 1)).unwrap();
     client.add(&watched).await.unwrap();
@@ -361,7 +403,13 @@ async fn a_disk_that_is_not_connected_has_lost_nothing() {
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     client.add(&watched).await.unwrap();
     every_version_has(&home, 1, 2).await;

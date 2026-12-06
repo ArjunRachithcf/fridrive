@@ -38,12 +38,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, StoreKind, Stores};
+use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, Stores};
 use fridrive_store::{CatalogCopy, Store, Written, add_to_catalog, put_catalog};
 use fridrive_vault::{PackMap, Vault};
 
 use crate::health::Health;
-use crate::mover::{local_disk, ms_from_env, next_close};
+use crate::mover::{ms_from_env, next_close};
+use crate::reached::Reached;
 
 /// The schedule Catalog Copies are put on.
 /// `FRIDRIVE_CATALOG_WAIT_MS` overrides it; 0 puts them at once.
@@ -186,12 +187,9 @@ impl Keeper {
         let mut whole = None;
         let mut retry = false;
         for record in stores {
-            let StoreKind::LocalDisk { device, path } = record.kind else {
+            let Some(store) = Reached::of(&self.library, &record, self.device) else {
                 continue;
             };
-            if device != self.device {
-                continue;
-            }
             // Taken out, and put back only once the Store holds what it
             // names: after a failed put, the Copy is put whole.
             let sent = match self.sent.remove(&record.store) {
@@ -201,7 +199,6 @@ impl Keeper {
                 }
                 sent => sent,
             };
-            let store = local_disk(&self.library, record.store, path);
             match self.put(&store, sent, &now, &mut whole) {
                 Ok(sent) => {
                     self.sent.insert(record.store, sent);

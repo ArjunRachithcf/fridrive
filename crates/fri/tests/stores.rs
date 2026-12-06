@@ -104,3 +104,80 @@ fn fri_refuses_a_rule_of_no_copies() {
         assert!(text(out.stderr).contains("at least 1"), "{bad}");
     }
 }
+
+/// A fake Proton Drive account, signed out, and a CLI that reaches it,
+/// standing in for `proton-drive`: no test reaches a real account.
+fn proton_account(root: &Path) -> (PathBuf, PathBuf) {
+    let account = root.join("account");
+    let cli = account.join("proton-drive");
+    std::fs::create_dir(&account).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/tests/fake-proton-drive");
+    std::os::unix::fs::symlink(fake, &cli).unwrap();
+    (account, cli)
+}
+
+#[test]
+fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let home = root.join("home");
+    let (account, cli) = proton_account(&root);
+    let _agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", &home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PROTON_CLI", &cli)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(&home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fri(&home, &["init"]).status.success());
+
+    // Signed out: fri runs the CLI's sign-in, which is the browser's job,
+    // then adds the Store.
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stderr);
+    assert!(
+        said.contains("signing in through the Proton Drive CLI"),
+        "{said}"
+    );
+    assert!(
+        text(out.stdout.clone()).contains("Keeping Copies, offsite, in /my-files/FriDrive"),
+        "{}",
+        text(out.stdout)
+    );
+    let calls = std::fs::read_to_string(account.join("calls")).unwrap();
+    assert!(calls.lines().any(|c| c == "auth login"), "{calls}");
+    assert!(
+        account
+            .join("drive/my-files/FriDrive/fridrive-store")
+            .exists()
+    );
+
+    let out = fri(&home, &["rules", "--copies", "2", "--offsite"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(
+        text(out.stdout.clone()).contains("at least 2 Copies, 1 of them offsite"),
+        "{}",
+        text(out.stdout)
+    );
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(
+        status.contains("/my-files/FriDrive (Proton Drive, offsite)"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Rule:     Every Version keeps at least 2 Copies, 1 of them offsite"),
+        "{status}"
+    );
+}

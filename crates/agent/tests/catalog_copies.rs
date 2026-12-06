@@ -182,7 +182,13 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(&tax, b"first draft").unwrap();
     client.add(&watched).await.unwrap();
     let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
@@ -208,7 +214,13 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     loop {
         // A Rule set to what it is changes nothing, so it goes 3, 2, 3...
         min_copies = 5 - min_copies;
-        client.set_rule(Rule { min_copies }).await.unwrap();
+        client
+            .set_rule(Rule {
+                min_copies,
+                offsite: false,
+            })
+            .await
+            .unwrap();
         while rule_in_the_store(&disk, &key, founder, false).await != Some(min_copies) {
             assert!(
                 Instant::now() < deadline,

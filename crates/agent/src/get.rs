@@ -335,7 +335,7 @@ async fn fetch(
         .filter(|s| placement.stores.contains(&s.store))
         .filter_map(|s| match s.kind {
             StoreKind::Vault { device, .. } => Some(device),
-            StoreKind::LocalDisk { .. } => None,
+            StoreKind::LocalDisk { .. } | StoreKind::Proton { .. } => None,
         })
         .filter(|device| approved.contains(device))
         .collect();

@@ -92,14 +92,26 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
 
     client.add_store(&disk, true).await.unwrap();
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
 
     let status = client.status().await.unwrap();
     assert_eq!(
         kinds(status.clone()),
         vec![StoreEntry::Vault, StoreEntry::LocalDisk { path: disk }]
     );
-    assert_eq!(status.rule, Some(Rule { min_copies: 2 }));
+    assert_eq!(
+        status.rule,
+        Some(Rule {
+            min_copies: 2,
+            offsite: false
+        })
+    );
 
     // Kept across a restart.
     drop(client);
@@ -107,7 +119,13 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     let agent = start(&home).await;
     let status = agent.client().await.status().await.unwrap();
     assert_eq!(status.stores.len(), 2);
-    assert_eq!(status.rule, Some(Rule { min_copies: 2 }));
+    assert_eq!(
+        status.rule,
+        Some(Rule {
+            min_copies: 2,
+            offsite: false
+        })
+    );
 }
 
 #[tokio::test]
@@ -182,7 +200,14 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
     assert!(why.contains("unplugged"), "{why}");
     let why = invalid(client.add_store(Path::new("relative"), true).await);
     assert!(why.contains("absolute"), "{why}");
-    let why = invalid(client.set_rule(Rule { min_copies: 0 }).await);
+    let why = invalid(
+        client
+            .set_rule(Rule {
+                min_copies: 0,
+                offsite: false,
+            })
+            .await,
+    );
     assert!(why.contains("at least 1"), "{why}");
 
     let status = client.status().await.unwrap();
@@ -197,7 +222,12 @@ async fn stores_and_rules_need_a_library() {
     let mut client = agent.client().await;
     for result in [
         client.add_store(&disk, true).await,
-        client.set_rule(Rule { min_copies: 2 }).await,
+        client
+            .set_rule(Rule {
+                min_copies: 2,
+                offsite: false,
+            })
+            .await,
     ] {
         assert!(matches!(
             result,
@@ -217,7 +247,13 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
     client.add_store(&disk, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 2 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     client.add(&watched).await.unwrap();
     assert_eq!(client.status().await.unwrap().versions, 1);
@@ -241,7 +277,11 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     assert_eq!(placements.len(), 1);
     assert_eq!(placements[0].stores, vec![vault]);
     let rule = catalog.read(LibraryRule).unwrap().unwrap();
-    assert_eq!(rule.missing(&placements[0]), 1, "one more Copy is needed");
+    assert_eq!(
+        rule.missing(&placements[0], &stores),
+        1,
+        "one more Copy is needed"
+    );
 }
 
 /// As if the Agent stopped after writing the marker but before recording

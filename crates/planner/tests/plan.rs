@@ -41,7 +41,10 @@ fn held_by(stores: &[&StoreRecord]) -> Placement {
 fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) -> Snapshot {
     Snapshot {
         device: ME,
-        rule: Some(Rule { min_copies }),
+        rule: Some(Rule {
+            min_copies,
+            offsite: false,
+        }),
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
         unreachable: Vec::new(),
@@ -169,4 +172,95 @@ fn a_store_that_refused_a_version_is_skipped_for_that_version_alone() {
     snapshot.refused = vec![(refused.version, a.store)];
 
     assert_eq!(plan(&snapshot), vec![to(&refused, &b), to(&fine, &a)]);
+}
+
+fn proton(device: DeviceId) -> StoreRecord {
+    StoreRecord {
+        store: StoreId::new(),
+        kind: StoreKind::Proton {
+            device,
+            folder: "/my-files/FriDrive".into(),
+        },
+    }
+}
+
+fn offsite(mut snapshot: Snapshot) -> Snapshot {
+    snapshot.rule.as_mut().unwrap().offsite = true;
+    snapshot
+}
+
+#[test]
+fn two_copies_one_offsite_is_met_by_the_vault_and_proton() {
+    let (vault, disk, proton) = (vault(ME), disk(ME, "/media/a"), proton(ME));
+    let short = held_by(&[&vault]);
+    let stores = [&vault, &disk, &proton];
+
+    // The disk was added first, but only Proton is offsite.
+    let moves = plan(&offsite(snapshot(2, &stores, std::slice::from_ref(&short))));
+    assert_eq!(moves, vec![to(&short, &proton)]);
+
+    // Met: nothing moves.
+    let met = held_by(&[&vault, &proton]);
+    assert_eq!(plan(&offsite(snapshot(2, &stores, &[met]))), vec![]);
+}
+
+#[test]
+fn two_copies_without_one_offsite_still_need_one_offsite() {
+    let (vault, disk, proton) = (vault(ME), disk(ME, "/media/a"), proton(ME));
+    let held = held_by(&[&vault, &disk]);
+    let moves = plan(&offsite(snapshot(
+        2,
+        &[&vault, &disk, &proton],
+        std::slice::from_ref(&held),
+    )));
+    assert_eq!(moves, vec![to(&held, &proton)]);
+}
+
+#[test]
+fn three_copies_one_offsite_fills_the_rest_in_order() {
+    let (vault, a, b, proton) = (
+        vault(ME),
+        disk(ME, "/media/a"),
+        disk(ME, "/media/b"),
+        proton(ME),
+    );
+    let short = held_by(&[&vault]);
+    let moves = plan(&offsite(snapshot(
+        3,
+        &[&vault, &a, &b, &proton],
+        std::slice::from_ref(&short),
+    )));
+    assert_eq!(moves, vec![to(&short, &proton), to(&short, &a)]);
+}
+
+#[test]
+fn without_an_offsite_store_the_count_is_still_met() {
+    let (vault, disk) = (vault(ME), disk(ME, "/media/a"));
+    let short = held_by(&[&vault]);
+    let moves = plan(&offsite(snapshot(
+        2,
+        &[&vault, &disk],
+        std::slice::from_ref(&short),
+    )));
+    assert_eq!(moves, vec![to(&short, &disk)]);
+
+    // Proton out of reach: the same.
+    let proton = proton(ME);
+    let mut unreachable = offsite(snapshot(
+        2,
+        &[&vault, &disk, &proton],
+        std::slice::from_ref(&short),
+    ));
+    unreachable.unreachable = vec![proton.store];
+    assert_eq!(plan(&unreachable), vec![to(&short, &disk)]);
+}
+
+#[test]
+fn another_devices_proton_store_is_not_this_devices_to_fill() {
+    let (vault, theirs) = (vault(ME), proton(OTHER));
+    let short = held_by(&[&vault]);
+    assert_eq!(
+        plan(&offsite(snapshot(2, &[&vault, &theirs], &[short]))),
+        vec![]
+    );
 }

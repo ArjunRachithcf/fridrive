@@ -4,10 +4,11 @@
 //!
 //! This cut holds Devices, Files, their Versions, which Files are in the
 //! Trash, the Stores, the Library's Rule, the Copies each Store holds and
-//! the Review queue's questions about two Files found at one path,
+//! the Review queue's questions about two Files found at one path and the
+//! Jobs that put Copies in Stores, with their leases (ADR 0006),
 //! tells listeners when it changes, and keeps every change in a signed log
-//! that Devices exchange with `ops_after` and `merge` (ADR 0003). Jobs,
-//! Undo and Trash expiry arrive with the tickets that need them.
+//! that Devices exchange with `ops_after` and `merge` (ADR 0003). Undo and
+//! Trash expiry arrive with the tickets that need them.
 
 mod apply;
 mod log;
@@ -23,7 +24,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, OptionalExtension};
@@ -122,6 +123,23 @@ impl std::fmt::Display for StoreId {
     }
 }
 
+/// A Job's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JobId(pub [u8; 16]);
+
+impl JobId {
+    #[allow(clippy::new_without_default)] // a fresh random id is not a default
+    pub fn new() -> JobId {
+        JobId(uuid::Uuid::new_v4().into_bytes())
+    }
+}
+
+impl std::fmt::Display for JobId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        uuid::Uuid::from_bytes(self.0).fmt(f)
+    }
+}
+
 impl std::str::FromStr for StoreId {
     type Err = Error;
 
@@ -143,6 +161,27 @@ pub enum StoreKind {
     /// A folder on a disk a Device reaches, such as an external drive.
     /// `path` follows the rules on `FileAt`.
     LocalDisk { device: DeviceId, path: PathBuf },
+    /// A folder in Proton Drive, such as `/my-files/FriDrive`, which
+    /// `device` reaches through the Proton Drive CLI it signed in to.
+    /// Offsite.
+    Proton { device: DeviceId, folder: String },
+}
+
+impl StoreKind {
+    /// The Device that reaches it.
+    pub fn device(&self) -> DeviceId {
+        match self {
+            StoreKind::Vault { device, .. }
+            | StoreKind::LocalDisk { device, .. }
+            | StoreKind::Proton { device, .. } => *device,
+        }
+    }
+
+    /// Whether its Copies survive the loss of every place the user lives
+    /// and works: only a Store in another building, such as Proton Drive.
+    pub fn offsite(&self) -> bool {
+        matches!(self, StoreKind::Proton { .. })
+    }
 }
 
 /// Milliseconds since the Unix epoch. Tests pass a manual clock.
@@ -252,9 +291,10 @@ pub enum Fact {
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
     /// The Library's Rule: every Version should have at least `min_copies`
-    /// Copies. One Rule covers every File until Categories arrive; setting
-    /// it again replaces it. Zero is an error.
-    RuleSet { min_copies: u32 },
+    /// Copies, at least one of them offsite when `offsite` is set. One Rule
+    /// covers every File until Categories arrive; setting it again
+    /// replaces it. Zero is an error.
+    RuleSet { min_copies: u32, offsite: bool },
     /// A Store holds a Copy of a Version: every pack with its chunks is
     /// there, encrypted. Recording it again changes nothing; an unknown
     /// Version or Store is an error.
@@ -265,6 +305,41 @@ pub enum Fact {
     /// sync (ADR 0003); a `CopyAdded` after it does. Recording it again
     /// changes nothing; an unknown Version or Store is an error.
     CopyLost { version: VersionId, store: StoreId },
+    /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
+    /// id with another kind, or an unknown Version or Store, is an error.
+    JobWanted { job: JobId, kind: JobKind },
+    /// The Device that records it holds the Job until `until_ms`, unless
+    /// another claims it after that. Of two claims, the newer by clock
+    /// holds it. Claiming an unknown Job is an error; see `Catalog::claim`.
+    JobClaimed { job: JobId, until_ms: u64 },
+    /// A Job is over: done, or no longer wanted. Recording it again changes
+    /// nothing; an unknown Job is an error.
+    JobEnded { job: JobId },
+}
+
+/// What a Job does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// Put a Copy of `version` in `store`, from a Vault that holds it.
+    Copy { version: VersionId, store: StoreId },
+}
+
+/// A Job not ended yet, as `Jobs` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Job {
+    pub job: JobId,
+    pub kind: JobKind,
+    pub wanted_ms: u64,
+    /// The Device that last claimed it, and until when; the claim lapses
+    /// then.
+    pub claim: Option<(DeviceId, u64)>,
+}
+
+/// A Job this Device holds, from `Catalog::claim`, until `until_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lease {
+    pub job: Job,
+    pub until_ms: u64,
 }
 
 /// What the user says about two Files found at one path (ADR 0011).
@@ -446,6 +521,34 @@ impl sealed::Run for Versions {
     }
 }
 
+/// The Version with an id, if the Catalog holds it.
+pub struct VersionById(pub VersionId);
+
+impl Query for VersionById {}
+
+impl sealed::Run for VersionById {
+    type Output = Option<Version>;
+    fn run(&self, db: &Connection) -> Result<Option<Version>> {
+        Ok(db
+            .query_row(
+                "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
+                 WHERE id = ?1",
+                [self.0.0.as_slice()],
+                |r| {
+                    Ok(Version {
+                        version: VersionId(r.get(0)?),
+                        path: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                        content: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as u64,
+                        modified_ms: r.get::<_, i64>(4)? as u64,
+                        recorded_ms: r.get::<_, i64>(5)? as u64,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
 /// The File a File is: the one it joined, if it did (`Answer::SameFile`),
 /// or else itself.
 pub struct Joined(pub FileId);
@@ -609,6 +712,10 @@ impl sealed::Run for Stores {
                         device,
                         path: PathBuf::from(OsString::from_vec(path)),
                     },
+                    (PROTON, Some(folder), None) => StoreKind::Proton {
+                        device,
+                        folder: String::from_utf8_lossy(&folder).into_owned(),
+                    },
                     _ => return Err(Error(format!("Store {store} has an unknown kind"))),
                 };
                 Ok(StoreRecord { store, kind })
@@ -619,6 +726,7 @@ impl sealed::Run for Stores {
 
 const VAULT: &str = "vault";
 const LOCAL_DISK: &str = "local_disk";
+const PROTON: &str = "proton";
 
 /// The Library's Rule, if one is set.
 pub struct LibraryRule;
@@ -627,15 +735,30 @@ pub struct LibraryRule;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
     pub min_copies: u32,
+    /// Whether one of the Copies must be offsite (`StoreKind::offsite`).
+    pub offsite: bool,
 }
 
 impl Rule {
-    /// How many more Copies `placement`'s Version needs to meet this Rule.
-    /// Only Copies in a Store count (ADR 0001); a File's original in a
-    /// Source never does.
-    pub fn missing(&self, placement: &Placement) -> u32 {
+    /// How many more Copies `placement`'s Version needs to meet this Rule,
+    /// `stores` being every Store: as many as it lacks of `min_copies`, and
+    /// at least one while it lacks an offsite Copy the Rule asks for. Only
+    /// Copies in a Store count (ADR 0001); a File's original in a Source
+    /// never does.
+    pub fn missing(&self, placement: &Placement, stores: &[StoreRecord]) -> u32 {
         let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
-        self.min_copies.saturating_sub(held)
+        let short = self.min_copies.saturating_sub(held);
+        short.max(u32::from(self.lacks_offsite(placement, stores)))
+    }
+
+    /// Whether `placement`'s Version lacks the offsite Copy this Rule asks
+    /// for.
+    pub fn lacks_offsite(&self, placement: &Placement, stores: &[StoreRecord]) -> bool {
+        self.offsite
+            && !placement
+                .stores
+                .iter()
+                .any(|held| stores.iter().any(|s| s.store == *held && s.kind.offsite()))
     }
 }
 
@@ -645,9 +768,10 @@ impl sealed::Run for LibraryRule {
     type Output = Option<Rule>;
     fn run(&self, db: &Connection) -> Result<Option<Rule>> {
         Ok(db
-            .query_row("SELECT min_copies FROM rule", [], |r| {
+            .query_row("SELECT min_copies, offsite FROM rule", [], |r| {
                 Ok(Rule {
                     min_copies: r.get(0)?,
+                    offsite: r.get(1)?,
                 })
             })
             .optional()?)
@@ -698,6 +822,40 @@ impl sealed::Run for Placements {
             last.stores.extend(store);
         }
         Ok(placements)
+    }
+}
+
+/// Every Job not ended yet, in the order they were wanted.
+pub struct Jobs;
+
+impl Query for Jobs {}
+
+impl sealed::Run for Jobs {
+    type Output = Vec<Job>;
+    fn run(&self, db: &Connection) -> Result<Vec<Job>> {
+        let mut stmt = db.prepare(
+            "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
+             WHERE ended = 0 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let claim = match (
+                r.get::<_, Option<[u8; 32]>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ) {
+                (Some(holder), Some(until)) => Some((DeviceId(holder), until as u64)),
+                _ => None,
+            };
+            Ok(Job {
+                job: JobId(r.get(0)?),
+                kind: JobKind::Copy {
+                    version: VersionId(r.get(1)?),
+                    store: StoreId(r.get(2)?),
+                },
+                wanted_ms: r.get::<_, i64>(3)? as u64,
+                claim,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -879,6 +1037,9 @@ impl Changes {
 
 pub struct Catalog {
     db: Mutex<Connection>,
+    /// Held from reading the Jobs to recording a claim, so two claims here
+    /// never take one Job.
+    claiming: tokio::sync::Mutex<()>,
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
     library: LibraryId,
@@ -932,15 +1093,26 @@ impl Catalog {
              );
              CREATE TABLE IF NOT EXISTS stores (
                  id BLOB PRIMARY KEY,
-                 kind TEXT NOT NULL,     -- 'vault' or 'local_disk'
+                 kind TEXT NOT NULL,     -- 'vault', 'local_disk' or 'proton'
                  device BLOB NOT NULL,   -- the Device that reaches it
-                 path BLOB,              -- a local disk's folder
+                 path BLOB,              -- a local disk's or Proton folder
                  vault BLOB,             -- a Vault's own id
                  added_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS rule (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
-                 min_copies INTEGER NOT NULL
+                 min_copies INTEGER NOT NULL,
+                 offsite INTEGER NOT NULL DEFAULT 0
+             );
+             -- Every Job wanted; only Copy Jobs so far.
+             CREATE TABLE IF NOT EXISTS jobs (
+                 id BLOB PRIMARY KEY,
+                 version BLOB NOT NULL,
+                 store BLOB NOT NULL,
+                 wanted_ms INTEGER NOT NULL,
+                 holder BLOB,            -- the Device that claimed it last
+                 until_ms INTEGER,       -- when that claim lapses
+                 ended INTEGER NOT NULL DEFAULT 0
              );
              -- A lost Copy keeps its row, with held = 0.
              CREATE TABLE IF NOT EXISTS copies (
@@ -1045,6 +1217,18 @@ impl Catalog {
                 [],
             )?;
         }
+        // A Catalog made before a Rule could ask for an offsite Copy.
+        let has_offsite: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('rule') WHERE name = 'offsite'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_offsite {
+            conn.execute(
+                "ALTER TABLE rule ADD COLUMN offsite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
@@ -1072,6 +1256,7 @@ impl Catalog {
         }
         Ok(Catalog {
             db: Mutex::new(conn),
+            claiming: tokio::sync::Mutex::new(()),
             changed: tokio::sync::watch::Sender::new(()),
             clock,
             library,
@@ -1330,6 +1515,86 @@ impl Catalog {
             held_back,
             forged,
         })
+    }
+
+    /// Claims the first Job, in the order they were wanted, that `pick`
+    /// takes and no other Device holds now, for `lease`: until then no
+    /// other Device claims it, and after that any may. A Job this Device
+    /// held already is claimed again, as when the Agent restarted midway.
+    /// Two Devices that claim one Job at once, before their claims reach
+    /// each other, both do it; the claim newer by clock holds it, and the
+    /// other learns so at `renew`. Every Job is safe to do twice (ADR 0006).
+    pub async fn claim(
+        &self,
+        pick: impl Fn(&Job) -> bool,
+        lease: Duration,
+    ) -> Result<Option<Lease>> {
+        let _one = self.claiming.lock().await;
+        let me = self.key.device();
+        let now = self.clock.now_ms();
+        let free = |job: &Job| match job.claim {
+            Some((holder, until)) => holder == me || until <= now,
+            None => true,
+        };
+        let Some(mut job) = self.read(Jobs)?.into_iter().find(|j| free(j) && pick(j)) else {
+            return Ok(None);
+        };
+        // Held here for more than half the lease still, as when taken up
+        // again after a failure: claimed again without a change to sync.
+        let lease_ms = lease.as_millis() as u64;
+        if let Some((holder, until_ms)) = job.claim
+            && holder == me
+            && until_ms >= now.saturating_add(lease_ms / 2)
+        {
+            return Ok(Some(Lease { job, until_ms }));
+        }
+        let until_ms = now.saturating_add(lease_ms);
+        self.write(vec![Write::Fact(Fact::JobClaimed {
+            job: job.job,
+            until_ms,
+        })])?;
+        job.claim = Some((me, until_ms));
+        Ok(Some(Lease { job, until_ms }))
+    }
+
+    /// Holds `held`'s Job for `lease` longer from now. Returns `false`,
+    /// changing nothing, when this Device no longer holds it: the Job
+    /// ended, or another Device claimed it since.
+    pub async fn renew(&self, held: &mut Lease, lease: Duration) -> Result<bool> {
+        let _one = self.claiming.lock().await;
+        if !self.holds(held.job.job)? {
+            return Ok(false);
+        }
+        let until_ms = self.clock.now_ms().saturating_add(lease.as_millis() as u64);
+        self.write(vec![Write::Fact(Fact::JobClaimed {
+            job: held.job.job,
+            until_ms,
+        })])?;
+        held.until_ms = until_ms;
+        held.job.claim = Some((self.key.device(), until_ms));
+        Ok(true)
+    }
+
+    /// Records `results` and ends `lease`'s Job, as one write. The results
+    /// are recorded even when another Device claimed the Job since, as
+    /// every Job is safe to do twice; returns whether this Device still
+    /// held it.
+    pub async fn finish(&self, lease: Lease, results: Vec<Fact>) -> Result<bool> {
+        let _one = self.claiming.lock().await;
+        let held = self.holds(lease.job.job)?;
+        let mut writes: Vec<Write> = results.into_iter().map(Write::Fact).collect();
+        writes.push(Write::Fact(Fact::JobEnded { job: lease.job.job }));
+        self.write(writes)?;
+        Ok(held)
+    }
+
+    /// Whether this Device holds the Job `job`, which has not ended.
+    fn holds(&self, job: JobId) -> Result<bool> {
+        let me = self.key.device();
+        Ok(self
+            .read(Jobs)?
+            .iter()
+            .any(|j| j.job == job && j.claim.is_some_and(|(holder, _)| holder == me)))
     }
 
     /// Every write from now on, as a coalesced stream.

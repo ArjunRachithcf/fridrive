@@ -8,15 +8,18 @@
 //! the same name is refused.
 //!
 //! [`LocalDisk`] keeps packs in a folder, such as one on an external drive.
-//! [`Fake`] keeps them in memory, for tests.
+//! [`ProtonDrive`] keeps them in a Proton Drive folder, through the Proton
+//! Drive CLI. [`Fake`] keeps them in memory, for tests.
 //!
 //! Besides the Copies of Versions, every Store a Device reaches holds the
 //! Catalog's Copies ([`put_catalog`], [`add_to_catalog`], [`catalog_copies`]),
 //! so the Recovery phrase and one Store are enough to rebuild the Library.
 
 mod catalog;
+mod proton;
 
 pub use catalog::{CatalogCopy, Found, Written, add_to_catalog, catalog_copies, put_catalog};
+pub use proton::ProtonDrive;
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -101,6 +104,9 @@ pub enum Error {
     /// recorded on, so one this Device put whole, can be damaged; it is
     /// `delete`d and put again, and anything else is left alone.
     Differs(PackName),
+    /// The Proton Drive CLI has no session: the user signs in with
+    /// `proton-drive auth login`, in the browser.
+    SignedOut,
     Failed(String),
 }
 
@@ -111,6 +117,9 @@ impl std::fmt::Display for Error {
                 f,
                 "the Store already holds a different pack {name}; a pack is never replaced"
             ),
+            Error::SignedOut => {
+                f.write_str("Proton Drive is signed out; sign in with `proton-drive auth login`")
+            }
             Error::Failed(why) => f.write_str(why),
         }
     }

@@ -1,0 +1,460 @@
+//! A Store in a folder of the user's Proton Drive, reached through the
+//! official Proton Drive CLI (`proton-drive`), run as a separate program
+//! with `--json` and never compiled in. The CLI holds the session, signed
+//! in through the browser with `proton-drive auth login`, in the system
+//! keychain; FriDrive never sees the password.
+//!
+//! Each pack is a file `<name>.pack` in the folder, uploaded whole (the
+//! CLI documents whole-file transfers only, ADR 0005) from a temporary
+//! file and downloaded into one. Proton keeps a file out of the folder
+//! until its upload is finished, so `get` never finds half a pack. The
+//! folder holds a marker file, `fridrive-store`, with the Store's id, as a
+//! local-disk Store's does; `list` fails while the folder or its marker is
+//! missing, so an emptied or other folder is never taken for a Store that
+//! lost its packs.
+//!
+//! Every call starts the CLI, which takes seconds, so a Proton Store is
+//! slow by nature: each call is one CLI run, and `put` costs one upload
+//! unless a pack of that name is there already.
+//!
+//! A pack is removed by moving it to Proton's trash, which empties itself
+//! after 30 days; FriDrive never deletes anything in the trash, where it
+//! could not tell its own packs from the user's files by path alone.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::{Error, Listed, PACK_LIMIT, Pack, PackName, Result, Store, different};
+
+const MARKER: &str = "fridrive-store";
+const PACK_EXT: &str = ".pack";
+/// What the CLI says when no session is signed in.
+const SIGNED_OUT: &str = "You need to login first";
+/// How long a call that moves no pack may take before it is given up.
+const META_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// How long an upload or download of one pack may take.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// A Store in the Proton Drive folder `folder`, such as
+/// `/my-files/FriDrive`, through the CLI `cli`.
+pub struct ProtonDrive {
+    cli: PathBuf,
+    folder: String,
+    id: String,
+}
+
+impl ProtonDrive {
+    /// Makes `folder` the Store `id`: creates it when it is not there (its
+    /// parent must be) and writes its marker. Doing it again for the same
+    /// `id` changes nothing; a folder that is already another Store, or a
+    /// file, is refused.
+    pub fn create(cli: PathBuf, folder: &str, id: &str) -> Result<ProtonDrive> {
+        check_folder(folder)?;
+        let store = ProtonDrive::open(cli, folder, id);
+        match store.info(folder)? {
+            Some(node) if node["type"] == "folder" => {}
+            Some(_) => {
+                return Err(Error::Failed(format!(
+                    "{folder} in Proton Drive is not a folder"
+                )));
+            }
+            None => {
+                let (parent, name) = folder.rsplit_once('/').expect("checked above");
+                let parent = if parent.is_empty() { "/" } else { parent };
+                store.cli(&["filesystem", "create-folder", parent, name], META_TIMEOUT)?;
+            }
+        }
+        match store.marker()? {
+            Some(found) if found == id => Ok(store),
+            Some(_) => Err(store.another()),
+            None => {
+                let tmp = Scratch::new()?;
+                let file = tmp.path().join(MARKER);
+                std::fs::write(&file, id).map_err(|e| store.io(e))?;
+                store.upload(&file)?;
+                match store.marker()? {
+                    Some(found) if found == id => Ok(store),
+                    _ => Err(store.another()),
+                }
+            }
+        }
+    }
+
+    /// The Store `id` in `folder`, as `create` made it. Nothing is checked
+    /// until a call.
+    pub fn open(cli: PathBuf, folder: &str, id: &str) -> ProtonDrive {
+        ProtonDrive {
+            cli,
+            folder: folder.to_owned(),
+            id: id.to_owned(),
+        }
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    /// The Store id in the marker of the Proton Drive folder `folder`, if
+    /// it is there and has one.
+    pub fn id_in(cli: PathBuf, folder: &str) -> Result<Option<String>> {
+        check_folder(folder)?;
+        let store = ProtonDrive::open(cli, folder, "");
+        match store.marker() {
+            Ok(found) => Ok(found),
+            // The folder itself is not there.
+            Err(Error::Failed(_)) if store.info(folder)?.is_none() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fails unless the Store is there to be used now: the CLI is signed
+    /// in and its folder holds this Store's marker. Downloads the marker.
+    pub fn reach(&self) -> Result<()> {
+        match self.marker()? {
+            Some(found) if found == self.id => Ok(()),
+            Some(_) => Err(self.another()),
+            None => Err(self.missing()),
+        }
+    }
+
+    /// The id in the folder's marker, if it has one.
+    fn marker(&self) -> Result<Option<String>> {
+        let Some(bytes) = self.download(MARKER)? else {
+            return Ok(None);
+        };
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn path_of(&self, name: &str) -> String {
+        format!("{}/{name}", self.folder)
+    }
+
+    /// The node at `path`, or `None` when there is none.
+    fn info(&self, path: &str) -> Result<Option<Value>> {
+        match self.cli(&["filesystem", "info", path], META_TIMEOUT) {
+            Ok(out) => Ok(Some(json(&out)?)),
+            Err(Cli::NotFound(name)) if Some(name.as_str()) == path.rsplit('/').next() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Uploads the file `local` into the folder, unless a file of its name
+    /// is there; returns whether it was.
+    fn upload(&self, local: &Path) -> Result<bool> {
+        let local = local
+            .to_str()
+            .ok_or_else(|| Error::Failed("a temporary path is not UTF-8".into()))?;
+        let args = [
+            "filesystem",
+            "upload",
+            "-f",
+            "skip",
+            "-t",
+            local,
+            &self.folder,
+        ];
+        let out = self.cli(&args, TRANSFER_TIMEOUT).map_err(|e| match e {
+            Cli::NotFound(_) => self.missing(),
+            e => e.into(),
+        })?;
+        let report = json(&out)?;
+        if report["failedItems"].as_u64().unwrap_or(0) > 0 {
+            let why = report["failures"][0]["error"]
+                .as_str()
+                .unwrap_or("the upload failed");
+            return Err(Error::Failed(format!(
+                "Proton Drive {}: {why}",
+                self.folder
+            )));
+        }
+        Ok(report["skippedItems"].as_u64().unwrap_or(0) > 0)
+    }
+
+    /// The file `name` in the folder, or `None` when there is none.
+    fn download(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let tmp = Scratch::new()?;
+        let into = tmp
+            .path()
+            .to_str()
+            .ok_or_else(|| Error::Failed("a temporary path is not UTF-8".into()))?;
+        let path = self.path_of(name);
+        let args = ["filesystem", "download", "-f", "remove", &path, into];
+        match self.cli(&args, TRANSFER_TIMEOUT) {
+            Ok(_) => {}
+            Err(Cli::NotFound(missing)) if missing == name => return Ok(None),
+            Err(Cli::NotFound(_)) => return Err(self.missing()),
+            Err(e) => return Err(e.into()),
+        }
+        let file = std::fs::File::open(tmp.path().join(name)).map_err(|e| self.io(e))?;
+        let mut bytes = Vec::new();
+        file.take(PACK_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.io(e))?;
+        if bytes.len() as u64 > PACK_LIMIT {
+            return Err(Error::Failed(format!("{path} is larger than any pack")));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Runs the CLI with `args` and `--json`, giving up after `timeout`.
+    fn cli(&self, args: &[&str], timeout: Duration) -> std::result::Result<String, Cli> {
+        let mut child = Command::new(&self.cli)
+            .args(args)
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Cli::Failed(format!(
+                    "cannot run the Proton Drive CLI {}; is it installed? {e}",
+                    self.cli.display()
+                ))
+            })?;
+        let mut stdout = child.stdout.take().expect("piped");
+        let mut stderr = child.stderr.take().expect("piped");
+        let out = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stdout.read_to_string(&mut s);
+            s
+        });
+        let err = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+        let ends = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < ends => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Cli::Failed(format!(
+                        "the Proton Drive CLI gave no answer within {} s",
+                        timeout.as_secs()
+                    )));
+                }
+                Err(e) => return Err(Cli::Failed(format!("the Proton Drive CLI: {e}"))),
+            }
+        };
+        let (out, err) = (
+            out.join().unwrap_or_default(),
+            err.join().unwrap_or_default(),
+        );
+        if status.success() {
+            return Ok(out);
+        }
+        let said = [err.trim(), out.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if said.contains(SIGNED_OUT) {
+            return Err(Cli::SignedOut);
+        }
+        // `Node not found: <name>` on a line of its own, naming the first
+        // part of the path that is not there; a download says it after a
+        // report of what it moved, on the other stream.
+        let not_found = (err.lines().chain(out.lines()))
+            .find_map(|line| line.trim().strip_prefix("Node not found: "));
+        if let Some(name) = not_found {
+            return Err(Cli::NotFound(name.to_owned()));
+        }
+        Err(Cli::Failed(format!("Proton Drive {}: {said}", self.folder)))
+    }
+
+    fn missing(&self) -> Error {
+        Error::Failed(format!(
+            "the Store {} is not in Proton Drive; was its folder moved or removed?",
+            self.folder
+        ))
+    }
+
+    fn another(&self) -> Error {
+        Error::Failed(format!(
+            "{} in Proton Drive holds another Store, of this or another Library",
+            self.folder
+        ))
+    }
+
+    fn io(&self, e: std::io::Error) -> Error {
+        Error::Failed(format!("the Store {}: {e}", self.folder))
+    }
+}
+
+impl Store for ProtonDrive {
+    /// Uploads the pack unless a file of its name is there; one that is
+    /// there is the same pack when its length and SHA-1, which Proton
+    /// keeps with it, are the pack's.
+    fn put(&self, pack: &Pack) -> Result<()> {
+        let name = PackName::of(pack)?;
+        let file_name = format!("{name}{PACK_EXT}");
+        let tmp = Scratch::new()?;
+        let file = tmp.path().join(&file_name);
+        std::fs::write(&file, pack.bytes()).map_err(|e| self.io(e))?;
+        if !self.upload(&file)? {
+            return Ok(());
+        }
+        let node = self.info(&self.path_of(&file_name))?.ok_or_else(|| {
+            Error::Failed(format!(
+                "{} was there, then was not",
+                self.path_of(&file_name)
+            ))
+        })?;
+        let revision = &node["activeRevision"];
+        let same = revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
+            && revision["claimedDigests"]["sha1"].as_str()
+                == Some(
+                    sha1_smol::Sha1::from(pack.bytes())
+                        .digest()
+                        .to_string()
+                        .as_str(),
+                );
+        if same { Ok(()) } else { Err(different(&name)) }
+    }
+
+    fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {
+        self.download(&format!("{name}{PACK_EXT}"))
+    }
+
+    fn delete(&self, name: &PackName) -> Result<()> {
+        let file_name = format!("{name}{PACK_EXT}");
+        match self.cli(
+            &["filesystem", "trash", &self.path_of(&file_name)],
+            META_TIMEOUT,
+        ) {
+            Ok(_) => Ok(()),
+            Err(Cli::NotFound(missing)) if missing == file_name => Ok(()),
+            Err(Cli::NotFound(_)) => Err(self.missing()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The lengths are the ones Proton keeps with each file, as given at
+    /// its upload.
+    fn list(&self) -> Result<Vec<Listed>> {
+        let out = self
+            .cli(
+                &["filesystem", "list", "-t", "file", &self.folder],
+                META_TIMEOUT,
+            )
+            .map_err(|e| match e {
+                Cli::NotFound(_) => self.missing(),
+                e => e.into(),
+            })?;
+        let nodes = json(&out)?;
+        let nodes = nodes.as_array().ok_or_else(|| unexpected(&out))?;
+        let mut marked = false;
+        let mut listed = Vec::new();
+        for node in nodes {
+            let Some(file_name) = node["name"]["value"].as_str() else {
+                continue;
+            };
+            if file_name == MARKER {
+                marked = true;
+                continue;
+            }
+            let name = file_name.strip_suffix(PACK_EXT);
+            if let Some(name) = name.and_then(|n| PackName::new(n).ok()) {
+                let len = node["activeRevision"]["claimedSize"]
+                    .as_u64()
+                    .ok_or_else(|| unexpected(&out))?;
+                listed.push(Listed { name, len });
+            }
+        }
+        if !marked {
+            return Err(self.missing());
+        }
+        Ok(listed)
+    }
+}
+
+/// How a run of the CLI failed.
+enum Cli {
+    SignedOut,
+    /// `Node not found`, naming the first part of the path not there.
+    NotFound(String),
+    Failed(String),
+}
+
+impl From<Cli> for Error {
+    fn from(e: Cli) -> Error {
+        match e {
+            Cli::SignedOut => Error::SignedOut,
+            Cli::NotFound(name) => Error::Failed(format!("Proton Drive has no {name}")),
+            Cli::Failed(why) => Error::Failed(why),
+        }
+    }
+}
+
+/// A folder path in Proton Drive FriDrive may use: absolute, inside one of
+/// its top-level sections such as `/my-files`, with no empty part.
+fn check_folder(folder: &str) -> Result<()> {
+    let parts: Vec<&str> = folder.split('/').collect();
+    let ok = parts.len() >= 3
+        && parts[0].is_empty()
+        && parts[1..]
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..")
+        && !folder.contains('\\');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Failed(format!(
+            "{folder:?} is not a folder FriDrive can use in Proton Drive; \
+             give one such as /my-files/FriDrive"
+        )))
+    }
+}
+
+fn json(out: &str) -> Result<Value> {
+    serde_json::from_str(out).map_err(|_| unexpected(out))
+}
+
+fn unexpected(out: &str) -> Error {
+    let start: String = out.chars().take(200).collect();
+    Error::Failed(format!(
+        "the Proton Drive CLI said what FriDrive does not understand: {start}"
+    ))
+}
+
+/// Names each temporary folder apart from the others.
+static SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary folder only this user reads, removed with what it holds
+/// when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Scratch> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!(
+            "fridrive-proton-{}-{}",
+            std::process::id(),
+            SCRATCH.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| Error::Failed(format!("cannot make {}: {e}", path.display())))?;
+        Ok(Scratch(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
