@@ -221,10 +221,9 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     let mount = tempfile::tempdir().unwrap();
     let root = mount.path().join("FriDrive");
     std::fs::create_dir(&root).unwrap();
-    LocalDisk::create(root.clone(), ID)
-        .unwrap()
-        .reach()
-        .unwrap();
+    let created = LocalDisk::create(root.clone(), ID).unwrap();
+    created.reach().unwrap();
+    created.usable().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let (small, _) = packs(vault.path());
     let name = PackName::of(&small).unwrap();
@@ -240,6 +239,7 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     std::fs::create_dir(&root).unwrap();
     for failed in [
         store.reach().err(),
+        store.usable().err(),
         store.put(&small).err(),
         store.get(&name).err(),
         store.list().err(),
@@ -251,6 +251,34 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
         assert!(err.contains("is its disk connected"), "{err}");
     }
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    store.usable().unwrap();
+
+    // As a disk remounted read-only: the marker reads, nothing is written.
+    let read_only = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(disk.path(), read_only).unwrap();
+    let writable = std::fs::Permissions::from_mode(0o755);
+    if std::fs::write(disk.path().join("probe"), b"").is_ok() {
+        std::fs::set_permissions(disk.path(), writable).unwrap();
+        eprintln!("skipped: this user can write to a read-only folder");
+        return;
+    }
+    store.reach().unwrap();
+    for failed in [store.writable(), store.usable()] {
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains("takes no writes"), "{err}");
+    }
+
+    // Writes work again: it is usable again.
+    std::fs::set_permissions(disk.path(), writable).unwrap();
+    store.writable().unwrap();
+    store.usable().unwrap();
 }
 
 #[test]

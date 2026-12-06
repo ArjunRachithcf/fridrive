@@ -20,11 +20,18 @@
 //! is put in once it is back, without anyone asking. When the Device wakes
 //! from sleep (see `wake`), every Store is checked and tried again at once.
 //!
-//! A disk unplugged while nothing is written to it is found without
-//! waiting for the next put or check: every `REACH` the Mover reads each
-//! Store's marker (`LocalDisk::reach`), and nothing else. A Store found
-//! gone that way is left out and shown failing as if a put had failed;
-//! once its marker reads again it is checked at once, which clears it.
+//! A disk unplugged, full, or refusing writes (mounted read-only after a
+//! cable fault) while nothing is written to it is found without waiting
+//! for the next put or check: every `REACH` the Mover asks each Store
+//! whether it could take a pack (`LocalDisk::usable`), which reads its
+//! marker and what the system knows of its disk, and writes nothing. It is
+//! asked too before the first check after the Mover starts or the Device
+//! wakes, and when a put to a Store that is there fails. A Store found unusable is left out
+//! until it is usable, and shown failing as if a put had failed, saying
+//! the same whatever found it; only that question clears it, so a check
+//! that still reads a disk that takes no writes, as after a restart, never
+//! shows it fine for a while. Once it is usable again it is checked at
+//! once, which clears it.
 //! The reads are made between rounds, and only one that changed something
 //! starts a round, so a quiet Library is not planned again for them.
 //! A Store that holds a different pack under a name a Version needs is left
@@ -119,8 +126,9 @@ const BATCH: Duration = Duration::from_secs(10);
 /// How often the Stores are checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
-/// How often each Store's marker is read, to find a disk unplugged while
-/// nothing is written to it: well within a minute.
+/// How often each Store is asked whether it could take a pack, to find a
+/// disk unplugged, full or refusing writes while nothing is written to
+/// it: well within a minute.
 /// `FRIDRIVE_REACH_MS` overrides it.
 const REACH: Duration = Duration::from_secs(30);
 /// Where the pack each Store's checks read last is kept, in the home.
@@ -171,7 +179,7 @@ pub fn start(
             reach_every,
             checked: None,
             reached_at: None,
-            gone: HashSet::new(),
+            unusable: HashSet::new(),
             names_of: HashMap::new(),
             lens: HashMap::new(),
             turns: read_turns(&turns_path),
@@ -221,9 +229,10 @@ pub fn start(
                 }
             };
             let again = again.map(|after| tokio::time::Instant::now() + after);
-            // Waits for the next round. The Stores' markers are read
-            // meanwhile, and a round follows only when a read changed
-            // something, so a quiet Library is not planned again for them.
+            // Waits for the next round. The Stores are asked whether they
+            // are usable meanwhile, and a round follows only when an answer
+            // changed something, so a quiet Library is not planned again
+            // for them.
             loop {
                 let wait = async {
                     match again {
@@ -243,9 +252,11 @@ pub fn start(
                     _ = stop.changed() => return,
                     () = wait => break,
                     () = woken => {
-                        // Checked and tried again now: a disk may have been
-                        // plugged in, or a network come back, while asleep.
+                        // Asked, checked and tried again now: a disk may
+                        // have been plugged in, or a network come back,
+                        // while asleep.
                         mover.unreachable.clear();
+                        mover.reached_at = None;
                         mover.checked = None;
                         break;
                     }
@@ -312,10 +323,12 @@ struct Mover {
     reach_every: Duration,
     /// When the Stores were last checked; `None` until the first check.
     checked: Option<Instant>,
-    /// When the Stores' markers were last read; `None` until the first time.
+    /// When the Stores were last asked whether they are usable; `None`
+    /// until the first time.
     reached_at: Option<Instant>,
-    /// Stores whose marker could not be read, until it reads again.
-    gone: HashSet<StoreId>,
+    /// Stores found unusable when asked every `REACH`, until they are
+    /// usable again: only that clears their failure.
+    unusable: HashSet<StoreId>,
     /// The numbers and names of the packs each Version needs, as the Vault
     /// found them for a check. They never change: a Version's chunks stay in the packs
     /// they were written to, and a Vault made again comes with a new Mover.
@@ -371,6 +384,12 @@ impl Mover {
     /// Checks the Stores when due, then plans and carries out one batch of
     /// moves. Returns when to plan again, if before the next change.
     fn round(&mut self) -> Option<Duration> {
+        // Asked before the first check, so a Store `fri status` still shows
+        // failing from before a restart is not shown fine by the check
+        // that reads it.
+        if self.reached_at.is_none() {
+            self.reach();
+        }
         if self.check_due().is_zero() {
             self.check();
         }
@@ -447,13 +466,18 @@ impl Mover {
     }
 
     /// The Stores left out of the plan for now, and those left out for
-    /// one Version.
+    /// one Version. A Store found unusable stays out until it is usable,
+    /// however long that takes and whatever wakes the Mover.
     fn left_out(&mut self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         let retry = self.retry;
         self.unreachable.retain(|_, at| at.elapsed() < retry);
         self.refused.retain(|_, at| at.elapsed() < retry);
         (
-            self.unreachable.keys().copied().collect(),
+            (self.unreachable.keys().chain(&self.unusable))
+                .copied()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect(),
             self.refused.keys().copied().collect(),
         )
     }
@@ -468,18 +492,42 @@ impl Mover {
     }
 
     /// `store` was used: it is planned for again, and `fri status` and the
-    /// log say so if it had failed.
+    /// log say so if it had failed. A Store found unusable every `REACH`
+    /// stays as it is until found usable: a check reads a disk that takes
+    /// no writes as well as any other.
     fn reached(&mut self, store: StoreId) {
+        if self.unusable.contains(&store) {
+            return;
+        }
         self.unreachable.remove(&store);
-        self.gone.remove(&store);
         if self.health.store_reached(store) {
             eprintln!("fridrive-agent: Store {store} can be used again");
         }
     }
 
     /// `store` failed: it is left out for a while, and `fri status` and,
-    /// once, the log say why.
+    /// once, the log say why. A Store that is there but takes no writes is
+    /// found unusable at once, and said so as the Stores are asked every
+    /// `REACH` would say it, so what `fri status` says of it does not
+    /// change when they are next asked. Whether it is full is left to that
+    /// question: a disk that just refused a large pack may not have given
+    /// back its room yet, and would be shown full for a moment.
     fn store_failed(&mut self, store: StoreId, why: &str) {
+        let disk = self.store(store).ok();
+        let unusable = disk
+            .filter(|d| d.reach().is_ok())
+            .and_then(|d| d.writable().err());
+        match unusable {
+            Some(e) => {
+                self.unusable.insert(store);
+                self.fails(store, &e.to_string());
+            }
+            None => self.fails(store, why),
+        }
+    }
+
+    /// `store` is shown failing for `why`, and left out for a while.
+    fn fails(&mut self, store: StoreId, why: &str) {
         self.unreachable.insert(store, Instant::now());
         if self.health.store_failed(store, why) {
             eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
@@ -571,9 +619,9 @@ impl Mover {
         due(self.checked, self.check_every)
     }
 
-    /// Reads the marker of each Store this Device reaches: one that does
-    /// not read is failing; one that reads again after that is due to be
-    /// checked now. Returns whether the Mover has to plan again: a Store
+    /// Asks each Store this Device reaches whether it could take a pack:
+    /// one that could not is failing; one that can again after that is due
+    /// to be checked now. Returns whether the Mover has to plan again: a Store
     /// is newly left out, or due to be checked.
     fn reach(&mut self) -> bool {
         self.reached_at = Some(Instant::now());
@@ -584,7 +632,8 @@ impl Mover {
                 return false;
             }
         };
-        self.gone.retain(|id| stores.iter().any(|s| s.store == *id));
+        self.unusable
+            .retain(|id| stores.iter().any(|s| s.store == *id));
         let mut changed = false;
         for record in stores {
             let StoreKind::LocalDisk { device, path } = record.kind else {
@@ -593,17 +642,17 @@ impl Mover {
             if device != self.device {
                 continue;
             }
-            match local_disk(&self.library, record.store, path).reach() {
+            match local_disk(&self.library, record.store, path).usable() {
                 Ok(()) => {
-                    if self.gone.remove(&record.store) {
+                    if self.unusable.remove(&record.store) {
                         self.checked = None;
                         changed = true;
                     }
                 }
                 Err(e) => {
-                    self.gone.insert(record.store);
+                    self.unusable.insert(record.store);
                     changed |= !self.unreachable.contains_key(&record.store);
-                    self.store_failed(record.store, &e.to_string());
+                    self.fails(record.store, &e.to_string());
                 }
             }
         }
