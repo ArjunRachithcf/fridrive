@@ -1213,12 +1213,19 @@ impl Catalog {
             Some(_) => {}
             None => {
                 let tx = writing_unchecked(&conn)?;
-                // A Catalog made before changes named their Library.
-                log::sign_for(&tx, library, &key)?;
-                tx.execute(
-                    "INSERT INTO library (one, id) VALUES (1, ?1)",
-                    [library.0.as_slice()],
-                )?;
+                // Asked again under the write lock: another connection
+                // may have just named it.
+                let kept: Option<[u8; 16]> = tx
+                    .query_row("SELECT id FROM library", [], |r| r.get(0))
+                    .optional()?;
+                if kept.is_none() {
+                    // A Catalog made before changes named their Library.
+                    log::sign_for(&tx, library, &key)?;
+                    tx.execute(
+                        "INSERT INTO library (one, id) VALUES (1, ?1)",
+                        [library.0.as_slice()],
+                    )?;
+                }
                 tx.commit()?;
             }
         }
@@ -1260,15 +1267,28 @@ impl Catalog {
         )?;
         if has_records && log::empty(&conn)? {
             let tx = writing_unchecked(&conn)?;
-            apply::log_existing(&tx, library, &key, clock.now_ms())?;
+            // Asked again under the write lock: another connection may
+            // have just logged it.
+            if log::empty(&tx)? {
+                apply::log_existing(&tx, library, &key, clock.now_ms())?;
+            }
             tx.commit()?;
         }
         rewind::watch(&conn)?;
         // A Catalog made before the rewind log, or written by an Agent
         // that did not keep it.
+        //
+        // `whole` reads twice, so outside a transaction another connection
+        // adding an op between its reads makes a whole log look not whole.
+        // It is asked again under the write lock, where nothing else
+        // writes, before the tables are built again: built again by a
+        // connection opened with another key (a test, a tool), they would
+        // lose what that key's Device does not count.
         if !rewind::whole(&conn)? {
             let tx = writing_unchecked(&conn)?;
-            rewind::replay(&tx, key.device())?;
+            if !rewind::whole(&tx)? {
+                rewind::replay(&tx, key.device())?;
+            }
             tx.commit()?;
         }
         Ok(Catalog {
