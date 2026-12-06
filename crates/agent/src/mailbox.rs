@@ -41,7 +41,8 @@
 //! # A round
 //!
 //! Every `MAIL_EVERY` since the Unix epoch, as Catalog Copies are put, and
-//! only while some Device is unreached, this Device lists each mailbox
+//! only while some Device is unreached and once more after (to take in the
+//! letters still waiting), this Device lists each mailbox
 //! Store once and:
 //!
 //! 1. takes in every letter for it from a Device of the Library, or one
@@ -117,6 +118,7 @@ pub fn start(
         reached: HashSet::new(),
         refused: HashSet::new(),
         failed: HashMap::new(),
+        apart: false,
     };
     tokio::spawn(async move {
         loop {
@@ -156,6 +158,8 @@ struct Mailbox {
     refused: HashSet<PackName>,
     /// Why each Store failed last, so each failure is logged once.
     failed: HashMap<StoreId, String>,
+    /// Whether the last round found a Device unreached.
+    apart: bool,
 }
 
 /// What is known of one unreached Device.
@@ -193,9 +197,12 @@ impl Mailbox {
             .filter(|d| *d != self.device && devices.contains(d))
             .collect();
         self.peers.retain(|d, _| unreached.contains(d));
-        if unreached.is_empty() {
+        // Once every Device is reached again, one more round takes in the
+        // letters still waiting, so none is left in the Store.
+        if unreached.is_empty() && !std::mem::take(&mut self.apart) {
             return;
         }
+        self.apart = !unreached.is_empty();
         for &device in &unreached {
             self.peers.entry(device).or_insert_with(|| {
                 let level = self.links.level_with(device);
