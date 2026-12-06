@@ -531,3 +531,31 @@ fn a_missing_proton_cli_is_said_so() {
     let err = store.list().unwrap_err().to_string();
     assert!(err.contains("is it installed"), "{err}");
 }
+
+#[test]
+fn a_proton_upload_reported_in_a_way_not_understood_never_counts_as_put() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    std::fs::write(account.path().join("odd"), b"").unwrap();
+    let err = store.put(&small).unwrap_err().to_string();
+    assert!(err.contains("does not understand"), "{err}");
+}
+
+#[test]
+fn a_proton_file_with_no_finished_upload_is_tried_again_not_refused() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    // As a file whose upload has not finished: no active revision.
+    std::fs::write(account.path().join("draft"), b"").unwrap();
+    match store.put(&small) {
+        Err(Error::Failed(why)) => assert!(why.contains("still being uploaded"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(account.path().join("draft")).unwrap();
+    store.put(&small).unwrap();
+}

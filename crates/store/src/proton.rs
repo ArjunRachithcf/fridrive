@@ -163,16 +163,27 @@ impl ProtonDrive {
             e => e.into(),
         })?;
         let report = json(&out)?;
-        if report["failedItems"].as_u64().unwrap_or(0) > 0 {
-            let why = report["failures"][0]["error"]
-                .as_str()
-                .unwrap_or("the upload failed");
-            return Err(Error::Failed(format!(
-                "Proton Drive {}: {why}",
-                self.folder
-            )));
+        let count = |field: &str| report[field].as_u64();
+        match (
+            count("transferredItems"),
+            count("skippedItems"),
+            count("failedItems"),
+        ) {
+            (Some(1), Some(0), Some(0)) => Ok(false),
+            (Some(0), Some(1), Some(0)) => Ok(true),
+            (Some(_), Some(_), Some(failed)) if failed > 0 => {
+                let why = report["failures"][0]["error"]
+                    .as_str()
+                    .unwrap_or("the upload failed");
+                Err(Error::Failed(format!(
+                    "Proton Drive {}: {why}",
+                    self.folder
+                )))
+            }
+            // Anything else, as from a CLI that reports otherwise, is
+            // never taken for the file being there.
+            _ => Err(unexpected(&out)),
         }
-        Ok(report["skippedItems"].as_u64().unwrap_or(0) > 0)
     }
 
     /// The file `name` in the folder, or `None` when there is none.
@@ -292,7 +303,11 @@ impl ProtonDrive {
 impl Store for ProtonDrive {
     /// Uploads the pack unless a file of its name is there; one that is
     /// there is the same pack when its length and SHA-1, which Proton
-    /// keeps with it, are the pack's.
+    /// keeps with it, are the pack's. One with no finished upload yet
+    /// (no active revision) fails the put, to be tried again, rather than
+    /// count as a different pack: an upload killed midway leaves nothing
+    /// under the name with the CLI checked (cli-drive 0.9.0), but this is
+    /// never taken for a pack the Store holds.
     fn put(&self, pack: &Pack) -> Result<()> {
         let name = PackName::of(pack)?;
         let file_name = format!("{name}{PACK_EXT}");
@@ -309,6 +324,12 @@ impl Store for ProtonDrive {
             ))
         })?;
         let revision = &node["activeRevision"];
+        if revision["state"] != "active" {
+            return Err(Error::Failed(format!(
+                "{} is still being uploaded",
+                self.path_of(&file_name)
+            )));
+        }
         let same = revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
             && revision["claimedDigests"]["sha1"].as_str()
                 == Some(

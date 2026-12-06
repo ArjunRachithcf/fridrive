@@ -12,6 +12,11 @@
 #              without it every other command says to log in first
 #   offline    every command fails, as without a network
 #   hold       uploads wait while it is there, as a slow upload does
+#   hang       listings wait while it is there, as on a network that
+#              stalls
+#   draft      files show no finished upload (no active revision)
+#   odd        an upload exits 0 with a report FriDrive cannot read, as
+#              a later CLI might give
 # Each command run is added to calls there.
 
 set -u
@@ -63,17 +68,26 @@ node() {
   if [ -d "$1" ]; then
     printf '{"name":{"ok":true,"value":"%s"},"type":"folder"}' "$name"
   else
-    printf '{"name":{"ok":true,"value":"%s"},"type":"file","activeRevision":{"claimedSize":%s,"claimedDigests":{"sha1":"%s"}}}' \
-      "$name" "$(wc -c < "$1" | tr -d ' ')" "$(sha1 "$1")"
+    if [ -e "$root/draft" ]; then
+      printf '{"name":{"ok":true,"value":"%s"},"type":"file"}' "$name"
+    else
+      printf '{"name":{"ok":true,"value":"%s"},"type":"file","activeRevision":{"state":"active","claimedSize":%s,"claimedDigests":{"sha1":"%s"}}}' \
+        "$name" "$(wc -c < "$1" | tr -d ' ')" "$(sha1 "$1")"
+    fi
   fi
 }
 
 transfer() {
+  if [ -e "$root/odd" ]; then
+    echo '{"uploaded":1}'
+    return
+  fi
   printf '{"transferredItems":%s,"transferredBytes":0,"skippedItems":%s,"failedItems":0,"failures":[]}\n' "$1" "$2"
 }
 
 case "$1 $2" in
   "filesystem list")
+    while [ -e "$root/hang" ]; do sleep 0.05; done
     [ "$3" = -t ] && shift 2
     dir=$(resolve "$3") || exit 1
     echo "["

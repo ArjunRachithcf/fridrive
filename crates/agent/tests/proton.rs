@@ -29,8 +29,14 @@ impl Drop for RunningAgent {
 /// pack being filled as soon as a move needs it and tries a failed Store
 /// again soon.
 async fn start(home: &Path, cli: &Path) -> RunningAgent {
+    start_with(home, cli, &[]).await
+}
+
+/// `start`, with more of the Agent's environment.
+async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PROTON_CLI", cli)
@@ -375,6 +381,50 @@ async fn proton_out_of_reach_is_shown_failing_and_filled_once_back() {
     std::fs::remove_file(dirs.account.join("offline")).unwrap();
     every_version_has(&dirs.home, 1, 2).await;
     status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
+}
+
+#[tokio::test]
+async fn a_stalled_proton_check_holds_up_neither_planning_nor_the_disks() {
+    let dirs = dirs();
+    let agent = start_with(
+        &dirs.home,
+        &dirs.cli,
+        &[
+            ("FRIDRIVE_PROTON_CHECK_MS", "100"),
+            ("FRIDRIVE_CHECK_MS", "100"),
+            ("FRIDRIVE_REACH_MS", "100"),
+        ],
+    )
+    .await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client.add_store(&dirs.disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 3,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    // Proton's checks list its folder, which now never answers.
+    std::fs::write(dirs.account.join("hang"), b"").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A new Version still gets its Jobs, and the disk its Copy.
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+
+    // A disk unplugged meanwhile is shown failing at once.
+    std::fs::rename(&dirs.disk, dirs.disk.with_extension("away")).unwrap();
+    status_until(&mut client, |s| {
+        s.stores.iter().any(|store| {
+            matches!(store.kind, StoreEntry::LocalDisk { .. }) && store.failing.is_some()
+        })
+    })
+    .await;
+    std::fs::remove_file(dirs.account.join("hang")).unwrap();
 }
 
 fn library_id(home: &Path) -> LibraryId {
