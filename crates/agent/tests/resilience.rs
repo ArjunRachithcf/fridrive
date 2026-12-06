@@ -593,14 +593,18 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
         !catalog_copies_in(&d.disk).is_empty()
     })
     .await;
+    // Stopped, so no Copy it was putting meanwhile lands after the disk
+    // is listed below: the File's pack closing changes the Catalog again.
+    drop(client);
+    drop(agent);
 
-    // The disk is there and takes writes, but the next Copy cannot be put,
-    // as with a Catalog too large for a Store: folders that are no Copy's
-    // parts sit under Catalog Copy names
-    // (catalog-<vault>-<generation>-<step>-<part>-<parts>.pack). One under
-    // the highest generation cannot be removed, so no whole Copy can be
-    // put; once it is there, no new generation starts, and one under the
-    // last change of every generation listed leaves no change to add to.
+    // The disk is there and takes writes, but no Copy can be put, as with
+    // a Catalog too large for a Store: a folder that is no Copy's part
+    // sits under a Catalog Copy name
+    // (catalog-<vault>-<generation>-<step>-<part>-<parts>.pack), under the
+    // highest generation, where it cannot be read or removed. The Agent
+    // puts the Copy whole first once started, so it never gets as far as
+    // adding to one.
     let vault = catalog_copies_in(&d.disk)[0]
         .split('-')
         .nth(1)
@@ -608,15 +612,8 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
         .to_owned();
     let highest = format!("catalog-{vault}-99999999-000-001-001.pack");
     std::fs::create_dir(d.disk.join(&highest)).unwrap();
-    let generations: std::collections::BTreeSet<String> = catalog_copies_in(&d.disk)
-        .iter()
-        .filter_map(|name| name.split('-').nth(2).map(str::to_owned))
-        .collect();
-    for g in generations.iter().filter(|g| *g != "99999999") {
-        let last = format!("catalog-{vault}-{g}-999-001-001.pack");
-        std::fs::create_dir(d.disk.join(last)).unwrap();
-    }
     let held = catalog_copies_in(&d.disk);
+    let agent = start_with(&d.home, 60_000, &env).await;
     std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(catalog_copies_in(&d.disk), held, "the Copy was not put");
