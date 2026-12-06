@@ -38,6 +38,12 @@ pub trait Store: Send + Sync {
     /// same pack again changes nothing; a different pack under a name the
     /// Store already holds is refused.
     fn put(&self, pack: &Pack) -> Result<()>;
+    /// Puts each of `packs` as `put` does, and says how each went, in the
+    /// same order. A Store reached through a slow call, such as Proton
+    /// Drive, sends them in one call, side by side.
+    fn put_all(&self, packs: &[Pack]) -> Vec<Result<()>> {
+        packs.iter().map(|pack| self.put(pack)).collect()
+    }
     /// The bytes kept under `name`, or `None` when the Store has no such
     /// pack. They are what a Store returned, so the Vault checks them
     /// before using them.
@@ -95,7 +101,7 @@ impl std::fmt::Display for PackName {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     /// `put` found a different pack under the pack's name. Packs are never
     /// replaced, so this is either another pack with that name or the same

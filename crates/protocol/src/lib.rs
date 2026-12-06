@@ -486,6 +486,24 @@ pub struct Failing {
     /// Milliseconds since the Unix epoch.
     pub since_ms: u64,
     pub why: String,
+    /// When the Agent tries it next, in milliseconds since the Unix epoch,
+    /// if that is known. A Store that failed is tried again after a minute,
+    /// then twice as long after each try that fails, up to an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+}
+
+/// Something the user is told at once, as data is at risk: for now, a
+/// Store this Device uses that has failed for over a day, so the Copies
+/// that should go there have not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    /// What is wrong, such as `Copies cannot be put in /my-files/FriDrive
+    /// (Proton Drive)`.
+    pub what: String,
+    /// Since when, in milliseconds since the Unix epoch.
+    pub since_ms: u64,
+    pub why: String,
 }
 
 /// Parameters of the `versions` call: the File now (or, if it is in the
@@ -581,6 +599,9 @@ pub struct Status {
     /// Every Store, in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<StoreStatus>,
+    /// The Alerts, the most pressing first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<Alert>,
     /// The Library's Rule, once one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,

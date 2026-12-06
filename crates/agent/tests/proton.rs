@@ -686,3 +686,220 @@ async fn a_proton_check_time_ahead_of_the_clock_is_taken_as_now() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// The packs of Versions each upload to Proton carried, in order, by how
+/// many: the Catalog's Copies and the marker are left out.
+fn uploads(dirs: &Dirs) -> Vec<usize> {
+    let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap();
+    calls
+        .lines()
+        .filter(|c| c.starts_with("filesystem upload"))
+        .map(|c| {
+            c.split(' ')
+                .filter_map(|arg| arg.rsplit('/').next())
+                .filter(|name| name.ends_with(".pack") && !name.starts_with("catalog-"))
+                .count()
+        })
+        .filter(|&packs| packs > 0)
+        .collect()
+}
+
+#[tokio::test]
+async fn uploads_to_proton_carry_a_few_packs_at_a_time() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    dirs.hold();
+    std::fs::write(dirs.watched.join("file-0.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    status_until(&mut client, |s| proton_of(s).putting).await;
+
+    // Saved one after another, each File gets a pack and a Job of its own
+    // while the first upload hangs.
+    for i in 1..=5 {
+        std::fs::write(dirs.watched.join(format!("file-{i}.pdf")), format!("{i}")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while catalog(&dirs.home).read(Jobs).unwrap().len() < i + 1 {
+            assert!(Instant::now() < deadline, "file-{i} has no Job");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // Their five packs go in two uploads: four side by side, then one.
+    dirs.release();
+    every_version_has(&dirs.home, 6, 2).await;
+    assert_eq!(uploads(&dirs), vec![1, 4, 1]);
+    assert_eq!(packs(&dirs.proton()).len(), 6);
+}
+
+#[tokio::test]
+async fn proton_failing_is_tried_less_often_shown_when_next_and_raised_as_an_alert() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_ALERT_MS", "1500")]).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+
+    // Failing, with when it is tried next; not an Alert yet.
+    let status = status_until(&mut client, |s| {
+        proton_of(s)
+            .failing
+            .as_ref()
+            .is_some_and(|f| f.retry_ms.is_some())
+    })
+    .await;
+    let failing = proton_of(&status).failing.clone().unwrap();
+    assert!(failing.retry_ms.unwrap() > failing.since_ms, "{failing:?}");
+    assert_eq!(status.alerts, vec![]);
+    let tried = uploads(&dirs).len();
+
+    // 200 ms after the first failure, then twice as long each time: a few
+    // tries in 3 s, where a try every 200 ms would be 15.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let more = uploads(&dirs).len() - tried;
+    assert!((1..=5).contains(&more), "tried {more} times more");
+
+    // Failing for longer than the Alert waits: raised.
+    let status = status_until(&mut client, |s| !s.alerts.is_empty()).await;
+    let alert = &status.alerts[0];
+    assert_eq!(alert.since_ms, failing.since_ms);
+    assert!(alert.what.contains(FOLDER), "{alert:?}");
+    assert!(alert.why.contains("offline"), "{alert:?}");
+
+    // Still one after a restart, failing since the same time.
+    drop(client);
+    drop(agent);
+    let agent = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_ALERT_MS", "1500")]).await;
+    let mut client = agent.client().await;
+    let status = client.status().await.unwrap();
+    assert_eq!(status.alerts.len(), 1, "{status:#?}");
+    assert_eq!(status.alerts[0].since_ms, failing.since_ms);
+
+    // Back: filled, and neither failing nor an Alert any more.
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let status = status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
+    assert_eq!(status.alerts, vec![]);
+}
+
+#[tokio::test]
+async fn proton_that_lists_but_takes_no_uploads_is_raised_as_an_alert() {
+    let dirs = dirs();
+    // Checked every 100 ms, far more often than the Alert waits: a check
+    // that lists the Store does not clear what the uploads found.
+    let env = [
+        ("FRIDRIVE_ALERT_MS", "1500"),
+        ("FRIDRIVE_PROTON_CHECK_MS", "100"),
+    ];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    // As an account with no room left.
+    std::fs::write(dirs.account.join("full"), b"").unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+
+    let status = status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    let since = proton_of(&status).failing.as_ref().unwrap().since_ms;
+    let status = status_until(&mut client, |s| !s.alerts.is_empty()).await;
+    assert_eq!(status.alerts[0].since_ms, since);
+    assert!(status.alerts[0].why.contains("storage"), "{status:#?}");
+    let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|c| c.starts_with("filesystem list"))
+            .count()
+            > 2,
+        "the Store was checked meanwhile: {calls}"
+    );
+
+    std::fs::remove_file(dirs.account.join("full")).unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let status = status_until(&mut client, |s| s.alerts.is_empty()).await;
+    assert_eq!(proton_of(&status).failing, None);
+}
+
+#[tokio::test]
+async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("file-0.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let (first, _) = packs(&dirs.proton()).remove(0);
+    let vault = first.split_once('-').unwrap().0.to_owned();
+
+    // Three more Files, a pack each, wait while uploads hang; the first
+    // one's upload is under way.
+    dirs.hold();
+    for i in 1..=3 {
+        std::fs::write(dirs.watched.join(format!("file-{i}.pdf")), format!("{i}")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while catalog(&dirs.home).read(Jobs).unwrap().len() < i {
+            assert!(Instant::now() < deadline, "file-{i} has no Job");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // Something else sits under the third one's pack name.
+    std::fs::write(
+        dirs.proton().join(format!("{vault}-00000004.pack")),
+        b"other",
+    )
+    .unwrap();
+    dirs.release();
+
+    // The last two go in one upload; only the File whose pack differs is
+    // short.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut now = copies(&dirs.home);
+        now.sort();
+        if now == vec![1, 2, 2, 2] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Copies are still {now:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(uploads(&dirs).contains(&2), "{:?}", uploads(&dirs));
+    let status = client.status().await.unwrap();
+    assert_eq!(status.files_short, 1);
+    assert_eq!(proton_of(&status).failing, None);
+}

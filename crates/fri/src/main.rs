@@ -723,6 +723,14 @@ fn render(status: &Status) -> String {
     if let Some(why) = &status.stopped {
         out.push_str(&format!("  {why}\n"));
     }
+    for alert in &status.alerts {
+        out.push_str(&format!(
+            "Alert:    {} since {}: {}\n",
+            alert.what,
+            shown_time(alert.since_ms),
+            alert.why
+        ));
+    }
     match status.questions {
         0 => {}
         1 => out.push_str("Review:   1 question waiting; `fri review` shows it\n"),
@@ -768,6 +776,9 @@ fn render(status: &Status) -> String {
             }
         }
         out.push_str(&failing("cannot be used", store.failing.as_ref()));
+        if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
+            out.push_str(&format!("; trying again {}", shown_time(ms)));
+        }
         out.push('\n');
     }
     out.push_str(&format!("Rule:     {}", render_rule(status.rule)));

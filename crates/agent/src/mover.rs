@@ -14,22 +14,46 @@
 //! of a Store whose Device was removed from the Library.
 //!
 //! Each Store this Device reaches has a worker of its own, which checks
-//! that Store (below) and claims its Jobs one at a time, in the order they
-//! were wanted, with a lease of `LEASE`, renewed between packs. So a slow
-//! Store, such as Proton Drive, holds up neither the other Stores nor the
-//! planning side, and the disks are asked whether they are usable every
-//! `REACH` whatever Proton does. A Job is safe to repeat: putting a pack
-//! the Store already holds changes nothing, and a Copy is recorded, ending
-//! its Job in the same write, only once every pack it needs is in the
-//! Store. When the Agent is killed midway, the Job stays claimed by this
-//! Device, which takes it up again at once when it starts; the packs
-//! already there are not sent again.
+//! that Store (below) and claims its Jobs in the order they were wanted,
+//! with a lease of `LEASE`, renewed between puts. So a slow Store, such as
+//! Proton Drive, holds up neither the other Stores nor the planning side,
+//! and the disks are asked whether they are usable every `REACH` whatever
+//! Proton does. A Job is safe to repeat: putting a pack the Store already
+//! holds changes nothing, and a Copy is recorded, ending its Job in the
+//! same write, only once every pack it needs is in the Store. When the
+//! Agent is killed midway, the Job stays claimed by this Device, which
+//! takes it up again at once when it starts; the packs already there are
+//! not sent again.
 //!
-//! A Store that fails, such as a disk that is not connected, is left out
-//! of the plan for `RETRY`, so its Versions get Jobs in the next Store at
-//! once, and is shown failing in `fri status` (see `health`) until a put or
-//! a check reaches it again; it is said in the log once when it fails and
-//! once when it is back. Its Jobs wait, and its Copies keep counting
+//! # Uploads in batches
+//!
+//! A worker takes on several Jobs at once, up to `JOBS_AT_ONCE`, as long as
+//! the packs they need that it has not put yet would not fill one put
+//! (`Reached::batch`), and puts those packs a batch at a time
+//! (`Store::put_all`): a few packs in one upload to Proton Drive, whose CLI
+//! sends them side by side, and one pack at a time to a disk. So a Proton
+//! Store gets few large uploads, at most a few packs (up to 16 MB each)
+//! at once and one upload at a time, as its fair use asks, rather than one
+//! CLI run per pack; Versions that share a pack, as small Files saved
+//! together do, need it put once, and the Store is listed once for all of
+//! them. A pack only some of the Jobs cannot have put sends only those
+//! Jobs elsewhere; the others' Copies are recorded.
+//!
+//! # A Store that fails
+//!
+//! A Store that fails, such as a disk that is not connected or Proton Drive
+//! with no network or signed out, is left out of the plan for a while, so
+//! its Versions get Jobs in the next Store at once: for `RETRY` after it
+//! fails, then twice as long after each try that fails again, up to an
+//! hour (see `backoff`). It is shown failing in `fri status` (see
+//! `health`), with when it is tried next, until a put or a check reaches it
+//! again; it is said in the log once when it fails and once when it is
+//! back. A put that failed is cleared only by a put the Store answers, by
+//! a check once no Copy its worker would take up waits to be put there, or
+//! by a disk found usable again: a Store that lists but takes no uploads,
+//! as a Proton account with no room left, stays failing, and since when is
+//! kept. A Store failing for over a day is an Alert, in `fri status` and,
+//! once, in the log. Its Jobs wait, and its Copies keep counting
 //! meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is tried again, and every disk
@@ -122,7 +146,7 @@
 //! after a move first needs it, on a schedule no save moves, so when a
 //! pack closes says nothing about when a File in it was saved.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -137,16 +161,19 @@ use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
+use crate::backoff::Retries;
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
 const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
-/// How long a Store that failed is left out, and how long until moves
-/// that failed for another reason are tried again.
+/// How long a Store that failed is first left out (see `backoff`), and how
+/// long until moves that failed for another reason are tried again.
 /// `FRIDRIVE_RETRY_MS` overrides it.
 const RETRY: Duration = Duration::from_secs(60);
+/// The most Jobs a worker takes on at once.
+const JOBS_AT_ONCE: usize = 32;
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
@@ -176,6 +203,12 @@ const TURNS: &str = "checked-packs.json";
 /// the Device sleeps and across restarts, unlike an `Instant`.
 const CHECKED: &str = "checked-stores.json";
 
+/// How long a Store that failed is first left out, as the environment sets
+/// it.
+pub(crate) fn retry() -> Duration {
+    ms_from_env("FRIDRIVE_RETRY_MS", RETRY)
+}
+
 /// A duration in milliseconds from the environment variable `var`, or
 /// `default`.
 pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
@@ -186,8 +219,9 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 }
 
 /// Plans and carries out moves until the Agent stops, telling `health`
-/// how each Store does, and trying every Store again when `woke` says the
-/// Device woke from sleep. Keeps which pack each Store's checks read last
+/// how each Store does, leaving out a Store that failed as `retries` says,
+/// and trying every Store again when `woke` says the Device woke from
+/// sleep. Keeps which pack each Store's checks read last
 /// in `home`.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
@@ -198,11 +232,12 @@ pub fn start(
     library: String,
     library_key: [u8; 32],
     health: Arc<Health>,
+    retries: Arc<Retries>,
     mut woke: watch::Receiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
     let pack_wait = ms_from_env("FRIDRIVE_PACK_WAIT_MS", PACK_WAIT);
-    let retry = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
+    let retry = self::retry();
     let reach_every = ms_from_env("FRIDRIVE_REACH_MS", REACH);
     let turns_path = home.join(TURNS);
     let shared = Arc::new(Shared {
@@ -215,6 +250,7 @@ pub fn start(
         retry,
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
         proton_check_every: ms_from_env("FRIDRIVE_PROTON_CHECK_MS", PROTON_CHECK),
+        retries,
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
@@ -240,6 +276,7 @@ pub fn start(
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
+        let mut tried_again = shared.retries.tried_again();
         loop {
             if *stop.borrow() {
                 return;
@@ -294,6 +331,9 @@ pub fn start(
                     _ = changes.next() => break,
                     _ = stop.changed() => return,
                     () = wait => break,
+                    // A Store left out works again, as for a Catalog Copy:
+                    // planned for, and its worker woken, now.
+                    _ = tried_again.changed() => break,
                     // A worker found its Store failing, or refusing a
                     // Version: planned again without it.
                     () = shared.replan.notified() => break,
@@ -301,10 +341,8 @@ pub fn start(
                         // Asked, checked and tried again now: a disk may
                         // have been plugged in, or a network come back,
                         // while asleep.
-                        let mut state = lock(&shared.state);
-                        state.unreachable.clear();
-                        state.check_disks += 1;
-                        drop(state);
+                        shared.retries.try_now();
+                        lock(&shared.state).check_disks += 1;
                         mover.reached_at = None;
                         break;
                     }
@@ -366,6 +404,8 @@ struct Shared {
     library_key: [u8; 32],
     /// Where `fri status` learns how each Store does.
     health: Arc<Health>,
+    /// How long each Store that failed is left out.
+    retries: Arc<Retries>,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
@@ -387,8 +427,6 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    /// Stores that failed, and when.
-    unreachable: HashMap<StoreId, Instant>,
     /// Stores found unusable when asked every `REACH`, until they are
     /// usable again: only that clears their failure.
     unusable: HashSet<StoreId>,
@@ -399,6 +437,10 @@ struct State {
     check_now: HashSet<StoreId>,
     /// Counts the times every disk was to be checked now, as after sleep.
     check_disks: u64,
+    /// The Stores whose failure was said in the log as an Alert.
+    alerted: HashSet<StoreId>,
+    /// The Stores whose last failure was a put's.
+    put_failed: HashSet<StoreId>,
 }
 
 impl Shared {
@@ -408,11 +450,10 @@ impl Shared {
     fn left_out(&self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         let retry = self.retry;
         let mut state = lock(&self.state);
-        state.unreachable.retain(|_, at| at.elapsed() < retry);
         state.refused.retain(|_, at| at.elapsed() < retry);
         (
-            (state.unreachable.keys().chain(&state.unusable))
-                .copied()
+            (self.retries.out().into_iter())
+                .chain(state.unusable.iter().copied())
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect(),
@@ -426,8 +467,8 @@ impl Shared {
         if state.unusable.contains(&store) {
             return Some(self.retry);
         }
-        let at = state.unreachable.get(&store)?;
-        Some(self.retry.saturating_sub(at.elapsed())).filter(|left| !left.is_zero())
+        drop(state);
+        self.retries.left(store)
     }
 
     /// The Versions `store` is left out for.
@@ -443,11 +484,12 @@ impl Shared {
     /// When the first Store left out is planned for again.
     fn back_in_reach(&self) -> Option<Duration> {
         let state = lock(&self.state);
-        let since = (state.unreachable.values())
-            .chain(state.refused.values())
-            .map(Instant::elapsed)
-            .max()?;
-        Some(self.retry.saturating_sub(since))
+        let refused = (state.refused.values().map(Instant::elapsed).max())
+            .map(|since| self.retry.saturating_sub(since));
+        [self.retries.soonest(), refused]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// `store` was used: it is planned for again, and `fri status` and the
@@ -459,11 +501,36 @@ impl Shared {
         if state.unusable.contains(&store) {
             return;
         }
-        state.unreachable.remove(&store);
+        state.alerted.remove(&store);
+        state.put_failed.remove(&store);
         drop(state);
+        self.retries.worked(store);
         if self.health.store_reached(store) {
             eprintln!("fridrive-agent: Store {store} can be used again");
         }
+    }
+
+    /// `store` was listed whole by a check: used, unless a put to it
+    /// failed last and Copies still wait to be put there, which only a put
+    /// the Store answers clears. So a Store that lists but takes no uploads
+    /// stays failing, and becomes an Alert. Only the Jobs its worker would
+    /// take up count: not those `passed_over`, nor those of a Version the
+    /// Store holds a different pack for, which no put would clear.
+    fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
+        if lock(&self.state).put_failed.contains(&store) {
+            let refused = self.refused_in(store);
+            let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
+                jobs.iter().any(|j| {
+                    matches!(j.kind, JobKind::Copy { store: s, version }
+                        if s == store && !refused.contains(&version))
+                        && !passed_over.contains_key(&j.job)
+                })
+            });
+            if waiting {
+                return;
+            }
+        }
+        self.reached(store);
     }
 
     /// `store` failed: it is left out for a while, and `fri status` and,
@@ -487,11 +554,25 @@ impl Shared {
         }
     }
 
-    /// `store` is shown failing for `why`, and left out for a while.
+    /// `store` is shown failing for `why`, and left out for a while: longer
+    /// each time it fails again once tried. A disk found unusable is tried
+    /// again when it is usable, not at a set time.
     fn fails(&self, store: StoreId, why: &str) {
-        lock(&self.state).unreachable.insert(store, Instant::now());
+        let wait = self.retries.failed(store);
+        let unusable = lock(&self.state).unusable.contains(&store);
         if self.health.store_failed(store, why) {
             eprintln!("fridrive-agent: cannot use Store {store}, trying others: {why}");
+        }
+        let retry_ms = (!unusable).then(|| now_ms() + wait.as_millis() as u64);
+        self.health.store_retries(store, retry_ms);
+        if let Some(failing) = self.health.alert(store)
+            && lock(&self.state).alerted.insert(store)
+        {
+            eprintln!(
+                "fridrive-agent: alert: Store {store} has failed since {}: {}",
+                fridrive_protocol::shown_time(failing.since_ms),
+                failing.why
+            );
         }
     }
 
@@ -809,13 +890,18 @@ impl Mover {
                     let mut state = lock(&self.shared.state);
                     if state.unusable.remove(&record.store) {
                         state.check_now.insert(record.store);
+                        // Back, not a Store that lists but takes no puts:
+                        // tried at once, whatever it waited for before.
+                        state.put_failed.remove(&record.store);
+                        drop(state);
+                        self.shared.retries.worked(record.store);
                         changed = true;
                     }
                 }
                 Err(e) => {
                     let mut state = lock(&self.shared.state);
                     state.unusable.insert(record.store);
-                    changed |= !state.unreachable.contains_key(&record.store);
+                    changed |= self.shared.retries.left(record.store).is_none();
                     drop(state);
                     self.shared.fails(record.store, &e.to_string());
                 }
@@ -835,14 +921,11 @@ enum Next {
     Gone,
 }
 
-/// Why a Job was not done.
+/// Why Jobs were not done.
 enum Failed {
     /// The Store failed; it is left out for a while.
     Store(String),
-    /// The Store holds a different pack under a name the Version needs; it
-    /// is left out for that Version for a while.
-    Differs(String),
-    /// Another Device claimed the Job, or it ended.
+    /// Another Device claimed the Jobs, or they ended.
     Lost,
     /// The Catalog could not be read or written; tried again soon.
     Catalog(String),
@@ -938,12 +1021,15 @@ impl Worker {
         }
         let refused = shared.refused_in(self.store);
         self.skipped.retain(|_, at| at.elapsed() < shared.retry);
-        let pick = |job: &fridrive_catalog::Job| {
+        let here = self.store;
+        let pick = move |job: &fridrive_catalog::Job, taken: &HashSet<JobId>| {
             matches!(job.kind, JobKind::Copy { version, store }
-                if store == self.store && !refused.contains(&version))
-                && !self.skipped.contains_key(&job.job)
+                if store == here && !refused.contains(&version))
+                && !taken.contains(&job.job)
         };
-        let claimed = tokio::runtime::Handle::current().block_on(shared.catalog.claim(pick, LEASE));
+        let skipped: HashSet<JobId> = self.skipped.keys().copied().collect();
+        let claimed = tokio::runtime::Handle::current()
+            .block_on(shared.catalog.claim(|job| pick(job, &skipped), LEASE));
         let lease = match claimed {
             Ok(Some(lease)) => lease,
             Ok(None) if self.skipped.is_empty() => {
@@ -956,35 +1042,58 @@ impl Worker {
                 return Next::After(self.catalog_wait());
             }
         };
-        let JobKind::Copy { version, .. } = lease.job.kind;
-        match self.carry_out(&store, lease) {
-            Ok(()) => {
+        // More Jobs are taken on while the packs they need, not put yet,
+        // would not fill one put.
+        let mut group: Vec<(Lease, Vec<u32>)> = Vec::new();
+        let mut next = Some(lease);
+        while let Some(lease) = next.take() {
+            match self.packs_of(&lease) {
+                Ok(packs) => group.push((lease, packs)),
+                // Still claimed by this Device: taken up again.
+                Err(Failed::Catalog(e)) if group.is_empty() => {
+                    self.say(format!(
+                        "cannot copy a Version to Store {}: {e}",
+                        self.store
+                    ));
+                    return Next::After(self.catalog_wait());
+                }
+                Err(Failed::Catalog(_)) => break,
+                Err(Failed::Other(e)) => self.skip(&lease, &e),
+                // Not returned by `packs_of`.
+                Err(Failed::Store(_) | Failed::Lost) => {}
+            }
+            if group.len() >= JOBS_AT_ONCE || self.unput(&group) >= store.batch() {
+                break;
+            }
+            let taken: HashSet<JobId> = (group.iter().map(|(l, _)| l.job.job))
+                .chain(self.skipped.keys().copied())
+                .collect();
+            let claimed = tokio::runtime::Handle::current()
+                .block_on(shared.catalog.claim(|job| pick(job, &taken), LEASE));
+            next = claimed.ok().flatten();
+        }
+        if group.is_empty() {
+            return Next::Again;
+        }
+        match self.carry_out(&store, group) {
+            Ok(true) => {
                 shared.reached(self.store);
                 self.said = None;
                 self.catalog_waited = None;
                 Next::Again
             }
+            // Nothing was put: nothing shows the Store works.
+            Ok(false) => Next::Again,
             Err(Failed::Lost) => Next::Again,
             Err(Failed::Store(e)) => {
                 self.put.clear();
+                lock(&shared.state).put_failed.insert(self.store);
                 shared.store_failed(self.store, &store, &e);
                 shared.replan.notify_one();
-                Next::After(shared.retry)
-            }
-            Err(Failed::Differs(e)) => {
-                eprintln!(
-                    "fridrive-agent: Store {} holds a different pack for Version {version}, \
-                     trying others: {e}",
-                    self.store
-                );
-                lock(&shared.state)
-                    .refused
-                    .insert((version, self.store), Instant::now());
-                shared.replan.notify_one();
-                Next::Again
+                Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
             }
             Err(Failed::Catalog(e)) => {
-                // The Job stays claimed by this Device and is taken up
+                // The Jobs stay claimed by this Device and are taken up
                 // again, not passed over.
                 self.say(format!(
                     "cannot copy a Version to Store {}: {e}",
@@ -997,10 +1106,27 @@ impl Worker {
                     "cannot copy a Version to Store {}: {e}",
                     self.store
                 ));
-                self.skipped.insert(lease.job.job, Instant::now());
                 Next::Again
             }
         }
+    }
+
+    /// Passes over `lease`'s Job until `RETRY` has passed, as it failed for
+    /// another reason than the Store.
+    fn skip(&mut self, lease: &Lease, why: &str) {
+        self.say(format!(
+            "cannot copy a Version to Store {}: {why}",
+            self.store
+        ));
+        self.skipped.insert(lease.job.job, Instant::now());
+    }
+
+    /// How many packs the Jobs of `group` need that this worker has not put.
+    fn unput(&self, group: &[(Lease, Vec<u32>)]) -> usize {
+        (group.iter().flat_map(|(_, packs)| packs))
+            .filter(|n| !self.put.contains_key(n))
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// Logs `why`, unless it was the last thing logged.
@@ -1036,40 +1162,61 @@ impl Worker {
         due(self.checked, self.check_every)
     }
 
-    /// Puts every pack the Job's Version needs into `store`, renewing the
-    /// lease as it goes, then records the Copy and ends the Job.
-    fn carry_out(&mut self, store: &Reached, mut lease: Lease) -> Result<(), Failed> {
+    /// The Vault's packs that `lease`'s Version needs, all closed.
+    fn packs_of(&self, lease: &Lease) -> Result<Vec<u32>, Failed> {
         let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
-        let in_catalog = |e: fridrive_catalog::Error| Failed::Catalog(e.to_string());
-        let catalog = self.shared.catalog.clone();
-        let JobKind::Copy { version, store: to } = lease.job.kind;
-        let recorded = (catalog.read(VersionById(version)))
-            .map_err(in_catalog)?
+        let JobKind::Copy { version, .. } = lease.job.kind;
+        let recorded = (self.shared.catalog.read(VersionById(version)))
+            .map_err(|e| Failed::Catalog(e.to_string()))?
             .ok_or_else(|| other(&"the Catalog has no such Version"))?;
         let stored: fridrive_vault::Version =
             serde_json::from_slice(&recorded.content).map_err(|e| other(&e))?;
-        let packs = {
-            let mut vault = lock(&self.shared.vault);
-            let packs = vault.packs(&stored).map_err(|e| other(&e))?;
-            // Closed before its Job was wanted; a Vault taken back to an
-            // older state, as from a backup, may have it open again.
-            if vault.filling().is_some_and(|n| packs.contains(&n)) {
-                vault.close().map_err(|e| other(&e))?;
-            }
-            packs
-        };
-        let handle = tokio::runtime::Handle::current();
-        let mut packs: VecDeque<u32> = packs.into();
-        // Packs an earlier Job put: the Store may have lost them since, so
+        let mut vault = lock(&self.shared.vault);
+        let packs = vault.packs(&stored).map_err(|e| other(&e))?;
+        // Closed before its Job was wanted; a Vault taken back to an older
+        // state, as from a backup, may have it open again.
+        if vault.filling().is_some_and(|n| packs.contains(&n)) {
+            vault.close().map_err(|e| other(&e))?;
+        }
+        Ok(packs)
+    }
+
+    /// Puts every pack the Versions of `group`'s Jobs need into `store`, a
+    /// batch at a time, renewing the leases as it goes, then records each
+    /// Copy and ends its Job. A Job whose pack cannot be put for another
+    /// reason than the Store is left out of the rest: one whose pack the
+    /// Store holds different goes to another Store, one whose pack the
+    /// Vault cannot give waits for `RETRY`. Returns whether the Store
+    /// answered a put, even with a different pack: it takes puts.
+    fn carry_out(
+        &mut self,
+        store: &Reached,
+        mut group: Vec<(Lease, Vec<u32>)>,
+    ) -> Result<bool, Failed> {
+        let catalog = self.shared.catalog.clone();
+        let mut todo: Vec<u32> = Vec::new();
+        // Packs an earlier put sent: the Store may have lost them since, so
         // it is listed before a Copy counts on them.
         let mut carried: Vec<(u32, PackName)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut answered = false;
+        for &n in group.iter().flat_map(|(_, packs)| packs) {
+            if !seen.insert(n) {
+                continue;
+            }
+            match self.put.get(&n) {
+                Some(name) => carried.push((n, name.clone())),
+                None => todo.push(n),
+            }
+        }
         loop {
-            while let Some(n) = packs.pop_front() {
-                if let Some(name) = self.put.get(&n) {
-                    carried.push((n, name.clone()));
-                    continue;
+            while !todo.is_empty() {
+                let batch: Vec<u32> = todo.drain(..store.batch().min(todo.len())).collect();
+                self.renew(&mut group)?;
+                answered |= self.put_batch(store, &mut group, &batch)?;
+                if group.is_empty() {
+                    return Ok(answered);
                 }
-                self.put_pack(store, &mut lease, n)?;
             }
             if carried.is_empty() {
                 break;
@@ -1082,43 +1229,124 @@ impl Worker {
             for (n, name) in carried.drain(..) {
                 if !held.contains(&name) {
                     self.put.remove(&n);
-                    packs.push_back(n);
+                    todo.push(n);
                 }
             }
         }
-        let copy = Fact::CopyAdded { version, store: to };
-        // Recorded even when another Device took the Job meanwhile: the
-        // Copy is there all the same.
-        handle
-            .block_on(catalog.finish(lease, vec![copy]))
-            .map_err(in_catalog)?;
+        let handle = tokio::runtime::Handle::current();
+        for (lease, _) in group {
+            let JobKind::Copy { version, store } = lease.job.kind;
+            // Recorded even when another Device took the Job meanwhile:
+            // the Copy is there all the same.
+            handle
+                .block_on(catalog.finish(lease, vec![Fact::CopyAdded { version, store }]))
+                .map_err(|e| Failed::Catalog(e.to_string()))?;
+        }
+        Ok(true)
+    }
+
+    /// Renews each lease of `group` that would not outlast a put, leaving
+    /// out the Jobs another Device holds now. Fails with `Lost` when none
+    /// is left.
+    fn renew(&self, group: &mut Vec<(Lease, Vec<u32>)>) -> Result<(), Failed> {
+        let handle = tokio::runtime::Handle::current();
+        let mut kept = Vec::new();
+        for (mut lease, packs) in group.drain(..) {
+            if lease.until_ms.saturating_sub(now_ms()) < RENEW_BELOW.as_millis() as u64 {
+                let renewed = handle
+                    .block_on(self.shared.catalog.renew(&mut lease, LEASE))
+                    .map_err(|e| Failed::Catalog(e.to_string()))?;
+                if !renewed {
+                    continue;
+                }
+            }
+            kept.push((lease, packs));
+        }
+        *group = kept;
+        if group.is_empty() {
+            return Err(Failed::Lost);
+        }
         Ok(())
     }
 
-    /// Puts the Vault's pack `n` into `store`, renewing `lease` first when
-    /// it would not outlast the put.
-    fn put_pack(&mut self, store: &Reached, lease: &mut Lease, n: u32) -> Result<(), Failed> {
-        let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
-        {
-            if lease.until_ms.saturating_sub(now_ms()) < RENEW_BELOW.as_millis() as u64 {
-                let renewed = tokio::runtime::Handle::current()
-                    .block_on(self.shared.catalog.renew(lease, LEASE))
-                    .map_err(|e| Failed::Catalog(e.to_string()))?;
-                if !renewed {
-                    return Err(Failed::Lost);
+    /// Puts the Vault's packs `batch` into `store` in one put, leaving the
+    /// Jobs that need a pack that could not be put for another reason than
+    /// the Store out of `group`. Returns whether the Store was given any.
+    fn put_batch(
+        &mut self,
+        store: &Reached,
+        group: &mut Vec<(Lease, Vec<u32>)>,
+        batch: &[u32],
+    ) -> Result<bool, Failed> {
+        let (mut names, mut packs) = (Vec::new(), Vec::new());
+        for &n in batch {
+            // Not held while the Store writes, so the Vault takes new
+            // Versions meanwhile.
+            let pack = lock(&self.shared.vault).pack(n).map_err(|e| e.to_string());
+            match pack.and_then(|pack| {
+                let name = PackName::of(&pack).map_err(|e| e.to_string())?;
+                Ok((name, pack))
+            }) {
+                Ok((name, pack)) => {
+                    names.push((n, name));
+                    packs.push(pack);
+                }
+                Err(e) => self.drop_needing(group, n, false, &e),
+            }
+        }
+        if packs.is_empty() {
+            return Ok(false);
+        }
+        let mut failed = None;
+        for ((n, name), put) in names.into_iter().zip(store.put_all(&packs)) {
+            match put {
+                Ok(()) => {
+                    self.put.insert(n, name);
+                }
+                Err(e @ fridrive_store::Error::Differs(_)) => {
+                    self.drop_needing(group, n, true, &e.to_string());
+                }
+                Err(e) => {
+                    failed.get_or_insert(e.to_string());
                 }
             }
         }
-        // Not held while the Store writes, so the Vault takes new Versions
-        // meanwhile.
-        let pack = lock(&self.shared.vault).pack(n).map_err(|e| other(&e))?;
-        store.put(&pack).map_err(|e| match e {
-            fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
-            e => Failed::Store(e.to_string()),
-        })?;
-        let name = PackName::of(&pack).map_err(|e| other(&e))?;
-        self.put.insert(n, name);
-        Ok(())
+        match failed {
+            Some(e) => Err(Failed::Store(e)),
+            None => Ok(true),
+        }
+    }
+
+    /// Leaves the Jobs of `group` that need pack `n` out, as it could not
+    /// be put for `why`: when the Store `differs`, holding a different pack
+    /// under its name, their Versions go to another Store for a while;
+    /// otherwise they are passed over until `RETRY` has passed.
+    fn drop_needing(
+        &mut self,
+        group: &mut Vec<(Lease, Vec<u32>)>,
+        n: u32,
+        differs: bool,
+        why: &str,
+    ) {
+        let (needing, rest): (Vec<_>, Vec<_>) =
+            group.drain(..).partition(|(_, packs)| packs.contains(&n));
+        *group = rest;
+        for (lease, _) in needing {
+            let JobKind::Copy { version, .. } = lease.job.kind;
+            if differs {
+                eprintln!(
+                    "fridrive-agent: Store {} holds a different pack for Version {version}, \
+                     trying others: {why}",
+                    self.store
+                );
+                lock(&self.shared.state)
+                    .refused
+                    .insert((version, self.store), Instant::now());
+                self.shared.replan.notify_one();
+            } else {
+                self.skip(&lease, why);
+            }
+        }
     }
 
     /// How long to wait after the Catalog failed.
@@ -1185,7 +1413,7 @@ impl Worker {
                 return Ok((lost, false));
             }
         };
-        shared.reached(record.store);
+        shared.listed(record.store, &self.skipped);
         let copies: Vec<&Placement> = placements
             .iter()
             .filter(|p| p.stores.contains(&record.store))

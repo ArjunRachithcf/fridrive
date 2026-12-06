@@ -452,6 +452,78 @@ fn a_proton_store_holds_its_marker_and_pack_files_in_its_folder() {
     );
 }
 
+/// The commands the fake CLI ran, one line each.
+fn calls(account: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_to_string(account.path().join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn several_packs_go_to_proton_in_one_upload() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, large) = packs(vault.path());
+    let (one, two, _dirs) = twins();
+    store.put(&one).unwrap();
+    let before = calls(&account).len();
+
+    let put = store.put_all(&[small.clone(), large.clone(), two]);
+    assert!(put[0].is_ok() && put[1].is_ok(), "{put:?}");
+    // Only the pack whose name holds another is refused.
+    let one_name = PackName::of(&one).unwrap();
+    assert!(
+        matches!(&put[2], Err(Error::Differs(n)) if *n == one_name),
+        "{put:?}"
+    );
+    let uploads: Vec<String> = calls(&account)[before..]
+        .iter()
+        .filter(|c| c.starts_with("filesystem upload"))
+        .cloned()
+        .collect();
+    assert_eq!(uploads.len(), 1, "{uploads:?}");
+    assert_eq!(uploads[0].matches(".pack").count(), 3, "{uploads:?}");
+    for pack in [&small, &large] {
+        let name = PackName::of(pack).unwrap();
+        assert_eq!(store.get(&name).unwrap().as_deref(), Some(pack.bytes()));
+    }
+
+    // All there already: one upload that moves nothing, each checked.
+    let again = store.put_all(&[small, large]);
+    assert!(again.iter().all(Result::is_ok), "{again:?}");
+
+    // An upload that fails some files, as on an account with no room
+    // left, fails each pack it carried, even one that was there.
+    std::fs::write(account.path().join("full"), b"").unwrap();
+    let four = pack_of(
+        &mut Vault::open(vault.path(), &LIBRARY_KEY).unwrap(),
+        b"four",
+    );
+    let failed = store.put_all(&[one.clone(), four]);
+    for put in &failed {
+        assert!(
+            matches!(put, Err(Error::Failed(why)) if why.contains("Insufficient storage")),
+            "{failed:?}"
+        );
+    }
+    std::fs::remove_file(account.path().join("full")).unwrap();
+
+    // A failure fails each pack of the upload.
+    std::fs::write(account.path().join("offline"), b"").unwrap();
+    let three = pack_of(
+        &mut Vault::open(vault.path(), &LIBRARY_KEY).unwrap(),
+        b"three",
+    );
+    let failed = store.put_all(&[three]);
+    assert!(
+        matches!(&failed[0], Err(Error::Failed(why)) if why.contains("offline")),
+        "{failed:?}"
+    );
+}
+
 #[test]
 fn a_proton_folder_emptied_or_removed_is_never_taken_for_the_store() {
     let (account, cli) = proton_account(true);

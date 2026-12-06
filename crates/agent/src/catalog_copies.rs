@@ -9,8 +9,11 @@
 //! the Unix epoch after a change, as the Mover closes packs: one addition
 //! then covers many saves, and when it is put says nothing about when a
 //! File was saved. A Store that cannot be reached, such as a disk not
-//! connected, is tried again after `RETRY`. When a put fails and the
-//! Store's marker does not read either, the Store is shown failing in
+//! connected, is left as the Mover leaves it (see `backoff`): tried again
+//! after a minute, then twice as long after each try that fails again, up
+//! to an hour, and at once when the Mover finds it works again, as a disk
+//! plugged back in, or the Device wakes. When a put fails and the Store's
+//! marker does not read either, the Store is shown failing in
 //! `fri status` (see `health`) at once, with what the Mover would say of
 //! it; the next Copy put there clears that failure, and only that one, so
 //! the Keeper never clears what the Mover found, such as a disk too full
@@ -42,18 +45,18 @@ use fridrive_catalog::{Catalog, DeviceId, Frontier, StoreId, Stores};
 use fridrive_store::{CatalogCopy, Store, Written, add_to_catalog, put_catalog};
 use fridrive_vault::{PackMap, Vault};
 
+use crate::backoff::Retries;
 use crate::health::Health;
-use crate::mover::{ms_from_env, next_close};
+use crate::mover::{ms_from_env, next_close, retry};
 use crate::reached::Reached;
 
 /// The schedule Catalog Copies are put on.
 /// `FRIDRIVE_CATALOG_WAIT_MS` overrides it; 0 puts them at once.
 const CATALOG_WAIT: Duration = Duration::from_secs(5 * 60);
-/// How long until a Store that failed is tried again.
-/// `FRIDRIVE_RETRY_MS` overrides it, as it does the Mover's.
-const RETRY: Duration = Duration::from_secs(60);
 
-/// Puts the Catalog's Copies in this Device's Stores until the Agent stops.
+/// Puts the Catalog's Copies in this Device's Stores until the Agent stops,
+/// leaving out a Store that failed as `retries` says.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     catalog: Arc<Catalog>,
     vault: Arc<Mutex<Vault>>,
@@ -61,10 +64,10 @@ pub fn start(
     library: String,
     library_key: [u8; 32],
     health: Arc<Health>,
+    retries: Arc<Retries>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let wait = ms_from_env("FRIDRIVE_CATALOG_WAIT_MS", CATALOG_WAIT);
-    let retry_after = ms_from_env("FRIDRIVE_RETRY_MS", RETRY);
     let mut keeper = Keeper {
         catalog: catalog.clone(),
         vault,
@@ -75,10 +78,13 @@ pub fn start(
         sent: HashMap::new(),
         failed: HashMap::new(),
         unreached: HashMap::new(),
+        retries: retries.clone(),
+        retry: retry(),
     };
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
+        let mut tried_again = retries.tried_again();
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(next_close(wait).into()) => {}
@@ -93,14 +99,14 @@ pub fn start(
                 }
             }
             let ran = tokio::task::spawn_blocking(move || {
-                let retry = keeper.round();
-                (keeper, retry)
+                let again = keeper.round();
+                (keeper, again)
             })
             .await;
-            let retry = match ran {
-                Ok((back, retry)) => {
+            let again = match ran {
+                Ok((back, again)) => {
                     keeper = back;
-                    retry
+                    again
                 }
                 Err(e) => {
                     eprintln!("fridrive-agent: cannot keep the Catalog's Copies: {e}");
@@ -108,10 +114,9 @@ pub fn start(
                 }
             };
             let wait = async {
-                if retry {
-                    tokio::time::sleep(retry_after).await
-                } else {
-                    std::future::pending().await
+                match again {
+                    Some(after) => tokio::time::sleep(after).await,
+                    None => std::future::pending().await,
                 }
             };
             // The task holds the Catalog, so it lasts as long as the Agent.
@@ -119,6 +124,9 @@ pub fn start(
                 _ = changes.next() => {}
                 _ = stop.changed() => return,
                 () = wait => {}
+                // A Store left out works again: tried now, not after the
+                // wait.
+                _ = tried_again.changed() => {}
             }
         }
     });
@@ -139,6 +147,10 @@ struct Keeper {
     /// The Stores this Keeper showed failing, and why, so it clears only
     /// those failures.
     unreached: HashMap<StoreId, String>,
+    /// How long each Store that failed is left before it is tried again.
+    retries: Arc<Retries>,
+    /// How soon a round that could not read the Catalog is tried again.
+    retry: Duration,
 }
 
 /// What a Store was last given.
@@ -166,30 +178,35 @@ enum Failed {
 
 impl Keeper {
     /// Puts the Catalog's changes in every Store this Device reaches that
-    /// does not hold them yet. Returns whether one has to be tried again.
-    fn round(&mut self) -> bool {
+    /// does not hold them yet. Returns when to try again, if one has to be.
+    fn round(&mut self) -> Option<Duration> {
         let now = match self.now() {
             Ok(now) => now,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot make a Copy of the Catalog: {e}");
-                return true;
+                return Some(self.retry);
             }
         };
         let stores = match self.catalog.read(Stores) {
             Ok(stores) => stores,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot keep the Catalog's Copies: {e}");
-                return true;
+                return Some(self.retry);
             }
         };
         self.sent
             .retain(|id, _| stores.iter().any(|s| s.store == *id));
         let mut whole = None;
-        let mut retry = false;
+        let mut again: Option<Duration> = None;
+        let mut retry_in = |after: Duration| again = Some(again.map_or(after, |a| a.min(after)));
         for record in stores {
             let Some(store) = Reached::of(&self.library, &record, self.device) else {
                 continue;
             };
+            if let Some(left) = self.retries.left(record.store) {
+                retry_in(left);
+                continue;
+            }
             // Taken out, and put back only once the Store holds what it
             // names: after a failed put, the Copy is put whole.
             let sent = match self.sent.remove(&record.store) {
@@ -203,6 +220,7 @@ impl Keeper {
                 Ok(sent) => {
                     self.sent.insert(record.store, sent);
                     self.failed.remove(&record.store);
+                    self.retries.worked(record.store);
                     let cleared = (self.unreached.remove(&record.store))
                         .is_some_and(|why| self.health.store_cleared(record.store, &why));
                     if cleared {
@@ -211,7 +229,7 @@ impl Keeper {
                 }
                 Err(Failed::Catalog(e)) => {
                     eprintln!("fridrive-agent: cannot make a Copy of the Catalog: {e}");
-                    retry = true;
+                    retry_in(self.retry);
                 }
                 Err(Failed::Store(e)) => {
                     let why = e.to_string();
@@ -227,11 +245,11 @@ impl Keeper {
                         );
                     }
                     self.failed.insert(record.store, why);
-                    retry = true;
+                    retry_in(self.retries.failed(record.store));
                 }
             }
         }
-        retry
+        again
     }
 
     /// Gives `store` what it lacks of the Catalog's Copy: the changes since

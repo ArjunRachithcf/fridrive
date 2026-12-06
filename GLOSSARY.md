@@ -106,6 +106,10 @@ _Avoid_: match score, verdict
 The questions FriDrive could not settle on its own; nothing waits on them.
 _Avoid_: inbox, to-do, approvals
 
+**Alert**:
+Something FriDrive tells the person at once because data is at risk, such as a **Store** that has failed for over a day.
+_Avoid_: notification, warning, alarm
+
 **Action**:
 Something FriDrive did on its own, such as a **Filing** or a **Merge**; only **Actions** can be undone, your own edits go through **Versions** and the **Trash**.
 _Avoid_: event, operation, change
