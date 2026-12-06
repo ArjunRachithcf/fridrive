@@ -278,7 +278,17 @@ impl Frontier {
 
     /// Whether a Catalog holding this Frontier holds every op `other` names.
     pub fn includes(&self, other: &Frontier) -> bool {
-        (other.0.iter()).all(|(device, n)| self.0.get(device).is_some_and(|held| held >= n))
+        (other.0.iter()).all(|(device, n)| self.0.get(device).copied().unwrap_or(0) >= *n)
+    }
+
+    /// What a Catalog holds once it holds what either Frontier names.
+    pub fn joined(&self, other: &Frontier) -> Frontier {
+        let mut held = self.0.clone();
+        for (device, n) in &other.0 {
+            let mine = held.entry(*device).or_default();
+            *mine = (*mine).max(*n);
+        }
+        Frontier(held)
     }
 
     /// How many ops of `batch` a Catalog holding this Frontier lacks.

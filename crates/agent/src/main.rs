@@ -22,6 +22,7 @@ use tokio::net::{UnixListener, UnixStream};
 mod backoff;
 mod catalog_copies;
 mod disk;
+mod exchange;
 mod folders;
 mod get;
 mod health;

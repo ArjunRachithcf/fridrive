@@ -330,8 +330,13 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
         },
     )
     .await;
-    // A round under way when the Link came back may still write one.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A round under way when the Link came back may still write one; the
+    // round after it clears every letter away.
+    wait_until("no letter is left in the Store", async || {
+        s.in_store().is_empty()
+    })
+    .await;
+    rounds().await;
     let written = s.letters().len();
     let direct = s.a.watched.join("direct.txt");
     std::fs::write(&direct, b"over the Link").unwrap();
@@ -340,7 +345,7 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
         files_on(&b_agent).await.contains(&direct)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    rounds().await;
     assert_eq!(s.letters().len(), written);
     // And none is left in the Store.
     assert_eq!(s.in_store(), Vec::<String>::new());
@@ -404,6 +409,51 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
     assert_eq!(s.downloads_of(&junk), 1);
     let on_b = files_on(&b_agent).await;
     assert!(on_b.contains(&first) && on_b.contains(&second), "{on_b:?}");
+}
+
+#[tokio::test]
+async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up() {
+    let s = shared();
+    let (a_agent, b_agent) = s.two_devices().await;
+    s.cut(&a_agent, &b_agent).await;
+    let first = s.a.watched.join("first.txt");
+    std::fs::write(&first, b"before A restarted").unwrap();
+    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    wait_until("B lists A's first File", async || {
+        files_on(&b_agent).await.contains(&first)
+    })
+    .await;
+
+    // A restarts mid-exchange: it knows nothing of what B holds, so it
+    // asks, and B's answer says what to send.
+    drop(a_agent);
+    let a_agent = s.start(&s.a.home).await;
+    let second = s.a.watched.join("second.txt");
+    std::fs::write(&second, b"after A restarted").unwrap();
+    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    let from_b = s.b.watched.join("from-b.txt");
+    std::fs::write(&from_b, b"from B meanwhile").unwrap();
+    b_agent.client().await.add(&s.b.watched).await.unwrap();
+    wait_until("B lists A's second File", async || {
+        files_on(&b_agent).await.contains(&second)
+    })
+    .await;
+    wait_until("A lists B's File", async || {
+        files_on(&a_agent).await.contains(&from_b)
+    })
+    .await;
+    // Then the letters stop, within a few rounds.
+    let mut written = s.letters().len();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        rounds().await;
+        let now = s.letters().len();
+        if now == written {
+            break;
+        }
+        assert!(Instant::now() < deadline, "letters go on: {now}");
+        written = now;
+    }
 }
 
 #[tokio::test]
