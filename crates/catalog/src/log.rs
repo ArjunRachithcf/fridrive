@@ -17,8 +17,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    Answer, DeviceId, DeviceKey, Error, Fact, FileId, LibraryId, Result, StoreId, StoreKind,
-    VersionId, to_i64,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LibraryId, Result, StoreId,
+    StoreKind, VersionId, to_i64,
 };
 
 /// A hybrid logical clock reading: the wall clock in milliseconds, and a
@@ -812,6 +812,11 @@ fn encode(body: &Body) -> Vec<u8> {
                     w.extend_from_slice(&device.0);
                     put_bytes(&mut w, path.as_os_str().as_bytes());
                 }
+                StoreKind::Proton { device, folder } => {
+                    w.push(2);
+                    w.extend_from_slice(&device.0);
+                    put_bytes(&mut w, folder.as_bytes());
+                }
             }
         }
         Fact::StoreMoved { store, path } => {
@@ -834,9 +839,36 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&store.0);
             w.extend_from_slice(vault);
         }
-        Fact::RuleSet { min_copies } => {
+        Fact::RuleSet {
+            min_copies,
+            offsite,
+        } => {
             w.push(9);
             w.extend_from_slice(&min_copies.to_le_bytes());
+            // Left out when not set, so a Rule logged before it was asked
+            // for reads the same.
+            if *offsite {
+                w.push(1);
+            }
+        }
+        Fact::JobWanted {
+            job,
+            kind: JobKind::Copy { version, store },
+        } => {
+            w.push(17);
+            w.extend_from_slice(&job.0);
+            w.push(0);
+            w.extend_from_slice(&version.0);
+            w.extend_from_slice(&store.0);
+        }
+        Fact::JobClaimed { job, until_ms } => {
+            w.push(18);
+            w.extend_from_slice(&job.0);
+            put_u64(&mut w, *until_ms);
+        }
+        Fact::JobEnded { job } => {
+            w.push(19);
+            w.extend_from_slice(&job.0);
         }
         Fact::CopyAdded { version, store } => {
             w.push(10);
@@ -914,6 +946,11 @@ fn decode(bytes: &[u8]) -> Result<Body> {
                     device: DeviceId(r.array()?),
                     path: r.path()?,
                 },
+                2 => StoreKind::Proton {
+                    device: DeviceId(r.array()?),
+                    folder: String::from_utf8(r.bytes()?)
+                        .map_err(|_| Error("a Proton folder in an op is not UTF-8".into()))?,
+                },
                 other => return Err(Error(format!("unknown Store kind {other} in an op"))),
             };
             Fact::StoreAdded { store, kind }
@@ -928,6 +965,28 @@ fn decode(bytes: &[u8]) -> Result<Body> {
         },
         9 => Fact::RuleSet {
             min_copies: u32::from_le_bytes(r.array()?),
+            offsite: match r.0.is_empty() {
+                true => false,
+                false => r.array::<1>()?[0] == 1,
+            },
+        },
+        17 => {
+            let job = JobId(r.array()?);
+            let kind = match r.array::<1>()?[0] {
+                0 => JobKind::Copy {
+                    version: VersionId(r.array()?),
+                    store: StoreId(r.array()?),
+                },
+                other => return Err(Error(format!("unknown Job kind {other} in an op"))),
+            };
+            Fact::JobWanted { job, kind }
+        }
+        18 => Fact::JobClaimed {
+            job: JobId(r.array()?),
+            until_ms: r.u64()?,
+        },
+        19 => Fact::JobEnded {
+            job: JobId(r.array()?),
         },
         10 => Fact::CopyAdded {
             version: VersionId(r.array()?),

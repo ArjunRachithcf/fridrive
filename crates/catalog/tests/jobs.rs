@@ -1,0 +1,391 @@
+//! Jobs and their leases (ADR 0006), Proton Stores, and the offsite Copy
+//! a Rule can ask for.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use fridrive_catalog::{
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LibraryId, LibraryRule,
+    Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
+};
+
+const LIBRARY: LibraryId = LibraryId([3; 16]);
+const LEASE: Duration = Duration::from_secs(60);
+
+struct ManualClock(AtomicU64);
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct Device {
+    catalog: Catalog,
+    clock: Arc<ManualClock>,
+}
+
+impl Device {
+    fn at(&self, ms: u64) {
+        self.clock.0.store(ms, Ordering::SeqCst);
+    }
+
+    async fn record(&self, facts: Vec<Fact>) -> fridrive_catalog::Result<()> {
+        self.catalog.record(Origin::User, facts).await.map(drop)
+    }
+}
+
+fn device(n: u8) -> Device {
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let catalog = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[n; 32]),
+        clock.clone(),
+    )
+    .unwrap();
+    Device { catalog, clock }
+}
+
+fn id(n: u8) -> fridrive_catalog::DeviceId {
+    DeviceKey::from_bytes(&[n; 32]).device()
+}
+
+/// Two Devices of one Library that hold each other's changes so far.
+async fn two() -> (Device, Device) {
+    let (a, b) = (device(1), device(2));
+    let both = || {
+        vec![
+            Fact::DeviceApproved { device: id(1) },
+            Fact::DeviceApproved { device: id(2) },
+        ]
+    };
+    a.record(both()).await.unwrap();
+    b.record(both()).await.unwrap();
+    (a, b)
+}
+
+async fn send(from: &Device, to: &Device) {
+    let batch = from
+        .catalog
+        .ops_after(&to.catalog.frontier().unwrap())
+        .unwrap();
+    to.catalog.merge(batch).await.unwrap();
+}
+
+/// A File with one Version, a Vault, a Proton Store and a Copy Job of the
+/// Version to it.
+async fn copy_job(device: &Device) -> (VersionId, StoreId, JobId) {
+    let (file, version, proton, job) = (
+        FileId::new(),
+        VersionId::new(),
+        StoreId::new(),
+        JobId::new(),
+    );
+    device
+        .record(vec![
+            Fact::FileAdded {
+                file,
+                path: "/home/me/tax.pdf".into(),
+            },
+            Fact::VersionAdded {
+                file,
+                version,
+                path: "/home/me/tax.pdf".into(),
+                content: vec![1],
+                size: 1,
+                modified_ms: 1,
+            },
+            Fact::StoreAdded {
+                store: proton,
+                kind: StoreKind::Proton {
+                    device: id(1),
+                    folder: "/my-files/FriDrive".into(),
+                },
+            },
+            Fact::JobWanted {
+                job,
+                kind: JobKind::Copy {
+                    version,
+                    store: proton,
+                },
+            },
+        ])
+        .await
+        .unwrap();
+    (version, proton, job)
+}
+
+#[tokio::test]
+async fn a_proton_store_is_recorded_offsite_and_syncs() {
+    let (a, b) = two().await;
+    let (_, proton, _) = copy_job(&a).await;
+    send(&a, &b).await;
+    for device in [&a, &b] {
+        let stores = device.catalog.read(Stores).unwrap();
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].store, proton);
+        assert_eq!(
+            stores[0].kind,
+            StoreKind::Proton {
+                device: id(1),
+                folder: "/my-files/FriDrive".into()
+            }
+        );
+        assert!(stores[0].kind.offsite());
+        assert_eq!(stores[0].kind.device(), id(1));
+    }
+    // The same folder again, by the same Device, is the same Store.
+    let twin = a
+        .record(vec![Fact::StoreAdded {
+            store: StoreId::new(),
+            kind: StoreKind::Proton {
+                device: id(1),
+                folder: "/my-files/FriDrive".into(),
+            },
+        }])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(twin.contains("already recorded"), "{twin}");
+}
+
+#[tokio::test]
+async fn a_rule_can_ask_for_an_offsite_copy() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, _) = copy_job(&a).await;
+    let (vault, disk) = (StoreId::new(), StoreId::new());
+    a.record(vec![
+        Fact::StoreAdded {
+            store: vault,
+            kind: StoreKind::Vault {
+                device: id(1),
+                vault: [1; 16],
+            },
+        },
+        Fact::StoreAdded {
+            store: disk,
+            kind: StoreKind::LocalDisk {
+                device: id(1),
+                path: "/media/backup".into(),
+            },
+        },
+        Fact::RuleSet {
+            min_copies: 2,
+            offsite: true,
+        },
+        Fact::CopyAdded {
+            version,
+            store: vault,
+        },
+        Fact::CopyAdded {
+            version,
+            store: disk,
+        },
+    ])
+    .await
+    .unwrap();
+    let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
+    assert_eq!(
+        rule,
+        Rule {
+            min_copies: 2,
+            offsite: true
+        }
+    );
+    let stores = a.catalog.read(Stores).unwrap();
+    let placement = || a.catalog.read(Placements).unwrap().remove(0);
+    // Two Copies, but none offsite: one more is needed, offsite.
+    assert!(rule.lacks_offsite(&placement(), &stores));
+    assert_eq!(rule.missing(&placement(), &stores), 1);
+
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert!(!rule.lacks_offsite(&placement(), &stores));
+    assert_eq!(rule.missing(&placement(), &stores), 0);
+
+    // Without the offsite part, two Copies anywhere meet it again.
+    a.record(vec![Fact::RuleSet {
+        min_copies: 2,
+        offsite: false,
+    }])
+    .await
+    .unwrap();
+    let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
+    assert!(!rule.offsite);
+}
+
+#[tokio::test]
+async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, job) = copy_job(&a).await;
+    let jobs = a.catalog.read(Jobs).unwrap();
+    assert_eq!(
+        jobs,
+        vec![Job {
+            job,
+            kind: JobKind::Copy {
+                version,
+                store: proton
+            },
+            wanted_ms: 1_000,
+            claim: None,
+        }]
+    );
+
+    // Only a Job `pick` takes is claimed.
+    let none = a.catalog.claim(|_| false, LEASE).await.unwrap();
+    assert_eq!(none, None);
+    let mut lease = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    assert_eq!(lease.job.job, job);
+    assert_eq!(lease.until_ms, 61_000);
+    // Claimed again soon after, as when taken up again after a failure: the
+    // same lease, and nothing new to sync.
+    let frontier = a.catalog.frontier().unwrap();
+    a.at(20_000);
+    let again = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    assert_eq!(again.until_ms, 61_000);
+    assert_eq!(a.catalog.frontier().unwrap(), frontier);
+    a.at(1_000);
+    assert_eq!(
+        a.catalog.read(Jobs).unwrap()[0].claim,
+        Some((id(1), 61_000))
+    );
+
+    a.at(31_000);
+    assert!(a.catalog.renew(&mut lease, LEASE).await.unwrap());
+    assert_eq!(lease.until_ms, 91_000);
+
+    let still_held = a
+        .catalog
+        .finish(
+            lease,
+            vec![Fact::CopyAdded {
+                version,
+                store: proton,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(still_held);
+    assert_eq!(a.catalog.read(Jobs).unwrap(), vec![]);
+    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![proton]);
+    // An ended Job is claimed by no one again.
+    assert_eq!(a.catalog.claim(|_| true, LEASE).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_job_held_elsewhere_waits_until_its_lease_lapses() {
+    let (a, b) = two().await;
+    let (_, _, job) = copy_job(&a).await;
+    send(&a, &b).await;
+
+    let mut by_a = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    send(&a, &b).await;
+    // Held by A until 61 s.
+    assert_eq!(b.catalog.claim(|_| true, LEASE).await.unwrap(), None);
+
+    // A disappears; once its lease lapses, B takes the Job.
+    b.at(61_000);
+    let by_b = b.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    assert_eq!(by_b.job.job, job);
+    assert_eq!(by_b.until_ms, 121_000);
+
+    // A comes back and learns it lost the Job: it renews nothing.
+    send(&b, &a).await;
+    a.at(62_000);
+    assert!(!a.catalog.renew(&mut by_a, LEASE).await.unwrap());
+    assert_eq!(
+        a.catalog.read(Jobs).unwrap()[0].claim,
+        Some((id(2), 121_000))
+    );
+    // Its results still count, as every Job is safe to do twice.
+    assert!(!a.catalog.finish(by_a, vec![]).await.unwrap());
+    send(&a, &b).await;
+    assert_eq!(b.catalog.read(Jobs).unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn of_two_claims_made_at_once_the_newer_holds_the_job_everywhere() {
+    let (a, b) = two().await;
+    copy_job(&a).await;
+    send(&a, &b).await;
+    a.at(5_000);
+    b.at(6_000);
+    let mut by_a = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let mut by_b = b.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    send(&a, &b).await;
+    send(&b, &a).await;
+    for device in [&a, &b] {
+        assert_eq!(
+            device.catalog.read(Jobs).unwrap()[0].claim,
+            Some((id(2), 66_000))
+        );
+    }
+    assert!(!a.catalog.renew(&mut by_a, LEASE).await.unwrap());
+    assert!(b.catalog.renew(&mut by_b, LEASE).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_job_needs_a_known_version_store_and_id() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, job) = copy_job(&a).await;
+    for refused in [
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind: JobKind::Copy {
+                version: VersionId::new(),
+                store: proton,
+            },
+        },
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind: JobKind::Copy {
+                version,
+                store: StoreId::new(),
+            },
+        },
+        Fact::JobWanted {
+            job,
+            kind: JobKind::Copy {
+                version,
+                store: StoreId::new(),
+            },
+        },
+        Fact::JobClaimed {
+            job: JobId::new(),
+            until_ms: 1,
+        },
+        Fact::JobEnded { job: JobId::new() },
+    ] {
+        assert!(
+            a.record(vec![refused.clone()]).await.is_err(),
+            "{refused:?}"
+        );
+    }
+    // Wanted again, it is the same Job.
+    a.record(vec![Fact::JobWanted {
+        job,
+        kind: JobKind::Copy {
+            version,
+            store: proton,
+        },
+    }])
+    .await
+    .unwrap();
+    assert_eq!(a.catalog.read(Jobs).unwrap().len(), 1);
+}

@@ -154,7 +154,13 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     client.confirm_phrase().await.unwrap();
     client.add_store(&disk1, true).await.unwrap();
     client.add_store(&disk2, true).await.unwrap();
-    client.set_rule(Rule { min_copies: 3 }).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 3,
+            offsite: false,
+        })
+        .await
+        .unwrap();
     std::fs::write(&tax, b"first draft").unwrap();
     client.add(&watched).await.unwrap();
     let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))

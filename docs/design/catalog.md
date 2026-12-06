@@ -8,7 +8,9 @@ impl Catalog {
     async fn record(&self, by: Origin, facts: Vec<Fact>) -> Result<Receipt>; // every write, one Action
     fn read<Q: Query>(&self, q: Q) -> Result<Q::Output>;  // Summary, FileAt, Versions, Get, ReviewQueue; later Search, Actions, Placements
     fn changes(&self) -> Changes;                         // coalesced stream; Lagged means re-read
-    async fn claim(&self, kinds: &[JobKind]) -> Result<Option<Lease>>;
+    async fn claim(&self, pick: impl Fn(&Job) -> bool, lease: Duration) -> Result<Option<Lease>>; // ADR 0006
+    async fn renew(&self, held: &mut Lease, lease: Duration) -> Result<bool>;   // false: another Device holds it now
+    async fn finish(&self, lease: Lease, results: Vec<Fact>) -> Result<bool>; // results and the Job's end, one write
     async fn undo(&self, action: ActionId) -> Result<UndoReport>;
     fn frontier(&self) -> Result<Frontier>;               // what this Catalog holds, sent to a peer
     fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch>;

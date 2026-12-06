@@ -1,3 +1,5 @@
 # One Agent per Device, every interface is a thin client
 
 The Agent owns all state on a Device (the SQLite index, keys, chunk cache, transfers). The Flutter app, the `fri` command line, the macOS File Provider extension and the Linux FUSE mount talk to it over one local socket and never open the database or keys themselves. We chose this over linking the Rust engine into the app with flutter_rust_bridge, which would have put two writers on the same database and duplicated key handling in every process.
+
+One exception, added with the Proton Drive Store (#19): `fri store add --proton` runs `proton-drive auth login` itself, in the user's terminal, when the Agent says the Proton Drive CLI is signed out. That sign-in is interactive (it opens the browser and waits in the terminal), and the Agent may run as a service with no terminal. It touches no FriDrive state: the session it makes belongs to the Proton Drive CLI and lives in the system keychain, FriDrive never sees the password, and the Store is still added by the Agent over the socket.

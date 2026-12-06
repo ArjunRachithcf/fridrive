@@ -1,12 +1,16 @@
 //! `fri`, the FriDrive command line. A thin client: it only talks to the
 //! Agent over the local socket and never opens the database or keys (ADR 0002).
+//! The one other program it runs is the Proton Drive CLI's `auth login`, in
+//! the user's terminal, which signs in through the browser; the session it
+//! keeps is the CLI's own, and FriDrive never sees the password.
 
 use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION, Restored, Review, Rule,
-    SamePathAnswer, Status, StoreEntry, home, shown_time, socket_path,
+    Client, ClientError, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION,
+    PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status, StoreEntry, home,
+    proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -53,11 +57,18 @@ commands:
                  keep encrypted Copies in a folder, such as one on an
                  external drive; --same-disk accepts a folder on the disk
                  FriDrive's own storage is on, whose Copies are lost with it
+  store add --proton [<folder>]
+                 keep encrypted Copies, offsite, in a folder of your Proton
+                 Drive (by default /my-files/FriDrive), made if it is not
+                 there, through the official Proton Drive CLI
+                 (`proton-drive`). When it is signed out, its sign-in opens
+                 in your browser; FriDrive never sees your password
   rules          show the Rule every File follows
-  rules --copies <n>
-                 keep at least n Copies of every Version; only Copies held
-                 encrypted in a Store count, never the original in a
-                 watched folder
+  rules --copies <n> [--offsite]
+                 keep at least n Copies of every Version, one of them
+                 offsite (such as in Proton Drive) with --offsite; only
+                 Copies held encrypted in a Store count, never the original
+                 in a watched folder
   files          list every File in the Library, whichever Device saved
                  it; a Placeholder's contents are not on this Device yet
   get <file> [<to>]
@@ -127,6 +138,11 @@ fn main() {
         }
         Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..])),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
+        Some("store") if (3..=4).contains(&args.len()) && args[1..3] == ["add", "--proton"] => {
+            runtime.block_on(add_proton_store(
+                args.get(3).map_or(PROTON_FOLDER, String::as_str),
+            ))
+        }
         Some("store") if args.len() == 3 && args[1] == "add" => {
             runtime.block_on(add_store(&args[2], false))
         }
@@ -135,7 +151,10 @@ fn main() {
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("rules") if args.len() == 3 && args[1] == "--copies" => {
-            runtime.block_on(set_rule(&args[2]))
+            runtime.block_on(set_rule(&args[2], false))
+        }
+        Some("rules") if args.len() == 4 && args[1] == "--copies" && args[3] == "--offsite" => {
+            runtime.block_on(set_rule(&args[2], true))
         }
         Some("files") if args.len() == 1 => runtime.block_on(files()),
         Some("get") if args.len() == 2 || args.len() == 3 => {
@@ -447,28 +466,73 @@ async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+/// Adds a Proton Drive folder as a Store. While the Proton Drive CLI is
+/// signed out, runs its `auth login` here, which signs in in the browser,
+/// then tries once more.
+async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    match agent.add_proton_store(folder).await {
+        Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
+            let cli = proton_cli();
+            eprintln!(
+                "Proton Drive is signed out; signing in through the Proton Drive CLI \
+                 ({}), in your browser",
+                cli.display()
+            );
+            let signed_in = std::process::Command::new(&cli)
+                .args(["auth", "login"])
+                .status()
+                .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+            if !signed_in.success() {
+                return Err(format!("signing in to Proton Drive failed ({signed_in})").into());
+            }
+            agent.add_proton_store(folder).await?;
+        }
+        result => result?,
+    }
+    println!("Keeping Copies, offsite, in {folder} in Proton Drive");
+    Ok(())
+}
+
 async fn rules() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     println!("{}", render_rule(agent.status().await?.rule));
     Ok(())
 }
 
-async fn set_rule(copies: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn set_rule(copies: &str, offsite: bool) -> Result<(), Box<dyn std::error::Error>> {
     let min_copies: u32 =
         copies.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
             format!("--copies takes a whole number of at least 1, not {copies:?}")
         })?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    agent.set_rule(Rule { min_copies }).await?;
-    println!("{}", render_rule(Some(Rule { min_copies })));
+    let rule = Rule {
+        min_copies,
+        offsite,
+    };
+    agent.set_rule(rule).await?;
+    println!("{}", render_rule(Some(rule)));
     Ok(())
 }
 
 fn render_rule(rule: Option<Rule>) -> String {
     match rule {
         None => "No Rule set (`fri rules --copies <n>` sets one)".into(),
-        Some(Rule { min_copies: 1 }) => "Every Version keeps at least 1 Copy".into(),
-        Some(Rule { min_copies }) => format!("Every Version keeps at least {min_copies} Copies"),
+        Some(Rule {
+            min_copies,
+            offsite,
+        }) => {
+            let copies = match min_copies {
+                1 => "1 Copy".to_owned(),
+                n => format!("{n} Copies"),
+            };
+            let offsite = match (offsite, min_copies) {
+                (false, _) => "",
+                (true, 1) => ", offsite",
+                (true, _) => ", 1 of them offsite",
+            };
+            format!("Every Version keeps at least {copies}{offsite}")
+        }
     }
 }
 
@@ -684,10 +748,24 @@ fn render(status: &Status) -> String {
                 "  {} (local disk of Device {device})",
                 path.display()
             )),
+            (StoreEntry::Proton { folder }, None) => {
+                out.push_str(&format!("  {folder} (Proton Drive, offsite)"))
+            }
+            (StoreEntry::Proton { folder }, Some(device)) => out.push_str(&format!(
+                "  {folder} (Proton Drive, offsite, of Device {device})"
+            )),
         }
         match store.last_copy_ms {
             Some(ms) => out.push_str(&format!(": last Copy {}", shown_time(ms))),
             None => out.push_str(": no Copies yet"),
+        }
+        match (store.copies_to_put, store.putting) {
+            (0, _) => {}
+            (n, putting) => {
+                let copies = if n == 1 { "Copy" } else { "Copies" };
+                let now = if putting { ", putting one now" } else { "" };
+                out.push_str(&format!("; {n} {copies} to put{now}"));
+            }
         }
         out.push_str(&failing("cannot be used", store.failing.as_ref()));
         out.push('\n');
@@ -703,12 +781,12 @@ fn render(status: &Status) -> String {
         n => out.push_str(&format!(" (short for {n} Files)\n")),
     }
     for file in &status.short {
-        out.push_str(&format!(
-            "  {}: {} of {} Copies\n",
-            file.path.display(),
-            file.copies,
-            rule.min_copies
-        ));
+        let shown = if file.copies < rule.min_copies {
+            format!("{} of {} Copies", file.copies, rule.min_copies)
+        } else {
+            format!("{} Copies, none offsite", file.copies)
+        };
+        out.push_str(&format!("  {}: {shown}\n", file.path.display()));
     }
     let listed = status.short.len() as u64;
     if status.files_short > listed {

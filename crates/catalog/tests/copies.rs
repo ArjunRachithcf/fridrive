@@ -162,28 +162,55 @@ async fn a_local_disk_store_needs_an_absolute_path() {
 async fn the_rule_is_set_and_replaced() {
     let catalog = catalog();
     assert_eq!(catalog.read(LibraryRule).unwrap(), None);
-    record(&catalog, vec![Fact::RuleSet { min_copies: 2 }])
-        .await
-        .unwrap();
+    record(
+        &catalog,
+        vec![Fact::RuleSet {
+            min_copies: 2,
+            offsite: false,
+        }],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         catalog.read(LibraryRule).unwrap(),
-        Some(Rule { min_copies: 2 })
+        Some(Rule {
+            min_copies: 2,
+            offsite: false
+        })
     );
-    record(&catalog, vec![Fact::RuleSet { min_copies: 3 }])
-        .await
-        .unwrap();
+    record(
+        &catalog,
+        vec![Fact::RuleSet {
+            min_copies: 3,
+            offsite: false,
+        }],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         catalog.read(LibraryRule).unwrap(),
-        Some(Rule { min_copies: 3 })
+        Some(Rule {
+            min_copies: 3,
+            offsite: false
+        })
     );
     assert!(
-        record(&catalog, vec![Fact::RuleSet { min_copies: 0 }])
-            .await
-            .is_err()
+        record(
+            &catalog,
+            vec![Fact::RuleSet {
+                min_copies: 0,
+                offsite: false
+            }]
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         catalog.read(LibraryRule).unwrap(),
-        Some(Rule { min_copies: 3 })
+        Some(Rule {
+            min_copies: 3,
+            offsite: false
+        })
     );
 }
 
@@ -202,7 +229,10 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
                 store: disk_store,
                 kind: disk("/media/backup"),
             },
-            Fact::RuleSet { min_copies: 2 },
+            Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            },
         ],
     )
     .await
@@ -219,18 +249,30 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
             stores: vec![]
         }
     );
-    assert_eq!(rule.missing(&placement()), 2);
+    assert_eq!(
+        rule.missing(&placement(), &catalog.read(Stores).unwrap()),
+        2
+    );
 
     let copy = |store| Fact::CopyAdded { version, store };
     record(&catalog, vec![copy(vault_store)]).await.unwrap();
-    assert_eq!(rule.missing(&placement()), 1);
+    assert_eq!(
+        rule.missing(&placement(), &catalog.read(Stores).unwrap()),
+        1
+    );
     // The same Copy recorded again is still one Copy.
     record(&catalog, vec![copy(vault_store)]).await.unwrap();
-    assert_eq!(rule.missing(&placement()), 1);
+    assert_eq!(
+        rule.missing(&placement(), &catalog.read(Stores).unwrap()),
+        1
+    );
 
     record(&catalog, vec![copy(disk_store)]).await.unwrap();
     assert_eq!(placement().stores, vec![vault_store, disk_store]);
-    assert_eq!(rule.missing(&placement()), 0);
+    assert_eq!(
+        rule.missing(&placement(), &catalog.read(Stores).unwrap()),
+        0
+    );
 }
 
 #[tokio::test]
@@ -516,7 +558,10 @@ async fn a_lost_copy_no_longer_counts() {
                 store: disk_store,
                 kind: disk("/media/backup"),
             },
-            Fact::RuleSet { min_copies: 2 },
+            Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            },
         ],
     )
     .await
@@ -535,7 +580,7 @@ async fn a_lost_copy_no_longer_counts() {
     let placement = catalog.read(Placements).unwrap().remove(0);
     assert_eq!(placement.stores, vec![vault_store]);
     let rule = catalog.read(LibraryRule).unwrap().unwrap();
-    assert_eq!(rule.missing(&placement), 1);
+    assert_eq!(rule.missing(&placement, &catalog.read(Stores).unwrap()), 1);
 
     // Lost again changes nothing; an unknown Version is an error.
     record(&catalog, vec![lost]).await.unwrap();

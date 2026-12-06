@@ -145,7 +145,10 @@ async fn a_disk_unplugged_gets_what_it_missed_once_it_is_back() {
     client.init().await.unwrap();
     client.add_store(&d.disk, true).await.unwrap();
     client
-        .set_rule(fridrive_protocol::Rule { min_copies: 2 })
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 2,
+            offsite: false,
+        })
         .await
         .unwrap();
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
@@ -332,7 +335,10 @@ async fn waking_from_sleep_tries_a_store_again_at_once() {
     client.init().await.unwrap();
     client.add_store(&d.disk, true).await.unwrap();
     client
-        .set_rule(fridrive_protocol::Rule { min_copies: 2 })
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 2,
+            offsite: false,
+        })
         .await
         .unwrap();
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
@@ -487,7 +493,10 @@ async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
     client.init().await.unwrap();
     client.add_store(&d.disk, true).await.unwrap();
     client
-        .set_rule(fridrive_protocol::Rule { min_copies: 1 })
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 1,
+            offsite: false,
+        })
         .await
         .unwrap();
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
@@ -572,7 +581,10 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
     client.init().await.unwrap();
     client.add_store(&d.disk, true).await.unwrap();
     client
-        .set_rule(fridrive_protocol::Rule { min_copies: 1 })
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 1,
+            offsite: false,
+        })
         .await
         .unwrap();
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
@@ -628,7 +640,10 @@ async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes(
     client.init().await.unwrap();
     client.add_store(&d.disk, true).await.unwrap();
     client
-        .set_rule(fridrive_protocol::Rule { min_copies: 2 })
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 2,
+            offsite: false,
+        })
         .await
         .unwrap();
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use fridrive_store::{Error, Fake, Listed, LocalDisk, Pack, PackName, Store};
+use fridrive_store::{Error, Fake, Listed, LocalDisk, Pack, PackName, ProtonDrive, Store};
 use fridrive_vault::Vault;
 
 const LIBRARY_KEY: [u8; 32] = [9; 32];
@@ -368,4 +368,205 @@ fn a_local_disk_store_needs_an_absolute_path_to_a_folder() {
     assert!(LocalDisk::create("relative/folder".into(), ID).is_err());
     let disk = tempfile::tempdir().unwrap();
     assert!(LocalDisk::create(disk.path().join("missing"), ID).is_err());
+}
+
+/// A fake Proton Drive account, and a CLI that reaches it, standing in for
+/// `proton-drive`: no test reaches a real account. Signed in unless
+/// `signed_in` is false.
+fn proton_account(signed_in: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+    let account = tempfile::tempdir().unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-proton-drive");
+    let cli = account.path().join("proton-drive");
+    std::os::unix::fs::symlink(fake, &cli).unwrap();
+    if signed_in {
+        std::fs::write(account.path().join("signed-in"), b"").unwrap();
+    }
+    (account, cli)
+}
+
+const PROTON_FOLDER: &str = "/my-files/FriDrive";
+
+#[test]
+fn a_proton_store_behaves_as_a_store() {
+    let (_account, cli) = proton_account(true);
+    behaves_as_a_store(&ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap());
+}
+
+#[test]
+fn a_proton_store_rides_out_a_network_outage() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let offline = account.path().join("offline");
+    rides_out_an_outage(&store, &|| std::fs::write(&offline, b"").unwrap(), &|| {
+        std::fs::remove_file(&offline).unwrap()
+    });
+}
+
+#[test]
+fn a_proton_store_holds_its_marker_and_pack_files_in_its_folder() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli.clone(), PROTON_FOLDER, ID).unwrap();
+    store.reach().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    let folder = account.path().join("drive/my-files/FriDrive");
+    let mut files: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            format!("{}.pack", small.name()),
+            "fridrive-store".to_owned()
+        ]
+    );
+    assert_eq!(
+        std::fs::read(folder.join("fridrive-store")).unwrap(),
+        ID.as_bytes()
+    );
+
+    // Made again, it is the same Store; another Store's folder is refused.
+    ProtonDrive::create(cli.clone(), PROTON_FOLDER, ID).unwrap();
+    let err = ProtonDrive::create(cli.clone(), PROTON_FOLDER, "another")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("another Store"), "{err}");
+    let err = ProtonDrive::open(cli, PROTON_FOLDER, "another")
+        .reach()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another Store"), "{err}");
+
+    // A pack removed goes to Proton's trash, never deleted for good.
+    store.delete(&PackName::of(&small).unwrap()).unwrap();
+    assert_eq!(names(&store), vec![]);
+    assert_eq!(
+        std::fs::read_dir(account.path().join("trash"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_proton_folder_emptied_or_removed_is_never_taken_for_the_store() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    let folder = account.path().join("drive/my-files/FriDrive");
+
+    // Emptied, or made again by someone: it has no marker.
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let err = store.list().unwrap_err().to_string();
+    assert!(err.contains("not in Proton Drive"), "{err}");
+    assert!(store.reach().is_err());
+
+    // Removed: nothing is put, and the folder is never made again.
+    std::fs::remove_dir(&folder).unwrap();
+    for failed in [
+        store.list().err(),
+        store.put(&small).err(),
+        store.get(&PackName::of(&small).unwrap()).err(),
+        store.delete(&PackName::of(&small).unwrap()).err(),
+        store.reach().err(),
+    ] {
+        let err = failed
+            .expect("a missing folder is not the Store")
+            .to_string();
+        assert!(err.contains("not in Proton Drive"), "{err}");
+    }
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_signed_out_proton_store_says_to_sign_in() {
+    let (account, cli) = proton_account(false);
+    let err = ProtonDrive::create(cli.clone(), PROTON_FOLDER, ID)
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::SignedOut), "{err}");
+    assert!(err.to_string().contains("proton-drive auth login"), "{err}");
+
+    std::fs::write(account.path().join("signed-in"), b"").unwrap();
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    std::fs::remove_file(account.path().join("signed-in")).unwrap();
+    assert!(matches!(store.list(), Err(Error::SignedOut)));
+}
+
+#[test]
+fn a_proton_store_needs_a_folder_inside_a_section_whose_parent_is_there() {
+    let (_account, cli) = proton_account(true);
+    for bad in [
+        "",
+        "/",
+        "/my-files",
+        "my-files/FriDrive",
+        "/my-files/",
+        "/my-files//x",
+        "/my-files/../x",
+    ] {
+        assert!(
+            ProtonDrive::create(cli.clone(), bad, ID).is_err(),
+            "{bad:?}"
+        );
+    }
+    let err = ProtonDrive::create(cli.clone(), "/my-files/missing/FriDrive", ID)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("missing"), "{err}");
+    assert!(ProtonDrive::create(cli, "/my-files/a/../b", ID).is_err());
+}
+
+#[test]
+fn a_missing_proton_cli_is_said_so() {
+    let store = ProtonDrive::open("/nonexistent/proton-drive".into(), PROTON_FOLDER, ID);
+    let err = store.list().unwrap_err().to_string();
+    assert!(err.contains("is it installed"), "{err}");
+}
+
+#[test]
+fn a_proton_upload_reported_in_a_way_not_understood_never_counts_as_put() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    std::fs::write(account.path().join("odd"), b"").unwrap();
+    let err = store.put(&small).unwrap_err().to_string();
+    assert!(err.contains("does not understand"), "{err}");
+}
+
+#[test]
+fn a_proton_file_with_no_finished_upload_is_never_taken_for_the_pack() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    // As a file whose upload has not finished: no active revision.
+    std::fs::write(account.path().join("draft"), b"").unwrap();
+    let name = PackName::of(&small).unwrap();
+    assert!(matches!(store.put(&small), Err(Error::Differs(n)) if n == name));
+    std::fs::remove_file(account.path().join("draft")).unwrap();
+    store.put(&small).unwrap();
+}
+
+#[test]
+fn a_proton_pack_without_a_finished_upload_is_listed_as_not_held() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    store.put(&small).unwrap();
+    std::fs::write(account.path().join("draft"), b"").unwrap();
+    assert!(store.list().unwrap().is_empty());
+    std::fs::remove_file(account.path().join("draft")).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
 }

@@ -77,7 +77,13 @@ async fn library(n: u8) -> Vec<Device> {
 async fn rule(device: &Device, min_copies: u32) {
     device
         .catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
 }
@@ -210,7 +216,13 @@ async fn a_device_removed_stops_writing() {
     assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
     let refused = b
         .catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            }],
+        )
         .await;
     assert!(refused.is_err());
     // It still takes in the others' changes.
@@ -245,7 +257,13 @@ async fn a_device_shown_a_change_of_its_own_it_lacks_stops_writing() {
     assert!(
         restored
             .catalog
-            .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+            .record(
+                Origin::User,
+                vec![Fact::RuleSet {
+                    min_copies: 4,
+                    offsite: false
+                }]
+            )
             .await
             .is_err()
     );

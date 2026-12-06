@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -109,6 +109,22 @@ pub fn resolve(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The Proton Drive CLI the Agent runs and `fri` signs in with:
+/// `FRIDRIVE_PROTON_CLI` when set, otherwise the first `proton-drive` on
+/// the `PATH` or in the folders installers put it in, which a service's
+/// `PATH` may lack.
+pub fn proton_cli() -> PathBuf {
+    if let Some(cli) = std::env::var_os("FRIDRIVE_PROTON_CLI") {
+        return cli.into();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/usr/local/bin".into(), "/opt/homebrew/bin".into()])
+        .map(|dir| dir.join("proton-drive"))
+        .find(|cli| cli.is_file())
+        .unwrap_or_else(|| "proton-drive".into())
+}
+
 /// The Agent's socket inside `home`.
 pub fn socket_path(home: &Path) -> PathBuf {
     home.join("agent.sock")
@@ -123,6 +139,7 @@ pub mod method {
     pub const VERSIONS: &str = "versions";
     pub const RESTORE: &str = "restore";
     pub const ADD_STORE: &str = "add_store";
+    pub const ADD_PROTON_STORE: &str = "add_proton_store";
     pub const SET_RULE: &str = "set_rule";
     pub const INVITE: &str = "invite";
     pub const JOIN: &str = "join";
@@ -377,12 +394,29 @@ pub struct AddStore {
     pub same_disk: bool,
 }
 
+/// Parameters of the `add_proton_store` call: a folder in the user's Proton
+/// Drive, such as `/my-files/FriDrive`, to keep encrypted packs in, reached
+/// through the Proton Drive CLI this Device signed in to. The Agent makes
+/// the folder when it is not there (its parent must be) and writes a
+/// marker file in it. Adding the same folder again changes nothing.
+/// Fails with `RpcError::SIGNED_OUT` while the CLI has no session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddProtonStore {
+    pub folder: String,
+}
+
+/// The Proton Drive folder `fri store add proton` uses when none is given.
+pub const PROTON_FOLDER: &str = "/my-files/FriDrive";
+
 /// Parameters of the `set_rule` call, and the Rule `status` reports: every
 /// Version should have at least `min_copies` Copies, counting only Copies
-/// held encrypted in a Store. One Rule covers every File for now.
+/// held encrypted in a Store, and one of them offsite, such as in Proton
+/// Drive, when `offsite` is set. One Rule covers every File for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub min_copies: u32,
+    #[serde(default)]
+    pub offsite: bool,
 }
 
 /// What a Store is, as `status` lists it.
@@ -393,6 +427,9 @@ pub enum StoreEntry {
     Vault,
     /// A folder on a disk a Device reaches.
     LocalDisk { path: PathBuf },
+    /// A folder in Proton Drive, which a Device reaches through the Proton
+    /// Drive CLI. Offsite.
+    Proton { folder: String },
 }
 
 /// A Store and how it is doing, as `status` lists it.
@@ -413,6 +450,18 @@ pub struct StoreStatus {
     /// and puts in what it missed once it is back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Failing>,
+    /// How many Copies wait to be put in it, as Jobs (ADR 0006); a Job
+    /// stopped midway, as by a restart, is taken up again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_to_put: u64,
+    /// Whether a Device is putting one of them now: it holds that Job's
+    /// lease.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub putting: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 /// Another Device of the Library and how syncing with it is going, as
@@ -657,6 +706,9 @@ impl RpcError {
     /// A recovery that did not go through: the Recovery phrase is wrong, or
     /// a folder given is not one of its Library's Stores. Nothing changed.
     pub const RECOVER_FAILED: i64 = -32007;
+    /// The Proton Drive CLI has no session; the user signs in with
+    /// `proton-drive auth login`, in the browser, and tries again.
+    pub const SIGNED_OUT: i64 = -32008;
 }
 
 #[derive(Debug)]
@@ -827,6 +879,18 @@ impl Client {
         };
         self.call::<Value>(
             method::ADD_STORE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn add_proton_store(&mut self, folder: &str) -> Result<(), ClientError> {
+        let params = AddProtonStore {
+            folder: folder.to_owned(),
+        };
+        self.call::<Value>(
+            method::ADD_PROTON_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

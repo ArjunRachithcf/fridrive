@@ -23,8 +23,8 @@ use crate::{DeviceId, Result};
 
 /// The tables ops change. Every write to them goes through `apply` with an
 /// op `during`, or the rewind log no longer reverses them.
-pub(crate) const TABLES: [&str; 9] = [
-    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies", "asked",
+pub(crate) const TABLES: [&str; 10] = [
+    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies", "asked", "jobs",
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -54,11 +54,21 @@ pub(crate) const SCHEMA: &str = "
 /// Sets up this connection's triggers, after the tables have their final
 /// columns. They write to the rewind log only while an op is `during`.
 pub(crate) fn watch(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO rewinding (one, ms, count, device, seq)
-         VALUES (1, NULL, NULL, NULL, NULL)",
+    // Written only when not already clear, so opening a Catalog beside
+    // another connection to it (a test, a tool reading it) writes nothing.
+    let clear: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rewinding WHERE ms IS NULL AND count IS NULL
+             AND device IS NULL AND seq IS NULL)",
         [],
+        |r| r.get(0),
     )?;
+    if !clear {
+        db.execute(
+            "INSERT OR REPLACE INTO rewinding (one, ms, count, device, seq)
+             VALUES (1, NULL, NULL, NULL, NULL)",
+            [],
+        )?;
+    }
     for table in TABLES {
         // A rowid alias (`versions.seq`) is restored as the rowid.
         let mut stmt = db.prepare(&format!(
@@ -211,8 +221,8 @@ fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
 pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     during(db, None)?;
     for table in [
-        "asked", "copies", "trash", "versions", "files", "stores", "rule", "removed", "devices",
-        "rewind",
+        "jobs", "asked", "copies", "trash", "versions", "files", "stores", "rule", "removed",
+        "devices", "rewind",
     ] {
         // In parts: SQLite keeps every row a statement changes in memory
         // until it ends (`temp_store`).

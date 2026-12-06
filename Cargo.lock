@@ -903,6 +903,8 @@ dependencies = [
  "blake3",
  "fridrive-vault",
  "rustix",
+ "serde_json",
+ "sha1_smol",
  "tempfile",
 ]
 

@@ -17,8 +17,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::log::{self, Body};
 use crate::{
-    Answer, DeviceId, DeviceKey, Error, Fact, FileId, LOCAL_DISK, LibraryId, Result, StoreId,
-    StoreKind, VAULT, VersionId, holder, holders, joined, place, shown, to_i64,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId,
+    PROTON, Result, StoreId, StoreKind, VAULT, VersionId, holder, holders, joined, place, shown,
+    to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -228,7 +229,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("no Vault Store {store}")));
             }
         }
-        Fact::RuleSet { min_copies } => {
+        Fact::RuleSet { min_copies, .. } => {
             if *min_copies == 0 {
                 return Err(Error("a Rule needs at least 1 Copy".into()));
             }
@@ -239,6 +240,32 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
             }
             if kind(db, *store)?.is_none() {
                 return Err(Error(format!("no Store {store}")));
+            }
+        }
+        Fact::JobWanted {
+            job,
+            kind: JobKind::Copy { version, store },
+        } => {
+            if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
+                return Err(Error(format!("no Version {version}")));
+            }
+            if kind(db, *store)?.is_none() {
+                return Err(Error(format!("no Store {store}")));
+            }
+            let same: Option<bool> = db
+                .query_row(
+                    "SELECT version = ?2 AND store = ?3 FROM jobs WHERE id = ?1",
+                    params![job.0.as_slice(), version.0.as_slice(), store.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if same == Some(false) {
+                return Err(Error(format!("Job {job} was already recorded differently")));
+            }
+        }
+        Fact::JobClaimed { job, .. } | Fact::JobEnded { job } => {
+            if !exists(db, "SELECT 1 FROM jobs WHERE id = ?1", &job.0)? {
+                return Err(Error(format!("no Job {job}")));
             }
         }
     }
@@ -519,11 +546,40 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             }
             changed
         }
-        Fact::RuleSet { min_copies } => db.execute(
-            "INSERT INTO rule (one, min_copies) VALUES (1, ?1)
-             ON CONFLICT (one) DO UPDATE SET min_copies = excluded.min_copies
-             WHERE min_copies != excluded.min_copies",
-            [min_copies],
+        Fact::RuleSet {
+            min_copies,
+            offsite,
+        } => db.execute(
+            "INSERT INTO rule (one, min_copies, offsite) VALUES (1, ?1, ?2)
+             ON CONFLICT (one) DO UPDATE
+             SET min_copies = excluded.min_copies, offsite = excluded.offsite
+             WHERE min_copies != excluded.min_copies OR offsite != excluded.offsite",
+            params![min_copies, offsite],
+        )?,
+        Fact::JobWanted {
+            job,
+            kind: JobKind::Copy { version, store },
+        } => {
+            if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)?
+                || kind(db, *store)?.is_none()
+            {
+                return Ok(false);
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO jobs (id, version, store, wanted_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    job.0.as_slice(),
+                    version.0.as_slice(),
+                    store.0.as_slice(),
+                    at
+                ],
+            )?
+        }
+        Fact::JobClaimed { job, until_ms } => claimed(db, *job, by, *until_ms)?,
+        Fact::JobEnded { job } => db.execute(
+            "UPDATE jobs SET ended = 1 WHERE id = ?1 AND ended = 0",
+            [job.0.as_slice()],
         )?,
         Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
             if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)?
@@ -640,6 +696,7 @@ pub(crate) fn log_existing(
         &|r| {
             let fact = Fact::RuleSet {
                 min_copies: r.get(0)?,
+                offsite: false,
             };
             Ok((Body::Fact(fact), r.get(1)?))
         },
@@ -809,7 +866,21 @@ fn columns(kind: &StoreKind) -> StoreColumns<'_> {
     match kind {
         StoreKind::Vault { device, vault } => (VAULT, &device.0, None, Some(vault)),
         StoreKind::LocalDisk { device, path } => (LOCAL_DISK, &device.0, Some(bytes(path)), None),
+        StoreKind::Proton { device, folder } => (PROTON, &device.0, Some(folder.as_bytes()), None),
     }
+}
+
+/// Records that `by` holds `job` until `until_ms`, unless it ended.
+fn claimed(db: &Connection, job: JobId, by: DeviceId, until_ms: u64) -> Result<usize> {
+    Ok(db.execute(
+        "UPDATE jobs SET holder = ?2, until_ms = ?3
+         WHERE id = ?1 AND ended = 0 AND (holder IS NOT ?2 OR until_ms IS NOT ?3)",
+        params![
+            job.0.as_slice(),
+            by.0.as_slice(),
+            to_i64(until_ms, "lease time")?
+        ],
+    )?)
 }
 
 fn kind(db: &Connection, store: StoreId) -> Result<Option<String>> {

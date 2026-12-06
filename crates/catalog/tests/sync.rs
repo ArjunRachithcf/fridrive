@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason, Removed, ReviewQueue,
-    StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+    JobId, JobKind, Jobs, LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason,
+    Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -88,7 +88,8 @@ const DISKS: [&str; 2] = ["/mnt/x", "/mnt/y"];
 /// Everything a Catalog answers about the records written in a run.
 fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
     let mut out = format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        catalog.read(Jobs).unwrap(),
         catalog.read(ReviewQueue).unwrap(),
         catalog.read(Removed).unwrap(),
         catalog.read(Summary).unwrap(),
@@ -130,6 +131,7 @@ struct Ids {
     files: Vec<FileId>,
     versions: Vec<VersionId>,
     stores: Vec<StoreId>,
+    jobs: Vec<JobId>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,7 +151,12 @@ enum Write {
     MoveDisk(usize, usize),
     CopyAdded(usize, usize),
     CopyLost(usize, usize),
-    Rule(u32),
+    Rule(u32, bool),
+    AddProton(usize),
+    WantJob(usize, usize),
+    /// Claims the `n`th Job until the given time.
+    ClaimJob(usize, u64),
+    EndJob(usize),
     Remove(usize),
 }
 
@@ -190,7 +197,11 @@ fn any_write() -> impl Strategy<Value = Write> {
         (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::MoveDisk(s, p)),
         (i(), i()).prop_map(|(v, s)| Write::CopyAdded(v, s)),
         (i(), i()).prop_map(|(v, s)| Write::CopyLost(v, s)),
-        (1..4u32).prop_map(Write::Rule),
+        (1..4u32, any::<bool>()).prop_map(|(n, offsite)| Write::Rule(n, offsite)),
+        (0..DISKS.len()).prop_map(Write::AddProton),
+        (i(), i()).prop_map(|(v, s)| Write::WantJob(v, s)),
+        (i(), 0..6_000u64).prop_map(|(j, until)| Write::ClaimJob(j, until)),
+        i().prop_map(Write::EndJob),
     ]
 }
 
@@ -293,7 +304,39 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
             version: pick(&ids.versions, *v)?,
             store: pick(&ids.stores, *s)?,
         },
-        Write::Rule(n) => Fact::RuleSet { min_copies: *n },
+        Write::Rule(n, offsite) => Fact::RuleSet {
+            min_copies: *n,
+            offsite: *offsite,
+        },
+        Write::AddProton(p) => {
+            let store = StoreId::new();
+            ids.stores.push(store);
+            Fact::StoreAdded {
+                store,
+                kind: StoreKind::Proton {
+                    device: me,
+                    folder: format!("/my-files{}", DISKS[*p]),
+                },
+            }
+        }
+        Write::WantJob(v, s) => {
+            let job = JobId::new();
+            ids.jobs.push(job);
+            Fact::JobWanted {
+                job,
+                kind: JobKind::Copy {
+                    version: pick(&ids.versions, *v)?,
+                    store: pick(&ids.stores, *s)?,
+                },
+            }
+        }
+        Write::ClaimJob(j, until_ms) => Fact::JobClaimed {
+            job: pick(&ids.jobs, *j)?,
+            until_ms: *until_ms,
+        },
+        Write::EndJob(j) => Fact::JobEnded {
+            job: pick(&ids.jobs, *j)?,
+        },
         Write::Remove(d) => Fact::DeviceRemoved {
             device: pick(&ids.devices, *d)?,
         },
@@ -401,11 +444,23 @@ async fn the_newest_change_wins() {
     a.clock.0.store(5_000, Ordering::SeqCst);
     b.clock.0.store(9_000, Ordering::SeqCst);
     b.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 3,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     a.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     send(a, b).await;
@@ -515,13 +570,25 @@ async fn a_change_made_after_another_wins_even_by_a_slower_clock() {
     let (a, b) = (&devices[0], &devices[1]);
     a.clock.0.store(9_000, Ordering::SeqCst);
     a.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 3,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     send(a, b).await;
     // B's clock is behind A's, but B saw A's change before making its own.
     b.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 1 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 1,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     send(b, a).await;
@@ -537,7 +604,13 @@ async fn changes_from_a_device_not_approved_are_refused() {
     let stranger = device(9);
     stranger
         .catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 4,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     let report = send(&stranger, a).await;
@@ -566,7 +639,13 @@ async fn a_device_approved_by_an_approved_device_is_approved() {
         .unwrap();
     send(b, &c).await;
     c.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     // A has not approved C itself, but C's changes come with B's approval.
@@ -579,7 +658,13 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
     let devices = library(2).await;
     let (a, b) = (&devices[0], &devices[1]);
     b.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 4,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     let mut bytes = b
@@ -792,7 +877,12 @@ async fn a_device_reusing_its_change_numbers_is_refused() {
             .await
             .unwrap();
     }
-    let rule = |min_copies| vec![Fact::RuleSet { min_copies }];
+    let rule = |min_copies| {
+        vec![Fact::RuleSet {
+            min_copies,
+            offsite: false,
+        }]
+    };
     first.catalog.record(Origin::User, rule(2)).await.unwrap();
     again.catalog.record(Origin::User, rule(3)).await.unwrap();
     let approve_b = Fact::DeviceApproved {
@@ -816,7 +906,13 @@ async fn a_change_stamped_far_ahead_waits_for_the_clock() {
     let year = 365 * 24 * 60 * 60 * 1000;
     b.clock.0.store(year, Ordering::SeqCst);
     b.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 4,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     let report = send(b, a).await;
@@ -843,7 +939,13 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
             a.catalog.record(Origin::User, vec![approve]).await.unwrap();
         }
         a.catalog
-            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .record(
+                Origin::User,
+                vec![Fact::RuleSet {
+                    min_copies,
+                    offsite: false,
+                }],
+            )
             .await
             .unwrap();
         send(a, to).await;
@@ -851,12 +953,24 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
     // B holds more of A's changes than C does.
     first
         .catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 5 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 5,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     send(&first, b).await;
     c.catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 3 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 3,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     // B's and C's Frontiers match, yet each learns A's changes differ, and
@@ -971,7 +1085,13 @@ async fn changes_made_in_another_library_are_dropped() {
     )
     .unwrap();
     elsewhere
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 4 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 4,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap();
     let batch = elsewhere.ops_after(&a.catalog.frontier().unwrap()).unwrap();
@@ -1015,9 +1135,15 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
         old.record(Origin::User, vec![Fact::DeviceApproved { device: me }])
             .await
             .unwrap();
-        old.record(Origin::User, vec![Fact::RuleSet { min_copies: 2 }])
-            .await
-            .unwrap();
+        old.record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 2,
+                offsite: false,
+            }],
+        )
+        .await
+        .unwrap();
     }
     // As a Catalog made before it kept its Library.
     let db = rusqlite::Connection::open(&path).unwrap();

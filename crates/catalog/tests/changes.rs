@@ -25,7 +25,13 @@ async fn writes_wake_a_listener_once_however_many_were_made() {
 
     for min_copies in 1..=3 {
         catalog
-            .record(Origin::User, vec![Fact::RuleSet { min_copies }])
+            .record(
+                Origin::User,
+                vec![Fact::RuleSet {
+                    min_copies,
+                    offsite: false,
+                }],
+            )
             .await
             .unwrap();
     }
@@ -38,7 +44,13 @@ async fn a_refused_write_wakes_no_one() {
     let catalog = catalog();
     let mut changes = catalog.changes();
     catalog
-        .record(Origin::User, vec![Fact::RuleSet { min_copies: 0 }])
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 0,
+                offsite: false,
+            }],
+        )
         .await
         .unwrap_err();
     assert!(!wakes(&mut changes).await);
