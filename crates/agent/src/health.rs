@@ -8,8 +8,11 @@
 //! Copy's put clears only the failure it found itself), a Device's
 //! by the next sync this Device asks for and gets.
 //!
+//! A Store failing for over `ALERT_AFTER` (a day) is an Alert: `fri status`
+//! shows it apart, as Copies that should go there have not for that long.
+//!
 //! The file is written, off the async threads, when a failure starts,
-//! changes or ends; a sync going through alone writes it at most once every
+//! changes or ends, or its next try is set; a sync going through alone writes it at most once every
 //! `SYNCS_KEPT_EVERY`, so a busy Library does not write it at every sync.
 //! A stop loses at most that much of when the last syncs were.
 
@@ -25,6 +28,9 @@ use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
 const SYNCS_KEPT_EVERY: Duration = Duration::from_secs(60);
+/// How long a Store fails before it is an Alert.
+/// `FRIDRIVE_ALERT_MS` overrides it.
+const ALERT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Health(Arc<Inner>);
 
@@ -35,6 +41,7 @@ struct Inner {
     writing: Mutex<()>,
     /// When the file was last written.
     written: Mutex<Option<Instant>>,
+    alert_after: Duration,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +66,9 @@ struct Link {
 struct Outage {
     since_ms: u64,
     why: String,
+    /// When it is tried next, if that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_ms: Option<u64>,
 }
 
 impl From<Outage> for Failing {
@@ -66,6 +76,7 @@ impl From<Outage> for Failing {
         Failing {
             since_ms: o.since_ms,
             why: o.why,
+            retry_ms: o.retry_ms,
         }
     }
 }
@@ -82,6 +93,7 @@ impl Health {
             kept: Mutex::new(kept),
             writing: Mutex::new(()),
             written: Mutex::new(None),
+            alert_after: crate::mover::ms_from_env("FRIDRIVE_ALERT_MS", ALERT_AFTER),
         }))
     }
 
@@ -94,13 +106,22 @@ impl Health {
         (link.last_sync_ms, link.failing.map(Failing::from))
     }
 
-    /// Since when this Device cannot use `store`, if it cannot.
+    /// Since when this Device cannot use `store`, if it cannot, and when it
+    /// is tried next, if that is still to come.
     pub fn store(&self, store: StoreId) -> Option<Failing> {
-        self.lock()
-            .stores
-            .get(&store.to_string())
+        let mut failing = (self.lock().stores.get(&store.to_string()))
             .cloned()
-            .map(Failing::from)
+            .map(Failing::from)?;
+        failing.retry_ms = failing.retry_ms.filter(|&ms| ms > now_ms());
+        Some(failing)
+    }
+
+    /// Since when this Device cannot use `store`, when that is over
+    /// `ALERT_AFTER` ago: an Alert.
+    pub fn alert(&self, store: StoreId) -> Option<Failing> {
+        let after = self.0.alert_after.as_millis() as u64;
+        self.store(store)
+            .filter(|f| now_ms().saturating_sub(f.since_ms) >= after)
     }
 
     /// A sync with `device` went through. Only one this Device asked for
@@ -145,6 +166,16 @@ impl Health {
             let news = failed(&mut outage, why);
             kept.stores.insert(store.to_string(), outage.expect("set"));
             news
+        })
+    }
+
+    /// `store`, which is failing, is tried next at `retry_ms`, or at a time
+    /// not known (`None`), as a disk is when it is usable again.
+    pub fn store_retries(&self, store: StoreId, retry_ms: Option<u64>) {
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string()) {
+                o.retry_ms = retry_ms;
+            }
         })
     }
 
@@ -223,6 +254,7 @@ fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
             *outage = Some(Outage {
                 since_ms: now_ms(),
                 why: why.to_owned(),
+                retry_ms: None,
             });
             true
         }

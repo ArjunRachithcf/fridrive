@@ -181,3 +181,74 @@ fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
         "{status}"
     );
 }
+
+#[test]
+fn fri_status_shows_when_a_failing_proton_store_is_tried_next_and_raises_an_alert() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched) = (root.join("home"), root.join("watched"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let (account, cli) = proton_account(&root);
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let _agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", &home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PROTON_CLI", &cli)
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .env("FRIDRIVE_RETRY_MS", "200")
+            .env("FRIDRIVE_ALERT_MS", "1000")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(&home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fri(&home, &["init"]).status.success());
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+    std::fs::write(account.join("offline"), b"").unwrap();
+    assert!(
+        fri(&home, &["rules", "--copies", "2", "--offsite"])
+            .status
+            .success()
+    );
+    assert!(
+        fri(&home, &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    // Failing, with when it is tried next; failing a while, an Alert.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(fri(&home, &["status"]).stdout);
+        let line = (status.lines())
+            .find(|l| l.starts_with("  /my-files/FriDrive (Proton Drive, offsite)"));
+        let alert = status.lines().find(|l| l.starts_with("Alert:"));
+        if let (Some(line), Some(alert)) = (line, alert)
+            && line.contains("; trying again 20")
+        {
+            assert!(line.contains("; cannot be used since 20"), "{line}");
+            let what =
+                "Alert:    Copies cannot be put in /my-files/FriDrive (Proton Drive) since 20";
+            assert!(alert.starts_with(what), "{alert}");
+            assert!(alert.contains("offline"), "{alert}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no retry time or Alert shown: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

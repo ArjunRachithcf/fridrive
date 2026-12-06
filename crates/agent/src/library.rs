@@ -40,6 +40,7 @@ use tokio::sync::watch;
 
 use fridrive_vault::Vault;
 
+use crate::backoff::Retries;
 use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
@@ -141,6 +142,7 @@ impl Library {
         .await?;
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
+        let retries = Arc::new(Retries::new(mover::retry()));
         mover::start(
             home,
             catalog.clone(),
@@ -149,6 +151,7 @@ impl Library {
             id.clone(),
             library_key,
             health.clone(),
+            retries.clone(),
             woke.subscribe(),
             stop.subscribe(),
         );
@@ -159,6 +162,7 @@ impl Library {
             id.clone(),
             library_key,
             health.clone(),
+            retries,
             stop.subscribe(),
         );
         Ok(Some(Library {

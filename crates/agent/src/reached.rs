@@ -5,6 +5,11 @@ use fridrive_catalog::{DeviceId, StoreId, StoreKind, StoreRecord};
 use fridrive_protocol::proton_cli;
 use fridrive_store::{Listed, LocalDisk, Pack, PackName, ProtonDrive, Result, Store};
 
+/// How many packs one upload to Proton Drive carries at most. The CLI sends
+/// an upload's files side by side, so this is how many go at once: a few,
+/// as Proton's fair use asks, and up to 64 MB a run.
+const PROTON_UPLOADS: usize = 4;
+
 pub(crate) enum Reached {
     Disk(LocalDisk),
     Proton(ProtonDrive),
@@ -45,6 +50,15 @@ impl Reached {
         }
     }
 
+    /// How many packs `put_all` is given at most: what Proton Drive sends
+    /// side by side; one for a disk, which gains nothing from more.
+    pub(crate) fn batch(&self) -> usize {
+        match self {
+            Reached::Disk(_) => 1,
+            Reached::Proton(_) => PROTON_UPLOADS,
+        }
+    }
+
     /// Whether a Store that is there takes writes, for a disk
     /// (`LocalDisk::writable`); `None` for Proton.
     pub(crate) fn writable(&self) -> Option<Result<()>> {
@@ -60,6 +74,13 @@ impl Store for Reached {
         match self {
             Reached::Disk(disk) => disk.put(pack),
             Reached::Proton(proton) => proton.put(pack),
+        }
+    }
+
+    fn put_all(&self, packs: &[Pack]) -> Vec<Result<()>> {
+        match self {
+            Reached::Disk(disk) => disk.put_all(packs),
+            Reached::Proton(proton) => proton.put_all(packs),
         }
     }
 

@@ -694,3 +694,47 @@ async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes(
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_catalogs_copy_goes_to_a_disk_soon_after_it_is_back_from_a_long_outage() {
+    let d = dirs();
+    // The disk is asked whether it is usable every 100 ms; a Store that
+    // failed is first left out 200 ms, then up to 12 s.
+    let env = [
+        ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", "100"),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    wait_until("the Catalog has a Copy on the disk", async || {
+        !catalog_copies_in(&d.disk).is_empty()
+    })
+    .await;
+
+    // Unplugged long enough for the waits to grow to seconds, with a
+    // change the disk's Catalog Copy lacks.
+    let away = d.disk.with_file_name("away");
+    std::fs::rename(&d.disk, &away).unwrap();
+    std::fs::create_dir(&d.disk).unwrap();
+    std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let held = catalog_copies_in(&away);
+
+    // Plugged back in: the Mover finds it usable at once, and the Catalog's
+    // Copy follows within moments, not after the wait that grew.
+    std::fs::remove_dir(&d.disk).unwrap();
+    std::fs::rename(&away, &d.disk).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while catalog_copies_in(&d.disk) == held {
+        assert!(
+            Instant::now() < deadline,
+            "the Catalog's Copy waited after the disk was back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

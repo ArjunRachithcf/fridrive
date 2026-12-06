@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fridrive_protocol::{
-    Add, AddProtonStore, AddStore, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
+    Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
     JoinCode, Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore,
     Review, RpcError, Rule, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod backoff;
 mod catalog_copies;
 mod disk;
 mod folders;
@@ -91,6 +92,7 @@ impl Agent {
                 health: Health::NoLibrary,
                 syncs: Vec::new(),
                 stores: Vec::new(),
+                alerts: Vec::new(),
                 rule: None,
                 files_short: 0,
                 short: Vec::new(),
@@ -120,7 +122,26 @@ impl Agent {
             ));
         }
         let stopped = library.stopped().map_err(internal)?;
+        // Only this Device knows how its own Stores do.
+        let mut alerts: Vec<Alert> = (stores.iter())
+            .filter(|s| s.kind.device() == library.device)
+            .filter_map(|s| {
+                let failing = library.health.alert(s.store)?;
+                let store = match &s.kind {
+                    StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
+                    StoreKind::LocalDisk { path, .. } => format!("{} (local disk)", path.display()),
+                    StoreKind::Proton { folder, .. } => format!("{folder} (Proton Drive)"),
+                };
+                Some(Alert {
+                    what: format!("Copies cannot be put in {store}"),
+                    since_ms: failing.since_ms,
+                    why: failing.why,
+                })
+            })
+            .collect();
+        alerts.sort_by_key(|a| a.since_ms);
         Ok(to_value(Status {
+            alerts,
             questions,
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
