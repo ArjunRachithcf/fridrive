@@ -24,12 +24,27 @@ impl Drop for RunningAgent {
 
 impl RunningAgent {
     async fn client(&self) -> Client {
-        Client::connect(&self.socket).await.unwrap()
+        let connect = Client::connect(&self.socket);
+        (tokio::time::timeout(ANSWER, connect).await)
+            .expect("the Agent did not take the connection in time")
+            .unwrap()
     }
 
     async fn status(&self) -> Status {
-        self.client().await.status().await.unwrap()
+        let mut client = self.client().await;
+        (tokio::time::timeout(ANSWER, client.status()).await)
+            .expect("the Agent did not answer `status` in time")
+            .unwrap()
     }
+}
+
+/// How long an Agent may take to answer, so a test that would hang fails
+/// and says where.
+const ANSWER: Duration = Duration::from_secs(30);
+
+/// What the Agent answers to `asked`, within `ANSWER`.
+async fn answer<T>(asked: impl std::future::Future<Output = T>) -> T {
+    (tokio::time::timeout(ANSWER, asked).await).expect("the Agent did not answer in time")
 }
 
 /// One Device's folders, in a place both Devices share: the fake Proton
@@ -116,20 +131,20 @@ impl Shared {
     async fn two_devices(&self) -> (RunningAgent, RunningAgent) {
         let a_agent = self.start(&self.a.home).await;
         let mut a_client = a_agent.client().await;
-        a_client.init().await.unwrap();
-        a_client.confirm_phrase().await.unwrap();
-        a_client.add_proton_store(FOLDER).await.unwrap();
+        answer(a_client.init()).await.unwrap();
+        answer(a_client.confirm_phrase()).await.unwrap();
+        answer(a_client.add_proton_store(FOLDER)).await.unwrap();
         let rule = Rule {
             min_copies: 2,
             offsite: true,
         };
-        a_client.set_rule(rule).await.unwrap();
+        answer(a_client.set_rule(rule)).await.unwrap();
         let b_agent = self.start(&self.b.home).await;
         let mut b_client = b_agent.client().await;
-        let ticket = a_client.invite().await.unwrap().ticket;
-        let code = b_client.join(&ticket).await.unwrap().code;
-        a_client.approve(&code, None).await.unwrap();
-        b_client.join_finish().await.unwrap();
+        let ticket = answer(a_client.invite()).await.unwrap().ticket;
+        let code = answer(b_client.join(&ticket)).await.unwrap().code;
+        answer(a_client.approve(&code, None)).await.unwrap();
+        answer(b_client.join_finish()).await.unwrap();
         (a_agent, b_agent)
     }
 
@@ -144,7 +159,13 @@ impl Shared {
             .map(|e| e.unwrap().path())
             .map(|p| (p.file_name().unwrap().to_str().unwrap().to_owned(), p))
             .filter(|(name, _)| name.starts_with("mail-"))
-            .map(|(name, p)| (name, std::fs::read(p).unwrap()))
+            // A letter moved to the trash between listing and reading is
+            // read in the next listing.
+            .filter_map(|(name, p)| match std::fs::read(&p) {
+                Ok(bytes) => Some((name, bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("cannot read {}: {e}", p.display()),
+            })
             .collect();
         letters.sort();
         letters
@@ -251,12 +272,16 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Waits until `done`, for a minute at most, even when `done` itself
+/// hangs.
 async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done().await {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let waiting = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    (tokio::time::timeout(Duration::from_secs(60), waiting).await)
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
 /// The one other Device, as `status` lists it.
@@ -266,7 +291,7 @@ fn other(status: &Status) -> SyncStatus {
 }
 
 async fn files_on(agent: &RunningAgent) -> Vec<PathBuf> {
-    let files = agent.client().await.files().await.unwrap().files;
+    let files = answer(agent.client().await.files()).await.unwrap().files;
     files.into_iter().map(|f| f.path).collect()
 }
 
@@ -295,14 +320,18 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
     let from_a = s.a.watched.join("through-proton.txt");
     let contents = b"Dear B, this came through Proton.".repeat(100);
     std::fs::write(&from_a, &contents).unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     wait_until("B lists A's File", async || {
         files_on(&b_agent).await.contains(&from_a)
     })
     .await;
     let from_b = s.b.watched.join("answer.txt");
     std::fs::write(&from_b, b"Dear A, so did this.").unwrap();
-    b_agent.client().await.add(&s.b.watched).await.unwrap();
+    answer(b_agent.client().await.add(&s.b.watched))
+        .await
+        .unwrap();
     wait_until("A lists B's File", async || {
         files_on(&a_agent).await.contains(&from_b)
     })
@@ -363,7 +392,9 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
     let written = s.letters().len();
     let direct = s.a.watched.join("direct.txt");
     std::fs::write(&direct, b"over the Link").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     wait_until("B lists the File sent directly", async || {
         files_on(&b_agent).await.contains(&direct)
     })
@@ -385,7 +416,9 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
     b_agent.sleep();
     let first = s.a.watched.join("first.txt");
     std::fs::write(&first, b"written while B was off").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     let lost = settled(&s, &a_agent).await;
     assert!((1..=4).contains(&lost.len()), "{lost:?}");
 
@@ -397,7 +430,9 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
     }
     let second = s.a.watched.join("second.txt");
     std::fs::write(&second, b"and this one later").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     let next = settled(&s, &a_agent).await;
     assert!((1..=4).contains(&next.len()), "{next:?}");
     b_agent.wake();
@@ -407,10 +442,7 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
     })
     .await;
     // Once level, the letters stop: a handful, not one per round.
-    rounds().await;
-    let trashed = s.trashed();
-    rounds().await;
-    assert_eq!(s.trashed(), trashed);
+    let trashed = quiet(&s).await;
     assert!(trashed <= next.len() + 8, "{trashed} letters");
     assert_eq!(s.in_store(), Vec::<String>::new());
 
@@ -426,9 +458,7 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
         s.in_store().is_empty()
     })
     .await;
-    rounds().await;
-    assert_eq!(s.in_store(), Vec::<String>::new());
-    assert_eq!(s.trashed(), trashed + 2);
+    assert_eq!(quiet(&s).await, trashed + 2);
     assert_eq!(s.downloads_of(&junk), 1);
     let on_b = files_on(&b_agent).await;
     assert!(on_b.contains(&first) && on_b.contains(&second), "{on_b:?}");
@@ -441,7 +471,9 @@ async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up
     s.cut(&a_agent, &b_agent).await;
     let first = s.a.watched.join("first.txt");
     std::fs::write(&first, b"before A restarted").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     wait_until("B lists A's first File", async || {
         files_on(&b_agent).await.contains(&first)
     })
@@ -453,10 +485,14 @@ async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up
     let a_agent = s.start(&s.a.home).await;
     let second = s.a.watched.join("second.txt");
     std::fs::write(&second, b"after A restarted").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     let from_b = s.b.watched.join("from-b.txt");
     std::fs::write(&from_b, b"from B meanwhile").unwrap();
-    b_agent.client().await.add(&s.b.watched).await.unwrap();
+    answer(b_agent.client().await.add(&s.b.watched))
+        .await
+        .unwrap();
     wait_until("B lists A's second File", async || {
         files_on(&b_agent).await.contains(&second)
     })
@@ -488,7 +524,7 @@ async fn a_device_reached_one_way_only_is_not_written_to() {
             && other(&b_agent.status().await).last_sync_ms.is_some()
     })
     .await;
-    rounds().await;
+    quiet(&s).await;
     let before = s.letters().len();
     // B cannot reach A, but A reaches B: A's syncs keep both level.
     std::fs::write(&s.no_links_from_b, b"").unwrap();
@@ -501,7 +537,9 @@ async fn a_device_reached_one_way_only_is_not_written_to() {
         (&b_agent, &s.b, "from-b.txt"),
     ] {
         std::fs::write(dirs.watched.join(name), name).unwrap();
-        agent.client().await.add(&dirs.watched).await.unwrap();
+        answer(agent.client().await.add(&dirs.watched))
+            .await
+            .unwrap();
     }
     wait_until("each lists the other's File", async || {
         files_on(&b_agent)
@@ -539,7 +577,9 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     .await;
     let saved = s.a.watched.join("while-off.txt");
     std::fs::write(&saved, b"written while B was off").unwrap();
-    a_agent.client().await.add(&s.a.watched).await.unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
     let waiting = settled(&s, &a_agent).await;
     assert!(!waiting.is_empty());
 
@@ -566,6 +606,7 @@ async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {
     })
     .await;
     wait_until("A wrote a letter", async || !s.in_store().is_empty()).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut now = s.in_store();
     loop {
         rounds().await;
@@ -573,7 +614,31 @@ async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {
         if later == now {
             return now;
         }
+        assert!(
+            Instant::now() < deadline,
+            "A's letters keep changing: {later:?}"
+        );
         now = later;
+    }
+}
+
+/// Waits until no letter is in the Store or goes to the trash for a while,
+/// as on a slow machine the last answers may take a few rounds; returns
+/// how many are in the trash.
+async fn quiet(s: &Shared) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut trashed = s.trashed();
+    loop {
+        rounds().await;
+        let now = s.trashed();
+        if now == trashed && s.in_store().is_empty() {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "letters go on: {now} in the trash"
+        );
+        trashed = now;
     }
 }
 
@@ -592,7 +657,7 @@ fn in_sync_since(seen: &SyncStatus, ms: u64) -> bool {
 async fn wait_for_copy(agent: &RunningAgent, path: &Path, to: &Path) -> fridrive_protocol::Got {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        match agent.client().await.get(path, to).await {
+        match answer(agent.client().await.get(path, to)).await {
             Ok(got) => return got,
             Err(e) => assert!(Instant::now() < deadline, "B cannot get it: {e:?}"),
         }
