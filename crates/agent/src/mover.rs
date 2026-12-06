@@ -67,10 +67,16 @@
 //! Versions already checked.
 //!
 //! Proton Drive is checked every `PROTON_CHECK` (a day) instead, the first
-//! time a day after the Agent starts, so a Proton Store costs few CLI runs
-//! and downloads (fair use) and an Agent started often reads nothing from
-//! it for that; it loses packs only when someone removes them, unlike a
-//! disk that can be cut off midway.
+//! time a day after this Device first reached it, so a Proton Store costs
+//! few CLI runs and downloads (fair use); it loses packs only when someone
+//! removes them, unlike a disk that can be cut off midway. When it was last
+//! checked is kept in `checked-stores.json` in wall-clock time, so a
+//! restart does not put the next check off, nor does sleep, which an
+//! `Instant` does not count.
+//!
+//! A worker remembers the packs it put, so a pack several Versions share
+//! is put once. Before a Copy counts on packs an earlier Job put, the Store
+//! is listed, and any gone from it since are put again.
 //!
 //! A Version another Vault put in the Store, as one a Library recovered
 //! on this Device holds there, counts as held when the packs that Vault's
@@ -123,7 +129,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, JobId, JobKind, Jobs, Lease, LibraryRule, Origin, Placement,
+    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, Lease, LibraryRule, Origin, Placement,
     Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
@@ -152,13 +158,18 @@ const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 /// within a minute.
 /// `FRIDRIVE_REACH_MS` overrides it.
 const REACH: Duration = Duration::from_secs(30);
-/// How long a worker holds a Job before another Device may claim it; it is
-/// renewed between packs once half of it has passed. Longer than one
-/// pack's upload may take (`ProtonDrive`'s 30 minutes), so it holds
-/// through any one put.
+/// How long a worker holds a Job before another Device may claim it.
 const LEASE: Duration = Duration::from_secs(40 * 60);
+/// A lease with less than this left is renewed before the next pack is
+/// put: longer than one pack's upload may take (`ProtonDrive`'s 30
+/// minutes), so the lease holds through any one put.
+const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
+/// Where when each Proton Store was last checked is kept, in the home, in
+/// milliseconds since the Unix epoch: wall-clock time, which runs on while
+/// the Device sleeps and across restarts, unlike an `Instant`.
+const CHECKED: &str = "checked-stores.json";
 
 /// A duration in milliseconds from the environment variable `var`, or
 /// `default`.
@@ -202,6 +213,8 @@ pub fn start(
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
+        checks: Mutex::new(read_checks(&home.join(CHECKED))),
+        checks_path: home.join(CHECKED),
         replan: Notify::new(),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
@@ -354,6 +367,10 @@ struct Shared {
     /// The name of the pack each Store's checks read last, by Store.
     turns: Mutex<HashMap<String, String>>,
     turns_path: PathBuf,
+    /// When each Proton Store was last checked, by Store, in milliseconds
+    /// since the Unix epoch.
+    checks: Mutex<HashMap<String, u64>>,
+    checks_path: PathBuf,
     /// Wakes the planning side when a worker found its Store failing, or
     /// refusing a Version.
     replan: Notify,
@@ -499,6 +516,15 @@ impl Shared {
                 continue;
             }
             let proton = matches!(store, Reached::Proton(_));
+            if proton {
+                // A Store new here is due a check's time from now.
+                let mut checks = lock(&self.checks);
+                let key = record.store.to_string();
+                if let std::collections::hash_map::Entry::Vacant(new) = checks.entry(key) {
+                    new.insert(now_ms());
+                    write_json(&self.checks_path, &*checks);
+                }
+            }
             let (wake, woken) = watch::channel(());
             let worker = Worker {
                 shared: self.clone(),
@@ -510,9 +536,7 @@ impl Shared {
                     true => self.proton_check_every,
                     false => self.check_every,
                 },
-                // A disk is checked as its worker starts; Proton a check's
-                // time later, so an Agent started often reads little.
-                checked: proton.then(Instant::now),
+                checked: None,
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 lens: HashMap::new(),
@@ -528,15 +552,22 @@ impl Shared {
         let ids: HashSet<String> = stores.iter().map(|s| s.store.to_string()).collect();
         let mut turns = lock(&self.turns);
         turns.retain(|id, _| ids.contains(id));
-        let Ok(json) = serde_json::to_vec(&*turns) else {
-            return;
-        };
-        let partial = self.turns_path.with_extension("partial");
-        let written = std::fs::write(&partial, json)
-            .and_then(|()| std::fs::rename(&partial, &self.turns_path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&partial);
-        }
+        write_json(&self.turns_path, &*turns);
+    }
+
+    /// Records that the Proton Store `store` was checked now.
+    fn proton_checked(&self, store: StoreId) {
+        let mut checks = lock(&self.checks);
+        checks.insert(store.to_string(), now_ms());
+        write_json(&self.checks_path, &*checks);
+    }
+
+    /// How long until the Proton Store `store` is due to be checked again,
+    /// `every` after its last check, whatever ran or slept between.
+    fn proton_due(&self, store: StoreId, every: Duration) -> Duration {
+        let last = lock(&self.checks).get(&store.to_string()).copied();
+        let since = Duration::from_millis(now_ms().saturating_sub(last.unwrap_or(0)));
+        every.saturating_sub(since)
     }
 }
 
@@ -568,14 +599,21 @@ impl Mover {
             self.reach();
         }
         let (unreachable, refused) = self.shared.left_out();
-        let again = match snapshot(
-            &self.shared.catalog,
-            self.shared.device,
-            unreachable,
-            refused,
-        ) {
-            Ok(snapshot) => {
-                let again = self.want(&snapshot, &plan(&snapshot));
+        // The Jobs are read before the snapshot: a Job a worker finished
+        // between the two reads then shows as a Copy, never as a move that
+        // has no Job.
+        let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
+            let snapshot = snapshot(
+                &self.shared.catalog,
+                self.shared.device,
+                unreachable,
+                refused,
+            )?;
+            Ok((jobs, snapshot))
+        });
+        let again = match read {
+            Ok((jobs, snapshot)) => {
+                let again = self.want(&snapshot, &jobs, &plan(&snapshot));
                 self.shared.wake_workers(&snapshot.stores);
                 again
             }
@@ -595,13 +633,11 @@ impl Mover {
     /// Version needs any more, and each of a Store whose Device was
     /// removed. Returns when to look again, if before the next change:
     /// when the pack a move waits for closes.
-    fn want(&mut self, snapshot: &Snapshot, moves: &[Move]) -> Option<Duration> {
+    fn want(&mut self, snapshot: &Snapshot, jobs: &[Job], moves: &[Move]) -> Option<Duration> {
         let mut again: Option<Duration> = None;
         let mut failed = Vec::new();
-        let read = (self.shared.catalog.read(Jobs))
-            .and_then(|jobs| Ok((jobs, self.shared.catalog.read(Removed)?)));
-        let (jobs, removed) = match read {
-            Ok(read) => read,
+        let removed = match self.shared.catalog.read(Removed) {
+            Ok(removed) => removed,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read the Jobs: {e}");
                 return Some(self.shared.retry);
@@ -617,7 +653,7 @@ impl Mover {
             .collect();
         let mut facts = Vec::new();
         let mut open: HashMap<(VersionId, StoreId), JobId> = HashMap::new();
-        for job in &jobs {
+        for job in jobs {
             let JobKind::Copy { version, store } = job.kind;
             if gone.contains(&store) {
                 facts.push(Fact::JobEnded { job: job.job });
@@ -919,7 +955,10 @@ impl Worker {
     /// How long until the Store is due to be checked; zero when it is. A
     /// disk is due at once when it is usable again, or the Device woke.
     fn check_due(&mut self, store: &Reached) -> Duration {
-        if matches!(store, Reached::Disk(_)) {
+        if matches!(store, Reached::Proton(_)) {
+            return self.shared.proton_due(self.store, self.check_every);
+        }
+        {
             let mut state = lock(&self.shared.state);
             let now = state.check_now.remove(&self.store)
                 || std::mem::replace(&mut self.disks_checked, state.check_disks)
@@ -954,38 +993,73 @@ impl Worker {
         };
         let handle = tokio::runtime::Handle::current();
         let mut packs: VecDeque<u32> = packs.into();
-        while let Some(n) = packs.pop_front() {
-            if self.put.contains_key(&n) {
-                continue;
+        // Packs an earlier Job put: the Store may have lost them since, so
+        // it is listed before a Copy counts on them.
+        let mut carried: Vec<(u32, PackName)> = Vec::new();
+        loop {
+            while let Some(n) = packs.pop_front() {
+                if let Some(name) = self.put.get(&n) {
+                    carried.push((n, name.clone()));
+                    continue;
+                }
+                self.put_pack(store, &mut lease, n)?;
             }
-            if lease.until_ms.saturating_sub(now_ms()) < (LEASE / 2).as_millis() as u64 {
-                let renewed = handle
-                    .block_on(catalog.renew(&mut lease, LEASE))
-                    .map_err(|e| other(&e))?;
-                if !renewed {
-                    return Err(Failed::Lost);
+            if carried.is_empty() {
+                break;
+            }
+            let held: HashSet<PackName> = (store.list())
+                .map_err(|e| Failed::Store(e.to_string()))?
+                .into_iter()
+                .map(|l| l.name)
+                .collect();
+            for (n, name) in carried.drain(..) {
+                if !held.contains(&name) {
+                    self.put.remove(&n);
+                    packs.push_back(n);
                 }
             }
-            // Not held while the Store writes, so the Vault takes new
-            // Versions meanwhile.
-            let pack = lock(&self.shared.vault).pack(n).map_err(|e| other(&e))?;
-            store.put(&pack).map_err(|e| match e {
-                fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
-                e => Failed::Store(e.to_string()),
-            })?;
-            let name = PackName::of(&pack).map_err(|e| other(&e))?;
-            self.put.insert(n, name);
         }
         let copy = Fact::CopyAdded { version, store: to };
+        // Recorded even when another Device took the Job meanwhile: the
+        // Copy is there all the same.
         handle
             .block_on(catalog.finish(lease, vec![copy]))
             .map_err(|e| other(&e))?;
         Ok(())
     }
 
+    /// Puts the Vault's pack `n` into `store`, renewing `lease` first when
+    /// it would not outlast the put.
+    fn put_pack(&mut self, store: &Reached, lease: &mut Lease, n: u32) -> Result<(), Failed> {
+        let other = |e: &dyn std::fmt::Display| Failed::Other(e.to_string());
+        {
+            if lease.until_ms.saturating_sub(now_ms()) < RENEW_BELOW.as_millis() as u64 {
+                let renewed = tokio::runtime::Handle::current()
+                    .block_on(self.shared.catalog.renew(lease, LEASE))
+                    .map_err(|e| other(&e))?;
+                if !renewed {
+                    return Err(Failed::Lost);
+                }
+            }
+        }
+        // Not held while the Store writes, so the Vault takes new Versions
+        // meanwhile.
+        let pack = lock(&self.shared.vault).pack(n).map_err(|e| other(&e))?;
+        store.put(&pack).map_err(|e| match e {
+            fridrive_store::Error::Differs(_) => Failed::Differs(e.to_string()),
+            e => Failed::Store(e.to_string()),
+        })?;
+        let name = PackName::of(&pack).map_err(|e| other(&e))?;
+        self.put.insert(n, name);
+        Ok(())
+    }
+
     /// Records as lost every Copy in the Store that lacks one of its packs.
     fn check(&mut self, record: &StoreRecord, store: &Reached) {
         self.checked = Some(Instant::now());
+        if matches!(store, Reached::Proton(_)) {
+            self.shared.proton_checked(self.store);
+        }
         let lost = match self.lost(record, store) {
             Ok(lost) => lost,
             Err(e) => {
@@ -1285,6 +1359,27 @@ fn read_turns(path: &Path) -> HashMap<String, String> {
         .ok()
         .and_then(|json| serde_json::from_slice(&json).ok())
         .unwrap_or_default()
+}
+
+/// When each Proton Store was last checked, as kept at `path`; none when it
+/// cannot be read, so each is due a check's time from now.
+fn read_checks(path: &Path) -> HashMap<String, u64> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Writes `value` to `path` as JSON, whole or not at all.
+fn write_json(path: &Path, value: &impl serde::Serialize) {
+    let Ok(json) = serde_json::to_vec(value) else {
+        return;
+    };
+    let partial = path.with_extension("partial");
+    let written = std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
 }
 
 /// The next multiple of `every` since the Unix epoch: when the pack being

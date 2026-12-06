@@ -43,6 +43,7 @@ async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAge
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
             .env("FRIDRIVE_RETRY_MS", "200")
+            .env("FRIDRIVE_SYNC_MS", "200")
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -425,6 +426,180 @@ async fn a_stalled_proton_check_holds_up_neither_planning_nor_the_disks() {
     })
     .await;
     std::fs::remove_file(dirs.account.join("hang")).unwrap();
+}
+
+/// Deterministic incompressible bytes.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// The names of this Vault's packs in the Proton folder, numbers only.
+fn pack_numbers(dirs: &Dirs) -> Vec<String> {
+    packs(&dirs.proton())
+        .into_iter()
+        .map(|(name, _)| name.split_once('-').unwrap().1.to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pack_gone_since_an_earlier_job_put_it_is_put_again_before_a_copy_counts_on_it() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    let photo = dirs.watched.join("photo.jpg");
+    let first = noise(20_000_000, 1);
+    std::fs::write(&photo, &first).unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    assert!(pack_numbers(&dirs).contains(&"00000001.pack".to_owned()));
+
+    // Its packs go from Proton, unseen: Proton is checked only daily.
+    for (name, _) in packs(&dirs.proton()) {
+        std::fs::remove_file(dirs.proton().join(name)).unwrap();
+    }
+    // A new Version shares the first one's chunks, and so its first pack.
+    let mut second = first;
+    second.extend(noise(1_000_000, 2));
+    std::fs::write(&photo, &second).unwrap();
+    every_version_has(&dirs.home, 2, 2).await;
+    assert!(
+        pack_numbers(&dirs).contains(&"00000001.pack".to_owned()),
+        "the second Version's Copy counts on a pack Proton no longer holds: {:?}",
+        pack_numbers(&dirs)
+    );
+}
+
+#[tokio::test]
+async fn when_proton_was_last_checked_outlives_a_restart() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    drop(client);
+    drop(agent);
+
+    // Kept on disk in wall-clock time: due a day after the Store was
+    // first reached here, not a day after each start.
+    let kept = dirs.home.join("checked-stores.json");
+    let checks: std::collections::HashMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let (store, &at) = checks.iter().next().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(at <= now_ms && now_ms - at < 120_000, "{at} vs {now_ms}");
+
+    // As if the last check was two days ago, the Device asleep or off
+    // since: the next start checks Proton at once, finds the pack gone and
+    // puts it again.
+    let two_days = 2 * 24 * 60 * 60 * 1000;
+    let back = serde_json::json!({ store.clone(): now_ms - two_days });
+    std::fs::write(&kept, serde_json::to_vec(&back).unwrap()).unwrap();
+    let gone = packs(&dirs.proton());
+    assert_eq!(gone.len(), 1);
+    std::fs::remove_file(dirs.proton().join(&gone[0].0)).unwrap();
+
+    let _agent = start(&dirs.home, &dirs.cli).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while packs(&dirs.proton()) != gone {
+        assert!(
+            Instant::now() < deadline,
+            "the gone pack was never put again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    every_version_has(&dirs.home, 1, 2).await;
+    let checks: std::collections::HashMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    assert!(checks[store] > now_ms - two_days, "the check was not kept");
+}
+
+fn device_of(home: &Path) -> String {
+    let key = std::fs::read(home.join("keys/device.key")).unwrap();
+    let key = iroh::SecretKey::from_bytes(&key.try_into().unwrap()).public();
+    data_encoding::HEXLOWER.encode(key.as_bytes())
+}
+
+#[tokio::test]
+async fn the_jobs_of_a_removed_devices_proton_store_end() {
+    // Device A, with a new Library, and B, which joined it and keeps a
+    // Copy Job open for its Proton Store: its upload hangs.
+    let dirs = dirs();
+    let a_home = dirs.home.with_file_name("a");
+    let a = start(&a_home, &dirs.cli).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let b = start(&dirs.home, &dirs.cli).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    b_client.add_proton_store(FOLDER).await.unwrap();
+    dirs.hold();
+    b_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    b_client.add(&dirs.watched).await.unwrap();
+
+    // A learns of the Job.
+    status_until(&mut a_client, |s| {
+        s.stores
+            .iter()
+            .any(|st| matches!(st.kind, StoreEntry::Proton { .. }) && st.copies_to_put == 1)
+    })
+    .await;
+
+    // B is removed: no Device puts that Job any more, and it ends.
+    let b_id = device_of(&dirs.home);
+    a_client.remove_device(&b_id[..8]).await.unwrap();
+    let status = status_until(&mut a_client, |s| {
+        s.stores
+            .iter()
+            .any(|st| matches!(st.kind, StoreEntry::Proton { .. }) && st.copies_to_put == 0)
+    })
+    .await;
+    assert!(
+        (status.stores.iter()).all(|st| st.copies_to_put == 0),
+        "{status:#?}"
+    );
+    dirs.release();
 }
 
 fn library_id(home: &Path) -> LibraryId {

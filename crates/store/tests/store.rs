@@ -544,7 +544,7 @@ fn a_proton_upload_reported_in_a_way_not_understood_never_counts_as_put() {
 }
 
 #[test]
-fn a_proton_file_with_no_finished_upload_is_tried_again_not_refused() {
+fn a_proton_file_with_no_finished_upload_is_never_taken_for_the_pack() {
     let (account, cli) = proton_account(true);
     let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
     let vault = tempfile::tempdir().unwrap();
@@ -552,10 +552,8 @@ fn a_proton_file_with_no_finished_upload_is_tried_again_not_refused() {
     store.put(&small).unwrap();
     // As a file whose upload has not finished: no active revision.
     std::fs::write(account.path().join("draft"), b"").unwrap();
-    match store.put(&small) {
-        Err(Error::Failed(why)) => assert!(why.contains("still being uploaded"), "{why}"),
-        other => panic!("{other:?}"),
-    }
+    let name = PackName::of(&small).unwrap();
+    assert!(matches!(store.put(&small), Err(Error::Differs(n)) if n == name));
     std::fs::remove_file(account.path().join("draft")).unwrap();
     store.put(&small).unwrap();
 }
