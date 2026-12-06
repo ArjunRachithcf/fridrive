@@ -915,8 +915,13 @@ impl Serving {
     /// joining Device leaves, or `JOIN_WAIT` passes.
     async fn join(&self, conn: &Connection) -> Result<(), String> {
         let device = device_of(conn);
+        // Held here, not in `hello`, so a request dropped is closed before
+        // its stream goes: dropping a stream first would finish it, and the
+        // other Device would read an empty answer instead of the close.
+        let mut answer = None;
         let hello = async {
             let (send, mut recv) = conn.accept_bi().await.ok()?;
+            answer = Some(send);
             let mut hello = [0; 20];
             recv.read_exact(&mut hello).await.ok()?;
             let invite: [u8; 16] = hello[4..].try_into().expect("16 bytes");
@@ -929,14 +934,14 @@ impl Serving {
                 }
                 _ => return None,
             };
-            Some((send, recv, invite, replacing))
+            Some((recv, invite, replacing))
         };
-        let Ok(Some((mut send, mut recv, invite, replacing))) =
-            tokio::time::timeout(HELLO_WAIT, hello).await
+        let Ok(Some((mut recv, invite, replacing))) = tokio::time::timeout(HELLO_WAIT, hello).await
         else {
             conn.close(0u32.into(), b"not a request to join");
             return Ok(());
         };
+        let mut send = answer.expect("the stream heard from");
         if !self.shared.invited(&invite) {
             conn.close(
                 NO_INVITE.into(),
