@@ -4,8 +4,11 @@
 //! A File is a Placeholder on a Device whose Vault holds no Copy of its
 //! newest Version. `get` reads that Version from a local-disk Store this
 //! Device reaches that holds a Copy of it, through the maps in the Store's
-//! Catalog Copies, or else downloads it from a Device whose Vault holds it;
-//! it writes it into this Device's Vault and records the Copy there,
+//! Catalog Copies, or else downloads it from a Device whose Vault holds it,
+//! or else, as when no Device can be reached, reads it from a Proton Drive
+//! Store this Device's Proton Drive CLI reaches, its own or another
+//! Device's (see `mailbox`); it writes it into this Device's Vault and
+//! records the Copy there,
 //! so it is a Placeholder here no more. The contents are written into the
 //! Vault under the File's own key, which makes the same chunks and the same
 //! Version on every Device; anything else that arrives is refused.
@@ -26,13 +29,14 @@ use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, Origin, Placement, Placements,
     ReviewQueue, StoreId, StoreKind, Stores, Versions,
 };
-use fridrive_protocol::{FileEntry, Got};
-use fridrive_store::{PackName, Store, catalog_copies};
+use fridrive_protocol::{FileEntry, Got, proton_cli};
+use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
 use fridrive_vault::Vault;
 
 use crate::folders::GET_SUFFIX;
 use crate::link::Links;
 use crate::mover::local_disk;
+use crate::reached::{Reached, marker};
 
 /// What `files` and `get` need from the Library.
 pub struct Here {
@@ -231,9 +235,26 @@ async fn download_into_vault(
 ) -> Result<Source, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let mut why = Vec::new();
-    let source = match read_from_stores(here, placement, stored, download, &mut why).await? {
-        Some(folder) => Source::Store(folder),
-        None => Source::Device(fetch(here, placement, file, download, why).await?),
+    let mut source = None;
+    for near in [true, false] {
+        let read = read_from_stores(here, placement, stored, download, near, &mut why).await?;
+        if let Some(folder) = read {
+            source = Some(Source::Store(folder));
+            break;
+        }
+        if near && let Some(device) = fetch(here, placement, file, download, &mut why).await? {
+            source = Some(Source::Device(device));
+            break;
+        }
+    }
+    let Some(source) = source else {
+        return Err(GetError::Unreachable(match why.is_empty() {
+            true => "no Device's Vault or Store this Device reaches holds this Version".into(),
+            false => format!(
+                "no Store or Device holding this Version could give it: {}",
+                why.join("; ")
+            ),
+        }));
     };
     let (vault, download, key) = (
         here.vault.clone(),
@@ -262,29 +283,43 @@ async fn download_into_vault(
 }
 
 /// Reads `placement`'s Version, which the Vault stores as `stored`, into
-/// `download` from the first local-disk Store this Device reaches that
-/// holds a Copy of it and can be read; returns its folder. Why each Store
-/// tried could not give it is added to `why`.
+/// `download` from the first Store this Device reaches that holds a Copy
+/// of it and can be read; returns its folder. `near` picks the local-disk
+/// Stores, else the Proton Drive ones, whose packs come over the internet:
+/// this Device's own, and another Device's whose folder's marker this
+/// Device's CLI reads. Why each Store tried could not give it is added to
+/// `why`.
 async fn read_from_stores(
     here: &Here,
     placement: &Placement,
     stored: &fridrive_vault::Version,
     download: &Path,
+    near: bool,
     why: &mut Vec<String>,
 ) -> Result<Option<PathBuf>, GetError> {
     let stores = (here.catalog.read(Stores)).map_err(|e| GetError::Failed(e.to_string()))?;
-    let holders = stores.into_iter().filter_map(|s| match s.kind {
-        StoreKind::LocalDisk { device, path }
-            if device == here.device && placement.stores.contains(&s.store) =>
-        {
-            Some((s.store, path))
-        }
-        _ => None,
-    });
-    for (id, folder) in holders {
+    let holders = (stores.into_iter())
+        .filter(|s| placement.stores.contains(&s.store))
+        .filter_map(|s| match s.kind {
+            StoreKind::LocalDisk { device, path } if near && device == here.device => {
+                let store = local_disk(&here.library, s.store, path.clone());
+                Some((Reached::Disk(store), path, true))
+            }
+            StoreKind::Proton { device, folder } if !near => {
+                let id = marker(&here.library, s.store);
+                let store = ProtonDrive::open(proton_cli(), &folder, &id);
+                Some((Reached::Proton(store), folder.into(), device == here.device))
+            }
+            _ => None,
+        });
+    for (store, folder, own) in holders {
         let (key, stored, download) = (here.library_key, stored.clone(), download.to_owned());
-        let store = local_disk(&here.library, id, folder.clone());
         let read = blocking(move || {
+            // Another Device's Store only once its marker shows this
+            // Device's CLI reaches that very Store.
+            if !own {
+                store.reach().map_err(other)?;
+            }
             let found = catalog_copies(&store, &key).map_err(other)?;
             let maps: Vec<_> = found.copies.into_iter().map(|c| c.map).collect();
             let mut out = std::fs::OpenOptions::new()
@@ -310,15 +345,15 @@ async fn read_from_stores(
 }
 
 /// Downloads `placement`'s Version into `download`, from the first approved
-/// Device whose Vault holds it and can be reached; returns that Device.
-/// `why` says why the Stores tried first could not give it.
+/// Device whose Vault holds it and can be reached; returns that Device, if
+/// any. Why each Device tried could not give it is added to `why`.
 async fn fetch(
     here: &Here,
     placement: &Placement,
     file: FileId,
     download: &Path,
-    mut why: Vec<String>,
-) -> Result<DeviceId, GetError> {
+    why: &mut Vec<String>,
+) -> Result<Option<DeviceId>, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let stores = here.catalog.read(Stores).map_err(|e| failed(&e))?;
     let approved = here.catalog.read(Devices).map_err(|e| failed(&e))?;
@@ -339,11 +374,6 @@ async fn fetch(
         })
         .filter(|device| approved.contains(device))
         .collect();
-    if holders.is_empty() && why.is_empty() {
-        return Err(GetError::Unreachable(
-            "no Device's Vault or Store this Device reaches holds this Version".into(),
-        ));
-    }
     for device in holders {
         let out = tokio::fs::OpenOptions::new()
             .write(true)
@@ -359,15 +389,12 @@ async fn fetch(
             .await;
         let synced = out.sync_all().await;
         match (fetched, synced) {
-            (Ok(()), Ok(())) => return Ok(device),
+            (Ok(()), Ok(())) => return Ok(Some(device)),
             (Err(e), _) => why.push(format!("Device {device}: {e}")),
             (_, Err(e)) => return Err(GetError::Failed(e.to_string())),
         }
     }
-    Err(GetError::Unreachable(format!(
-        "no Store or Device holding this Version could give it: {}",
-        why.join("; ")
-    )))
+    Ok(None)
 }
 
 /// Refuses a `to` that is not an absolute path naming nothing yet in a

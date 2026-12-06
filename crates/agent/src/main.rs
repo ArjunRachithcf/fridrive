@@ -27,6 +27,7 @@ mod get;
 mod health;
 mod library;
 mod link;
+mod mailbox;
 mod mover;
 mod reached;
 mod recover;

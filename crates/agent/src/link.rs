@@ -55,6 +55,19 @@
 //! as on another Wi-Fi network, it syncs with every other Device at once,
 //! which tells them where it is now. When it wakes from sleep (see `wake`),
 //! it tells iroh the network may have changed and syncs at once.
+//!
+//! # When no Link goes through
+//!
+//! A Device that cannot be reached directly or through a relay is synced
+//! with through a Store used as a mailbox (see `mailbox`): `unreached`
+//! names the Devices whose last sync this Device asked for failed, and
+//! `level_with` what this Catalog held when it last was level with one.
+//! The workers keep trying the Link meanwhile, so sync goes direct again
+//! as soon as one goes through.
+//!
+//! Tests cannot cut a Link between two Agents on one machine, so while the
+//! file `FRIDRIVE_TEST_NO_LINKS_FILE` names exists, this Device reaches no
+//! other one.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -197,6 +210,9 @@ async fn bind(device_key: &[u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, St
 }
 
 async fn connect(endpoint: &Endpoint, to: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
+    if std::env::var_os("FRIDRIVE_TEST_NO_LINKS_FILE").is_some_and(|f| Path::new(&f).exists()) {
+        return Err("cannot reach the other Device: Links are cut for a test".to_owned());
+    }
     let connecting = tokio::time::timeout(CONNECT_WAIT, endpoint.connect(to, alpn));
     let Ok(connected) = connecting.await else {
         return Err("cannot reach the other Device: it did not answer in time".to_owned());
@@ -286,6 +302,10 @@ struct Shared {
     refused: Mutex<HashMap<DeviceId, String>>,
     /// The Devices that last said this one was removed.
     removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// The Devices whose last sync asked here failed.
+    unreached: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// This Catalog's Frontier when each Device last synced level with it.
+    level: Mutex<HashMap<DeviceId, Frontier>>,
 }
 
 impl Default for Shared {
@@ -299,6 +319,8 @@ impl Default for Shared {
             syncing: Mutex::default(),
             refused: Mutex::default(),
             removed_by: Mutex::default(),
+            unreached: Mutex::default(),
+            level: Mutex::default(),
         }
     }
 }
@@ -578,6 +600,20 @@ impl Links {
         removed_by.iter().copied().collect()
     }
 
+    /// The Devices whose last sync this Device asked for failed, so they
+    /// cannot be reached directly or through a relay now.
+    pub fn unreached(&self) -> Vec<DeviceId> {
+        let unreached = self.shared.unreached.lock().expect("never poisoned");
+        unreached.iter().copied().collect()
+    }
+
+    /// This Catalog's Frontier when `device` last synced level with it, since
+    /// the Agent started: `device` holds at least every change it names.
+    pub fn level_with(&self, device: DeviceId) -> Option<Frontier> {
+        let level = self.shared.level.lock().expect("never poisoned");
+        level.get(&device).cloned()
+    }
+
     /// Whether `device` is still in the Library: a Device removed is synced
     /// with no more.
     fn current(&self, device: DeviceId) -> bool {
@@ -603,17 +639,30 @@ impl Links {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
                 }
+                // Taken before the round: a round in which neither end took
+                // in anything leaves the other Device holding all of it.
+                let before = self.catalog.frontier().ok();
                 let (here, there) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
-                    break;
+                    return Ok(before);
                 }
             }
-            Ok::<(), String>(())
+            Ok::<Option<Frontier>, String>(None)
         }
         .await;
+        let mut unreached = self.shared.unreached.lock().expect("never poisoned");
+        match synced.is_ok() {
+            true => unreached.remove(&device),
+            false => unreached.insert(device),
+        };
+        drop(unreached);
         match &synced {
-            Ok(()) => {
+            Ok(level) => {
                 self.health.synced(device, true);
+                if let Some(level) = level {
+                    let mut levels = self.shared.level.lock().expect("never poisoned");
+                    levels.insert(device, level.clone());
+                }
             }
             // A Device never heard from, such as one that just joined, or
             // one whose address lookup is not ready yet at start, is not
@@ -623,7 +672,7 @@ impl Links {
             }
             Err(_) => {}
         }
-        synced
+        synced.map(|_| ())
     }
 
     /// One round of `sync`: how many changes were new here, and there.

@@ -18,7 +18,9 @@
 mod catalog;
 mod proton;
 
-pub use catalog::{CatalogCopy, Found, Written, add_to_catalog, catalog_copies, put_catalog};
+pub use catalog::{
+    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, padded, put_catalog,
+};
 pub use proton::ProtonDrive;
 
 use std::collections::BTreeMap;

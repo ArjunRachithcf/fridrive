@@ -44,7 +44,7 @@ use crate::backoff::Retries;
 use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
-use crate::{catalog_copies, mover, wake};
+use crate::{catalog_copies, mailbox, mover, wake};
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -162,6 +162,16 @@ impl Library {
             id.clone(),
             library_key,
             health.clone(),
+            retries.clone(),
+            stop.subscribe(),
+        );
+        mailbox::start(
+            catalog.clone(),
+            links.clone(),
+            device,
+            device_key,
+            id.clone(),
+            library_key,
             retries,
             stop.subscribe(),
         );
