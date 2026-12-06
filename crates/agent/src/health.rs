@@ -5,7 +5,8 @@
 //! Kept in `<home>/health.json`, so a Store unplugged or a Device away
 //! since before the Agent restarted still shows since when. A Store's
 //! failure is cleared by the next put or check that reaches it (a Catalog
-//! Copy's put clears only the failure it found itself), a Device's
+//! Copy's put clears only the failure it found itself, and never one since
+//! which a put of Copies failed), a Device's
 //! by the next sync this Device asks for and gets.
 //!
 //! A Store failing for over `ALERT_AFTER` (a day) is an Alert: `fri status`
@@ -70,6 +71,10 @@ struct Outage {
     /// When it is tried next, if that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_ms: Option<u64>,
+    /// A put of Copies failed since, which only a put the Store answers
+    /// clears (see `mover`). Kept, so a restart does not clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    put: bool,
 }
 
 impl From<Outage> for Failing {
@@ -155,11 +160,12 @@ impl Health {
     }
 
     /// `store` was used, after it failed for `why`: that failure is
-    /// cleared, and any other kept. Returns whether one was cleared.
+    /// cleared, and any other kept, as is one since which a put of Copies
+    /// failed. Returns whether one was cleared.
     pub fn store_cleared(&self, store: StoreId, why: &str) -> bool {
         self.change(|kept| {
             let id = store.to_string();
-            let failing = kept.stores.get(&id).is_some_and(|o| o.why == why);
+            let failing = (kept.stores.get(&id)).is_some_and(|o| o.why == why && !o.put);
             failing && kept.stores.remove(&id).is_some()
         })
     }
@@ -171,6 +177,32 @@ impl Health {
             let news = failed(&mut outage, why);
             kept.stores.insert(store.to_string(), outage.expect("set"));
             news
+        })
+    }
+
+    /// A put of Copies to `store`, which is failing, failed: see
+    /// [`Health::put_failing`].
+    pub fn store_put_failed(&self, store: StoreId) {
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string()) {
+                o.put = true;
+            }
+        })
+    }
+
+    /// Whether `store` is failing since a put of Copies to it failed, and
+    /// no put it answered followed.
+    pub fn put_failing(&self, store: StoreId) -> bool {
+        (self.lock().stores.get(&store.to_string())).is_some_and(|o| o.put)
+    }
+
+    /// `store` is no longer taken as failing a put of Copies, as a disk
+    /// usable again: what it fails for is kept until it is used.
+    pub fn put_forgotten(&self, store: StoreId) {
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string()) {
+                o.put = false;
+            }
         })
     }
 
@@ -260,6 +292,7 @@ fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
                 since_ms: now_ms(),
                 why: why.to_owned(),
                 retry_ms: None,
+                put: false,
             });
             true
         }
@@ -294,5 +327,31 @@ mod tests {
         assert!(health.store_cleared(store, "disk full"));
         assert_eq!(health.store(store), None);
         assert_eq!(Health::open(path).store(store), None);
+    }
+
+    #[test]
+    fn a_failed_put_is_kept_until_the_store_is_used() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let health = Health::open(path.clone());
+        let store = StoreId::new();
+
+        // A put failed; the Catalog's Copy then found the Store gone. A
+        // Catalog Copy put since clears neither, nor does a restart.
+        assert!(health.store_failed(store, "no room left"));
+        health.store_put_failed(store);
+        assert!(health.store_failed(store, "not there"));
+        assert!(!health.store_cleared(store, "not there"));
+        let health = Health::open(path.clone());
+        assert!(health.put_failing(store));
+
+        // Forgotten, the put no longer holds the failure; used, nothing is
+        // left.
+        health.put_forgotten(store);
+        assert!(!health.put_failing(store));
+        assert_eq!(health.store(store).unwrap().why, "not there");
+        health.store_put_failed(store);
+        assert!(health.store_reached(store));
+        assert!(!Health::open(path).put_failing(store));
     }
 }

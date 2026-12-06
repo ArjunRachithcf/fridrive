@@ -8,10 +8,11 @@
 //!
 //! The Mover and the Catalog Copies share one [`Retries`], so a Store that
 //! works again for one, as a disk plugged back in that the Mover finds
-//! usable, a Proton Drive a Catalog Copy got through to, or every Store
-//! after the Device wakes, is tried again at once by both: neither waits out
-//! a wait that grew while the Store was away, least of all the Catalog
-//! Copy, the one a Library is recovered from.
+//! usable, a Proton Drive a Catalog Copy got through to (unless the
+//! Mover's last put there failed), or every Store after the Device wakes,
+//! is tried again at once by both: neither waits out a wait that grew
+//! while the Store was away, least of all the Catalog Copy, the one a
+//! Library is recovered from.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};

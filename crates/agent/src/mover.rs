@@ -52,8 +52,10 @@
 //! a check once no Copy its worker would take up waits to be put there, or
 //! by a disk found usable again: a Store that lists but takes no uploads,
 //! as a Proton account with no room left, stays failing, and since when is
-//! kept. A Store failing for over a day is an Alert, in `fri status` and,
-//! once, in the log. Its Jobs wait, and its Copies keep counting
+//! kept, across restarts too. Nor does a Catalog Copy that gets through to
+//! such a Store cut short its wait: a few MB left take a small Catalog
+//! Copy, but not the next upload of packs. A Store failing for over a day
+//! is an Alert, in `fri status` and, once, in the log. Its Jobs wait, and its Copies keep counting
 //! meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is tried again, and every disk
@@ -439,8 +441,6 @@ struct State {
     check_disks: u64,
     /// The Stores whose failure was said in the log as an Alert.
     alerted: HashSet<StoreId>,
-    /// The Stores whose last failure was a put's.
-    put_failed: HashSet<StoreId>,
 }
 
 impl Shared {
@@ -502,7 +502,6 @@ impl Shared {
             return;
         }
         state.alerted.remove(&store);
-        state.put_failed.remove(&store);
         drop(state);
         self.retries.worked(store);
         if self.health.store_reached(store) {
@@ -517,7 +516,7 @@ impl Shared {
     /// take up count: not those `passed_over`, nor those of a Version the
     /// Store holds a different pack for, which no put would clear.
     fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
-        if lock(&self.state).put_failed.contains(&store) {
+        if self.health.put_failing(store) {
             let refused = self.refused_in(store);
             let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
                 jobs.iter().any(|j| {
@@ -890,10 +889,10 @@ impl Mover {
                     let mut state = lock(&self.shared.state);
                     if state.unusable.remove(&record.store) {
                         state.check_now.insert(record.store);
+                        drop(state);
                         // Back, not a Store that lists but takes no puts:
                         // tried at once, whatever it waited for before.
-                        state.put_failed.remove(&record.store);
-                        drop(state);
+                        self.shared.health.put_forgotten(record.store);
                         self.shared.retries.worked(record.store);
                         changed = true;
                     }
@@ -1087,8 +1086,8 @@ impl Worker {
             Err(Failed::Lost) => Next::Again,
             Err(Failed::Store(e)) => {
                 self.put.clear();
-                lock(&shared.state).put_failed.insert(self.store);
                 shared.store_failed(self.store, &store, &e);
+                shared.health.store_put_failed(self.store);
                 shared.replan.notify_one();
                 Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
             }

@@ -19,6 +19,8 @@
 #              a later CLI might give
 #   full       an upload fails each file it would add, as when the
 #              account has no room left
+#   nearly-full  an upload fails each file it would add but a Catalog
+#              Copy's (catalog-*), as when the account has a few MB left
 # Each command run is added to calls there.
 
 set -u
@@ -140,6 +142,15 @@ case "$1 $2" in
         failed=$((failed + 1))
         continue
       fi
+      case "$(basename "$local_file")" in
+        catalog-*) ;;
+        *)
+          if [ -e "$root/nearly-full" ]; then
+            failed=$((failed + 1))
+            continue
+          fi
+          ;;
+      esac
       while [ -e "$root/hold" ]; do sleep 0.05; done
       tmp="$root/uploading.$$"
       cp "$local_file" "$tmp" && mv "$tmp" "$target"
