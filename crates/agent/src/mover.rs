@@ -166,6 +166,7 @@ const LEASE: Duration = Duration::from_secs(40 * 60);
 const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
 /// How soon a write or read of the Catalog that failed, as when it was busy
 /// a long while, is tried again: soon, as nothing is wrong with the Store.
+/// Once only: one that fails again, as on a full disk, waits `RETRY`.
 const CATALOG_RETRY: Duration = Duration::from_secs(1);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
@@ -540,6 +541,7 @@ impl Shared {
                     false => self.check_every,
                 },
                 checked: None,
+                catalog_failed: false,
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 lens: HashMap::new(),
@@ -730,8 +732,14 @@ impl Mover {
             let recorded = tokio::runtime::Handle::current()
                 .block_on(self.shared.catalog.record(Origin::Automatic, facts));
             if let Err(e) = recorded {
-                failed.push(format!("cannot record the Copy Jobs: {e}"));
-                again = Some(CATALOG_RETRY);
+                const WHY: &str = "cannot record the Copy Jobs";
+                let before = self.failed.iter().any(|why| why.starts_with(WHY));
+                again = Some(if before {
+                    self.shared.retry
+                } else {
+                    CATALOG_RETRY
+                });
+                failed.push(format!("{WHY}: {e}"));
             }
         }
         for why in failed.iter().filter(|why| !self.failed.contains(why)) {
@@ -848,6 +856,8 @@ struct Worker {
     check_every: Duration,
     /// When the Store was last checked; `None` until the first check.
     checked: Option<Instant>,
+    /// Whether the Catalog failed the last time this worker used it.
+    catalog_failed: bool,
     /// `State::check_disks` when this worker last went by it.
     disks_checked: u64,
     /// The numbers and names of the packs each Version needs, as the Vault
@@ -926,11 +936,14 @@ impl Worker {
         let claimed = tokio::runtime::Handle::current().block_on(shared.catalog.claim(pick, LEASE));
         let lease = match claimed {
             Ok(Some(lease)) => lease,
-            Ok(None) if self.skipped.is_empty() => return Next::After(check_due),
+            Ok(None) if self.skipped.is_empty() => {
+                self.catalog_failed = false;
+                return Next::After(check_due);
+            }
             Ok(None) => return Next::After(shared.retry.min(check_due)),
             Err(e) => {
                 self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
-                return Next::After(CATALOG_RETRY);
+                return Next::After(self.catalog_wait());
             }
         };
         let JobKind::Copy { version, .. } = lease.job.kind;
@@ -938,6 +951,7 @@ impl Worker {
             Ok(()) => {
                 shared.reached(self.store);
                 self.said = None;
+                self.catalog_failed = false;
                 Next::Again
             }
             Err(Failed::Lost) => Next::Again,
@@ -966,7 +980,7 @@ impl Worker {
                     "cannot copy a Version to Store {}: {e}",
                     self.store
                 ));
-                Next::After(CATALOG_RETRY)
+                Next::After(self.catalog_wait())
             }
             Err(Failed::Other(e)) => {
                 self.say(format!(
@@ -1097,17 +1111,37 @@ impl Worker {
         Ok(())
     }
 
+    /// How long to wait after the Catalog failed: `CATALOG_RETRY` the
+    /// first time, `RETRY` while it keeps failing.
+    fn catalog_wait(&mut self) -> Duration {
+        let again = std::mem::replace(&mut self.catalog_failed, true);
+        if again {
+            self.shared.retry
+        } else {
+            CATALOG_RETRY
+        }
+    }
+
     /// Records as lost every Copy in the Store that lacks one of its packs.
     fn check(&mut self, record: &StoreRecord, store: &Reached) {
         self.checked = Some(Instant::now());
-        let lost = match self.lost(record, store) {
-            Ok(lost) => lost,
+        let (lost, whole) = match self.lost(record, store) {
+            Ok(found) => found,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot check Store {}: {e}", self.store);
                 return;
             }
         };
+        // A Proton check counts as done only once it went through and what
+        // it found is recorded: one cut short is tried again after `RETRY`,
+        // not a day later.
+        let done = |shared: &Shared| {
+            if whole && matches!(store, Reached::Proton(_)) {
+                shared.proton_checked(record.store);
+            }
+        };
         if lost.is_empty() {
+            done(&self.shared);
             return;
         }
         // Packs are gone from it: each is put again, not taken as there.
@@ -1122,14 +1156,16 @@ impl Worker {
         }
         let recorded = tokio::runtime::Handle::current()
             .block_on(self.shared.catalog.record(Origin::Automatic, lost));
-        if let Err(e) = recorded {
-            eprintln!("fridrive-agent: cannot record lost Copies: {e}");
+        match recorded {
+            Ok(_) => done(&self.shared),
+            Err(e) => eprintln!("fridrive-agent: cannot record lost Copies: {e}"),
         }
     }
 
-    /// The Copies in the Store that lack a pack. A Store it cannot reach,
-    /// such as a disk not connected, is not checked.
-    fn lost(&mut self, record: &StoreRecord, store: &Reached) -> Result<Vec<Fact>, String> {
+    /// The Copies in the Store that lack a pack, and whether the whole Store
+    /// was checked. A Store it cannot reach, such as a disk not connected,
+    /// is not checked.
+    fn lost(&mut self, record: &StoreRecord, store: &Reached) -> Result<(Vec<Fact>, bool), String> {
         let shared = self.shared.clone();
         let catalog = shared.catalog.clone();
         let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
@@ -1140,21 +1176,16 @@ impl Worker {
             Ok(held) => held,
             Err(e) => {
                 shared.store_failed(record.store, store, &e.to_string());
-                return Ok(lost);
+                return Ok((lost, false));
             }
         };
-        // Counts as checked only once listed: a Proton Store out of reach
-        // when due is checked again once a retry is due, not a day later.
-        if matches!(store, Reached::Proton(_)) {
-            shared.proton_checked(record.store);
-        }
         shared.reached(record.store);
         let copies: Vec<&Placement> = placements
             .iter()
             .filter(|p| p.stores.contains(&record.store))
             .collect();
         if copies.is_empty() {
-            return Ok(lost);
+            return Ok((lost, true));
         }
         let mut held: HashMap<&str, u64> = held.iter().map(|l| (l.name.as_str(), l.len)).collect();
         // The Versions whose Copies here are recorded lost already.
@@ -1174,7 +1205,7 @@ impl Worker {
             Ok(damaged) => damaged,
             Err(e) => {
                 shared.store_failed(record.store, store, &e);
-                return Ok(lost);
+                return Ok((lost, false));
             }
         };
         for name in &damaged {
@@ -1197,7 +1228,7 @@ impl Worker {
             if let Err(e) = deleted {
                 shared.store_failed(record.store, store, &e);
                 // The rest of the Store is not checked now.
-                return Ok(lost);
+                return Ok((lost, false));
             }
             held.remove(name.as_str());
             // Its Copies are lost now, whatever the names check below can
@@ -1237,7 +1268,7 @@ impl Worker {
                     Ok(found) if found.passed_over.is_empty() => {
                         maps = Some(found.copies.into_iter().map(|c| c.map).collect());
                     }
-                    _ => return Ok(lost),
+                    _ => return Ok((lost, false)),
                 }
             }
             let maps = maps.as_deref().unwrap_or_default();
@@ -1255,7 +1286,7 @@ impl Worker {
             }
         }
         lost.extend(lost_here);
-        Ok(lost)
+        Ok((lost, true))
     }
 
     /// Whether the Vault's own pack `n` is whole, so a Store's pack that
