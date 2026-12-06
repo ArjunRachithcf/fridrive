@@ -71,8 +71,10 @@ struct Outage {
     /// When it is tried next, if that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_ms: Option<u64>,
-    /// A put of Copies failed since, which only a put the Store answers
-    /// clears (see `mover`). Kept, so a restart does not clear it.
+    /// A put of Copies failed since, for whatever reason: the network out,
+    /// signed out, or no room left. Only a put the Store answers, a check
+    /// finding no Copy waiting, or a disk usable again clears it (see
+    /// `mover`). Kept, so a restart does not clear it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     put: bool,
 }
@@ -180,8 +182,8 @@ impl Health {
         })
     }
 
-    /// A put of Copies to `store`, which is failing, failed: see
-    /// [`Health::put_failing`].
+    /// A put of Copies to `store`, which is failing, failed, whatever the
+    /// reason: see [`Health::put_failing`].
     pub fn store_put_failed(&self, store: StoreId) {
         self.change(|kept| {
             if let Some(o) = kept.stores.get_mut(&store.to_string()) {

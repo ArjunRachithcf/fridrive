@@ -2,7 +2,7 @@
 
 FriDrive removes a pack from a Proton Store, such as an old Catalog Copy generation or a damaged pack it puts again, by moving it to Proton Drive's trash, and never deletes anything from the trash: Proton empties it after 30 days. Until then the pack can be taken back by hand, and FriDrive can never delete the wrong item.
 
-Trashed packs likely count against the Proton quota for those 30 days, and old Catalog Copy generations are trashed on every start of the Agent (ADR 0012), so the trash holds up to about a month of them. That is accepted.
+Trashed packs likely count against the Proton quota for those 30 days, and old Catalog Copy generations are trashed whenever the Copy is put whole (ADR 0012): at least on every start of the Agent, and also once the changes outgrow the whole Copy and after a put fails, so the trash holds up to about a month of them. That is accepted.
 
 ## Considered Options
 

@@ -48,15 +48,16 @@
 //! hour (see `backoff`). It is shown failing in `fri status` (see
 //! `health`), with when it is tried next, until a put or a check reaches it
 //! again; it is said in the log once when it fails and once when it is
-//! back. A put that failed is cleared only by a put the Store answers, by
-//! a check once no Copy its worker would take up waits to be put there, or
-//! by a disk found usable again: a Store that lists but takes no uploads,
-//! as a Proton account with no room left, stays failing, and since when is
-//! kept, across restarts too. Nor does a Catalog Copy that gets through to
-//! such a Store cut short its wait: a few MB left take a small Catalog
-//! Copy, but not the next upload of packs. A Store failing for over a day
-//! is an Alert, in `fri status` and, once, in the log. Its Jobs wait, and its Copies keep counting
-//! meanwhile; what it missed is put in once it is back, without anyone
+//! back. Any put that failed, whatever the reason, is kept with the
+//! failure, across restarts too, and cleared only by a put the Store
+//! answers, by a check once no Copy its worker would take up waits to be
+//! put there, or by a disk found usable again: a Store that lists but
+//! takes no uploads, as a Proton account with no room left, stays failing,
+//! and since when is kept. Nor does a Catalog Copy that gets through to a
+//! Store whose put failed cut short its wait: a few MB left take a small
+//! Catalog Copy, but not the next upload of packs. A Store failing for
+//! over a day is an Alert, in `fri status` and, once, in the log. Its Jobs
+//! wait, and its Copies keep counting meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is tried again, and every disk
 //! checked, at once.
@@ -1087,6 +1088,8 @@ impl Worker {
             Err(Failed::Store(e)) => {
                 self.put.clear();
                 shared.store_failed(self.store, &store, &e);
+                // Whatever the put failed for: only a put the Store
+                // answers, or a check finding nothing for one, clears it.
                 shared.health.store_put_failed(self.store);
                 shared.replan.notify_one();
                 Next::After(shared.out_for(self.store).unwrap_or(shared.retry))

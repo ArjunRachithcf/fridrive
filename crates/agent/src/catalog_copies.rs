@@ -16,9 +16,9 @@
 //! again at once by the Mover too, unless the Mover's last put there
 //! failed: a Proton account with a few MB left takes a Catalog Copy but
 //! not the packs, and is not tried every few minutes for that (fair use).
-//! When a put fails and the Store's marker does not read either, the Store is shown failing in
-//! `fri status` (see `health`) at once, with what the Mover would say of
-//! it; the next Copy put there clears that failure, and only that one, so
+//! When a put fails and the Store's marker does not read either, the
+//! Store is shown failing in `fri status` (see `health`) at once, with
+//! what the Mover would say of it; the next Copy put there clears that failure, and only that one, so
 //! the Keeper never clears what the Mover found, such as a disk too full
 //! for a pack. A put that fails while the Store is there, such as one for
 //! a Catalog too large, is only logged.

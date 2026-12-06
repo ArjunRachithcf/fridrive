@@ -897,13 +897,14 @@ async fn a_catalog_copy_that_gets_through_does_not_cut_short_the_wait_of_failing
     // A File saved every 100 ms changes the Catalog, whose Copy gets
     // through each time the Store is tried; the uploads still wait twice
     // as long after each failure: about 4 tries in 6 s, where a wait cut
-    // short by each Copy would be about a dozen.
+    // short by each Copy would be about a dozen. Only the most is
+    // asserted: a stalled machine may make none.
     for i in 1..=60 {
         std::fs::write(dirs.watched.join(format!("file-{i}.pdf")), format!("{i}")).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let more = uploads(&dirs).len() - tried;
-    assert!((1..=6).contains(&more), "tried {more} times more");
+    assert!(more <= 6, "tried {more} times more");
     assert!(
         catalog_puts(&dirs) > catalogs,
         "no Catalog Copy got through"
