@@ -15,7 +15,10 @@
 //!
 //! Every call starts the CLI, which takes seconds, so a Proton Store is
 //! slow by nature: each call is one CLI run, and `put` costs one upload
-//! unless a pack of that name is there already.
+//! unless a pack of that name is there already. `put_all` sends several
+//! packs in one upload, which the CLI carries out side by side (three 4 MB
+//! files took about as long as one with cli-drive 0.9.0), so the Mover
+//! sends a few packs in one run rather than one run each.
 //!
 //! A pack is removed by moving it to Proton's trash, which empties itself
 //! after 30 days; FriDrive never deletes anything in the trash, where it
@@ -76,7 +79,7 @@ impl ProtonDrive {
                 let tmp = Scratch::new()?;
                 let file = tmp.path().join(MARKER);
                 std::fs::write(&file, id).map_err(|e| store.io(e))?;
-                store.upload(&file)?;
+                store.upload(&[&file])?;
                 match store.marker()? {
                     Some(found) if found == id => Ok(store),
                     _ => Err(store.another()),
@@ -143,34 +146,31 @@ impl ProtonDrive {
         }
     }
 
-    /// Uploads the file `local` into the folder, unless a file of its name
-    /// is there; returns whether it was.
-    fn upload(&self, local: &Path) -> Result<bool> {
-        let local = local
-            .to_str()
-            .ok_or_else(|| Error::Failed("a temporary path is not UTF-8".into()))?;
-        let args = [
-            "filesystem",
-            "upload",
-            "-f",
-            "skip",
-            "-t",
-            local,
-            &self.folder,
-        ];
+    /// Uploads the files `locals` into the folder in one run, each unless
+    /// a file of its name is there; returns how many were.
+    fn upload(&self, locals: &[&Path]) -> Result<u64> {
+        let mut args = vec!["filesystem", "upload", "-f", "skip", "-t"];
+        for local in locals {
+            args.push(
+                local
+                    .to_str()
+                    .ok_or_else(|| Error::Failed("a temporary path is not UTF-8".into()))?,
+            );
+        }
+        args.push(&self.folder);
         let out = self.cli(&args, TRANSFER_TIMEOUT).map_err(|e| match e {
             Cli::NotFound(_) => self.missing(),
             e => e.into(),
         })?;
         let report = json(&out)?;
         let count = |field: &str| report[field].as_u64();
+        let all = locals.len() as u64;
         match (
             count("transferredItems"),
             count("skippedItems"),
             count("failedItems"),
         ) {
-            (Some(1), Some(0), Some(0)) => Ok(false),
-            (Some(0), Some(1), Some(0)) => Ok(true),
+            (Some(moved), Some(skipped), Some(0)) if moved + skipped == all => Ok(skipped),
             (Some(_), Some(_), Some(failed)) if failed > 0 => {
                 let why = report["failures"][0]["error"]
                     .as_str()
@@ -181,9 +181,29 @@ impl ProtonDrive {
                 )))
             }
             // Anything else, as from a CLI that reports otherwise, is
-            // never taken for the file being there.
+            // never taken for the files being there.
             _ => Err(unexpected(&out)),
         }
+    }
+
+    /// Whether the file `file_name` in the folder, found there by an
+    /// upload, is the very pack `pack`: its upload finished, and its length
+    /// and SHA-1, which Proton keeps with it, are the pack's.
+    fn holds(&self, file_name: &str, pack: &Pack) -> Result<bool> {
+        let path = self.path_of(file_name);
+        let node = self
+            .info(&path)?
+            .ok_or_else(|| Error::Failed(format!("{path} was there, then was not")))?;
+        let revision = &node["activeRevision"];
+        Ok(revision["state"] == "active"
+            && revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
+            && revision["claimedDigests"]["sha1"].as_str()
+                == Some(
+                    sha1_smol::Sha1::from(pack.bytes())
+                        .digest()
+                        .to_string()
+                        .as_str(),
+                ))
     }
 
     /// The file `name` in the folder, or `None` when there is none.
@@ -310,33 +330,48 @@ impl Store for ProtonDrive {
     /// upload killed midway leaves nothing under the name with the CLI
     /// checked (cli-drive 0.9.0), so this is not expected.
     fn put(&self, pack: &Pack) -> Result<()> {
-        let name = PackName::of(pack)?;
-        let file_name = format!("{name}{PACK_EXT}");
-        let tmp = Scratch::new()?;
-        let file = tmp.path().join(&file_name);
-        std::fs::write(&file, pack.bytes()).map_err(|e| self.io(e))?;
-        if !self.upload(&file)? {
-            return Ok(());
+        self.put_all(std::slice::from_ref(pack))
+            .pop()
+            .expect("one result per pack")
+    }
+
+    /// One upload for all of `packs`; then, only when some were there
+    /// already, a look at each, as `put` takes one that was there.
+    fn put_all(&self, packs: &[Pack]) -> Vec<Result<()>> {
+        if packs.is_empty() {
+            return Vec::new();
         }
-        let node = self.info(&self.path_of(&file_name))?.ok_or_else(|| {
-            Error::Failed(format!(
-                "{} was there, then was not",
-                self.path_of(&file_name)
-            ))
-        })?;
-        let revision = &node["activeRevision"];
-        if revision["state"] != "active" {
-            return Err(different(&name));
+        let all = |e: Error| packs.iter().map(|_| Err(e.clone())).collect();
+        let tmp = match Scratch::new() {
+            Ok(tmp) => tmp,
+            Err(e) => return all(e),
+        };
+        let mut files = Vec::new();
+        for pack in packs {
+            let written = PackName::of(pack).and_then(|name| {
+                let file_name = format!("{name}{PACK_EXT}");
+                let file = tmp.path().join(&file_name);
+                std::fs::write(&file, pack.bytes()).map_err(|e| self.io(e))?;
+                Ok((name, file_name, file))
+            });
+            match written {
+                Ok(file) => files.push(file),
+                Err(e) => return all(e),
+            }
         }
-        let same = revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
-            && revision["claimedDigests"]["sha1"].as_str()
-                == Some(
-                    sha1_smol::Sha1::from(pack.bytes())
-                        .digest()
-                        .to_string()
-                        .as_str(),
-                );
-        if same { Ok(()) } else { Err(different(&name)) }
+        let locals: Vec<&Path> = files.iter().map(|(_, _, file)| file.as_path()).collect();
+        match self.upload(&locals) {
+            Ok(0) => packs.iter().map(|_| Ok(())).collect(),
+            Ok(_) => (files.iter().zip(packs))
+                .map(
+                    |((name, file_name, _), pack)| match self.holds(file_name, pack)? {
+                        true => Ok(()),
+                        false => Err(different(name)),
+                    },
+                )
+                .collect(),
+            Err(e) => all(e),
+        }
     }
 
     fn get(&self, name: &PackName) -> Result<Option<Vec<u8>>> {

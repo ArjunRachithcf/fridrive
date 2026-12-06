@@ -17,6 +17,8 @@
 #   draft      files show no finished upload (no active revision)
 #   odd        an upload exits 0 with a report FriDrive cannot read, as
 #              a later CLI might give
+#   full       an upload fails each file it would add, as when the
+#              account has no room left
 # Each command run is added to calls there.
 
 set -u
@@ -82,7 +84,10 @@ transfer() {
     echo '{"uploaded":1}'
     return
   fi
-  printf '{"transferredItems":%s,"transferredBytes":0,"skippedItems":%s,"failedItems":0,"failures":[]}\n' "$1" "$2"
+  local failures="[]"
+  [ "${3:-0}" -gt 0 ] && failures='[{"error":"Insufficient storage space"}]'
+  printf '{"transferredItems":%s,"transferredBytes":0,"skippedItems":%s,"failedItems":%s,"failures":%s}\n' \
+    "$1" "$2" "${3:-0}" "$failures"
 }
 
 case "$1 $2" in
@@ -118,18 +123,29 @@ case "$1 $2" in
     echo
     ;;
   "filesystem upload")
-    # upload -f skip -t <local> <parent>
-    local_file="$6"
-    dir=$(resolve "$7") || exit 1
-    target="$dir/$(basename "$local_file")"
-    if [ -e "$target" ]; then
-      transfer 0 1
-      exit 0
-    fi
-    while [ -e "$root/hold" ]; do sleep 0.05; done
-    tmp="$root/uploading.$$"
-    cp "$local_file" "$tmp" && mv "$tmp" "$target"
-    transfer 1 0
+    # upload -f skip -t <local>... <parent>
+    shift 5
+    locals=("${@:1:$#-1}")
+    dir=$(resolve "${!#}") || exit 1
+    moved=0
+    skipped=0
+    failed=0
+    for local_file in "${locals[@]}"; do
+      target="$dir/$(basename "$local_file")"
+      if [ -e "$target" ]; then
+        skipped=$((skipped + 1))
+        continue
+      fi
+      if [ -e "$root/full" ]; then
+        failed=$((failed + 1))
+        continue
+      fi
+      while [ -e "$root/hold" ]; do sleep 0.05; done
+      tmp="$root/uploading.$$"
+      cp "$local_file" "$tmp" && mv "$tmp" "$target"
+      moved=$((moved + 1))
+    done
+    transfer $moved $skipped $failed
     ;;
   "filesystem download")
     # download -f remove <path> <local folder>; what is not there is said
