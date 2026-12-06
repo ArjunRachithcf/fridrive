@@ -841,10 +841,76 @@ async fn proton_that_lists_but_takes_no_uploads_is_raised_as_an_alert() {
         "the Store was checked meanwhile: {calls}"
     );
 
+    // A restart, with a check due at once, clears nothing either: the
+    // Alert is still the same.
+    drop(client);
+    drop(agent);
+    let tried = uploads(&dirs).len();
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while uploads(&dirs).len() <= tried {
+        assert!(
+            Instant::now() < deadline,
+            "no upload tried since the restart"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = client.status().await.unwrap();
+    assert_eq!(status.alerts.len(), 1, "{status:#?}");
+    assert_eq!(status.alerts[0].since_ms, since);
+
     std::fs::remove_file(dirs.account.join("full")).unwrap();
     every_version_has(&dirs.home, 1, 2).await;
     let status = status_until(&mut client, |s| s.alerts.is_empty()).await;
     assert_eq!(proton_of(&status).failing, None);
+}
+
+#[tokio::test]
+async fn a_catalog_copy_that_gets_through_does_not_cut_short_the_wait_of_failing_uploads() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    // Room for the Catalog's small Copies, not for the packs.
+    std::fs::write(dirs.account.join("nearly-full"), b"").unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("file-0.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    let tried = uploads(&dirs).len();
+    let catalog_puts = |dirs: &Dirs| {
+        let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap();
+        (calls.lines())
+            .filter(|c| c.starts_with("filesystem upload") && c.contains("/catalog-"))
+            .count()
+    };
+    let catalogs = catalog_puts(&dirs);
+
+    // A File saved every 100 ms changes the Catalog, whose Copy gets
+    // through each time the Store is tried; the uploads still wait twice
+    // as long after each failure: about 4 tries in 6 s, where a wait cut
+    // short by each Copy would be about a dozen. Only the most is
+    // asserted: a stalled machine may make none.
+    for i in 1..=60 {
+        std::fs::write(dirs.watched.join(format!("file-{i}.pdf")), format!("{i}")).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let more = uploads(&dirs).len() - tried;
+    assert!(more <= 6, "tried {more} times more");
+    assert!(
+        catalog_puts(&dirs) > catalogs,
+        "no Catalog Copy got through"
+    );
+    let status = client.status().await.unwrap();
+    assert!(proton_of(&status).failing.is_some(), "{status:#?}");
 }
 
 #[tokio::test]
