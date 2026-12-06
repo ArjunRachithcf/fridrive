@@ -367,6 +367,44 @@ async fn waking_from_sleep_tries_a_store_again_at_once() {
 }
 
 #[tokio::test]
+async fn waking_from_sleep_clears_a_disk_found_unplugged_while_nothing_was_written() {
+    let d = dirs();
+    let clock = d.home.with_file_name("clock");
+    // The Stores are asked whether they are usable only as the Agent
+    // starts and when it wakes, and nothing else checks or tries them.
+    let env = [
+        ("FRIDRIVE_CHECK_MS", AN_HOUR),
+        ("FRIDRIVE_RETRY_MS", AN_HOUR),
+        ("FRIDRIVE_REACH_MS", AN_HOUR),
+        ("FRIDRIVE_CATALOG_WAIT_MS", AN_HOUR),
+        ("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap()),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    drop(client);
+    drop(agent);
+
+    // Unplugged while the Agent was stopped: found as it starts.
+    let away = unplug(&d);
+    let agent = start_with(&d.home, 60_000, &env).await;
+    shown_unplugged(&agent, &d).await;
+
+    // Plugged in again during the night: nothing asks before waking.
+    plug(&d, &away);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(store_in(&agent.status().await, &d.disk).failing.is_some());
+
+    // Waking, it is asked and checked at once, which clears it.
+    sleep_a_night(&clock);
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn waking_from_sleep_syncs_at_once() {
     let (a, b) = (dirs(), dirs());
     let clock = a.home.with_file_name("clock");
@@ -508,10 +546,22 @@ async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
     .await;
 }
 
+/// The names of the Catalog Copies' parts in the folder `disk`.
+fn catalog_copies_in(disk: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(disk)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("catalog-"))
+        .collect();
+    names.sort();
+    names
+}
+
 #[tokio::test]
 async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing() {
-    use std::os::unix::fs::PermissionsExt;
     let d = dirs();
+    // The Stores are asked whether they are usable all along, and the
+    // Catalog's Copies are put at once; no timed check.
     let env = [
         ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
         ("FRIDRIVE_CHECK_MS", AN_HOUR),
@@ -525,26 +575,97 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
         .set_rule(fridrive_protocol::Rule { min_copies: 1 })
         .await
         .unwrap();
-    // The disk is there, its marker reads, but it takes nothing: as with
-    // a Catalog too large for a Store, the Store is not what failed.
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    wait_until("the Catalog has a Copy on the disk", async || {
+        !catalog_copies_in(&d.disk).is_empty()
+    })
+    .await;
+
+    // The disk is there and takes writes, but the next Copy cannot be put,
+    // as with a Catalog too large for a Store: something that is no
+    // Copy's part sits under the next generation's name.
+    let first = catalog_copies_in(&d.disk);
+    let next = first[0].replace("-00000001-", "-00000002-");
+    assert_ne!(next, first[0], "{first:?}");
+    std::fs::create_dir(d.disk.join(&next)).unwrap();
+    std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut held = first.clone();
+    held.push(next.clone());
+    held.sort();
+    assert_eq!(catalog_copies_in(&d.disk), held, "the Copy was not put");
+    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
+}
+
+#[tokio::test]
+async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dirs();
+    // The Catalog's Copies are put at once and the Stores checked every
+    // 100 ms; a Store that failed is tried again after 200 ms, as `start`
+    // has it, sooner than the Stores are asked whether they are usable.
+    // None of them may show the disk fine, or say another why, for a while.
+    let env = [
+        ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
+        ("FRIDRIVE_REACH_MS", "1000"),
+    ];
+    let agent = start_with(&d.home, 60_000, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_store(&d.disk, true).await.unwrap();
+    client
+        .set_rule(fridrive_protocol::Rule { min_copies: 2 })
+        .await
+        .unwrap();
+    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&d.watched).await.unwrap();
+    wait_until("the disk holds a Version and the Catalog", async || {
+        let held = std::fs::read_dir(&d.disk).unwrap().count();
+        held > 1 + catalog_copies_in(&d.disk).len() && !catalog_copies_in(&d.disk).is_empty()
+    })
+    .await;
+    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
+
+    // As a disk ext4 remounted read-only: there, its marker reads, but it
+    // takes nothing. A File saved meanwhile needs a Copy there, and the
+    // Catalog's Copy is put again.
     let read_only = std::fs::Permissions::from_mode(0o555);
     std::fs::set_permissions(&d.disk, read_only).unwrap();
+    let writable = std::fs::Permissions::from_mode(0o755);
     if std::fs::write(d.disk.join("probe"), b"").is_ok() {
+        std::fs::set_permissions(&d.disk, writable).unwrap();
         eprintln!("skipped: this user can write to a read-only folder");
         return;
     }
-    std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
-    client.add(&d.watched).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let catalog_copies = std::fs::read_dir(&d.disk)
-        .unwrap()
-        .filter(|e| {
-            let name = e.as_ref().unwrap().file_name();
-            name.to_string_lossy().starts_with("catalog-")
-        })
-        .count();
-    assert_eq!(catalog_copies, 0, "the Catalog's Copy was refused");
-    assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
-    let writable = std::fs::Permissions::from_mode(0o755);
+    std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
+    wait_until("the disk is shown failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_some()
+    })
+    .await;
+    let failing = store_in(&agent.status().await, &d.disk).failing.unwrap();
+    assert!(failing.why.contains("takes no writes"), "{}", failing.why);
+
+    // Still failing, for the same reason and since the same moment, while
+    // the Agent runs and after it restarts.
+    let unchanged = async |agent: &RunningAgent| {
+        let ends = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ends {
+            let now = store_in(&agent.status().await, &d.disk).failing;
+            assert_eq!(now.as_ref(), Some(&failing), "it never flips");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    unchanged(&agent).await;
+    drop(client);
+    drop(agent);
+    let agent = start_with(&d.home, 60_000, &env).await;
+    unchanged(&agent).await;
+
+    // It takes writes again: nobody says so, and it is cleared.
     std::fs::set_permissions(&d.disk, writable).unwrap();
+    wait_until("the disk is no longer failing", async || {
+        store_in(&agent.status().await, &d.disk).failing.is_none()
+    })
+    .await;
 }

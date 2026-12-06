@@ -194,11 +194,62 @@ impl LocalDisk {
     }
 
     /// Fails unless the Store is there to be used now: its folder holds
-    /// this Store's marker. Reads only the marker, so it is cheap enough to
-    /// ask often, such as to find an unplugged disk while nothing is
-    /// written to it.
+    /// this Store's marker. Reads only the marker.
     pub fn reach(&self) -> Result<()> {
         self.folder().map(|_| ())
+    }
+
+    /// Fails unless the Store can take a pack now: its folder holds this
+    /// Store's marker, the folder takes writes (the disk is not mounted
+    /// read-only, as after a cable fault, and this user may write there),
+    /// and the disk is not full: it has a block and a file left, so it
+    /// takes at least the smallest pack. Reads only the marker and what the
+    /// system knows of the folder and its disk, and writes nothing, so it
+    /// is cheap enough to ask often, such as to find an unplugged or full
+    /// disk while nothing is written to it, and leaves a disk that sleeps
+    /// asleep.
+    ///
+    /// Only a disk that takes no pack at all is full: one with room for a
+    /// small pack but not a large one is usable, so the Copies that fit are
+    /// still put there, and a put too large for it fails as any put does.
+    /// What the system does not say of a folder is not seen either: a
+    /// user's quota or a network share's own limits pass here and are found
+    /// when a put fails.
+    ///
+    /// The tests reach a full disk through no folder they can make without
+    /// mounting one, so the full path was checked by hand, in a VM, on a
+    /// small filesystem filled up: it is shown full, and fine once a file
+    /// is removed.
+    pub fn usable(&self) -> Result<()> {
+        self.writable()?;
+        let disk = rustix::fs::statvfs(&self.root).map_err(|e| self.io(e.into()))?;
+        // A disk that counts no blocks or no files, such as some network
+        // shares and virtual disks, says nothing of how many are left.
+        let out_of_blocks = disk.f_blocks > 0 && disk.f_bavail == 0;
+        let out_of_files = disk.f_files > 0 && disk.f_favail == 0;
+        if out_of_blocks || out_of_files {
+            return Err(Error::Failed(format!(
+                "the Store {} is full: its disk has no room left",
+                self.root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Fails unless the Store is there and its folder takes writes: the
+    /// disk is not mounted read-only and this user may write there. Unlike
+    /// `usable`, says nothing of room, which a disk that just refused a
+    /// put may not have given back yet (ZFS and btrfs free a removed
+    /// file's space a few seconds later).
+    pub fn writable(&self) -> Result<()> {
+        let folder = self.folder()?;
+        rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).map_err(|e| {
+            Error::Failed(format!(
+                "the Store {} takes no writes: {}",
+                self.root.display(),
+                std::io::Error::from(e)
+            ))
+        })
     }
 
     /// The Store id in the marker of the folder `root`, if it has one.
