@@ -166,7 +166,8 @@ const LEASE: Duration = Duration::from_secs(40 * 60);
 const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
 /// How soon a write or read of the Catalog that failed, as when it was busy
 /// a long while, is tried again: soon, as nothing is wrong with the Store.
-/// Once only: one that fails again, as on a full disk, waits `RETRY`.
+/// Each time it fails again, as on a full disk, the wait doubles, up to
+/// `RETRY` (see [`catalog_backoff`]).
 const CATALOG_RETRY: Duration = Duration::from_secs(1);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
@@ -232,6 +233,7 @@ pub fn start(
             reached_at: None,
             waiting: None,
             failed: Vec::new(),
+            catalog_waited: None,
         }
     };
     let mut mover = fresh();
@@ -541,7 +543,7 @@ impl Shared {
                     false => self.check_every,
                 },
                 checked: None,
-                catalog_failed: false,
+                catalog_waited: None,
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 lens: HashMap::new(),
@@ -606,9 +608,19 @@ struct Mover {
     waiting: Option<(u32, Instant)>,
     /// What else went wrong in the last round, so each problem is logged once.
     failed: Vec<String>,
+    /// How long the last round waited after the Catalog failed, while it
+    /// keeps failing.
+    catalog_waited: Option<Duration>,
 }
 
 impl Mover {
+    /// How long to wait after the Catalog failed this round.
+    fn catalog_backoff(&mut self) -> Duration {
+        let wait = catalog_backoff(self.catalog_waited, self.shared.retry);
+        self.catalog_waited = Some(wait);
+        wait
+    }
+
     /// Plans, records the Jobs the plan needs and wakes the workers.
     /// Returns when to plan again, if before the next change.
     fn round(&mut self) -> Option<Duration> {
@@ -639,7 +651,7 @@ impl Mover {
             }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
-                Some(self.shared.retry)
+                Some(self.catalog_backoff())
             }
         };
         [again, self.shared.back_in_reach()]
@@ -731,15 +743,12 @@ impl Mover {
         if !facts.is_empty() {
             let recorded = tokio::runtime::Handle::current()
                 .block_on(self.shared.catalog.record(Origin::Automatic, facts));
-            if let Err(e) = recorded {
-                const WHY: &str = "cannot record the Copy Jobs";
-                let before = self.failed.iter().any(|why| why.starts_with(WHY));
-                again = Some(if before {
-                    self.shared.retry
-                } else {
-                    CATALOG_RETRY
-                });
-                failed.push(format!("{WHY}: {e}"));
+            match recorded {
+                Ok(_) => self.catalog_waited = None,
+                Err(e) => {
+                    failed.push(format!("cannot record the Copy Jobs: {e}"));
+                    again = Some(self.catalog_backoff());
+                }
             }
         }
         for why in failed.iter().filter(|why| !self.failed.contains(why)) {
@@ -856,8 +865,9 @@ struct Worker {
     check_every: Duration,
     /// When the Store was last checked; `None` until the first check.
     checked: Option<Instant>,
-    /// Whether the Catalog failed the last time this worker used it.
-    catalog_failed: bool,
+    /// How long this worker last waited after the Catalog failed, while it
+    /// keeps failing.
+    catalog_waited: Option<Duration>,
     /// `State::check_disks` when this worker last went by it.
     disks_checked: u64,
     /// The numbers and names of the packs each Version needs, as the Vault
@@ -937,7 +947,7 @@ impl Worker {
         let lease = match claimed {
             Ok(Some(lease)) => lease,
             Ok(None) if self.skipped.is_empty() => {
-                self.catalog_failed = false;
+                self.catalog_waited = None;
                 return Next::After(check_due);
             }
             Ok(None) => return Next::After(shared.retry.min(check_due)),
@@ -951,7 +961,7 @@ impl Worker {
             Ok(()) => {
                 shared.reached(self.store);
                 self.said = None;
-                self.catalog_failed = false;
+                self.catalog_waited = None;
                 Next::Again
             }
             Err(Failed::Lost) => Next::Again,
@@ -1111,15 +1121,11 @@ impl Worker {
         Ok(())
     }
 
-    /// How long to wait after the Catalog failed: `CATALOG_RETRY` the
-    /// first time, `RETRY` while it keeps failing.
+    /// How long to wait after the Catalog failed.
     fn catalog_wait(&mut self) -> Duration {
-        let again = std::mem::replace(&mut self.catalog_failed, true);
-        if again {
-            self.shared.retry
-        } else {
-            CATALOG_RETRY
-        }
+        let wait = catalog_backoff(self.catalog_waited, self.shared.retry);
+        self.catalog_waited = Some(wait);
+        wait
     }
 
     /// Records as lost every Copy in the Store that lacks one of its packs.
@@ -1407,6 +1413,14 @@ impl Worker {
 
 /// How long until something done every `every`, last done `at`, is due
 /// again; zero when it is, or was never done.
+/// The wait after the Catalog failed, given the last one while it keeps
+/// failing: `CATALOG_RETRY`, then twice the last, up to `retry`. A Catalog
+/// busy a moment is soon written; one that stays unwritable, as on a full
+/// disk, is not tried, nor a Store listed for it, every second.
+fn catalog_backoff(last: Option<Duration>, retry: Duration) -> Duration {
+    last.map_or(CATALOG_RETRY, |last| last * 2).min(retry)
+}
+
 fn due(at: Option<Instant>, every: Duration) -> Duration {
     at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()))
 }

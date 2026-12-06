@@ -54,11 +54,21 @@ pub(crate) const SCHEMA: &str = "
 /// Sets up this connection's triggers, after the tables have their final
 /// columns. They write to the rewind log only while an op is `during`.
 pub(crate) fn watch(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO rewinding (one, ms, count, device, seq)
-         VALUES (1, NULL, NULL, NULL, NULL)",
+    // Written only when not already clear, so opening a Catalog beside
+    // another connection to it (a test, a tool reading it) writes nothing.
+    let clear: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rewinding WHERE ms IS NULL AND count IS NULL
+             AND device IS NULL AND seq IS NULL)",
         [],
+        |r| r.get(0),
     )?;
+    if !clear {
+        db.execute(
+            "INSERT OR REPLACE INTO rewinding (one, ms, count, device, seq)
+             VALUES (1, NULL, NULL, NULL, NULL)",
+            [],
+        )?;
+    }
     for table in TABLES {
         // A rowid alias (`versions.seq`) is restored as the rowid.
         let mut stmt = db.prepare(&format!(

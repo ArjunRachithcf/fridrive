@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 /// Where the Catalog keeps its records.
 pub enum Db {
@@ -1046,6 +1046,20 @@ pub struct Catalog {
     key: DeviceKey,
 }
 
+/// Begins a transaction that writes. It takes the write lock at once
+/// (`BEGIN IMMEDIATE`), so another connection writing makes it wait, up to
+/// the busy timeout: a transaction begun as a reader that then writes is
+/// refused as locked at once, without waiting, when another connection
+/// wrote since it began reading.
+fn writing(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    db.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
+/// [`writing`], for a connection not held mutably.
+fn writing_unchecked(db: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+}
+
 impl Catalog {
     /// Opens the Catalog of `library`. A Catalog keeps the Library it was
     /// opened for; opening it for another is an error.
@@ -1160,7 +1174,7 @@ impl Catalog {
         if unique_paths {
             let rebuilt = conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
-                 BEGIN;
+                 BEGIN IMMEDIATE;
                  CREATE TABLE files_shared (
                      id BLOB PRIMARY KEY,
                      path BLOB,
@@ -1198,7 +1212,7 @@ impl Catalog {
             }
             Some(_) => {}
             None => {
-                let tx = conn.unchecked_transaction()?;
+                let tx = writing_unchecked(&conn)?;
                 // A Catalog made before changes named their Library.
                 log::sign_for(&tx, library, &key)?;
                 tx.execute(
@@ -1245,7 +1259,7 @@ impl Catalog {
             |r| r.get(0),
         )?;
         if has_records && log::empty(&conn)? {
-            let tx = conn.unchecked_transaction()?;
+            let tx = writing_unchecked(&conn)?;
             apply::log_existing(&tx, library, &key, clock.now_ms())?;
             tx.commit()?;
         }
@@ -1253,7 +1267,7 @@ impl Catalog {
         // A Catalog made before the rewind log, or written by an Agent
         // that did not keep it.
         if !rewind::whole(&conn)? {
-            let tx = conn.unchecked_transaction()?;
+            let tx = writing_unchecked(&conn)?;
             rewind::replay(&tx, key.device())?;
             tx.commit()?;
         }
@@ -1288,7 +1302,7 @@ impl Catalog {
     fn write(&self, writes: Vec<Write>) -> Result<()> {
         let me = self.key.device();
         let mut db = self.lock();
-        let tx = db.transaction()?;
+        let tx = writing(&mut db)?;
         let before = Standing::of(&standing::grants(&tx)?, me);
         if let Some(why) = stopped(&tx, &before, me)? {
             return Err(Error(match why {
@@ -1409,7 +1423,7 @@ impl Catalog {
     pub async fn merge(&self, batch: OpBatch) -> Result<MergeReport> {
         let me = self.key.device();
         let mut db = self.lock();
-        let tx = db.transaction()?;
+        let tx = writing(&mut db)?;
         let logged = standing::grants(&tx)?;
         let before = Standing::of(&logged, me);
         let was_stopped = stopped(&tx, &before, me)?.is_some();
