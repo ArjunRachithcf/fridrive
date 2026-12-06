@@ -48,10 +48,11 @@
 //! hour (see `backoff`). It is shown failing in `fri status` (see
 //! `health`), with when it is tried next, until a put or a check reaches it
 //! again; it is said in the log once when it fails and once when it is
-//! back. A put that failed is cleared only by a put that works, or by a
-//! check once no Copy waits to be put there: a Store that lists but takes
-//! no uploads, as a Proton account with no room left, stays failing, and
-//! since when is kept. A Store failing for over a day is an Alert, in `fri status` and,
+//! back. A put that failed is cleared only by a put the Store answers, by
+//! a check once no Copy its worker would take up waits to be put there, or
+//! by a disk found usable again: a Store that lists but takes no uploads,
+//! as a Proton account with no room left, stays failing, and since when is
+//! kept. A Store failing for over a day is an Alert, in `fri status` and,
 //! once, in the log. Its Jobs wait, and its Copies keep counting
 //! meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
@@ -218,8 +219,9 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 }
 
 /// Plans and carries out moves until the Agent stops, telling `health`
-/// how each Store does, leaving out a Store that failed as `retries` says, and trying every Store again when `woke` says the
-/// Device woke from sleep. Keeps which pack each Store's checks read last
+/// how each Store does, leaving out a Store that failed as `retries` says,
+/// and trying every Store again when `woke` says the Device woke from
+/// sleep. Keeps which pack each Store's checks read last
 /// in `home`.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
@@ -274,6 +276,7 @@ pub fn start(
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
+        let mut tried_again = shared.retries.tried_again();
         loop {
             if *stop.borrow() {
                 return;
@@ -328,6 +331,9 @@ pub fn start(
                     _ = changes.next() => break,
                     _ = stop.changed() => return,
                     () = wait => break,
+                    // A Store left out works again, as for a Catalog Copy:
+                    // planned for, and its worker woken, now.
+                    _ = tried_again.changed() => break,
                     // A worker found its Store failing, or refusing a
                     // Version: planned again without it.
                     () = shared.replan.notified() => break,
@@ -506,13 +512,19 @@ impl Shared {
 
     /// `store` was listed whole by a check: used, unless a put to it
     /// failed last and Copies still wait to be put there, which only a put
-    /// that works clears. So a Store that lists but takes no uploads stays
-    /// failing, and becomes an Alert.
-    fn listed(&self, store: StoreId) {
+    /// the Store answers clears. So a Store that lists but takes no uploads
+    /// stays failing, and becomes an Alert. Only the Jobs its worker would
+    /// take up count: not those `passed_over`, nor those of a Version the
+    /// Store holds a different pack for, which no put would clear.
+    fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
         if lock(&self.state).put_failed.contains(&store) {
+            let refused = self.refused_in(store);
             let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
-                jobs.iter()
-                    .any(|j| matches!(j.kind, JobKind::Copy { store: s, .. } if s == store))
+                jobs.iter().any(|j| {
+                    matches!(j.kind, JobKind::Copy { store: s, version }
+                        if s == store && !refused.contains(&version))
+                        && !passed_over.contains_key(&j.job)
+                })
             });
             if waiting {
                 return;
@@ -878,6 +890,11 @@ impl Mover {
                     let mut state = lock(&self.shared.state);
                     if state.unusable.remove(&record.store) {
                         state.check_now.insert(record.store);
+                        // Back, not a Store that lists but takes no puts:
+                        // tried at once, whatever it waited for before.
+                        state.put_failed.remove(&record.store);
+                        drop(state);
+                        self.shared.retries.worked(record.store);
                         changed = true;
                     }
                 }
@@ -1065,7 +1082,7 @@ impl Worker {
                 self.catalog_waited = None;
                 Next::Again
             }
-            // Every Job was left out: nothing shows the Store works.
+            // Nothing was put: nothing shows the Store works.
             Ok(false) => Next::Again,
             Err(Failed::Lost) => Next::Again,
             Err(Failed::Store(e)) => {
@@ -1169,8 +1186,8 @@ impl Worker {
     /// Copy and ends its Job. A Job whose pack cannot be put for another
     /// reason than the Store is left out of the rest: one whose pack the
     /// Store holds different goes to another Store, one whose pack the
-    /// Vault cannot give waits for `RETRY`. Returns whether a Copy was
-    /// recorded.
+    /// Vault cannot give waits for `RETRY`. Returns whether the Store
+    /// answered a put, even with a different pack: it takes puts.
     fn carry_out(
         &mut self,
         store: &Reached,
@@ -1182,6 +1199,7 @@ impl Worker {
         // it is listed before a Copy counts on them.
         let mut carried: Vec<(u32, PackName)> = Vec::new();
         let mut seen = HashSet::new();
+        let mut answered = false;
         for &n in group.iter().flat_map(|(_, packs)| packs) {
             if !seen.insert(n) {
                 continue;
@@ -1195,9 +1213,9 @@ impl Worker {
             while !todo.is_empty() {
                 let batch: Vec<u32> = todo.drain(..store.batch().min(todo.len())).collect();
                 self.renew(&mut group)?;
-                self.put_batch(store, &mut group, &batch)?;
+                answered |= self.put_batch(store, &mut group, &batch)?;
                 if group.is_empty() {
-                    return Ok(false);
+                    return Ok(answered);
                 }
             }
             if carried.is_empty() {
@@ -1253,13 +1271,13 @@ impl Worker {
 
     /// Puts the Vault's packs `batch` into `store` in one put, leaving the
     /// Jobs that need a pack that could not be put for another reason than
-    /// the Store out of `group`.
+    /// the Store out of `group`. Returns whether the Store was given any.
     fn put_batch(
         &mut self,
         store: &Reached,
         group: &mut Vec<(Lease, Vec<u32>)>,
         batch: &[u32],
-    ) -> Result<(), Failed> {
+    ) -> Result<bool, Failed> {
         let (mut names, mut packs) = (Vec::new(), Vec::new());
         for &n in batch {
             // Not held while the Store writes, so the Vault takes new
@@ -1277,7 +1295,7 @@ impl Worker {
             }
         }
         if packs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut failed = None;
         for ((n, name), put) in names.into_iter().zip(store.put_all(&packs)) {
@@ -1295,7 +1313,7 @@ impl Worker {
         }
         match failed {
             Some(e) => Err(Failed::Store(e)),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 
@@ -1395,7 +1413,7 @@ impl Worker {
                 return Ok((lost, false));
             }
         };
-        shared.listed(record.store);
+        shared.listed(record.store, &self.skipped);
         let copies: Vec<&Placement> = placements
             .iter()
             .filter(|p| p.stores.contains(&record.store))

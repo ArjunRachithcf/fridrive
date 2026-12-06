@@ -84,6 +84,7 @@ pub fn start(
     tokio::spawn(async move {
         // Taken before the first read, so no change is missed.
         let mut changes = catalog.changes();
+        let mut tried_again = retries.tried_again();
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(next_close(wait).into()) => {}
@@ -125,7 +126,7 @@ pub fn start(
                 () = wait => {}
                 // A Store left out works again: tried now, not after the
                 // wait.
-                () = retries.tried_again() => {}
+                _ = tried_again.changed() => {}
             }
         }
     });

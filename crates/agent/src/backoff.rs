@@ -8,29 +8,30 @@
 //!
 //! The Mover and the Catalog Copies share one [`Retries`], so a Store that
 //! works again for one, as a disk plugged back in that the Mover finds
-//! usable, or every Store after the Device wakes, is tried again at once by
-//! both: the Catalog Copy, the one a Library is recovered from, never waits
-//! out a wait that grew while the disk was away.
+//! usable, a Proton Drive a Catalog Copy got through to, or every Store
+//! after the Device wakes, is tried again at once by both: neither waits out
+//! a wait that grew while the Store was away, least of all the Catalog
+//! Copy, the one a Library is recovered from.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::StoreId;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 /// The waits of every Store, shared by all that use the Stores.
 pub(crate) struct Retries {
     backoff: Mutex<Backoff>,
-    /// Told when a Store left out may be tried now.
-    again: Notify,
+    /// Changed when a Store left out may be tried now.
+    again: watch::Sender<()>,
 }
 
 impl Retries {
     pub(crate) fn new(first: Duration) -> Retries {
         Retries {
             backoff: Mutex::new(Backoff::new(first)),
-            again: Notify::new(),
+            again: watch::channel(()).0,
         }
     }
 
@@ -43,7 +44,7 @@ impl Retries {
     /// now by all that left it out.
     pub(crate) fn worked(&self, store: StoreId) {
         if self.lock().worked(store) {
-            self.again.notify_one();
+            self.again.send_replace(());
         }
     }
 
@@ -65,13 +66,12 @@ impl Retries {
     /// See [`Backoff::try_now`].
     pub(crate) fn try_now(&self) {
         self.lock().try_now();
-        self.again.notify_one();
+        self.again.send_replace(());
     }
 
-    /// Waits until a Store left out may be tried now. Only one task waits
-    /// on it: the Catalog Copies'.
-    pub(crate) async fn tried_again(&self) {
-        self.again.notified().await
+    /// Changes each time a Store left out may be tried now.
+    pub(crate) fn tried_again(&self) -> watch::Receiver<()> {
+        self.again.subscribe()
     }
 
     fn lock(&self) -> MutexGuard<'_, Backoff> {

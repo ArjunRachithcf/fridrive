@@ -12,8 +12,9 @@
 //! shows it apart, as Copies that should go there have not for that long.
 //!
 //! The file is written, off the async threads, when a failure starts,
-//! changes or ends, or its next try is set; a sync going through alone writes it at most once every
-//! `SYNCS_KEPT_EVERY`, so a busy Library does not write it at every sync.
+//! changes or ends, or its next try is set; a sync going through alone
+//! writes it at most once every `SYNCS_KEPT_EVERY`, so a busy Library does
+//! not write it at every sync.
 //! A stop loses at most that much of when the last syncs were.
 
 use std::collections::BTreeMap;
@@ -84,10 +85,14 @@ impl From<Outage> for Failing {
 impl Health {
     /// What `path` keeps; a missing or unreadable file is a clean slate.
     pub fn open(path: PathBuf) -> Health {
-        let kept = std::fs::read(&path)
+        let mut kept: Kept = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        // The waits are not kept: a Store failing before is tried at once.
+        for outage in kept.stores.values_mut() {
+            outage.retry_ms = None;
+        }
         Health(Arc::new(Inner {
             path,
             kept: Mutex::new(kept),
