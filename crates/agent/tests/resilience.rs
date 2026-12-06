@@ -583,17 +583,30 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
     .await;
 
     // The disk is there and takes writes, but the next Copy cannot be put,
-    // as with a Catalog too large for a Store: something that is no
-    // Copy's part sits under the next generation's name.
-    let first = catalog_copies_in(&d.disk);
-    let next = first[0].replace("-00000001-", "-00000002-");
-    assert_ne!(next, first[0], "{first:?}");
-    std::fs::create_dir(d.disk.join(&next)).unwrap();
+    // as with a Catalog too large for a Store: folders that are no Copy's
+    // parts sit under Catalog Copy names
+    // (catalog-<vault>-<generation>-<step>-<part>-<parts>.pack). One under
+    // the highest generation cannot be removed, so no whole Copy can be
+    // put; once it is there, no new generation starts, and one under the
+    // last change of every generation listed leaves no change to add to.
+    let vault = catalog_copies_in(&d.disk)[0]
+        .split('-')
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let highest = format!("catalog-{vault}-99999999-000-001-001.pack");
+    std::fs::create_dir(d.disk.join(&highest)).unwrap();
+    let generations: std::collections::BTreeSet<String> = catalog_copies_in(&d.disk)
+        .iter()
+        .filter_map(|name| name.split('-').nth(2).map(str::to_owned))
+        .collect();
+    for g in generations.iter().filter(|g| *g != "99999999") {
+        let last = format!("catalog-{vault}-{g}-999-001-001.pack");
+        std::fs::create_dir(d.disk.join(last)).unwrap();
+    }
+    let held = catalog_copies_in(&d.disk);
     std::fs::write(d.watched.join("photo.jpg"), b"second").unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut held = first.clone();
-    held.push(next.clone());
-    held.sort();
     assert_eq!(catalog_copies_in(&d.disk), held, "the Copy was not put");
     assert_eq!(store_in(&agent.status().await, &d.disk).failing, None);
 }
