@@ -60,8 +60,9 @@
 //!
 //! A Device that cannot be reached directly or through a relay is synced
 //! with through a Store used as a mailbox (see `mailbox`): `unreached`
-//! names the Devices whose last sync this Device asked for failed, and
-//! `level_with` what this Catalog held when it last was level with one.
+//! names the Devices whose last sync this Device asked for failed and with
+//! which no sync went through the other way lately either, and
+//! `level_with` what one said it holds in the last sync that went through.
 //! The workers keep trying the Link meanwhile, so sync goes direct again
 //! as soon as one goes through.
 //!
@@ -307,8 +308,11 @@ struct Shared {
     removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// The Devices whose last sync asked here failed.
     unreached: Mutex<std::collections::BTreeSet<DeviceId>>,
-    /// This Catalog's Frontier when each Device last synced level with it.
+    /// What each Device said it holds in its last sync with this one that
+    /// went through, either way.
     level: Mutex<HashMap<DeviceId, Frontier>>,
+    /// When a sync with each Device last went through, either way.
+    went_through: Mutex<HashMap<DeviceId, Instant>>,
 }
 
 impl Default for Shared {
@@ -324,6 +328,7 @@ impl Default for Shared {
             removed_by: Mutex::default(),
             unreached: Mutex::default(),
             level: Mutex::default(),
+            went_through: Mutex::default(),
         }
     }
 }
@@ -603,18 +608,35 @@ impl Links {
         removed_by.iter().copied().collect()
     }
 
-    /// The Devices whose last sync this Device asked for failed, so they
-    /// cannot be reached directly or through a relay now.
+    /// The Devices whose last sync this Device asked for failed, and with
+    /// which no sync went through either way for three times `SYNC_EVERY`
+    /// (and at least five seconds):
+    /// they cannot be reached directly or through a relay now. A Device
+    /// that reaches this one while this one cannot reach it is not
+    /// unreached, as its syncs keep both level.
     pub fn unreached(&self) -> Vec<DeviceId> {
+        let every = crate::mover::ms_from_env("FRIDRIVE_SYNC_MS", SYNC_EVERY);
+        let fresh = (3 * every).max(Duration::from_secs(5));
         let unreached = self.shared.unreached.lock().expect("never poisoned");
-        unreached.iter().copied().collect()
+        let went = self.shared.went_through.lock().expect("never poisoned");
+        (unreached.iter().copied())
+            .filter(|d| went.get(d).is_none_or(|at| at.elapsed() > fresh))
+            .collect()
     }
 
-    /// This Catalog's Frontier when `device` last synced level with it, since
-    /// the Agent started: `device` holds at least every change it names.
+    /// What `device` said it holds in its last sync with this Device that
+    /// went through, either way, since the Agent started: it holds at least
+    /// every change this names.
     pub fn level_with(&self, device: DeviceId) -> Option<Frontier> {
         let level = self.shared.level.lock().expect("never poisoned");
         level.get(&device).cloned()
+    }
+
+    /// A sync with `device` went through, in which it said it holds `holds`.
+    fn went_through(&self, device: DeviceId, holds: Frontier) {
+        (self.shared.level.lock().expect("never poisoned")).insert(device, holds);
+        let mut went = self.shared.went_through.lock().expect("never poisoned");
+        went.insert(device, Instant::now());
     }
 
     /// Whether `device` is still in the Library: a Device removed is synced
@@ -642,12 +664,12 @@ impl Links {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
                 }
-                // Taken before the round: a round in which neither end took
-                // in anything leaves the other Device holding all of it.
-                let before = self.catalog.frontier().ok();
-                let (here, there) = self.sync_round(device).await?;
+                // In a round in which the other Device took in nothing, it
+                // holds what it said at the start of it, whatever it held
+                // back.
+                let (here, there, theirs) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
-                    return Ok(before);
+                    return Ok(Some(theirs));
                 }
             }
             Ok::<Option<Frontier>, String>(None)
@@ -663,8 +685,7 @@ impl Links {
             Ok(level) => {
                 self.health.synced(device, true);
                 if let Some(level) = level {
-                    let mut levels = self.shared.level.lock().expect("never poisoned");
-                    levels.insert(device, level.clone());
+                    self.went_through(device, level.clone());
                 }
             }
             // A Device never heard from, such as one that just joined, or
@@ -678,13 +699,14 @@ impl Links {
         synced.map(|_| ())
     }
 
-    /// One round of `sync`: how many changes were new here, and there.
-    async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64), String> {
+    /// One round of `sync`: how many changes were new here, and there,
+    /// and what the other Device said it holds at its start.
+    async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64, Frontier), String> {
         let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let here = self.exchange(&conn, &mut send, &mut recv).await?;
+            let (here, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -692,7 +714,7 @@ impl Links {
                 .await
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
-            Ok((here, u64::from_le_bytes(added)))
+            Ok((here, u64::from_le_bytes(added), theirs))
         }
         .await;
         // Taken before closing, which would make it this Device's own.
@@ -717,13 +739,14 @@ impl Links {
 
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
-    /// taking in the ones it sends. Returns how many were new here.
+    /// taking in the ones it sends. Returns how many were new here, and
+    /// what the other said it holds.
     async fn exchange(
         &self,
         conn: &Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Frontier), String> {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
@@ -765,7 +788,7 @@ impl Links {
                 None => told.remove(&device),
             };
         }
-        Ok(report.added)
+        Ok((report.added, theirs))
     }
 
     /// Writes the contents of `version`, a Version of `file`, as `device`'s
@@ -1165,7 +1188,7 @@ impl Serving {
         }
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
-        let added = self.links.exchange(conn, &mut send, &mut recv).await?;
+        let (added, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
         if removed {
             tell_removed(conn);
             return Ok(());
@@ -1176,6 +1199,7 @@ impl Serving {
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
         self.links.health.synced(device, false);
+        self.links.went_through(device, theirs);
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())

@@ -90,9 +90,11 @@ const MAGIC: &[u8] = b"fridrive letter 1\n";
 /// What a letter's signature covers before its name and contents.
 const SIGNED: &[u8] = b"fridrive letter 1 signed\0";
 
-/// Reads and writes letters until `stop` says the Library closes.
+/// Reads and writes letters until `stop` says the Library closes; the
+/// last run of letters is kept in `home`.
 #[allow(clippy::too_many_arguments)] // each is a part of the Library
 pub fn start(
+    home: &std::path::Path,
     catalog: Arc<Catalog>,
     links: Links,
     device: DeviceId,
@@ -111,7 +113,10 @@ pub fn start(
         library,
         library_key,
         retries,
-        exchange: Exchange::new(ms_from_env("FRIDRIVE_MAIL_RESEND_MS", RESEND_AFTER)),
+        exchange: Exchange::new(
+            ms_from_env("FRIDRIVE_MAIL_RESEND_MS", RESEND_AFTER),
+            Some(home.join("mailbox-run")),
+        ),
         reached: HashSet::new(),
         tries: HashMap::new(),
         failed: HashMap::new(),
@@ -181,6 +186,7 @@ impl Mailbox {
         let others: BTreeSet<DeviceId> = (devices.iter().copied())
             .filter(|d| *d != self.device)
             .collect();
+        self.exchange.keep_only(&others);
         for &device in &others {
             self.exchange.level(device, self.links.level_with(device));
         }

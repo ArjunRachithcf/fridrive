@@ -166,6 +166,7 @@ impl Library {
             stop.subscribe(),
         );
         mailbox::start(
+            home,
             catalog.clone(),
             links.clone(),
             device,

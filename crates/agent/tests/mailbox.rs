@@ -45,6 +45,8 @@ struct Shared {
     account: PathBuf,
     cli: PathBuf,
     no_links: PathBuf,
+    /// Cuts only the Links B asks for.
+    no_links_from_b: PathBuf,
     a: Dirs,
     b: Dirs,
 }
@@ -74,6 +76,7 @@ fn shared() -> Shared {
         account,
         cli,
         no_links: real.join("no-links"),
+        no_links_from_b: real.join("no-links-from-b"),
         _root: root,
     }
 }
@@ -87,7 +90,7 @@ impl Shared {
                 .env("FRIDRIVE_HOME", home)
                 .env("FRIDRIVE_LINKS", "direct")
                 .env("FRIDRIVE_PROTON_CLI", &self.cli)
-                .env("FRIDRIVE_TEST_NO_LINKS_FILE", &self.no_links)
+                .env("FRIDRIVE_TEST_NO_LINKS_FILE", self.no_links_of(home))
                 .env("FRIDRIVE_PACK_WAIT_MS", "0")
                 .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
                 .env("FRIDRIVE_RETRY_MS", "200")
@@ -147,6 +150,26 @@ impl Shared {
         letters
     }
 
+    /// The file that, while it exists, cuts the Links the Agent in `home`
+    /// asks for.
+    fn no_links_of(&self, home: &Path) -> &Path {
+        match home == self.b.home {
+            true => &self.no_links_from_b,
+            false => &self.no_links,
+        }
+    }
+
+    /// Cuts every Link, both ways.
+    fn cut_links(&self) {
+        std::fs::write(&self.no_links, b"").unwrap();
+        std::fs::write(&self.no_links_from_b, b"").unwrap();
+    }
+
+    fn mend_links(&self) {
+        std::fs::remove_file(&self.no_links).unwrap();
+        let _ = std::fs::remove_file(&self.no_links_from_b);
+    }
+
     fn store(&self) -> PathBuf {
         self.account.join("drive/my-files/FriDrive")
     }
@@ -188,7 +211,7 @@ impl Shared {
                 && other(&b.status().await).last_sync_ms.is_some()
         })
         .await;
-        std::fs::write(&self.no_links, b"").unwrap();
+        self.cut_links();
         wait_until("each shows the other cannot be reached", async || {
             other(&a.status().await).failing.is_some() && other(&b.status().await).failing.is_some()
         })
@@ -261,7 +284,7 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
     .await;
 
     // Neither reaches the other, directly or through a relay.
-    std::fs::write(&s.no_links, b"").unwrap();
+    s.cut_links();
     wait_until("each shows the other cannot be reached", async || {
         other(&a_agent.status().await).failing.is_some()
             && other(&b_agent.status().await).failing.is_some()
@@ -321,7 +344,7 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
     // Once the Link is back, sync goes direct again, and no more letters
     // are written.
     let back_at = now_ms();
-    std::fs::remove_file(&s.no_links).unwrap();
+    s.mend_links();
     wait_until(
         "each is in sync with the other directly again",
         async || {
@@ -457,6 +480,47 @@ async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up
 }
 
 #[tokio::test]
+async fn a_device_reached_one_way_only_is_not_written_to() {
+    let s = shared();
+    let (a_agent, b_agent) = s.two_devices().await;
+    wait_until("A and B have synced", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+            && other(&b_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+    rounds().await;
+    let before = s.letters().len();
+    // B cannot reach A, but A reaches B: A's syncs keep both level.
+    std::fs::write(&s.no_links_from_b, b"").unwrap();
+    wait_until("B shows it cannot reach A", async || {
+        other(&b_agent.status().await).failing.is_some()
+    })
+    .await;
+    for (agent, dirs, name) in [
+        (&a_agent, &s.a, "from-a.txt"),
+        (&b_agent, &s.b, "from-b.txt"),
+    ] {
+        std::fs::write(dirs.watched.join(name), name).unwrap();
+        agent.client().await.add(&dirs.watched).await.unwrap();
+    }
+    wait_until("each lists the other's File", async || {
+        files_on(&b_agent)
+            .await
+            .contains(&s.a.watched.join("from-a.txt"))
+            && files_on(&a_agent)
+                .await
+                .contains(&s.b.watched.join("from-b.txt"))
+    })
+    .await;
+    // Many rounds later, no letter was written since (one A may write while
+    // B is joining, before either synced, and clear away once they have).
+    rounds().await;
+    rounds().await;
+    assert_eq!(s.letters().len(), before);
+    assert_eq!(s.in_store(), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     let s = shared();
     let (a_agent, b_agent) = s.two_devices().await;
@@ -468,7 +532,7 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     // B is off before the Links are cut, so it never finds A unreached
     // and never looks in the mailbox.
     b_agent.sleep();
-    std::fs::write(&s.no_links, b"").unwrap();
+    s.cut_links();
     wait_until("A shows B cannot be reached", async || {
         other(&a_agent.status().await).failing.is_some()
     })
@@ -480,7 +544,7 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     assert!(!waiting.is_empty());
 
     // B comes back on a Link that works, before it ever reads them.
-    std::fs::remove_file(&s.no_links).unwrap();
+    s.mend_links();
     b_agent.wake();
     wait_until("B lists A's File", async || {
         files_on(&b_agent).await.contains(&saved)
@@ -501,6 +565,7 @@ async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {
         a.status().await.files_short == 0
     })
     .await;
+    wait_until("A wrote a letter", async || !s.in_store().is_empty()).await;
     let mut now = s.in_store();
     loop {
         rounds().await;

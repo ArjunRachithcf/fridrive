@@ -21,10 +21,12 @@
 //! The reader answers a letter only when it is fresh (not one read before,
 //! nor of an older run) and it asked, or it added something to the
 //! Catalog, or it showed a letter before it missing (a number seen above
-//! the ones read with none missing). A letter whose changes are held back
-//! for good (`merge` refuses them, as a fork of a rolled-back Device's,
-//! one from a newer FriDrive, or one from a clock far ahead) adds nothing
-//! and gets no answer.
+//! the ones read with none missing). A letter whose changes `merge` holds
+//! back (a fork of a rolled-back Device's for good; one from a newer
+//! FriDrive or a clock far ahead for a while) adds nothing and gets no
+//! answer, unless it asked; once the other read every letter yet lacks
+//! them, the writer sends them again, right away, then after
+//! `RESEND_AFTER`, twice and four times as long.
 //!
 //! The writer writes when there are changes after `sent` the other lacks,
 //! when an answer is due, or when it asks: it asks when it knows nothing of
@@ -35,6 +37,7 @@
 //! `holds`, and asks. Answers never make it send again what it sent.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, DeviceId, Frontier, MergeReport, OpBatch};
@@ -71,6 +74,8 @@ pub struct Outgoing {
     /// What the reader holds once it takes it in, when known.
     covers: Option<Frontier>,
     new_run: bool,
+    /// It sends again changes the reader held back.
+    again: bool,
     /// It carries changes or asks, so it waits for the reader to say it
     /// read it.
     waits: bool,
@@ -136,6 +141,13 @@ struct Peer {
     asked_at: Option<Instant>,
     /// A letter of it needs an answer.
     answer: bool,
+    /// The other read every letter that carried changes, yet lacks some
+    /// it was sent: `merge` held them back.
+    lacking: bool,
+    /// When changes held back were last sent again, and how many times in
+    /// a row.
+    forgot_at: Option<Instant>,
+    forgot: u32,
     theirs: Theirs,
 }
 
@@ -145,25 +157,50 @@ pub struct Exchange {
     resend: Duration,
     /// The last run started, so each is numbered above the one before.
     last_run: u64,
+    /// Where the last run is kept, so a run of a later Agent is numbered
+    /// above it even when the clock was set back.
+    kept: Option<PathBuf>,
 }
 
 impl Exchange {
-    pub fn new(resend: Duration) -> Exchange {
+    /// Asks again after `resend`; keeps the last run in `kept`, if given.
+    pub fn new(resend: Duration, kept: Option<PathBuf>) -> Exchange {
+        let last_run = (kept.as_ref())
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
         Exchange {
             peers: HashMap::new(),
             resend,
-            last_run: 0,
+            last_run,
+            kept,
         }
     }
 
-    /// A run number above every one before: the wall clock in
-    /// milliseconds, so it also stands above those of an earlier Agent.
+    /// A run number above every one before, in this Agent or an earlier
+    /// one: the wall clock in milliseconds, or one more than the last.
     fn next_run(&mut self) -> u64 {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         self.last_run = now.max(self.last_run + 1);
+        if let Some(path) = &self.kept {
+            let aside = path.with_extension("new");
+            let kept = std::fs::write(&aside, self.last_run.to_string())
+                .and_then(|()| std::fs::rename(&aside, path));
+            if let Err(e) = kept {
+                eprintln!(
+                    "fridrive-agent: cannot keep the mailbox's run in {}: {e}",
+                    path.display()
+                );
+            }
+        }
         self.last_run
+    }
+
+    /// Forgets every Device not in `others`, as one removed.
+    pub fn keep_only(&mut self, others: &BTreeSet<DeviceId>) {
+        self.peers.retain(|d, _| others.contains(d));
     }
 
     /// Notes that `device` and this Device were last level at `level`, as
@@ -188,6 +225,9 @@ impl Exchange {
                 missing: false,
                 asked_at: None,
                 answer: false,
+                lacking: false,
+                forgot_at: None,
+                forgot: 0,
                 theirs: Theirs::default(),
             },
         );
@@ -201,13 +241,20 @@ impl Exchange {
             return Ok(report);
         };
         let fresh = peer.theirs.fresh(letter.run, letter.n);
+        // A new run of the other's (an Agent started again, maybe on a
+        // Catalog restored from a backup, ADR 0010): what it holds is what
+        // this letter says, and nothing sent before counts.
+        if letter.run > peer.theirs.run {
+            peer.sent = None;
+        }
         peer.theirs.note(letter.run, letter.n);
-        // A Frontier older than one already known, as in a letter given
-        // back from the trash, says nothing of what it holds now.
+        // A fresh letter says what it holds now, even less than before (a
+        // Catalog restored); an older Frontier in a letter read before, as
+        // one given back from the trash, says nothing.
         let older = (peer.holds.as_ref())
             .is_some_and(|h| h.includes(&letter.frontier) && !letter.frontier.includes(h));
-        if !older {
-            peer.holds = Some(letter.frontier);
+        if fresh || !older {
+            peer.holds = Some(letter.frontier.clone());
         }
         if letter.read_run == peer.run {
             peer.acked = peer.acked.max(letter.read);
@@ -216,6 +263,18 @@ impl Exchange {
             }
             if letter.seen > letter.read && fresh {
                 peer.missing = true;
+            }
+            // It read every letter that carried changes, yet lacks some it
+            // was sent: `merge` held them back, for good (a fork) or for a
+            // while (a clock ahead, an approval not there yet). `letter`
+            // sends them again, while it still lacks them.
+            let lacks_sent =
+                (peer.sent.as_ref()).is_some_and(|sent| !letter.frontier.includes(sent));
+            if fresh && peer.waiting > 0 && letter.read >= peer.waiting && lacks_sent {
+                peer.lacking = true;
+            } else if fresh && !lacks_sent {
+                peer.lacking = false;
+                peer.forgot = 0;
             }
         }
         let gap = peer.theirs.seen() > peer.theirs.read;
@@ -238,7 +297,15 @@ impl Exchange {
             return Ok(None);
         };
         let new_run = peer.missing;
-        let base = match new_run {
+        // Changes held back go again with every change after what it
+        // holds, asking, once it read every letter: right away the first
+        // time, then after `resend`, twice and four times as long.
+        let wait = self.resend * 2u32.pow(peer.forgot.saturating_sub(1).min(2));
+        let again = !new_run
+            && peer.lacking
+            && peer.acked >= peer.waiting
+            && (peer.forgot == 0 || peer.forgot_at.is_none_or(|at| now >= at + wait));
+        let base = match new_run || again {
             true => peer.holds.clone(),
             false => match (&peer.sent, &peer.holds) {
                 (Some(sent), Some(holds)) => Some(sent.joined(holds)),
@@ -247,7 +314,7 @@ impl Exchange {
         };
         let waited = |since: Option<Instant>| since.is_some_and(|t| now >= t + self.resend);
         let may_ask = peer.asked_at.is_none_or(|t| now >= t + self.resend);
-        let asks = new_run || (may_ask && (base.is_none() || waited(peer.unacked_since)));
+        let asks = new_run || again || (may_ask && (base.is_none() || waited(peer.unacked_since)));
         let frontier = catalog.frontier().map_err(|e| e.to_string())?;
         let (ops, covers) = match &base {
             None => (OpBatch::default(), None),
@@ -279,6 +346,7 @@ impl Exchange {
             },
             covers,
             new_run,
+            again,
             waits: news || asks,
         }))
     }
@@ -312,6 +380,10 @@ impl Exchange {
             peer.sent = out.covers;
         }
         peer.answer = false;
+        if out.again {
+            peer.forgot_at = Some(now);
+            peer.forgot += 1;
+        }
         if out.letter.asks {
             peer.asked_at = Some(now);
         }
@@ -320,41 +392,86 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
-    //! Two Catalogs exchanging letters directly, round by round, as the
-    //! mailbox does, with letters lost, changes held back and a Device
-    //! restarted on the way.
+    //! Catalogs exchanging letters directly, round by round, as the mailbox
+    //! does, on clocks the test moves: with letters lost, read twice or
+    //! out of order, changes `merge` holds back (a fork, a clock ahead),
+    //! Devices restarted or restored, and the Links coming and going.
 
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use fridrive_catalog::{Db, DeviceKey, Fact, FileId, LibraryId, Origin, SystemClock};
+    use fridrive_catalog::{Clock, Db, DeviceKey, Fact, FileId, LibraryId, Origin};
 
     use super::*;
 
     const EVERY: Duration = Duration::from_secs(300);
     const RESEND: Duration = Duration::from_secs(6 * 3600);
+    const DAY: usize = 288;
+    const LIBRARY: LibraryId = LibraryId([9; 16]);
+
+    /// A clock the test moves, as the rounds go by.
+    struct TestClock(AtomicU64);
+
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
 
     struct Side {
         catalog: Catalog,
+        clock: Arc<TestClock>,
         me: DeviceId,
         exchange: Exchange,
+        /// Where its Exchange keeps its run.
+        kept: PathBuf,
     }
 
-    async fn two() -> (Side, Side) {
-        let library = LibraryId([9; 16]);
-        let open = |n: u8| {
+    impl Side {
+        fn new(n: u8, dir: &tempfile::TempDir) -> Side {
             let key = DeviceKey::from_bytes(&[n; 32]);
             let me = key.device();
-            let catalog = Catalog::open(Db::Memory, library, key, Arc::new(SystemClock)).unwrap();
+            let clock = Arc::new(TestClock(AtomicU64::new(1_000_000_000)));
+            let catalog = Catalog::open(Db::Memory, LIBRARY, key, clock.clone()).unwrap();
+            let kept = dir.path().join(format!("run-{n}"));
             Side {
                 catalog,
+                clock,
                 me,
-                exchange: Exchange::new(RESEND),
+                exchange: Exchange::new(RESEND, Some(kept.clone())),
+                kept,
             }
-        };
-        let (a, b) = (open(1), open(2));
+        }
+
+        /// The Agent restarts: everything in memory is gone.
+        fn restart(&mut self, other: DeviceId) {
+            self.exchange = Exchange::new(RESEND, Some(self.kept.clone()));
+            self.exchange.level(other, None);
+        }
+
+        fn tick(&self) {
+            self.clock
+                .0
+                .fetch_add(EVERY.as_millis() as u64, Ordering::SeqCst);
+        }
+    }
+
+    struct Pair {
+        a: Side,
+        b: Side,
+        post: Post,
+        now: Instant,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A and B, approved and level, and apart from now on.
+    async fn pair() -> Pair {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = (Side::new(1, &dir), Side::new(2, &dir));
+        let x = DeviceKey::from_bytes(&[3; 32]).device();
         let approve = |d: DeviceId| Fact::DeviceApproved { device: d };
-        let both = vec![approve(a.me), approve(b.me)];
-        a.catalog.record(Origin::User, both).await.unwrap();
+        let all = vec![approve(a.me), approve(b.me), approve(x)];
+        a.catalog.record(Origin::User, all).await.unwrap();
         b.catalog
             .record(Origin::User, vec![approve(a.me)])
             .await
@@ -366,12 +483,17 @@ mod tests {
                 .unwrap();
             to.catalog.merge(ops).await.unwrap();
         }
-        let mut sides = (a, b);
-        let level = sides.0.catalog.frontier().unwrap();
-        let (a_me, b_me) = (sides.0.me, sides.1.me);
-        sides.0.exchange.level(b_me, Some(level.clone()));
-        sides.1.exchange.level(a_me, Some(level));
-        sides
+        let level = a.catalog.frontier().unwrap();
+        assert_eq!(level, b.catalog.frontier().unwrap());
+        a.exchange.level(b.me, Some(level.clone()));
+        b.exchange.level(a.me, Some(level));
+        Pair {
+            a,
+            b,
+            post: Post::default(),
+            now: Instant::now(),
+            _dir: dir,
+        }
     }
 
     async fn save(side: &Side, path: &str) {
@@ -390,44 +512,92 @@ mod tests {
         written: usize,
     }
 
-    /// What a round may do to letters on the way, and to changes taken in.
-    #[derive(Default)]
-    struct Mischief {
-        /// Letters from A lost before B reads them.
-        lose_from_a: usize,
-        /// A's changes B never takes in.
-        refuse: Vec<fridrive_catalog::SignedOp>,
+    /// What happens to A's letters on their way.
+    #[derive(Default, Clone, Copy, PartialEq)]
+    enum Way {
+        #[default]
+        Delivered,
+        /// The next this many are lost.
+        Lost(usize),
+        /// Each arrives twice.
+        Twice,
+        /// Each arrives a round late, after the next one.
+        Late,
+        /// None arrives: B is off.
+        Off,
     }
 
-    /// One round on each side: read what came, then write what is due.
-    async fn round(a: &mut Side, b: &mut Side, post: &mut Post, now: Instant, m: &mut Mischief) {
-        let came = std::mem::take(&mut post.to_a);
-        if let Some(letter) = step(a, b.me, came, now, m).await {
-            post.written += 1;
-            if m.lose_from_a > 0 {
-                m.lose_from_a -= 1;
-            } else {
-                post.to_b.push(letter);
+    impl Pair {
+        /// Runs `rounds` rounds: each side reads what came, then writes
+        /// what is due; A's letters go as `way` says.
+        async fn run(&mut self, rounds: usize, mut way: Way) {
+            let mut late: Vec<Letter> = Vec::new();
+            for _ in 0..rounds {
+                let came = std::mem::take(&mut self.post.to_a);
+                if let Some(letter) = step(&mut self.a, self.b.me, came, self.now).await {
+                    self.post.written += 1;
+                    match way {
+                        Way::Delivered => self.post.to_b.push(letter),
+                        Way::Lost(n) if n > 0 => way = Way::Lost(n - 1),
+                        Way::Lost(_) => self.post.to_b.push(letter),
+                        Way::Twice => {
+                            self.post.to_b.push(letter.clone());
+                            self.post.to_b.push(letter);
+                        }
+                        Way::Late => late.push(letter),
+                        Way::Off => {}
+                    }
+                }
+                if way == Way::Late && late.len() > 1 {
+                    // The newer first, then the one held up.
+                    late.reverse();
+                    self.post.to_b.append(&mut late);
+                }
+                let came = std::mem::take(&mut self.post.to_b);
+                if way == Way::Off {
+                    // B is off: it reads and writes nothing.
+                } else if let Some(letter) = step(&mut self.b, self.a.me, came, self.now).await {
+                    self.post.written += 1;
+                    self.post.to_a.push(letter);
+                }
+                self.now += EVERY;
+                self.a.tick();
+                self.b.tick();
             }
+            self.post.to_b.append(&mut late);
         }
-        let came = std::mem::take(&mut post.to_b);
-        if let Some(letter) = step(b, a.me, came, now, m).await {
-            post.written += 1;
-            post.to_a.push(letter);
+
+        fn level(&self) -> bool {
+            self.a.catalog.frontier().unwrap() == self.b.catalog.frontier().unwrap()
+        }
+
+        /// Runs until A and B are level, at most `rounds`; then two quiet
+        /// days write nothing. Returns how many letters it took.
+        async fn converge(&mut self, rounds: usize) -> usize {
+            for _ in 0..rounds {
+                if self.level() && self.post.to_a.is_empty() && self.post.to_b.is_empty() {
+                    break;
+                }
+                self.run(1, Way::Delivered).await;
+            }
+            assert!(self.level(), "not level after {rounds} rounds");
+            // The answers still due.
+            self.run(2, Way::Delivered).await;
+            let written = self.post.written;
+            self.run(2 * DAY, Way::Delivered).await;
+            assert_eq!(self.post.written, written, "letters went on");
+            written
         }
     }
 
-    /// One side's half of a round: takes in `came`, less the changes it
-    /// refuses, and writes what is due to `to`.
+    /// One side's half of a round: takes in `came` and writes what is due.
     async fn step(
         side: &mut Side,
         to: DeviceId,
         came: Vec<Letter>,
         now: Instant,
-        m: &Mischief,
     ) -> Option<Letter> {
-        for mut letter in came {
-            letter.ops.0.retain(|op| !m.refuse.contains(op));
+        for letter in came {
             side.exchange.take(&side.catalog, letter).await.unwrap();
         }
         let mut out = (side.exchange)
@@ -439,178 +609,225 @@ mod tests {
         Some(letter)
     }
 
-    /// Runs `rounds` rounds from `start`, returning when the clock got to.
-    async fn run(
-        a: &mut Side,
-        b: &mut Side,
-        post: &mut Post,
-        mut now: Instant,
-        rounds: usize,
-        m: &mut Mischief,
-    ) -> Instant {
-        for _ in 0..rounds {
-            round(a, b, post, now, m).await;
-            now += EVERY;
-        }
-        now
-    }
-
-    fn level(a: &Side, b: &Side) -> bool {
-        a.catalog.frontier().unwrap() == b.catalog.frontier().unwrap()
+    /// Rounds in `RESEND`, and a few more.
+    fn resend_rounds() -> usize {
+        (RESEND.as_secs() / EVERY.as_secs()) as usize + 5
     }
 
     #[tokio::test]
-    async fn changes_on_both_sides_meet_and_then_nothing_is_written() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        save(&a, "/a1").await;
-        save(&b, "/b1").await;
-        let now = Instant::now();
+    async fn changes_on_both_sides_meet_even_when_their_letters_cross() {
+        let mut p = pair().await;
+        save(&p.a, "/a1").await;
+        save(&p.b, "/b1").await;
         // Both write in the same round, so the letters cross.
-        let now = run(&mut a, &mut b, &mut post, now, 10, &mut Mischief::default()).await;
-        assert!(level(&a, &b));
-        assert!(post.written <= 4, "{} letters", post.written);
-        let before = post.written;
-        // A day with nothing new: nothing written.
-        run(
-            &mut a,
-            &mut b,
-            &mut post,
-            now,
-            288,
-            &mut Mischief::default(),
-        )
-        .await;
-        assert_eq!(post.written, before);
+        let written = p.converge(10).await;
+        assert!(written <= 4, "{written} letters");
     }
 
     #[tokio::test]
-    async fn a_change_held_back_for_good_costs_no_letters_after_the_first() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        let before = a.catalog.frontier().unwrap();
-        save(&a, "/forked").await;
-        let refused = a.catalog.ops_after(&before).unwrap().0;
-        let refused: Vec<_> = (refused.into_iter())
-            .filter(|op| before.lacks(&OpBatch(vec![op.clone()])) == 1)
-            .collect();
-        assert_eq!(refused.len(), 1);
-        let mut m = Mischief {
-            refuse: refused,
-            ..Mischief::default()
-        };
-        // Three days: B never takes it in, as a change of a fork.
-        let now = run(&mut a, &mut b, &mut post, Instant::now(), 3 * 288, &mut m).await;
-        assert!(!level(&a, &b));
-        // The change, a question once its letter went unanswered, and the
-        // answer to it.
-        assert!(post.written <= 3, "{} letters", post.written);
-        // A later change goes once (B cannot take it either: it follows the
-        // one held back), the same question and answer follow, and then
-        // nothing more for days.
-        let written = post.written;
-        save(&a, "/later").await;
-        let now = run(&mut a, &mut b, &mut post, now, 288, &mut m).await;
-        assert!(post.written <= written + 3, "{} letters", post.written);
-        let written = post.written;
-        run(&mut a, &mut b, &mut post, now, 3 * 288, &mut m).await;
-        assert_eq!(post.written, written);
+    async fn a_letter_read_twice_or_out_of_order_changes_nothing_more() {
+        let mut p = pair().await;
+        save(&p.a, "/1").await;
+        p.run(1, Way::Twice).await;
+        save(&p.a, "/2").await;
+        p.run(1, Way::Late).await;
+        save(&p.a, "/3").await;
+        p.run(2, Way::Late).await;
+        let written = p.converge(resend_rounds() * 2).await;
+        assert!(written <= 10, "{written} letters");
     }
 
     #[tokio::test]
     async fn a_letter_lost_is_sent_again_once_a_later_one_shows_it_missing() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        save(&a, "/lost").await;
-        let mut m = Mischief {
-            lose_from_a: 1,
-            ..Mischief::default()
-        };
-        let now = run(&mut a, &mut b, &mut post, Instant::now(), 2, &mut m).await;
-        assert!(!level(&a, &b));
-        save(&a, "/after").await;
-        let now = run(&mut a, &mut b, &mut post, now, 10, &mut m).await;
-        assert!(level(&a, &b));
-        assert!(post.written <= 6, "{} letters", post.written);
-        quiet(&mut a, &mut b, &mut post, now).await;
+        let mut p = pair().await;
+        save(&p.a, "/lost").await;
+        p.run(2, Way::Lost(1)).await;
+        assert!(!p.level());
+        save(&p.a, "/after").await;
+        let written = p.converge(10).await;
+        assert!(written <= 6, "{written} letters");
     }
 
     #[tokio::test]
     async fn the_last_letter_lost_is_asked_about_and_sent_again() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        save(&a, "/lost").await;
-        let mut m = Mischief {
-            lose_from_a: 1,
-            ..Mischief::default()
-        };
+        let mut p = pair().await;
+        save(&p.a, "/lost").await;
+        p.run(1, Way::Lost(1)).await;
         // Nothing else changes: after `RESEND` A asks, B says what it
         // missed, and A sends it again.
-        let rounds = (RESEND.as_secs() / EVERY.as_secs()) as usize + 5;
-        let now = run(&mut a, &mut b, &mut post, Instant::now(), rounds, &mut m).await;
-        assert!(level(&a, &b));
-        assert!(post.written <= 5, "{} letters", post.written);
-        quiet(&mut a, &mut b, &mut post, now).await;
+        let written = p.converge(resend_rounds()).await;
+        assert!(written <= 5, "{written} letters");
     }
 
     #[tokio::test]
     async fn a_device_away_for_days_is_asked_four_times_a_day_at_most() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        save(&a, "/while-away").await;
-        // For two days B is off: none of A's letters reaches it.
-        let mut m = Mischief {
-            lose_from_a: usize::MAX,
-            ..Mischief::default()
-        };
-        let now = run(&mut a, &mut b, &mut post, Instant::now(), 2 * 288, &mut m).await;
+        let mut p = pair().await;
+        save(&p.a, "/while-away").await;
+        p.run(2 * DAY, Way::Off).await;
         // The change, then a question every six hours.
-        assert!(post.written <= 1 + 8, "{} letters", post.written);
-        // B is back: the next question shows what it missed, and it gets it.
-        let rounds = (RESEND.as_secs() / EVERY.as_secs()) as usize + 5;
-        let now = run(
-            &mut a,
-            &mut b,
-            &mut post,
-            now,
-            rounds,
-            &mut Mischief::default(),
-        )
-        .await;
-        assert!(level(&a, &b));
-        quiet(&mut a, &mut b, &mut post, now).await;
+        assert!(p.post.written <= 1 + 8, "{} letters", p.post.written);
+        // B is back: the next question shows what it missed.
+        p.converge(resend_rounds()).await;
     }
 
     #[tokio::test]
-    async fn a_device_restarted_mid_exchange_asks_and_catches_up() {
-        let (mut a, mut b) = two().await;
-        let mut post = Post::default();
-        save(&a, "/before").await;
-        let now = run(
-            &mut a,
-            &mut b,
-            &mut post,
-            Instant::now(),
-            1,
-            &mut Mischief::default(),
-        )
-        .await;
-        // A restarts: it knows nothing of B, and B's letters in flight
-        // are of runs it never started.
-        a.exchange = Exchange::new(RESEND);
-        a.exchange.level(b.me, None);
-        save(&a, "/after").await;
-        save(&b, "/from-b").await;
-        let now = run(&mut a, &mut b, &mut post, now, 12, &mut Mischief::default()).await;
-        assert!(level(&a, &b));
-        assert!(post.written <= 8, "{} letters", post.written);
-        quiet(&mut a, &mut b, &mut post, now).await;
+    async fn a_change_from_a_clock_ahead_is_sent_again_once_it_can_be_taken_in() {
+        let mut p = pair().await;
+        // Letters already go both ways.
+        save(&p.a, "/a").await;
+        save(&p.b, "/b").await;
+        p.converge(10).await;
+        // B clock is six hours fast: A holds B's change back as from
+        // the future, and every later one of B's after it.
+        p.b.clock.0.fetch_add(6 * 3600 * 1000, Ordering::SeqCst);
+        save(&p.b, "/from-the-future").await;
+        p.run(1, Way::Delivered).await;
+        assert!(!p.level());
+        save(&p.b, "/later").await;
+        p.run(2, Way::Delivered).await;
+        // A writes in the meantime, so B sees A read its letters yet lacks
+        // the changes: B sends them again, asking, and A holds them back
+        // again and answers. B's clock stays fast for four hours.
+        save(&p.a, "/meanwhile").await;
+        p.run(48, Way::Delivered).await;
+        assert!(!p.level());
+        // Its clock is right again and A's passed the change's time too;
+        // with nothing more written on either side, B sends them again
+        // six hours after the last time, and A takes them in.
+        p.b.clock.0.fetch_sub(6 * 3600 * 1000, Ordering::SeqCst);
+        let before = p.post.written;
+        let written = p.converge(2 * resend_rounds()).await - before;
+        assert!(written <= 6, "{written} letters");
     }
 
-    /// Two days with nothing new write nothing.
-    async fn quiet(a: &mut Side, b: &mut Side, post: &mut Post, now: Instant) {
-        let written = post.written;
-        run(a, b, post, now, 2 * 288, &mut Mischief::default()).await;
-        assert_eq!(post.written, written, "letters went on");
+    #[tokio::test]
+    async fn a_fork_held_back_for_good_costs_a_few_letters_a_day() {
+        let mut p = pair().await;
+        // Device X was restored from a backup and made another change under
+        // the same number: A holds one, B the other, and each holds the
+        // other's back for good (`Reused`).
+        let x_key = [3; 32];
+        let forks: [(&Side, &[&str]); 2] = [(&p.a, &["/fork-1", "/fork-1b"]), (&p.b, &["/fork-2"])];
+        for (side, paths) in forks {
+            let x = Catalog::open(
+                Db::Memory,
+                LIBRARY,
+                DeviceKey::from_bytes(&x_key),
+                Arc::new(TestClock(AtomicU64::new(side.clock.now_ms()))),
+            )
+            .unwrap();
+            let ops = side.catalog.ops_after(&Frontier::default()).unwrap();
+            x.merge(ops).await.unwrap();
+            for path in paths {
+                let fact = Fact::FileAdded {
+                    file: FileId::new(),
+                    path: (*path).into(),
+                };
+                x.record(Origin::User, vec![fact]).await.unwrap();
+            }
+            let ops = x.ops_after(&side.catalog.frontier().unwrap()).unwrap();
+            side.catalog.merge(ops).await.unwrap();
+        }
+        save(&p.a, "/a").await;
+        save(&p.b, "/b").await;
+        p.run(DAY, Way::Delivered).await;
+        let first_day = p.post.written;
+        p.run(DAY, Way::Delivered).await;
+        let second_day = p.post.written - first_day;
+        p.run(DAY, Way::Delivered).await;
+        let third_day = p.post.written - first_day - second_day;
+        // The fork goes again right away, then after 6, 12, and every 24
+        // hours, asking, and is answered: a few letters on the first day,
+        // a round trip a day after that, never one a round.
+        assert!(first_day <= 12, "{first_day} letters on the first day");
+        assert!(second_day <= 4, "{second_day} letters on the second day");
+        assert!(third_day <= 4, "{third_day} letters on the third day");
+        // Everything else got through.
+        let has = |side: &Side, path: &str| {
+            (side.catalog.read(fridrive_catalog::FileAt(path.into())))
+                .unwrap()
+                .is_some()
+        };
+        assert!(has(&p.b, "/a") && has(&p.a, "/b"));
+        assert!(has(&p.a, "/fork-1") && !has(&p.a, "/fork-2"));
+        assert!(has(&p.b, "/fork-2") && !has(&p.b, "/fork-1"));
+    }
+
+    #[tokio::test]
+    async fn a_writer_restarted_mid_exchange_asks_and_catches_up() {
+        let mut p = pair().await;
+        save(&p.a, "/before").await;
+        p.run(1, Way::Delivered).await;
+        let b = p.b.me;
+        p.a.restart(b);
+        save(&p.a, "/after").await;
+        save(&p.b, "/from-b").await;
+        let written = p.converge(12).await;
+        assert!(written <= 9, "{written} letters");
+    }
+
+    #[tokio::test]
+    async fn a_reader_restarted_mid_exchange_catches_up() {
+        let mut p = pair().await;
+        save(&p.a, "/1").await;
+        p.run(1, Way::Delivered).await;
+        save(&p.a, "/2").await;
+        let a = p.a.me;
+        p.b.restart(a);
+        let written = p.converge(resend_rounds()).await;
+        assert!(written <= 9, "{written} letters");
+    }
+
+    #[tokio::test]
+    async fn a_catalog_restored_from_a_backup_is_sent_what_it_lost() {
+        let mut p = pair().await;
+        let backup = p.b.catalog.ops_after(&Frontier::default()).unwrap();
+        for n in 0..3 {
+            save(&p.a, &format!("/lost-in-the-restore-{n}")).await;
+        }
+        p.converge(10).await;
+        // B's Catalog comes back from the backup: it lacks A's change, and
+        // its Agent starts again.
+        let key = DeviceKey::from_bytes(&[2; 32]);
+        p.b.catalog = Catalog::open(Db::Memory, LIBRARY, key, p.b.clock.clone()).unwrap();
+        p.b.catalog.merge(backup).await.unwrap();
+        let a = p.a.me;
+        p.b.restart(a);
+        assert!(!p.level());
+        p.converge(12).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_level_from_the_links_starts_over_from_there() {
+        let mut p = pair().await;
+        save(&p.a, "/1").await;
+        p.run(1, Way::Lost(1)).await;
+        // A sync went through for a moment, then the Links went again:
+        // both start over from what it left.
+        let ops =
+            p.a.catalog
+                .ops_after(&p.b.catalog.frontier().unwrap())
+                .unwrap();
+        p.b.catalog.merge(ops).await.unwrap();
+        let level = p.b.catalog.frontier().unwrap();
+        let (a, b) = (p.a.me, p.b.me);
+        p.a.exchange.level(b, Some(level.clone()));
+        p.b.exchange.level(a, Some(level));
+        save(&p.b, "/2").await;
+        p.converge(10).await;
+    }
+
+    #[test]
+    fn a_run_is_numbered_above_the_last_kept_whatever_the_clock_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("run");
+        // A run numbered by a clock far ahead, since set right.
+        let ahead = u64::MAX / 2;
+        std::fs::write(&kept, ahead.to_string()).unwrap();
+        let mut exchange = Exchange::new(RESEND, Some(kept.clone()));
+        let run = exchange.next_run();
+        assert!(run > ahead);
+        let mut again = Exchange::new(RESEND, Some(kept));
+        assert!(again.next_run() > run);
     }
 }
