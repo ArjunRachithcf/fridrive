@@ -405,8 +405,20 @@ pub struct Vault {
     /// chunks, or was closed to be given out, so nothing else may join it.
     /// Every pack before the tail is closed.
     tail_closed: bool,
-    /// Held for the Vault's life, so one directory has one writer.
-    _lock: File,
+    /// Held for the Vault's life, so one directory has one writer. Last, so
+    /// it is given up only once the index is closed.
+    _lock: Lock,
+}
+
+/// The lock on a Vault's directory, given up when dropped. Closing the
+/// file is not enough: a program being started by another thread holds a
+/// copy of the file until it runs, and with it the lock.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// A checked Version's chunks, read one at a time with `next`.
@@ -536,7 +548,7 @@ impl Vault {
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
-            _lock: lock,
+            _lock: Lock(lock),
         };
         if let Some(pending) = pending {
             let (n, end) = vault.tail.unwrap_or((0, 0));

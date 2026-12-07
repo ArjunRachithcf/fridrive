@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fridrive_vault::{Vault, Version};
 
@@ -490,4 +491,22 @@ fn a_pack_changed_since_it_was_first_given_out_is_refused() {
         "{err}"
     );
     assert_eq!(vault.given_hash(n).unwrap(), Some(pack.hash()));
+}
+
+#[test]
+fn a_dropped_vault_can_be_opened_again_at_once_while_programs_start() {
+    // A program started while a Vault is open shares its lock until it
+    // runs, so a dropped Vault must give the lock up by itself.
+    let dir = tempfile::tempdir().unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                std::process::Command::new("true").status().unwrap();
+            }
+        });
+        let opened = (0..300).all(|_| Vault::open(dir.path(), &LIBRARY_KEY).is_ok());
+        done.store(true, Ordering::Relaxed);
+        assert!(opened, "a dropped Vault still held its lock");
+    });
 }
