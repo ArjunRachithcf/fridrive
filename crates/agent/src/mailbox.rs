@@ -60,9 +60,14 @@
 //! The round after the last one with a Device unreached is done only once
 //! it went through: a Store that failed to list, give a letter or take one
 //! to the trash, a letter `merge` failed on that is to be tried again, or
-//! a Store of this Device's left out for failing, makes another round
+//! a Store of this Device's left out for failing, or another Device's
+//! Store reached earlier in this run and not now, makes another round
 //! come, as a listing that fails while the other Device clears its letters
-//! away would otherwise leave this Device's own in the Store.
+//! away would otherwise leave this Device's own in the Store. Another
+//! Device's Store never reached is not waited for: it may be in another
+//! Proton account. So a Store that fails for good (its folder gone, the
+//! CLI signed out) has a round come every `MAIL_EVERY` until it works
+//! again or the Agent restarts, starting the CLI once for each Store.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -125,6 +130,7 @@ pub fn start(
             Some(home.join("mailbox-run")),
         ),
         reached: HashSet::new(),
+        used: HashSet::new(),
         tries: HashMap::new(),
         failed: HashMap::new(),
         // So the first round takes in, or clears away, what an earlier run
@@ -164,6 +170,9 @@ struct Mailbox {
     exchange: Exchange,
     /// Other Devices' Proton Stores whose marker this Device's CLI read.
     reached: HashSet<StoreId>,
+    /// Other Devices' Proton Stores this Device's CLI reached since the
+    /// Agent started, and so may hold its letters.
+    used: HashSet<StoreId>,
     /// How many rounds each letter `merge` failed on was tried.
     tries: HashMap<PackName, u32>,
     /// Why each Store failed last, so each failure is logged once.
@@ -373,7 +382,8 @@ impl Mailbox {
     }
 
     /// Every Proton Drive Store this Device's CLI reaches now, and whether
-    /// none of this Device's own was left out for failing.
+    /// none was left out for failing that may hold this Device's letters:
+    /// one of its own, or another Device's it reached before.
     async fn stores(&mut self) -> (Vec<(StoreId, Arc<ProtonDrive>)>, bool) {
         let records = match self.catalog.read(Stores) {
             Ok(records) => records,
@@ -405,8 +415,10 @@ impl Mailbox {
                 match blocking(store.clone(), |s| s.reach()).await {
                     Ok(()) => {
                         self.reached.insert(id);
+                        self.used.insert(id);
                     }
                     Err(e) => {
+                        all &= !self.used.contains(&id);
                         self.store_failed(id, &e);
                         continue;
                     }

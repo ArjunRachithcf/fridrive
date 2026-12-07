@@ -622,42 +622,62 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
 
 #[tokio::test]
 async fn letters_are_cleared_away_once_the_store_works_again_after_the_devices_go_direct() {
+    cleared_once_the_store_works_again(true).await;
+}
+
+/// B has no Proton Store of its own: it writes its letters into A's, which
+/// its CLI reaches, and must reach it again to clear them away.
+#[tokio::test]
+async fn letters_in_another_devices_store_are_cleared_away_once_it_works_again() {
+    cleared_once_the_store_works_again(false).await;
+}
+
+/// The writer (A, whose Store it is, or B) writes letters while the other
+/// is off; the Store fails just as the Devices reach each other again, and
+/// once it works again a later round clears the letters away.
+async fn cleared_once_the_store_works_again(a_writes: bool) {
     let s = shared().await;
-    let (a_agent, mut b_agent) = s.two_devices().await;
+    let (a_agent, b_agent) = s.two_devices().await;
     wait_until("A and B have synced", async || {
         other(&a_agent.status().await).last_sync_ms.is_some()
             && other(&b_agent.status().await).last_sync_ms.is_some()
     })
     .await;
-    // B is off while apart, so A's letters wait unread.
-    b_agent.sleep();
+    let (writer, mut reader, dirs) = match a_writes {
+        true => (a_agent, b_agent, &s.a),
+        false => (b_agent, a_agent, &s.b),
+    };
+    // The reader is off while apart, so the letters wait unread.
+    reader.sleep();
     s.cut_links();
-    wait_until("A shows B cannot be reached", async || {
-        other(&a_agent.status().await).failing.is_some()
+    wait_until("the writer shows the other cannot be reached", async || {
+        other(&writer.status().await).failing.is_some()
     })
     .await;
-    let saved = s.a.watched.join("while-off.txt");
-    std::fs::write(&saved, b"written while B was off").unwrap();
-    answer(a_agent.client().await.add(&s.a.watched))
+    let saved = dirs.watched.join("while-off.txt");
+    std::fs::write(&saved, b"written while the other was off").unwrap();
+    answer(writer.client().await.add(&dirs.watched))
         .await
         .unwrap();
-    assert!(!settled(&s, &a_agent).await.is_empty());
-
-    // The Store fails just as the Devices reach each other again, so the
-    // round that would clear A's letters away cannot list it.
-    std::fs::write(s.account.join("offline"), b"").unwrap();
-    s.mend_links();
-    b_agent.wake();
-    wait_until("B lists A's File", async || {
-        files_on(&b_agent).await.contains(&saved)
+    wait_until("the writer wrote a letter", async || {
+        !s.in_store().is_empty()
     })
     .await;
-    rounds().await;
-    assert!(!s.in_store().is_empty());
 
-    // Once it works again, a later round clears them away.
+    // The Store fails just as the Devices reach each other again, so the
+    // rounds that would clear the letters away cannot reach or list it.
+    std::fs::write(s.account.join("offline"), b"").unwrap();
+    s.mend_links();
+    reader.wake();
+    wait_until("the other lists the writer's File", async || {
+        files_on(&reader).await.contains(&saved)
+    })
+    .await;
+    // Rounds go by meanwhile, every one failing.
+    rounds().await;
+
     std::fs::remove_file(s.account.join("offline")).unwrap();
-    wait_until("A cleared its letters away", async || {
+    wait_until("the writer cleared its letters away", async || {
         s.in_store().is_empty()
     })
     .await;
