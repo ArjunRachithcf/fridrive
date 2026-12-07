@@ -466,6 +466,8 @@ impl Vault {
             .open(dir.join("lock"))?;
         lock.try_lock()
             .map_err(|e| Error(format!("the Vault in {} is in use: {e}", dir.display())))?;
+        // Given up on every way out from here, a failed open too.
+        let lock = Lock(lock);
 
         let index = Connection::open(dir.join("index.sqlite"))?;
         index.execute_batch(
@@ -548,7 +550,7 @@ impl Vault {
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
-            _lock: Lock(lock),
+            _lock: lock,
         };
         if let Some(pending) = pending {
             let (n, end) = vault.tail.unwrap_or((0, 0));
