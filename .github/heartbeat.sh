@@ -29,7 +29,8 @@ reading() {
   fi
   echo "processes: $(ps -A | wc -l | tr -d ' '), agents: $(pgrep -x fridrive-agent | wc -l | tr -d ' '), fake CLIs: $(ps -Ao command | grep -c '[f]ake-proton-drive')"
   echo "test binaries (pid, elapsed, command):"
-  ps -Ao pid,etime,command | grep '[t]arget/debug/deps' | sed 's|[^ ]*/target/debug/deps/|deps/|' | cut -c1-160
+  ps -Ao pid,etime,command | grep -E '[t]arget/debug/(deps|build)/[^ ]*-[0-9a-f]{16}( |$)' |
+    awk '{ n = split($3, p, "/"); $3 = p[n]; print }' | cut -c1-160
   echo "open fds: $(count lsof -nP), sockets: $(count netstat -an)"
   df -h . | tail -1
   echo "top cpu:"
