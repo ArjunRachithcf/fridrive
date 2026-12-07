@@ -620,6 +620,69 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     assert!(s.trashed() >= waiting.len());
 }
 
+#[tokio::test]
+async fn letters_are_cleared_away_once_the_store_works_again_after_the_devices_go_direct() {
+    cleared_once_the_store_works_again(true).await;
+}
+
+/// B has no Proton Store of its own: it writes its letters into A's, which
+/// its CLI reaches, and must reach it again to clear them away.
+#[tokio::test]
+async fn letters_in_another_devices_store_are_cleared_away_once_it_works_again() {
+    cleared_once_the_store_works_again(false).await;
+}
+
+/// The writer (A, whose Store it is, or B) writes letters while the other
+/// is off; the Store fails just as the Devices reach each other again, and
+/// once it works again a later round clears the letters away.
+async fn cleared_once_the_store_works_again(a_writes: bool) {
+    let s = shared().await;
+    let (a_agent, b_agent) = s.two_devices().await;
+    wait_until("A and B have synced", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+            && other(&b_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+    let (writer, mut reader, dirs) = match a_writes {
+        true => (a_agent, b_agent, &s.a),
+        false => (b_agent, a_agent, &s.b),
+    };
+    // The reader is off while apart, so the letters wait unread.
+    reader.sleep();
+    s.cut_links();
+    wait_until("the writer shows the other cannot be reached", async || {
+        other(&writer.status().await).failing.is_some()
+    })
+    .await;
+    let saved = dirs.watched.join("while-off.txt");
+    std::fs::write(&saved, b"written while the other was off").unwrap();
+    answer(writer.client().await.add(&dirs.watched))
+        .await
+        .unwrap();
+    wait_until("the writer wrote a letter", async || {
+        !s.in_store().is_empty()
+    })
+    .await;
+
+    // The Store fails just as the Devices reach each other again, so the
+    // rounds that would clear the letters away cannot reach or list it.
+    std::fs::write(s.account.join("offline"), b"").unwrap();
+    s.mend_links();
+    reader.wake();
+    wait_until("the other lists the writer's File", async || {
+        files_on(&reader).await.contains(&saved)
+    })
+    .await;
+    // Rounds go by meanwhile, every one failing.
+    rounds().await;
+
+    std::fs::remove_file(s.account.join("offline")).unwrap();
+    wait_until("the writer cleared its letters away", async || {
+        s.in_store().is_empty()
+    })
+    .await;
+}
+
 /// The letters in the Store once A has placed every Copy and the letters
 /// stopped changing.
 async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {

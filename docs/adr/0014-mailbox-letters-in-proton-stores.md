@@ -1,6 +1,6 @@
 # Devices that cannot reach each other leave signed letters in a Proton Store
 
-When two Devices cannot sync directly or through a relay (below), the two exchange Catalog changes as letters in a Proton Drive Store both reach. Rounds come every few minutes, aligned to the clock like Catalog Copies. They run only while some Device is unreached, plus one more after that and one when the Agent starts, to take in what is waiting and clear away a Device's own letters.
+When two Devices cannot sync directly or through a relay (below), the two exchange Catalog changes as letters in a Proton Drive Store both reach. Rounds come every few minutes, aligned to the clock like Catalog Copies. They run only while some Device is unreached, plus one more after that and one when the Agent starts, to take in what is waiting and clear away a Device's own letters; that one comes again until a round goes through, as a Store can fail to list just then.
 
 A letter is a pack like any other, sealed under the Library key and bound to its name (`Pack::seal`), padded like a Catalog Copy's changes (ADR 0012), and signed inside by the writing Device's key over its name and contents.
 

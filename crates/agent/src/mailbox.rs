@@ -56,6 +56,18 @@
 //! 3. moves to the trash its own letters to Devices no longer in the
 //!    Library, and to Devices it has synced level with directly since, so
 //!    no letter outlives the outage it was for.
+//!
+//! The round after the last one with a Device unreached is done only once
+//! it went through: a Store that failed to list, give a letter or take one
+//! to the trash, a letter `merge` failed on that is to be tried again, or
+//! a Store of this Device's left out for failing, or another Device's
+//! Store reached earlier in this run and not now, makes another round
+//! come, as a listing that fails while the other Device clears its letters
+//! away would otherwise leave this Device's own in the Store. Another
+//! Device's Store never reached is not waited for: it may be in another
+//! Proton account. So a Store that fails for good (its folder gone, the
+//! CLI signed out) has a round come every `MAIL_EVERY` until it works
+//! again or the Agent restarts, starting the CLI once for each Store.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -118,6 +130,7 @@ pub fn start(
             Some(home.join("mailbox-run")),
         ),
         reached: HashSet::new(),
+        used: HashSet::new(),
         tries: HashMap::new(),
         failed: HashMap::new(),
         // So the first round takes in, or clears away, what an earlier run
@@ -157,11 +170,15 @@ struct Mailbox {
     exchange: Exchange,
     /// Other Devices' Proton Stores whose marker this Device's CLI read.
     reached: HashSet<StoreId>,
+    /// Other Devices' Proton Stores this Device's CLI reached since the
+    /// Agent started, and so may hold its letters.
+    used: HashSet<StoreId>,
     /// How many rounds each letter `merge` failed on was tried.
     tries: HashMap<PackName, u32>,
     /// Why each Store failed last, so each failure is logged once.
     failed: HashMap<StoreId, String>,
-    /// Whether the next round runs even with no Device unreached.
+    /// Whether the next round runs even with no Device unreached: one
+    /// was in the last round, or that round did not go through.
     apart: bool,
 }
 
@@ -198,8 +215,8 @@ impl Mailbox {
         if unreached.is_empty() && !std::mem::take(&mut self.apart) {
             return;
         }
-        self.apart = !unreached.is_empty();
-        let stores = self.stores().await;
+        // Whether this round went through, so no other is needed.
+        let (stores, mut done) = self.stores().await;
         let mine = tag(&self.library_key, self.device);
         let mut lists = Vec::new();
         for (id, store) in stores {
@@ -210,6 +227,7 @@ impl Mailbox {
                     lists.push((id, store, listed));
                 }
                 Err(e) => {
+                    done = false;
                     self.reached.remove(&id);
                     self.store_failed(id, &e);
                 }
@@ -232,6 +250,7 @@ impl Mailbox {
                     // Gone since the listing.
                     Ok(None) => continue,
                     Err(e) => {
+                        done = false;
                         self.store_failed(*id, &e);
                         break;
                     }
@@ -261,7 +280,7 @@ impl Mailbox {
                             "fridrive-agent: letter {name} in Store {id} put in the trash \
                              unread: {why}"
                         );
-                        self.trash(*id, store, &name).await;
+                        done &= self.trash(*id, store, &name).await;
                     }
                 }
             }
@@ -283,14 +302,17 @@ impl Mailbox {
                         );
                     }
                     self.tries.remove(&name);
-                    self.trash(id, &store, &name).await;
+                    done &= self.trash(id, &store, &name).await;
                 }
                 Err(e) => {
                     eprintln!("fridrive-agent: cannot take in letter {name}: {e}");
-                    *self.tries.entry(name).or_default() += 1;
+                    let tries = self.tries.entry(name).or_default();
+                    *tries += 1;
+                    done &= *tries >= MERGE_TRIES;
                 }
             }
         }
+        self.apart = !unreached.is_empty() || !done;
         if lists.is_empty() {
             return;
         }
@@ -308,20 +330,26 @@ impl Mailbox {
             .collect();
         for (id, store, listed) in &lists {
             for name in names(listed, |to, from| from == mine && !waiting.contains(to)) {
-                self.trash(*id, store, &name).await;
+                if !self.trash(*id, store, &name).await {
+                    self.apart = true;
+                }
             }
         }
     }
 
-    /// Moves the letter `name` in `store` to its trash.
-    async fn trash(&mut self, id: StoreId, store: &Arc<ProtonDrive>, name: &PackName) {
+    /// Moves the letter `name` in `store` to its trash; whether it did.
+    async fn trash(&mut self, id: StoreId, store: &Arc<ProtonDrive>, name: &PackName) -> bool {
         let gone = blocking(store.clone(), {
             let name = name.clone();
             move |s| s.delete(&name)
         })
         .await;
-        if let Err(e) = gone {
-            self.store_failed(id, &e);
+        match gone {
+            Ok(()) => true,
+            Err(e) => {
+                self.store_failed(id, &e);
+                false
+            }
         }
     }
 
@@ -353,16 +381,19 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Every Proton Drive Store this Device's CLI reaches now.
-    async fn stores(&mut self) -> Vec<(StoreId, Arc<ProtonDrive>)> {
+    /// Every Proton Drive Store this Device's CLI reaches now, and whether
+    /// none was left out for failing that may hold this Device's letters:
+    /// one of its own, or another Device's it reached before.
+    async fn stores(&mut self) -> (Vec<(StoreId, Arc<ProtonDrive>)>, bool) {
         let records = match self.catalog.read(Stores) {
             Ok(records) => records,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read the Stores to use as a mailbox: {e}");
-                return Vec::new();
+                return (Vec::new(), false);
             }
         };
         let mut stores = Vec::new();
+        let mut all = true;
         for record in records {
             let StoreKind::Proton { device, folder } = record.kind else {
                 continue;
@@ -374,8 +405,9 @@ impl Mailbox {
                 &marker(&self.library, id),
             ));
             if device == self.device {
-                if self.retries.left(id).is_none() {
-                    stores.push((id, store));
+                match self.retries.left(id) {
+                    None => stores.push((id, store)),
+                    Some(_) => all = false,
                 }
                 continue;
             }
@@ -383,8 +415,10 @@ impl Mailbox {
                 match blocking(store.clone(), |s| s.reach()).await {
                     Ok(()) => {
                         self.reached.insert(id);
+                        self.used.insert(id);
                     }
                     Err(e) => {
+                        all &= !self.used.contains(&id);
                         self.store_failed(id, &e);
                         continue;
                     }
@@ -392,7 +426,7 @@ impl Mailbox {
             }
             stores.push((id, store));
         }
-        stores
+        (stores, all)
     }
 
     fn store_failed(&mut self, store: StoreId, why: &str) {
