@@ -620,6 +620,49 @@ async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
     assert!(s.trashed() >= waiting.len());
 }
 
+#[tokio::test]
+async fn letters_are_cleared_away_once_the_store_works_again_after_the_devices_go_direct() {
+    let s = shared().await;
+    let (a_agent, mut b_agent) = s.two_devices().await;
+    wait_until("A and B have synced", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+            && other(&b_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+    // B is off while apart, so A's letters wait unread.
+    b_agent.sleep();
+    s.cut_links();
+    wait_until("A shows B cannot be reached", async || {
+        other(&a_agent.status().await).failing.is_some()
+    })
+    .await;
+    let saved = s.a.watched.join("while-off.txt");
+    std::fs::write(&saved, b"written while B was off").unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
+    assert!(!settled(&s, &a_agent).await.is_empty());
+
+    // The Store fails just as the Devices reach each other again, so the
+    // round that would clear A's letters away cannot list it.
+    std::fs::write(s.account.join("offline"), b"").unwrap();
+    s.mend_links();
+    b_agent.wake();
+    wait_until("B lists A's File", async || {
+        files_on(&b_agent).await.contains(&saved)
+    })
+    .await;
+    rounds().await;
+    assert!(!s.in_store().is_empty());
+
+    // Once it works again, a later round clears them away.
+    std::fs::remove_file(s.account.join("offline")).unwrap();
+    wait_until("A cleared its letters away", async || {
+        s.in_store().is_empty()
+    })
+    .await;
+}
+
 /// The letters in the Store once A has placed every Copy and the letters
 /// stopped changing.
 async fn settled(s: &Shared, a: &RunningAgent) -> Vec<String> {
