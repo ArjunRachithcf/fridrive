@@ -58,6 +58,13 @@ jobs:
           uname -a; sysctl -n hw.ncpu hw.memsize; bash --version | head -1; command -v sha1sum shasum || true
       - name: build tests
         run: cargo test --workspace --no-run
+      - name: left after build tests
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: unit tests
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -71,6 +78,13 @@ jobs:
           kill $hb
           echo "<<< end unit tests $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after unit tests
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog busy
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -84,6 +98,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog busy $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog busy
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog changes
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -97,6 +118,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog changes $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog changes
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog copies
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -110,6 +138,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog copies $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog copies
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog devices
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -123,6 +158,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog devices $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog devices
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog files
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -136,6 +178,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog files $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog files
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog jobs
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -149,6 +198,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog jobs $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog jobs
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog merge_speed
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -162,6 +218,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog merge_speed $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog merge_speed
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog removal
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -175,6 +238,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog removal $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog removal
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog same_path
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -188,6 +258,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog same_path $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog same_path
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-catalog sync
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -201,6 +278,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-catalog sync $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-catalog sync
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-planner plan
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -214,6 +298,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-planner plan $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-planner plan
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-store catalog
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -227,6 +318,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-store catalog $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-store catalog
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-store store
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -240,6 +338,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-store store $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-store store
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-vault vault
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -253,6 +358,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-vault vault $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-vault vault
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri join
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -266,6 +378,13 @@ jobs:
           kill $hb
           echo "<<< end fri join $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri join
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri recover
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -279,6 +398,13 @@ jobs:
           kill $hb
           echo "<<< end fri recover $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri recover
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri restore
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -292,6 +418,13 @@ jobs:
           kill $hb
           echo "<<< end fri restore $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri restore
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri service
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -305,6 +438,13 @@ jobs:
           kill $hb
           echo "<<< end fri service $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri service
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri status
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -318,6 +458,13 @@ jobs:
           kill $hb
           echo "<<< end fri status $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri status
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri stores
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -331,6 +478,13 @@ jobs:
           kill $hb
           echo "<<< end fri stores $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri stores
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fri version
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -344,6 +498,13 @@ jobs:
           kill $hb
           echo "<<< end fri version $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fri version
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent catalog_copies
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -357,6 +518,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent catalog_copies $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent catalog_copies
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent copies
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -370,6 +538,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent copies $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent copies
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent folders
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -383,6 +558,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent folders $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent folders
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent join
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -396,6 +578,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent join $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent join
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent proton
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -409,6 +598,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent proton $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent proton
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent recover
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -422,6 +618,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent recover $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent recover
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent rejoin
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -435,6 +638,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent rejoin $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent rejoin
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent resilience
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -448,6 +658,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent resilience $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent resilience
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent restore
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -461,6 +678,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent restore $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent restore
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent same_path
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -474,6 +698,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent same_path $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent same_path
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent socket
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -487,6 +718,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent socket $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent socket
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent stores
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -500,6 +738,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent stores $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent stores
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent sync
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -513,6 +758,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent sync $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent sync
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent version
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -526,6 +778,13 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent version $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent version
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
       - name: fridrive-agent mailbox
         if: ${{ !cancelled() }}
         timeout-minutes: 8
@@ -539,3 +798,10 @@ jobs:
           kill $hb
           echo "<<< end fridrive-agent mailbox $(date -u +%H:%M:%S) status $status"
           exit $status
+      - name: left after fridrive-agent mailbox
+        if: always()
+        run: |
+          echo "agents:"; pgrep -fl fridrive-agent || true
+          echo "fake CLIs:"; pgrep -fl fake-proton-drive || true; pgrep -fl proton-drive || true
+          echo "hold/hang/sleep:"; pgrep -fl 'hold|hang|sleep' || true
+          echo "processes: $(ps -A | wc -l | tr -d ' ')"
