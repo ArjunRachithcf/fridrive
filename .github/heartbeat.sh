@@ -27,8 +27,9 @@ reading() {
   else
     free -m
   fi
-  echo "processes: $(ps -A | wc -l | tr -d ' '), agents: $(pgrep -x fridrive-agent | wc -l | tr -d ' '), fake CLIs: $(pgrep -f fake-proton-drive | wc -l | tr -d ' ')"
-  echo "test binary: $(pgrep -fl target/debug/deps | tr '\n' ';' | cut -c1-300)"
+  echo "processes: $(ps -A | wc -l | tr -d ' '), agents: $(pgrep -x fridrive-agent | wc -l | tr -d ' '), fake CLIs: $(ps -Ao command | grep -c '[f]ake-proton-drive')"
+  echo "test binaries (pid, elapsed, command):"
+  ps -Ao pid,etime,command | grep '[t]arget/debug/deps' | sed 's|[^ ]*/target/debug/deps/|deps/|' | cut -c1-160
   echo "open fds: $(count lsof -nP), sockets: $(count netstat -an)"
   df -h . | tail -1
   echo "top cpu:"
@@ -42,7 +43,7 @@ post() {
     echo "run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT, job $GITHUB_JOB ($RUNNER_OS), updated $(date -u +%H:%M:%S), $n readings"
     echo
     echo '```'
-    ls "$dir"/r.* | sort -t. -k2 -n | tail -20 | xargs cat | cut -c1-160
+    for i in $(seq $((n > 20 ? n - 19 : 1)) $n); do cat "$dir/r.$i"; done | cut -c1-160
     echo '```'
   } | jq -Rs '{body: .}' > "$dir/body.json"
   if [ -z "$comment" ]; then
