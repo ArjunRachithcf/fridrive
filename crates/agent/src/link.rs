@@ -160,6 +160,11 @@ impl EndpointHooks for PostQuantumOnly {
     }
 }
 
+/// Whether `FRIDRIVE_LINKS=direct` keeps Links to direct addresses.
+fn direct() -> bool {
+    std::env::var_os("FRIDRIVE_LINKS").is_some_and(|v| v == "direct")
+}
+
 /// Binds this Device's endpoint. The post-quantum group is offered first,
 /// so two FriDrive Devices always agree on it; the classical groups stay
 /// in the list only for the relays' and address lookup's own TLS, which
@@ -180,7 +185,7 @@ async fn bind(device_key: &[u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, St
         .secret_key(SecretKey::from_bytes(device_key))
         .alpns(alpns)
         .hooks(PostQuantumOnly);
-    if std::env::var_os("FRIDRIVE_LINKS").is_some_and(|v| v == "direct") {
+    if direct() {
         builder = builder.relay_mode(RelayMode::Disabled);
     } else {
         use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
@@ -383,10 +388,17 @@ impl Addresses {
             .contains_key(&device)
     }
 
-    /// How to reach `device`: the addresses last heard, or only its key.
+    /// How to reach `device`: the addresses last heard, or only its key,
+    /// for address lookup to find. Without lookup a Device never heard
+    /// from cannot be reached: by its key alone, iroh would try where it
+    /// last saw that key, such as the connection the Device asked to join
+    /// over, gone once it joined, and wait there in vain.
     fn of(&self, device: DeviceId) -> Result<EndpointAddr, String> {
         if let Some(addr) = self.known.lock().expect("never poisoned").get(&device) {
             return Ok(addr.clone());
+        }
+        if direct() {
+            return Err("cannot reach the other Device: not heard from yet".to_owned());
         }
         let id = iroh::PublicKey::from_bytes(&device.0)
             .map_err(|e| format!("Device {device} has no usable key: {e}"))?;
@@ -783,7 +795,7 @@ impl Links {
                 secret,
                 until: Instant::now() + JOIN_WAIT,
             });
-        if std::env::var_os("FRIDRIVE_LINKS").is_none_or(|v| v != "direct") {
+        if !direct() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
         Ok(ticket(&self.endpoint.addr(), &secret))
