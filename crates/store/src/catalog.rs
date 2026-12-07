@@ -242,8 +242,9 @@ fn put_step(
 
 /// The size `len` bytes are padded to, so a step's size shows only
 /// roughly how large the Catalog or its changes are, and not how much each
-/// change added.
-fn padded(len: usize) -> usize {
+/// change added: 64 KB, or sizes a quarter apart above it. Sealed packs of
+/// other kinds, such as the mailbox's letters, are padded the same way.
+pub fn padded(len: usize) -> usize {
     let mut size = PAD_STEP;
     while size < len {
         size = (size + size / 4).next_multiple_of(PAD_STEP);

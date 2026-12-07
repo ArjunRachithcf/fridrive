@@ -116,9 +116,15 @@ fn files(dir: &Path, ext: &str) -> BTreeMap<String, Vec<u8>> {
                 .unwrap()
                 .starts_with("catalog-")
         })
-        .map(|p| {
+        // The Agent may remove or replace a file between listing and
+        // reading it: one gone is left out, as if listed a moment later.
+        .filter_map(|p| {
             let name = p.file_name().unwrap().to_str().unwrap().to_owned();
-            (name, std::fs::read(&p).unwrap())
+            match std::fs::read(&p) {
+                Ok(bytes) => Some((name, bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("cannot read {}: {e}", p.display()),
+            }
         })
         .collect()
 }

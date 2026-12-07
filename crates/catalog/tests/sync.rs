@@ -1227,6 +1227,43 @@ async fn batches_cut_to_a_size_converge_over_several_rounds() {
     assert_eq!(a.catalog.read(Summary).unwrap().files, 6);
 }
 
+/// As the mailbox keeps track of what another Catalog holds without asking
+/// it: what it lacks of a batch, what it holds once it takes one in, and
+/// whether one Frontier holds all of another.
+#[tokio::test]
+async fn a_frontier_says_what_a_batch_brings_and_where_it_leads() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    send(b, a).await;
+    let level = b.catalog.frontier().unwrap();
+    assert_eq!(level, a.catalog.frontier().unwrap());
+    for n in 0..5u64 {
+        let file = FileId::new();
+        let path = format!("/l/{n}");
+        let fact = Fact::FileAdded {
+            file,
+            path: path.into(),
+        };
+        a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+    }
+    let now = a.catalog.frontier().unwrap();
+    assert!(now.includes(&level) && !level.includes(&now));
+    // Level, nothing to bring, though the batch names where both stand.
+    let nothing = a.catalog.ops_after(&now).unwrap();
+    assert_eq!(now.lacks(&nothing), 0);
+    assert_eq!(now.with(&nothing), now);
+    // Cut short, the batch leads part of the way, and the next one the rest.
+    let part = a.catalog.ops_after_within(&level, 400).unwrap();
+    let lacked = level.lacks(&part);
+    assert!(lacked > 0 && lacked < 5, "{lacked}");
+    let after = level.with(&part);
+    b.catalog.merge(part).await.unwrap();
+    assert_eq!(b.catalog.frontier().unwrap(), after);
+    let rest = a.catalog.ops_after(&after).unwrap();
+    assert_eq!(after.lacks(&rest), 5 - lacked);
+    assert_eq!(after.with(&rest), now);
+}
+
 /// As a Catalog Copy holds the log: whole once, then each change after it.
 #[tokio::test]
 async fn a_whole_log_and_the_changes_after_it_read_as_one_batch_rebuild_the_catalog() {

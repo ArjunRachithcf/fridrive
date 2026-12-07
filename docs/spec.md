@@ -59,7 +59,7 @@ Each Device runs one Agent that owns all state; the Flutter app, `fri`, the macO
 | Prover | `compare(a, b) → Outcome` | Text normalisation, page renders and SSIM, photo and video fingerprints, the measured values behind each Outcome |
 | Sources | report Files seen | File watching (FSEvents, inotify), Apple Photos, Paperless, mail, iCloud |
 
-Swap points exist only where two real implementations do, plus a fake one for tests: Store (local disk, Proton CLI, rclone), Link (iroh, a Store used as mailbox), Drive (File Provider, FUSE), OCR (Apple Vision, Tesseract) and Model (llama.cpp, a cloud key). Meaning-based search compares document embeddings directly in v1, with an index added past about 200,000 vectors.
+Swap points exist only where two real implementations do, plus a fake one for tests: Store (local disk, Proton CLI, rclone), Drive (File Provider, FUSE), OCR (Apple Vision, Tesseract) and Model (llama.cpp, a cloud key). Links are iroh, with a Store used as a mailbox as the fallback; the two share too little to sit behind one swap point (ADR 0014). Meaning-based search compares document embeddings directly in v1, with an index added past about 200,000 vectors.
 
 Decisions behind this shape are recorded in the repository's `docs/adr`: only encrypted Copies count (0001), one Agent with thin clients (0002), our own change log (0003), one repository (0004), Stores hold packs (0005), Jobs are Catalog records (0006), JSON-RPC instead of flutter_rust_bridge (0007), post-quantum Links between Devices (0008).
 
@@ -106,7 +106,7 @@ The user sets rules once; the agents move encrypted packs between devices and St
 
 - Peer-to-peer between devices (iroh): direct on the same network, hole-punched or relayed when away.
 - Default relays: the free public iroh (n0) relays; a one-command relay for self-hosting on a server or NAS.
-- Fallback: when no peer or relay is reachable, devices exchange through a Store used as a mailbox (Proton or S3).
+- Fallback: when no peer or relay is reachable, devices exchange through a Store used as a mailbox (Proton or S3): signed, sealed letters of Catalog changes, each change sent once while a Device is away (ADR 0014).
 - Bulk transfers prefer the nearest copy: same network first, then Stores.
 
 **Stor****es and Source****s**
