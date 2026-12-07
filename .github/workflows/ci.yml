@@ -23,15 +23,12 @@ jobs:
       - run: cargo test --workspace
         timeout-minutes: 25
 
-  # A/B on 7-macos-diagnose: the same single test step three ways, to see
-  # whether the heartbeat is what keeps the macOS runner alive. Each has the
-  # CPU watchdog beside it, which kills an Agent or test binary spinning for
-  # three minutes and records it on #77.
+  # On 7-macos-diagnose: which half of the full heartbeat keeps the macOS
+  # runner alive. The same single test step with no heartbeat, with only a
+  # request to GitHub every 30 s, and with only the local readings (the
+  # heartbeat posts nothing without HEARTBEAT_ISSUE).
   macos-no-heartbeat:
     runs-on: macos-latest
-    permissions:
-      contents: read
-      issues: write
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -40,25 +37,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo test --workspace
+      - run: cargo test --workspace
         timeout-minutes: 25
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WATCHDOG_ISSUE: 77
-        run: |
-          .github/watchdog.sh &
-          wd=$!
-          set +e
-          cargo test --workspace
-          status=$?
-          kill $wd
-          exit $status
 
-  macos-echo-heartbeat:
+  macos-network-only:
     runs-on: macos-latest
-    permissions:
-      contents: read
-      issues: write
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -69,27 +52,17 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test --workspace
         timeout-minutes: 25
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WATCHDOG_ISSUE: 77
         run: |
-          .github/watchdog.sh &
-          wd=$!
-          while :; do date; sleep 30; done &
+          while :; do curl -sS -o /dev/null -w '%{http_code}\n' https://api.github.com/zen; sleep 30; done &
           hb=$!
           set +e
           cargo test --workspace
           status=$?
-          kill $wd $hb
+          kill $hb
           exit $status
 
-  # The full heartbeat keeps its last readings in a comment on #77, which
-  # outlives a lost runner.
-  macos-full-heartbeat:
+  macos-process-only:
     runs-on: macos-latest
-    permissions:
-      contents: read
-      issues: write
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -100,17 +73,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test --workspace
         timeout-minutes: 25
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WATCHDOG_ISSUE: 77
-          HEARTBEAT_ISSUE: 77
         run: |
-          .github/watchdog.sh &
-          wd=$!
           .github/heartbeat.sh &
           hb=$!
           set +e
           cargo test --workspace
           status=$?
-          kill $wd $hb
+          kill $hb
           exit $status
