@@ -23,10 +23,45 @@ jobs:
       - run: cargo test --workspace
         timeout-minutes: 25
 
-  # The PR's macOS test step as it is, with the heartbeat beside it. The
-  # heartbeat keeps its last readings in a comment on #77, which outlives
-  # a lost runner.
-  macos-single-step:
+  # A/B on 7-macos-diagnose: the same single test step three ways, to see
+  # whether the heartbeat is what keeps the macOS runner alive.
+  macos-no-heartbeat:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+        timeout-minutes: 25
+
+  macos-echo-heartbeat:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test --workspace
+        timeout-minutes: 25
+        run: |
+          while :; do date; sleep 30; done &
+          hb=$!
+          set +e
+          cargo test --workspace
+          status=$?
+          kill $hb
+          exit $status
+
+  # The full heartbeat keeps its last readings in a comment on #77, which
+  # outlives a lost runner.
+  macos-full-heartbeat:
     runs-on: macos-latest
     permissions:
       contents: read
