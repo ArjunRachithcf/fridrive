@@ -14,9 +14,11 @@ struct RunningAgent {
     socket: PathBuf,
 }
 
-/// Kills the Agent outright, as a crash or power cut would.
+/// Kills the Agent outright, as a crash or power cut would; one stopped
+/// by `sleep` is continued first, even when the test failed meanwhile.
 impl Drop for RunningAgent {
     fn drop(&mut self) {
+        self.signal(libc::SIGCONT);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -56,6 +58,8 @@ struct Dirs {
 }
 
 struct Shared {
+    /// Dropped last, after the Agents.
+    _turn: tokio::sync::SemaphorePermit<'static>,
     _root: tempfile::TempDir,
     account: PathBuf,
     cli: PathBuf,
@@ -66,7 +70,13 @@ struct Shared {
     b: Dirs,
 }
 
-fn shared() -> Shared {
+/// Tests that may run at once: each runs two Agents, each starting the
+/// Proton CLI every round, which a small machine (a CI runner) cannot
+/// keep up with many of at once.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn shared() -> Shared {
+    let turn = TURNS.acquire().await.expect("never closed");
     let root = tempfile::tempdir().unwrap();
     let real = std::fs::canonicalize(root.path()).unwrap();
     let device = |name: &str| {
@@ -93,6 +103,7 @@ fn shared() -> Shared {
         no_links: real.join("no-links"),
         no_links_from_b: real.join("no-links-from-b"),
         _root: root,
+        _turn: turn,
     }
 }
 
@@ -242,21 +253,32 @@ impl Shared {
 
 impl RunningAgent {
     /// Stops the Agent where it is, as a Device asleep or off: it does
-    /// nothing until `wake`.
-    fn sleep(&self) {
-        // SAFETY: a signal to a child process this test started.
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGSTOP) },
-            0
-        );
+    /// nothing until `wake`, or until it is dropped.
+    fn sleep(&mut self) {
+        assert!(self.signal(libc::SIGSTOP), "the Agent is not running");
     }
 
-    fn wake(&self) {
-        // SAFETY: as in `sleep`.
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) },
-            0
-        );
+    fn wake(&mut self) {
+        assert!(self.signal(libc::SIGCONT), "the Agent is not running");
+    }
+
+    /// Sends `signal` to this Agent's process alone, while it has not been
+    /// waited for: until then its pid cannot be another process's.
+    /// Whether it was sent.
+    fn signal(&mut self, signal: libc::c_int) -> bool {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            return false;
+        };
+        // Never 0 or negative, which would signal a process group.
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: a signal to one child process this test started and has
+        // not waited for.
+        unsafe { libc::kill(pid, signal) == 0 }
     }
 }
 
@@ -297,7 +319,7 @@ async fn files_on(agent: &RunningAgent) -> Vec<PathBuf> {
 
 #[tokio::test]
 async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_once_they_can() {
-    let s = shared();
+    let s = shared().await;
     let (a_agent, b_agent) = s.two_devices().await;
     wait_until("A and B have synced", async || {
         let (a_seen, b_seen) = (
@@ -407,8 +429,8 @@ async fn devices_that_cannot_reach_each_other_sync_through_proton_and_go_direct_
 
 #[tokio::test]
 async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_again() {
-    let s = shared();
-    let (a_agent, b_agent) = s.two_devices().await;
+    let s = shared().await;
+    let (a_agent, mut b_agent) = s.two_devices().await;
     s.cut(&a_agent, &b_agent).await;
 
     // B is off. A's changes (the File, then its Copies) each go out once,
@@ -466,7 +488,7 @@ async fn each_change_goes_out_once_while_a_device_is_away_and_one_lost_is_sent_a
 
 #[tokio::test]
 async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up() {
-    let s = shared();
+    let s = shared().await;
     let (a_agent, b_agent) = s.two_devices().await;
     s.cut(&a_agent, &b_agent).await;
     let first = s.a.watched.join("first.txt");
@@ -517,7 +539,7 @@ async fn a_device_restarted_while_apart_asks_what_the_other_holds_and_catches_up
 
 #[tokio::test]
 async fn a_device_reached_one_way_only_is_not_written_to() {
-    let s = shared();
+    let s = shared().await;
     let (a_agent, b_agent) = s.two_devices().await;
     wait_until("A and B have synced", async || {
         other(&a_agent.status().await).last_sync_ms.is_some()
@@ -560,8 +582,8 @@ async fn a_device_reached_one_way_only_is_not_written_to() {
 
 #[tokio::test]
 async fn letters_never_read_are_cleared_away_once_the_devices_sync_directly() {
-    let s = shared();
-    let (a_agent, b_agent) = s.two_devices().await;
+    let s = shared().await;
+    let (a_agent, mut b_agent) = s.two_devices().await;
     wait_until("A and B have synced", async || {
         other(&a_agent.status().await).last_sync_ms.is_some()
             && other(&b_agent.status().await).last_sync_ms.is_some()

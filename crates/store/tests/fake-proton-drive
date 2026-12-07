@@ -21,7 +21,8 @@
 #              account has no room left
 #   nearly-full  an upload fails each file it would add but a Catalog
 #              Copy's (catalog-*), as when the account has a few MB left
-# Each command run is added to calls there.
+# Each command run is added to calls there. A wait above ends when the
+# program that ran this one is gone, so none outlives its test.
 
 set -u
 root="${FAKE_PROTON:-$(dirname "$0")}"
@@ -58,27 +59,55 @@ resolve() {
   echo "$cur"
 }
 
+# Waits while the file $1 exists, as long as whatever ran this is there.
+wait_while() {
+  while [ -e "$1" ]; do
+    kill -0 "$PPID" 2> /dev/null || exit 1
+    sleep 0.05
+  done
+}
+
+# The SHA-1 of each file named, one a line, in one run for them all.
 sha1() {
   if command -v sha1sum > /dev/null; then
-    sha1sum "$1" | cut -d' ' -f1
+    sha1sum "$@" | cut -d' ' -f1
   else
-    shasum -a 1 "$1" | cut -d' ' -f1
+    shasum -a 1 "$@" | cut -d' ' -f1
   fi
 }
 
-node() {
-  local name
-  name=$(basename "$1")
-  if [ -d "$1" ]; then
-    printf '{"name":{"ok":true,"value":"%s"},"type":"folder"}' "$name"
-  else
-    if [ -e "$root/draft" ]; then
+# Prints the nodes of the paths given, comma-separated; the sizes and
+# digests of all their files come from one run of each tool, so a listing
+# starts a handful of programs, not a few for every file.
+nodes() {
+  local f i=0 files=() sizes=() sums=() first=1 name
+  for f in "$@"; do
+    [ -f "$f" ] && files+=("$f")
+  done
+  if [ ${#files[@]} -gt 0 ] && [ ! -e "$root/draft" ]; then
+    # `wc` adds a total after two or more; only the first lines count.
+    while read -r f _; do sizes+=("$f"); done < <(wc -c "${files[@]}" | head -n ${#files[@]})
+    while read -r f; do sums+=("$f"); done < <(sha1 "${files[@]}")
+    # A file gone midway: fail, as a listing cut short would.
+    if [ ${#sizes[@]} -ne ${#files[@]} ] || [ ${#sums[@]} -ne ${#files[@]} ]; then
+      echo "Error: the folder changed while it was listed" >&2
+      exit 1
+    fi
+  fi
+  for f in "$@"; do
+    [ $first = 1 ] || echo ","
+    first=0
+    name=$(basename "$f")
+    if [ -d "$f" ]; then
+      printf '{"name":{"ok":true,"value":"%s"},"type":"folder"}' "$name"
+    elif [ -e "$root/draft" ]; then
       printf '{"name":{"ok":true,"value":"%s"},"type":"file"}' "$name"
     else
       printf '{"name":{"ok":true,"value":"%s"},"type":"file","activeRevision":{"state":"active","claimedSize":%s,"claimedDigests":{"sha1":"%s"}}}' \
-        "$name" "$(wc -c < "$1" | tr -d ' ')" "$(sha1 "$1")"
+        "$name" "${sizes[$i]}" "${sums[$i]}"
+      i=$((i + 1))
     fi
-  fi
+  done
 }
 
 transfer() {
@@ -94,24 +123,23 @@ transfer() {
 
 case "$1 $2" in
   "filesystem list")
-    while [ -e "$root/hang" ]; do sleep 0.05; done
+    wait_while "$root/hang"
     [ "$3" = -t ] && shift 2
     dir=$(resolve "$3") || exit 1
-    echo "["
-    first=1
+    listed=()
     for f in "$dir"/*; do
       [ -e "$f" ] || continue
       [ "${4:-}" = file ] && [ -d "$f" ] && continue
-      [ $first = 1 ] || echo ","
-      first=0
-      node "$f"
+      listed+=("$f")
     done
+    echo "["
+    [ ${#listed[@]} -gt 0 ] && nodes "${listed[@]}"
     echo
     echo "]"
     ;;
   "filesystem info")
     f=$(resolve "$3") || exit 1
-    node "$f"
+    nodes "$f"
     echo
     ;;
   "filesystem create-folder")
@@ -121,7 +149,7 @@ case "$1 $2" in
       exit 1
     fi
     mkdir "$dir/$4"
-    node "$dir/$4"
+    nodes "$dir/$4"
     echo
     ;;
   "filesystem upload")
@@ -151,7 +179,7 @@ case "$1 $2" in
           fi
           ;;
       esac
-      while [ -e "$root/hold" ]; do sleep 0.05; done
+      wait_while "$root/hold"
       tmp="$root/uploading.$$"
       cp "$local_file" "$tmp" && mv "$tmp" "$target"
       moved=$((moved + 1))
