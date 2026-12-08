@@ -115,9 +115,10 @@ const REMOVED: u32 = 8;
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
 const JOIN_WAIT: Duration = Duration::from_secs(10 * 60);
-/// How long a Device asking to join has to say so, and then to say it
-/// holds the Library key; and how long it waits to hear it was approved.
+/// How long a Device asking to join has to say so.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// How long an approved Device has to say it holds the Library key, and
+/// then waits to hear it is in.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(60);
 /// The most requests to join waiting at once; more are refused, never
 /// put in place of one waiting.
@@ -312,6 +313,10 @@ struct Shared {
     /// newest, since a Device syncs with another one at a time and so has
     /// given up any earlier one (it was cut off, or restarted).
     syncing: Mutex<HashMap<DeviceId, Connection>>,
+    /// Held while this Device syncs with each other one, so it asks one
+    /// at a time: a worker woken mid-sync, as by the changes a joining
+    /// Device takes in, waits rather than replacing the sync under way.
+    asking: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
@@ -335,6 +340,7 @@ impl Default for Shared {
             syncs: Arc::new(tokio::sync::Semaphore::new(MAX_SYNCS)),
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
+            asking: Mutex::default(),
             refused: Mutex::default(),
             removed_by: Mutex::default(),
             unreached: Mutex::default(),
@@ -677,6 +683,11 @@ impl Links {
     /// Device that always claims news from holding the worker. `health`
     /// is told how it went.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
+        let asking = (self.shared.asking.lock().expect("never poisoned"))
+            .entry(device)
+            .or_default()
+            .clone();
+        let _asking = asking.lock().await;
         let synced = async {
             for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
