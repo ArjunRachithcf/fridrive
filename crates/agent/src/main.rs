@@ -586,14 +586,8 @@ impl Agent {
                                 );
                             }
                         };
-                        let joined = Library::join(
-                            &home,
-                            handed.library_key,
-                            device_key,
-                            handed.by,
-                            handed.ops,
-                        )
-                        .await;
+                        let joined =
+                            Library::join(&home, handed.library_key, device_key, handed.by).await;
                         match joined {
                             Ok(library) => Ok(slot.insert(library).links.clone()),
                             Err(e) => {
@@ -607,8 +601,10 @@ impl Agent {
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
-            // The Device asked learns of this one's own records, such as
-            // its Vault, and where to reach it, now.
+            // This Device takes the Library's changes, over as many paced
+            // rounds as they need, and the Device asked learns of this
+            // one's own records, such as its Vault, and where to reach it.
+            // Cut short, it goes on at the next sync from where it got to.
             if let Err(e) = links.sync_with(to).await {
                 eprintln!("fridrive-agent: {e}");
             }
@@ -1052,7 +1048,14 @@ async fn run(home: PathBuf) -> Result<(), String> {
     let library = Library::open(&home).await?;
     let socket = socket_path(&home);
     let listener = bind(&socket)?;
-    eprintln!("fridrive-agent: listening on {}", socket.display());
+    // Timed and numbered, so a log the service manager keeps appending to
+    // tells one start from the next.
+    eprintln!(
+        "fridrive-agent: started at {} (pid {}), listening on {}",
+        jiff::Timestamp::now(),
+        std::process::id(),
+        socket.display()
+    );
 
     let agent = Arc::new(Agent {
         home,

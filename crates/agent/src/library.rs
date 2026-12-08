@@ -77,8 +77,9 @@ pub struct Library {
 enum Founding {
     /// Made here, new.
     New,
-    /// Handed over by the Device `by`, with its Catalog's changes.
-    Joined { by: DeviceId, ops: OpBatch },
+    /// Joined through the Device `by`, which approved it; the Catalog's
+    /// changes come by syncing with it.
+    Joined { by: DeviceId },
     /// Rebuilt from the Recovery phrase and the Catalog Copies in `stores`,
     /// each the local-disk Store in its folder, whose changes are `ops`.
     Recovered {
@@ -265,17 +266,17 @@ impl Library {
         Ok(library)
     }
 
-    /// Takes in the Library the Device `by` handed over, as the Device whose
-    /// key is `device`, the same way `create` makes one. A Library that
-    /// stopped must be put aside (`put_aside`) first.
+    /// Makes the Library whose root key the Device `by` handed over, as
+    /// the Device whose key is `device`, the same way `create` makes one.
+    /// It trusts `by` and holds nothing else until it syncs with it. A
+    /// Library that stopped must be put aside (`put_aside`) first.
     pub async fn join(
         home: &Path,
         library_key: [u8; 32],
         device: [u8; 32],
         by: DeviceId,
-        ops: OpBatch,
     ) -> Result<Library, String> {
-        let joined = Founding::Joined { by, ops };
+        let joined = Founding::Joined { by };
         let (library, _) = Library::found(home, library_key, device, joined).await?;
         Ok(library)
     }
@@ -390,15 +391,7 @@ impl Library {
                 .await
                 .map_err(|e| e.to_string())?;
             match founding {
-                Founding::New => {}
-                Founding::Joined { ops, .. } => {
-                    let report = catalog.merge(ops).await.map_err(|e| e.to_string())?;
-                    if report.forged > 0 || !report.held_back.is_empty() {
-                        return Err(format!(
-                            "the Library handed over does not hold together ({report:?})"
-                        ));
-                    }
-                }
+                Founding::New | Founding::Joined { .. } => {}
                 Founding::Recovered {
                     ops,
                     stores,

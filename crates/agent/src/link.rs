@@ -8,18 +8,22 @@
 //!
 //! Three protocols run over a Link:
 //!
-//! - `fridrive/join/1`: a Device without a Library asks to join (`join`
+//! - `fridrive/join/2`: a Device without a Library asks to join (`join`
 //!   and the invite secret from the ticket; a request without an open
 //!   invite's secret is refused). Both ends work out a short code from the
 //!   connection's keys; the Device asked says when it holds the request
 //!   (`w`). Once the user approves that code there, which uses up the
-//!   invite, it records the new Device as approved and sends it the Library
-//!   root key and its Catalog's changes; the new Device answers `ok` once
-//!   it holds the Library. A Device approved that never takes the Library
-//!   holds nothing: its random Device key is gone with the request.
-//!   A Device whose Library stopped (ADR 0010) asks with `rejn` instead,
-//!   followed by its old key and that key's signature over the new one
-//!   for this Library; approving it also removes the old Device.
+//!   invite, it sends the new Device the Library root key, and nothing
+//!   more; the new Device answers `ok` once it holds it. Only then is the
+//!   new Device recorded as approved, and told so (`in`): a join cut short
+//!   before leaves no Device approved that holds nothing, and can be tried
+//!   again with a new invite. The new Device then makes its Library and
+//!   takes the Catalog's changes through `fridrive/sync/1`, whose rounds
+//!   are paced and pick up from its Frontier after any cut, however large
+//!   the Library. A Device whose Library stopped (ADR 0010) asks with
+//!   `rejn` instead, followed by its old key and that key's signature over
+//!   the new one for this Library; approving it also removes the old
+//!   Device.
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
@@ -94,7 +98,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::health::Health;
 
-const JOIN_ALPN: &[u8] = b"fridrive/join/1";
+const JOIN_ALPN: &[u8] = b"fridrive/join/2";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
 const GET_ALPN: &[u8] = b"fridrive/get/1";
 
@@ -111,8 +115,8 @@ const REMOVED: u32 = 8;
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
 const JOIN_WAIT: Duration = Duration::from_secs(10 * 60);
-/// How long a Device asking to join has to say so, and to take the Library
-/// once approved.
+/// How long a Device asking to join has to say so, and then to say it
+/// holds the Library key; and how long it waits to hear it was approved.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 const HAND_OVER_WAIT: Duration = Duration::from_secs(60);
 /// The most requests to join waiting at once; more are refused, never
@@ -125,10 +129,12 @@ const MAX_JOIN_CONNECTIONS: usize = 32;
 /// buffered whole, so this times `MAX_SYNCS` bounds what syncs take; more
 /// changes than fit go over several rounds of one sync.
 const MAX_OPS: usize = 256 << 20;
+/// The most bytes of changes one sync round sends: a Device catching up,
+/// as one that just joined, takes a large Catalog over many rounds, and a
+/// Link cut midway loses only the round under way.
+const SYNC_BATCH: usize = 4 << 20;
 /// The most rounds one sync makes.
 const MAX_ROUNDS: usize = 10_000;
-/// The most bytes of the Library a joining Device takes in, once.
-const MAX_HANDED: usize = 1 << 30;
 /// The most bytes a Device's address or Frontier may take.
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
@@ -505,7 +511,7 @@ impl Links {
             batch_bytes: std::env::var("FRIDRIVE_SYNC_BATCH_BYTES")
                 .ok()
                 .and_then(|n| n.parse().ok())
-                .map_or(MAX_OPS, |n: usize| n.min(MAX_OPS)),
+                .map_or(SYNC_BATCH, |n: usize| n.min(MAX_OPS)),
             stop,
         };
         let serving = Serving {
@@ -1087,6 +1093,8 @@ impl Serving {
         };
         let handed = self.hand_over(device, replaces, &mut send, &mut recv).await;
         let _ = done.send(handed.clone());
+        // Until the joining Device has read that it is approved and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         handed
     }
 
@@ -1113,9 +1121,9 @@ impl Serving {
         Ok(old)
     }
 
-    /// Approves `device`, removing the Device it `replaces` if that is
-    /// still in the Library, and sends it the Library, so the changes it
-    /// makes as soon as it holds it are taken in here.
+    /// Sends `device` the Library root key and, once it says it holds it,
+    /// approves it, removing the Device it `replaces` if that is still in
+    /// the Library. It takes the Catalog's changes by syncing afterwards.
     async fn hand_over(
         &self,
         device: DeviceId,
@@ -1123,6 +1131,19 @@ impl Serving {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(), String> {
+        let lost = |e: &dyn std::fmt::Display| {
+            format!("the joining Device was lost before it was approved ({e}); join again from it")
+        };
+        write_paced(send, &self.library_key)
+            .await
+            .map_err(|e| lost(&e))?;
+        let mut ack = [0; 2];
+        match tokio::time::timeout(HAND_OVER_WAIT, recv.read_exact(&mut ack)).await {
+            Ok(Ok(())) if ack == *b"ok" => {}
+            Ok(Ok(())) => return Err(lost(&"it could not take the Library")),
+            Ok(Err(e)) => return Err(lost(&e)),
+            Err(_) => return Err(lost(&"it did not take the Library in time")),
+        }
         let mut facts = vec![Fact::DeviceApproved { device }];
         let current = self.catalog.read(Devices).map_err(|e| e.to_string())?;
         if let Some(old) = replaces.filter(|old| current.contains(old)) {
@@ -1132,32 +1153,17 @@ impl Serving {
             .record(Origin::User, facts)
             .await
             .map_err(|e| e.to_string())?;
-        let handed = async {
-            let ops = self
-                .catalog
-                .ops_after(&Frontier::default())
-                .map_err(|e| e.to_string())?;
-            let lost = |e: &dyn std::fmt::Display| format!("the joining Device was lost: {e}");
-            send.write_all(&self.library_key)
-                .await
-                .map_err(|e| lost(&e))?;
-            send.write_all(&ops.to_bytes())
-                .await
-                .map_err(|e| lost(&e))?;
-            send.finish().map_err(|e| lost(&e))?;
-            match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
-                Ok(Ok(ack)) if ack == b"ok" => Ok(()),
-                Ok(Ok(_)) => Err("the joining Device could not take the Library".to_owned()),
-                Ok(Err(e)) => Err(lost(&e)),
-                Err(_) => Err("the joining Device did not take the Library in time".to_owned()),
-            }
+        let told = async {
+            write_paced(send, b"in").await?;
+            send.finish().map_err(|e| e.to_string())
         };
-        handed.await.map_err(|e| {
+        told.await.map_err(|e| {
             format!(
-                "{e}. It was approved first, so `fri status` counts it, though it may \
-                 hold nothing; join again from it"
+                "the joining Device was lost just as it was approved ({e}); if it holds \
+                 no Library, remove it with `fri devices remove {device}` and join again"
             )
-        })
+        })?;
+        Ok(())
     }
 
     /// Whether the Device at the other end of `conn` is approved in the
@@ -1377,7 +1383,6 @@ pub struct Joining {
 /// What a Device joining gets once approved.
 pub struct Handed {
     pub library_key: [u8; 32],
-    pub ops: OpBatch,
     /// The Device that approved it.
     pub by: DeviceId,
 }
@@ -1444,13 +1449,15 @@ impl Joining {
         }
     }
 
-    /// Waits for the approval; `take` then makes this Device's Library
-    /// from what was handed over, and the other Device is told once it has.
+    /// Waits for the approval: takes the Library key, says it holds it,
+    /// and once told it is approved, `take` makes this Device's Library
+    /// from it. Approved, it holds none of the Catalog's changes yet: it
+    /// syncs for them.
     pub async fn finish<T>(
         mut self,
         take: impl AsyncFnOnce(Handed) -> Result<T, String>,
     ) -> Result<T, String> {
-        let result = async {
+        let approved = async {
             let mut library_key = [0; 32];
             if let Err(e) = self.recv.read_exact(&mut library_key).await {
                 return Err(match self.conn.close_reason() {
@@ -1458,31 +1465,25 @@ impl Joining {
                     None => format!("the request to join was not approved: {e}"),
                 });
             }
-            let ops = self
-                .recv
-                .read_to_end(MAX_HANDED)
+            let failed = |e: &dyn std::fmt::Display| format!("joining failed: {e}");
+            write_paced(&mut self.send, b"ok")
                 .await
-                .map_err(|e| format!("receiving the Library failed: {e}"))?;
-            let ops = OpBatch::from_bytes(&ops).map_err(|e| e.to_string())?;
-            let handed = Handed {
-                library_key,
-                ops,
-                by: device_of(&self.conn),
-            };
-            let made = take(handed).await?;
-            let told = async {
-                self.send.write_all(b"ok").await.ok()?;
-                self.send.finish().ok()?;
-                // The other Device closes once it has read it.
-                tokio::time::timeout(Duration::from_secs(10), self.conn.closed())
-                    .await
-                    .ok()
-            };
-            told.await;
-            Ok(made)
+                .map_err(|e| failed(&e))?;
+            self.send.finish().map_err(|e| failed(&e))?;
+            let mut approved = [0; 2];
+            match tokio::time::timeout(HAND_OVER_WAIT, self.recv.read_exact(&mut approved)).await {
+                Ok(Ok(())) if approved == *b"in" => Ok(Handed {
+                    library_key,
+                    by: device_of(&self.conn),
+                }),
+                Ok(Ok(())) => Err(failed(&"the other Device did not approve it")),
+                Ok(Err(e)) => Err(failed(&e)),
+                Err(_) => Err(failed(&"the other Device never said it was approved")),
+            }
         }
         .await;
+        self.conn.close(0u32.into(), b"done");
         self.endpoint.close().await;
-        result
+        take(approved?).await
     }
 }
