@@ -51,7 +51,8 @@
 //!    `merge` fails on is tried again next round, and left alone for the
 //!    rest of the run after `MERGE_TRIES`. Letters from a Device removed
 //!    are taken in, and `merge` takes in or refuses their changes as over
-//!    a Link (ADR 0010);
+//!    a Link (ADR 0010). A Device still joining (see `link`) leaves the
+//!    letters from Devices other than the one it joins through for later;
 //! 2. writes each unreached Device the letter `exchange` says is due;
 //! 3. moves to the trash its own letters to Devices no longer in the
 //!    Library, and to Devices it has synced level with directly since, so
@@ -234,9 +235,15 @@ impl Mailbox {
             }
         }
         // 1. The letters for this Device, in the order they were written.
+        // While it joins, only those from the Device it joins through: the
+        // others' wait in the Store, as any of them may be removed by
+        // changes still to come (ADR 0010; see `link`).
+        let joining = (self.links.joining()).map(|by| tag(&self.library_key, by));
         let mut found = Vec::new();
         for (id, store, listed) in &lists {
-            for name in names(listed, |to, _| to == mine) {
+            let picked =
+                |to: &str, from: &str| to == mine && joining.as_ref().is_none_or(|by| from == by);
+            for name in names(listed, picked) {
                 if self.tries.get(&name).is_some_and(|&n| n >= MERGE_TRIES) {
                     continue;
                 }

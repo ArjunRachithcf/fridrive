@@ -837,6 +837,15 @@ async fn a_device_joining_writes_letters_only_to_the_device_it_joined_through() 
         panic!("C wrote to B: {to_of:?}");
     };
     assert_eq!(to_of[c_tag].len(), 1, "C wrote to B: {to_of:?}");
+    // Nor does C read B's letters meanwhile: they wait in the Store.
+    let a_tag = to_of[c_tag].first().unwrap();
+    let b_tag = (to_of.keys()).find(|t| *t != c_tag && *t != a_tag).unwrap();
+    let in_store = s.in_store();
+    for (name, _) in s.letters() {
+        if split(&name) == (c_tag.as_str(), b_tag.as_str()) {
+            assert!(in_store.contains(&name), "C read B's letter {name}");
+        }
+    }
     let status = c.status().await;
     assert!(status.syncs.iter().any(|d| d.catching_up), "{status:?}");
 }

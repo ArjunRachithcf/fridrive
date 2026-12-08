@@ -158,12 +158,22 @@ pub const JOINING: &str = "joining";
 /// How long at most a Device that joined holds off the other Devices.
 const JOINING_FOR: Duration = Duration::from_secs(60 * 60);
 
-/// Marks the Library in `home` as joined through `by` just now.
+/// Marks the Library in `home` as joined through `by` just now. Written
+/// whole and synced to disk before it is put in place, so a power cut
+/// never leaves a mark cut short, which would end joining unseen.
 pub fn mark_joining(home: &Path, by: DeviceId) -> Result<(), String> {
     let mut mark = by.0.to_vec();
     mark.extend_from_slice(&now_ms().to_le_bytes());
     let path = home.join(JOINING);
-    std::fs::write(&path, mark).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    let aside = home.join("joining.new");
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let mut file = std::fs::File::create(&aside).map_err(failed)?;
+    file.write_all(&mark).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&aside, &path).map_err(failed)?;
+    std::fs::File::open(home)
+        .and_then(|dir| dir.sync_all())
+        .map_err(failed)
 }
 
 /// A mark `mark_joining` left in `home`, if any.
