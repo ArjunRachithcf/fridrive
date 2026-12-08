@@ -183,6 +183,21 @@ impl EndpointHooks for PostQuantumOnly {
     }
 }
 
+/// A number set in `var`, above 0, to make syncs smaller or shorter for
+/// tests; only in debug builds, which tests use.
+fn for_tests(var: &str) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    return std::env::var(var)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n > 0);
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = var;
+        None
+    }
+}
+
 /// Whether `FRIDRIVE_LINKS=direct` keeps Links to direct addresses.
 fn direct() -> bool {
     std::env::var_os("FRIDRIVE_LINKS").is_some_and(|v| v == "direct")
@@ -325,8 +340,11 @@ struct Shared {
     /// The Devices that last said this one was removed.
     removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// The Devices that, at the last sync this one asked of them, said it
-    /// is not approved in the Library.
+    /// is not approved in the Library, or was removed from it.
     refused_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// When a sync round this Device asked of each other one last went
+    /// through, which only an approved Device's does.
+    answered: Mutex<HashMap<DeviceId, Instant>>,
     /// The Devices whose last sync asked here failed.
     unreached: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// What each Device said it holds in its last sync with this one that
@@ -349,6 +367,7 @@ impl Default for Shared {
             refused: Mutex::default(),
             removed_by: Mutex::default(),
             refused_by: Mutex::default(),
+            answered: Mutex::default(),
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
@@ -490,8 +509,6 @@ pub struct Links {
     health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
     batch_bytes: usize,
-    /// The most rounds one sync makes.
-    max_rounds: usize,
     /// Says when the Library closes.
     stop: watch::Receiver<bool>,
 }
@@ -522,15 +539,8 @@ impl Links {
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
-            batch_bytes: std::env::var("FRIDRIVE_SYNC_BATCH_BYTES")
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .map_or(SYNC_BATCH, |n: usize| n.min(MAX_OPS)),
-            // `FRIDRIVE_SYNC_ROUNDS` makes it fewer, for tests.
-            max_rounds: std::env::var("FRIDRIVE_SYNC_ROUNDS")
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .map_or(MAX_ROUNDS, |n: usize| n.min(MAX_ROUNDS)),
+            batch_bytes: for_tests("FRIDRIVE_SYNC_BATCH_BYTES")
+                .map_or(SYNC_BATCH, |n| n.min(MAX_OPS)),
             stop,
         };
         let serving = Serving {
@@ -690,21 +700,48 @@ impl Links {
     }
 
     /// Whether the Device at `to` approved this one, for a Device that
-    /// joined without hearing so (`in` was lost): it syncs until that
-    /// Device takes a sync, or refuses it as not approved twice, a moment
+    /// joined without hearing so (`in` was lost): it tries one sync round
+    /// at a time, or watches the sync under way, until a round goes
+    /// through, which only an approved Device's does, or it is refused as not approved (or removed) twice, a moment
     /// apart, so a refusal that came before the approval was recorded is
-    /// not taken for its answer. Err once `HAND_OVER_WAIT` passes without
-    /// either.
+    /// not taken for its answer. Err once `HAND_OVER_WAIT` (or
+    /// `FRIDRIVE_TEST_HAND_OVER_MS`) passes without either.
     pub async fn approved_by(&self, to: EndpointAddr) -> Result<bool, String> {
         let device = DeviceId(*to.id.as_bytes());
-        let deadline = Instant::now() + HAND_OVER_WAIT;
+        self.addresses.learn(device, to);
+        let wait = for_tests("FRIDRIVE_TEST_HAND_OVER_MS")
+            .map_or(HAND_OVER_WAIT, |ms| Duration::from_millis(ms as u64));
+        let start = Instant::now();
+        let deadline = start + wait;
+        let answered = || {
+            let answered = self.shared.answered.lock().expect("never poisoned");
+            answered.get(&device).is_some_and(|at| *at >= start)
+        };
+        let asking = (self.shared.asking.lock().expect("never poisoned"))
+            .entry(device)
+            .or_default()
+            .clone();
         let mut refusals = 0;
         loop {
-            let synced = self.sync_with(to.clone()).await;
+            // A sync under way, as the worker's, answers too: a round of
+            // it that goes through is enough, not the whole sync.
+            let Ok(held) = asking.try_lock() else {
+                if answered() {
+                    return Ok(true);
+                }
+                if Instant::now() > deadline {
+                    return Err("the other Device did not answer in time".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let round = self.sync_round(device).await;
+            drop(held);
             let refused =
                 (self.shared.refused_by.lock().expect("never poisoned")).contains(&device);
-            match synced {
-                Ok(()) => return Ok(true),
+            match round {
+                Ok(_) => return Ok(true),
+                Err(_) if answered() => return Ok(true),
                 Err(_) if refused && refusals > 0 => return Ok(false),
                 Err(e) if Instant::now() > deadline => return Err(e),
                 Err(_) => refusals = if refused { refusals + 1 } else { 0 },
@@ -716,7 +753,7 @@ impl Links {
     /// Brings this Catalog and `device`'s level (`fridrive/sync/1`).
     /// Each round sends at most `batch_bytes` of changes each way, so
     /// rounds go on while either end took in something new; a Device back
-    /// after long away catches up over several. `max_rounds` keeps a
+    /// after long away catches up over several. `MAX_ROUNDS` keeps a
     /// Device that always claims news from holding the worker. `health`
     /// is told how it went.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
@@ -726,7 +763,7 @@ impl Links {
             .clone();
         let _asking = asking.lock().await;
         let synced = async {
-            for _ in 0..self.max_rounds {
+            for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
                 }
@@ -748,12 +785,12 @@ impl Links {
         };
         drop(unreached);
         match &synced {
-            Ok(level) => {
+            // Shown synced only once level, not after `MAX_ROUNDS`.
+            Ok(Some(level)) => {
                 self.health.synced(device, true);
-                if let Some(level) = level {
-                    self.went_through(device, level.clone());
-                }
+                self.went_through(device, level.clone());
             }
+            Ok(None) => {}
             // A Device never heard from, such as one that just joined, or
             // one whose address lookup is not ready yet at start, is not
             // shown failing: it has not synced yet.
@@ -768,6 +805,10 @@ impl Links {
     /// One round of `sync`: how many changes were new here, and there,
     /// and what the other Device said it holds at its start.
     async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64, Frontier), String> {
+        // A slow Link, for tests: each round waits this long first.
+        if let Some(ms) = for_tests("FRIDRIVE_TEST_ROUND_MS") {
+            tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+        }
         let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
@@ -800,7 +841,7 @@ impl Links {
         let refused = matches!(
             &reason,
             Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-                if close.error_code == NOT_APPROVED.into()
+                if close.error_code == NOT_APPROVED.into() || close.error_code == REMOVED.into()
         );
         let mut refused_by = self.shared.refused_by.lock().expect("never poisoned");
         match refused {
@@ -808,6 +849,10 @@ impl Links {
             false => refused_by.remove(&device),
         };
         drop(refused_by);
+        if synced.is_ok() {
+            let mut answered = self.shared.answered.lock().expect("never poisoned");
+            answered.insert(device, Instant::now());
+        }
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,

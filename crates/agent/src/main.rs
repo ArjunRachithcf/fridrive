@@ -602,22 +602,24 @@ impl Agent {
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
-            // Never told it was approved: a sync says whether it was, and a
-            // Library no other Device approved is put aside, so the user
-            // can join again.
+            // Never told it was approved: a sync round says whether it was,
+            // and a Library the other Device refused is put aside, so the
+            // user can join again. One that cannot be reached to say is
+            // kept: it may well have approved this one, and `fri status`
+            // shows it as not synced yet, then why, until it answers.
             let approved = match heard {
                 true => Ok(true),
                 false => links.approved_by(to.clone()).await,
             };
-            if approved != Ok(true) {
+            if let Err(e) = &approved {
+                eprintln!(
+                    "fridrive-agent: joined, but cannot yet learn whether the other Device \
+                     approved this one: {e}"
+                );
+            }
+            if approved == Ok(false) {
                 drop(links);
-                let why = match approved {
-                    Err(e) => format!(
-                        "cannot learn whether the other Device approved this one ({e}); \
-                         if it lists this Device, remove it there"
-                    ),
-                    _ => "the other Device did not approve this one".to_owned(),
-                };
+                let why = "the other Device did not approve this one";
                 // Its own task, like making the Library.
                 let undone = tokio::spawn(async move {
                     let mut slot = slot_again.lock().await;
