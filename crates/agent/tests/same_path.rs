@@ -95,6 +95,12 @@ fn dirs(n: usize) -> Dirs {
 /// A first Device that made the Library and recorded `notes.txt` with
 /// `contents`, then each other Device, joined through the one before it
 /// (so the two reach each other) and holding that File.
+///
+/// The one before knows where the new one is only once a sync between
+/// them went through, which `join_finish` does not wait for: the new
+/// Device's first sync can give way to its next one (`REPLACED`). Without
+/// address lookup, a Device stopped before that and started again on
+/// another port would reach the other no more, nor be reached.
 async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
     let first = start(&dirs.homes[0]).await;
     let mut client = first.client().await;
@@ -113,6 +119,16 @@ async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
         joining.join_finish().await.unwrap();
         wait_until("the new Device holds the File", async || {
             agent.files().await.len() == 1
+        })
+        .await;
+        let key = agent.key().await;
+        let previous = agents.last().unwrap();
+        wait_until("the one before has synced with it", async || {
+            let status = previous.status().await;
+            status
+                .syncs
+                .iter()
+                .any(|s| s.device == key && s.last_sync_ms.is_some())
         })
         .await;
         agents.push(agent);
