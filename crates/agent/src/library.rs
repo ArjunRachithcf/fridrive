@@ -12,6 +12,9 @@
 //! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
+//! <home>/joining            present while a Device that joined takes the
+//!                           Catalog from the Device it joined through
+//!                           (see `link`)
 //! <home>/health.json        when each other Device last synced, and what
 //!                           is failing (see `health`)
 //! <home>/downloads/         Versions being downloaded, emptied at start
@@ -391,7 +394,10 @@ impl Library {
                 .await
                 .map_err(|e| e.to_string())?;
             match founding {
-                Founding::New | Founding::Joined { .. } => {}
+                Founding::New => {}
+                // Before the Catalog is in place, so a Library joined never
+                // lacks it until it has taken the Catalog in.
+                Founding::Joined { by } => crate::link::mark_joining(home, by)?,
                 Founding::Recovered {
                     ops,
                     stores,
@@ -552,11 +558,12 @@ pub fn put_back(home: &Path, aside: &Path) -> Result<(), String> {
 /// What `put_aside` moves: the Catalog, with what SQLite may have left
 /// beside it, and the keys. The Vault and the watched folders stay, for
 /// the new Device.
-const AWAY: [&str; 4] = [
+const AWAY: [&str; 5] = [
     "library.sqlite",
     "library.sqlite-wal",
     "library.sqlite-shm",
     "keys",
+    crate::link::JOINING,
 ];
 
 /// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
@@ -718,6 +725,7 @@ fn forget(home: &Path) {
         keys.join("device.key"),
         keys.join(PHRASE_SHOWN),
         home.join(FOUNDING),
+        home.join(crate::link::JOINING),
     ] {
         let _ = std::fs::remove_file(file);
     }

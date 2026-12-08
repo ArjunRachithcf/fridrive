@@ -553,3 +553,201 @@ async fn a_device_that_cannot_learn_whether_it_was_approved_keeps_its_library() 
     .await;
     assert_eq!(a_client.status().await.unwrap().devices, 2);
 }
+
+#[tokio::test]
+async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_since() {
+    const FILES: usize = 500;
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, c_home] = ["a", "b", "c"].map(|name| root.path().join(name));
+    let (_files, watched) = many_files(FILES);
+    // Small rounds, so a Device joining takes the Catalog over many.
+    let small = [
+        ("FRIDRIVE_SYNC_BATCH_BYTES", "32000"),
+        ("FRIDRIVE_TEST_ROUND_MS", "50"),
+    ];
+    let a = start_with(&a_home, &small).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let devices = a_client.devices().await.unwrap().devices;
+    let a_id = devices.iter().find(|d| d.this).unwrap().device.clone();
+
+    // B joins, then A records many Files and only then removes B, so B's
+    // approval comes long before its removal in A's changes.
+    let b = start_with(&b_home, &small).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let b_id = a_client.approve(&code, None).await.unwrap().device;
+    b_client.join_finish().await.unwrap();
+    wait_until("B holds A's records", async || {
+        b_client.status().await.unwrap().devices == 2
+    })
+    .await;
+    drop(b_client);
+    drop(b);
+    a_client.add(&watched).await.unwrap();
+    wait_within(
+        Duration::from_secs(120),
+        "A records every File",
+        async || file_count(&mut a_client).await == FILES,
+    )
+    .await;
+    a_client.remove_device(&b_id).await.unwrap();
+
+    // C joins. Midway it holds B's approval but not yet its removal, and
+    // whenever it lists B it says it is catching up with A.
+    let c = start_with(&c_home, &small).await;
+    let mut c_client = c.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = c_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    c_client.join_finish().await.unwrap();
+    let mut listed_b = false;
+    wait_within(Duration::from_secs(120), "C lists every File", async || {
+        let status = c_client.status().await.unwrap();
+        if status.syncs.iter().any(|s| s.device == b_id) {
+            listed_b = true;
+            let on_a = status.syncs.iter().find(|s| s.device == a_id).unwrap();
+            assert!(on_a.catching_up, "{status:?}");
+        }
+        file_count(&mut c_client).await == FILES
+    })
+    .await;
+    assert!(listed_b, "C never held B's approval without its removal");
+    wait_until("C is level with A, and lists only A", async || {
+        let status = c_client.status().await.unwrap();
+        status.syncs.len() == 1 && !status.syncs[0].catching_up
+    })
+    .await;
+    let status = c_client.status().await.unwrap();
+    assert_eq!(status.syncs[0].device, a_id);
+}
+
+/// Small rounds, so a Device joining takes a Catalog of hundreds of Files
+/// over many of them.
+const SMALL: [(&str, &str); 2] = [
+    ("FRIDRIVE_SYNC_BATCH_BYTES", "16000"),
+    ("FRIDRIVE_TEST_ROUND_MS", "100"),
+];
+
+/// A Device with a new Library, started with `env`, recording `watched`.
+async fn first_device_with(home: &Path, env: &[(&str, &str)], watched: &Path) -> RunningAgent {
+    let a = start_with(home, env).await;
+    let mut client = a.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    client.add(watched).await.unwrap();
+    a
+}
+
+/// `agent` joins the Library through `by`, and is approved.
+async fn join_through(by: &mut Client, agent: &RunningAgent) {
+    let mut client = agent.client().await;
+    let ticket = by.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap().code;
+    by.approve(&code, None).await.unwrap();
+    client.join_finish().await.unwrap();
+}
+
+fn other_of(status: &fridrive_protocol::Status, device: &str) -> fridrive_protocol::SyncStatus {
+    let found = status.syncs.iter().find(|s| s.device == device);
+    found
+        .unwrap_or_else(|| panic!("{device} not listed: {status:?}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn a_device_joining_restarted_midway_holds_off_the_others_until_level_and_all_converge() {
+    const FILES: usize = 500;
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, c_home] = ["a", "b", "c"].map(|name| root.path().join(name));
+    let (_a_files, a_watched) = many_files(FILES);
+    let (_b_files, b_watched) = many_files(20);
+    let a = first_device_with(&a_home, &SMALL, &a_watched).await;
+    let mut a_client = a.client().await;
+    wait_within(
+        Duration::from_secs(120),
+        "A records every File",
+        async || file_count(&mut a_client).await == FILES,
+    )
+    .await;
+    let a_id = a_client.devices().await.unwrap().devices[0].device.clone();
+    let b = start_with(&b_home, &SMALL).await;
+    join_through(&mut a_client, &b).await;
+    let mut b_client = b.client().await;
+    wait_within(Duration::from_secs(120), "B lists A's Files", async || {
+        file_count(&mut b_client).await == FILES
+    })
+    .await;
+
+    // C joins through A; stopped midway, it still says so once started
+    // again, before any sync.
+    let c = start_with(&c_home, &SMALL).await;
+    join_through(&mut a_client, &c).await;
+    let mut c_client = c.client().await;
+    assert!(other_of(&c_client.status().await.unwrap(), &a_id).catching_up);
+    assert!(
+        file_count(&mut c_client).await < FILES,
+        "C was level at once"
+    );
+    drop(c_client);
+    drop(c);
+    let c = start_with(&c_home, &SMALL).await;
+    let mut c_client = c.client().await;
+    assert!(other_of(&c_client.status().await.unwrap(), &a_id).catching_up);
+
+    // Meanwhile B records Files of its own. Each Device ends up holding
+    // every File and every Vault, and C no longer catching up.
+    b_client.add(&b_watched).await.unwrap();
+    wait_within(Duration::from_secs(120), "C lists every File", async || {
+        file_count(&mut c_client).await == FILES + 20
+    })
+    .await;
+    wait_within(Duration::from_secs(60), "C is level with A", async || {
+        !other_of(&c_client.status().await.unwrap(), &a_id).catching_up
+    })
+    .await;
+    for client in [&mut a_client, &mut b_client, &mut c_client] {
+        wait_within(
+            Duration::from_secs(60),
+            "every Vault is known",
+            async || client.status().await.unwrap().stores.len() == 3,
+        )
+        .await;
+    }
+    assert_eq!(file_count(&mut a_client).await, FILES + 20);
+}
+
+#[tokio::test]
+async fn a_device_joined_through_one_gone_stops_holding_off_the_others_in_the_end() {
+    const FILES: usize = 500;
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, c_home] = ["a", "c"].map(|name| root.path().join(name));
+    let (_files, watched) = many_files(FILES);
+    let a = first_device_with(&a_home, &SMALL, &watched).await;
+    let mut a_client = a.client().await;
+    wait_within(
+        Duration::from_secs(120),
+        "A records every File",
+        async || file_count(&mut a_client).await == FILES,
+    )
+    .await;
+    let a_id = a_client.devices().await.unwrap().devices[0].device.clone();
+    let lapse = [SMALL[0], SMALL[1], ("FRIDRIVE_TEST_JOINING_MS", "3000")];
+    let c = start_with(&c_home, &lapse).await;
+    join_through(&mut a_client, &c).await;
+    // A is gone before C is level.
+    drop(a_client);
+    drop(a);
+    let mut c_client = c.client().await;
+    assert!(
+        file_count(&mut c_client).await < FILES,
+        "C was level at once"
+    );
+    assert!(other_of(&c_client.status().await.unwrap(), &a_id).catching_up);
+    wait_within(Duration::from_secs(30), "C stops holding off", async || {
+        !other_of(&c_client.status().await.unwrap(), &a_id).catching_up
+    })
+    .await;
+}

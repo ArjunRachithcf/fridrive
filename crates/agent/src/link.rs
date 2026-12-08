@@ -53,6 +53,20 @@
 //! Without address lookup (`FRIDRIVE_LINKS=direct`) those are the only way
 //! to reach a Device; with it, iroh also finds a Device by its key.
 //!
+//! # Joining
+//!
+//! A Device that just joined takes the Catalog from the Device it joined
+//! through over many rounds, and until it is level it holds the Library as
+//! it was some time ago: a Device approved and removed since is listed
+//! until the removal arrives. So until its first sync with that Device ends
+//! level, it syncs with no other Device, neither asking nor answering, and
+//! gives none a Version or a letter (see `mailbox`): any of them may be
+//! removed by changes still to come (ADR 0010). `fri status` says it is
+//! catching up meanwhile. The mark is kept in `<home>/joining`, so a
+//! restart midway goes on holding, and it lapses after `JOINING_FOR`, or
+//! once that Device is removed, so a Device joined through one that is
+//! gone for good syncs with the others in the end.
+//!
 //! # Sleep and network changes
 //!
 //! A Device that sleeps, or is away, fails its syncs until it is back; its
@@ -136,6 +150,58 @@ const MAX_OPS: usize = 256 << 20;
 /// as one that just joined, takes a large Catalog over many rounds, and a
 /// Link cut midway loses only the round under way.
 const SYNC_BATCH: usize = 4 << 20;
+/// The file, in the Agent's home, that marks a Device still taking the
+/// Catalog from the Device it joined through: that Device's key, then
+/// since when, in milliseconds since the Unix epoch.
+pub const JOINING: &str = "joining";
+
+/// How long at most a Device that joined holds off the other Devices.
+const JOINING_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// Marks the Library in `home` as joined through `by` just now. Written
+/// whole and synced to disk before it is put in place, so a power cut
+/// never leaves a mark cut short, which would end joining unseen.
+pub fn mark_joining(home: &Path, by: DeviceId) -> Result<(), String> {
+    let mut mark = by.0.to_vec();
+    mark.extend_from_slice(&now_ms().to_le_bytes());
+    let path = home.join(JOINING);
+    let aside = home.join("joining.new");
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let mut file = std::fs::File::create(&aside).map_err(failed)?;
+    file.write_all(&mark).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&aside, &path).map_err(failed)?;
+    std::fs::File::open(home)
+        .and_then(|dir| dir.sync_all())
+        .map_err(failed)
+}
+
+/// A mark `mark_joining` left in `home`, if any.
+fn read_joining(home: &Path) -> Option<JoinMark> {
+    let file = home.join(JOINING);
+    let mark = std::fs::read(&file).ok()?;
+    let (by, since) = mark.split_first_chunk::<32>()?;
+    Some(JoinMark {
+        by: DeviceId(*by),
+        since_ms: u64::from_le_bytes(since.try_into().ok()?),
+        file,
+    })
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// This Device joined through `by` at `since_ms`, and has not yet synced
+/// level with it.
+struct JoinMark {
+    by: DeviceId,
+    since_ms: u64,
+    file: PathBuf,
+}
+
 /// The most rounds one sync makes.
 const MAX_ROUNDS: usize = 10_000;
 /// The most bytes a Device's address or Frontier may take.
@@ -352,6 +418,10 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
+    /// The Device this one joined through, while it takes the Catalog.
+    joining: Mutex<Option<JoinMark>>,
+    /// Told once joining is over, so every other Device is synced with.
+    joined: tokio::sync::Notify,
 }
 
 impl Default for Shared {
@@ -371,6 +441,8 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
+            joining: Mutex::default(),
+            joined: tokio::sync::Notify::new(),
         }
     }
 }
@@ -532,6 +604,7 @@ impl Links {
         let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
         let endpoint = bind(device_key, alpns).await?;
         let shared: Arc<Shared> = Arc::default();
+        *shared.joining.lock().expect("never poisoned") = read_joining(home);
         let links = Links {
             endpoint: endpoint.clone(),
             shared: shared.clone(),
@@ -597,6 +670,7 @@ impl Links {
                 open = changes.next() => if !open { return },
                 _ = stop.changed() => return,
                 () = tokio::time::sleep(every) => {}
+                () = self.shared.joined.notified() => {}
                 moved = addr.updated() => {
                     if moved.is_err() {
                         return;
@@ -661,13 +735,17 @@ impl Links {
     /// they cannot be reached directly or through a relay now. A Device
     /// that reaches this one while this one cannot reach it is not
     /// unreached, as its syncs keep both level.
+    ///
+    /// While this Device joins, only the Device it joins through can be.
     pub fn unreached(&self) -> Vec<DeviceId> {
+        let joining = self.joining();
         let every = crate::mover::ms_from_env("FRIDRIVE_SYNC_MS", SYNC_EVERY);
         let fresh = (3 * every).max(Duration::from_secs(5));
         let unreached = self.shared.unreached.lock().expect("never poisoned");
         let went = self.shared.went_through.lock().expect("never poisoned");
         (unreached.iter().copied())
             .filter(|d| went.get(d).is_none_or(|at| at.elapsed() > fresh))
+            .filter(|d| joining.is_none_or(|by| by == *d))
             .collect()
     }
 
@@ -690,6 +768,47 @@ impl Links {
     /// with no more.
     fn current(&self, device: DeviceId) -> bool {
         (self.catalog.read(Devices)).is_ok_and(|current| current.contains(&device))
+    }
+
+    /// The Device this one joined through, while it still takes the Catalog
+    /// from it: until a sync with it ends level, for at most `JOINING_FOR`,
+    /// and while it is in the Library.
+    pub fn joining(&self) -> Option<DeviceId> {
+        let (by, since_ms) = {
+            let joining = self.shared.joining.lock().expect("never poisoned");
+            let joining = joining.as_ref()?;
+            (joining.by, joining.since_ms)
+        };
+        let limit = for_tests("FRIDRIVE_TEST_JOINING_MS")
+            .map_or(JOINING_FOR, |ms| Duration::from_millis(ms as u64));
+        let lapsed = now_ms().saturating_sub(since_ms) > limit.as_millis() as u64;
+        if lapsed || !self.current(by) {
+            self.joined();
+            return None;
+        }
+        Some(by)
+    }
+
+    /// Whether this Device holds off `device` while it joins through
+    /// another.
+    fn held_from(&self, device: DeviceId) -> bool {
+        self.joining().is_some_and(|by| by != device)
+    }
+
+    /// Ends joining, and syncs with every other Device.
+    fn joined(&self) {
+        let Some(joining) = (self.shared.joining.lock().expect("never poisoned")).take() else {
+            return;
+        };
+        if let Err(e) = std::fs::remove_file(&joining.file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "fridrive-agent: cannot remove {}: {e}",
+                joining.file.display()
+            );
+        }
+        self.shared.joined.notify_one();
     }
 
     /// Keeps `to` as where its Device is, and syncs with it.
@@ -767,6 +886,10 @@ impl Links {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
                 }
+                // Asked once joining is over.
+                if self.held_from(device) {
+                    return Ok(None);
+                }
                 // In a round in which the other Device took in nothing, it
                 // holds what it said at the start of it, whatever it held
                 // back.
@@ -787,6 +910,16 @@ impl Links {
         match &synced {
             // Shown synced only once level, not after `MAX_ROUNDS`.
             Ok(Some(level)) => {
+                // Level only once this Catalog holds all it said it held:
+                // a round can bring nothing new because a sync it asked of
+                // this one meanwhile brought the same changes.
+                let holds = self
+                    .catalog
+                    .frontier()
+                    .is_ok_and(|ours| ours.includes(level));
+                if holds && self.joining() == Some(device) {
+                    self.joined();
+                }
                 self.health.synced(device, true);
                 self.went_through(device, level.clone());
             }
@@ -1060,6 +1193,9 @@ pub enum Refusal {
     Failed(String),
 }
 
+/// Why a Device joining holds off the others.
+const HELD: &[u8] = b"this Device is still taking in the Library; try again soon";
+
 /// What answers other Devices.
 #[derive(Clone)]
 struct Serving {
@@ -1298,6 +1434,10 @@ impl Serving {
             return Ok(());
         }
         let device = device_of(conn);
+        if self.links.held_from(device) {
+            conn.close(TOO_MANY_REQUESTS.into(), HELD);
+            return Ok(());
+        }
         let earlier =
             (self.shared.syncing.lock().expect("never poisoned")).insert(device, conn.clone());
         if let Some(earlier) = earlier {
@@ -1329,6 +1469,10 @@ impl Serving {
     /// from this Device's Vault.
     async fn get(&self, conn: &Connection) -> Result<(), String> {
         if !self.approved(conn)? {
+            return Ok(());
+        }
+        if self.links.held_from(device_of(conn)) {
+            conn.close(TOO_MANY_REQUESTS.into(), HELD);
             return Ok(());
         }
         let (mut send, mut recv) = accept(conn).await?;

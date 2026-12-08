@@ -478,6 +478,11 @@ pub struct SyncStatus {
     /// asleep or off the network. The Agent keeps trying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Failing>,
+    /// This Device is still taking in changes it holds, over many rounds,
+    /// as one that just joined does. Until then what this Device shows
+    /// may be out of date, such as a Device removed since still listed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catching_up: bool,
 }
 
 /// Something that has not worked since a time.
