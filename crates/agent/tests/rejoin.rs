@@ -120,6 +120,11 @@ async fn two_devices(a: &Path, b: &Path) -> (RunningAgent, RunningAgent) {
     let code = b_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
+    // B takes A's records by syncing, once joined.
+    wait_until("B holds A's records", async || {
+        b_client.status().await.unwrap().devices == 2
+    })
+    .await;
     (a_agent, b_agent)
 }
 
@@ -415,6 +420,8 @@ async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_both_are_re
     d_client.join_finish().await.unwrap();
     let (b_id, d_id) = (device_of(&b_home), device_of(&d_home));
     wait_until("B knows D", async || status(&b).await.devices == 3).await;
+    // D, joined, takes the Library's records by syncing.
+    wait_until("D knows B", async || status(&d).await.devices == 3).await;
 
     // B and D remove each other, each unaware of the other's removal:
     // A holds only D's.

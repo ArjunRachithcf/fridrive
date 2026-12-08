@@ -228,6 +228,11 @@ async fn two_devices(
     let code = b_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
+    // B takes A's records by syncing, once joined.
+    wait_until("B holds A's records", async || {
+        b_client.status().await.unwrap().devices == 2
+    })
+    .await;
     (a_agent, b_agent)
 }
 

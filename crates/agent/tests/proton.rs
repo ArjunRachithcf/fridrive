@@ -566,6 +566,8 @@ async fn the_jobs_of_a_removed_devices_proton_store_end() {
     let code = b_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
+    // B takes A's records by syncing, once joined.
+    status_until(&mut b_client, |s| s.devices == 2).await;
     b_client.add_proton_store(FOLDER).await.unwrap();
     dirs.hold();
     b_client
