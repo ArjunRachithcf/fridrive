@@ -1258,6 +1258,11 @@ impl Catalog {
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
             [],
         )?;
+        // For `Versions`, which `fri files` reads once per File.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS versions_by_file ON versions (file, seq)",
+            [],
+        )?;
         // A Catalog made before the change log: log what it holds.
         let has_records: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)
