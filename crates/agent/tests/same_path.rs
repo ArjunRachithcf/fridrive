@@ -97,10 +97,11 @@ fn dirs(n: usize) -> Dirs {
 /// (so the two reach each other) and holding that File.
 ///
 /// The one before knows where the new one is only once a sync between
-/// them went through, which `join_finish` does not wait for: the new
-/// Device's first sync can give way to its next one (`REPLACED`). Without
-/// address lookup, a Device stopped before that and started again on
-/// another port would reach the other no more, nor be reached.
+/// them went through. Holding the File does not show that, nor does
+/// `join_finish`: the join's own sync may fail, as when it gives way to
+/// the new Device's next one (`REPLACED`). Without address lookup, a
+/// Device stopped before a sync went through and started again on another
+/// port would reach the other no more, nor be reached.
 async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
     let first = start(&dirs.homes[0]).await;
     let mut client = first.client().await;
