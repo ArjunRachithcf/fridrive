@@ -53,6 +53,16 @@
 //! Without address lookup (`FRIDRIVE_LINKS=direct`) those are the only way
 //! to reach a Device; with it, iroh also finds a Device by its key.
 //!
+//! # Catching up
+//!
+//! A Device that takes a Catalog over many rounds, as one that just
+//! joined, holds the Library as it was some time ago until it is level: a
+//! Device approved and later removed is listed until the removal arrives.
+//! So while another Device it can reach said it holds changes this one has
+//! not taken in yet (`catching_up`), `fri status` says so, and this Device
+//! asks no other Device for a sync, and sends none changes or Versions,
+//! since that Device may be removed by changes still to come.
+//!
 //! # Sleep and network changes
 //!
 //! A Device that sleeps, or is away, fails its syncs until it is back; its
@@ -352,6 +362,10 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
+    /// What each Device said it holds at the start of the last sync round
+    /// with it, less the changes this Device held back: until this one
+    /// holds all of it, it is catching up with that Device.
+    wanted: Mutex<HashMap<DeviceId, Frontier>>,
 }
 
 impl Default for Shared {
@@ -371,6 +385,7 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
+            wanted: Mutex::default(),
         }
     }
 }
@@ -692,6 +707,32 @@ impl Links {
         (self.catalog.read(Devices)).is_ok_and(|current| current.contains(&device))
     }
 
+    /// The Devices this one is catching up with: at the last sync round
+    /// with it, each said it holds changes this Catalog has not taken in
+    /// yet, as when this Device just joined or is back after long away and
+    /// takes them over many rounds. Until then this Catalog is the Library
+    /// as it was earlier, so a Device removed since may still be listed.
+    pub fn catching_up(&self) -> Vec<DeviceId> {
+        let Ok(ours) = self.catalog.frontier() else {
+            return Vec::new();
+        };
+        let wanted = self.shared.wanted.lock().expect("never poisoned");
+        (wanted.iter())
+            .filter(|(_, wanted)| !ours.includes(wanted))
+            .map(|(device, _)| *device)
+            .filter(|device| self.current(*device))
+            .collect()
+    }
+
+    /// Whether this Device is catching up with one other than `device`
+    /// that it can reach. Until it is level, it neither asks `device` for
+    /// a sync nor sends it changes: a removal of `device` may be among the
+    /// changes it has yet to take in (ADR 0010).
+    fn catching_up_elsewhere(&self, device: DeviceId) -> bool {
+        let unreached = self.unreached();
+        (self.catching_up().into_iter()).any(|d| d != device && !unreached.contains(&d))
+    }
+
     /// Keeps `to` as where its Device is, and syncs with it.
     pub async fn sync_with(&self, to: EndpointAddr) -> Result<(), String> {
         let device = DeviceId(*to.id.as_bytes());
@@ -766,6 +807,10 @@ impl Links {
             for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
+                }
+                // Asked again once level with the Device caught up with.
+                if self.catching_up_elsewhere(device) {
+                    return Ok(None);
                 }
                 // In a round in which the other Device took in nothing, it
                 // holds what it said at the start of it, whatever it held
@@ -883,9 +928,11 @@ impl Links {
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
         // Checked here, just before choosing what to send: a Device removed,
-        // even while this sync was under way, is sent nothing, though its
+        // even while this sync was under way, or perhaps removed by changes
+        // this Device is still catching up on, is sent nothing, though its
         // own changes are taken in.
-        let lacking = match self.current(device_of(conn)) {
+        let device = device_of(conn);
+        let lacking = match self.current(device) && !self.catching_up_elsewhere(device) {
             true => (self.catalog)
                 .ops_after_within(&theirs, self.batch_bytes)
                 .map_err(|e| failed(&e))?,
@@ -895,12 +942,18 @@ impl Links {
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+        // Kept before merging, so no worker woken by the merge asks
+        // another Device for a sync meanwhile; then less what was held
+        // back, which never arrives.
+        let wanted =
+            |wanted| (self.shared.wanted.lock().expect("never poisoned")).insert(device, wanted);
+        wanted(theirs.clone());
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
+        wanted(theirs.without(report.held_back.iter().map(|h| h.device)));
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
             .then(|| format!("{:?} {}", report.held_back, report.forged));
         let mut told = self.shared.refused.lock().expect("never poisoned");
-        let device = device_of(conn);
         if refused.as_ref() != told.get(&device) {
             if refused.is_some() {
                 eprintln!("fridrive-agent: changes from Device {device} not taken in: {report:?}");
@@ -1326,9 +1379,17 @@ impl Serving {
     }
 
     /// Sends an approved Device the contents of the Version it asks for,
-    /// from this Device's Vault.
+    /// from this Device's Vault; none while this Device is catching up
+    /// with another, which may have removed it.
     async fn get(&self, conn: &Connection) -> Result<(), String> {
         if !self.approved(conn)? {
+            return Ok(());
+        }
+        if self.links.catching_up_elsewhere(device_of(conn)) {
+            conn.close(
+                TOO_MANY_REQUESTS.into(),
+                b"this Device is catching up with the Library; try again",
+            );
             return Ok(());
         }
         let (mut send, mut recv) = accept(conn).await?;

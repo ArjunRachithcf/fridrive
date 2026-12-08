@@ -245,8 +245,8 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     agent.join_finish().await?;
     println!(
-        "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows the \
-         other Device as not synced yet until they are level."
+        "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows it \
+         catching up with the other Device until they are level."
     );
     Ok(())
 }
@@ -705,6 +705,9 @@ fn render(status: &Status) -> String {
     let mut out = format!("Devices:  {}\n", status.devices);
     for sync in &status.syncs {
         let synced = match sync.last_sync_ms {
+            _ if sync.catching_up => "catching up with it; until then what this shows \
+                                      may be out of date, such as a Device removed since"
+                .into(),
             Some(ms) => format!("last synced {}", shown_time(ms)),
             None => "not synced yet".into(),
         };

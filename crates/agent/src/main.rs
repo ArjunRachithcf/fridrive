@@ -108,6 +108,7 @@ impl Agent {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
+        let catching_up = library.links.catching_up();
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let now_ms = std::time::SystemTime::now()
@@ -164,6 +165,7 @@ impl Agent {
                         device: device.to_string(),
                         last_sync_ms,
                         failing,
+                        catching_up: catching_up.contains(&device),
                     }
                 })
                 .collect(),
@@ -640,8 +642,9 @@ impl Agent {
             // This Device takes the Library's changes, over as many paced
             // rounds as they need, and the Device asked learns of this
             // one's own records, such as its Vault, and where to reach it.
-            // `fri join` returns meanwhile; `fri status` shows the Device
-            // asked as not synced yet until they are level. Cut short, the
+            // `fri join` returns meanwhile; `fri status` says this Device
+            // is catching up with the one asked until they are level, as
+            // what it shows meanwhile may be out of date. Cut short, the
             // sync goes on at the next one from where it got to.
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
