@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, LibraryId, Origin, Summary, VersionId,
@@ -64,19 +64,21 @@ async fn library(catalog: &Catalog, files: usize) -> Vec<FileId> {
     ids
 }
 
+/// Prints how long reading every File's Versions takes, as `fri files`
+/// does: about 0.5 s at 9,218 Files in release, 21.6 s without the index.
+/// Run with `cargo test --release -p fridrive-catalog --test versions_speed
+/// -- --ignored --nocapture`.
 #[tokio::test]
-async fn reading_every_files_versions_in_a_large_library_is_quick() {
+#[ignore = "a benchmark: the query plan test below catches a lost index"]
+async fn benchmark_reading_every_files_versions() {
     let catalog = open(Db::Memory);
-    let files = library(&catalog, 5_000).await;
+    let files = library(&catalog, 9_218).await;
     let start = Instant::now();
     for &file in &files {
         assert_eq!(catalog.read(Versions(file)).unwrap().len(), 1);
     }
     let took = start.elapsed();
     eprintln!("read the Versions of {} Files in {took:?}", files.len());
-    // Well under a second with the index; scanning every Version for each
-    // File takes far longer.
-    assert!(took < Duration::from_secs(3), "took {took:?}");
 }
 
 #[tokio::test]
