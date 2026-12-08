@@ -194,6 +194,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let new_b = device_of(&b_home);
     assert_ne!(new_b, old_b);
     assert_eq!(approved.device, new_b);
+    // B takes the Library's records by syncing, once joined.
+    wait_until("B holds the Rule", async || rule(&b).await == Some(3)).await;
     let on_b = status(&b).await;
     assert_eq!(
         (on_b.health, on_b.devices, on_b.rule),

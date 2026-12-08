@@ -14,11 +14,13 @@
 //!   connection's keys; the Device asked says when it holds the request
 //!   (`w`). Once the user approves that code there, which uses up the
 //!   invite, it sends the new Device the Library root key, and nothing
-//!   more; the new Device answers `ok` once it holds it. Only then is the
-//!   new Device recorded as approved, and told so (`in`): a join cut short
-//!   before leaves no Device approved that holds nothing, and can be tried
-//!   again with a new invite. The new Device then makes its Library and
-//!   takes the Catalog's changes through `fridrive/sync/1`, whose rounds
+//!   more; the new Device makes its Library from it and answers `ok`. Only
+//!   then is the new Device recorded as approved, and told so (`in`): a
+//!   join cut short before leaves no Device approved that holds nothing,
+//!   and can be tried again with a new invite. A new Device that never
+//!   hears `in` syncs to learn whether it was approved, and puts its
+//!   Library aside if it was not. It takes the Catalog's changes through
+//!   `fridrive/sync/1`, whose rounds
 //!   are paced and pick up from its Frontier after any cut, however large
 //!   the Library. A Device whose Library stopped (ADR 0010) asks with
 //!   `rejn` instead, followed by its old key and that key's signature over
@@ -322,6 +324,9 @@ struct Shared {
     refused: Mutex<HashMap<DeviceId, String>>,
     /// The Devices that last said this one was removed.
     removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// The Devices that, at the last sync this one asked of them, said it
+    /// is not approved in the Library.
+    refused_by: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// The Devices whose last sync asked here failed.
     unreached: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// What each Device said it holds in its last sync with this one that
@@ -343,6 +348,7 @@ impl Default for Shared {
             asking: Mutex::default(),
             refused: Mutex::default(),
             removed_by: Mutex::default(),
+            refused_by: Mutex::default(),
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
@@ -484,6 +490,8 @@ pub struct Links {
     health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
     batch_bytes: usize,
+    /// The most rounds one sync makes.
+    max_rounds: usize,
     /// Says when the Library closes.
     stop: watch::Receiver<bool>,
 }
@@ -518,6 +526,11 @@ impl Links {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .map_or(SYNC_BATCH, |n: usize| n.min(MAX_OPS)),
+            // `FRIDRIVE_SYNC_ROUNDS` makes it fewer, for tests.
+            max_rounds: std::env::var("FRIDRIVE_SYNC_ROUNDS")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .map_or(MAX_ROUNDS, |n: usize| n.min(MAX_ROUNDS)),
             stop,
         };
         let serving = Serving {
@@ -676,10 +689,34 @@ impl Links {
         self.sync(device).await
     }
 
+    /// Whether the Device at `to` approved this one, for a Device that
+    /// joined without hearing so (`in` was lost): it syncs until that
+    /// Device takes a sync, or refuses it as not approved twice, a moment
+    /// apart, so a refusal that came before the approval was recorded is
+    /// not taken for its answer. Err once `HAND_OVER_WAIT` passes without
+    /// either.
+    pub async fn approved_by(&self, to: EndpointAddr) -> Result<bool, String> {
+        let device = DeviceId(*to.id.as_bytes());
+        let deadline = Instant::now() + HAND_OVER_WAIT;
+        let mut refusals = 0;
+        loop {
+            let synced = self.sync_with(to.clone()).await;
+            let refused =
+                (self.shared.refused_by.lock().expect("never poisoned")).contains(&device);
+            match synced {
+                Ok(()) => return Ok(true),
+                Err(_) if refused && refusals > 0 => return Ok(false),
+                Err(e) if Instant::now() > deadline => return Err(e),
+                Err(_) => refusals = if refused { refusals + 1 } else { 0 },
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
     /// Brings this Catalog and `device`'s level (`fridrive/sync/1`).
     /// Each round sends at most `batch_bytes` of changes each way, so
     /// rounds go on while either end took in something new; a Device back
-    /// after long away catches up over several. `MAX_ROUNDS` keeps a
+    /// after long away catches up over several. `max_rounds` keeps a
     /// Device that always claims news from holding the worker. `health`
     /// is told how it went.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
@@ -689,7 +726,7 @@ impl Links {
             .clone();
         let _asking = asking.lock().await;
         let synced = async {
-            for _ in 0..MAX_ROUNDS {
+            for _ in 0..self.max_rounds {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
                 }
@@ -760,6 +797,17 @@ impl Links {
             false => synced.is_ok() && removed_by.remove(&device),
         };
         drop(removed_by);
+        let refused = matches!(
+            &reason,
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == NOT_APPROVED.into()
+        );
+        let mut refused_by = self.shared.refused_by.lock().expect("never poisoned");
+        match refused {
+            true => refused_by.insert(device),
+            false => refused_by.remove(&device),
+        };
+        drop(refused_by);
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
@@ -1143,7 +1191,10 @@ impl Serving {
         recv: &mut RecvStream,
     ) -> Result<(), String> {
         let lost = |e: &dyn std::fmt::Display| {
-            format!("the joining Device was lost before it was approved ({e}); join again from it")
+            format!(
+                "the joining Device was lost before it was approved ({e}), though it may \
+                 have been sent the Library key; join again from it"
+            )
         };
         write_paced(send, &self.library_key)
             .await
@@ -1164,16 +1215,11 @@ impl Serving {
             .record(Origin::User, facts)
             .await
             .map_err(|e| e.to_string())?;
-        let told = async {
-            write_paced(send, b"in").await?;
-            send.finish().map_err(|e| e.to_string())
-        };
-        told.await.map_err(|e| {
-            format!(
-                "the joining Device was lost just as it was approved ({e}); if it holds \
-                 no Library, remove it with `fri devices remove {device}` and join again"
-            )
-        })?;
+        // The joining Device holds its Library already: one that never
+        // hears this learns it was approved at its first sync instead.
+        if write_paced(send, b"in").await.is_ok() {
+            let _ = send.finish();
+        }
         Ok(())
     }
 
@@ -1460,15 +1506,18 @@ impl Joining {
         }
     }
 
-    /// Waits for the approval: takes the Library key, says it holds it,
-    /// and once told it is approved, `take` makes this Device's Library
-    /// from it. Approved, it holds none of the Catalog's changes yet: it
-    /// syncs for them.
+    /// Waits for the approval: takes the Library key, has `take` make this
+    /// Device's Library from it, and only then says it holds it, so a
+    /// Library that cannot be made here leaves the other Device approving
+    /// no one. Returns what `take` made, and whether the other Device said
+    /// it approved this one: when that word was lost, the caller learns it
+    /// by syncing (`Links::approved_by`). Approved, the Library holds none
+    /// of the Catalog's changes yet: it syncs for them.
     pub async fn finish<T>(
         mut self,
         take: impl AsyncFnOnce(Handed) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let approved = async {
+    ) -> Result<(T, bool), String> {
+        let joined = async {
             let mut library_key = [0; 32];
             if let Err(e) = self.recv.read_exact(&mut library_key).await {
                 return Err(match self.conn.close_reason() {
@@ -1476,25 +1525,36 @@ impl Joining {
                     None => format!("the request to join was not approved: {e}"),
                 });
             }
-            let failed = |e: &dyn std::fmt::Display| format!("joining failed: {e}");
-            write_paced(&mut self.send, b"ok")
-                .await
-                .map_err(|e| failed(&e))?;
-            self.send.finish().map_err(|e| failed(&e))?;
-            let mut approved = [0; 2];
-            match tokio::time::timeout(HAND_OVER_WAIT, self.recv.read_exact(&mut approved)).await {
-                Ok(Ok(())) if approved == *b"in" => Ok(Handed {
-                    library_key,
-                    by: device_of(&self.conn),
-                }),
-                Ok(Ok(())) => Err(failed(&"the other Device did not approve it")),
-                Ok(Err(e)) => Err(failed(&e)),
-                Err(_) => Err(failed(&"the other Device never said it was approved")),
+            let handed = Handed {
+                library_key,
+                by: device_of(&self.conn),
+            };
+            let made = take(handed).await?;
+            // Only in debug builds, which tests use: cuts the Link just before
+            // this Device says it holds the key (`before_ok`), or drops the
+            // word that it was approved (`lose_in`).
+            #[cfg(debug_assertions)]
+            let cut = std::env::var("FRIDRIVE_TEST_JOIN_CUT").unwrap_or_default();
+            #[cfg(not(debug_assertions))]
+            let cut = String::new();
+            if cut == "before_ok" {
+                return Ok((made, false));
             }
+            let said = async {
+                write_paced(&mut self.send, b"ok").await?;
+                self.send.finish().map_err(|e| e.to_string())
+            };
+            if said.await.is_err() {
+                return Ok((made, false));
+            }
+            let mut approved = [0; 2];
+            let heard = tokio::time::timeout(HAND_OVER_WAIT, self.recv.read_exact(&mut approved));
+            let heard = matches!(heard.await, Ok(Ok(()))) && approved == *b"in" && cut != "lose_in";
+            Ok((made, heard))
         }
         .await;
         self.conn.close(0u32.into(), b"done");
         self.endpoint.close().await;
-        take(approved?).await
+        joined
     }
 }

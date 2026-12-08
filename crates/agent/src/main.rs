@@ -567,9 +567,10 @@ impl Agent {
         let code = asked.code.clone();
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
+        let (home_again, slot_again) = (home.clone(), slot.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
-            let links = asked
+            let ((links, aside), heard) = asked
                 .finish(async |handed: link::Handed| {
                     // Its own task, so a new `join` aborting this one never
                     // stops it between making the Library and filling `slot`.
@@ -589,7 +590,7 @@ impl Agent {
                         let joined =
                             Library::join(&home, handed.library_key, device_key, handed.by).await;
                         match joined {
-                            Ok(library) => Ok(slot.insert(library).links.clone()),
+                            Ok(library) => Ok((slot.insert(library).links.clone(), aside)),
                             Err(e) => {
                                 if let Some(aside) = aside {
                                     *slot = bring_back(&home, &aside).await;
@@ -601,13 +602,50 @@ impl Agent {
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
+            // Never told it was approved: a sync says whether it was, and a
+            // Library no other Device approved is put aside, so the user
+            // can join again.
+            let approved = match heard {
+                true => Ok(true),
+                false => links.approved_by(to.clone()).await,
+            };
+            if approved != Ok(true) {
+                drop(links);
+                let why = match approved {
+                    Err(e) => format!(
+                        "cannot learn whether the other Device approved this one ({e}); \
+                         if it lists this Device, remove it there"
+                    ),
+                    _ => "the other Device did not approve this one".to_owned(),
+                };
+                // Its own task, like making the Library.
+                let undone = tokio::spawn(async move {
+                    let mut slot = slot_again.lock().await;
+                    if slot.as_ref().is_some_and(|l| l.device == new) {
+                        set_aside(&home_again, &mut slot).await?;
+                    }
+                    if let Some(aside) = aside {
+                        *slot = bring_back(&home_again, &aside).await;
+                    }
+                    Ok::<(), String>(())
+                });
+                undone.await.map_err(|e| e.to_string())??;
+                return Err(format!(
+                    "{why}; the Library made for it was put aside. Join again with a new \
+                     invite (`fri invite` there)"
+                ));
+            }
             // This Device takes the Library's changes, over as many paced
             // rounds as they need, and the Device asked learns of this
             // one's own records, such as its Vault, and where to reach it.
-            // Cut short, it goes on at the next sync from where it got to.
-            if let Err(e) = links.sync_with(to).await {
-                eprintln!("fridrive-agent: {e}");
-            }
+            // `fri join` returns meanwhile; `fri status` shows the Device
+            // asked as not synced yet until they are level. Cut short, the
+            // sync goes on at the next one from where it got to.
+            tokio::spawn(async move {
+                if let Err(e) = links.sync_with(to).await {
+                    eprintln!("fridrive-agent: {e}");
+                }
+            });
             Ok(())
         }));
         Ok(to_value(JoinCode {

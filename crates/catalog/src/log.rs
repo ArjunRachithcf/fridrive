@@ -484,28 +484,64 @@ pub(crate) fn ops_after_within(
     theirs: &Frontier,
     max_bytes: usize,
 ) -> Result<OpBatch> {
-    let OpBatch(ops) = ops_after(db, theirs)?;
+    // Each Device's ops in the order it numbered them, which is clock order
+    // too, read only as far as the batch takes, so a long log is never read
+    // whole for one batch.
+    let mut starts = Vec::new();
+    for (device, held) in frontier(db)?.0 {
+        let have = theirs.0.get(&device).copied().unwrap_or(0).min(held);
+        starts.push((device, to_i64(have, "op number")?));
+    }
+    let mut stmts = Vec::new();
+    for _ in &starts {
+        stmts.push(db.prepare(&format!(
+            "SELECT {COLUMNS} FROM ops WHERE device = ?1 AND seq >= ?2 ORDER BY seq"
+        ))?);
+    }
+    let mut runs = Vec::new();
+    for (stmt, (device, have)) in stmts.iter_mut().zip(&starts) {
+        runs.push(
+            stmt.query_map(params![device.0.as_slice(), have], row)?
+                .peekable(),
+        );
+    }
     let held = |op: &SignedOp| op.seq <= theirs.0.get(&op.device).copied().unwrap_or(0);
     let mut size = 8; // the count in front
-    let (mut new, mut full) = (0, false);
     let mut kept = Vec::new();
-    for op in ops {
-        if held(&op) {
+    // The newest op of each Device both hold, first in its run, always goes.
+    for run in &mut runs {
+        if matches!(run.peek(), Some(Ok(op)) if held(op)) {
+            let op = run.next().expect("peeked")?;
             size += op.encoded_len();
             kept.push(op);
-            continue;
         }
-        if full {
-            continue;
+    }
+    let mut new = 0;
+    loop {
+        let mut first: Option<(usize, (Hlc, DeviceId, u64))> = None;
+        for (i, run) in runs.iter_mut().enumerate() {
+            match run.peek() {
+                Some(Ok(op)) => {
+                    if first.is_none_or(|(_, key)| op.key() < key) {
+                        first = Some((i, op.key()));
+                    }
+                }
+                Some(Err(_)) => {
+                    run.next().expect("peeked")?;
+                }
+                None => {}
+            }
         }
+        let Some((i, _)) = first else { break };
+        let op = runs[i].next().expect("peeked")?;
         size += op.encoded_len();
         if size > max_bytes && new > 0 {
-            full = true;
-            continue;
+            break;
         }
         new += 1;
         kept.push(op);
     }
+    kept.sort_by_key(SignedOp::key);
     Ok(OpBatch(kept))
 }
 

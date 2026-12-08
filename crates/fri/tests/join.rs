@@ -72,9 +72,8 @@ fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
     let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
     join(a.path(), b.path());
 
-    let status = text(fri(b.path(), &["status"]).stdout);
-    assert!(status.contains("Devices:  2"), "{status}");
-    // The Device asked, by the start of its key, and when they last synced.
+    // The Device asked, by the start of its key, and when they last synced,
+    // once B has synced the Library.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let status = text(fri(b.path(), &["status"]).stdout);
@@ -82,6 +81,7 @@ fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
         if let Some(device) = device
             && device.contains(": last synced 20")
         {
+            assert!(status.contains("Devices:  2"), "{status}");
             assert_eq!(device.find(':'), Some("  Device ".len() + 8), "{device}");
             break;
         }
