@@ -3,6 +3,7 @@
 //! Proton Drive CLI (`crates/store/tests/fake-proton-drive`) both are
 //! signed in to: no test reaches a real Proton account.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -68,6 +69,7 @@ struct Shared {
     no_links_from_b: PathBuf,
     a: Dirs,
     b: Dirs,
+    c: Dirs,
 }
 
 /// Tests that may run at once: each runs two Agents, each starting the
@@ -98,6 +100,7 @@ async fn shared() -> Shared {
     Shared {
         a: device("a"),
         b: device("b"),
+        c: device("c"),
         account,
         cli,
         no_links: real.join("no-links"),
@@ -111,6 +114,11 @@ const FOLDER: &str = "/my-files/FriDrive";
 
 impl Shared {
     async fn start(&self, home: &Path) -> RunningAgent {
+        self.start_with(home, &[]).await
+    }
+
+    /// `start`, with `env` set as well.
+    async fn start_with(&self, home: &Path, env: &[(&str, &str)]) -> RunningAgent {
         let agent = RunningAgent {
             child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
                 .env("FRIDRIVE_HOME", home)
@@ -122,6 +130,7 @@ impl Shared {
                 .env("FRIDRIVE_RETRY_MS", "200")
                 .env("FRIDRIVE_SYNC_MS", "200")
                 .env("FRIDRIVE_MAIL_MS", "100")
+                .envs(env.iter().copied())
                 .spawn()
                 .unwrap(),
             socket: socket_path(home),
@@ -140,7 +149,12 @@ impl Shared {
     /// A Device with a new Library and a Proton Drive Store, its Rule two
     /// Copies with one offsite, and one more Device that joined it.
     async fn two_devices(&self) -> (RunningAgent, RunningAgent) {
-        let a_agent = self.start(&self.a.home).await;
+        self.two_devices_with(&[]).await
+    }
+
+    /// `two_devices`, each started with `env` set as well.
+    async fn two_devices_with(&self, env: &[(&str, &str)]) -> (RunningAgent, RunningAgent) {
+        let a_agent = self.start_with(&self.a.home, env).await;
         let mut a_client = a_agent.client().await;
         answer(a_client.init()).await.unwrap();
         answer(a_client.confirm_phrase()).await.unwrap();
@@ -150,7 +164,7 @@ impl Shared {
             offsite: true,
         };
         answer(a_client.set_rule(rule)).await.unwrap();
-        let b_agent = self.start(&self.b.home).await;
+        let b_agent = self.start_with(&self.b.home, env).await;
         let mut b_client = b_agent.client().await;
         let ticket = answer(a_client.invite()).await.unwrap().ticket;
         let code = answer(b_client.join(&ticket)).await.unwrap().code;
@@ -748,4 +762,81 @@ async fn wait_for_copy(agent: &RunningAgent, path: &Path, to: &Path) -> fridrive
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test]
+async fn a_device_joining_writes_letters_only_to_the_device_it_joined_through() {
+    const FILES: usize = 300;
+    let s = shared().await;
+    // Small rounds, so C takes the Catalog over many.
+    let small = [
+        ("FRIDRIVE_SYNC_BATCH_BYTES", "8000"),
+        ("FRIDRIVE_TEST_ROUND_MS", "300"),
+    ];
+    let (a, b) = s.two_devices_with(&small).await;
+    for i in 0..FILES {
+        std::fs::write(s.a.watched.join(format!("{i:04}.txt")), format!("File {i}")).unwrap();
+    }
+    answer(a.client().await.add(&s.a.watched)).await.unwrap();
+    wait_until("B lists every File", async || {
+        files_on(&b).await.len() == FILES
+    })
+    .await;
+
+    // C joins through A, and once it knows B and the Proton Store, but
+    // is not level yet, C's and A's Links are cut. B still reaches A.
+    let c = s.start_with(&s.c.home, &small).await;
+    let mut c_client = c.client().await;
+    let mut a_client = a.client().await;
+    let ticket = answer(a_client.invite()).await.unwrap().ticket;
+    let code = answer(c_client.join(&ticket)).await.unwrap().code;
+    answer(a_client.approve(&code, None)).await.unwrap();
+    answer(c_client.join_finish()).await.unwrap();
+    wait_until("C knows B and the Proton Store", async || {
+        let status = c.status().await;
+        status.syncs.len() == 2 && status.stores.len() >= 2
+    })
+    .await;
+    std::fs::write(&s.no_links, b"").unwrap();
+    let status = c.status().await;
+    assert!(
+        status.syncs.iter().any(|d| d.catching_up),
+        "C was level before its Links were cut: {status:?}"
+    );
+
+    // A and C write each other letters, and B, which never reached C,
+    // writes C some: C is the one Device two others write to. C, still
+    // joining, writes to A alone, even once B has been unreached long
+    // enough to be written to.
+    let letters = || {
+        let mut to_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, _) in s.letters() {
+            let (to, from) = split(&name);
+            to_of
+                .entry(from.to_owned())
+                .or_default()
+                .insert(to.to_owned());
+        }
+        to_of
+    };
+    let written_by_two = |to_of: &BTreeMap<String, BTreeSet<String>>| {
+        let tags: BTreeSet<&String> = to_of.values().flatten().collect();
+        (tags.into_iter())
+            .filter(|tag| to_of.values().filter(|to| to.contains(*tag)).count() == 2)
+            .cloned()
+            .collect::<Vec<String>>()
+    };
+    wait_until("A and B write to C, and C writes", async || {
+        let to_of = letters();
+        matches!(&written_by_two(&to_of)[..], [c] if to_of.contains_key(c))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let to_of = letters();
+    let [c_tag] = &written_by_two(&to_of)[..] else {
+        panic!("C wrote to B: {to_of:?}");
+    };
+    assert_eq!(to_of[c_tag].len(), 1, "C wrote to B: {to_of:?}");
+    let status = c.status().await;
+    assert!(status.syncs.iter().any(|d| d.catching_up), "{status:?}");
 }

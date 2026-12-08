@@ -281,15 +281,6 @@ impl Frontier {
         (other.0.iter()).all(|(device, n)| self.0.get(device).copied().unwrap_or(0) >= *n)
     }
 
-    /// This Frontier with nothing named of `devices`' ops.
-    pub fn without(&self, devices: impl IntoIterator<Item = DeviceId>) -> Frontier {
-        let mut held = self.0.clone();
-        for device in devices {
-            held.remove(&device);
-        }
-        Frontier(held)
-    }
-
     /// What a Catalog holds once it holds what either Frontier names.
     pub fn joined(&self, other: &Frontier) -> Frontier {
         let mut held = self.0.clone();

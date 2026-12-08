@@ -108,7 +108,7 @@ impl Agent {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
-        let catching_up = library.links.catching_up();
+        let joining = library.links.joining();
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let now_ms = std::time::SystemTime::now()
@@ -165,7 +165,7 @@ impl Agent {
                         device: device.to_string(),
                         last_sync_ms,
                         failing,
-                        catching_up: catching_up.contains(&device),
+                        catching_up: joining == Some(device),
                     }
                 })
                 .collect(),
