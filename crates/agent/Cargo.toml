@@ -29,6 +29,7 @@ notify = "9.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 libc = "0.2.191"
 data-encoding = "2.11.1"
+jiff = "0.2.38"
 # aws-lc-rs is the only rustls backend with the post-quantum key exchange
 # (ADR 0008); `ring` is left out.
 iroh = { version = "1.6.0", default-features = false, features = ["tls-aws-lc-rs"] }

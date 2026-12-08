@@ -853,6 +853,7 @@ dependencies = [
  "fridrive-vault",
  "getrandom 0.4.3",
  "iroh",
+ "jiff",
  "libc",
  "noq",
  "notify",

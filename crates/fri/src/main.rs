@@ -244,7 +244,10 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     out.flush()?;
     drop(out);
     agent.join_finish().await?;
-    println!("Joined the Library.");
+    println!(
+        "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows the \
+         other Device as not synced yet until they are level."
+    );
     Ok(())
 }
 

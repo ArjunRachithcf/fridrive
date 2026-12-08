@@ -182,10 +182,13 @@ async fn a_device_joins_only_once_approved_with_its_code() {
         .unwrap();
     b_client.join_finish().await.unwrap();
 
-    let b_status = b_client.status().await.unwrap();
-    assert_eq!(b_status.health, Health::Ok);
-    assert_eq!(b_status.devices, 2);
+    // A approved B once B held the Library; B takes A's records by syncing.
     assert_eq!(a_client.status().await.unwrap().devices, 2);
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    wait_until("B holds A's records", async || {
+        b_client.status().await.unwrap().devices == 2
+    })
+    .await;
     // Both hold the same Library.
     let key = |home: &Path| std::fs::read(home.join("keys/library.key")).unwrap();
     assert_eq!(key(a_home.path()), key(b_home.path()));
@@ -248,11 +251,11 @@ async fn a_classical_key_exchange_is_refused_both_ways() {
 
     // Dialling the Agent.
     let old = endpoint(classical(), Vec::new()).await;
-    let answer = send(&old, to.clone(), b"fridrive/join/1", &hello).await;
+    let answer = send(&old, to.clone(), b"fridrive/join/2", &hello).await;
     assert_eq!(answer, Err(1), "refused as not post-quantum");
     // Offering it too, the same request is heard.
     let new = endpoint(post_quantum(), Vec::new()).await;
-    let conn = new.connect(to, b"fridrive/join/1").await.unwrap();
+    let conn = new.connect(to, b"fridrive/join/2").await.unwrap();
     let (mut tx, mut rx) = conn.open_bi().await.unwrap();
     tx.write_all(&hello).await.unwrap();
     let mut heard = [0; 1];
@@ -263,7 +266,7 @@ async fn a_classical_key_exchange_is_refused_both_ways() {
     assert_eq!(&heard, b"w");
 
     // Dialled by the Agent.
-    let listening = endpoint(classical(), vec![b"fridrive/join/1".to_vec()]).await;
+    let listening = endpoint(classical(), vec![b"fridrive/join/2".to_vec()]).await;
     tokio::spawn({
         let listening = listening.clone();
         async move {
@@ -301,7 +304,7 @@ async fn only_a_device_with_an_open_invite_may_ask_to_join() {
     assert!(why.contains("invite"), "{why}");
     // Nor is staying silent: the request is dropped.
     let quiet = endpoint(post_quantum(), Vec::new()).await;
-    let answer = send(&quiet, to.clone(), b"fridrive/join/1", b"").await;
+    let answer = send(&quiet, to.clone(), b"fridrive/join/2", b"").await;
     assert_eq!(answer, Err(0));
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
 }
@@ -325,5 +328,228 @@ async fn one_invite_lets_one_device_in() {
     let finished = tokio::time::timeout(Duration::from_secs(60), c_client.join_finish());
     assert!(finished.await.expect("join_finish hung").is_err());
     assert_eq!(c_client.status().await.unwrap().health, Health::NoLibrary);
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+}
+
+/// An Agent started with `env` set as well.
+async fn start_with(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fridrive-agent"));
+    command
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .envs(env.iter().copied());
+    let agent = RunningAgent {
+        child: command.spawn().unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+/// A watched folder of `n` small Files, in a resolved temporary folder.
+fn many_files(n: usize) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let watched = std::fs::canonicalize(root.path()).unwrap().join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    for i in 0..n {
+        std::fs::write(watched.join(format!("{i:05}.txt")), format!("File {i}")).unwrap();
+    }
+    (root, watched)
+}
+
+async fn file_count(client: &mut Client) -> usize {
+    client.files().await.unwrap().files.len()
+}
+
+async fn wait_within(within: Duration, what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_device_joining_a_large_library_takes_every_file_by_syncing() {
+    const FILES: usize = 3000;
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(FILES);
+    // A sends what B lacks in small rounds, so the Catalog takes over a
+    // hundred of them.
+    let a = start_with(
+        a_home.path(),
+        &[
+            ("FRIDRIVE_SYNC_BATCH_BYTES", "64000"),
+            ("FRIDRIVE_TEST_ROUND_MS", "100"),
+        ],
+    )
+    .await;
+    let mut client = a.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    drop(client);
+    let mut a_client = a.client().await;
+    a_client.add(&watched).await.unwrap();
+    wait_within(
+        Duration::from_secs(120),
+        "A records every File",
+        async || file_count(&mut a_client).await == FILES,
+    )
+    .await;
+
+    // A slow Link, so the Catalog takes some seconds in all; and B never
+    // hears it was approved, so it learns so from the first round.
+    let small = [
+        ("FRIDRIVE_SYNC_BATCH_BYTES", "64000"),
+        ("FRIDRIVE_TEST_ROUND_MS", "100"),
+    ];
+    let lost = [small[0], small[1], ("FRIDRIVE_TEST_JOIN_CUT", "lose_in")];
+    let b = start_with(b_home.path(), &lost).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    // Joined once approved, before the Catalog is level.
+    b_client.join_finish().await.unwrap();
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+
+    // Stopped while it takes the Catalog in, B goes on from where it got
+    // once it starts again.
+    let got = file_count(&mut b_client).await;
+    assert!(got < FILES, "B was level before join returned");
+    drop(b_client);
+    drop(b);
+    let b = start_with(b_home.path(), &small).await;
+    let mut b_client = b.client().await;
+    wait_within(Duration::from_secs(120), "B lists every File", async || {
+        file_count(&mut b_client).await == FILES
+    })
+    .await;
+    let (on_a, on_b) = (
+        a_client.status().await.unwrap(),
+        b_client.status().await.unwrap(),
+    );
+    assert_eq!(on_b.versions, on_a.versions);
+    assert_eq!((on_a.devices, on_b.devices), (2, 2));
+}
+
+/// A Device with a Library of three Files.
+async fn first_device_with_files(home: &Path, watched: &Path) -> RunningAgent {
+    let a = first_device(home).await;
+    let mut client = a.client().await;
+    client.add(watched).await.unwrap();
+    wait_until("A records its Files", async || {
+        file_count(&mut client).await == 3
+    })
+    .await;
+    a
+}
+
+#[tokio::test]
+async fn a_join_cut_short_leaves_no_device_approved_and_can_be_tried_again() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // B's Link is lost once it has made its Library, before it says so.
+    let b = start_with(b_home.path(), &[("FRIDRIVE_TEST_JOIN_CUT", "before_ok")]).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let (err, why) = rpc_code(a_client.approve(&code, None).await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("before it was approved"), "{why}");
+    // No Device approved that holds nothing, for A to sync with in vain.
+    let status = a_client.status().await.unwrap();
+    assert_eq!(status.devices, 1, "{status:?}");
+    // B learns it was not approved, and puts its Library aside.
+    let (err, why) = rpc_code(b_client.join_finish().await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("did not approve"), "{why}");
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    drop(b_client);
+    drop(b);
+
+    // Tried again with a new invite, B joins and takes every File.
+    let b = start(b_home.path()).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    wait_until("B lists every File", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+    assert_eq!(b_client.status().await.unwrap().devices, 2);
+}
+
+#[tokio::test]
+async fn a_device_never_told_it_was_approved_learns_it_by_syncing() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // B never hears that it was approved.
+    let b = start_with(b_home.path(), &[("FRIDRIVE_TEST_JOIN_CUT", "lose_in")]).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    wait_until("B lists every File", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+    assert_eq!(b_client.status().await.unwrap().devices, 2);
+}
+
+#[tokio::test]
+async fn a_device_that_cannot_learn_whether_it_was_approved_keeps_its_library() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // B never hears it was approved, and then cannot reach A to ask.
+    let cut = b_home.path().join("no-links");
+    let b = start_with(
+        b_home.path(),
+        &[
+            ("FRIDRIVE_TEST_JOIN_CUT", "lose_in"),
+            ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap()),
+            ("FRIDRIVE_TEST_HAND_OVER_MS", "2000"),
+            ("FRIDRIVE_SYNC_MS", "500"),
+        ],
+    )
+    .await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    std::fs::write(&cut, b"").unwrap();
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    // Kept, as A may well have approved it, which it did.
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    assert_eq!(file_count(&mut b_client).await, 0);
+
+    // Once A can be reached, B takes the Library.
+    std::fs::remove_file(&cut).unwrap();
+    wait_within(Duration::from_secs(90), "B lists every File", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
     assert_eq!(a_client.status().await.unwrap().devices, 2);
 }

@@ -566,6 +566,8 @@ async fn the_jobs_of_a_removed_devices_proton_store_end() {
     let code = b_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
+    // B takes A's records by syncing, once joined.
+    status_until(&mut b_client, |s| s.devices == 2).await;
     b_client.add_proton_store(FOLDER).await.unwrap();
     dirs.hold();
     b_client
@@ -767,9 +769,18 @@ async fn proton_failing_is_tried_less_often_shown_when_next_and_raised_as_an_ale
             .is_some_and(|f| f.retry_ms.is_some())
     })
     .await;
+    let seen_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let failing = proton_of(&status).failing.clone().unwrap();
     assert!(failing.retry_ms.unwrap() > failing.since_ms, "{failing:?}");
-    assert_eq!(status.alerts, vec![]);
+    // A time to try next shows only while that time is to come, so on a
+    // busy machine the first one seen can be after the Alert's 1.5 s: an
+    // Alert then is right, and only one seen sooner is wrong.
+    if seen_ms < failing.since_ms + 1500 {
+        assert_eq!(status.alerts, vec![]);
+    }
     let tried = uploads(&dirs).len();
 
     // 200 ms after the first failure, then twice as long each time: a few

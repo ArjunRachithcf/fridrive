@@ -8,18 +8,24 @@
 //!
 //! Three protocols run over a Link:
 //!
-//! - `fridrive/join/1`: a Device without a Library asks to join (`join`
+//! - `fridrive/join/2`: a Device without a Library asks to join (`join`
 //!   and the invite secret from the ticket; a request without an open
 //!   invite's secret is refused). Both ends work out a short code from the
 //!   connection's keys; the Device asked says when it holds the request
 //!   (`w`). Once the user approves that code there, which uses up the
-//!   invite, it records the new Device as approved and sends it the Library
-//!   root key and its Catalog's changes; the new Device answers `ok` once
-//!   it holds the Library. A Device approved that never takes the Library
-//!   holds nothing: its random Device key is gone with the request.
-//!   A Device whose Library stopped (ADR 0010) asks with `rejn` instead,
-//!   followed by its old key and that key's signature over the new one
-//!   for this Library; approving it also removes the old Device.
+//!   invite, it sends the new Device the Library root key, and nothing
+//!   more; the new Device makes its Library from it and answers `ok`. Only
+//!   then is the new Device recorded as approved, and told so (`in`): a
+//!   join cut short before leaves no Device approved that holds nothing,
+//!   and can be tried again with a new invite. A new Device that never
+//!   hears `in` syncs to learn whether it was approved, and puts its
+//!   Library aside if it was not. It takes the Catalog's changes through
+//!   `fridrive/sync/1`, whose rounds
+//!   are paced and pick up from its Frontier after any cut, however large
+//!   the Library. A Device whose Library stopped (ADR 0010) asks with
+//!   `rejn` instead, followed by its old key and that key's signature over
+//!   the new one for this Library; approving it also removes the old
+//!   Device.
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
@@ -94,7 +100,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::health::Health;
 
-const JOIN_ALPN: &[u8] = b"fridrive/join/1";
+const JOIN_ALPN: &[u8] = b"fridrive/join/2";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
 const GET_ALPN: &[u8] = b"fridrive/get/1";
 
@@ -111,9 +117,10 @@ const REMOVED: u32 = 8;
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
 const JOIN_WAIT: Duration = Duration::from_secs(10 * 60);
-/// How long a Device asking to join has to say so, and to take the Library
-/// once approved.
+/// How long a Device asking to join has to say so.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// How long an approved Device has to say it holds the Library key, and
+/// then waits to hear it is in.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(60);
 /// The most requests to join waiting at once; more are refused, never
 /// put in place of one waiting.
@@ -125,10 +132,12 @@ const MAX_JOIN_CONNECTIONS: usize = 32;
 /// buffered whole, so this times `MAX_SYNCS` bounds what syncs take; more
 /// changes than fit go over several rounds of one sync.
 const MAX_OPS: usize = 256 << 20;
+/// The most bytes of changes one sync round sends: a Device catching up,
+/// as one that just joined, takes a large Catalog over many rounds, and a
+/// Link cut midway loses only the round under way.
+const SYNC_BATCH: usize = 4 << 20;
 /// The most rounds one sync makes.
 const MAX_ROUNDS: usize = 10_000;
-/// The most bytes of the Library a joining Device takes in, once.
-const MAX_HANDED: usize = 1 << 30;
 /// The most bytes a Device's address or Frontier may take.
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
@@ -171,6 +180,21 @@ impl EndpointHooks for PostQuantumOnly {
                 reason: b"FriDrive needs the post-quantum key exchange X25519MLKEM768".to_vec(),
             },
         }
+    }
+}
+
+/// A number set in `var`, above 0, to make syncs smaller or shorter for
+/// tests; only in debug builds, which tests use.
+fn for_tests(var: &str) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    return std::env::var(var)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n > 0);
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = var;
+        None
     }
 }
 
@@ -306,11 +330,21 @@ struct Shared {
     /// newest, since a Device syncs with another one at a time and so has
     /// given up any earlier one (it was cut off, or restarted).
     syncing: Mutex<HashMap<DeviceId, Connection>>,
+    /// Held while this Device syncs with each other one, so it asks one
+    /// at a time: a worker woken mid-sync, as by the changes a joining
+    /// Device takes in, waits rather than replacing the sync under way.
+    asking: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
     /// The Devices that last said this one was removed.
     removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// The Devices that, at the last sync this one asked of them, said it
+    /// is not approved in the Library, or was removed from it.
+    refused_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// When a sync round this Device asked of each other one last went
+    /// through, which only an approved Device's does.
+    answered: Mutex<HashMap<DeviceId, Instant>>,
     /// The Devices whose last sync asked here failed.
     unreached: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// What each Device said it holds in its last sync with this one that
@@ -329,8 +363,11 @@ impl Default for Shared {
             syncs: Arc::new(tokio::sync::Semaphore::new(MAX_SYNCS)),
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
             syncing: Mutex::default(),
+            asking: Mutex::default(),
             refused: Mutex::default(),
             removed_by: Mutex::default(),
+            refused_by: Mutex::default(),
+            answered: Mutex::default(),
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
@@ -502,10 +539,8 @@ impl Links {
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
-            batch_bytes: std::env::var("FRIDRIVE_SYNC_BATCH_BYTES")
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .map_or(MAX_OPS, |n: usize| n.min(MAX_OPS)),
+            batch_bytes: for_tests("FRIDRIVE_SYNC_BATCH_BYTES")
+                .map_or(SYNC_BATCH, |n| n.min(MAX_OPS)),
             stop,
         };
         let serving = Serving {
@@ -664,6 +699,57 @@ impl Links {
         self.sync(device).await
     }
 
+    /// Whether the Device at `to` approved this one, for a Device that
+    /// joined without hearing so (`in` was lost): it tries one sync round
+    /// at a time, or watches the sync under way, until a round goes
+    /// through, which only an approved Device's does, or it is refused as not approved (or removed) twice, a moment
+    /// apart, so a refusal that came before the approval was recorded is
+    /// not taken for its answer. Err once `HAND_OVER_WAIT` (or
+    /// `FRIDRIVE_TEST_HAND_OVER_MS`) passes without either.
+    pub async fn approved_by(&self, to: EndpointAddr) -> Result<bool, String> {
+        let device = DeviceId(*to.id.as_bytes());
+        self.addresses.learn(device, to);
+        let wait = for_tests("FRIDRIVE_TEST_HAND_OVER_MS")
+            .map_or(HAND_OVER_WAIT, |ms| Duration::from_millis(ms as u64));
+        let start = Instant::now();
+        let deadline = start + wait;
+        let answered = || {
+            let answered = self.shared.answered.lock().expect("never poisoned");
+            answered.get(&device).is_some_and(|at| *at >= start)
+        };
+        let asking = (self.shared.asking.lock().expect("never poisoned"))
+            .entry(device)
+            .or_default()
+            .clone();
+        let mut refusals = 0;
+        loop {
+            // A sync under way, as the worker's, answers too: a round of
+            // it that goes through is enough, not the whole sync.
+            let Ok(held) = asking.try_lock() else {
+                if answered() {
+                    return Ok(true);
+                }
+                if Instant::now() > deadline {
+                    return Err("the other Device did not answer in time".into());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let round = self.sync_round(device).await;
+            drop(held);
+            let refused =
+                (self.shared.refused_by.lock().expect("never poisoned")).contains(&device);
+            match round {
+                Ok(_) => return Ok(true),
+                Err(_) if answered() => return Ok(true),
+                Err(_) if refused && refusals > 0 => return Ok(false),
+                Err(e) if Instant::now() > deadline => return Err(e),
+                Err(_) => refusals = if refused { refusals + 1 } else { 0 },
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
     /// Brings this Catalog and `device`'s level (`fridrive/sync/1`).
     /// Each round sends at most `batch_bytes` of changes each way, so
     /// rounds go on while either end took in something new; a Device back
@@ -671,6 +757,11 @@ impl Links {
     /// Device that always claims news from holding the worker. `health`
     /// is told how it went.
     async fn sync(&self, device: DeviceId) -> Result<(), String> {
+        let asking = (self.shared.asking.lock().expect("never poisoned"))
+            .entry(device)
+            .or_default()
+            .clone();
+        let _asking = asking.lock().await;
         let synced = async {
             for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
@@ -694,12 +785,12 @@ impl Links {
         };
         drop(unreached);
         match &synced {
-            Ok(level) => {
+            // Shown synced only once level, not after `MAX_ROUNDS`.
+            Ok(Some(level)) => {
                 self.health.synced(device, true);
-                if let Some(level) = level {
-                    self.went_through(device, level.clone());
-                }
+                self.went_through(device, level.clone());
             }
+            Ok(None) => {}
             // A Device never heard from, such as one that just joined, or
             // one whose address lookup is not ready yet at start, is not
             // shown failing: it has not synced yet.
@@ -714,6 +805,10 @@ impl Links {
     /// One round of `sync`: how many changes were new here, and there,
     /// and what the other Device said it holds at its start.
     async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64, Frontier), String> {
+        // A slow Link, for tests: each round waits this long first.
+        if let Some(ms) = for_tests("FRIDRIVE_TEST_ROUND_MS") {
+            tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+        }
         let conn = connect(&self.endpoint, self.addresses.of(device)?, SYNC_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
@@ -743,6 +838,21 @@ impl Links {
             false => synced.is_ok() && removed_by.remove(&device),
         };
         drop(removed_by);
+        let refused = matches!(
+            &reason,
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == NOT_APPROVED.into() || close.error_code == REMOVED.into()
+        );
+        let mut refused_by = self.shared.refused_by.lock().expect("never poisoned");
+        match refused {
+            true => refused_by.insert(device),
+            false => refused_by.remove(&device),
+        };
+        drop(refused_by);
+        if synced.is_ok() {
+            let mut answered = self.shared.answered.lock().expect("never poisoned");
+            answered.insert(device, Instant::now());
+        }
         synced.map_err(|e: String| match reason {
             Some(reason) => format!("{e} ({reason})"),
             None => e,
@@ -1087,6 +1197,8 @@ impl Serving {
         };
         let handed = self.hand_over(device, replaces, &mut send, &mut recv).await;
         let _ = done.send(handed.clone());
+        // Until the joining Device has read that it is approved and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         handed
     }
 
@@ -1113,9 +1225,9 @@ impl Serving {
         Ok(old)
     }
 
-    /// Approves `device`, removing the Device it `replaces` if that is
-    /// still in the Library, and sends it the Library, so the changes it
-    /// makes as soon as it holds it are taken in here.
+    /// Sends `device` the Library root key and, once it says it holds it,
+    /// approves it, removing the Device it `replaces` if that is still in
+    /// the Library. It takes the Catalog's changes by syncing afterwards.
     async fn hand_over(
         &self,
         device: DeviceId,
@@ -1123,6 +1235,22 @@ impl Serving {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(), String> {
+        let lost = |e: &dyn std::fmt::Display| {
+            format!(
+                "the joining Device was lost before it was approved ({e}), though it may \
+                 have been sent the Library key; join again from it"
+            )
+        };
+        write_paced(send, &self.library_key)
+            .await
+            .map_err(|e| lost(&e))?;
+        let mut ack = [0; 2];
+        match tokio::time::timeout(HAND_OVER_WAIT, recv.read_exact(&mut ack)).await {
+            Ok(Ok(())) if ack == *b"ok" => {}
+            Ok(Ok(())) => return Err(lost(&"it could not take the Library")),
+            Ok(Err(e)) => return Err(lost(&e)),
+            Err(_) => return Err(lost(&"it did not take the Library in time")),
+        }
         let mut facts = vec![Fact::DeviceApproved { device }];
         let current = self.catalog.read(Devices).map_err(|e| e.to_string())?;
         if let Some(old) = replaces.filter(|old| current.contains(old)) {
@@ -1132,32 +1260,12 @@ impl Serving {
             .record(Origin::User, facts)
             .await
             .map_err(|e| e.to_string())?;
-        let handed = async {
-            let ops = self
-                .catalog
-                .ops_after(&Frontier::default())
-                .map_err(|e| e.to_string())?;
-            let lost = |e: &dyn std::fmt::Display| format!("the joining Device was lost: {e}");
-            send.write_all(&self.library_key)
-                .await
-                .map_err(|e| lost(&e))?;
-            send.write_all(&ops.to_bytes())
-                .await
-                .map_err(|e| lost(&e))?;
-            send.finish().map_err(|e| lost(&e))?;
-            match tokio::time::timeout(HAND_OVER_WAIT, recv.read_to_end(16)).await {
-                Ok(Ok(ack)) if ack == b"ok" => Ok(()),
-                Ok(Ok(_)) => Err("the joining Device could not take the Library".to_owned()),
-                Ok(Err(e)) => Err(lost(&e)),
-                Err(_) => Err("the joining Device did not take the Library in time".to_owned()),
-            }
-        };
-        handed.await.map_err(|e| {
-            format!(
-                "{e}. It was approved first, so `fri status` counts it, though it may \
-                 hold nothing; join again from it"
-            )
-        })
+        // The joining Device holds its Library already: one that never
+        // hears this learns it was approved at its first sync instead.
+        if write_paced(send, b"in").await.is_ok() {
+            let _ = send.finish();
+        }
+        Ok(())
     }
 
     /// Whether the Device at the other end of `conn` is approved in the
@@ -1377,7 +1485,6 @@ pub struct Joining {
 /// What a Device joining gets once approved.
 pub struct Handed {
     pub library_key: [u8; 32],
-    pub ops: OpBatch,
     /// The Device that approved it.
     pub by: DeviceId,
 }
@@ -1444,13 +1551,18 @@ impl Joining {
         }
     }
 
-    /// Waits for the approval; `take` then makes this Device's Library
-    /// from what was handed over, and the other Device is told once it has.
+    /// Waits for the approval: takes the Library key, has `take` make this
+    /// Device's Library from it, and only then says it holds it, so a
+    /// Library that cannot be made here leaves the other Device approving
+    /// no one. Returns what `take` made, and whether the other Device said
+    /// it approved this one: when that word was lost, the caller learns it
+    /// by syncing (`Links::approved_by`). Approved, the Library holds none
+    /// of the Catalog's changes yet: it syncs for them.
     pub async fn finish<T>(
         mut self,
         take: impl AsyncFnOnce(Handed) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let result = async {
+    ) -> Result<(T, bool), String> {
+        let joined = async {
             let mut library_key = [0; 32];
             if let Err(e) = self.recv.read_exact(&mut library_key).await {
                 return Err(match self.conn.close_reason() {
@@ -1458,31 +1570,36 @@ impl Joining {
                     None => format!("the request to join was not approved: {e}"),
                 });
             }
-            let ops = self
-                .recv
-                .read_to_end(MAX_HANDED)
-                .await
-                .map_err(|e| format!("receiving the Library failed: {e}"))?;
-            let ops = OpBatch::from_bytes(&ops).map_err(|e| e.to_string())?;
             let handed = Handed {
                 library_key,
-                ops,
                 by: device_of(&self.conn),
             };
             let made = take(handed).await?;
-            let told = async {
-                self.send.write_all(b"ok").await.ok()?;
-                self.send.finish().ok()?;
-                // The other Device closes once it has read it.
-                tokio::time::timeout(Duration::from_secs(10), self.conn.closed())
-                    .await
-                    .ok()
+            // Only in debug builds, which tests use: cuts the Link just before
+            // this Device says it holds the key (`before_ok`), or drops the
+            // word that it was approved (`lose_in`).
+            #[cfg(debug_assertions)]
+            let cut = std::env::var("FRIDRIVE_TEST_JOIN_CUT").unwrap_or_default();
+            #[cfg(not(debug_assertions))]
+            let cut = String::new();
+            if cut == "before_ok" {
+                return Ok((made, false));
+            }
+            let said = async {
+                write_paced(&mut self.send, b"ok").await?;
+                self.send.finish().map_err(|e| e.to_string())
             };
-            told.await;
-            Ok(made)
+            if said.await.is_err() {
+                return Ok((made, false));
+            }
+            let mut approved = [0; 2];
+            let heard = tokio::time::timeout(HAND_OVER_WAIT, self.recv.read_exact(&mut approved));
+            let heard = matches!(heard.await, Ok(Ok(()))) && approved == *b"in" && cut != "lose_in";
+            Ok((made, heard))
         }
         .await;
+        self.conn.close(0u32.into(), b"done");
         self.endpoint.close().await;
-        result
+        joined
     }
 }

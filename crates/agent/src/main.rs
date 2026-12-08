@@ -567,9 +567,10 @@ impl Agent {
         let code = asked.code.clone();
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
+        let (home_again, slot_again) = (home.clone(), slot.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
-            let links = asked
+            let ((links, aside), heard) = asked
                 .finish(async |handed: link::Handed| {
                     // Its own task, so a new `join` aborting this one never
                     // stops it between making the Library and filling `slot`.
@@ -586,16 +587,10 @@ impl Agent {
                                 );
                             }
                         };
-                        let joined = Library::join(
-                            &home,
-                            handed.library_key,
-                            device_key,
-                            handed.by,
-                            handed.ops,
-                        )
-                        .await;
+                        let joined =
+                            Library::join(&home, handed.library_key, device_key, handed.by).await;
                         match joined {
-                            Ok(library) => Ok(slot.insert(library).links.clone()),
+                            Ok(library) => Ok((slot.insert(library).links.clone(), aside)),
                             Err(e) => {
                                 if let Some(aside) = aside {
                                     *slot = bring_back(&home, &aside).await;
@@ -607,11 +602,52 @@ impl Agent {
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
-            // The Device asked learns of this one's own records, such as
-            // its Vault, and where to reach it, now.
-            if let Err(e) = links.sync_with(to).await {
-                eprintln!("fridrive-agent: {e}");
+            // Never told it was approved: a sync round says whether it was,
+            // and a Library the other Device refused is put aside, so the
+            // user can join again. One that cannot be reached to say is
+            // kept: it may well have approved this one, and `fri status`
+            // shows it as not synced yet, then why, until it answers.
+            let approved = match heard {
+                true => Ok(true),
+                false => links.approved_by(to.clone()).await,
+            };
+            if let Err(e) = &approved {
+                eprintln!(
+                    "fridrive-agent: joined, but cannot yet learn whether the other Device \
+                     approved this one: {e}"
+                );
             }
+            if approved == Ok(false) {
+                drop(links);
+                let why = "the other Device did not approve this one";
+                // Its own task, like making the Library.
+                let undone = tokio::spawn(async move {
+                    let mut slot = slot_again.lock().await;
+                    if slot.as_ref().is_some_and(|l| l.device == new) {
+                        set_aside(&home_again, &mut slot).await?;
+                    }
+                    if let Some(aside) = aside {
+                        *slot = bring_back(&home_again, &aside).await;
+                    }
+                    Ok::<(), String>(())
+                });
+                undone.await.map_err(|e| e.to_string())??;
+                return Err(format!(
+                    "{why}; the Library made for it was put aside. Join again with a new \
+                     invite (`fri invite` there)"
+                ));
+            }
+            // This Device takes the Library's changes, over as many paced
+            // rounds as they need, and the Device asked learns of this
+            // one's own records, such as its Vault, and where to reach it.
+            // `fri join` returns meanwhile; `fri status` shows the Device
+            // asked as not synced yet until they are level. Cut short, the
+            // sync goes on at the next one from where it got to.
+            tokio::spawn(async move {
+                if let Err(e) = links.sync_with(to).await {
+                    eprintln!("fridrive-agent: {e}");
+                }
+            });
             Ok(())
         }));
         Ok(to_value(JoinCode {
@@ -1052,7 +1088,14 @@ async fn run(home: PathBuf) -> Result<(), String> {
     let library = Library::open(&home).await?;
     let socket = socket_path(&home);
     let listener = bind(&socket)?;
-    eprintln!("fridrive-agent: listening on {}", socket.display());
+    // Timed and numbered, so a log the service manager keeps appending to
+    // tells one start from the next.
+    eprintln!(
+        "fridrive-agent: started at {} (pid {}), listening on {}",
+        jiff::Timestamp::now(),
+        std::process::id(),
+        socket.display()
+    );
 
     let agent = Arc::new(Agent {
         home,
