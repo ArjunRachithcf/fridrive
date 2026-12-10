@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, Origin, Placement, Placements,
-    ReviewQueue, StoreId, StoreKind, Stores, Versions,
+    ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_protocol::{FileEntry, Got, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -219,6 +219,51 @@ pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option
         Some(held)
     } else {
         first
+    })
+}
+
+/// Downloads `version` into this Device's Vault, as `get` does, without
+/// recording the Copy there or writing it out: for the Mover, which puts
+/// it into an offsite Store only another Device's Vault could fill.
+/// Devices the Link finds unreached, as one asleep, are not asked: their
+/// syncs keep trying meanwhile, and once one goes through, so can this.
+pub(crate) async fn fetch_into_vault(here: &Here, version: VersionId) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| e.to_string();
+    let recorded = (here
+        .catalog
+        .read(VersionById(version))
+        .map_err(|e| fail(&e))?)
+    .ok_or("the Catalog has no such Version")?;
+    let stored: fridrive_vault::Version =
+        serde_json::from_slice(&recorded.content).map_err(|e| fail(&e))?;
+    let placement = (here
+        .catalog
+        .read(Placements)
+        .map_err(|e| fail(&e))?
+        .into_iter())
+    .find(|p| p.version == version)
+    .ok_or("the Catalog has no Placement for this Version")?;
+    let unreached = here.links.unreached();
+    let stores = here.catalog.read(Stores).map_err(|e| fail(&e))?;
+    let worth = (stores.iter())
+        .filter(|s| placement.stores.contains(&s.store))
+        .any(|s| match &s.kind {
+            StoreKind::Vault { device, .. } => !unreached.contains(device),
+            StoreKind::LocalDisk { device, .. } => *device == here.device,
+            StoreKind::Proton { .. } => true,
+        });
+    if !worth {
+        return Err("no Device holding it can be reached now".into());
+    }
+    let download = here.downloads.join(hex(&random::<8>()?));
+    let downloaded =
+        download_into_vault(here, &placement, placement.file, &stored, &download).await;
+    let _ = std::fs::remove_file(&download);
+    downloaded.map(|_| ()).map_err(|e| match e {
+        GetError::NotFound(e)
+        | GetError::Invalid(e)
+        | GetError::Unreachable(e)
+        | GetError::Failed(e) => e,
     })
 }
 

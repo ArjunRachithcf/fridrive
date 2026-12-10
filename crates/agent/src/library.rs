@@ -47,7 +47,7 @@ use crate::backoff::Retries;
 use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
-use crate::{catalog_copies, mailbox, mover, wake};
+use crate::{catalog_copies, get, mailbox, mover, wake};
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -149,11 +149,16 @@ impl Library {
         let retries = Arc::new(Retries::new(mover::retry()));
         mover::start(
             home,
-            catalog.clone(),
-            vault.clone(),
-            device,
-            id.clone(),
-            library_key,
+            get::Here {
+                catalog: catalog.clone(),
+                links: links.clone(),
+                vault: vault.clone(),
+                vault_store,
+                downloads: downloads.clone(),
+                device,
+                library: id.clone(),
+                library_key,
+            },
             health.clone(),
             retries.clone(),
             woke.subscribe(),

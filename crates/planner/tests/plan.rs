@@ -57,6 +57,7 @@ fn to(placement: &Placement, store: &StoreRecord) -> Move {
         file: placement.file,
         version: placement.version,
         to: store.store,
+        fetch: false,
     }
 }
 
@@ -263,4 +264,75 @@ fn another_devices_proton_store_is_not_this_devices_to_fill() {
         plan(&offsite(snapshot(2, &[&vault, &theirs], &[short]))),
         vec![]
     );
+}
+
+fn fetched(placement: &Placement, store: &StoreRecord) -> Move {
+    Move {
+        fetch: true,
+        ..to(placement, store)
+    }
+}
+
+#[test]
+fn a_version_only_another_device_holds_gets_its_offsite_copy_here_fetched_first() {
+    let (theirs, their_disk) = (vault(OTHER), disk(OTHER, "/media/a"));
+    let (vault, proton) = (vault(ME), proton(ME));
+    let held = held_by(&[&theirs, &their_disk]);
+    let stores = [&vault, &proton, &theirs, &their_disk];
+
+    let moves = plan(&offsite(snapshot(2, &stores, std::slice::from_ref(&held))));
+    assert_eq!(moves, vec![fetched(&held, &proton)]);
+
+    // Only the offsite Copy: a disk here is not filled from afar.
+    let disk = disk(ME, "/media/b");
+    let short = held_by(&[&theirs]);
+    let stores = [&vault, &disk, &proton, &theirs];
+    let moves = plan(&offsite(snapshot(3, &stores, std::slice::from_ref(&short))));
+    assert_eq!(moves, vec![fetched(&short, &proton)]);
+
+    // Once fetched, it goes out from this Vault as usual.
+    let fetched_here = held_by(&[&theirs, &vault]);
+    let moves = plan(&offsite(snapshot(
+        2,
+        &stores,
+        std::slice::from_ref(&fetched_here),
+    )));
+    assert_eq!(moves, vec![to(&fetched_here, &proton)]);
+}
+
+#[test]
+fn a_version_another_device_holds_is_not_fetched_when_that_device_reaches_an_offsite_store() {
+    let (theirs, their_proton) = (vault(OTHER), proton(OTHER));
+    let (vault, proton) = (vault(ME), proton(ME));
+    let held = held_by(&[&theirs]);
+    let stores = [&vault, &proton, &theirs, &their_proton];
+
+    assert_eq!(plan(&offsite(snapshot(1, &stores, &[held]))), vec![]);
+}
+
+#[test]
+fn nothing_is_fetched_without_an_offsite_rule_or_store_or_a_vault_holding_it() {
+    let theirs = vault(OTHER);
+    let (vault, proton, disk) = (vault(ME), proton(ME), disk(ME, "/media/a"));
+    let held = held_by(&[&theirs]);
+
+    // No offsite asked for.
+    let stores = [&vault, &proton, &theirs];
+    assert_eq!(
+        plan(&snapshot(2, &stores, std::slice::from_ref(&held))),
+        vec![]
+    );
+    // No offsite Store here, or none in reach.
+    let stores = [&vault, &disk, &theirs];
+    assert_eq!(
+        plan(&offsite(snapshot(2, &stores, std::slice::from_ref(&held)))),
+        vec![]
+    );
+    let stores = [&vault, &proton, &theirs];
+    let mut out = offsite(snapshot(2, &stores, std::slice::from_ref(&held)));
+    out.unreachable = vec![proton.store];
+    assert_eq!(plan(&out), vec![]);
+    // No Vault holds it.
+    let lost = held_by(&[]);
+    assert_eq!(plan(&offsite(snapshot(2, &stores, &[lost]))), vec![]);
 }
