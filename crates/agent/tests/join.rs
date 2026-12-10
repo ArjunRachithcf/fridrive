@@ -554,6 +554,204 @@ async fn a_device_that_cannot_learn_whether_it_was_approved_keeps_its_library() 
     assert_eq!(a_client.status().await.unwrap().devices, 2);
 }
 
+/// B, asking A through `a_client` to join, never learns whether it was
+/// approved: its Link is cut once it holds the Library key, and `cut`, in
+/// its home, keeps it from reaching A to ask. `before_ok` keeps A from
+/// recording the approval; `lose_in` only loses the word that it did. B
+/// keeps the Library it made, and returns with its Device's key.
+async fn never_told(
+    a_client: &mut Client,
+    b_home: &Path,
+    how: &str,
+    env: &[(&str, &str)],
+) -> (RunningAgent, String) {
+    let cut = b_home.join("no-links");
+    let mut all = vec![
+        ("FRIDRIVE_TEST_JOIN_CUT", how),
+        ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap()),
+        ("FRIDRIVE_TEST_HAND_OVER_MS", "2000"),
+    ];
+    all.extend_from_slice(env);
+    let b = start_with(b_home, &all).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    std::fs::write(&cut, b"").unwrap();
+    let approved = a_client.approve(&code, None).await;
+    assert_eq!(approved.is_ok(), how == "lose_in", "{approved:?}");
+    b_client.join_finish().await.unwrap();
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    assert_eq!(b_client.status().await.unwrap().devices, 1);
+    (b, device_of(b_home))
+}
+
+fn device_of(home: &Path) -> String {
+    let key = std::fs::read(home.join("keys/device.key")).unwrap();
+    let key = iroh::SecretKey::from_bytes(&key.try_into().unwrap()).public();
+    data_encoding::HEXLOWER.encode(key.as_bytes())
+}
+
+/// The Libraries put aside in `home`, each by its Device's key.
+fn put_aside(home: &Path) -> Vec<String> {
+    match std::fs::read_dir(home.join("replaced")) {
+        Ok(dir) => dir
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// B, still running or started again when `b` is `None`, joins A again
+/// with a new invite, in place of `old`, naming it as told, and takes every
+/// File; returns the Device A says was replaced.
+async fn join_again(
+    a_client: &mut Client,
+    b: Option<RunningAgent>,
+    b_home: &Path,
+    old: &str,
+) -> (RunningAgent, Option<String>) {
+    std::fs::remove_file(b_home.join("no-links")).unwrap();
+    let b = match b {
+        Some(b) => b,
+        None => start(b_home).await,
+    };
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = b_client.join(&ticket).await.unwrap();
+    assert_eq!(asked.replaces.as_deref(), Some(old));
+    let approved = a_client
+        .approve(&asked.code, Some(&old[..8]))
+        .await
+        .unwrap();
+    b_client.join_finish().await.unwrap();
+    wait_until("B lists every File", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+    assert_eq!(b_client.status().await.unwrap().devices, 2);
+    // The old Library is kept, put aside whole.
+    let aside = put_aside(b_home);
+    assert!(
+        aside.len() == 1 && aside[0].starts_with(&format!("{old}-")),
+        "{aside:?}"
+    );
+    let kept = b_home.join("replaced").join(&aside[0]);
+    assert!(kept.join("library.sqlite").exists() && kept.join("keys/device.key").exists());
+    // Approved now, B's Library is no longer replaced by joining.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let (err, _) = rpc_code(b_client.join(&ticket).await.unwrap_err());
+    assert_eq!(err, RpcError::LIBRARY_EXISTS);
+    (b, approved.replaced)
+}
+
+#[tokio::test]
+async fn a_device_whose_approval_was_never_recorded_can_join_again() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // A never records B's approval, as when it stopped just then.
+    let (b, old) = never_told(&mut a_client, b_home.path(), "before_ok", &[]).await;
+    assert_eq!(a_client.status().await.unwrap().devices, 1);
+    drop(b);
+
+    // Joining again puts that Library aside; A never knew the old Device,
+    // so it removes none.
+    let (_b, replaced) = join_again(&mut a_client, None, b_home.path(), &old).await;
+    assert_eq!(replaced, None);
+}
+
+#[tokio::test]
+async fn a_device_approved_but_never_told_joins_again_in_its_own_place() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // A records B's approval, and B never hears it. It syncs only when its
+    // Catalog changes, so it does not learn so before it joins again.
+    let slow = [("FRIDRIVE_SYNC_MS", "3600000")];
+    let (b, old) = never_told(&mut a_client, b_home.path(), "lose_in", &slow).await;
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+
+    // Joining again removes the old Device from A, leaving none behind.
+    let (_b, replaced) = join_again(&mut a_client, Some(b), b_home.path(), &old).await;
+    assert_eq!(replaced, Some(old));
+}
+
+#[tokio::test]
+async fn a_device_told_it_was_approved_keeps_its_library_while_catching_up() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // B hears it was approved, then cannot reach A to take the Library.
+    let cut = b_home.path().join("no-links");
+    let env = [("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap())];
+    let b = start_with(b_home.path(), &env).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    std::fs::write(&cut, b"").unwrap();
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    assert_eq!(b_client.status().await.unwrap().devices, 1);
+
+    // Its Library holds no approval of it yet, but is never replaced, even
+    // after a restart.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let (err, _) = rpc_code(b_client.join(&ticket).await.unwrap_err());
+    assert_eq!(err, RpcError::LIBRARY_EXISTS);
+    drop(b_client);
+    drop(b);
+    let b = start_with(b_home.path(), &env).await;
+    let mut b_client = b.client().await;
+    let (err, _) = rpc_code(b_client.join(&ticket).await.unwrap_err());
+    assert_eq!(err, RpcError::LIBRARY_EXISTS);
+    assert!(put_aside(b_home.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_library_approved_while_joining_again_is_kept() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // B, approved but never told, syncs only when its Catalog changes.
+    let slow = [("FRIDRIVE_SYNC_MS", "3600000")];
+    let (b, old) = never_told(&mut a_client, b_home.path(), "lose_in", &slow).await;
+    let mut b_client = b.client().await;
+    std::fs::remove_file(b_home.path().join("no-links")).unwrap();
+
+    // It asks to join again, then learns it was approved before A lets it.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = b_client.join(&ticket).await.unwrap();
+    let (_other, more) = many_files(1);
+    b_client.add(&more).await.unwrap();
+    wait_until("B learns it was approved", async || {
+        b_client.status().await.unwrap().devices == 2
+    })
+    .await;
+    assert!(
+        a_client
+            .approve(&asked.code, Some(&old[..8]))
+            .await
+            .is_err()
+    );
+    let (err, why) = rpc_code(b_client.join_finish().await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+    assert!(why.contains("approved in its Library meanwhile"), "{why}");
+
+    // Its Library is kept, and A still counts it.
+    assert_eq!(device_of(b_home.path()), old);
+    assert!(put_aside(b_home.path()).is_empty());
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+}
+
 #[tokio::test]
 async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_since() {
     const FILES: usize = 500;

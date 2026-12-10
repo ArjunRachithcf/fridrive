@@ -527,7 +527,10 @@ impl Agent {
     /// Asks another Device to let this one join its Library; replies with
     /// the code once that Device holds the request. A request already out
     /// is dropped. A Library that stopped joins again as a new Device, in
-    /// place of the old one (ADR 0010).
+    /// place of the old one (ADR 0010). So does one that joined but never
+    /// learned whether it was approved: a Device asked that recorded the
+    /// approval removes it, and one that did not lets the new Device in
+    /// alone.
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
@@ -536,26 +539,33 @@ impl Agent {
         }
         let device_key = library::random_key().map_err(internal)?;
         let new = DeviceKey::from_bytes(&device_key).device();
+        // The Device replaced, its signature, and, when it stopped, how it
+        // reaches the others.
         let replacing = match self.library.lock().await.as_ref() {
             None => {
                 Library::can_found(&self.home).map_err(internal)?;
                 None
             }
-            Some(library) if library.stopped().map_err(internal)?.is_none() => {
-                return Err(library_exists());
-            }
-            Some(library) => Some((
-                library.links.clone(),
+            Some(library) if library.stopped().map_err(internal)?.is_some() => Some((
                 library.device,
                 library.replaced_by(new),
+                Some(library.links.clone()),
             )),
+            Some(library) if library.never_approved().map_err(internal)? => {
+                Some((library.device, library.replaced_by(new), None))
+            }
+            Some(_) => return Err(library_exists()),
         };
+        let stopped = replacing
+            .as_ref()
+            .is_some_and(|(_, _, links)| links.is_some());
         let replacing = match replacing {
             None => None,
-            Some((links, old, signed)) => {
+            Some((old, signed, links)) => {
                 // So the Device asked holds every change this one made
                 // before it removes it.
-                if let Ok(to) = link::ticket_addr(&ticket)
+                if let Some(links) = links
+                    && let Ok(to) = link::ticket_addr(&ticket)
                     && let Err(e) = links.sync_with(to).await
                 {
                     eprintln!("fridrive-agent: {e}");
@@ -563,6 +573,7 @@ impl Agent {
                 Some((old, signed))
             }
         };
+        let old = replacing.map(|(old, _)| old);
         let asked = link::Joining::ask(&device_key, &ticket, replacing)
             .await
             .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
@@ -578,9 +589,19 @@ impl Agent {
                     // stops it between making the Library and filling `slot`.
                     let found = tokio::spawn(async move {
                         let mut slot = slot.lock().await;
-                        let aside = match (replacing, slot.as_ref()) {
+                        let aside = match (old, slot.as_ref()) {
                             (None, None) => None,
-                            (Some((old, _)), Some(library)) if library.device == old => {
+                            // A sync may have brought the approval meanwhile.
+                            (Some(old), Some(library))
+                                if library.device == old
+                                    && !stopped
+                                    && !library.never_approved()? =>
+                            {
+                                return Err("this Device was approved in its Library \
+                                            meanwhile; nothing was changed"
+                                    .into());
+                            }
+                            (Some(old), Some(library)) if library.device == old => {
                                 Some(set_aside(&home, &mut slot).await?)
                             }
                             _ => {
@@ -613,6 +634,11 @@ impl Agent {
                 true => Ok(true),
                 false => links.approved_by(to.clone()).await,
             };
+            if approved == Ok(true)
+                && let Err(e) = library::confirm_approved(&home_again)
+            {
+                eprintln!("fridrive-agent: {e}");
+            }
             if let Err(e) = &approved {
                 eprintln!(
                     "fridrive-agent: joined, but cannot yet learn whether the other Device \
