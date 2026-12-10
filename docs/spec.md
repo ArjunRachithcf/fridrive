@@ -77,7 +77,7 @@ Every file has its own key; sharing hands that key to a space, so nothing is eve
 - **Version:** an immutable list of chunk hashes plus metadata (name, dates, tags, OCR text reference).
 - **Device:** a peer with its own key pair, capabilities (CPU, GPU, battery, storage) and storage limit for shared files.
 - **Store****:** a place encrypted packs are kept (device disk, Proton, S3/NAS, iCloud folder, Google Drive); a Source is where originals are read from (folders, Apple Photos, Paperless, mail, iCloud).
-- **Rule:** per category or space — minimum copies, offsite yes/no, pins, retention, protected or not.
+- **Rule:** per category or space — minimum copies, kinds of media (Device disk, external disk, cloud), how many offsite, pins, retention, protected or not.
 
 **Keys**
 
@@ -122,7 +122,8 @@ The user sets rules once; the agents move encrypted packs between devices and St
 
 **Placement rules**
 
-- Minimum copies and offsite requirement set per category (e.g. paperwork 3 copies incl. 1 offsite, downloads 1).
+- Minimum copies, kinds of media and offsite count set per category (3-2-1: e.g. paperwork 3 copies on 2 kinds of media incl. 1 offsite, downloads 1).
+- A Device's disk holds a Copy of another Device's files only as a last resort, when no other Store can give that Copy.
 - In a shared space the stricter of the owner's and the space's rule applies; members' devices count, up to each member's limit.
 - Files are visible everywhere; contents download when opened; recent and pinned files stay local (smart pins); "Remove download" frees one device.
 - A file below its minimum copies triggers an immediate alert and gets top priority in the job queue.

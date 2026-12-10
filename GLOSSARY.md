@@ -40,6 +40,10 @@ _Avoid_: backend, origin, integration
 A **Version** held encrypted in a **Store**; only **Copies** count toward a **Rule**'s minimum. Originals in a **Source** never count.
 _Avoid_: replica, backup, duplicate
 
+**Kind of media**:
+The sort of **Store** a **Copy** is on, counted by the **Rule**: Device disk (a **Device**'s Vault), external disk, or cloud. A folder on the Vault's own disk is not a second kind.
+_Avoid_: medium type, storage class
+
 **Link**:
 How two **Devices** reach each other: directly, through a relay, or through a **Store** used as a mailbox.
 _Avoid_: connection, transport, channel
@@ -63,7 +67,7 @@ The kind of **File**, such as Tax or Photos, that decides its **Rule** and where
 _Avoid_: type, class, tag
 
 **Rule**:
-The settings a **Category** or **Space** gives its **Files**: minimum copies, offsite or not, how long **Versions** are kept.
+The settings a **Category** or **Space** gives its **Files**: how many **Copies**, on how many **Kinds of media**, how many of them offsite, and how long **Versions** are kept.
 _Avoid_: policy, placement rule, copy rule
 
 **Placeholder**:

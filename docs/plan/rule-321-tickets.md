@@ -1,8 +1,8 @@
 # 3-2-1 Rule and transient fetches: tickets (draft, not yet filed)
 
-Draft of the slice that settles #95 and #96, to file as GitHub issues once Arjun has settled the Proposed points of ADR 0022. The format follows the existing issues: the parent has **What to build**, **Blocked by**, **Status** and a checklist, and each child starts `**Ticket 11x**, part of #<parent>.` Each child is one vertical slice of about a day, tested through module interfaces: the Vault's, the Planner's `plan`, and the Agent's socket and `fri`.
+Draft of the slice that settles #95 and #96, to file as GitHub issues. ADR 0022 is fully Accepted (2026-12-10), so every ticket below, 11g included, is in scope. The format follows the existing issues: the parent has **What to build**, **Blocked by**, **Status** and a checklist, and each child starts `**Ticket 11x**, part of #<parent>.` Each child is one vertical slice of about a day, tested through module interfaces: the Vault's, the Planner's `plan`, and the Agent's socket and `fri`.
 
-Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, offsite; the command, the record, `fri status`, the Planner). Ticket 11g exists only if Arjun accepts the Vault as a Store of last resort (ADR 0022, Proposed). If he chooses media by physical disk instead of by Store kind, 11c and 11d change and a disk-detection ticket comes before 11e.
+Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, offsite; the command, the record, `fri status`, the Planner). Kinds of media are counted by Store kind, so no disk detection is needed; the Vault is a Store of last resort, which 11g builds.
 
 ---
 
@@ -12,7 +12,7 @@ Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, o
 
 **Blocked by:** #94 (merged)
 
-**Status:** ADR 0021 Accepted; ADR 0022 Accepted except two Proposed points (what counts as a kind of media; the Vault as a Store of last resort), waiting on Arjun
+**Status:** ADR 0021 Accepted; ADR 0022 Accepted, both points settled by Arjun on 2026-12-10 (media by Store kind; the Vault as a Store of last resort)
 
 - [ ] A Version only Device A holds gets its offsite Copy through Device B's Proton Store, and afterwards B's Vault and disk hold none of it; the File is still a Placeholder on B
 - [ ] `fri recover` from that Proton Store alone gives back the Version B passed through
@@ -20,6 +20,7 @@ Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, o
 - [ ] `fri rules --copies <n> [--offsite]` writes the same change, byte for byte, as before, so older Devices take it in
 - [ ] `fri status` shows each short part per File, each Store's kind of media, and says when the Rule cannot be met and what to add
 - [ ] A Version that needs a kind of media only another Device's Store gives is fetched there through transit packs
+- [ ] A Copy the Rule needs that no Store of any current Device can take is kept in a Vault, and only then
 
 ---
 
@@ -53,7 +54,7 @@ Transit packs are made safe for the rest of the Agent (ADR 0021 points 5 and 6).
 
 **Ticket 11c**, part of #<11>. Blocked by nothing.
 
-`RuleSet { min_copies, media, offsite }` with counts (ADR 0022). A Rule today's encoding can say is written exactly as today; any other uses the new form (byte 2, then `media` and `offsite` as u32). The `rule` table gets a `media` column, and `offsite` becomes the count. `fri rules --copies <n> [--media <m>] [--offsite [<k>]]`, with the flags in any order, sets it and refuses what ADR 0022 refuses. `fri rules` shows it. `StoreKind` gains its kind of media (Device disk, external disk, cloud). `Rule::missing` counts all three parts, so the existing Planner already places towards the count of Copies and offsite Copies. GLOSSARY.md gets **Kind of media**, and the **Rule** entry and the spec's placement rules say n Copies on m kinds of media, k offsite.
+`RuleSet { min_copies, media, offsite }` with counts (ADR 0022). A Rule today's encoding can say is written exactly as today; any other uses the new form (byte 2, then `media` and `offsite` as u32). The `rule` table gets a `media` column, and `offsite` becomes the count. `fri rules --copies <n> [--media <m>] [--offsite [<k>]]`, with the flags in any order, sets it and refuses what ADR 0022 refuses. `fri rules` shows it. `StoreKind` gains its kind of media (Device disk, external disk, cloud). `Rule::missing` counts all three parts, so the existing Planner already places towards the count of Copies and offsite Copies. GLOSSARY.md and the spec already say n Copies on m kinds of media, k offsite.
 
 - [ ] Catalog test: `RuleSet { n, media: 1, offsite: 0 or 1 }` encodes byte for byte as the old `RuleSet { n, offsite: false or true }`, and old ops decode to `media: 1`
 - [ ] Catalog test: a Rule with `media: 2` or `offsite: 2` round-trips through the log and `merge`, and a decoder without the new form finds it `Unreadable`
@@ -101,7 +102,7 @@ The fetch path of #94, now generalised (ADR 0022): a Version this Vault does not
 - [ ] Planner test: a removed Device's Vault and Stores count for neither side, as in #94
 - [ ] Agent test: A (Vault only) and B (Vault and a local-disk Store), `--copies 2 --media 2`: A's File reaches B's disk through transit packs, B's Vault holds none of it, and status on both says `(met)`
 
-## 11g: The Vault keeps a Copy when no Store can take one (only if Arjun accepts ADR 0022's Proposed point)
+## 11g: The Vault keeps a Copy when no Store can take one
 
 **Ticket 11g**, part of #<11>. Blocked by 11f.
 

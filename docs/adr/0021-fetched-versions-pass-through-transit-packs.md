@@ -1,6 +1,6 @@
 # A Version fetched only to put a Copy elsewhere passes through transit packs and leaves this Device
 
-Status: Accepted, 2026-12-10 (Arjun decided the outcome on #95; the mechanism below follows from it). One point, the Vault as a Store of last resort, is in ADR 0022 and Proposed there.
+Status: Accepted, 2026-12-10 (Arjun decided the outcome on #95; the mechanism below follows from it). The Vault as a Store of last resort, which keeps a Copy the Rule needs and no other Store can give, is decided in ADR 0022.
 
 ## Context
 
