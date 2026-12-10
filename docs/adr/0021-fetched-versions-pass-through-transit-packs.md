@@ -1,10 +1,10 @@
 # A Version fetched only to put a Copy elsewhere passes through transit packs and leaves this Device
 
-Status: Accepted, 2026-12-10 (Arjun decided the outcome on #95; the mechanism below follows from it). The Vault as a Store of last resort, which keeps a Copy the Rule needs and no other Store can give, is decided in ADR 0022.
+Status: Accepted, 2026-12-10 (Arjun decided the outcome on #95; the mechanism below follows from it). Generalised the same day to any part of the Rule and any number of Devices and Stores, which changes no decision here. The Vault as a Store of last resort, which keeps a Copy the Rule needs and no other Store can give, and which Device fetches when several could, are in ADR 0022.
 
 ## Context
 
-Since #94 a Device whose Store can give a Version a Copy that the Devices holding it cannot (today: the offsite Copy) downloads the Version from one of them, writes it into its own Vault, records that Vault Copy, and puts the offsite Copy from there. The Vault Copy stays for good, so the fetching Device can end up holding most of another Device's Library. Arjun decided (#95) that a Version fetched only to put a Copy elsewhere is held just long enough to put it, then its space is freed.
+Since #94 a Device whose Store can give a Version a Copy that the Devices holding it cannot (today the offsite Copy; with ADR 0022 any part of the Rule: Copies, kinds of media or offsite) downloads the Version from one of them, writes it into its own Vault, records that Vault Copy, and puts the Copy from there. The Vault Copy stays for good, so the fetching Device can end up holding much of the other Devices' Libraries: with several Devices and one of them reaching the only offsite Store, nearly all of them. Arjun decided (#95) that a Version fetched only to put a Copy elsewhere is held just long enough to put it, then its space is freed. A Copy the Rule needs in a Vault, because no Store can take it, is not fetched only to put it elsewhere (ADR 0022, the Vault as a Store of last resort).
 
 The Vault cannot free a Version today, and #95 lists why:
 
@@ -25,6 +25,8 @@ A Version fetched to put a Copy elsewhere is written into **transit packs**: pac
 
 ## Effects
 
+- **Any number of Devices and Stores.** Nothing here depends on how many Devices the Library has or which Store kind receives the Version: a fetch is one Version, one holder to read it from, one Store of this Device to put it in. The holder is any current Device whose Vault holds it and that the Link reaches now; while every holder sleeps, the fetch waits, and the Job stays open (ADR 0022 says which Device fetches when several could). A Device with no Store besides its Vault never fetches. Each Store's worker fetches for its own Store, so a Version this Device fetches for two of its Stores, such as an external disk and an offsite Store, is downloaded twice. That needs a Rule short in two parts that only this Device can give, which is rare, and is accepted.
+- **Room.** The room check makes a Device with a small disk fetch fewer Versions at a time, never fill its disk; a Version it cannot make room for waits and `fri status` says so.
 - **Recovery** from the Store that received a fetched Version works as for any Copy there, once the fetching Device's next Catalog Copy, which holds the transit packs' map entries, has gone to that Store. The window is the same as for any Copy today.
 - **`get` and Placeholders.** The fetching Device never records a Vault Copy, so the File stays a Placeholder there, as before the fetch, and `fri files` shows it so. `fri get` of it, during transit or after, downloads it into the Vault the usual way, into the Vault's own packs. The transit chunks are not used for this, so a `get` never depends on a pack about to be deleted.
 - **The Planner** no longer sees a fetch become a Vault Copy. A fetch move is one Job from the download to the Copy in its Store, and the Planner leaves it alone while it is open.

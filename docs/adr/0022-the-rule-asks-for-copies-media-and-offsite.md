@@ -1,28 +1,41 @@
 # The Rule asks for n Copies on m kinds of media, k of them offsite
 
-Status: Accepted, 2026-12-10 (Arjun decided on #96 that the Rule is a configurable 3-2-1, and on 2026-12-10 accepted both points that were left open: kinds of media are counted by Store kind, and a Device's Vault is a Store of last resort).
+Status: Accepted in part, 2026-12-10. Arjun decided on #96 that the Rule is a configurable 3-2-1 (n Copies, m kinds of media, k offsite), and on 2026-12-10 that kinds of media are counted by Store kind and that a Device's Vault is a Store of last resort. On 2026-12-10 he also asked that the design and its defaults hold for any FriDrive user, not one setup. The choices that generalisation needed and that nobody has decided yet are marked **Proposed**, each with a recommendation: P1 the default Rule, P2 kind of media and offsite for each Store kind, P3 one Store for one place, P4 which Device acts when several could, P5 a Rule the Stores cannot meet. Everything not marked Proposed is Accepted.
 
 ## Context
 
-The Rule is `RuleSet { min_copies, offsite: bool }`: at least n Copies, one of them offsite if asked (`fri rules --copies <n> [--offsite]`). The 3-2-1 practice asks for three things at once: n Copies, on m kinds of media, k of them offsite, so that one kind of failure (all disks of one sort, one building) cannot take every Copy. Only Copies in Stores count (ADR 0001).
+The Rule is `RuleSet { min_copies, offsite: bool }`: at least n Copies, one of them offsite if asked (`fri rules --copies <n> [--offsite]`). A new Library has no Rule, and with none the Planner places nothing beyond each Device's Vault. The 3-2-1 practice asks for three things at once: n Copies, on m kinds of media, k of them offsite, so that one kind of failure (all disks of one sort, one building) cannot take every Copy. Only Copies in Stores count (ADR 0001).
+
+FriDrive is for anyone, so the Rule has to work for every Library shape: one Device or many; Devices with only their Vault and Devices with several Stores; no offsite Store or several; a Store more than one Device could reach; Devices that sleep or go away for weeks; and a Rule the Stores cannot meet.
 
 ## Decision
 
 ### What counts
 
 - **Copies (n)**: every Store holding a Copy, as today. A Device's Vault counts. It is a Store on that Device's disk, and the Planner, `fri status` and Remove download (ADR 0017) already count it. A Version passing through transit packs (ADR 0021) is never in the Vault and never counts there.
-- **Offsite (k)**: Copies in offsite Stores (`StoreKind::offsite`, today Proton Drive), each Store once. So `--offsite 2` needs two offsite Stores, such as each Device's Proton folder.
-- **Kinds of media (m)**: each Store has one kind, from its Store kind:
+- **Offsite (k)**: Copies in offsite Stores, each Store once. `--offsite 2` needs two offsite Stores, such as a Proton Drive folder and an S3 bucket at another provider. Two folders in one cloud account count as two Stores, yet they fail together; FriDrive cannot tell from outside, so `fri rules` explains offsite as "in a different place or provider" and `fri status` lists each offsite Store, so the user can see it.
+- **Kinds of media (m)**: each Store has one kind of media. A Version's media are the distinct kinds among the Stores holding it. Two Devices' Vaults are one kind, and a Vault plus a cloud Store are two.
 
-  | Store | Kind of media |
-  |---|---|
-  | A Device's Vault | Device disk |
-  | Local-disk Store (`fri store add <path>`) | external disk |
-  | Proton Drive (later S3, Google Drive, iCloud) | cloud |
+**Proposed (P2): kind of media and offsite for each Store kind.** Recommended: each Store kind in the spec gets a kind of media and an offsite flag. Where the kind alone settles them, it is fixed; where it does not (S3 and a NAS can be at home or at a provider), the user says so when adding the Store and the `StoreAdded` record of that new kind carries it. No existing record changes, since the kinds that need it do not exist yet.
 
-  A Version's media are the distinct kinds among the Stores holding it. Two Devices' Vaults are one kind, and a Vault plus Proton are two. Two Devices plus Proton meet 3-2-1 if every Version is in both Vaults and Proton.
+| Store kind | Kind of media | Offsite |
+|---|---|---|
+| A Device's Vault | Device disk | no |
+| Local-disk Store (`fri store add <path>`): an external drive, or a NAS share mounted as a folder | external disk | no |
+| Proton Drive (`fri store add --proton`) | cloud | yes |
+| Google Drive (later) | cloud | yes |
+| iCloud Drive folder (later, Mac) | cloud | yes |
+| S3-compatible (later) | cloud at a provider, external disk on the user's own NAS: asked at `fri store add` | asked at `fri store add`, yes for a provider |
 
-  Chosen over the alternative of telling media apart by physical disk (a filesystem's id, each Device's disk being its own medium). That alternative would also catch a local-disk Store that is only a folder on the Vault's own disk, which counts as a second Copy today and fails with it. But FriDrive would need to detect disks on every platform, and record what it found in the Catalog, since other Devices plan and report by it. That changes `StoreAdded` for every older Device, and the sorts of failure 3-2-1 guards against are kinds of media, not single units. Instead, `fri store add <path>` warns when the folder is on the same filesystem as this Device's Vault: it counts as an external disk, yet it fails with this Device's disk. `fri status` repeats the warning for that Store.
+The iCloud folder sits on the Mac's own disk, but iCloud keeps its contents in the cloud, so it is its own Store kind (`fri store add --icloud`), not a local-disk Store. A local-disk Store on the Vault's own disk is refused today. Marking a recorded Store offsite later, for example the Vault of a Device that lives in another home, needs a new record older Devices cannot read; it is left out of this slice.
+
+Kinds of media are counted by Store kind, not by physical disk (a filesystem's id, each Device's disk its own medium). That alternative would need disk detection on every platform and a new Catalog record older Devices cannot read, and the sorts of failure 3-2-1 guards against are kinds of media, not single units. The case it would catch, a local-disk Store on the Vault's own disk, `fri store add <path>` already refuses unless asked with `--same-disk`. A Store added with `--same-disk` still counts as external disk, though it fails with the Device; the Device that reaches it says so on its line in `fri status` (`on this Device's own disk`), as only it can check.
+
+### Stores and Devices
+
+**Proposed (P3): one place is one Store.** Recommended: a Store is reached by the one Device that added it (`StoreKind`'s `device`), as today. A second Device that asks to add the same place (a folder or Proton folder holding this Library's marker for a Store already recorded) is refused with `<place> is already a Store of this Library, reached by <Device>; its Copies count once`. Without this, two records of one place count every Copy there twice, toward n and k. A Store several Devices could reach is still reached through one; the others' Versions get there by the fetch path below. Letting several Devices reach one Store needs a new record and is left for later.
+
+Each Device plans only for the Stores it reaches. A Device with no Store besides its Vault places nothing itself; its Versions get their other Copies from Devices that fetch them (below), and it never fetches.
 
 ### The command
 
@@ -36,7 +49,7 @@ The flags come in any order. `--media` defaults to 1. `--offsite` alone means 1,
 - `--media` below 1, above n, or above 3, the kinds FriDrive knows;
 - `--offsite` above n.
 
-`fri rules` shows the Rule as `Every Version keeps at least 3 Copies, on 2 kinds of media, 1 of them offsite`, leaving out any part at its smallest. The Rule is still one for the whole Library until Categories arrive.
+`fri rules` shows the Rule as `Every Version keeps at least 3 Copies, on 2 kinds of media, 1 of them offsite`, leaving out any part at its smallest, then whether the Library's Stores can meet it (P5). The Rule is still one for the whole Library until Categories arrive.
 
 ### The Catalog record
 
@@ -44,27 +57,69 @@ The flags come in any order. `--media` defaults to 1. `--offsite` alone means 1,
 
 A Rule that today's encoding can say (`media` 1 and `offsite` 0 or 1) is written exactly as today, byte for byte, so older Devices read it and nothing changes for them. Any other Rule is written with a new form after `min_copies`: a byte 2, then `media` and `offsite` as u32s. An older Device cannot read that op (`Unreadable`), so it holds back that op and every later op of the Device that made it, until it is updated. `fri status` there already says the changes are held back because they cannot be read by this version of FriDrive. That is how every new kind of change has reached older Devices so far (ADR 0014), and it fails safe. An older Device keeps planning by the last Rule it could read, and since no Rule ever removes a Copy, nothing is lost meanwhile. When it sets such a Rule, `fri rules` says that Devices running an older FriDrive will hold back this Device's changes until they are updated.
 
+### Defaults for a new Library
+
+**Proposed (P1): the default Rule.** Recommended: `fri init` records the Rule `--copies 2 --media 2 --offsite 1`: every Version on two kinds of media, one of them offsite. It is the spec's default for unclassified Files (2 Copies, offsite), and the smallest Rule that survives both a lost disk and a lost building. Every Library shape can meet it by adding one Store: the Vault holds each Version on its own Device, and one offsite Store gives the second Copy, the second kind and the offsite one. Full 3-2-1 (`--copies 3 --media 2 --offsite 1`) needs a third place, which a Library of one Device and one cloud Store does not have, so as a default it would show every File as short from the first day; it is what Categories such as tax and photos will ask for (spec, default copy rules). A Library made before this keeps whatever Rule it has, and one with no Rule keeps none, so an update never starts uploads on its own; `fri status` there suggests the default.
+
+`fri init`, after the Recovery phrase, says what the Rule is, that it is not met yet, and how to meet or change it:
+
+```
+Rule: every Version keeps at least 2 Copies, on 2 kinds of media, 1 of them offsite.
+Now each Version is only in this Device's Vault. To meet the Rule, add an offsite Store:
+  fri store add --proton        a folder in your Proton Drive
+See or change the Rule with `fri rules`.
+```
+
+`fri store add` (each kind), after adding, names the Store's kind of media and whether it is offsite, then what the Library still needs, counted as in P5:
+
+```
+Keeping Copies in /media/backup (external disk, not offsite).
+The Rule still needs an offsite Store: fri store add --proton
+```
+
+or `The Library's Stores can now meet the Rule.` `fri join` ends with the Library's Rule and the same line, since a joining Device often brings Stores. The user sees the Rule with `fri rules` and `fri status`, and changes it with `fri rules --copies <n> [--media <m>] [--offsite [<k>]]`; the Flutter app will show and change the same thing through the same socket call.
+
+### A Rule the Stores cannot meet
+
+**Proposed (P5).** Recommended: a Rule is never refused for the Stores the Library has now, because the user may be about to add them. It is counted against the Stores of every current Device, unplugged and asleep ones included (a Store that is only away will come back), and each part is checked: too few Stores for n, too few kinds for m, too few offsite Stores for k. When a part cannot be met:
+
+- `fri rules`, on setting or showing it, says so, with what to add;
+- `fri status` says so once, instead of listing every File as short;
+- it is one Alert while it lasts, instead of an Alert for every File below its Copies (spec, notifications).
+
+What to add names only what would lessen the short part, with the commands this FriDrive has:
+
+```
+Rule:     Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite (cannot be met)
+  The Library's Stores are of 1 kind of media (Device disk); the Rule asks for 2.
+  It has 1 offsite Store; the Rule asks for 2.
+  Add an offsite Store in another place or provider: fri store add --proton
+  Or lower the Rule: fri rules --copies 3 --media 2 --offsite 1
+```
+
+Copies short are met by any Store or by another Device (`fri invite`), since a Vault takes a Copy as a last resort (below).
+
 ### What `fri status` shows
 
 The Rule line says whether it is met, and for each File short of it, which parts are short:
 
 ```
 Rule:     Every Version keeps at least 3 Copies, on 2 kinds of media, 1 of them offsite (short for 2 Files)
-  /home/u/Documents/a.pdf: 2 of 3 Copies; 1 of 2 kinds of media; 0 of 1 offsite
-  /home/u/Documents/b.pdf: 3 of 3 Copies; 1 of 2 kinds of media
+  ~/Documents/a.pdf: 2 of 3 Copies; 1 of 2 kinds of media; 0 of 1 offsite
+  ~/Documents/b.pdf: 3 of 3 Copies; 1 of 2 kinds of media
 ```
 
-Only the parts that are short are listed after the Copies. Each Store line names its kind of media, as in `/media/backup (local disk, external disk)` or `/my-files/FriDrive (Proton Drive, cloud, offsite)`. When the Library's Stores cannot meet the Rule at all, `fri status` says so once, with what to add, rather than listing every File as short: `the Rule cannot be met: the Library's Stores are of 1 kind of media, it asks for 2; add an external disk (fri store add <path>) or Proton Drive (fri store add --proton)`. That covers too few Stores for n, too few kinds for m, and too few offsite Stores for k. It counts Stores of current Devices only, unplugged ones included.
+Only the parts that are short are listed after the Copies. Each Store line names its kind of media, and offsite when it is, as in `/media/backup (local disk, external disk)` or `/FriDrive (Proton Drive, cloud, offsite)`, and lists other Devices' Stores under their Device. A File short only because the Device that must act is asleep or unreached says which, as in `waits for laptop-2, last seen 3 days ago`, so a sleeping Device is not mistaken for a broken Rule.
 
 ### How the Planner meets all three
 
 For each Version, the Planner works out what it is short of: `copies = n − held`, `offsite = k − offsite held`, `media = m − kinds held`. It is met when all three are 0. `Rule::missing` returns the most Copies it still needs: at least `copies` and `offsite`, and at least `media`, since each new kind needs a Copy. A move is picked from this Device's open Stores (reached now, not holding the Version, not refused for it), in the order the Stores were added. Each pick takes the first Store that does the most of what is still short:
 
-1. an offsite Store while `offsite` is short (it also adds the cloud kind if that is new);
+1. an offsite Store while `offsite` is short (it also adds its kind of media if that is new);
 2. else a Store of a kind not held yet while `media` is short;
 3. else any Store while `copies` is short.
 
-After each pick it recounts and stops once all three are 0 or nothing open helps. With three kinds and a handful of Stores this picks no Store more than needed. Each Device still plans only for its own Stores, and Jobs make two Devices placing at once cost time at most (ADR 0006).
+After each pick it recounts and stops once all three are 0 or nothing open helps. With three kinds and a handful of Stores this picks no Store more than needed. Jobs make two Devices placing at once cost time at most (ADR 0006).
 
 **Versions this Vault does not hold (the fetch path of #94).** A Device fetches a Version through transit packs (ADR 0021) when all of these hold:
 
@@ -73,17 +128,34 @@ After each pick it recounts and stops once all three are 0 or nothing open helps
 - another current Device's Vault holds the Version;
 - no current Device whose Vault holds it has a Store of its own, not holding it yet, that would lessen the same part.
 
-Those Stores get fetch moves, as many as the part is short. Today's offsite case is the special case where the part is offsite. A Device holding the Version that has such a Store is left to place it itself, as now, even while that Store is unreached for a while.
+Those Stores get fetch moves, as many as the part is short. A Device holding the Version that has such a Store is left to place it itself, even while that Store or that Device is away for a while; `fri status` says what the Version waits for. The fetch reads the Version over the Link from a holder that is reached; while every holder sleeps, it waits.
 
-**The Vault as a Store of last resort**: when a Version still lacks Copies after every fetch move above, and no Store of any current Device can take one, the Planner plans a Copy into this Device's Vault. This is a download kept and counted, as after `fri get`. So a Device's Vault may hold a Copy of another Device's Files, but only as a last resort, when no other Store can give that Copy. Without it, a Library of two Devices and one Proton Store cannot meet `--copies 3` for a File saved on the Device without Proton. That Device has nowhere else to put a third Copy, and the other Device may fetch it only to pass it through. A Copy the Rule needs is not "fetched only to put its offsite Copy" (#95), so this keeps to ADR 0021. Remove download stays refused for it while the Rule needs it (ADR 0017).
+**Proposed (P4): which Device acts when several could.** With three or more Devices, several may each have a Store that would lessen the same part, for instance two Devices each with an offsite Store and a Version only a third holds. Each would fetch, and the Version would get more Copies than the Rule asks for, each costing a download. Recommended: the Devices that could act are ranked by their Stores in Catalog order (the order the Stores were added, the same on every Device once synced), and only the first ones, as many as the part is short, plan the move. A Device ranked ahead that this Device has not synced with for over `ALERT_AFTER` (a day) is passed over, so a Device that sleeps for weeks does not hold the others up. If both end up placing, the Rule gets an extra Copy, which costs space but never loses data. The same ranking picks the Vault of last resort.
+
+**The Vault as a Store of last resort**: when a Version still lacks Copies after every fetch move above, and no Store of any current Device can take one, the Planner plans a Copy into a Vault that does not hold it, the first by P4. This is a download kept and counted, as after `fri get`. So a Device's Vault may hold a Copy of another Device's Files, but only as a last resort, when no other Store can give that Copy. Example: three Devices, none with a Store besides its Vault, and `--copies 2`: each Version gets its second Copy in one other Device's Vault. A Copy the Rule needs is not "fetched only to put a Copy elsewhere" (#95), so this keeps to ADR 0021. Remove download stays refused for it while the Rule needs it (ADR 0017). A Vault Copy adds only Device disk, never a new kind or offsite, so a last resort never meets `--media` or `--offsite`; those are reported as cannot be met (P5).
+
+### How it holds for each shape
+
+- **One Device.** There are no other Vaults, so the fetch path and the Vault of last resort never apply. The Rule is met by the Device's own Stores or reported with what to add. With the default Rule, one offsite Store meets it.
+- **Three or more Devices.** Each plans for its own Stores; the fetch path lets any Device's Store take any Device's Versions; P4 keeps one Device acting per short part.
+- **No offsite Store.** `--offsite 0` is met as before. With `--offsite` asked and no offsite Store, it cannot be met (P5).
+- **Several offsite Stores.** `--offsite k` counts each once; the Planner fills them in Catalog order, the fetch path reaching offsite Stores of other Devices.
+- **A Device with no Store besides its Vault.** It places nothing; others fetch its Versions, and its Vault may take a last-resort Copy.
+- **A Store several Devices could reach.** It is one Store, reached by the Device that added it (P3).
+- **Sleeping or intermittent Devices.** A Store that is unreached still counts for what can be met. A Version waits for a holder to wake before it is fetched, and for a holder with a suitable Store to place it itself; P4 passes over a Device not seen for a day; `fri status` says what each short File waits for.
+- **A Rule that can never be met.** Set anyway, said once in `fri rules` and `fri status`, one Alert, and what to add (P5).
 
 ## Considered Options
 
-- **Media by Store kind** (chosen): simple, the same on every Device, and the Catalog already holds everything needed. A folder on the Vault's own disk is miscounted, so `fri store add` and `fri status` warn about it.
+- **Media by Store kind** (chosen): simple, the same on every Device, and the Catalog already holds everything needed.
 - **Media by physical disk**: more exact, but needs disk detection per platform and a new Catalog record that older Devices cannot read. Each Device's own disk would count as a medium, which is not what 3-2-1 means by kinds.
-- **The Vault as a Store of last resort** (chosen): a Copy the Rule needs and no other Store can give is kept in a Vault, so small Libraries can meet `--copies 3`.
+- **The Vault as a Store of last resort** (chosen): a Copy the Rule needs and no other Store can give is kept in a Vault, so a Library with few Stores can still meet `--copies`.
 - **No Vault of last resort**: such a Rule would be reported as cannot be met until another Store is added, though a Vault has room for the Copy.
-- **The Vault does not count as a Copy**: closer to "only backups count", but it changes what every existing Rule means. With two Devices it would need three Stores beyond the Vaults for `--copies 3`.
+- **The Vault does not count as a Copy**: closer to "only backups count", but it changes what every existing Rule means, and every Library would need n Stores beyond its Vaults.
+- **Default Rule 2 Copies, 2 kinds, 1 offsite** (P1, recommended): one Store away from met for any Library. **Full 3-2-1 by default**: the practice itself, but one Device with one cloud Store could never meet it. **No default Rule** (today): nothing is placed until the user learns `fri rules`, so a new user may have one Copy and not know it.
+- **One place is one Store** (P3, recommended): no Copy counted twice. **Several Devices reach one Store**: fewer fetches, but a new record and Devices taking turns at one Store.
+- **Rank who acts** (P4, recommended): one download per missing Copy. **Let every able Device act**: simplest, but extra Copies and downloads grow with the number of Devices.
+- **Refuse a Rule the Stores cannot meet** (rejected for P5): stops the user setting the Rule before adding the Store it needs, and the Stores of a Device away for a while would have to be trusted or not.
 - **A new op kind for the Rule instead of extending `RuleSet`**: older Devices hold it back all the same. Two ops would then each say the Rule, and which one wins would need a rule of its own.
 - **Always write the new form**: simpler, but even `fri rules --copies 2 --offsite` would hold back every older Device.
 - **Make older decoders skip unknown trailing bytes**: only helps Devices updated first, and a Device that silently applies half a Rule fails open.
