@@ -28,6 +28,7 @@ blake3 = "1.8.9"
 notify = "9.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["fs"] }
 data-encoding = "2.11.1"
 jiff = "0.2.38"
 # aws-lc-rs is the only rustls backend with the post-quantum key exchange

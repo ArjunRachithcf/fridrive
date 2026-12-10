@@ -393,7 +393,7 @@ fn snapshot(
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
 ) -> fridrive_catalog::Result<Snapshot> {
-    // Three reads, not one: a write between them makes the plan stale, and
+    // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     Ok(Snapshot {
@@ -403,6 +403,7 @@ fn snapshot(
         placements: catalog.read(Placements)?,
         unreachable,
         refused,
+        removed: catalog.read(Removed)?,
     })
 }
 

@@ -984,14 +984,15 @@ async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
 }
 
 /// Device A, with a new Library, and B, joined through it and synced: B's
-/// Agent in the home of `dirs`, A's beside it, in the home returned.
-async fn two_devices(dirs: &Dirs) -> (PathBuf, RunningAgent, RunningAgent) {
+/// Agent in the home of `dirs`, started with `b_env` too, A's beside it,
+/// in the home returned.
+async fn two_devices(dirs: &Dirs, b_env: &[(&str, &str)]) -> (PathBuf, RunningAgent, RunningAgent) {
     let a_home = dirs.home.with_file_name("a");
     let a = start(&a_home, &dirs.cli).await;
     let mut a_client = a.client().await;
     a_client.init().await.unwrap();
     a_client.confirm_phrase().await.unwrap();
-    let b = start(&dirs.home, &dirs.cli).await;
+    let b = start_with(&dirs.home, &dirs.cli, b_env).await;
     let mut b_client = b.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
@@ -1025,7 +1026,7 @@ async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
 #[tokio::test]
 async fn the_device_reaching_the_offsite_store_puts_a_version_only_another_devices_vault_holds() {
     let dirs = dirs();
-    let (a_home, a, b) = two_devices(&dirs).await;
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
     held_by_a_alone(&dirs, &a).await;
 
     // Only B reaches Proton Drive: it downloads the Version from A's Vault
@@ -1047,7 +1048,7 @@ async fn the_device_reaching_the_offsite_store_puts_a_version_only_another_devic
 #[tokio::test]
 async fn the_offsite_copy_waits_while_the_device_holding_it_sleeps_and_is_put_once_it_wakes() {
     let dirs = dirs();
-    let (a_home, a, b) = two_devices(&dirs).await;
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
     held_by_a_alone(&dirs, &a).await;
 
     // A sleeps: B cannot download the Version meanwhile, and waits.
@@ -1068,4 +1069,25 @@ async fn the_offsite_copy_waits_while_the_device_holding_it_sleeps_and_is_put_on
     let _a = start(&a_home, &dirs.cli).await;
     every_version_has(&dirs.home, 1, 3).await;
     status_until(&mut b_client, |s| s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn a_version_only_another_device_holds_is_not_downloaded_onto_a_disk_short_of_room() {
+    let dirs = dirs();
+    // B's disk never has room to spare.
+    let room = [("FRIDRIVE_KEEP_FREE_PERCENT", "100")];
+    let (_a_home, a, b) = two_devices(&dirs, &room).await;
+    held_by_a_alone(&dirs, &a).await;
+
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let mut b_client = b.client().await;
+    status_until(&mut b_client, |s| {
+        (s.stores.iter())
+            .any(|st| matches!(st.kind, StoreEntry::Proton { .. }) && st.copies_to_put == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(copies(&dirs.home), vec![1]);
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    assert!(packs(&dirs.proton()).is_empty());
 }

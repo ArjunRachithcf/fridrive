@@ -36,6 +36,9 @@ pub struct Snapshot {
     /// Stores that lately held a different pack under a name a Version
     /// needs; that Version goes to the next Store instead.
     pub refused: Vec<(VersionId, StoreId)>,
+    /// Devices removed from the Library (`Removed`): their Vaults give no
+    /// Version, and their Stores are no Device's to fill.
+    pub removed: Vec<DeviceId>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -129,13 +132,16 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
 /// Whether `placement`'s Version, which this Vault does not hold, is to be
 /// downloaded here for its offsite Copy: it lacks one, another Device's
 /// Vault holds it, and no Device whose Vault does reaches an offsite Store.
+/// Removed Devices count for neither.
 fn fetchable(snapshot: &Snapshot, rule: &Rule, placement: &Placement) -> bool {
-    let holders: Vec<DeviceId> = (snapshot.stores.iter())
+    let current = |s: &&StoreRecord| !snapshot.removed.contains(&s.kind.device());
+    let holders: Vec<DeviceId> = (snapshot.stores.iter().filter(current))
         .filter(|s| placement.stores.contains(&s.store))
         .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .map(|s| s.kind.device())
         .collect();
     rule.lacks_offsite(placement, &snapshot.stores)
         && !holders.is_empty()
-        && !(snapshot.stores.iter()).any(|s| s.kind.offsite() && holders.contains(&s.kind.device()))
+        && !(snapshot.stores.iter().filter(current))
+            .any(|s| s.kind.offsite() && holders.contains(&s.kind.device()))
 }

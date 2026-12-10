@@ -49,6 +49,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         placements: placements.to_vec(),
         unreachable: Vec::new(),
         refused: Vec::new(),
+        removed: Vec::new(),
     }
 }
 
@@ -335,4 +336,24 @@ fn nothing_is_fetched_without_an_offsite_rule_or_store_or_a_vault_holding_it() {
     // No Vault holds it.
     let lost = held_by(&[]);
     assert_eq!(plan(&offsite(snapshot(2, &stores, &[lost]))), vec![]);
+}
+
+#[test]
+fn a_removed_device_neither_gives_a_version_nor_holds_off_a_fetch() {
+    const GONE: DeviceId = DeviceId([3; 32]);
+    let (theirs, gone, gone_proton) = (vault(OTHER), vault(GONE), proton(GONE));
+    let (vault, proton) = (vault(ME), proton(ME));
+    let stores = [&vault, &proton, &theirs, &gone, &gone_proton];
+
+    // Only a removed Device's Vault holds it: nothing to download it from.
+    let only_gone = held_by(&[&gone]);
+    let mut snapshot = offsite(snapshot(1, &stores, std::slice::from_ref(&only_gone)));
+    snapshot.removed = vec![GONE];
+    assert_eq!(plan(&snapshot), vec![]);
+
+    // A current Device holds it too: the removed one's offsite Store does
+    // not stop the fetch.
+    let both = held_by(&[&theirs, &gone]);
+    snapshot.placements = vec![both.clone()];
+    assert_eq!(plan(&snapshot), vec![fetched(&both, &proton)]);
 }
