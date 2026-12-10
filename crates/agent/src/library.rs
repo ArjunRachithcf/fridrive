@@ -9,6 +9,8 @@
 //!                           (32 bytes, 0600)
 //! <home>/keys/library.key   the Library root key (32 bytes, 0600)
 //! <home>/keys/phrase-shown  present once the user has seen the Recovery phrase
+//! <home>/keys/approved      present once a Device that joined learned it was
+//!                           approved
 //! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
@@ -22,8 +24,9 @@
 //! <home>/vault/             the Vault
 //! <home>/replaced/<device>-<ms>/
 //!                           the Catalog and keys of a Device that stopped
-//!                           (ADR 0010) and was replaced by joining again or
-//!                           recovering; kept, never deleted
+//!                           (ADR 0010), or that joined but never learned it
+//!                           was approved, and was replaced by joining again
+//!                           or recovering; kept, never deleted
 //! ```
 //!
 //! The keys sit in files readable only by the user for now; moving them to
@@ -256,10 +259,15 @@ impl Library {
         }))
     }
 
-    /// Whether this Device joined and its Library holds no approval of it
-    /// yet, as when it never learned whether it was approved: until a sync
-    /// brings one, nothing counts it as being in the Library.
+    /// Whether this Device joined and never learned whether it was
+    /// approved: the Device it joined through never said so
+    /// (`confirm_approved`), and its Library holds no approval of it yet.
+    /// One approved holds none either until it syncs, so it is told apart
+    /// by having heard so.
     pub fn never_approved(&self) -> Result<bool, String> {
+        if exists(&keys_dir(&self.home).join(APPROVED))? {
+            return Ok(false);
+        }
         let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
         let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
         Ok(!devices.contains(&self.device) && !removed.contains(&self.device))
@@ -369,6 +377,7 @@ impl Library {
         let mut warnings = Vec::new();
         let built = async {
             let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
+            let _ = std::fs::remove_file(keys.join(APPROVED));
             write_key(&keys.join("library.key"), &library_key)?;
             write_key(&keys.join("device.key"), &device)?;
             if let Founding::Joined { .. } | Founding::Recovered { .. } = founding {
@@ -464,6 +473,25 @@ impl Library {
 }
 
 const PHRASE_SHOWN: &str = "phrase-shown";
+/// Marks a Library joined whose Device heard it was approved.
+const APPROVED: &str = "approved";
+
+/// Records that the Device whose Library is in `home` joined and heard it
+/// was approved. Written and synced to disk before it is put in place, so
+/// a power cut never leaves an approved Library looking never approved.
+pub fn confirm_approved(home: &Path) -> Result<(), String> {
+    let keys = keys_dir(home);
+    let path = keys.join(APPROVED);
+    let aside = keys.join("approved.new");
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    std::fs::File::create(&aside)
+        .and_then(|file| file.sync_all())
+        .map_err(failed)?;
+    std::fs::rename(&aside, &path).map_err(failed)?;
+    std::fs::File::open(&keys)
+        .and_then(|dir| dir.sync_all())
+        .map_err(failed)
+}
 
 /// How long `close` waits for the Library's tasks to let go.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -533,7 +561,8 @@ async fn take_in_stores(catalog: &Catalog, device: DeviceId, library_key: &[u8; 
 }
 
 /// Moves the Catalog and keys of the Library in `home`, whose Device
-/// `device` stopped and is being replaced, to `replaced/`, so a new one can
+/// `device` stopped, or joined but never learned it was approved, and is
+/// being replaced, to `replaced/`, so a new one can
 /// be made; returns where. Nothing is deleted or overwritten. The Library
 /// must be closed.
 pub fn put_aside(home: &Path, device: DeviceId) -> Result<PathBuf, String> {
@@ -738,6 +767,7 @@ fn forget(home: &Path) {
         keys.join("library.key"),
         keys.join("device.key"),
         keys.join(PHRASE_SHOWN),
+        keys.join(APPROVED),
         home.join(FOUNDING),
         home.join(crate::link::JOINING),
     ] {
