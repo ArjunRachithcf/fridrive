@@ -858,6 +858,7 @@ dependencies = [
  "noq",
  "notify",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

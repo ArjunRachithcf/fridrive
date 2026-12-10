@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, Origin, Placement, Placements,
-    ReviewQueue, StoreId, StoreKind, Stores, Versions,
+    ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_protocol::{FileEntry, Got, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -220,6 +220,88 @@ pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option
     } else {
         first
     })
+}
+
+/// Downloads `version` into this Device's Vault, as `get` does, without
+/// recording the Copy there or writing it out: for the Mover, which puts
+/// it into an offsite Store only another Device's Vault could fill.
+/// Devices the Link finds unreached, as one asleep, are not asked: their
+/// syncs keep trying meanwhile, and once one goes through, so can this.
+pub(crate) async fn fetch_into_vault(here: &Here, version: VersionId) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| e.to_string();
+    let recorded = (here
+        .catalog
+        .read(VersionById(version))
+        .map_err(|e| fail(&e))?)
+    .ok_or("the Catalog has no such Version")?;
+    let stored: fridrive_vault::Version =
+        serde_json::from_slice(&recorded.content).map_err(|e| fail(&e))?;
+    let placement = (here
+        .catalog
+        .read(Placements)
+        .map_err(|e| fail(&e))?
+        .into_iter())
+    .find(|p| p.version == version)
+    .ok_or("the Catalog has no Placement for this Version")?;
+    let unreached = here.links.unreached();
+    let current = here.catalog.read(Devices).map_err(|e| fail(&e))?;
+    let stores = here.catalog.read(Stores).map_err(|e| fail(&e))?;
+    let worth = (stores.iter())
+        .filter(|s| placement.stores.contains(&s.store))
+        .any(|s| match &s.kind {
+            StoreKind::Vault { device, .. } => {
+                current.contains(device) && !unreached.contains(device)
+            }
+            StoreKind::LocalDisk { device, .. } => *device == here.device,
+            StoreKind::Proton { .. } => true,
+        });
+    if !worth {
+        return Err("no Device holding it can be reached now".into());
+    }
+    room_for(here, recorded.size)?;
+    let download = here.downloads.join(hex(&random::<8>()?));
+    let downloaded =
+        download_into_vault(here, &placement, placement.file, &stored, &download).await;
+    let _ = std::fs::remove_file(&download);
+    downloaded.map(|_| ()).map_err(|e| match e {
+        GetError::NotFound(e)
+        | GetError::Invalid(e)
+        | GetError::Unreachable(e)
+        | GetError::Failed(e) => e,
+    })
+}
+
+/// The least share of the disk holding the Vault, in percent, that a
+/// download for the Mover leaves free. `FRIDRIVE_KEEP_FREE_PERCENT`
+/// overrides it.
+const KEEP_FREE_PERCENT: u64 = 10;
+
+/// Refuses a download of `size` bytes for the Mover that would leave the
+/// disk holding the Vault with less than `KEEP_FREE_PERCENT` free: what it
+/// downloads is kept in the Vault, which never fills its disk for another
+/// Device's Versions. The download and the Vault each take `size` while
+/// it is written.
+fn room_for(here: &Here, size: u64) -> Result<(), String> {
+    let keep = std::env::var("FRIDRIVE_KEEP_FREE_PERCENT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(KEEP_FREE_PERCENT)
+        .min(100);
+    let disk = rustix::fs::statvfs(&here.downloads)
+        .map_err(|e| format!("cannot tell how much room the Vault's disk has: {e}"))?;
+    let block = disk.f_frsize.max(1);
+    let (total, free) = (
+        disk.f_blocks.saturating_mul(block),
+        disk.f_bavail.saturating_mul(block),
+    );
+    let needed = size.saturating_mul(2).saturating_add(total / 100 * keep);
+    if free < needed {
+        return Err(format!(
+            "the Vault's disk would keep less than {keep}% free; it is not filled with \
+             Versions other Devices hold"
+        ));
+    }
+    Ok(())
 }
 
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,

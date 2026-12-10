@@ -10,7 +10,8 @@
 //! change to the Catalog, and after a wait when a move could not be done
 //! yet; each move that has no Job yet becomes one, and each Job of this
 //! Device's Stores whose Version no longer needs it (it met the Rule, its
-//! Store holds it already, or this Vault lost it) ends, as does every Job
+//! Store holds it already, or this Vault lost it and the Planner no longer
+//! has it downloaded) ends, as does every Job
 //! of a Store whose Device was removed from the Library.
 //!
 //! Each Store this Device reaches has a worker of its own, which checks
@@ -148,6 +149,18 @@
 //! Mover closes it at the next multiple of `PACK_WAIT` since the Unix epoch
 //! after a move first needs it, on a schedule no save moves, so when a
 //! pack closes says nothing about when a File in it was saved.
+//!
+//! # Versions only another Device holds
+//!
+//! A Job the Planner marks `fetch`, the offsite Copy of a Version only
+//! another Device's Vault holds, first has the Store's worker download the
+//! Version into this Vault over the Link (see `get`), which records that
+//! Copy and ends the Job; the Planner then plans the Copy from the Vault as
+//! for any other, so the pack it went into closes on its schedule. A
+//! download is not tried while every Device holding the Version is
+//! unreached by the Link, as one asleep; and once one fails, as from a
+//! Device still joining through another, which says to try again, none is
+//! tried for `RETRY`, while the worker goes on with the rest.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -165,6 +178,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
+use crate::get::{Here, fetch_into_vault};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 
@@ -226,14 +240,9 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 /// and trying every Store again when `woke` says the Device woke from
 /// sleep. Keeps which pack each Store's checks read last
 /// in `home`.
-#[allow(clippy::too_many_arguments)]
 pub fn start(
     home: &Path,
-    catalog: Arc<Catalog>,
-    vault: Arc<Mutex<Vault>>,
-    device: DeviceId,
-    library: String,
-    library_key: [u8; 32],
+    here: Here,
     health: Arc<Health>,
     retries: Arc<Retries>,
     mut woke: watch::Receiver<()>,
@@ -243,12 +252,14 @@ pub fn start(
     let retry = self::retry();
     let reach_every = ms_from_env("FRIDRIVE_REACH_MS", REACH);
     let turns_path = home.join(TURNS);
+    let catalog = here.catalog.clone();
     let shared = Arc::new(Shared {
         catalog: catalog.clone(),
-        vault,
-        device,
-        library,
-        library_key,
+        vault: here.vault.clone(),
+        device: here.device,
+        library: here.library.clone(),
+        library_key: here.library_key,
+        here,
         health,
         retry,
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
@@ -382,7 +393,7 @@ fn snapshot(
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
 ) -> fridrive_catalog::Result<Snapshot> {
-    // Three reads, not one: a write between them makes the plan stale, and
+    // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     Ok(Snapshot {
@@ -392,6 +403,7 @@ fn snapshot(
         placements: catalog.read(Placements)?,
         unreachable,
         refused,
+        removed: catalog.read(Removed)?,
     })
 }
 
@@ -405,6 +417,8 @@ struct Shared {
     library: String,
     /// Opens the Catalog Copies in the Stores.
     library_key: [u8; 32],
+    /// What downloading a Version into the Vault needs.
+    here: Here,
     /// Where `fri status` learns how each Store does.
     health: Arc<Health>,
     /// How long each Store that failed is left out.
@@ -628,6 +642,7 @@ impl Shared {
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 lens: HashMap::new(),
+                fetch_after: None,
             };
             tokio::runtime::Handle::current().spawn(work(worker, woken, self.stop.clone()));
             workers.insert(record.store, wake);
@@ -778,7 +793,12 @@ impl Mover {
             if open.contains_key(&(m.version, m.to)) {
                 continue;
             }
-            match self.closed(m) {
+            // A Version still to be downloaded has no pack in this Vault.
+            let closed = match m.fetch {
+                true => Ok(None),
+                false => self.closed(m),
+            };
+            match closed {
                 Ok(None) => facts.push(Fact::JobWanted {
                     job: JobId::new(),
                     kind: JobKind::Copy {
@@ -799,6 +819,10 @@ impl Mover {
         let vault = (snapshot.stores.iter()).find(
             |s| matches!(s.kind, StoreKind::Vault { device, .. } if device == self.shared.device),
         );
+        let fetching: HashSet<(VersionId, StoreId)> = (moves.iter())
+            .filter(|m| m.fetch)
+            .map(|m| (m.version, m.to))
+            .collect();
         let placements: HashMap<VersionId, &Placement> = (snapshot.placements.iter())
             .map(|p| (p.version, p))
             .collect();
@@ -808,7 +832,9 @@ impl Mover {
                     let held = u32::try_from(p.stores.len()).unwrap_or(u32::MAX);
                     let offsite =
                         (snapshot.stores.iter()).any(|s| s.store == store && s.kind.offsite());
-                    p.stores.contains(&vault.store)
+                    // A Version this Vault does not hold is downloaded
+                    // first, for as long as the Planner says so.
+                    (p.stores.contains(&vault.store) || fetching.contains(&(version, store)))
                         && !p.stores.contains(&store)
                         && rule.missing(p, &snapshot.stores) > 0
                         // Only the offsite Copy lacking: only an offsite
@@ -961,6 +987,9 @@ struct Worker {
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
+    /// Until when no Version is downloaded into the Vault, after a download
+    /// failed: the Device holding it may be asleep, or still joining.
+    fetch_after: Option<Instant>,
 }
 
 /// Runs `worker` until the Agent stops or this Device no longer reaches
@@ -1021,27 +1050,51 @@ impl Worker {
         }
         let refused = shared.refused_in(self.store);
         self.skipped.retain(|_, at| at.elapsed() < shared.retry);
+        // Only an offsite Store is given Versions this Vault does not hold.
+        let absent = match record.kind.offsite() {
+            true => match self.absent() {
+                Ok(absent) => absent,
+                Err(e) => {
+                    self.say(format!(
+                        "cannot read the Copies of Store {}: {e}",
+                        self.store
+                    ));
+                    return Next::After(self.catalog_wait());
+                }
+            },
+            false => HashSet::new(),
+        };
+        let fetch_now = self.fetch_after.is_none_or(|at| at <= Instant::now());
         let here = self.store;
-        let pick = move |job: &fridrive_catalog::Job, taken: &HashSet<JobId>| {
+        let pick = |job: &fridrive_catalog::Job, taken: &HashSet<JobId>, fetch: bool| {
             matches!(job.kind, JobKind::Copy { version, store }
-                if store == here && !refused.contains(&version))
+                if store == here && !refused.contains(&version)
+                    && (fetch || !absent.contains(&version)))
                 && !taken.contains(&job.job)
         };
         let skipped: HashSet<JobId> = self.skipped.keys().copied().collect();
-        let claimed = tokio::runtime::Handle::current()
-            .block_on(shared.catalog.claim(|job| pick(job, &skipped), LEASE));
+        let claimed = tokio::runtime::Handle::current().block_on(
+            shared
+                .catalog
+                .claim(|job| pick(job, &skipped, fetch_now), LEASE),
+        );
         let lease = match claimed {
             Ok(Some(lease)) => lease,
-            Ok(None) if self.skipped.is_empty() => {
+            Ok(None) if self.skipped.is_empty() && fetch_now => {
                 self.catalog_waited = None;
                 return Next::After(check_due);
             }
+            // Looked at again once what was passed over may be tried.
             Ok(None) => return Next::After(shared.retry.min(check_due)),
             Err(e) => {
                 self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
                 return Next::After(self.catalog_wait());
             }
         };
+        let JobKind::Copy { version, .. } = lease.job.kind;
+        if absent.contains(&version) {
+            return self.fetch(lease);
+        }
         // More Jobs are taken on while the packs they need, not put yet,
         // would not fill one put.
         let mut group: Vec<(Lease, Vec<u32>)> = Vec::new();
@@ -1069,7 +1122,7 @@ impl Worker {
                 .chain(self.skipped.keys().copied())
                 .collect();
             let claimed = tokio::runtime::Handle::current()
-                .block_on(shared.catalog.claim(|job| pick(job, &taken), LEASE));
+                .block_on(shared.catalog.claim(|job| pick(job, &taken, false), LEASE));
             next = claimed.ok().flatten();
         }
         if group.is_empty() {
@@ -1109,6 +1162,49 @@ impl Worker {
                     self.store
                 ));
                 Next::Again
+            }
+        }
+    }
+
+    /// The Versions whose Copies this Vault holds none of.
+    fn absent(&self) -> fridrive_catalog::Result<HashSet<VersionId>> {
+        let vault = self.shared.here.vault_store;
+        Ok((self.shared.catalog.read(Placements)?.into_iter())
+            .filter(|p| !p.stores.contains(&vault))
+            .map(|p| p.version)
+            .collect())
+    }
+
+    /// Downloads `lease`'s Version, which this Vault does not hold, into
+    /// the Vault from another Device's (see `get`), and records that Copy,
+    /// ending the Job: the Planner then plans the Copy into this Store from
+    /// the Vault as for any other, once its pack is closed (ADR 0005).
+    /// When it cannot be downloaded, as from a Device asleep or still
+    /// joining, no Version is downloaded for `RETRY`; meanwhile the Jobs
+    /// of Versions the Vault holds go on.
+    fn fetch(&mut self, lease: Lease) -> Next {
+        let JobKind::Copy { version, .. } = lease.job.kind;
+        let shared = self.shared.clone();
+        let handle = tokio::runtime::Handle::current();
+        if let Err(e) = handle.block_on(fetch_into_vault(&shared.here, version)) {
+            self.say(format!(
+                "cannot download Version {version} for Store {}, trying again later: {e}",
+                self.store
+            ));
+            self.fetch_after = Some(Instant::now() + shared.retry);
+            return Next::Again;
+        }
+        self.fetch_after = None;
+        let added = Fact::CopyAdded {
+            version,
+            store: shared.here.vault_store,
+        };
+        match handle.block_on(shared.catalog.finish(lease, vec![added])) {
+            Ok(_) => Next::Again,
+            // Taken up again: the download finds the Vault holds it.
+            Err(e) => {
+                self.say(format!("cannot record a Copy in the Vault: {e}"));
+                Next::After(self.catalog_wait())
             }
         }
     }

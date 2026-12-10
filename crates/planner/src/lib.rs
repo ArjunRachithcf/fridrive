@@ -9,7 +9,12 @@
 //! asks for an offsite Copy and none is held, the first offsite Store this
 //! Device reaches is picked first. The Copy comes from
 //! this Device's Vault, the only place its packs can be made; a Version the
-//! Vault does not hold waits for a Device that does.
+//! Vault does not hold waits for a Device that does, but for its offsite
+//! Copy: when no Device whose Vault holds it reaches an offsite Store of its
+//! own, this Device's first offsite Store gets it, marked `fetch`, and the
+//! Version is first downloaded into this Vault from one that holds it. That
+//! Vault Copy is kept, as after `fri get`: it counts toward the Rule like
+//! any other, and the offsite Copy is then planned from it as usual.
 
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
@@ -31,6 +36,9 @@ pub struct Snapshot {
     /// Stores that lately held a different pack under a name a Version
     /// needs; that Version goes to the next Store instead.
     pub refused: Vec<(VersionId, StoreId)>,
+    /// Devices removed from the Library (`Removed`): their Vaults give no
+    /// Version, and their Stores are no Device's to fill.
+    pub removed: Vec<DeviceId>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -40,13 +48,18 @@ pub struct Move {
     pub file: FileId,
     pub version: VersionId,
     pub to: StoreId,
+    /// The Vault does not hold the Version yet: it is downloaded from
+    /// another Device's Vault first.
+    pub fetch: bool,
 }
 
 /// The moves that bring every Version up to the Rule, as far as this
 /// Device's Stores allow, in the order the Versions were recorded. A
 /// Version that lacks the offsite Copy the Rule asks for gets it in the
 /// first offsite Store first, then as many more as it is short of in the
-/// other Stores, in order.
+/// other Stores, in order. A Version only other Devices' Vaults hold gets
+/// only its offsite Copy, marked `fetch`, and only when none of them
+/// reaches an offsite Store.
 pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
@@ -67,9 +80,6 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
         .collect();
     let mut moves = Vec::new();
     for placement in &snapshot.placements {
-        if !placement.stores.contains(&vault.store) {
-            continue;
-        }
         if rule.missing(placement, &snapshot.stores) == 0 {
             continue;
         }
@@ -79,6 +89,19 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             .filter(|s| !snapshot.refused.contains(&(placement.version, s.store)))
             .copied()
             .collect();
+        if !placement.stores.contains(&vault.store) {
+            if let Some(offsite) = open.iter().find(|s| s.kind.offsite())
+                && fetchable(snapshot, &rule, placement)
+            {
+                moves.push(Move {
+                    file: placement.file,
+                    version: placement.version,
+                    to: offsite.store,
+                    fetch: true,
+                });
+            }
+            continue;
+        }
         let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
         let mut wanted = rule.min_copies.saturating_sub(held) as usize;
         let mut picks: Vec<StoreId> = Vec::new();
@@ -100,7 +123,25 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             file: placement.file,
             version: placement.version,
             to,
+            fetch: false,
         }));
     }
     moves
+}
+
+/// Whether `placement`'s Version, which this Vault does not hold, is to be
+/// downloaded here for its offsite Copy: it lacks one, another Device's
+/// Vault holds it, and no Device whose Vault does reaches an offsite Store.
+/// Removed Devices count for neither.
+fn fetchable(snapshot: &Snapshot, rule: &Rule, placement: &Placement) -> bool {
+    let current = |s: &&StoreRecord| !snapshot.removed.contains(&s.kind.device());
+    let holders: Vec<DeviceId> = (snapshot.stores.iter().filter(current))
+        .filter(|s| placement.stores.contains(&s.store))
+        .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .map(|s| s.kind.device())
+        .collect();
+    rule.lacks_offsite(placement, &snapshot.stores)
+        && !holders.is_empty()
+        && !(snapshot.stores.iter().filter(current))
+            .any(|s| s.kind.offsite() && holders.contains(&s.kind.device()))
 }

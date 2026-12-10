@@ -7,7 +7,9 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_catalog::{Catalog, Db, DeviceKey, Jobs, LibraryId, Placements, SystemClock};
+use fridrive_catalog::{
+    Catalog, Db, DeviceKey, Jobs, LibraryId, LibraryRule, Placements, SystemClock,
+};
 use fridrive_protocol::{
     Client, ClientError, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
 };
@@ -979,4 +981,113 @@ async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
     let status = client.status().await.unwrap();
     assert_eq!(status.files_short, 1);
     assert_eq!(proton_of(&status).failing, None);
+}
+
+/// Device A, with a new Library, and B, joined through it and synced: B's
+/// Agent in the home of `dirs`, started with `b_env` too, A's beside it,
+/// in the home returned.
+async fn two_devices(dirs: &Dirs, b_env: &[(&str, &str)]) -> (PathBuf, RunningAgent, RunningAgent) {
+    let a_home = dirs.home.with_file_name("a");
+    let a = start(&a_home, &dirs.cli).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let b = start_with(&dirs.home, &dirs.cli, b_env).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    status_until(&mut b_client, |s| s.devices == 2).await;
+    (a_home, a, b)
+}
+
+/// A holds a File in its Vault alone, under a Rule of two Copies, one
+/// offsite, and B, whose Vault holds none of it, learns of it.
+async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
+    let mut a_client = a.client().await;
+    a_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(100_000, 7)).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies(&dirs.home) != vec![1] || catalog(&dirs.home).read(LibraryRule).unwrap().is_none()
+    {
+        assert!(Instant::now() < deadline, "B never learnt of the Version");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_device_reaching_the_offsite_store_puts_a_version_only_another_devices_vault_holds() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+
+    // Only B reaches Proton Drive: it downloads the Version from A's Vault
+    // into its own, which keeps it, and puts it there from that.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+
+    every_version_has(&dirs.home, 1, 3).await;
+    every_version_has(&a_home, 1, 3).await;
+    let named: Vec<(String, Vec<u8>)> = packs(&dirs.proton())
+        .into_iter()
+        .map(|(name, bytes)| (name.split_once('-').unwrap().1.to_owned(), bytes))
+        .collect();
+    assert_eq!(named, packs(&dirs.home.join("vault/packs")));
+    let status = status_until(&mut b.client().await, |s| s.files_short == 0).await;
+    assert_eq!(proton_of(&status).copies_to_put, 0, "{status:#?}");
+    assert_eq!(catalog(&dirs.home).read(Jobs).unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn the_offsite_copy_waits_while_the_device_holding_it_sleeps_and_is_put_once_it_wakes() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+
+    // A sleeps: B cannot download the Version meanwhile, and waits.
+    drop(a);
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let mut b_client = b.client().await;
+    status_until(&mut b_client, |s| {
+        s.stores
+            .iter()
+            .any(|st| matches!(st.kind, StoreEntry::Proton { .. }) && st.copies_to_put == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(copies(&dirs.home), vec![1]);
+    assert!(packs(&dirs.proton()).is_empty());
+
+    // A wakes: the Rule is met.
+    let _a = start(&a_home, &dirs.cli).await;
+    every_version_has(&dirs.home, 1, 3).await;
+    status_until(&mut b_client, |s| s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn a_version_only_another_device_holds_is_not_downloaded_onto_a_disk_short_of_room() {
+    let dirs = dirs();
+    // B's disk never has room to spare.
+    let room = [("FRIDRIVE_KEEP_FREE_PERCENT", "100")];
+    let (_a_home, a, b) = two_devices(&dirs, &room).await;
+    held_by_a_alone(&dirs, &a).await;
+
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let mut b_client = b.client().await;
+    status_until(&mut b_client, |s| {
+        (s.stores.iter())
+            .any(|st| matches!(st.kind, StoreEntry::Proton { .. }) && st.copies_to_put == 1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(copies(&dirs.home), vec![1]);
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    assert!(packs(&dirs.proton()).is_empty());
 }
