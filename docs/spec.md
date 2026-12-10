@@ -134,7 +134,7 @@ The user sets rules once; the agents move encrypted packs between devices and St
 
 **Conflicts**
 
-- Edited on two devices while offline: newest version becomes the main file, the other is kept as a named version; plain text is merged automatically when the merge is clean.
+- Edited on two devices while offline: newest version becomes the main file, the other is kept beside it as `name (conflict <device>).ext`; plain text is merged automatically when the merge is clean.
 
 ## Versioning, deduplication and deletion
 
@@ -164,7 +164,7 @@ Chunk-level deduplication means unchanged parts of a file are stored once across
 
 **Deletion**
 
-- Deleting in the Drive removes the file everywhere into a 30-day trash, then version history rules apply.
+- Deleting in the Drive removes the file everywhere into a 30-day trash, then version history rules apply; on its home device the original goes to the system trash (Finder's Trash on Mac, the freedesktop trash on Linux) and the user is told.
 - "Remove download" frees space on one device only.
 - Deleting a shared file asks the owner to remove it from the space or hand ownership to a member.
 - Deleting a file in an indexed folder outside the library is recorded in history, so backups can restore it.
@@ -230,7 +230,7 @@ One Flutter interface on every platform, one Rust engine underneath, and only th
 **Notifications**
 
 - Weekly summary: what was filed, merged, freed and backed up, and what waits for review.
-- Immediate alerts only for: a file below its minimum copies, a backup failing for over 24 hours, a device asking to join, a large undo window about to expire.
+- Immediate alerts only for: a file below its minimum copies, a backup failing for over 24 hours, a device asking to join, a large undo window about to expire, originals moved to the system trash by a delete in the Drive on another device (a desktop notification and a line in `fri status`).
 - The review queue never blocks anything.
 
 **Telemetry:** opt-in crash reports only, shown before sending (stack trace, no file names, paths or content); no usage statistics.

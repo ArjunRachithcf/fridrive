@@ -107,7 +107,7 @@ The questions FriDrive could not settle on its own; nothing waits on them.
 _Avoid_: inbox, to-do, approvals
 
 **Alert**:
-Something FriDrive tells the person at once because data is at risk, such as a **Store** that has failed for over a day.
+Something FriDrive tells the person at once because data is at risk, such as a **Store** that has failed for over a day, or because it took a file off their disk, such as an original moved to the system trash after a delete in the **Drive** on another **Device**.
 _Avoid_: notification, warning, alarm
 
 **Action**:

@@ -1,6 +1,6 @@
 # Downloaded means in this Device's Vault; Remove download only while the Rule holds; Pins are Catalog records
 
-Status: Proposed (Arjun to confirm that Remove download may be refused)
+Status: Accepted, 2026-12-10. Arjun chose to refuse Remove download when it would break the Rule (option 1).
 
 ## Downloaded
 
@@ -20,9 +20,9 @@ Removing from the Vault is new: packs hold many Versions (ADR 0005), so the Vaul
 
 A Pin is a Catalog record, `Pinned { file, device }` / `Unpinned`, so every Device and the Planner see it: a pinned File is fetched and kept in that Device's Vault, and Remove download on it unpins it first. File Provider reflects a Pin as the item's content policy `downloadEagerlyAndKeepDownloaded`; FUSE has no such flag, so `fri pin` and `fri free` set it from the command line. Recently opened Files staying local (smart pins) comes after, as a Planner rule over Pins with an expiry.
 
-## Options for Arjun
+## Considered Options
 
-1. **Refuse Remove download that would break the Rule** (recommended): never below the minimum, says why.
+1. **Refuse Remove download that would break the Rule** (chosen): never below the minimum, says why.
 2. **Always allow it, the Planner fetches the Copy back somewhere else first**: the user's click always frees space, but the File is below its minimum for a while (an Alert, spec) and the click may download it to another Device.
 3. **Keep the Vault Copy, drop only the Drive's plain contents**: needs no Vault change, but frees about half of what the user expects, so not what "frees one Device" says.
 

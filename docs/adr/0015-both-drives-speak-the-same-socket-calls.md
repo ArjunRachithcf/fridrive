@@ -1,6 +1,6 @@
 # Both Drives are thin clients speaking the same socket calls
 
-Status: Proposed (the FUSE process question below is Arjun's to settle)
+Status: Accepted, 2026-12-10. Arjun chose the separate process for the Linux Drive.
 
 The Drive has two implementations, File Provider on the Mac and FUSE on Linux (spec, swap points). They are written in different languages, so the swap point is not a Rust trait but a set of socket calls: both Drives speak only JSON-RPC to the Agent over the local socket (ADR 0002, ADR 0007), and a fake Drive in the Agent's tests is a socket client making the same calls. Nothing in the Agent knows which Drive is asking.
 
@@ -15,9 +15,9 @@ The calls, added to `fridrive-protocol` with the protocol version raised:
 
 ## The FUSE Drive's process
 
-Two ways to run the Linux Drive; **recommendation: a separate process** (`fri drive mount`, its own systemd user service beside the Agent's).
+**Decision: a separate process** (`fri drive mount`, its own systemd user service beside the Agent's). The two ways considered:
 
-- **Separate process, a socket client like File Provider** (recommended): one set of calls, tested once through the socket, serves both Drives, so the Mac Drive is never the first client of a call. A hung FUSE request cannot stall the Agent's sync, and the Agent never runs with a FUSE mount inside it. The cost is one socket round trip per `lookup` and `readdir`; the FUSE process caches listings until `drive_wait` says they changed, and file reads go to the fetched file, not over the socket.
+- **Separate process, a socket client like File Provider** (chosen): one set of calls, tested once through the socket, serves both Drives, so the Mac Drive is never the first client of a call. A hung FUSE request cannot stall the Agent's sync, and the Agent never runs with a FUSE mount inside it. The cost is one socket round trip per `lookup` and `readdir`; the FUSE process caches listings until `drive_wait` says they changed, and file reads go to the fetched file, not over the socket.
 - **FUSE inside the Agent**: no socket hop, one service fewer, but the Linux Drive then reads the Catalog directly, so the two Drives share nothing that can be tested once, and ADR 0002's list of thin clients changes.
 
 ## Sources

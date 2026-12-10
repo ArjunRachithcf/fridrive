@@ -1,8 +1,8 @@
 # Drive tickets (draft, not yet filed)
 
-Draft of the next slice, to file as GitHub issues once #28 (09c: One-week unattended run) passes and the Proposed ADRs 0015 to 0020 are settled. Format as the existing issues: the parent with **What to build**, **Blocked by**, **Status** and a checklist; each child starting `**Ticket 10x**, part of #<parent>.` Linux comes first because it needs nothing from Apple; the Mac tickets need Arjun's Apple Developer Program membership (ADR 0020).
+Draft of the next slice, to file as GitHub issues once #28 (09c: One-week unattended run) passes. ADRs 0015 to 0020 were accepted on 2026-12-10. Format as the existing issues: the parent with **What to build**, **Blocked by**, **Status** and a checklist; each child starting `**Ticket 10x**, part of #<parent>.` Linux comes first because it needs nothing from Apple. The Mac Drive starts as an unsigned build for Arjun's own Mac (ADR 0020); signing and notarisation (10l) come last and wait on Arjun's Apple Developer Program membership.
 
-Decisions these rest on: ADR 0015 (socket calls, FUSE process), 0016 (what the Drive shows), 0017 (downloaded, Remove download, Pins), 0018 (deleting), 0019 (edits and conflicts), 0020 (Mac app, signing, socket location).
+Decisions these rest on: ADR 0015 (socket calls, FUSE process), 0016 (what the Drive shows), 0017 (downloaded, Remove download, Pins), 0018 (deleting, the original to the home Device's system trash), 0019 (edits and conflicts), 0020 (Mac app unsigned first, socket location).
 
 ---
 
@@ -12,11 +12,11 @@ Decisions these rest on: ADR 0015 (socket calls, FUSE process), 0016 (what the D
 
 **Blocked by:** 09
 
-**Status:** needs-decisions (ADRs 0015 to 0020 are Proposed)
+**Status:** decisions settled (ADRs 0015 to 0020 Accepted 2026-12-10); 10l waits on Arjun
 
 - [ ] On B, the Drive lists A's watched folders and Files; opening a Placeholder downloads it and shows its contents
 - [ ] A change on either Device shows in the other's Drive within seconds, without reopening the folder
-- [ ] Deleting in the Drive moves the File to the Trash on every Device and takes the original off its home Device's disk; `fri trash restore` puts it back
+- [ ] Deleting in the Drive moves the File to the Trash on every Device and the original to its home Device's system trash, telling the person there; `fri trash restore` puts it back
 - [ ] Saving in the Drive makes a new Version that reaches the home Device's disk; edits on both sides keep both
 - [ ] "Remove download" frees the File's space on one Device and is refused when the Rule would no longer be met
 - [ ] A pinned File stays downloaded on its Device
@@ -49,19 +49,21 @@ The smallest Drive end to end, read-only: `fri drive mount <folder>` mounts the 
 
 ## 10c: Delete in the Drive moves the File to the Trash everywhere
 
-**Ticket 10c**, part of #<10>. Blocked by 10b; ADR 0018 settled.
+**Ticket 10c**, part of #<10>. Blocked by 10b.
 
-`drive_delete` records `FileTrashed`; the File's home Device takes the original off its disk only if it is still the newest Version (ADR 0018). `fri trash` lists the Trash and `fri trash restore <file>` puts a File back, and its home Device writes it back to its path.
+`drive_delete` records `FileTrashed`; the File's home Device moves the original to its system trash (the `trash` crate: `NSFileManager` on the Mac, the freedesktop Trash specification on Linux) only if it is still the newest Version, and gives one Alert per sync: a desktop notification (`org.freedesktop.Notifications` on Linux, `osascript display notification` on the Mac) and a `fri status` line (ADR 0018). `fri trash` lists the Trash and `fri trash restore <file>` puts a File back, and its home Device writes it back to its path.
 
-- [ ] `rm` of a File in B's Drive removes it from every Drive and from A's watched folder
+- [ ] `rm` of a File in B's Drive removes it from every Drive, and A's original is in A's system trash (Finder's Trash, or `~/.local/share/Trash` with a `.trashinfo` naming its old path)
+- [ ] A shows one desktop notification naming how many files went to its trash and where the delete was made, and `fri status` on A says so while they are in FriDrive's Trash; with no notification service (CI, headless) the move still happens
+- [ ] Putting the original back by hand from the system trash puts the File back in every Drive
 - [ ] If A edited the File after B's delete was based on it, A keeps it and it is back in every Drive
 - [ ] Deleting a folder in the Drive trashes every File in it in one change
 - [ ] `fri trash` lists the deleted File; `fri trash restore` brings it back to A's disk and every Drive
-- [ ] A delete made while A is off reaches A's disk when A comes back
+- [ ] A delete made while A is off moves A's original to its system trash when A comes back
 
 ## 10d: Saving in the Drive writes back to the home Device
 
-**Ticket 10d**, part of #<10>. Blocked by 10b; ADR 0019 settled.
+**Ticket 10d**, part of #<10>. Blocked by 10b.
 
 `drive_write { id, base, from }` records a new Version from a file saved in the Drive; the home Device replaces its original when its disk still holds the base Version. When both sides changed, the newest stays and the other is kept beside it (ADR 0019).
 
@@ -83,7 +85,7 @@ The smallest Drive end to end, read-only: `fri drive mount <folder>` mounts the 
 
 ## 10f: Remove download frees one Device
 
-**Ticket 10f**, part of #<10>. Blocked by 10a; ADR 0017 settled.
+**Ticket 10f**, part of #<10>. Blocked by 10a.
 
 The Vault can forget a Version: its chunks unused by any other Version it holds are dropped, and a pack is rewritten once enough of it is unused. `fri free <file>` (and `drive_free`) removes a downloaded File from this Device's Vault and the Drive's cache, recording the Copy gone, only while the Rule is met by Copies elsewhere (ADR 0017).
 
@@ -117,9 +119,9 @@ The Vault can forget a Version: its chunks unused by any other Version it holds 
 
 ## 10i: Mac host app and File Provider extension list and open Files
 
-**Ticket 10i**, part of #<10>. Blocked by 10b; ADR 0020 settled; needs Arjun's Apple Developer Program membership and Team ID.
+**Ticket 10i**, part of #<10>. Blocked by 10b.
 
-The Mac counterpart of 10a and 10b: an Xcode project in `mac/` with a host app and a replicated File Provider extension (`NSFileProviderReplicatedExtension`, `NSFileProviderEnumerating`), a hand-written Swift JSON-RPC client, the Agent's socket in the app group container, and the Agent shipped in the app bundle as an `SMAppService` launch agent (ADR 0020).
+The Mac counterpart of 10a and 10b, built unsigned for Arjun's Mac (ADR 0020): Xcode signs to run locally (Sign to Run Locally or a free Personal Team), no Developer ID, no notarisation. It is an Xcode project in `mac/` with a host app and a replicated File Provider extension (`NSFileProviderReplicatedExtension`, `NSFileProviderEnumerating`), a hand-written Swift JSON-RPC client, the Agent's socket in the app group container, and the Agent shipped in the app bundle as an `SMAppService` launch agent (ADR 0020).
 
 - [ ] The app adds the FriDrive domain; Finder shows it under Locations with the other Devices' watched folders and Files
 - [ ] Opening a Placeholder in Finder downloads it through `drive_fetch` and opens it
@@ -127,6 +129,7 @@ The Mac counterpart of 10a and 10b: an Xcode project in `mac/` with a host app a
 - [ ] An existing Mac Library is moved to the new home folder once, keys and Catalog checked before the old folder is left
 - [ ] The Swift client has a test run against a real Agent on the macOS CI runner; CI builds the Xcode project unsigned
 - [ ] macOS 15 shows no "access data from other apps" prompt on Arjun's Mac
+- [ ] Built and run on Arjun's Mac with local signing only; if the extension or app group will not load without a paid team, stop and ask Arjun
 
 ## 10j: Delete, save, create and move in Finder
 
@@ -147,16 +150,6 @@ Finder's "Remove Download" evicts the item and calls `drive_free`; a Pin is the 
 - [ ] Pinning in Finder records a Pin; `fri pin` on the Mac shows in Finder
 - [ ] A pinned File gets each new Version without being opened
 
-## 10l: A signed, notarised Mac build
-
-**Ticket 10l**, part of #<10>. Blocked by 10i. Arjun runs the signing steps on his Mac.
-
-A script builds, signs with Arjun's Developer ID, notarises (`notarytool submit --wait`) and staples `FriDrive.app`; credentials stay in his keychain, never in the repository or CI.
-
-- [ ] The app opens on a Mac that never built it, with no Gatekeeper warning
-- [ ] The File Provider and the login item are approved once in System Settings and stay approved after a restart
-- [ ] The steps Arjun must do by hand are written down in `docs/agents/` or the README
-
 ## 10m: Recently opened Files stay downloaded
 
 **Ticket 10m**, part of #<10>. Blocked by 10g.
@@ -166,3 +159,14 @@ Smart pins (spec): a File opened in the Drive is pinned on that Device for 30 da
 - [ ] A File opened in the Drive stays downloaded and gets new Versions for 30 days (manual clock in tests)
 - [ ] After 30 days unopened it becomes freeable again; a hand Pin never expires
 - [ ] The limit on how much smart pins may hold per Device is a setting, with a default
+
+## 10l: A signed, notarised Mac build
+
+**Ticket 10l**, part of #<10>. Blocked by 10i, 10j and 10k. **Waiting on Arjun:** his Apple Developer Program membership, Team ID and Developer ID certificate; he says when it is time and runs the signing steps on his Mac.
+
+The last Mac ticket: until it lands the Mac Drive runs only on the Mac that built it. A script builds, signs with Arjun's Developer ID, notarises (`notarytool submit --wait`) and staples `FriDrive.app`; credentials stay in his keychain, never in the repository or CI.
+
+- [ ] The app group and the Agent's home folder move from the local team's ID to the Developer ID team once, as in 10i's move
+- [ ] The app opens on a Mac that never built it, with no Gatekeeper warning
+- [ ] The File Provider and the login item are approved once in System Settings and stay approved after a restart
+- [ ] The steps Arjun must do by hand are written down in `docs/agents/` or the README
