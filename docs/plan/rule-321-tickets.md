@@ -1,6 +1,6 @@
 # 3-2-1 Rule and transient fetches: tickets (draft, not yet filed)
 
-Draft of the slice that settles #95 and #96, to file as GitHub issues. ADR 0021 is Accepted. ADR 0022 is Accepted except five choices marked Proposed (P1 to P5), which the 2026-12-10 generalisation to any Library shape raised. Tickets 11a to 11g build what is Accepted and are in scope now; the checks resting on a Proposed choice say so, and 11h and 11i wait for P1, P3 and P5 to be accepted. The format follows the existing issues: the parent has **What to build**, **Blocked by**, **Status** and a checklist, and each child starts `**Ticket 11x**, part of #<parent>.` Each child is one vertical slice of about a day, tested through module interfaces: the Vault's, the Planner's `plan`, and the Agent's socket and `fri`.
+Draft of the slice that settles #95 and #96, to file as GitHub issues. ADR 0021 is Accepted. ADR 0022 is Accepted, including the five choices P1 to P5 that the 2026-12-10 generalisation to any Library shape raised, which Arjun accepted on 2026-12-10. Tickets 11a to 11i are all in scope; the checks resting on one of P1 to P5 name it. The format follows the existing issues: the parent has **What to build**, **Blocked by**, **Status** and a checklist, and each child starts `**Ticket 11x**, part of #<parent>.` Each child is one vertical slice of about a day, tested through module interfaces: the Vault's, the Planner's `plan`, and the Agent's socket and `fri`.
 
 Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, offsite; the command, the record, the defaults, `fri status`, the Planner). Kinds of media are counted by Store kind, so no disk detection is needed; the Vault is a Store of last resort, which 11g builds. The checks hold for any Library: each Planner and Agent ticket has at least one check with three or more Devices or several offsite Stores, and none is written around one person's Devices.
 
@@ -12,7 +12,7 @@ Decisions these rest on: ADR 0021 (transit packs) and ADR 0022 (copies, media, o
 
 **Blocked by:** #94 (merged)
 
-**Status:** ADR 0021 Accepted; ADR 0022 Accepted (media by Store kind; the Vault as a Store of last resort), with P1 to P5 Proposed: default Rule `--copies 2 --media 2 --offsite 1`, kind of media and offsite per Store kind, one place is one Store, ranking which Device acts, a Rule the Stores cannot meet
+**Status:** ADR 0021 Accepted; ADR 0022 Accepted (media by Store kind; the Vault as a Store of last resort), with P1 to P5 Accepted: default Rule `--copies 2 --media 2 --offsite 1`, kind of media and offsite per Store kind (stated by the user for S3 or a NAS), one place is one Store, ranking which Device acts by the order the Stores were added, a Rule the Stores cannot meet set anyway with one notice
 
 - [ ] A Version only Device A holds gets its offsite Copy through Device B's offsite Store, and afterwards B's Vault and disk hold none of it; the File is still a Placeholder on B
 - [ ] `fri recover` from that offsite Store alone gives back the Version B passed through
@@ -100,7 +100,7 @@ The status call returns, for each File short of the Rule, its Copies, kinds of m
 
 **Ticket 11f**, part of #<11>. Blocked by 11a, 11e.
 
-The fetch path of #94, now generalised (ADR 0022): a Version this Vault does not hold is fetched through transit packs into this Device's open Stores that would lessen a short part (Copies, kinds of media or offsite), when another current Device's Vault holds it and none of those holder Devices has a Store of its own, not holding it yet, that would lessen the same part. It gets as many fetch moves as that part is short. When several Devices could each give it, only the first ranked by their Stores' Catalog order plan the moves, passing over one not synced with for over `ALERT_AFTER` (P4). Until P4 is accepted, the P4 checks are left out and every able Device plans, which costs an extra Copy at worst.
+The fetch path of #94, now generalised (ADR 0022): a Version this Vault does not hold is fetched through transit packs into this Device's open Stores that would lessen a short part (Copies, kinds of media or offsite), when another current Device's Vault holds it and none of those holder Devices has a Store of its own, not holding it yet, that would lessen the same part. It gets as many fetch moves as that part is short. When several Devices could each give it, only the first ranked by their Stores' Catalog order plan the moves, passing over one not synced with for over `ALERT_AFTER` (P4).
 
 - [ ] Planner test: with `--media 2`, a Version only A's Vault holds, A having no other Store and B an external disk, B gets one fetch move to its disk
 - [ ] Planner test: the same with A having its own external disk gives B no move
@@ -121,14 +121,14 @@ When a Version still lacks Copies after every fetch move, and no Store of any cu
 - [ ] Planner test: two Devices, an offsite Store on B only, `--copies 3 --offsite`: a Version saved on A gets its offsite Copy through B's transit packs and a Vault Copy on B
 - [ ] Planner test: the same with an external disk on B puts the third Copy on the disk, not in B's Vault
 - [ ] Planner test: with `--copies 2 --offsite`, B's Vault gets nothing
-- [ ] Planner test: three Devices with only their Vaults, `--copies 2`: a Version saved on A gets one Vault Copy, on one other Device, not both (on B, ranked first, once P4 is accepted)
+- [ ] Planner test: three Devices with only their Vaults, `--copies 2`: a Version saved on A gets one Vault Copy, on one other Device, not both (on B, ranked first by P4)
 - [ ] Planner test: one Device with only its Vault, `--copies 2`: no move
 - [ ] Planner test: no last-resort Vault Copy is planned for a Version short only of media or offsite
 - [ ] Agent test: the two-Device case above reaches `(met)` on both Devices, and `fri files` on B shows the File downloaded
 
 ## 11h: A new Library starts with a Rule, and FriDrive says what it needs
 
-**Ticket 11h**, part of #<11>. Blocked by 11c, 11d, and by Arjun accepting P1 and P5 of ADR 0022.
+**Ticket 11h**, part of #<11>. Blocked by 11c, 11d.
 
 `fri init` records the default Rule `--copies 2 --media 2 --offsite 1` (P1) and, after the Recovery phrase, says what it is, that it is not met yet, and the command for the Store it needs. `fri store add` (each kind) names the new Store's kind of media and whether it is offsite, then what the Library still needs or that its Stores can now meet the Rule. `fri join` ends with the Library's Rule and the same line. A Rule the current Devices' Stores cannot meet is still set; `fri rules` says so with what to add, and it is one Alert while it lasts (P5). A Library made before this keeps its Rule, or none.
 
@@ -142,7 +142,7 @@ When a Version still lacks Copies after every fetch move, and no Store of any cu
 
 ## 11i: One place is one Store
 
-**Ticket 11i**, part of #<11>. Blocked by Arjun accepting P3 of ADR 0022.
+**Ticket 11i**, part of #<11>. Blocked by nothing.
 
 A Device adding a folder or a Proton folder that holds this Library's marker for a Store another Device recorded is refused: `<place> is already a Store of this Library, reached by <Device>; its Copies count once`. The Device that recorded it may add it again (a drive mounted elsewhere), as today.
 

@@ -124,6 +124,10 @@ The user sets rules once; the agents move encrypted packs between devices and St
 
 - Minimum copies, kinds of media and offsite count set per category (3-2-1: e.g. paperwork 3 copies on 2 kinds of media incl. 1 offsite, downloads 1).
 - A Device's disk holds a Copy of another Device's files only as a last resort, when no other Store can give that Copy.
+- A new Library starts with the Rule 2 Copies, 2 kinds of media, 1 offsite. Kind of media and offsite are fixed per Store kind; for S3 or a NAS the user states them when adding it.
+- One place is one Store, reached by the Device that added it; a second Device adding it is refused, so no Copy counts twice.
+- When several Devices could place the same Copy, the one whose Store was added first acts; a Device not seen for a day is skipped.
+- A Rule the Stores cannot meet is set anyway, with one notice saying what to add.
 - In a shared space the stricter of the owner's and the space's rule applies; members' devices count, up to each member's limit.
 - Files are visible everywhere; contents download when opened; recent and pinned files stay local (smart pins); "Remove download" frees one device.
 - A file below its minimum copies triggers an immediate alert and gets top priority in the job queue.
@@ -231,7 +235,7 @@ One Flutter interface on every platform, one Rust engine underneath, and only th
 **Notifications**
 
 - Weekly summary: what was filed, merged, freed and backed up, and what waits for review.
-- Immediate alerts only for: a file below its minimum copies, a backup failing for over 24 hours, a device asking to join, a large undo window about to expire.
+- Immediate alerts only for: a file below its minimum copies (one alert, not one per file, while the Stores cannot meet the Rule at all), a backup failing for over 24 hours, a device asking to join, a large undo window about to expire.
 - The review queue never blocks anything.
 
 **Telemetry:** opt-in crash reports only, shown before sending (stack trace, no file names, paths or content); no usage statistics.

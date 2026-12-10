@@ -29,7 +29,7 @@ How a **Library** appears in a **Device**'s file browser (Finder, Files, Nautilu
 _Avoid_: library drive, mount, virtual library
 
 **Store**:
-A place that holds encrypted **Copies**: a **Device**'s disk, Proton Drive, S3 or a NAS, Google Drive, the iCloud folder.
+A place that holds encrypted **Copies**: a **Device**'s disk, Proton Drive, S3 or a NAS, Google Drive, the iCloud folder. One place is one **Store**, reached by the **Device** that added it.
 _Avoid_: backend, remote, target, destination
 
 **Source**:
@@ -41,7 +41,7 @@ A **Version** held encrypted in a **Store**; only **Copies** count toward a **Ru
 _Avoid_: replica, backup, duplicate
 
 **Kind of media**:
-The sort of **Store** a **Copy** is on, counted by the **Rule**: Device disk (a **Device**'s Vault), external disk, or cloud. A folder on the Vault's own disk is not a second kind.
+The sort of **Store** a **Copy** is on, counted by the **Rule**: Device disk (a **Device**'s Vault), external disk, or cloud. Fixed by the kind of **Store**, except S3 or a NAS, whose kind of media and whether it is offsite the user states when adding it.
 _Avoid_: medium type, storage class
 
 **Link**:
