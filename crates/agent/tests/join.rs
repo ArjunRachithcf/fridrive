@@ -555,6 +555,71 @@ async fn a_device_that_cannot_learn_whether_it_was_approved_keeps_its_library() 
 }
 
 #[tokio::test]
+async fn a_device_whose_approval_was_never_recorded_can_join_again() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_root, watched) = many_files(3);
+    let a = first_device_with_files(a_home.path(), &watched).await;
+    let mut a_client = a.client().await;
+
+    // A never records B's approval, as when it stopped just then, and B
+    // cannot reach A to learn so: B keeps the Library it made.
+    let cut = b_home.path().join("no-links");
+    let b = start_with(
+        b_home.path(),
+        &[
+            ("FRIDRIVE_TEST_JOIN_CUT", "before_ok"),
+            ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap()),
+            ("FRIDRIVE_TEST_HAND_OVER_MS", "2000"),
+        ],
+    )
+    .await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    std::fs::write(&cut, b"").unwrap();
+    assert!(a_client.approve(&code, None).await.is_err());
+    b_client.join_finish().await.unwrap();
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    assert_eq!(a_client.status().await.unwrap().devices, 1);
+    let old = std::fs::read(b_home.path().join("keys/device.key")).unwrap();
+    let old = iroh::SecretKey::from_bytes(&old.try_into().unwrap()).public();
+    let old = data_encoding::HEXLOWER.encode(old.as_bytes());
+    drop(b_client);
+    drop(b);
+
+    // Joining again puts that Library aside, and replaces no Device.
+    std::fs::remove_file(&cut).unwrap();
+    let b = start(b_home.path()).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = b_client.join(&ticket).await.unwrap();
+    assert_eq!(asked.replaces, None);
+    a_client.approve(&asked.code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    wait_until("B lists every File", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+    assert_eq!(b_client.status().await.unwrap().devices, 2);
+    let aside: Vec<_> = std::fs::read_dir(b_home.path().join("replaced"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        aside.len() == 1 && aside[0].starts_with(&format!("{old}-")),
+        "{aside:?}"
+    );
+    let kept = b_home.path().join("replaced").join(&aside[0]);
+    assert!(kept.join("library.sqlite").exists() && kept.join("keys/device.key").exists());
+
+    // Approved now, B's Library is no longer replaced by joining.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let (err, _) = rpc_code(b_client.join(&ticket).await.unwrap_err());
+    assert_eq!(err, RpcError::LIBRARY_EXISTS);
+}
+
+#[tokio::test]
 async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_since() {
     const FILES: usize = 500;
     let root = tempfile::tempdir().unwrap();

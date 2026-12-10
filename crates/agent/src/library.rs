@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin, Placements,
-    Reason, Stopped, StoreId, StoreKind, Stores, SystemClock,
+    Reason, Removed, Stopped, StoreId, StoreKind, Stores, SystemClock,
 };
 use fridrive_store::catalog_copies;
 use tokio::sync::watch;
@@ -254,6 +254,15 @@ impl Library {
                  `fri recover <store folder>...` here with the Recovery phrase"
             ),
         }))
+    }
+
+    /// Whether this Device joined and its Library holds no approval of it
+    /// yet, as when it never learned whether it was approved: until a sync
+    /// brings one, nothing counts it as being in the Library.
+    pub fn never_approved(&self) -> Result<bool, String> {
+        let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
+        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
+        Ok(!devices.contains(&self.device) && !removed.contains(&self.device))
     }
 
     /// This Device's key's signature that the Device `new` replaces it in

@@ -29,7 +29,8 @@ commands:
                  into its Library; shows a code and waits until that
                  Device approves it. On a Device that stopped (see `fri
                  status`), it joins again as a new Device, and approving
-                 it removes the old one
+                 it removes the old one; one that joined but never
+                 learned it was approved joins again in its place
   approve <code> [--replacing <device>]
                  let the Device asking to join with this code into the
                  Library; one joining in place of a Device that stopped is

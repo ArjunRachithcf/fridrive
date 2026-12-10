@@ -527,7 +527,10 @@ impl Agent {
     /// Asks another Device to let this one join its Library; replies with
     /// the code once that Device holds the request. A request already out
     /// is dropped. A Library that stopped joins again as a new Device, in
-    /// place of the old one (ADR 0010).
+    /// place of the old one (ADR 0010). One that joined and holds no
+    /// approval of this Device, as when it never learned whether it was
+    /// approved, is put aside once the new Library is handed over: no
+    /// Device counts it, so it replaces none.
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
@@ -536,19 +539,23 @@ impl Agent {
         }
         let device_key = library::random_key().map_err(internal)?;
         let new = DeviceKey::from_bytes(&device_key).device();
-        let replacing = match self.library.lock().await.as_ref() {
+        let (old, replacing) = match self.library.lock().await.as_ref() {
             None => {
                 Library::can_found(&self.home).map_err(internal)?;
-                None
+                (None, None)
             }
-            Some(library) if library.stopped().map_err(internal)?.is_none() => {
-                return Err(library_exists());
+            Some(library) if library.stopped().map_err(internal)?.is_some() => (
+                Some(library.device),
+                Some((
+                    library.links.clone(),
+                    library.device,
+                    library.replaced_by(new),
+                )),
+            ),
+            Some(library) if library.never_approved().map_err(internal)? => {
+                (Some(library.device), None)
             }
-            Some(library) => Some((
-                library.links.clone(),
-                library.device,
-                library.replaced_by(new),
-            )),
+            Some(_) => return Err(library_exists()),
         };
         let replacing = match replacing {
             None => None,
@@ -578,9 +585,19 @@ impl Agent {
                     // stops it between making the Library and filling `slot`.
                     let found = tokio::spawn(async move {
                         let mut slot = slot.lock().await;
-                        let aside = match (replacing, slot.as_ref()) {
+                        let aside = match (old, slot.as_ref()) {
                             (None, None) => None,
-                            (Some((old, _)), Some(library)) if library.device == old => {
+                            // A sync may have brought the approval meanwhile.
+                            (Some(old), Some(library))
+                                if library.device == old
+                                    && replacing.is_none()
+                                    && !library.never_approved()? =>
+                            {
+                                return Err("this Device was approved in its Library \
+                                            meanwhile; nothing was changed"
+                                    .into());
+                            }
+                            (Some(old), Some(library)) if library.device == old => {
                                 Some(set_aside(&home, &mut slot).await?)
                             }
                             _ => {
