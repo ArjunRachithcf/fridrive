@@ -153,11 +153,16 @@
 //! # Versions only another Device holds
 //!
 //! A Job the Planner marks `fetch`, the offsite Copy of a Version only
-//! another Device's Vault holds, first has the Store's worker download the
-//! Version into this Vault over the Link (see `get`), which records that
-//! Copy and ends the Job; the Planner then plans the Copy from the Vault as
-//! for any other, so the pack it went into closes on its schedule. A
-//! download is not tried while every Device holding the Version is
+//! another Device's Vault holds, is one Job from the download to the Copy
+//! (ADR 0021). The Store's worker takes on a batch of such Jobs, up to
+//! `JOBS_AT_ONCE`, downloads their Versions over the Link (see `get`),
+//! writes them together into transit packs, so small Versions travel in few
+//! packs, puts those, and records each Copy in the Store, ending its Job,
+//! as for any other. No Copy is recorded in this Vault, which never holds
+//! the Version for reading: the File stays a Placeholder here. A transit
+//! pack's file is deleted once no open Job of this worker needs it; one
+//! whose Job is still open, as after its Store failed, is put again from
+//! it. A download is not tried while every Device holding the Version is
 //! unreached by the Link, as one asleep; and once one fails, as from a
 //! Device still joining through another, which says to try again, none is
 //! tried for `RETRY`, while the worker goes on with the rest.
@@ -178,7 +183,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
-use crate::get::{Here, fetch_into_vault};
+use crate::get::{Here, download_path, fetch_for_transit};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 
@@ -643,6 +648,8 @@ impl Shared {
                 names_of: HashMap::new(),
                 lens: HashMap::new(),
                 fetch_after: None,
+                transit: HashMap::new(),
+                transit_packs: HashSet::new(),
             };
             tokio::runtime::Handle::current().spawn(work(worker, woken, self.stop.clone()));
             workers.insert(record.store, wake);
@@ -990,6 +997,10 @@ struct Worker {
     /// Until when no Version is downloaded into the Vault, after a download
     /// failed: the Device holding it may be asleep, or still joining.
     fetch_after: Option<Instant>,
+    /// The transit packs each fetch Job of this worker's has, until it ends.
+    transit: HashMap<JobId, Vec<u32>>,
+    /// Every transit pack this worker made whose file is still there.
+    transit_packs: HashSet<u32>,
 }
 
 /// Runs `worker` until the Agent stops or this Device no longer reaches
@@ -1048,6 +1059,9 @@ impl Worker {
         if let Some(wait) = shared.out_for(self.store) {
             return Next::After(wait.min(check_due));
         }
+        if !self.transit_packs.is_empty() {
+            self.free_transit();
+        }
         let refused = shared.refused_in(self.store);
         self.skipped.retain(|_, at| at.elapsed() < shared.retry);
         // Only an offsite Store is given Versions this Vault does not hold.
@@ -1093,7 +1107,11 @@ impl Worker {
         };
         let JobKind::Copy { version, .. } = lease.job.kind;
         if absent.contains(&version) {
-            return self.fetch(lease);
+            let more = |job: &fridrive_catalog::Job, taken: &HashSet<JobId>| {
+                pick(job, taken, true)
+                    && matches!(job.kind, JobKind::Copy { version, .. } if absent.contains(&version))
+            };
+            return self.fetch(&store, lease, &more);
         }
         // More Jobs are taken on while the packs they need, not put yet,
         // would not fill one put.
@@ -1175,38 +1193,173 @@ impl Worker {
             .collect())
     }
 
-    /// Downloads `lease`'s Version, which this Vault does not hold, into
-    /// the Vault from another Device's (see `get`), and records that Copy,
-    /// ending the Job: the Planner then plans the Copy into this Store from
-    /// the Vault as for any other, once its pack is closed (ADR 0005).
-    /// When it cannot be downloaded, as from a Device asleep or still
-    /// joining, no Version is downloaded for `RETRY`; meanwhile the Jobs
-    /// of Versions the Vault holds go on.
-    fn fetch(&mut self, lease: Lease) -> Next {
-        let JobKind::Copy { version, .. } = lease.job.kind;
+    /// Carries out `lease`'s Job, whose Version this Vault does not hold,
+    /// and more such Jobs of this Store that `more` picks, up to
+    /// `JOBS_AT_ONCE`: downloads their Versions from the Devices holding
+    /// them (see `get`), writes them together into transit packs (ADR 0021),
+    /// puts those into `store` and records each Copy there, ending its Job,
+    /// as `carry_out` does for any Copy. A Job whose transit packs are kept
+    /// from before is not downloaded again. When a download fails, as from
+    /// a Device asleep or still joining, no Version is downloaded for
+    /// `RETRY`; meanwhile the Jobs of Versions the Vault holds go on.
+    fn fetch(
+        &mut self,
+        store: &Reached,
+        lease: Lease,
+        more: &dyn Fn(&fridrive_catalog::Job, &HashSet<JobId>) -> bool,
+    ) -> Next {
         let shared = self.shared.clone();
         let handle = tokio::runtime::Handle::current();
-        if let Err(e) = handle.block_on(fetch_into_vault(&shared.here, version)) {
-            self.say(format!(
-                "cannot download Version {version} for Store {}, trying again later: {e}",
-                self.store
-            ));
-            self.fetch_after = Some(Instant::now() + shared.retry);
-            return Next::Again;
-        }
-        self.fetch_after = None;
-        let added = Fact::CopyAdded {
-            version,
-            store: shared.here.vault_store,
-        };
-        match handle.block_on(shared.catalog.finish(lease, vec![added])) {
-            Ok(_) => Next::Again,
-            // Taken up again: the download finds the Vault holds it.
-            Err(e) => {
-                self.say(format!("cannot record a Copy in the Vault: {e}"));
-                Next::After(self.catalog_wait())
+        let mut leases = vec![lease];
+        while leases.len() < JOBS_AT_ONCE {
+            let taken: HashSet<JobId> = (leases.iter().map(|l| l.job.job))
+                .chain(self.skipped.keys().copied())
+                .collect();
+            match handle.block_on(shared.catalog.claim(|job| more(job, &taken), LEASE)) {
+                Ok(Some(lease)) => leases.push(lease),
+                _ => break,
             }
         }
+        let mut group: Vec<(Lease, Vec<u32>)> = Vec::new();
+        let mut fetched = Vec::new();
+        let mut waiting = 0u64;
+        for lease in leases {
+            if let Some(packs) = self.transit.get(&lease.job.job) {
+                group.push((lease, packs.clone()));
+                continue;
+            }
+            // Left claimed by this Device: taken up again after `RETRY`.
+            if self.fetch_after.is_some_and(|at| at > Instant::now()) {
+                continue;
+            }
+            let JobKind::Copy { version, .. } = lease.job.kind;
+            let download = match download_path(&shared.here) {
+                Ok(download) => download,
+                Err(e) => {
+                    self.say(e);
+                    break;
+                }
+            };
+            match handle.block_on(fetch_for_transit(&shared.here, version, &download, waiting)) {
+                Ok(stored) => {
+                    waiting += std::fs::metadata(&download).map_or(0, |m| m.len());
+                    fetched.push((lease, stored, download));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&download);
+                    self.say(format!(
+                        "cannot download Version {version} for Store {}, trying again later: {e}",
+                        self.store
+                    ));
+                    self.fetch_after = Some(Instant::now() + shared.retry);
+                }
+            }
+        }
+        if !fetched.is_empty() {
+            if self.fetch_after.is_none_or(|at| at <= Instant::now()) {
+                self.fetch_after = None;
+            }
+            let written = self.write_transit(&fetched);
+            for (_, _, download) in &fetched {
+                let _ = std::fs::remove_file(download);
+            }
+            match written {
+                Ok(written) => {
+                    for ((lease, stored, _), (version, packs)) in fetched.into_iter().zip(written) {
+                        self.transit_packs.extend(&packs);
+                        if version != stored {
+                            let JobKind::Copy { version, .. } = lease.job.kind;
+                            self.skip(
+                                &lease,
+                                &format!(
+                                    "Version {version} came with other contents than recorded"
+                                ),
+                            );
+                            continue;
+                        }
+                        self.transit.insert(lease.job.job, packs.clone());
+                        group.push((lease, packs));
+                    }
+                }
+                Err(e) => self.say(format!(
+                    "cannot write Versions for Store {} into transit packs: {e}",
+                    self.store
+                )),
+            }
+        }
+        if group.is_empty() {
+            self.free_transit();
+            return Next::Again;
+        }
+        let done = self.carry_out(store, group);
+        self.free_transit();
+        match done {
+            Ok(true) => {
+                shared.reached(self.store);
+                self.said = None;
+                self.catalog_waited = None;
+                Next::Again
+            }
+            Ok(false) | Err(Failed::Lost) => Next::Again,
+            Err(Failed::Store(e)) => {
+                self.put.clear();
+                shared.store_failed(self.store, store, &e);
+                shared.health.store_put_failed(self.store);
+                shared.replan.notify_one();
+                Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
+            }
+            Err(Failed::Catalog(e)) => {
+                self.say(format!(
+                    "cannot copy a Version to Store {}: {e}",
+                    self.store
+                ));
+                Next::After(self.catalog_wait())
+            }
+            Err(Failed::Other(e)) => {
+                self.say(format!(
+                    "cannot copy a Version to Store {}: {e}",
+                    self.store
+                ));
+                Next::Again
+            }
+        }
+    }
+
+    /// Writes the downloads of `fetched` into transit packs, in one go.
+    fn write_transit(
+        &self,
+        fetched: &[(Lease, fridrive_vault::Version, PathBuf)],
+    ) -> Result<Vec<(fridrive_vault::Version, Vec<u32>)>, String> {
+        let mut contents = Vec::new();
+        for (_, stored, download) in fetched {
+            let file = std::fs::File::open(download).map_err(|e| e.to_string())?;
+            contents.push((stored.key(), file));
+        }
+        lock(&self.shared.vault)
+            .write_transit(contents)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes the file of every transit pack this worker made that no
+    /// open Job needs any more: its Copies are recorded, or its Jobs ended
+    /// for another reason.
+    fn free_transit(&mut self) {
+        let Ok(jobs) = self.shared.catalog.read(Jobs) else {
+            return;
+        };
+        let open: HashSet<JobId> = jobs.iter().map(|j| j.job).collect();
+        self.transit.retain(|job, _| open.contains(job));
+        let needed: HashSet<u32> = self.transit.values().flatten().copied().collect();
+        let vault = lock(&self.shared.vault);
+        self.transit_packs.retain(|n| {
+            needed.contains(n) || {
+                let dropped = vault.drop_transit(*n);
+                if let Err(e) = &dropped {
+                    eprintln!("fridrive-agent: cannot delete transit pack {n}: {e}");
+                }
+                dropped.is_err()
+            }
+        });
     }
 
     /// Passes over `lease`'s Job until `RETRY` has passed, as it failed for

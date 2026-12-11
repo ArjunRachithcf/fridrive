@@ -8,6 +8,13 @@
 //! back. `packs` and `pack` give out a Version's closed packs, the only
 //! thing a Store ever holds; `close` closes the pack being filled.
 //!
+//! `write_transit` writes Versions fetched only to be put in a Store into
+//! transit packs (ADR 0021): packs of their own, under the Vault's next pack
+//! numbers, closed at once and given out like any other, but never read
+//! back by `read`, and never taken as already stored by a later `write`.
+//! `drop_transit` deletes one's file once it is put; its place stays in the
+//! map and the index, as a Store still holds it.
+//!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
 //! That map, and the Catalog, go into Stores as packs made by `Pack::seal`.
@@ -17,6 +24,8 @@
 //! <dir>/index.sqlite        which pack, offset and length holds each chunk,
 //!                           and the tail before a write still in progress
 //! <dir>/packs/00000001.pack encrypted chunks, each a 24-byte nonce + ciphertext
+//! <dir>/transit/00000002.pack a transit pack, until it is put; any left
+//!                           when the Vault opens are deleted
 //! ```
 //!
 //! # Keys, and chunks stored once
@@ -408,6 +417,9 @@ pub struct Vault {
     /// Held for the Vault's life, so one directory has one writer. Last, so
     /// it is given up only once the index is closed.
     _lock: Lock,
+    transit: PathBuf,
+    /// The highest pack number taken, own or transit.
+    last: u32,
 }
 
 /// The lock on a Vault's directory, given up when dropped. Closing the
@@ -507,6 +519,22 @@ impl Vault {
              CREATE TABLE IF NOT EXISTS vault (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id  BLOB NOT NULL
+             );
+             -- Chunks of transit packs, kept apart from the Vault's own:
+             -- never read, never taken as stored.
+             CREATE TABLE IF NOT EXISTS transit (
+                 pack   INTEGER NOT NULL,
+                 id     BLOB NOT NULL,
+                 offset INTEGER NOT NULL,
+                 len    INTEGER NOT NULL,
+                 PRIMARY KEY (pack, id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS transit_ids ON transit (id);
+             -- Closed packs, own and transit, in the order they closed:
+             -- the order of the map.
+             CREATE TABLE IF NOT EXISTS mapped (
+                 seq  INTEGER PRIMARY KEY,
+                 pack INTEGER NOT NULL UNIQUE
              );",
         )?;
         let mut id = [0; 16];
@@ -543,10 +571,30 @@ impl Vault {
             None => false,
         };
 
+        let transit = dir.join("transit");
+        // A transit pack left over is not needed: a Job still open fetches
+        // its Version again.
+        if transit.exists() {
+            std::fs::remove_dir_all(&transit)?;
+        }
+        std::fs::create_dir_all(&transit)?;
+        let last: Option<i64> = index.query_row(
+            "SELECT MAX(pack) FROM (SELECT pack FROM chunks UNION ALL SELECT pack FROM transit)",
+            [],
+            |r| r.get(0),
+        )?;
+        let last = match last {
+            None => 0,
+            Some(n) if (1..u32::MAX as i64).contains(&n) => n as u32,
+            Some(_) => return Err(corrupt("the index points outside any pack")),
+        };
+
         let vault = Vault {
             id,
             index,
             packs,
+            transit,
+            last,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
@@ -561,6 +609,9 @@ impl Vault {
             vault.index.execute("DELETE FROM pending", [])?;
         }
         vault.check_packs()?;
+        // Packs closed before the Vault kept the order, in pack order, which
+        // was the map's order then.
+        mark_closed(&vault.index, vault.filling())?;
         Ok(vault)
     }
 
@@ -580,7 +631,8 @@ impl Vault {
         let stored = match self.store(&keys, content) {
             Ok((chunks, len, packed)) => {
                 let closes = packed.own.then_some(packed.tail).flatten();
-                self.commit(&packed.added, closes)
+                let filling = (!packed.own).then_some(packed.tail).flatten();
+                self.commit(&packed.added, closes, filling.map(|(n, _)| n))
                     .map(|()| (chunks, len, packed.tail, packed.own))
             }
             Err(e) => Err(e),
@@ -600,6 +652,7 @@ impl Vault {
             self.tail_closed = false;
         }
         self.tail = tail;
+        self.last = self.last.max(tail.map_or(0, |(n, _)| n));
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
             key: key.clone(),
@@ -683,17 +736,184 @@ impl Vault {
             return Err(Error("this Version has been altered".into()));
         }
         let mut packs = Vec::new();
+        let mut own = true;
         for id in &version.chunks {
-            let n: u32 = self
+            let n: Option<u32> = self
                 .index
                 .query_row("SELECT pack FROM chunks WHERE id = ?1", [id], |r| r.get(0))
-                .optional()?
-                .ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
+                .optional()?;
+            let Some(n) = n else {
+                own = false;
+                break;
+            };
+            if !packs.contains(&n) {
+                packs.push(n);
+            }
+        }
+        if own {
+            return Ok(packs);
+        }
+        // Not all in the Vault's own packs: the transit packs it went into
+        // last.
+        packs.clear();
+        for id in &version.chunks {
+            let n: Option<u32> =
+                self.index
+                    .query_row("SELECT MAX(pack) FROM transit WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })?;
+            let n = n.ok_or_else(|| Error("a chunk of this Version is missing".into()))?;
             if !packs.contains(&n) {
                 packs.push(n);
             }
         }
         Ok(packs)
+    }
+
+    /// Writes each of `contents`, as a Version of the File whose key comes
+    /// with it, into new transit packs (ADR 0021), and returns each Version
+    /// with the transit packs that hold it. Every chunk goes in, whatever
+    /// the Vault holds already, so a transit pack depends on nothing else;
+    /// the Versions share packs of up to [`PACK_LIMIT`], all closed when
+    /// this returns. They are mapped and given out like any closed pack,
+    /// but `read` refuses them: the Vault does not hold these Versions.
+    pub fn write_transit<'k, R: Read>(
+        &mut self,
+        contents: impl IntoIterator<Item = (&'k FileKey, R)>,
+    ) -> Result<Vec<(Version, Vec<u32>)>> {
+        let mut made: Vec<u32> = Vec::new();
+        let written = self.transit_packs(contents, &mut made);
+        let written = written.and_then(|(written, added)| {
+            let tx = self.index.transaction()?;
+            for (id, n, offset, size) in &added {
+                tx.execute(
+                    "INSERT INTO transit (pack, id, offset, len) VALUES (?1, ?2, ?3, ?4)",
+                    params![n, id, offset, size],
+                )?;
+            }
+            for n in &made {
+                tx.execute("INSERT INTO mapped (pack) VALUES (?1)", [n])?;
+            }
+            tx.commit()?;
+            Ok(written)
+        });
+        if written.is_err() {
+            for &n in &made {
+                let _ = std::fs::remove_file(self.transit_path(n));
+            }
+        } else if let Some(&n) = made.last() {
+            self.last = n;
+        }
+        written
+    }
+
+    /// Writes the transit packs of `write_transit`, naming each in `made`
+    /// as it is started, without touching the index.
+    #[allow(clippy::type_complexity)]
+    fn transit_packs<'k, R: Read>(
+        &self,
+        contents: impl IntoIterator<Item = (&'k FileKey, R)>,
+        made: &mut Vec<u32>,
+    ) -> Result<(Vec<(Version, Vec<u32>)>, Vec<Placed>)> {
+        let mut written = Vec::new();
+        let mut added: Vec<Placed> = Vec::new();
+        let mut placed: HashMap<[u8; 32], u32> = HashMap::new();
+        let mut file: Option<(u32, File, i64)> = None;
+        for (key, content) in contents {
+            let keys = self.file_keys(key)?;
+            let (mut chunks, mut len, mut packs) = (Vec::new(), 0u64, Vec::new());
+            let cuts = StreamCDC::with_level_and_seed(
+                content,
+                MIN_CHUNK,
+                AVG_CHUNK,
+                MAX_CHUNK,
+                Normalization::Level1,
+                keys.cut,
+            );
+            for chunk in cuts {
+                let data = chunk
+                    .map_err(|e| Error(format!("cannot read the content: {e}")))?
+                    .data;
+                len += data.len() as u64;
+                let id = *blake3::keyed_hash(&keys.id, &data).as_bytes();
+                chunks.push(id);
+                if let Some(&n) = placed.get(&id) {
+                    if !packs.contains(&n) {
+                        packs.push(n);
+                    }
+                    continue;
+                }
+                let blob = seal(&keys.seal, &data, &id)?;
+                let size = blob.len() as i64;
+                if file
+                    .as_ref()
+                    .is_none_or(|(_, _, end)| end + size > PACK_LIMIT_I64)
+                {
+                    if let Some((_, full, _)) = file.take() {
+                        full.sync_all()?;
+                    }
+                    let n = made
+                        .last()
+                        .copied()
+                        .unwrap_or(self.last)
+                        .checked_add(1)
+                        .filter(|n| *n < u32::MAX)
+                        .ok_or_else(|| Error("the Vault has no pack numbers left".into()))?;
+                    made.push(n);
+                    let opened = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(self.transit_path(n))?;
+                    file = Some((n, opened, 0));
+                }
+                let (n, out, end) = file.as_mut().expect("opened above");
+                out.write_all_at(&blob, *end as u64)?;
+                added.push((id, *n, *end, size));
+                placed.insert(id, *n);
+                if !packs.contains(n) {
+                    packs.push(*n);
+                }
+                *end += size;
+            }
+            let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
+            let version = Version {
+                key: key.clone(),
+                chunks,
+                len,
+                tag,
+            };
+            written.push((version, packs));
+        }
+        if let Some((_, last, _)) = file {
+            last.sync_all()?;
+            File::open(&self.transit)?.sync_all()?;
+        }
+        Ok((written, added))
+    }
+
+    /// Deletes transit pack `n`'s file, once it is put where it is needed.
+    /// Its place in the map and the index stays, as a Store holds it.
+    pub fn drop_transit(&self, n: u32) -> Result<()> {
+        match std::fs::remove_file(self.transit_path(n)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn transit_path(&self, n: u32) -> PathBuf {
+        self.transit.join(format!("{n:08}.pack"))
+    }
+
+    /// Whether pack `n` is a transit pack.
+    fn is_transit(&self, n: u32) -> Result<bool> {
+        Ok(self
+            .index
+            .query_row("SELECT 1 FROM transit WHERE pack = ?1 LIMIT 1", [n], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
     }
 
     /// This Vault's random id, made with it: a Vault made again in the
@@ -721,8 +941,10 @@ impl Vault {
         if let Some((n, _)) = self.tail
             && !self.tail_closed
         {
-            self.index
-                .execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+            let tx = self.index.transaction()?;
+            tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+            mark_closed(&tx, None)?;
+            tx.commit()?;
             self.tail_closed = true;
         }
         Ok(())
@@ -743,7 +965,11 @@ impl Vault {
             )));
         }
         let mut bytes = vec![0; self.pack_len(n)? as usize];
-        File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0)?;
+        let path = match self.is_transit(n)? {
+            true => self.transit_path(n),
+            false => self.pack_path(n),
+        };
+        File::open(path)?.read_exact_at(&mut bytes, 0)?;
         let pack = Pack {
             name: self.pack_name(n),
             bytes,
@@ -782,9 +1008,9 @@ impl Vault {
     /// The ids of the chunks pack `n` holds. They are keyed hashes, so
     /// they say nothing about the contents.
     pub fn chunks_in(&self, n: u32) -> Result<Vec<[u8; 32]>> {
-        let mut stmt = self
-            .index
-            .prepare("SELECT id FROM chunks WHERE pack = ?1")?;
+        let mut stmt = self.index.prepare(
+            "SELECT id FROM chunks WHERE pack = ?1 UNION SELECT id FROM transit WHERE pack = ?1",
+        )?;
         let ids = stmt
             .query_map([n], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<[u8; 32]>>>()?;
@@ -815,7 +1041,9 @@ impl Vault {
     /// the index without reading the pack.
     pub fn pack_len(&self, n: u32) -> Result<u64> {
         let end: Option<i64> = self.index.query_row(
-            "SELECT MAX(offset + len) FROM chunks WHERE pack = ?1",
+            "SELECT MAX(offset + len) FROM
+                 (SELECT offset, len FROM chunks WHERE pack = ?1
+                  UNION ALL SELECT offset, len FROM transit WHERE pack = ?1)",
             [n],
             |r| r.get(0),
         )?;
@@ -837,16 +1065,22 @@ impl Vault {
     /// still being filled is left out, as no Store holds it yet.
     ///
     /// A map only grows at its end: chunks are never moved or removed, a
-    /// closed pack takes no more, and the pack being filled is always the
-    /// newest, so a map taken later starts with every one taken before it
-    /// ([`PackMap::after`]).
+    /// closed pack takes no more, and packs are listed in the order they
+    /// closed, transit packs among them, so a map taken later starts with
+    /// every one taken before it ([`PackMap::after`]), even when a transit
+    /// pack closed while an own pack with a lower number was being filled.
     pub fn map(&self) -> Result<PackMap> {
-        let open = self.filling().map_or(0, i64::from);
         let mut stmt = self.index.prepare(
-            "SELECT id, pack, offset, len FROM chunks WHERE pack != ?1 ORDER BY pack, offset",
+            "SELECT id, pack, offset, len FROM (
+                 SELECT c.id, c.pack, c.offset, c.len, m.seq
+                     FROM chunks c JOIN mapped m ON m.pack = c.pack
+                 UNION ALL
+                 SELECT t.id, t.pack, t.offset, t.len, m.seq
+                     FROM transit t JOIN mapped m ON m.pack = t.pack
+             ) ORDER BY seq, offset",
         )?;
         let chunks = stmt
-            .query_map([open], |r| {
+            .query_map([], |r| {
                 Ok(Mapped {
                     id: r.get(0)?,
                     pack: r.get(1)?,
@@ -924,8 +1158,14 @@ impl Vault {
     }
 
     /// Records new chunks in the index; their packs are already on disk.
-    /// `closes` is the last pack of a Version with packs of its own.
-    fn commit(&mut self, added: &[Placed], closes: Option<(u32, i64)>) -> Result<()> {
+    /// `closes` is the last pack of a Version with packs of its own;
+    /// `filling` the pack being filled after the write, if any.
+    fn commit(
+        &mut self,
+        added: &[Placed],
+        closes: Option<(u32, i64)>,
+        filling: Option<u32>,
+    ) -> Result<()> {
         let tx = self.index.transaction()?;
         for (id, n, offset, size) in added {
             tx.execute(
@@ -936,6 +1176,7 @@ impl Vault {
         if let Some((n, _)) = closes {
             tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
         }
+        mark_closed(&tx, filling)?;
         tx.execute("DELETE FROM pending", [])?;
         tx.commit()?;
         Ok(())
@@ -1082,15 +1323,17 @@ impl<'a> Packer<'a> {
         let ours = |n: u32| self.own_from.is_some_and(|from| n >= from);
         let closed =
             |n: u32| self.vault.tail_closed && self.vault.tail.is_some_and(|(last, _)| last == n);
+        // After every pack number taken, transit packs' too.
+        let next = |n: u32| {
+            n.max(self.vault.last)
+                .checked_add(1)
+                .filter(|n| *n < u32::MAX)
+                .ok_or_else(|| Error("the Vault has no pack numbers left".into()))
+        };
         let (n, end) = match self.tail {
             Some((n, end)) if (!own || ours(n)) && !closed(n) && fits(end) => (n, end),
-            Some((n, _)) => (
-                n.checked_add(1)
-                    .filter(|n| *n < u32::MAX)
-                    .ok_or_else(|| Error("the Vault has no pack numbers left".into()))?,
-                0,
-            ),
-            None => (1, 0),
+            Some((n, _)) => (next(n)?, 0),
+            None => (next(0)?, 0),
         };
         if own {
             self.own_from.get_or_insert(n);
@@ -1127,6 +1370,18 @@ impl<'a> Packer<'a> {
             added: self.added,
         })
     }
+}
+
+/// Marks every own pack but `filling` closed, in pack order, after the
+/// packs closed before: a write closes only packs numbered after every own
+/// pack it found closed.
+fn mark_closed(index: &Connection, filling: Option<u32>) -> Result<()> {
+    index.execute(
+        "INSERT OR IGNORE INTO mapped (pack)
+             SELECT DISTINCT pack FROM chunks WHERE pack != ?1 ORDER BY pack",
+        [filling.unwrap_or(0)],
+    )?;
+    Ok(())
 }
 
 /// The subkeys of the File key wrapped in `key`.
