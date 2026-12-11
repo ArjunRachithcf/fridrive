@@ -225,8 +225,7 @@ pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option
 /// Downloads `version` into `download`, as `get` does, without writing it
 /// into the Vault: for the Mover, which writes it into transit packs and
 /// puts them into a Store only another Device's Vault could fill (ADR
-/// 0021). `waiting` is how many bytes the Mover downloaded already and has
-/// still to write into transit packs. Returns what the Vault stores the
+/// 0021), once `room_for` allows it. Returns what the Vault stores the
 /// Version as, which the transit packs must make. Devices the Link finds
 /// unreached, as one asleep, are not asked: their syncs keep trying
 /// meanwhile, and once one goes through, so can this.
@@ -234,7 +233,6 @@ pub(crate) async fn fetch_for_transit(
     here: &Here,
     version: VersionId,
     download: &Path,
-    waiting: u64,
 ) -> Result<fridrive_vault::Version, String> {
     let fail = |e: &dyn std::fmt::Display| e.to_string();
     let recorded = (here
@@ -266,7 +264,6 @@ pub(crate) async fn fetch_for_transit(
     if !worth {
         return Err("no Device holding it can be reached now".into());
     }
-    room_for(here, recorded.size, waiting)?;
     match download_from(here, &placement, placement.file, &stored, download).await {
         Ok(_) => Ok(stored),
         Err(
@@ -291,9 +288,9 @@ const KEEP_FREE_PERCENT: u64 = 10;
 /// Refuses a download of `size` bytes for the Mover that would leave the
 /// disk holding the Vault with less than `KEEP_FREE_PERCENT` free, so it
 /// never fills its disk for another Device's Versions. The download and its
-/// transit pack each take `size` while it passes through, and the `waiting`
-/// bytes downloaded before it take as much again in transit packs.
-fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), String> {
+/// transit pack each take `size` while it passes through; `waiting` bytes
+/// are kept aside already for other Versions being fetched.
+pub(crate) fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), String> {
     let keep = std::env::var("FRIDRIVE_KEEP_FREE_PERCENT")
         .ok()
         .and_then(|p| p.parse().ok())

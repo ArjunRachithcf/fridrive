@@ -183,7 +183,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
-use crate::get::{Here, download_path, fetch_for_transit};
+use crate::get::{Here, download_path, fetch_for_transit, room_for};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 
@@ -276,6 +276,7 @@ pub fn start(
         checks: Mutex::new(read_checks(&home.join(CHECKED))),
         checks_path: home.join(CHECKED),
         replan: Notify::new(),
+        reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
     });
@@ -442,6 +443,9 @@ struct Shared {
     /// Wakes the planning side when a worker found its Store failing, or
     /// refusing a Version.
     replan: Notify,
+    /// Bytes of the Vault's disk kept aside for Versions being fetched
+    /// into transit packs, by every worker.
+    reserved: Mutex<u64>,
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
@@ -954,6 +958,13 @@ enum Next {
     Gone,
 }
 
+/// Why a Version could not be fetched.
+enum Fetched {
+    /// What came is not the Version recorded.
+    Differs(String),
+    Failed(String),
+}
+
 /// Why Jobs were not done.
 enum Failed {
     /// The Store failed; it is left out for a while.
@@ -1221,9 +1232,29 @@ impl Worker {
             }
         }
         let mut group: Vec<(Lease, Vec<u32>)> = Vec::new();
-        let mut fetched = Vec::new();
-        let mut waiting = 0u64;
-        for lease in leases {
+        let mut fetched: Vec<(Lease, Vec<u32>)> = Vec::new();
+        let mut todo: Vec<(Lease, Vec<u32>)> =
+            leases.into_iter().rev().map(|l| (l, vec![])).collect();
+        // Written one Version at a time, the Vault held only for a new
+        // pack's number, so saves and other Stores' puts go on meanwhile.
+        let mut transit = lock(&shared.vault).transit();
+        loop {
+            // Renewed between downloads, so a slow batch keeps its Jobs.
+            for list in [&mut todo, &mut group, &mut fetched] {
+                match self.renew(list) {
+                    Ok(()) | Err(Failed::Lost) => {}
+                    Err(Failed::Catalog(e) | Failed::Store(e) | Failed::Other(e)) => {
+                        self.say(format!(
+                            "cannot copy a Version to Store {}: {e}",
+                            self.store
+                        ));
+                        return Next::After(self.catalog_wait());
+                    }
+                }
+            }
+            let Some((lease, _)) = todo.pop() else {
+                break;
+            };
             if let Some(packs) = self.transit.get(&lease.job.job) {
                 group.push((lease, packs.clone()));
                 continue;
@@ -1233,20 +1264,10 @@ impl Worker {
                 continue;
             }
             let JobKind::Copy { version, .. } = lease.job.kind;
-            let download = match download_path(&shared.here) {
-                Ok(download) => download,
-                Err(e) => {
-                    self.say(e);
-                    break;
-                }
-            };
-            match handle.block_on(fetch_for_transit(&shared.here, version, &download, waiting)) {
-                Ok(stored) => {
-                    waiting += std::fs::metadata(&download).map_or(0, |m| m.len());
-                    fetched.push((lease, stored, download));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&download);
+            match self.fetch_one(version, &mut transit) {
+                Ok(packs) => fetched.push((lease, packs)),
+                Err(Fetched::Differs(e)) => self.skip(&lease, &e),
+                Err(Fetched::Failed(e)) => {
                     self.say(format!(
                         "cannot download Version {version} for Store {}, trying again later: {e}",
                         self.store
@@ -1255,28 +1276,12 @@ impl Worker {
                 }
             }
         }
-        if !fetched.is_empty() {
-            if self.fetch_after.is_none_or(|at| at <= Instant::now()) {
-                self.fetch_after = None;
-            }
-            let written = self.write_transit(&fetched);
-            for (_, _, download) in &fetched {
-                let _ = std::fs::remove_file(download);
-            }
-            match written {
-                Ok(written) => {
-                    for ((lease, stored, _), (version, packs)) in fetched.into_iter().zip(written) {
-                        self.transit_packs.extend(&packs);
-                        if version != stored {
-                            let JobKind::Copy { version, .. } = lease.job.kind;
-                            self.skip(
-                                &lease,
-                                &format!(
-                                    "Version {version} came with other contents than recorded"
-                                ),
-                            );
-                            continue;
-                        }
+        let made = transit.made().to_vec();
+        if !made.is_empty() {
+            match lock(&shared.vault).commit_transit(transit) {
+                Ok(()) => {
+                    self.transit_packs.extend(made);
+                    for (lease, packs) in fetched {
                         self.transit.insert(lease.job.job, packs.clone());
                         group.push((lease, packs));
                     }
@@ -1325,19 +1330,51 @@ impl Worker {
         }
     }
 
-    /// Writes the downloads of `fetched` into transit packs, in one go.
-    fn write_transit(
-        &self,
-        fetched: &[(Lease, fridrive_vault::Version, PathBuf)],
-    ) -> Result<Vec<(fridrive_vault::Version, Vec<u32>)>, String> {
-        let mut contents = Vec::new();
-        for (_, stored, download) in fetched {
-            let file = std::fs::File::open(download).map_err(|e| e.to_string())?;
-            contents.push((stored.key(), file));
+    /// Downloads `version` and writes it into `transit`, with room for it
+    /// kept aside on the Vault's disk meanwhile (see `get::room_for`), so
+    /// workers fetching at once never take more than there is between
+    /// them. Returns the transit packs holding it.
+    fn fetch_one(
+        &mut self,
+        version: VersionId,
+        transit: &mut fridrive_vault::Transit,
+    ) -> Result<Vec<u32>, Fetched> {
+        let shared = self.shared.clone();
+        let failed = |e: &dyn std::fmt::Display| Fetched::Failed(e.to_string());
+        let size = (shared.catalog.read(VersionById(version)))
+            .map_err(|e| failed(&e))?
+            .ok_or_else(|| failed(&"the Catalog has no such Version"))?
+            .size;
+        let kept = size.saturating_mul(2);
+        {
+            let mut reserved = lock(&shared.reserved);
+            room_for(&shared.here, size, *reserved).map_err(|e| failed(&e))?;
+            *reserved += kept;
         }
-        lock(&self.shared.vault)
-            .write_transit(contents)
-            .map_err(|e| e.to_string())
+        let download = download_path(&shared.here).map_err(|e| failed(&e));
+        let written = download.and_then(|download| {
+            let handle = tokio::runtime::Handle::current();
+            let fetched = handle.block_on(fetch_for_transit(&shared.here, version, &download));
+            let written = fetched.map_err(|e| failed(&e)).and_then(|stored| {
+                let content = std::fs::File::open(&download).map_err(|e| failed(&e))?;
+                let vault = &shared.vault;
+                let (written, packs) = transit
+                    .write(stored.key(), content, || lock(vault).new_pack_number())
+                    .map_err(|e| failed(&e))?;
+                if written != stored {
+                    return Err(Fetched::Differs(format!(
+                        "Version {version} came with other contents than recorded"
+                    )));
+                }
+                Ok(packs)
+            });
+            let _ = std::fs::remove_file(&download);
+            written
+        });
+        // On disk now, if anything, where the next room check sees it.
+        let mut reserved = lock(&shared.reserved);
+        *reserved = reserved.saturating_sub(kept);
+        written
     }
 
     /// Deletes the file of every transit pack this worker made that no
@@ -1736,6 +1773,9 @@ impl Worker {
         // only chunks placed since, so at worst a Copy held through them is
         // recorded lost and put again.
         let mut maps: Option<Vec<PackMap>> = None;
+        // This Vault's own map, which places every pack it put, transit
+        // packs too, before its Catalog Copy with them reaches the Store.
+        let mut own: Option<PackMap> = None;
         let mut lost_here = Vec::new();
         for copy in copies {
             // A Version this Vault does not hold cannot be checked, nor
@@ -1748,6 +1788,19 @@ impl Worker {
             {
                 continue;
             }
+            let versions = catalog
+                .read(Versions(copy.file))
+                .map_err(|e| e.to_string())?;
+            let version = vault_version(&versions, copy.version).ok();
+            if own.is_none() {
+                own = Some(lock(&shared.vault).map().map_err(|e| e.to_string())?);
+            }
+            let in_own = version.as_ref().is_some_and(|version| {
+                fridrive_vault::mapped_into(version, own.as_slice(), |name| held.contains(name))
+            });
+            if in_own {
+                continue;
+            }
             if maps.is_none() {
                 match catalog_copies(store, &shared.library_key) {
                     Ok(found) if found.passed_over.is_empty() => {
@@ -1757,10 +1810,7 @@ impl Worker {
                 }
             }
             let maps = maps.as_deref().unwrap_or_default();
-            let versions = catalog
-                .read(Versions(copy.file))
-                .map_err(|e| e.to_string())?;
-            let another = vault_version(&versions, copy.version).is_ok_and(|version| {
+            let another = version.is_some_and(|version| {
                 fridrive_vault::mapped_into(&version, maps, |name| held.contains(name))
             });
             if !another {

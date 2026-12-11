@@ -684,3 +684,37 @@ fn dropping_a_transit_pack_keeps_its_map_entries_and_frees_its_bytes() {
     assert_eq!(vault.map().unwrap(), map);
     assert_eq!(vault.packs(&more[0].0).unwrap(), more[0].1);
 }
+
+#[test]
+fn a_vault_from_before_the_map_kept_its_order_gives_the_same_map_and_grows_it_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let mut versions = Vec::new();
+    for seed in [70, 72] {
+        versions.push(vault.write(&key, noise(60_000, seed).as_slice()).unwrap());
+        vault.close().unwrap();
+    }
+    versions.push(vault.write(&key, noise(60_000, 74).as_slice()).unwrap());
+    let old = vault.map().unwrap();
+    drop(vault);
+    // As the Vault was before it kept the order packs closed in.
+    let index = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+    index.execute_batch("DROP TABLE mapped").unwrap();
+    drop(index);
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.map().unwrap(), old);
+    let other = vault.new_file_key().unwrap();
+    let written = vault
+        .write_transit([(&other, noise(60_000, 76).as_slice())])
+        .unwrap();
+    vault.close().unwrap();
+    let new = vault.map().unwrap();
+    assert!(new.len() > old.len());
+    assert!(is_prefix(&old, &new));
+    for version in &versions {
+        assert_eq!(read(&vault, version), read_through_map(&vault, version));
+    }
+    assert_eq!(read_through_map(&vault, &written[0].0), noise(60_000, 76));
+}
