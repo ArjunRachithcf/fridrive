@@ -237,6 +237,33 @@ fn three_copies_one_offsite_fills_the_rest_in_order() {
 }
 
 #[test]
+fn a_kind_of_media_short_goes_to_a_store_of_a_new_kind_not_the_next_disk() {
+    let (vault, d1, d2, d3, proton) = (
+        vault(ME),
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        disk(ME, "/media/3"),
+        proton(ME),
+    );
+    let stores = [&vault, &d1, &d2, &d3, &proton];
+    let three_kinds = |placement: &Placement| {
+        let mut s = snapshot(3, &stores, std::slice::from_ref(placement));
+        s.rule.as_mut().unwrap().media = 3;
+        plan(&s)
+    };
+    // 3 Copies on 2 kinds: only the cloud adds the third.
+    let short = held_by(&[&vault, &d1, &d2]);
+    assert_eq!(three_kinds(&short), vec![to(&short, &proton)]);
+    // From the Vault alone: one disk and Proton, never a second disk.
+    let alone = held_by(&[&vault]);
+    assert_eq!(
+        three_kinds(&alone),
+        vec![to(&alone, &d1), to(&alone, &proton)]
+    );
+    assert_eq!(three_kinds(&held_by(&[&vault, &d1, &proton])), vec![]);
+}
+
+#[test]
 fn two_offsite_copies_go_to_the_first_two_offsite_stores() {
     let (vault, a, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
     let short = held_by(&[&vault]);

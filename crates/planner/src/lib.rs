@@ -109,6 +109,27 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             .take(short.offsite as usize)
             .map(|s| s.store)
             .collect();
+        // While kinds of media are short, a Store of a kind not held yet,
+        // so a Store that adds no kind is never picked for one.
+        let kind = |store: &StoreId| {
+            (snapshot.stores.iter())
+                .find(|s| s.store == *store)
+                .map(|s| s.kind.media())
+        };
+        let mut kinds: Vec<_> = (placement.stores.iter().chain(&picks))
+            .filter_map(kind)
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        for s in &open {
+            if kinds.len() >= rule.media as usize || picks.len() >= wanted {
+                break;
+            }
+            if !picks.contains(&s.store) && !kinds.contains(&s.kind.media()) {
+                picks.push(s.store);
+                kinds.push(s.kind.media());
+            }
+        }
         for s in &open {
             if picks.len() >= wanted {
                 break;

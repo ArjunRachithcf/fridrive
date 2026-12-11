@@ -178,7 +178,8 @@ fn shows_rule(home: &Path, rule: &str) {
         }
         assert!(
             Instant::now() < deadline,
-            "never shown on {home:?}: {shown}"
+            "never shown on {home:?}: {shown}{}",
+            text(fri(home, &["status"]).stdout)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -200,6 +201,16 @@ fn a_rule_of_kinds_of_media_and_offsite_counts_reaches_a_third_device_through_th
     assert!(set.status.success(), "{}", text(set.stderr));
     let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
     shows_rule(b.path(), rule);
+    // B answers C only once it has caught up with A (ADR 0010).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = text(fri(b.path(), &["status"]).stdout);
+        if status.contains(": last synced 20") && !status.contains("catching up") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "B never caught up: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // With A gone, C can only sync with B.
     drop(a_agent);
