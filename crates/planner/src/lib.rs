@@ -11,10 +11,10 @@
 //! this Device's Vault, the only place its packs can be made; a Version the
 //! Vault does not hold waits for a Device that does, but for its offsite
 //! Copy: when no Device whose Vault holds it reaches an offsite Store of its
-//! own, this Device's first offsite Store gets it, marked `fetch`, and the
-//! Version is first downloaded into this Vault from one that holds it. That
-//! Vault Copy is kept, as after `fri get`: it counts toward the Rule like
-//! any other, and the offsite Copy is then planned from it as usual.
+//! own, this Device's first offsite Store gets it, marked `fetch`: the
+//! Version is downloaded from one that holds it and passes through transit
+//! packs into that Store (ADR 0021), so this Vault never holds a Copy of it
+//! and the Planner sees the Copy only once it is in the offsite Store.
 
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
@@ -48,8 +48,8 @@ pub struct Move {
     pub file: FileId,
     pub version: VersionId,
     pub to: StoreId,
-    /// The Vault does not hold the Version yet: it is downloaded from
-    /// another Device's Vault first.
+    /// The Vault does not hold the Version: it is downloaded from another
+    /// Device's Vault and passes through transit packs (ADR 0021).
     pub fetch: bool,
 }
 

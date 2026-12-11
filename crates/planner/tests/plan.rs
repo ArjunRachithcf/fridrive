@@ -427,14 +427,15 @@ fn a_version_only_another_device_holds_gets_its_offsite_copy_here_fetched_first(
     let moves = plan(&offsite(snapshot(3, &stores, std::slice::from_ref(&short))));
     assert_eq!(moves, vec![fetched(&short, &proton)]);
 
-    // Once fetched, it goes out from this Vault as usual.
-    let fetched_here = held_by(&[&theirs, &vault]);
+    // Once fetched, the Copy is in the offsite Store, not in this Vault
+    // (ADR 0021): nothing more is fetched or put from here.
+    let fetched_there = held_by(&[&theirs, &proton]);
     let moves = plan(&offsite(snapshot(
-        2,
+        3,
         &stores,
-        std::slice::from_ref(&fetched_here),
+        std::slice::from_ref(&fetched_there),
     )));
-    assert_eq!(moves, vec![to(&fetched_here, &proton)]);
+    assert_eq!(moves, vec![]);
 }
 
 #[test]

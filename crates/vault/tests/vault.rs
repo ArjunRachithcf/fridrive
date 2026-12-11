@@ -510,3 +510,211 @@ fn a_dropped_vault_can_be_opened_again_at_once_while_programs_start() {
         assert!(opened, "a dropped Vault still held its lock");
     });
 }
+
+/// Reads `version` from the packs `vault` gives out, through its map, as a
+/// Device that never held this Vault would from a Store.
+fn read_through_map(vault: &Vault, version: &Version) -> Vec<u8> {
+    let map = vault.map().unwrap();
+    let mut out = Vec::new();
+    fridrive_vault::read_packed(
+        &LIBRARY_KEY,
+        version,
+        &[map],
+        |name| {
+            let n: u32 = name.rsplit_once('-').unwrap().1.parse().unwrap();
+            Ok(Some(
+                vault.pack(n).map_err(|e| e.to_string())?.bytes().to_vec(),
+            ))
+        },
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+/// Whether `first` is where `later` starts.
+fn is_prefix(first: &fridrive_vault::PackMap, later: &fridrive_vault::PackMap) -> bool {
+    let mut grown = first.clone();
+    grown.extend(later.after(first.len())).unwrap();
+    grown == *later
+}
+
+#[test]
+fn a_version_in_transit_packs_is_mapped_and_given_out_but_never_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let own_key = vault.new_file_key().unwrap();
+    let own = vault
+        .write(&own_key, noise(100_000, 30).as_slice())
+        .unwrap();
+    vault.close().unwrap();
+    let mapped_before = vault.map().unwrap().len();
+
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 31);
+    let written = vault.write_transit([(&key, content.as_slice())]).unwrap();
+    let [(fetched, transit)] = &written[..] else {
+        panic!("one Version written")
+    };
+    // In transit packs of its own, under the Vault's next pack numbers.
+    assert_eq!(vault.packs(fetched).unwrap(), *transit);
+    let own_packs = vault.packs(&own).unwrap();
+    assert!(transit.iter().all(|n| !own_packs.contains(n)));
+    assert!(transit.iter().all(|&n| n > 1));
+    assert_eq!(packs(&dir.path().join("packs")).len(), 1, "one own pack");
+    assert_eq!(packs(&dir.path().join("transit")).len(), transit.len());
+    // Mapped, so a Device reading the Store finds it.
+    assert!(vault.map().unwrap().len() > mapped_before);
+    assert_eq!(read_through_map(&vault, fetched), content);
+    // Not held for reading.
+    assert!(vault.read(fetched, &mut Vec::new()).is_err());
+    assert!(vault.chunks(fetched).unwrap().next(&vault).is_err());
+
+    // Written again, as by `get`, it goes into the Vault's own packs.
+    let got = vault.write(&key, content.as_slice()).unwrap();
+    assert_eq!(&got, fetched);
+    assert_eq!(read(&vault, &got), content);
+    let again = vault.packs(&got).unwrap();
+    assert!(again.iter().all(|n| !transit.contains(n)), "{again:?}");
+    assert!(packs(&dir.path().join("packs")).len() > 1);
+}
+
+#[test]
+fn several_small_versions_in_transit_share_one_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let keys: Vec<_> = (0..3).map(|_| vault.new_file_key().unwrap()).collect();
+    let contents: Vec<Vec<u8>> = (0..3).map(|i| noise(50_000, 40 + 2 * i)).collect();
+    let written = vault
+        .write_transit(keys.iter().zip(contents.iter().map(Vec::as_slice)))
+        .unwrap();
+    assert_eq!(written.len(), 3);
+    assert!(written.iter().all(|(_, packs)| *packs == written[0].1));
+    assert_eq!(written[0].1.len(), 1);
+    for ((version, _), content) in written.iter().zip(&contents) {
+        assert_eq!(read_through_map(&vault, version), *content);
+    }
+}
+
+#[test]
+fn a_map_taken_before_a_transit_pack_closes_is_a_prefix_of_one_taken_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let closed = vault.write(&key, noise(60_000, 50).as_slice()).unwrap();
+    vault.close().unwrap();
+    // An own pack with a lower number is being filled.
+    let filling = vault.write(&key, noise(60_000, 52).as_slice()).unwrap();
+    let [low] = vault.packs(&filling).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(vault.filling(), Some(low));
+    let before = vault.map().unwrap();
+
+    let other = vault.new_file_key().unwrap();
+    let written = vault
+        .write_transit([(&other, noise(60_000, 54).as_slice())])
+        .unwrap();
+    let transit = written[0].1[0];
+    assert!(transit > low);
+    assert_eq!(vault.filling(), Some(low), "the own pack is still filled");
+    let after_transit = vault.map().unwrap();
+    assert!(after_transit.len() > before.len());
+    assert!(is_prefix(&before, &after_transit));
+
+    // The own pack takes more, then a Version too large for its room goes
+    // into packs numbered after the transit one: the map still only grows
+    // at its end, across a restart too.
+    let more = vault.write(&key, noise(60_000, 56).as_slice()).unwrap();
+    let big = vault.write(&key, noise(17 * MIB, 58).as_slice()).unwrap();
+    assert!(vault.packs(&big).unwrap().iter().all(|&n| n > transit));
+    let grown = vault.map().unwrap();
+    assert!(is_prefix(&after_transit, &grown));
+    drop(vault);
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    vault.close().unwrap();
+    let last = vault.map().unwrap();
+    assert!(is_prefix(&grown, &last));
+    for version in [&closed, &filling, &more, &big] {
+        assert_eq!(read(&vault, version), read_through_map(&vault, version));
+    }
+}
+
+#[test]
+fn dropping_a_transit_pack_keeps_its_map_entries_and_frees_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let written = vault
+        .write_transit([(&key, noise(2 * MIB, 60).as_slice())])
+        .unwrap();
+    let (fetched, transit) = &written[0];
+    let map = vault.map().unwrap();
+    let lens: Vec<u64> = (transit.iter())
+        .map(|&n| vault.pack_len(n).unwrap())
+        .collect();
+    let hashes: Vec<_> = (transit.iter())
+        .map(|&n| vault.pack(n).unwrap().hash())
+        .collect();
+    let before = stored_bytes(dir.path());
+
+    for &n in transit {
+        vault.drop_transit(n).unwrap();
+    }
+    assert!(packs(&dir.path().join("transit")).is_empty());
+    assert_eq!(before - stored_bytes(dir.path()), lens.iter().sum::<u64>());
+    assert_eq!(vault.map().unwrap(), map);
+    // What a Store holding them is checked against still answers.
+    assert_eq!(vault.packs(fetched).unwrap(), *transit);
+    for (i, &n) in transit.iter().enumerate() {
+        assert_eq!(vault.pack_len(n).unwrap(), lens[i]);
+        assert_eq!(vault.given_hash(n).unwrap(), Some(hashes[i]));
+        assert!(vault.pack(n).is_err(), "pack {n} is gone");
+    }
+
+    // A transit pack left over when the Vault last closed is gone once it
+    // opens again; its map entries stay.
+    let more = vault
+        .write_transit([(&key, noise(100_000, 62).as_slice())])
+        .unwrap();
+    let map = vault.map().unwrap();
+    drop(vault);
+    let vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert!(packs(&dir.path().join("transit")).is_empty());
+    assert_eq!(vault.map().unwrap(), map);
+    assert_eq!(vault.packs(&more[0].0).unwrap(), more[0].1);
+}
+
+#[test]
+fn a_vault_from_before_the_map_kept_its_order_gives_the_same_map_and_grows_it_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let mut versions = Vec::new();
+    for seed in [70, 72] {
+        versions.push(vault.write(&key, noise(60_000, seed).as_slice()).unwrap());
+        vault.close().unwrap();
+    }
+    versions.push(vault.write(&key, noise(60_000, 74).as_slice()).unwrap());
+    let old = vault.map().unwrap();
+    drop(vault);
+    // As the Vault was before it kept the order packs closed in.
+    let index = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+    index.execute_batch("DROP TABLE mapped").unwrap();
+    drop(index);
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.map().unwrap(), old);
+    let other = vault.new_file_key().unwrap();
+    let written = vault
+        .write_transit([(&other, noise(60_000, 76).as_slice())])
+        .unwrap();
+    vault.close().unwrap();
+    let new = vault.map().unwrap();
+    assert!(new.len() > old.len());
+    assert!(is_prefix(&old, &new));
+    for version in &versions {
+        assert_eq!(read(&vault, version), read_through_map(&vault, version));
+    }
+    assert_eq!(read_through_map(&vault, &written[0].0), noise(60_000, 76));
+}

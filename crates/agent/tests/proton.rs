@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, Jobs, LibraryId, LibraryRule, Placements, SystemClock,
+    Catalog, Db, DeviceKey, Jobs, LibraryId, LibraryRule, Placements, StoreId, StoreKind, Stores,
+    SystemClock,
 };
 use fridrive_protocol::{
     Client, ClientError, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
@@ -1039,26 +1040,112 @@ async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
     }
 }
 
+/// The Stores holding each Version, as the Catalog in `home` records them.
+fn holders(home: &Path) -> Vec<Vec<StoreId>> {
+    let placements = catalog(home).read(Placements).unwrap();
+    placements.into_iter().map(|p| p.stores).collect()
+}
+
+/// Waits until `dir` holds no pack.
+async fn emptied(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !packs(dir).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{} still holds packs",
+            dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_device_reaching_the_offsite_store_puts_a_version_only_another_devices_vault_holds() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;
     held_by_a_alone(&dirs, &a).await;
+    let [a_vault] = holders(&dirs.home)[0][..] else {
+        panic!("only A's Vault holds it")
+    };
 
     // Only B reaches Proton Drive: it downloads the Version from A's Vault
-    // into its own, which keeps it, and puts it there from that.
+    // and passes it through transit packs into Proton, keeping none of it.
     b.client().await.add_proton_store(FOLDER).await.unwrap();
 
-    every_version_has(&dirs.home, 1, 3).await;
-    every_version_has(&a_home, 1, 3).await;
-    let named: Vec<(String, Vec<u8>)> = packs(&dirs.proton())
-        .into_iter()
-        .map(|(name, bytes)| (name.split_once('-').unwrap().1.to_owned(), bytes))
-        .collect();
-    assert_eq!(named, packs(&dirs.home.join("vault/packs")));
+    every_version_has(&dirs.home, 1, 2).await;
+    every_version_has(&a_home, 1, 2).await;
+    let stores = catalog(&dirs.home).read(Stores).unwrap();
+    let proton = (stores.iter())
+        .find(|s| matches!(s.kind, StoreKind::Proton { .. }))
+        .unwrap()
+        .store;
+    assert_eq!(holders(&dirs.home), vec![vec![a_vault, proton]]);
+    assert_eq!(packs(&dirs.proton()).len(), 1, "one transit pack");
+    emptied(&dirs.home.join("vault/transit")).await;
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    let files = b.client().await.files().await.unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(files[0].placeholder, "{files:?}");
     let status = status_until(&mut b.client().await, |s| s.files_short == 0).await;
     assert_eq!(proton_of(&status).copies_to_put, 0, "{status:#?}");
     assert_eq!(catalog(&dirs.home).read(Jobs).unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("empty.pdf"), b"").unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 1).await;
+
+    // It cuts into no chunks, so no transit pack: its Copy is recorded all
+    // the same.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the Job never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(packs(&dirs.home.join("vault/transit")).is_empty());
+}
+
+#[tokio::test]
+async fn several_small_versions_another_device_holds_travel_in_one_transit_pack() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    for i in 0..3 {
+        std::fs::write(
+            dirs.watched.join(format!("small-{i}.pdf")),
+            noise(20_000, 2 * i + 11),
+        )
+        .unwrap();
+    }
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 3, 1).await;
+
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 3, 2).await;
+    assert_eq!(packs(&dirs.proton()).len(), 1, "{:?}", pack_numbers(&dirs));
+    emptied(&dirs.home.join("vault/transit")).await;
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
 }
 
 #[tokio::test]
@@ -1081,9 +1168,9 @@ async fn the_offsite_copy_waits_while_the_device_holding_it_sleeps_and_is_put_on
     assert_eq!(copies(&dirs.home), vec![1]);
     assert!(packs(&dirs.proton()).is_empty());
 
-    // A wakes: the Rule is met.
+    // A wakes: the Rule is met, B's Vault holding none of it.
     let _a = start(&a_home, &dirs.cli).await;
-    every_version_has(&dirs.home, 1, 3).await;
+    every_version_has(&dirs.home, 1, 2).await;
     status_until(&mut b_client, |s| s.files_short == 0).await;
 }
 
@@ -1105,5 +1192,6 @@ async fn a_version_only_another_device_holds_is_not_downloaded_onto_a_disk_short
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(copies(&dirs.home), vec![1]);
     assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    assert!(packs(&dirs.home.join("vault/transit")).is_empty());
     assert!(packs(&dirs.proton()).is_empty());
 }

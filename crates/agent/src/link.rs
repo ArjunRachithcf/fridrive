@@ -489,6 +489,9 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
+    /// What this Device, then each other one, held at the end of the last
+    /// sync round this one served it.
+    served: Mutex<HashMap<DeviceId, (Frontier, Frontier)>>,
     /// The Device this one joined through, while it takes the Catalog.
     joining: Mutex<Option<JoinMark>>,
     /// Told once joining is over, so every other Device is synced with.
@@ -512,6 +515,7 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
+            served: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
         }
@@ -1546,13 +1550,18 @@ impl Serving {
         // It reached this Device, and holds at least what it said, at
         // every round, level or not: that keeps it from counting as
         // unreached while it catches up.
-        self.links.went_through(device, theirs);
-        // Shown synced only once level, as on the asking side: in a round
-        // in which neither end sent the other anything. While either end
-        // keeps holding back some changes the other sends, the asker is
-        // never shown synced here, though it shows itself synced; this
-        // Device's own syncs with it, when it can reach it, show it synced.
-        if added == 0 && !moved {
+        self.links.went_through(device, theirs.clone());
+        // Shown synced only once level, as on the asking side: after a
+        // round in which nothing was sent either way, or nothing new was
+        // taken in and both held the same as at the round served before,
+        // so what was sent is what either end keeps holding back. Changes
+        // held back that fill a whole batch keep later ones from being
+        // sent at all, so the asker can then be shown synced while lacking
+        // them, as on the asking side.
+        let now = (self.catalog.frontier().map_err(|e| e.to_string())?, theirs);
+        let before =
+            (self.shared.served.lock().expect("never poisoned")).insert(device, now.clone());
+        if added == 0 && (!moved || before == Some(now)) {
             self.links.health.synced(device, false);
         }
         // Until the asker has read the answer and closes.

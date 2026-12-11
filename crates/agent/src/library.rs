@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin, Placements,
-    Reason, Removed, Stopped, StoreId, StoreKind, Stores, SystemClock,
+    Reason, Removed, Stopped, StoreId, StoreKind, Stores,
 };
 use fridrive_store::catalog_copies;
 use tokio::sync::watch;
@@ -802,7 +802,7 @@ fn open_catalog(path: PathBuf, library: LibraryId, device: &[u8; 32]) -> Result<
         Db::File(path),
         library,
         DeviceKey::from_bytes(device),
-        Arc::new(SystemClock),
+        Arc::new(crate::wake::Wall),
     )
     .map_err(|e| e.to_string())
 }
