@@ -1263,6 +1263,22 @@ impl Transit {
         &mut self,
         key: &FileKey,
         content: impl Read,
+        number: impl FnMut() -> Result<u32>,
+    ) -> Result<(Version, Vec<u32>)> {
+        let (added, placed) = (self.added.len(), self.placed.clone());
+        let written = self.write_chunks(key, content, number);
+        if written.is_err() {
+            // What this Version left in its packs is never mapped.
+            self.added.truncate(added);
+            self.placed = placed;
+        }
+        written
+    }
+
+    fn write_chunks(
+        &mut self,
+        key: &FileKey,
+        content: impl Read,
         mut number: impl FnMut() -> Result<u32>,
     ) -> Result<(Version, Vec<u32>)> {
         let keys = file_keys(&self.wrap, key)?;

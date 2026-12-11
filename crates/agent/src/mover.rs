@@ -1276,20 +1276,25 @@ impl Worker {
                 }
             }
         }
+        // A Version with no chunks, as an empty File's, needs no pack: its
+        // Copy is recorded all the same.
         let made = transit.made().to_vec();
-        if !made.is_empty() {
-            match lock(&shared.vault).commit_transit(transit) {
-                Ok(()) => {
-                    self.transit_packs.extend(made);
-                    for (lease, packs) in fetched {
-                        self.transit.insert(lease.job.job, packs.clone());
-                        group.push((lease, packs));
-                    }
+        let committed = made.is_empty()
+            || match lock(&shared.vault).commit_transit(transit) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.say(format!(
+                        "cannot write Versions for Store {} into transit packs: {e}",
+                        self.store
+                    ));
+                    false
                 }
-                Err(e) => self.say(format!(
-                    "cannot write Versions for Store {} into transit packs: {e}",
-                    self.store
-                )),
+            };
+        if committed {
+            self.transit_packs.extend(made);
+            for (lease, packs) in fetched {
+                self.transit.insert(lease.job.job, packs.clone());
+                group.push((lease, packs));
             }
         }
         if group.is_empty() {

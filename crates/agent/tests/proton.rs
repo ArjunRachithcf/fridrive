@@ -1076,6 +1076,34 @@ async fn the_device_reaching_the_offsite_store_puts_a_version_only_another_devic
 }
 
 #[tokio::test]
+async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client
+        .set_rule(Rule {
+            min_copies: 2,
+            offsite: true,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("empty.pdf"), b"").unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 1).await;
+
+    // It cuts into no chunks, so no transit pack: its Copy is recorded all
+    // the same.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the Job never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(packs(&dirs.home.join("vault/transit")).is_empty());
+}
+
+#[tokio::test]
 async fn several_small_versions_another_device_holds_travel_in_one_transit_pack() {
     let dirs = dirs();
     let (_a_home, a, b) = two_devices(&dirs, &[]).await;
