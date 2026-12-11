@@ -989,3 +989,37 @@ async fn the_approving_device_shows_a_joiner_synced_only_once_both_are_level() {
     .await;
     assert!(seen_unsynced, "B was level at once");
 }
+
+#[tokio::test]
+async fn a_device_restarted_before_one_that_joined_reached_it_is_found_again() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
+    let (_files, watched) = many_files(3);
+    let often = [("FRIDRIVE_SYNC_MS", "500")];
+    let a = start_with(&a_home, &often).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let b = start_with(&b_home, &often).await;
+    join_through(&mut a_client, &b).await;
+    let before = address(&a_client.invite().await.unwrap().ticket);
+
+    // A restarts before any sync from B reached it: it does not know
+    // where B is, and B knows A only at the address in the ticket.
+    // Without address lookup, as on a network without internet, only B
+    // can bring them together.
+    drop(a_client);
+    drop(a);
+    let _ = std::fs::remove_file(a_home.join("addresses.json"));
+    let a = start_with(&a_home, &often).await;
+    let mut a_client = a.client().await;
+    // Every address A had, IPv4 and IPv6, is still A's.
+    let after = address(&a_client.invite().await.unwrap().ticket);
+    assert!(before.addrs.is_subset(&after.addrs), "{before:?} {after:?}");
+    a_client.add(&watched).await.unwrap();
+    let mut b_client = b.client().await;
+    wait_within(Duration::from_secs(30), "B lists A's Files", async || {
+        file_count(&mut b_client).await == 3
+    })
+    .await;
+}

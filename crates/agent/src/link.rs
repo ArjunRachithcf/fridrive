@@ -50,8 +50,12 @@
 //! that comes back). Every sync tells both ends the other's addresses, and
 //! each Device keeps the last ones it heard in `<home>/addresses.json`, so
 //! a Device restarted on a new port is found again as soon as it syncs.
-//! Without address lookup (`FRIDRIVE_LINKS=direct`) those are the only way
-//! to reach a Device; with it, iroh also finds a Device by its key.
+//! A Device listens on the same port as before a restart when it can (kept
+//! in `<home>/port`), so the others find it where they last heard it even
+//! before it syncs, as it must when it never learned where they are.
+//! Without address lookup (`FRIDRIVE_LINKS=direct`, or a network without
+//! internet) those are the only way to reach a Device; with it, iroh also
+//! finds a Device by its key.
 //!
 //! # Joining
 //!
@@ -92,6 +96,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -104,8 +109,8 @@ use fridrive_catalog::{
 use fridrive_vault::Vault;
 use iroh::Watcher;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, ConnectError, ConnectingError, Connection, EndpointHooks, RecvStream,
-    SendStream, presets::Empty,
+    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection, EndpointHooks,
+    RecvStream, SendStream, presets::Empty,
 };
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use rustls::NamedGroup;
@@ -154,6 +159,9 @@ const SYNC_BATCH: usize = 4 << 20;
 /// Catalog from the Device it joined through: that Device's key, then
 /// since when, in milliseconds since the Unix epoch.
 pub const JOINING: &str = "joining";
+/// The file, in the Agent's home, naming the ports this Device listened on
+/// last, which it listens on again after a restart if it can.
+const PORT: &str = "port";
 
 /// How long at most a Device that joined holds off the other Devices.
 const JOINING_FOR: Duration = Duration::from_secs(60 * 60);
@@ -276,33 +284,96 @@ fn direct() -> bool {
 ///
 /// `FRIDRIVE_LINKS=direct` keeps to direct addresses: no relay and no
 /// address lookup, so nothing is sent to the internet (for tests).
-async fn bind(device_key: &[u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, String> {
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        kx_group::X25519MLKEM768,
-        kx_group::X25519,
-        kx_group::SECP256R1,
-        kx_group::SECP384R1,
-    ];
-    let mut builder = Endpoint::builder(Empty)
-        .crypto_provider(Arc::new(provider))
-        .secret_key(SecretKey::from_bytes(device_key))
-        .alpns(alpns)
-        .hooks(PostQuantumOnly);
-    if direct() {
-        builder = builder.relay_mode(RelayMode::Disabled);
-    } else {
+///
+/// With `port_file`, the endpoint listens on the ports it names, IPv4 then
+/// IPv6, the ones it had before, if they are still free, and names the
+/// ports it got. Other
+/// Devices keep where they last heard this one, so after a restart they
+/// still find it there even with no address lookup to ask, as on a
+/// network without internet, and even if it never learned where they are.
+async fn bind(
+    device_key: &[u8; 32],
+    alpns: Vec<Vec<u8>>,
+    port_file: Option<&Path>,
+) -> Result<Endpoint, String> {
+    let builder = || {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ];
+        let builder = Endpoint::builder(Empty)
+            .crypto_provider(Arc::new(provider))
+            .secret_key(SecretKey::from_bytes(device_key))
+            .alpns(alpns.clone())
+            .hooks(PostQuantumOnly);
+        if direct() {
+            return builder.relay_mode(RelayMode::Disabled);
+        }
         use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-        builder = builder
+        builder
             .relay_mode(RelayMode::Default)
             .address_lookup(PkarrPublisher::n0_dns())
             .address_lookup(PkarrResolver::n0_dns())
-            .address_lookup(DnsAddressLookup::n0_dns());
+            .address_lookup(DnsAddressLookup::n0_dns())
+    };
+    // The IPv4 port, then the IPv6 one if there was one: iroh binds each
+    // to a port of its own.
+    let kept = port_file
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|ports| {
+            let mut ports = ports.split_whitespace().map(|p| p.parse::<u16>().ok());
+            Some((ports.next()??, ports.next().flatten()))
+        });
+    let mut endpoint = None;
+    if let Some((v4, v6)) = kept {
+        // IPv6 stays optional, as in iroh's own default: a host may have
+        // none.
+        let optional = BindOpts::default().set_is_required(false);
+        let same_ports = builder()
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::UNSPECIFIED, v4))
+            .and_then(|b| {
+                b.bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, v6.unwrap_or(0)), optional)
+            });
+        // Taken meanwhile by another program: any free port does.
+        let bound = match same_ports {
+            Ok(same_ports) => same_ports.bind().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match bound {
+            Ok(bound) => endpoint = Some(bound),
+            Err(e) => eprintln!("fridrive-agent: cannot listen on port {v4} again: {e}"),
+        }
     }
-    builder
-        .bind()
-        .await
-        .map_err(|e| format!("cannot open a Link: {e}"))
+    let endpoint = match endpoint {
+        Some(endpoint) => endpoint,
+        None => (builder().bind().await).map_err(|e| format!("cannot open a Link: {e}"))?,
+    };
+    let bound = endpoint.bound_sockets();
+    let port = |v6: bool| (bound.iter()).find(|s| s.is_ipv6() == v6).map(|s| s.port());
+    if let Some((_, Some(was))) = kept
+        && port(true) != Some(was)
+    {
+        eprintln!("fridrive-agent: cannot listen on IPv6 port {was} again");
+    }
+    if let (Some(file), Some(v4)) = (port_file, port(false))
+        && kept != Some((v4, port(true)))
+    {
+        let ports = match port(true) {
+            Some(v6) => format!("{v4} {v6}"),
+            None => v4.to_string(),
+        };
+        if let Err(e) = std::fs::write(file, ports) {
+            eprintln!(
+                "fridrive-agent: cannot keep this Device's ports in {}: {e}",
+                file.display()
+            );
+        }
+    }
+    Ok(endpoint)
 }
 
 async fn connect(endpoint: &Endpoint, to: EndpointAddr, alpn: &[u8]) -> Result<Connection, String> {
@@ -606,7 +677,7 @@ impl Links {
         stop: watch::Receiver<bool>,
     ) -> Result<Links, String> {
         let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
-        let endpoint = bind(device_key, alpns).await?;
+        let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
         let links = Links {
@@ -1685,7 +1756,7 @@ impl Joining {
         replacing: Option<(DeviceId, [u8; 64])>,
     ) -> Result<Joining, String> {
         let (to, invite) = read_ticket(ticket)?;
-        let endpoint = bind(device_key, Vec::new()).await?;
+        let endpoint = bind(device_key, Vec::new(), None).await?;
         let asked = async {
             let conn = connect(&endpoint, to.clone(), JOIN_ALPN).await?;
             let failed = |e: &dyn std::fmt::Display| format!("asking to join failed: {e}");
