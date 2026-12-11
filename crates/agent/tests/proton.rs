@@ -1099,7 +1099,8 @@ async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -1127,7 +1128,8 @@ async fn several_small_versions_another_device_holds_travel_in_one_transit_pack(
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
