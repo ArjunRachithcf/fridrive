@@ -264,6 +264,105 @@ fn a_kind_of_media_short_goes_to_a_store_of_a_new_kind_not_the_next_disk() {
 }
 
 #[test]
+fn a_store_that_gives_no_short_part_is_never_picked() {
+    let (vault, d1, d2, d3, proton) = (
+        vault(ME),
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        disk(ME, "/media/3"),
+        proton(ME),
+    );
+    let with = |rule: Rule, held: &Placement| {
+        let mut s = snapshot(rule.min_copies, &[&vault, &d1, &d2, &d3, &proton], &[]);
+        s.rule = Some(rule);
+        s.placements = vec![held.clone()];
+        s.unreachable = vec![proton.store];
+        plan(&s)
+    };
+    // Only offsite short, Proton away: no other disk is any use.
+    let rule = Rule {
+        min_copies: 2,
+        media: 2,
+        offsite: 1,
+    };
+    assert_eq!(with(rule, &held_by(&[&vault, &d1])), vec![]);
+    // Only kinds of media short, Proton away: a third disk adds no kind.
+    let rule = Rule {
+        min_copies: 3,
+        media: 3,
+        offsite: 0,
+    };
+    assert_eq!(with(rule, &held_by(&[&vault, &d1, &d2])), vec![]);
+}
+
+/// Every subset of `items`.
+fn subsets<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    (0..1u32 << items.len())
+        .map(|bits| {
+            (items.iter().enumerate())
+                .filter(|(i, _)| bits & (1 << i) != 0)
+                .map(|(_, s)| s.clone())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
+    let vault = vault(ME);
+    let others = [
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        proton(ME),
+        proton(ME),
+    ];
+    let mut stores = vec![vault.clone()];
+    stores.extend(others.iter().cloned());
+    let mut rules = Vec::new();
+    for n in 1..=4 {
+        for m in 1..=n.min(3) {
+            for k in 0..=n {
+                rules.push(Rule {
+                    min_copies: n,
+                    media: m,
+                    offsite: k,
+                });
+            }
+        }
+    }
+    for rule in rules {
+        for held in subsets(&others) {
+            let mut held: Vec<&StoreRecord> = held.iter().collect();
+            held.push(&vault);
+            let placement = held_by(&held);
+            for away in subsets(&others) {
+                let snapshot = Snapshot {
+                    device: ME,
+                    rule: Some(rule),
+                    stores: stores.clone(),
+                    placements: vec![placement.clone()],
+                    unreachable: away.iter().map(|s| s.store).collect(),
+                    refused: Vec::new(),
+                    removed: Vec::new(),
+                };
+                let moves = plan(&snapshot);
+                for m in &moves {
+                    assert!(
+                        rule.helps(&placement, &stores, m.to),
+                        "{rule:?} held {held:?}: {m:?}"
+                    );
+                }
+                // A move for each Copy missing, unless no open Store helps.
+                let open = (others.iter())
+                    .filter(|s| !away.contains(s))
+                    .any(|s| rule.helps(&placement, &stores, s.store));
+                assert_eq!(moves.is_empty(), !open, "{rule:?} held {held:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn two_offsite_copies_go_to_the_first_two_offsite_stores() {
     let (vault, a, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
     let short = held_by(&[&vault]);

@@ -856,6 +856,27 @@ impl Rule {
         short.copies.max(short.media).max(short.offsite)
     }
 
+    /// Whether a Copy of `placement`'s Version in `store` would lessen a
+    /// part of this Rule it is short of: any Store while Copies are short,
+    /// an offsite one while offsite Copies are, one of a kind of media not
+    /// held yet while kinds are. A Store already holding it never does.
+    /// The Planner picks only such Stores, and a Copy Job to any other is
+    /// no longer needed.
+    pub fn helps(&self, placement: &Placement, stores: &[StoreRecord], store: StoreId) -> bool {
+        let Some(to) = stores.iter().find(|s| s.store == store) else {
+            return false;
+        };
+        if placement.stores.contains(&store) {
+            return false;
+        }
+        let short = self.short(placement, stores);
+        let new_media = !(stores.iter())
+            .any(|s| placement.stores.contains(&s.store) && s.kind.media() == to.kind.media());
+        short.copies > 0
+            || (short.offsite > 0 && to.kind.offsite())
+            || (short.media > 0 && new_media)
+    }
+
     /// Whether `placement`'s Version lacks an offsite Copy this Rule asks
     /// for.
     pub fn lacks_offsite(&self, placement: &Placement, stores: &[StoreRecord]) -> bool {

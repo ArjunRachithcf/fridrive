@@ -102,7 +102,11 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             }
             continue;
         }
-        let wanted = rule.missing(placement, &snapshot.stores) as usize;
+        // ADR 0022's order: offsite Stores while offsite Copies are short,
+        // then Stores of a kind not held yet while kinds are short, then
+        // any Store only while Copies are short. Each pick lessens a short
+        // part, as `Rule::helps` says, which is how the mover tells a Job
+        // still needed: a Store that would lessen none is never picked.
         let short = rule.short(placement, &snapshot.stores);
         let mut picks: Vec<StoreId> = (open.iter())
             .filter(|s| s.kind.offsite())
@@ -122,7 +126,7 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
         kinds.sort();
         kinds.dedup();
         for s in &open {
-            if kinds.len() >= rule.media as usize || picks.len() >= wanted {
+            if kinds.len() >= rule.media as usize {
                 break;
             }
             if !picks.contains(&s.store) && !kinds.contains(&s.kind.media()) {
@@ -131,7 +135,7 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             }
         }
         for s in &open {
-            if picks.len() >= wanted {
+            if picks.len() >= short.copies as usize {
                 break;
             }
             if !picks.contains(&s.store) {
