@@ -222,12 +222,18 @@ pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option
     })
 }
 
-/// Downloads `version` into this Device's Vault, as `get` does, without
-/// recording the Copy there or writing it out: for the Mover, which puts
-/// it into an offsite Store only another Device's Vault could fill.
-/// Devices the Link finds unreached, as one asleep, are not asked: their
-/// syncs keep trying meanwhile, and once one goes through, so can this.
-pub(crate) async fn fetch_into_vault(here: &Here, version: VersionId) -> Result<(), String> {
+/// Downloads `version` into `download`, as `get` does, without writing it
+/// into the Vault: for the Mover, which writes it into transit packs and
+/// puts them into a Store only another Device's Vault could fill (ADR
+/// 0021), once `room_for` allows it. Returns what the Vault stores the
+/// Version as, which the transit packs must make. Devices the Link finds
+/// unreached, as one asleep, are not asked: their syncs keep trying
+/// meanwhile, and once one goes through, so can this.
+pub(crate) async fn fetch_for_transit(
+    here: &Here,
+    version: VersionId,
+    download: &Path,
+) -> Result<fridrive_vault::Version, String> {
     let fail = |e: &dyn std::fmt::Display| e.to_string();
     let recorded = (here
         .catalog
@@ -258,17 +264,20 @@ pub(crate) async fn fetch_into_vault(here: &Here, version: VersionId) -> Result<
     if !worth {
         return Err("no Device holding it can be reached now".into());
     }
-    room_for(here, recorded.size)?;
-    let download = here.downloads.join(hex(&random::<8>()?));
-    let downloaded =
-        download_into_vault(here, &placement, placement.file, &stored, &download).await;
-    let _ = std::fs::remove_file(&download);
-    downloaded.map(|_| ()).map_err(|e| match e {
-        GetError::NotFound(e)
-        | GetError::Invalid(e)
-        | GetError::Unreachable(e)
-        | GetError::Failed(e) => e,
-    })
+    match download_from(here, &placement, placement.file, &stored, download).await {
+        Ok(_) => Ok(stored),
+        Err(
+            GetError::NotFound(e)
+            | GetError::Invalid(e)
+            | GetError::Unreachable(e)
+            | GetError::Failed(e),
+        ) => Err(e),
+    }
+}
+
+/// A new name for a download in `<home>/downloads/`.
+pub(crate) fn download_path(here: &Here) -> Result<PathBuf, String> {
+    Ok(here.downloads.join(hex(&random::<8>()?)))
 }
 
 /// The least share of the disk holding the Vault, in percent, that a
@@ -277,11 +286,11 @@ pub(crate) async fn fetch_into_vault(here: &Here, version: VersionId) -> Result<
 const KEEP_FREE_PERCENT: u64 = 10;
 
 /// Refuses a download of `size` bytes for the Mover that would leave the
-/// disk holding the Vault with less than `KEEP_FREE_PERCENT` free: what it
-/// downloads is kept in the Vault, which never fills its disk for another
-/// Device's Versions. The download and the Vault each take `size` while
-/// it is written.
-fn room_for(here: &Here, size: u64) -> Result<(), String> {
+/// disk holding the Vault with less than `KEEP_FREE_PERCENT` free, so it
+/// never fills its disk for another Device's Versions. The download and its
+/// transit pack each take `size` while it passes through; `waiting` bytes
+/// are kept aside already for other Versions being fetched.
+pub(crate) fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), String> {
     let keep = std::env::var("FRIDRIVE_KEEP_FREE_PERCENT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -294,7 +303,9 @@ fn room_for(here: &Here, size: u64) -> Result<(), String> {
         disk.f_blocks.saturating_mul(block),
         disk.f_bavail.saturating_mul(block),
     );
-    let needed = size.saturating_mul(2).saturating_add(total / 100 * keep);
+    let needed = (size.saturating_mul(2))
+        .saturating_add(waiting)
+        .saturating_add(total / 100 * keep);
     if free < needed {
         return Err(format!(
             "the Vault's disk would keep less than {keep}% free; it is not filled with \
@@ -316,28 +327,7 @@ async fn download_into_vault(
     download: &Path,
 ) -> Result<Source, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    let mut why = Vec::new();
-    let mut source = None;
-    for near in [true, false] {
-        let read = read_from_stores(here, placement, stored, download, near, &mut why).await?;
-        if let Some(folder) = read {
-            source = Some(Source::Store(folder));
-            break;
-        }
-        if near && let Some(device) = fetch(here, placement, file, download, &mut why).await? {
-            source = Some(Source::Device(device));
-            break;
-        }
-    }
-    let Some(source) = source else {
-        return Err(GetError::Unreachable(match why.is_empty() {
-            true => "no Device's Vault or Store this Device reaches holds this Version".into(),
-            false => format!(
-                "no Store or Device holding this Version could give it: {}",
-                why.join("; ")
-            ),
-        }));
-    };
+    let source = download_from(here, placement, file, stored, download).await?;
     let (vault, download, key) = (
         here.vault.clone(),
         download.to_owned(),
@@ -362,6 +352,35 @@ async fn download_into_vault(
         )));
     }
     Ok(source)
+}
+
+/// Downloads `placement`'s Version, which the Vault stores as `stored`,
+/// into `download` from the first Store or approved Device that holds it
+/// and can be reached. Returns where it came from.
+async fn download_from(
+    here: &Here,
+    placement: &Placement,
+    file: FileId,
+    stored: &fridrive_vault::Version,
+    download: &Path,
+) -> Result<Source, GetError> {
+    let mut why = Vec::new();
+    for near in [true, false] {
+        let read = read_from_stores(here, placement, stored, download, near, &mut why).await?;
+        if let Some(folder) = read {
+            return Ok(Source::Store(folder));
+        }
+        if near && let Some(device) = fetch(here, placement, file, download, &mut why).await? {
+            return Ok(Source::Device(device));
+        }
+    }
+    Err(GetError::Unreachable(match why.is_empty() {
+        true => "no Device's Vault or Store this Device reaches holds this Version".into(),
+        false => format!(
+            "no Store or Device holding this Version could give it: {}",
+            why.join("; ")
+        ),
+    }))
 }
 
 /// Reads `placement`'s Version, which the Vault stores as `stored`, into
