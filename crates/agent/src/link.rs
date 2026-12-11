@@ -998,14 +998,14 @@ impl Links {
 
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
-    /// taking in the ones it sends. Returns how many were new here, how
-    /// many sent were new there, and what the other said it holds.
+    /// taking in the ones it sends. Returns how many were new here,
+    /// whether any were sent, and what the other said it holds.
     async fn exchange(
         &self,
         conn: &Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<(usize, usize, Frontier), String> {
+    ) -> Result<(usize, bool, Frontier), String> {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
@@ -1028,7 +1028,7 @@ impl Links {
                 .map_err(|e| failed(&e))?,
             false => OpBatch::default(),
         };
-        let sent_new = theirs.lacks(&lacking);
+        let sent_any = !lacking.0.is_empty();
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
@@ -1048,7 +1048,7 @@ impl Links {
                 None => told.remove(&device),
             };
         }
-        Ok((report.added, sent_new, theirs))
+        Ok((report.added, sent_any, theirs))
     }
 
     /// Writes the contents of `version`, a Version of `file`, as `device`'s
@@ -1466,11 +1466,17 @@ impl Serving {
         drop(syncing);
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
+        // It reached this Device, and holds at least what it said, at
+        // every round, level or not: that keeps it from counting as
+        // unreached while it catches up.
+        self.links.went_through(device, theirs);
         // Shown synced only once level, as on the asking side: in a round
-        // in which neither end sent the other anything new.
-        if added == 0 && sent == 0 {
+        // in which neither end sent the other anything. A Device that keeps
+        // holding back some changes this one sends is never shown synced
+        // here, though it shows itself synced; this Device's own syncs with
+        // it, when it can reach it, show it synced.
+        if added == 0 && !sent {
             self.links.health.synced(device, false);
-            self.links.went_through(device, theirs);
         }
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
