@@ -949,3 +949,43 @@ async fn a_device_joined_through_one_gone_stops_holding_off_the_others_in_the_en
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_approving_device_shows_a_joiner_synced_only_once_both_are_level() {
+    const FILES: usize = 500;
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
+    let (_files, watched) = many_files(FILES);
+    let a = first_device_with(&a_home, &SMALL, &watched).await;
+    let mut a_client = a.client().await;
+    wait_within(
+        Duration::from_secs(120),
+        "A records every File",
+        async || file_count(&mut a_client).await == FILES,
+    )
+    .await;
+
+    // B joins through A and takes the Catalog over many rounds, each of
+    // which A serves. Whenever A shows B synced, B already lists every File.
+    let b = start_with(&b_home, &SMALL).await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let b_id = a_client.approve(&code, None).await.unwrap().device;
+    b_client.join_finish().await.unwrap();
+    let mut seen_unsynced = false;
+    wait_within(Duration::from_secs(120), "A shows B synced", async || {
+        let synced = other_of(&a_client.status().await.unwrap(), &b_id)
+            .last_sync_ms
+            .is_some();
+        let listed = file_count(&mut b_client).await;
+        seen_unsynced |= !synced && listed < FILES;
+        assert!(
+            !synced || listed == FILES,
+            "A shows B synced at {listed} Files"
+        );
+        synced
+    })
+    .await;
+    assert!(seen_unsynced, "B was level at once");
+}
