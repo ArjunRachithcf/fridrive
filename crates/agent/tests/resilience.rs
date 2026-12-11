@@ -449,6 +449,49 @@ async fn waking_from_sleep_syncs_at_once() {
     .await;
 }
 
+/// A's clock is set two hours ahead, so B holds back every change A makes
+/// from then on, and A can no longer reach B: only B's syncs reach A. Each
+/// shows the other synced all the same, once a round finds both holding
+/// what they held at the one before.
+#[tokio::test]
+async fn a_device_holding_back_changes_is_still_shown_synced_by_both() {
+    let (a, b) = (dirs(), dirs());
+    let clock = a.home.with_file_name("clock");
+    let cut = a.home.with_file_name("cut");
+    let a_env = [
+        ("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap()),
+        ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap()),
+    ];
+    let (a_agent, b_agent) = two_devices(&a.home, &b.home, 300, &a_env).await;
+    wait_until("A has synced with B", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+
+    std::fs::write(&cut, b"").unwrap();
+    std::fs::write(&clock, (2 * 3_600_000).to_string()).unwrap();
+    let saved = a.watched.join("letter.txt");
+    std::fs::write(&saved, b"dated two hours ahead").unwrap();
+    a_agent.client().await.add(&a.watched).await.unwrap();
+    assert_eq!(files_on(&a_agent).await, [saved]);
+    let added_at = now_ms();
+
+    // B, asking, is sent A's change at every round and holds it back.
+    let shown_since =
+        async |agent: &RunningAgent, at: u64| other(&agent.status().await).last_sync_ms >= Some(at);
+    wait_until("B shows A synced", async || {
+        shown_since(&b_agent, added_at).await
+    })
+    .await;
+    // A, answering, sends it at every round of B's too.
+    let later = now_ms();
+    wait_until("A shows B synced", async || {
+        shown_since(&a_agent, later).await
+    })
+    .await;
+    assert!(files_on(&b_agent).await.is_empty(), "B took in A's change");
+}
+
 /// Moves the disk in `d` away, its mountpoint left as an empty folder, as
 /// unplugging it does; returns where it went.
 fn unplug(d: &Dirs) -> PathBuf {
