@@ -558,12 +558,10 @@ struct Waiting {
     id: u64,
     code: String,
     device: DeviceId,
-    /// The Device it replaces, whose key signed that it does.
-    replaces: Option<DeviceId>,
-    /// The Device whose key signed that it replaces it, though it is not
+    /// The Device it replaces, whose key signed that it does; perhaps not
     /// in the Library here, as one that never learned whether it was
-    /// approved: naming it approves the request, which removes none.
-    claimed: Option<DeviceId>,
+    /// approved, and whose approval this Device may not hold yet.
+    replaces: Option<DeviceId>,
     /// The secret of the invite it came with.
     invite: [u8; 16],
     /// Takes where to say whether the new Device got the Library.
@@ -1227,18 +1225,19 @@ impl Links {
                 [] => return Err(Refusal::NotFound),
                 [i] => {
                     let named = replacing.map(|r| r.trim().to_lowercase());
-                    let claimed = waiting[i].claimed.map(|d| d.to_string());
                     match (waiting[i].replaces, named) {
                         (None, None) => {}
-                        (None, Some(named))
-                            if !named.is_empty()
-                                && claimed.is_some_and(|c| c.starts_with(&named)) => {}
                         (Some(old), Some(named))
                             if !named.is_empty() && old.to_string().starts_with(&named) => {}
                         (Some(old), _) => {
+                            let unlisted = match self.current(old) {
+                                true => "",
+                                false => " (not listed here)",
+                            };
                             return Err(Refusal::Failed(format!(
-                                "this Device joins in place of Device {old}, which approving \
-                                 it removes; to let it, run `fri approve {code} --replacing {}`",
+                                "this Device joins in place of Device {old}{unlisted}, \
+                                 which approving it removes; to let it, run \
+                                 `fri approve {code} --replacing {}`",
                                 &old.to_string()[..8]
                             )));
                         }
@@ -1373,11 +1372,10 @@ impl Serving {
             );
             return Ok(());
         }
-        let (replaces, claimed) = match replacing {
-            None => (None, None),
+        let replaces = match replacing {
+            None => None,
             Some(claim) => match self.replaced(device, &claim) {
-                Ok((old, true)) => (Some(old), None),
-                Ok((old, false)) => (None, Some(old)),
+                Ok(old) => Some(old),
                 Err(why) => {
                     conn.close(NO_INVITE.into(), why.as_bytes());
                     return Ok(());
@@ -1401,7 +1399,6 @@ impl Serving {
                 code,
                 device,
                 replaces,
-                claimed,
                 invite,
                 approve,
             });
@@ -1433,27 +1430,25 @@ impl Serving {
 
     /// The Device a request to join from `device` replaces, from `claim`:
     /// that Device's key, then its signature that `device` replaces it in
-    /// this Library; with whether it is a Device of this Library, current
-    /// or already removed. One that is not may have joined without this
-    /// Device ever recording its approval. It is never this Device.
-    fn replaced(&self, device: DeviceId, claim: &[u8; 96]) -> Result<(DeviceId, bool), String> {
+    /// this Library. It may be none this Device knows: one that joined
+    /// whose approval this Device does not hold, or that was never
+    /// recorded. It is never this Device, nor `device` itself.
+    fn replaced(&self, device: DeviceId, claim: &[u8; 96]) -> Result<DeviceId, String> {
         let old = DeviceId(claim[..32].try_into().expect("32 bytes"));
         let sig = ed25519_dalek::Signature::from_bytes(claim[32..].try_into().expect("64 bytes"));
         let library = crate::library::library_id(&self.library_key);
         let signed = ed25519_dalek::VerifyingKey::from_bytes(&old.0)
             .and_then(|key| key.verify_strict(&crate::library::replacement(library, device), &sig));
-        let read = |e: fridrive_catalog::Error| e.to_string();
-        let known = self.catalog.read(Devices).map_err(read)?.contains(&old)
-            || self.catalog.read(Removed).map_err(read)?.contains(&old);
-        if signed.is_err() || old == self.links.device() {
+        if signed.is_err() || old == self.links.device() || old == device {
             return Err("this Device asks to replace one it cannot show it may".into());
         }
-        Ok((old, known))
+        Ok(old)
     }
 
     /// Sends `device` the Library root key and, once it says it holds it,
-    /// approves it, removing the Device it `replaces` if that is still in
-    /// the Library. It takes the Catalog's changes by syncing afterwards.
+    /// approves it, removing the Device it `replaces` unless it was
+    /// removed already. One this Device does not know is removed too, so
+    /// an approval of it that arrives later lets it in nowhere. It takes the Catalog's changes by syncing afterwards.
     async fn hand_over(
         &self,
         device: DeviceId,
@@ -1478,8 +1473,8 @@ impl Serving {
             Err(_) => return Err(lost(&"it did not take the Library in time")),
         }
         let mut facts = vec![Fact::DeviceApproved { device }];
-        let current = self.catalog.read(Devices).map_err(|e| e.to_string())?;
-        if let Some(old) = replaces.filter(|old| current.contains(old)) {
+        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
+        if let Some(old) = replaces.filter(|old| !removed.contains(old)) {
             facts.extend(crate::library::removal(&self.catalog, old)?);
         }
         self.catalog
