@@ -411,6 +411,9 @@ async fn an_agent_the_system_gives_no_watcher_starts_and_watches_once_it_gets_on
                     .any(|p| p.contains("cannot watch folders"))
         })
         .await;
+    // Answered by the Source's thread once its first look is done, so
+    // only the look once watched can find what is saved next.
+    agent.client().await.add(&folder).await.unwrap();
     std::fs::write(folder.join("todo.txt"), "saved unwatched").unwrap();
 
     // One comes free: every folder is looked at, then watched.

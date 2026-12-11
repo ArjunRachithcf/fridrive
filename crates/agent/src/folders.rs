@@ -723,7 +723,8 @@ impl Source {
         // otherwise report themselves; finishing a write is.
         let config =
             Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
-        let key = (self.home.clone(), Problem::Watch);
+        // Under no path: removing or missing a folder never clears it.
+        let key = (PathBuf::new(), Problem::Watch);
         match new_watcher(handler, config) {
             Ok(watcher) => {
                 self.watcher = Some(watcher);
