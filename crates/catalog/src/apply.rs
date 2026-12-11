@@ -41,10 +41,10 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                     "a Device cannot remove itself; remove it from another Device".into(),
                 ));
             }
-            let current = exists(db, "SELECT 1 FROM devices WHERE id = ?1", &device.0)?
-                && !exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)?;
-            if !current {
-                return Err(Error(format!("Device {device} is not in the Library")));
+            // One not approved here yet may be removed: its approval may
+            // still be on its way.
+            if exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)? {
+                return Err(Error(format!("Device {device} was removed already")));
             }
         }
         Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {

@@ -217,8 +217,10 @@ pub enum Fact {
     /// none it made after does, on any Device, whatever its clock says, and
     /// none of those approves or removes anyone, except those another
     /// Device had taken in before it learned of the removal, which `merge`
-    /// keeps by removing it again. Removing this Device
-    /// itself, or one not in the Library, is an error.
+    /// keeps by removing it again. A Device not approved here yet may be
+    /// removed, so an approval of it that arrives later lets it in
+    /// nowhere. Removing this Device itself, or one removed already, is an
+    /// error.
     DeviceRemoved { device: DeviceId },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same

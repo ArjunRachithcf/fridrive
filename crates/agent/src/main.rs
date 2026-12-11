@@ -528,9 +528,9 @@ impl Agent {
     /// the code once that Device holds the request. A request already out
     /// is dropped. A Library that stopped joins again as a new Device, in
     /// place of the old one (ADR 0010). So does one that joined but never
-    /// learned whether it was approved: a Device asked that recorded the
-    /// approval removes it, and one that did not lets the new Device in
-    /// alone.
+    /// learned whether it was approved: the Device asked removes it, even
+    /// one that holds no approval of it yet, so none that arrives later
+    /// lets it in.
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;

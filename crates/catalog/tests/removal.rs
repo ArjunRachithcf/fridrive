@@ -322,16 +322,13 @@ async fn two_devices_removing_each_other_unaware_are_both_removed() {
 }
 
 #[tokio::test]
-async fn removing_itself_a_stranger_or_twice_and_approving_a_removed_device_are_refused() {
+async fn removing_itself_or_twice_and_approving_a_removed_device_are_refused() {
     let devices = library(2).await;
     let (a, b) = (&devices[0], &devices[1]);
-    let stranger = device(9);
-    for device in [a, &stranger] {
-        let removed = Fact::DeviceRemoved {
-            device: device.key.device(),
-        };
-        assert!(a.catalog.record(Origin::User, vec![removed]).await.is_err());
-    }
+    let itself = Fact::DeviceRemoved {
+        device: a.key.device(),
+    };
+    assert!(a.catalog.record(Origin::User, vec![itself]).await.is_err());
     remove(a, b).await;
     let again = Fact::DeviceRemoved {
         device: b.key.device(),
@@ -537,4 +534,24 @@ async fn a_device_approved_and_removed_before_it_synced_leaves_the_others_going(
     rule(c, 2).await;
     send(c, a).await;
     assert_eq!(rule_of(a), Some(2));
+}
+
+#[tokio::test]
+async fn a_device_removed_before_its_approval_arrived_stays_out() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    // A approves D; C, not yet holding that, removes D, as when D's key
+    // signed that a new Device replaces it.
+    let d = device(4);
+    let approve = Fact::DeviceApproved {
+        device: d.key.device(),
+    };
+    a.catalog.record(Origin::User, vec![approve]).await.unwrap();
+    remove(c, &d).await;
+    assert_eq!(c.catalog.read(Removed).unwrap(), vec![d.key.device()]);
+    gossip(&[a, b, c]).await;
+    for x in [a, b, c] {
+        assert!(!x.catalog.read(Devices).unwrap().contains(&d.key.device()));
+        assert_eq!(x.catalog.stopped().unwrap(), None);
+    }
 }
