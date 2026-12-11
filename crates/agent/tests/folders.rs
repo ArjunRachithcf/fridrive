@@ -20,8 +20,14 @@ impl Drop for RunningAgent {
 }
 
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+/// `start`, with more of the Agent's environment.
+async fn start_with(home: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .spawn()
@@ -382,6 +388,40 @@ async fn a_new_file_at_a_moved_files_old_path_does_not_take_its_place() {
     std::fs::write(folder.join("a.txt"), "someone new").unwrap();
     // The original moved without a new Version; a.txt is a new File.
     agent.wait_for(2, 2).await;
+}
+
+#[tokio::test]
+async fn an_agent_the_system_gives_no_watcher_starts_and_watches_once_it_gets_one() {
+    let (root, home, folder) = dirs();
+    std::fs::write(folder.join("notes.txt"), "first").unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    drop(agent);
+
+    // Other programs hold every inotify instance this user may have: the
+    // Agent starts all the same and says why nothing is watched.
+    let no_watcher = root.path().join("no-watcher");
+    std::fs::write(&no_watcher, b"").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_NO_WATCHER_FILE", &no_watcher)]).await;
+    agent
+        .wait_until(|s| {
+            s.health == Health::Incomplete
+                && s.problems
+                    .iter()
+                    .any(|p| p.contains("cannot watch folders"))
+        })
+        .await;
+    // Answered by the Source's thread once its first look is done, so
+    // only the look once watched can find what is saved next.
+    agent.client().await.add(&folder).await.unwrap();
+    std::fs::write(folder.join("todo.txt"), "saved unwatched").unwrap();
+
+    // One comes free: every folder is looked at, then watched.
+    std::fs::remove_file(&no_watcher).unwrap();
+    agent.wait_for(2, 2).await;
+    agent.wait_until(|s| s.health == Health::Ok).await;
+    std::fs::write(folder.join("notes.txt"), "second").unwrap();
+    agent.wait_for(2, 3).await;
 }
 
 #[tokio::test]

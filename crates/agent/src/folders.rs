@@ -39,7 +39,10 @@
 //! the last `QUIET` is still being written; it is read once it stops, so a
 //! long download is stored once, not again every few seconds. Watching
 //! resumes when the Agent restarts; the first scan reads nothing that is
-//! unchanged.
+//! unchanged. When the system gives no watcher, as when every inotify
+//! instance the user may have is taken (128 by default), the Agent runs on
+//! without one, says so in `fri status` and asks again every `RETRY`; once
+//! it has one, it looks at every folder.
 //!
 //! # The Trash and restoring
 //!
@@ -150,7 +153,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// a file that could not be recorded, or a file that never stops changing.
 /// Waits start at `RETRY` (`LONGEST_WAIT` for changing files) and double.
 const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
-/// How often an added folder that is missing is looked for.
+/// How often an added folder that is missing is looked for, and a watcher
+/// the system gave none of asked for again.
 const RETRY: Duration = Duration::from_secs(2);
 
 /// inotify watches one folder at a time, so on Linux each folder is watched
@@ -236,27 +240,6 @@ impl Folders {
         let index_path = Arc::new(home.join("folders.sqlite"));
         let index = open_index(&index_path)?;
         let (tx, rx) = mpsc::channel();
-        let events = tx.clone();
-        let handler = move |event: notify::Result<Event>| {
-            let msg = match event {
-                Ok(event) if event.need_rescan() => Msg::Rescan,
-                Ok(event) => Msg::Changed {
-                    renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
-                    paths: event.paths,
-                },
-                Err(e) => {
-                    eprintln!("fridrive-agent: watching failed: {e}");
-                    Msg::Rescan
-                }
-            };
-            let _ = events.send(msg);
-        };
-        // Opening a file is not a change, and the Agent's own reads would
-        // otherwise report themselves; finishing a write is.
-        let config =
-            Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
-        let watcher = RecommendedWatcher::new(handler, config)
-            .map_err(|e| format!("cannot watch folders: {e}"))?;
         let problems = Arc::new(Mutex::new(BTreeMap::new()));
         let added = Arc::new(Mutex::new(Vec::new()));
         let source = Source {
@@ -266,7 +249,8 @@ impl Folders {
             vault_store,
             added: added.clone(),
             index,
-            watcher,
+            events: tx.clone(),
+            watcher: None,
             folders: Vec::new(),
             folder_volumes: HashMap::new(),
             watched: BTreeSet::new(),
@@ -283,6 +267,7 @@ impl Folders {
         // Before the thread starts, so `added` lists every saved folder by
         // the time the Agent answers its first call.
         let mut source = source;
+        source.start_watching();
         for (folder, volume) in source.saved_folders()? {
             if let Some(volume) = volume {
                 source.folder_volumes.insert(folder.clone(), volume);
@@ -367,6 +352,22 @@ impl Folders {
         }
         problems
     }
+}
+
+/// A new watcher. Tests cannot take every inotify instance without
+/// breaking other programs, so while the file `FRIDRIVE_TEST_NO_WATCHER_FILE`
+/// names exists, there is none (debug builds only).
+fn new_watcher(
+    handler: impl notify::EventHandler,
+    config: Config,
+) -> notify::Result<RecommendedWatcher> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FRIDRIVE_TEST_NO_WATCHER_FILE").is_some_and(|f| Path::new(&f).exists()) {
+        return Err(notify::Error::generic(
+            "no watcher for a test, as when every inotify instance is taken",
+        ));
+    }
+    RecommendedWatcher::new(handler, config)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -663,7 +664,11 @@ struct Source {
     /// The Store that is this Device's Vault.
     vault_store: StoreId,
     index: Connection,
-    watcher: RecommendedWatcher,
+    /// Where the watcher sends what it sees.
+    events: Sender<Msg>,
+    /// None while the system gives no watcher, as when every inotify
+    /// instance this user may have is taken; asked for again every `RETRY`.
+    watcher: Option<RecommendedWatcher>,
     folders: Vec<PathBuf>,
     /// `folders`, shared with `Folders::added`.
     added: Added,
@@ -692,6 +697,50 @@ struct Source {
 }
 
 impl Source {
+    /// Asks the system for a watcher, unless there is one. Without one the
+    /// Agent still runs, shows why in `fri status` and asks again every
+    /// `RETRY`; whether it now has one.
+    fn start_watching(&mut self) -> bool {
+        if self.watcher.is_some() {
+            return true;
+        }
+        let events = self.events.clone();
+        let handler = move |event: notify::Result<Event>| {
+            let msg = match event {
+                Ok(event) if event.need_rescan() => Msg::Rescan,
+                Ok(event) => Msg::Changed {
+                    renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    paths: event.paths,
+                },
+                Err(e) => {
+                    eprintln!("fridrive-agent: watching failed: {e}");
+                    Msg::Rescan
+                }
+            };
+            let _ = events.send(msg);
+        };
+        // Opening a file is not a change, and the Agent's own reads would
+        // otherwise report themselves; finishing a write is.
+        let config =
+            Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+        // Under no path: removing or missing a folder never clears it.
+        let key = (PathBuf::new(), Problem::Watch);
+        match new_watcher(handler, config) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+                lock(&self.problems).remove(&key);
+                true
+            }
+            Err(e) => {
+                let why = format!("cannot watch folders, trying again: {e}");
+                if lock(&self.problems).insert(key, why.clone()).is_none() {
+                    eprintln!("fridrive-agent: {why}");
+                }
+                false
+            }
+        }
+    }
+
     fn run(mut self, rx: Receiver<Msg>) {
         self.look_at_folders(self.folders.clone());
 
@@ -747,6 +796,10 @@ impl Source {
                 }
                 Ok(Msg::Stop) => return,
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
+                    // Watched at last: anything may have changed unwatched.
+                    if self.watcher.is_none() && self.start_watching() {
+                        self.look_at_folders(self.folders.clone());
+                    }
                     if !self.missing.is_empty() {
                         self.look_at_folders(self.missing.iter().cloned().collect());
                     }
@@ -955,7 +1008,7 @@ impl Source {
             .values()
             .map(|(at, _)| at.saturating_duration_since(Instant::now()))
             .min();
-        let missing = (!self.missing.is_empty()).then_some(RETRY);
+        let missing = (!self.missing.is_empty() || self.watcher.is_none()).then_some(RETRY);
         due.into_iter().chain(missing).min()
     }
 
@@ -1095,7 +1148,11 @@ impl Source {
     }
 
     fn watch(&mut self, dir: &Path, mode: RecursiveMode) {
-        match self.watcher.watch(dir, mode) {
+        // Without a watcher, every folder is looked at once there is one.
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        match watcher.watch(dir, mode) {
             Ok(()) => {
                 self.watched.insert(dir.to_owned());
                 lock(&self.problems).remove(&(dir.to_owned(), Problem::Watch));
@@ -1118,7 +1175,9 @@ impl Source {
             .cloned()
             .collect();
         for dir in below {
-            let _ = self.watcher.unwatch(&dir);
+            if let Some(watcher) = &mut self.watcher {
+                let _ = watcher.unwatch(&dir);
+            }
             self.watched.remove(&dir);
         }
         lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
