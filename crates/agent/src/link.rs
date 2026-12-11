@@ -159,7 +159,7 @@ const SYNC_BATCH: usize = 4 << 20;
 /// Catalog from the Device it joined through: that Device's key, then
 /// since when, in milliseconds since the Unix epoch.
 pub const JOINING: &str = "joining";
-/// The file, in the Agent's home, naming the port this Device listened on
+/// The file, in the Agent's home, naming the ports this Device listened on
 /// last, which it listens on again after a restart if it can.
 const PORT: &str = "port";
 
@@ -285,8 +285,9 @@ fn direct() -> bool {
 /// `FRIDRIVE_LINKS=direct` keeps to direct addresses: no relay and no
 /// address lookup, so nothing is sent to the internet (for tests).
 ///
-/// With `port_file`, the endpoint listens on the port it names, the one it
-/// had before, if that is still free, and names the port it got. Other
+/// With `port_file`, the endpoint listens on the ports it names, IPv4 then
+/// IPv6, the ones it had before, if they are still free, and names the
+/// ports it got. Other
 /// Devices keep where they last heard this one, so after a restart they
 /// still find it there even with no address lookup to ask, as on a
 /// network without internet, and even if it never learned where they are.
@@ -318,38 +319,59 @@ async fn bind(
             .address_lookup(PkarrResolver::n0_dns())
             .address_lookup(DnsAddressLookup::n0_dns())
     };
+    // The IPv4 port, then the IPv6 one if there was one: iroh binds each
+    // to a port of its own.
     let kept = port_file
         .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|port| port.trim().parse::<u16>().ok());
+        .and_then(|ports| {
+            let mut ports = ports.split_whitespace().map(|p| p.parse::<u16>().ok());
+            Some((ports.next()??, ports.next().flatten()))
+        });
     let mut endpoint = None;
-    if let Some(port) = kept {
-        let same_port = builder()
+    if let Some((v4, v6)) = kept {
+        // IPv6 stays optional, as in iroh's own default: a host may have
+        // none.
+        let optional = BindOpts::default().set_is_required(false);
+        let same_ports = builder()
             .clear_ip_transports()
-            .bind_addr((Ipv4Addr::UNSPECIFIED, port))
+            .bind_addr((Ipv4Addr::UNSPECIFIED, v4))
             .and_then(|b| {
-                let optional = BindOpts::default().set_is_required(false);
-                b.bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, port), optional)
+                b.bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, v6.unwrap_or(0)), optional)
             });
         // Taken meanwhile by another program: any free port does.
-        if let Ok(same_port) = same_port {
-            endpoint = same_port.bind().await.ok();
+        let bound = match same_ports {
+            Ok(same_ports) => same_ports.bind().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match bound {
+            Ok(bound) => endpoint = Some(bound),
+            Err(e) => eprintln!("fridrive-agent: cannot listen on port {v4} again: {e}"),
         }
     }
     let endpoint = match endpoint {
         Some(endpoint) => endpoint,
         None => (builder().bind().await).map_err(|e| format!("cannot open a Link: {e}"))?,
     };
-    let port = (endpoint.bound_sockets().iter())
-        .find(|s| s.is_ipv4())
-        .map(|s| s.port());
-    if let (Some(file), Some(port)) = (port_file, port)
-        && kept != Some(port)
-        && let Err(e) = std::fs::write(file, port.to_string())
+    let bound = endpoint.bound_sockets();
+    let port = |v6: bool| (bound.iter()).find(|s| s.is_ipv6() == v6).map(|s| s.port());
+    if let Some((_, Some(was))) = kept
+        && port(true) != Some(was)
     {
-        eprintln!(
-            "fridrive-agent: cannot keep this Device's port in {}: {e}",
-            file.display()
-        );
+        eprintln!("fridrive-agent: cannot listen on IPv6 port {was} again");
+    }
+    if let (Some(file), Some(v4)) = (port_file, port(false))
+        && kept != Some((v4, port(true)))
+    {
+        let ports = match port(true) {
+            Some(v6) => format!("{v4} {v6}"),
+            None => v4.to_string(),
+        };
+        if let Err(e) = std::fs::write(file, ports) {
+            eprintln!(
+                "fridrive-agent: cannot keep this Device's ports in {}: {e}",
+                file.display()
+            );
+        }
     }
     Ok(endpoint)
 }

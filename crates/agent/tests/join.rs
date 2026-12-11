@@ -1002,6 +1002,7 @@ async fn a_device_restarted_before_one_that_joined_reached_it_is_found_again() {
     a_client.confirm_phrase().await.unwrap();
     let b = start_with(&b_home, &often).await;
     join_through(&mut a_client, &b).await;
+    let before = address(&a_client.invite().await.unwrap().ticket);
 
     // A restarts before any sync from B reached it: it does not know
     // where B is, and B knows A only at the address in the ticket.
@@ -1012,6 +1013,9 @@ async fn a_device_restarted_before_one_that_joined_reached_it_is_found_again() {
     let _ = std::fs::remove_file(a_home.join("addresses.json"));
     let a = start_with(&a_home, &often).await;
     let mut a_client = a.client().await;
+    // Every address A had, IPv4 and IPv6, is still A's.
+    let after = address(&a_client.invite().await.unwrap().ticket);
+    assert!(before.addrs.is_subset(&after.addrs), "{before:?} {after:?}");
     a_client.add(&watched).await.unwrap();
     let mut b_client = b.client().await;
     wait_within(Duration::from_secs(30), "B lists A's Files", async || {

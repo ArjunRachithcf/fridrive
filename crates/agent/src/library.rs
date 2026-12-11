@@ -14,7 +14,8 @@
 //! <home>/founding           present while a Library is being made
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
-//! <home>/port               the port this Device listened on last (see `link`)
+//! <home>/port               the ports this Device listened on last, IPv4
+//!                           then IPv6 (see `link`)
 //! <home>/joining            present while a Device that joined takes the
 //!                           Catalog from the Device it joined through
 //!                           (see `link`)
