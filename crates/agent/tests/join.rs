@@ -657,10 +657,10 @@ async fn a_device_whose_approval_was_never_recorded_can_join_again() {
     assert_eq!(a_client.status().await.unwrap().devices, 1);
     drop(b);
 
-    // Joining again puts that Library aside; A never knew the old Device,
-    // so it removes none.
+    // Joining again puts that Library aside; A removes the old Device,
+    // which it never knew, so no approval of it arriving later lets it in.
     let (_b, replaced) = join_again(&mut a_client, None, b_home.path(), &old).await;
-    assert_eq!(replaced, None);
+    assert_eq!(replaced, Some(old));
 }
 
 #[tokio::test]
@@ -1022,4 +1022,130 @@ async fn a_device_restarted_before_one_that_joined_reached_it_is_found_again() {
         file_count(&mut b_client).await == 3
     })
     .await;
+}
+
+/// The keys of the Devices `client`'s Library lists, sorted.
+async fn devices_of(client: &mut Client) -> Vec<String> {
+    let mut devices: Vec<String> = (client.devices().await.unwrap().devices.into_iter())
+        .map(|d| d.device)
+        .collect();
+    devices.sort();
+    devices
+}
+
+#[tokio::test]
+async fn a_device_rejoining_through_one_that_never_heard_of_its_approval_leaves_no_ghost() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, c_home] = ["a", "b", "c"].map(|name| root.path().join(name));
+    let (_files, watched) = many_files(3);
+    // A and C sync only when their Catalogs change, and reach no other
+    // Device while their `no-links` file exists.
+    let (a_cut, c_cut) = (a_home.join("no-links"), c_home.join("no-links"));
+    let env = |cut: &Path| {
+        [
+            ("FRIDRIVE_SYNC_MS", "3600000".to_owned()),
+            (
+                "FRIDRIVE_TEST_NO_LINKS_FILE",
+                cut.to_str().unwrap().to_owned(),
+            ),
+        ]
+    };
+    let (a_env, c_env) = (env(&a_cut), env(&c_cut));
+    let a_env = a_env.each_ref().map(|(k, v)| (*k, v.as_str()));
+    let c_env = c_env.each_ref().map(|(k, v)| (*k, v.as_str()));
+    let a = first_device_with(&a_home, &a_env, &watched).await;
+    let mut a_client = a.client().await;
+    let c = start_with(&c_home, &c_env).await;
+    join_through(&mut a_client, &c).await;
+    let mut c_client = c.client().await;
+    wait_until("C lists every File", async || {
+        file_count(&mut c_client).await == 3
+    })
+    .await;
+    let (a_id, c_id) = (device_of(&a_home), device_of(&c_home));
+    wait_until("A and C list each other", async || {
+        devices_of(&mut a_client).await.len() == 2 && devices_of(&mut c_client).await.len() == 2
+    })
+    .await;
+
+    // A records B's approval; neither B nor C hears it.
+    std::fs::write(&a_cut, b"").unwrap();
+    std::fs::write(&c_cut, b"").unwrap();
+    let slow = [("FRIDRIVE_SYNC_MS", "3600000")];
+    let (b, old) = never_told(&mut a_client, &b_home, "lose_in", &slow).await;
+    assert!(devices_of(&mut a_client).await.contains(&old));
+    assert!(!devices_of(&mut c_client).await.contains(&old));
+
+    // B joins again through C, in place of the old Device C never knew.
+    std::fs::remove_file(b_home.join("no-links")).unwrap();
+    let mut b_client = b.client().await;
+    let ticket = c_client.invite().await.unwrap().ticket;
+    let asked = b_client.join(&ticket).await.unwrap();
+    assert_eq!(asked.replaces.as_deref(), Some(old.as_str()));
+    // C removes it, so the user must name it, though C never listed it.
+    let (_, why) = rpc_code(c_client.approve(&asked.code, None).await.unwrap_err());
+    assert!(
+        why.contains("not listed here") && why.contains("--replacing"),
+        "{why}"
+    );
+    let approved = c_client
+        .approve(&asked.code, Some(&old[..8]))
+        .await
+        .unwrap();
+    assert_eq!(approved.replaced.as_deref(), Some(old.as_str()));
+    b_client.join_finish().await.unwrap();
+    let new = device_of(&b_home);
+
+    // Once A and C sync, A's approval of the old Device leaves it no
+    // Device either lists.
+    std::fs::remove_file(&a_cut).unwrap();
+    std::fs::remove_file(&c_cut).unwrap();
+    let (_more, more) = many_files(1);
+    c_client.add(&more).await.unwrap();
+    let mut want = vec![a_id, c_id, new];
+    want.sort();
+    wait_until("A and C list the same three Devices", async || {
+        devices_of(&mut a_client).await == want && devices_of(&mut c_client).await == want
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_device_claiming_to_replace_itself_is_refused() {
+    let a_home = tempfile::tempdir().unwrap();
+    let a = first_device(a_home.path()).await;
+    let to = address(&a.client().await.invite().await.unwrap().ticket);
+    let (_, invite) = read_ticket(&a.client().await.invite().await.unwrap().ticket);
+
+    // A joining Device signs, with its own key, that it replaces itself.
+    let secret = [9; 32];
+    let me = iroh::SecretKey::from_bytes(&secret);
+    let library_key = std::fs::read(a_home.path().join("keys/library.key")).unwrap();
+    let library = blake3::derive_key("fridrive 2026 library id", &library_key);
+    let own = me.public();
+    let signed = [
+        b"fridrive replace".as_slice(),
+        &library[..16],
+        own.as_bytes(),
+    ]
+    .concat();
+    let sig = ed25519_dalek::Signer::sign(&ed25519_dalek::SigningKey::from_bytes(&secret), &signed);
+    let hello = [b"rejn".as_slice(), &invite, own.as_bytes(), &sig.to_bytes()].concat();
+
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = post_quantum();
+    let joiner = Endpoint::builder(Empty)
+        .secret_key(me)
+        .crypto_provider(Arc::new(provider))
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(&joiner, to, b"fridrive/join/2", &hello),
+    )
+    .await
+    .expect("the request is refused at once, never held for approval");
+    assert_eq!(answer, Err(4));
 }
