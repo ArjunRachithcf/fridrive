@@ -10,8 +10,9 @@
 //! another, so the Links are told the network may have changed.
 //!
 //! Tests cannot put the Device to sleep or set its clock, so the wall
-//! clock read here is moved on by the milliseconds written in the file
-//! `FRIDRIVE_TEST_CLOCK_FILE` names, when it is set.
+//! clock read here, and by the Catalog (`Wall`), is moved on by the
+//! milliseconds written in the file `FRIDRIVE_TEST_CLOCK_FILE` names,
+//! when it is set.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,6 +51,16 @@ fn wall() -> SystemTime {
         .and_then(|ms| ms.trim().parse().ok())
         .map_or(Duration::ZERO, Duration::from_millis);
     SystemTime::now() + skew
+}
+
+/// The wall clock the Catalog dates its changes by.
+pub struct Wall;
+
+impl fridrive_catalog::Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        let since = wall().duration_since(SystemTime::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_millis() as u64)
+    }
 }
 
 /// Whether the wall clock, read at `before` and then at `now` while the
