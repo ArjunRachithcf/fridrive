@@ -45,12 +45,19 @@ pub fn start() -> watch::Sender<()> {
 }
 
 /// The wall clock, moved on as `FRIDRIVE_TEST_CLOCK_FILE` says.
+/// Only in debug builds, which tests use: a release build has no switch
+/// that moves its clock.
 fn wall() -> SystemTime {
-    let skew = std::env::var_os("FRIDRIVE_TEST_CLOCK_FILE")
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|ms| ms.trim().parse().ok())
-        .map_or(Duration::ZERO, Duration::from_millis);
-    SystemTime::now() + skew
+    #[cfg(debug_assertions)]
+    {
+        let skew = std::env::var_os("FRIDRIVE_TEST_CLOCK_FILE")
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|ms| ms.trim().parse().ok())
+            .map_or(Duration::ZERO, Duration::from_millis);
+        SystemTime::now() + skew
+    }
+    #[cfg(not(debug_assertions))]
+    SystemTime::now()
 }
 
 /// The wall clock the Catalog dates its changes by.

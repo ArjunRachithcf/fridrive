@@ -1559,7 +1559,10 @@ impl Serving {
         // Shown synced only once level, as on the asking side: after a
         // round in which nothing was sent either way, or nothing new was
         // taken in and both held the same as at the round served before,
-        // so what was sent is what either end keeps holding back.
+        // so what was sent is what either end keeps holding back. Changes
+        // held back that fill a whole batch keep later ones from being
+        // sent at all, so the asker can then be shown synced while lacking
+        // them, as on the asking side.
         let now = (self.catalog.frontier().map_err(|e| e.to_string())?, theirs);
         let before =
             (self.shared.served.lock().expect("never poisoned")).insert(device, now.clone());
