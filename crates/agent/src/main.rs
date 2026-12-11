@@ -11,8 +11,9 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
     JoinCode, Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore,
-    Review, RpcError, Rule, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
-    StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line, socket_path,
+    Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status,
+    StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line,
+    socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -202,6 +203,7 @@ impl Agent {
                 .collect(),
             rule: rule.map(|r| Rule {
                 min_copies: r.min_copies,
+                media: r.media,
                 offsite: r.offsite,
             }),
             files_short,
@@ -492,13 +494,16 @@ impl Agent {
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
         let Rule {
             min_copies,
+            media,
             offsite,
         } = parse(params)?;
-        if min_copies == 0 {
-            return Err(rpc_error(
-                RpcError::INVALID_PARAMS,
-                "a Rule needs at least 1 Copy",
-            ));
+        let rule = fridrive_catalog::Rule {
+            min_copies,
+            media,
+            offsite,
+        };
+        if let Err(e) = rule.check() {
+            return Err(rpc_error(RpcError::INVALID_PARAMS, e));
         }
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
@@ -508,12 +513,15 @@ impl Agent {
                 Origin::User,
                 vec![Fact::RuleSet {
                     min_copies,
+                    media,
                     offsite,
                 }],
             )
             .await
             .map_err(internal)?;
-        Ok(Value::Null)
+        Ok(to_value(RuleSet {
+            older_fridrive_holds_back: !rule.older_fridrive_reads(),
+        }))
     }
 
     async fn invite(&self) -> Result<Value, RpcError> {

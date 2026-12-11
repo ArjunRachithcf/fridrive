@@ -136,6 +136,11 @@ fn a_file_saved_on_one_device_is_a_placeholder_on_the_other_until_got() {
 /// Joins the Device with home `b` to a new Library made on `a`.
 fn join(a: &Path, b: &Path) {
     assert!(fri(a, &["init"]).status.success());
+    join_through(a, b);
+}
+
+/// Joins the Device with home `b` to the Library of `a`, through `a`.
+fn join_through(a: &Path, b: &Path) {
     let invite = fri(a, &["invite"]);
     assert!(invite.status.success());
     let ticket = after(&text(invite.stdout), "fri join ");
@@ -161,6 +166,46 @@ fn join(a: &Path, b: &Path) {
     assert!(joined.success());
     let rest: Vec<String> = lines.map(Result::unwrap).collect();
     assert!(rest.concat().contains("Joined the Library"), "{rest:?}");
+}
+
+/// Waits until `fri rules` on `home` shows `rule`.
+fn shows_rule(home: &Path, rule: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let shown = text(fri(home, &["rules"]).stdout);
+        if shown == format!("{rule}\n") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never shown on {home:?}: {shown}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_rule_of_kinds_of_media_and_offsite_counts_reaches_a_third_device_through_the_second() {
+    let (a, b, c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (a_agent, _b_agent) = (start(a.path()), start(b.path()));
+    join(a.path(), b.path());
+    let set = fri(
+        a.path(),
+        &["rules", "--copies", "3", "--media", "2", "--offsite", "2"],
+    );
+    assert!(set.status.success(), "{}", text(set.stderr));
+    let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
+    shows_rule(b.path(), rule);
+
+    // With A gone, C can only sync with B.
+    drop(a_agent);
+    let _c_agent = start(c.path());
+    join_through(b.path(), c.path());
+    shows_rule(c.path(), rule);
 }
 
 #[test]

@@ -182,6 +182,32 @@ impl StoreKind {
     pub fn offsite(&self) -> bool {
         matches!(self, StoreKind::Proton { .. })
     }
+
+    /// Its kind of media, by its Store kind (ADR 0022).
+    pub fn media(&self) -> Media {
+        match self {
+            StoreKind::Vault { .. } => Media::DeviceDisk,
+            StoreKind::LocalDisk { .. } => Media::ExternalDisk,
+            StoreKind::Proton { .. } => Media::Cloud,
+        }
+    }
+}
+
+/// A kind of media a Store keeps its Copies on: one sort of failure, such
+/// as every disk of one sort, takes every Copy on one kind (ADR 0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Media {
+    /// A Device's own disk, where its Vault is.
+    DeviceDisk,
+    /// A disk apart from the Device, such as an external drive.
+    ExternalDisk,
+    /// A cloud provider's storage.
+    Cloud,
+}
+
+impl Media {
+    /// How many kinds of media FriDrive knows: the most a Rule asks for.
+    pub const KINDS: u32 = 3;
 }
 
 /// Milliseconds since the Unix epoch. Tests pass a manual clock.
@@ -294,10 +320,15 @@ pub enum Fact {
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
     /// The Library's Rule: every Version should have at least `min_copies`
-    /// Copies, at least one of them offsite when `offsite` is set. One Rule
-    /// covers every File until Categories arrive; setting it again
-    /// replaces it. Zero is an error.
-    RuleSet { min_copies: u32, offsite: bool },
+    /// Copies, on at least `media` kinds of media, `offsite` of them
+    /// offsite (ADR 0022). One Rule covers every File until Categories
+    /// arrive; setting it again replaces it. A Rule `Rule::check` refuses
+    /// is an error.
+    RuleSet {
+        min_copies: u32,
+        media: u32,
+        offsite: u32,
+    },
     /// A Store holds a Copy of a Version: every pack with its chunks is
     /// there, encrypted. Recording it again changes nothing; an unknown
     /// Version or Store is an error.
@@ -734,34 +765,101 @@ const PROTON: &str = "proton";
 /// The Library's Rule, if one is set.
 pub struct LibraryRule;
 
-/// What every File in the Library should have.
+/// What every File in the Library should have: at least `min_copies`
+/// Copies, on at least `media` kinds of media, `offsite` of them offsite
+/// (ADR 0022).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
     pub min_copies: u32,
-    /// Whether one of the Copies must be offsite (`StoreKind::offsite`).
-    pub offsite: bool,
+    /// How many kinds of media (`StoreKind::media`) the Copies are on.
+    pub media: u32,
+    /// How many of the Copies are in offsite Stores (`StoreKind::offsite`).
+    pub offsite: u32,
+}
+
+/// How far a Version is from a Rule, part by part; 0 where it is met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Short {
+    pub copies: u32,
+    pub media: u32,
+    pub offsite: u32,
 }
 
 impl Rule {
-    /// How many more Copies `placement`'s Version needs to meet this Rule,
-    /// `stores` being every Store: as many as it lacks of `min_copies`, and
-    /// at least one while it lacks an offsite Copy the Rule asks for. Only
-    /// Copies in a Store count (ADR 0001); a File's original in a Source
-    /// never does.
-    pub fn missing(&self, placement: &Placement, stores: &[StoreRecord]) -> u32 {
-        let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
-        let short = self.min_copies.saturating_sub(held);
-        short.max(u32::from(self.lacks_offsite(placement, stores)))
+    /// Refuses a Rule that can never mean anything, saying why: fewer than
+    /// 1 Copy, kinds of media below 1, above `min_copies` or above the
+    /// kinds FriDrive knows, or more offsite Copies than `min_copies`.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let n = self.min_copies;
+        let why = if n == 0 {
+            "a Rule needs at least 1 Copy".to_owned()
+        } else if self.media == 0 {
+            "a Rule needs at least 1 kind of media".to_owned()
+        } else if self.media > Media::KINDS {
+            format!(
+                "a Rule can ask for at most {} kinds of media, the kinds FriDrive knows, not {}",
+                Media::KINDS,
+                self.media
+            )
+        } else if self.media > n {
+            format!(
+                "{} kinds of media need at least {} Copies, one on each, not {n}",
+                self.media, self.media
+            )
+        } else if self.offsite > n {
+            format!(
+                "{} offsite Copies need at least {} Copies, not {n}",
+                self.offsite, self.offsite
+            )
+        } else {
+            return Ok(());
+        };
+        Err(why)
     }
 
-    /// Whether `placement`'s Version lacks the offsite Copy this Rule asks
+    /// Whether a Device running a FriDrive from before kinds of media and
+    /// offsite counts can read this Rule: only with `media` 1 and `offsite`
+    /// 0 or 1. Such a Device holds back the op of any other Rule, and every
+    /// later op of the Device that made it, until it is updated.
+    pub fn older_fridrive_reads(&self) -> bool {
+        self.media == 1 && self.offsite <= 1
+    }
+
+    /// How far `placement`'s Version is from this Rule, `stores` being every
+    /// Store: Copies held, the distinct kinds of media of the Stores
+    /// holding them, and how many of those Stores are offsite, each Store
+    /// once. Only Copies in a Store count (ADR 0001); a File's original in
+    /// a Source never does.
+    pub fn short(&self, placement: &Placement, stores: &[StoreRecord]) -> Short {
+        let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
+        let holding: Vec<&StoreRecord> = (stores.iter())
+            .filter(|s| placement.stores.contains(&s.store))
+            .collect();
+        let mut media: Vec<Media> = holding.iter().map(|s| s.kind.media()).collect();
+        media.sort();
+        media.dedup();
+        let offsite = holding.iter().filter(|s| s.kind.offsite()).count();
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Short {
+            copies: self.min_copies.saturating_sub(held),
+            media: self.media.saturating_sub(count(media.len())),
+            offsite: self.offsite.saturating_sub(count(offsite)),
+        }
+    }
+
+    /// How many more Copies `placement`'s Version needs to meet this Rule,
+    /// `stores` being every Store: at least as many as it lacks of
+    /// `min_copies`, of offsite Copies and of kinds of media, since each new
+    /// kind or offsite Copy needs a Copy of its own.
+    pub fn missing(&self, placement: &Placement, stores: &[StoreRecord]) -> u32 {
+        let short = self.short(placement, stores);
+        short.copies.max(short.media).max(short.offsite)
+    }
+
+    /// Whether `placement`'s Version lacks an offsite Copy this Rule asks
     /// for.
     pub fn lacks_offsite(&self, placement: &Placement, stores: &[StoreRecord]) -> bool {
-        self.offsite
-            && !placement
-                .stores
-                .iter()
-                .any(|held| stores.iter().any(|s| s.store == *held && s.kind.offsite()))
+        self.short(placement, stores).offsite > 0
     }
 }
 
@@ -771,10 +869,11 @@ impl sealed::Run for LibraryRule {
     type Output = Option<Rule>;
     fn run(&self, db: &Connection) -> Result<Option<Rule>> {
         Ok(db
-            .query_row("SELECT min_copies, offsite FROM rule", [], |r| {
+            .query_row("SELECT min_copies, media, offsite FROM rule", [], |r| {
                 Ok(Rule {
                     min_copies: r.get(0)?,
-                    offsite: r.get(1)?,
+                    media: r.get(1)?,
+                    offsite: r.get(2)?,
                 })
             })
             .optional()?)
@@ -1122,7 +1221,8 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS rule (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  min_copies INTEGER NOT NULL,
-                 offsite INTEGER NOT NULL DEFAULT 0
+                 offsite INTEGER NOT NULL DEFAULT 0, -- how many Copies offsite
+                 media INTEGER NOT NULL DEFAULT 1    -- on how many kinds of media
              );
              -- Every Job wanted; only Copy Jobs so far.
              CREATE TABLE IF NOT EXISTS jobs (
@@ -1253,6 +1353,18 @@ impl Catalog {
         if !has_offsite {
             conn.execute(
                 "ALTER TABLE rule ADD COLUMN offsite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // A Catalog made before a Rule could ask for kinds of media.
+        let has_media: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('rule') WHERE name = 'media'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_media {
+            conn.execute(
+                "ALTER TABLE rule ADD COLUMN media INTEGER NOT NULL DEFAULT 1",
                 [],
             )?;
         }

@@ -43,7 +43,8 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         device: ME,
         rule: Some(Rule {
             min_copies,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         }),
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
@@ -187,7 +188,7 @@ fn proton(device: DeviceId) -> StoreRecord {
 }
 
 fn offsite(mut snapshot: Snapshot) -> Snapshot {
-    snapshot.rule.as_mut().unwrap().offsite = true;
+    snapshot.rule.as_mut().unwrap().offsite = 1;
     snapshot
 }
 
@@ -233,6 +234,15 @@ fn three_copies_one_offsite_fills_the_rest_in_order() {
         std::slice::from_ref(&short),
     )));
     assert_eq!(moves, vec![to(&short, &proton), to(&short, &a)]);
+}
+
+#[test]
+fn two_offsite_copies_go_to_the_first_two_offsite_stores() {
+    let (vault, a, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
+    let short = held_by(&[&vault]);
+    let mut two_offsite = snapshot(3, &[&vault, &a, &p1, &p2], std::slice::from_ref(&short));
+    two_offsite.rule.as_mut().unwrap().offsite = 2;
+    assert_eq!(plan(&two_offsite), vec![to(&short, &p1), to(&short, &p2)]);
 }
 
 #[test]

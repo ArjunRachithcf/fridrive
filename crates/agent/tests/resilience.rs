@@ -147,7 +147,8 @@ async fn a_disk_unplugged_gets_what_it_missed_once_it_is_back() {
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -342,7 +343,8 @@ async fn waking_from_sleep_tries_a_store_again_at_once() {
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -500,7 +502,8 @@ async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 1,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -588,7 +591,8 @@ async fn a_catalog_copy_refused_by_a_disk_that_is_there_does_not_show_it_failing
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 1,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -644,7 +648,8 @@ async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes(
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -760,7 +765,8 @@ async fn a_disk_back_after_a_failed_put_is_filled_soon_whatever_it_waited_for() 
     client
         .set_rule(fridrive_protocol::Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();

@@ -65,11 +65,13 @@ commands:
                  (`proton-drive`). When it is signed out, its sign-in opens
                  in your browser; FriDrive never sees your password
   rules          show the Rule every File follows
-  rules --copies <n> [--offsite]
-                 keep at least n Copies of every Version, one of them
-                 offsite (such as in Proton Drive) with --offsite; only
-                 Copies held encrypted in a Store count, never the original
-                 in a watched folder
+  rules --copies <n> [--media <m>] [--offsite [<k>]]
+                 keep at least n Copies of every Version, on m kinds of
+                 media (a Device's disk, an external disk, the cloud; 1 if
+                 not given), k of them offsite, in a different place or
+                 provider such as Proton Drive (1 for --offsite alone);
+                 only Copies held encrypted in a Store count, never the
+                 original in a watched folder. The flags go in any order
   files          list every File in the Library, whichever Device saved
                  it; a Placeholder's contents are not on this Device yet
   get <file> [<to>]
@@ -151,12 +153,7 @@ fn main() {
             runtime.block_on(add_store(&args[3], true))
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
-        Some("rules") if args.len() == 3 && args[1] == "--copies" => {
-            runtime.block_on(set_rule(&args[2], false))
-        }
-        Some("rules") if args.len() == 4 && args[1] == "--copies" && args[3] == "--offsite" => {
-            runtime.block_on(set_rule(&args[2], true))
-        }
+        Some("rules") => runtime.block_on(set_rule(&args[1..])),
         Some("files") if args.len() == 1 => runtime.block_on(files()),
         Some("get") if args.len() == 2 || args.len() == 3 => {
             runtime.block_on(get(&args[1], args.get(2).map(String::as_str)))
@@ -504,19 +501,56 @@ async fn rules() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn set_rule(copies: &str, offsite: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let min_copies: u32 =
-        copies.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
-            format!("--copies takes a whole number of at least 1, not {copies:?}")
-        })?;
+/// `fri rules --copies <n> [--media <m>] [--offsite [<k>]]`, the flags in
+/// any order. The Agent refuses a Rule that cannot mean anything.
+async fn set_rule(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let rule = parse_rule(args)?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let rule = Rule {
-        min_copies,
-        offsite,
-    };
-    agent.set_rule(rule).await?;
+    let set = agent.set_rule(rule).await?;
     println!("{}", render_rule(Some(rule)));
+    if set.older_fridrive_holds_back {
+        println!(
+            "Devices running an older FriDrive cannot read this Rule: they hold back \
+             this Device's changes until they are updated."
+        );
+    }
     Ok(())
+}
+
+fn parse_rule(args: &[String]) -> Result<Rule, String> {
+    const USAGE: &str = "fri rules takes --copies <n> [--media <m>] [--offsite [<k>]]";
+    let count = |flag: &str, value: Option<&String>, least: u32| -> Result<u32, String> {
+        let value = value.ok_or_else(|| format!("{flag} needs a number"))?;
+        value.parse().ok().filter(|n| *n >= least).ok_or_else(|| {
+            format!("{flag} takes a whole number of at least {least}, not {value:?}")
+        })
+    };
+    let (mut copies, mut media, mut offsite) = (None, None, None);
+    let mut rest = args.iter().peekable();
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--copies" => &mut copies,
+            "--media" => &mut media,
+            "--offsite" => &mut offsite,
+            _ => return Err(USAGE.into()),
+        };
+        if slot.is_some() {
+            return Err(format!("{flag} is given twice"));
+        }
+        *slot = Some(match flag.as_str() {
+            "--copies" => count(flag, rest.next(), 1)?,
+            "--media" => count(flag, rest.next(), 1)?,
+            _ => match rest.next_if(|v| !v.starts_with("--")) {
+                Some(k) => count(flag, Some(k), 0)?,
+                None => 1,
+            },
+        });
+    }
+    Ok(Rule {
+        min_copies: copies.ok_or(USAGE)?,
+        media: media.unwrap_or(1),
+        offsite: offsite.unwrap_or(0),
+    })
 }
 
 fn render_rule(rule: Option<Rule>) -> String {
@@ -524,18 +558,24 @@ fn render_rule(rule: Option<Rule>) -> String {
         None => "No Rule set (`fri rules --copies <n>` sets one)".into(),
         Some(Rule {
             min_copies,
+            media,
             offsite,
         }) => {
+            // Each part at its smallest is left out.
             let copies = match min_copies {
                 1 => "1 Copy".to_owned(),
                 n => format!("{n} Copies"),
             };
-            let offsite = match (offsite, min_copies) {
-                (false, _) => "",
-                (true, 1) => ", offsite",
-                (true, _) => ", 1 of them offsite",
+            let media = match media {
+                0 | 1 => String::new(),
+                m => format!(", on {m} kinds of media"),
             };
-            format!("Every Version keeps at least {copies}{offsite}")
+            let offsite = match (offsite, min_copies) {
+                (0, _) => String::new(),
+                (1, 1) => ", offsite".to_owned(),
+                (k, _) => format!(", {k} of them offsite"),
+            };
+            format!("Every Version keeps at least {copies}{media}{offsite}")
         }
     }
 }
@@ -801,8 +841,13 @@ fn render(status: &Status) -> String {
     for file in &status.short {
         let shown = if file.copies < rule.min_copies {
             format!("{} of {} Copies", file.copies, rule.min_copies)
-        } else {
+        } else if rule.media == 1 && rule.offsite == 1 {
             format!("{} Copies, none offsite", file.copies)
+        } else {
+            format!(
+                "{} Copies, too few offsite or on too few kinds of media",
+                file.copies
+            )
         };
         out.push_str(&format!("  {}: {shown}\n", file.path.display()));
     }

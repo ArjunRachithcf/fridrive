@@ -911,14 +911,24 @@ fn encode(body: &Body) -> Vec<u8> {
         }
         Fact::RuleSet {
             min_copies,
+            media,
             offsite,
         } => {
             w.push(9);
             w.extend_from_slice(&min_copies.to_le_bytes());
-            // Left out when not set, so a Rule logged before it was asked
-            // for reads the same.
-            if *offsite {
-                w.push(1);
+            // A Rule a FriDrive from before kinds of media can read is
+            // written as it wrote it (ADR 0022): nothing more for no
+            // offsite Copy, as before offsite was asked for, and 1 for
+            // one. Any other is the form 2, which such a FriDrive cannot
+            // read and holds back.
+            match (media, offsite) {
+                (1, 0) => {}
+                (1, 1) => w.push(1),
+                _ => {
+                    w.push(2);
+                    w.extend_from_slice(&media.to_le_bytes());
+                    w.extend_from_slice(&offsite.to_le_bytes());
+                }
             }
         }
         Fact::JobWanted {
@@ -1033,13 +1043,26 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             store: StoreId(r.array()?),
             vault: r.array()?,
         },
-        9 => Fact::RuleSet {
-            min_copies: u32::from_le_bytes(r.array()?),
-            offsite: match r.0.is_empty() {
-                true => false,
-                false => r.array::<1>()?[0] == 1,
-            },
-        },
+        9 => {
+            let min_copies = u32::from_le_bytes(r.array()?);
+            let (media, offsite) = match r.0.is_empty() {
+                true => (1, 0),
+                false => match r.array::<1>()?[0] {
+                    0 => (1, 0),
+                    1 => (1, 1),
+                    2 => (
+                        u32::from_le_bytes(r.array()?),
+                        u32::from_le_bytes(r.array()?),
+                    ),
+                    other => return Err(Error(format!("unknown Rule form {other} in an op"))),
+                },
+            };
+            Fact::RuleSet {
+                min_copies,
+                media,
+                offsite,
+            }
+        }
         17 => {
             let job = JobId(r.array()?);
             let kind = match r.array::<1>()?[0] {

@@ -161,7 +161,8 @@ impl Shared {
         answer(a_client.add_proton_store(FOLDER)).await.unwrap();
         let rule = Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         };
         answer(a_client.set_rule(rule)).await.unwrap();
         let b_agent = self.start_with(&self.b.home, env).await;

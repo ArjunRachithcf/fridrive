@@ -81,7 +81,8 @@ async fn rule(device: &Device, min_copies: u32) {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -220,7 +221,8 @@ async fn a_device_removed_stops_writing() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await;
@@ -261,7 +263,8 @@ async fn a_device_shown_a_change_of_its_own_it_lacks_stops_writing() {
                 Origin::User,
                 vec![Fact::RuleSet {
                     min_copies: 4,
-                    offsite: false
+                    media: 1,
+                    offsite: 0
                 }]
             )
             .await

@@ -5,9 +5,9 @@
 //! This cut meets the Library's Rule from this Device: a Version short of
 //! Copies gets one in each Store this Device reaches that lacks it, in the
 //! order the Stores were added, skipping those it cannot reach now and
-//! those that refused that Version, until the Rule is met; when the Rule
-//! asks for an offsite Copy and none is held, the first offsite Store this
-//! Device reaches is picked first. The Copy comes from
+//! those that refused that Version, until the Rule is met; while the Rule
+//! asks for more offsite Copies than are held, the first offsite Stores
+//! this Device reaches are picked first. The Copy comes from
 //! this Device's Vault, the only place its packs can be made; a Version the
 //! Vault does not hold waits for a Device that does, but for its offsite
 //! Copy: when no Device whose Vault holds it reaches an offsite Store of its
@@ -55,11 +55,11 @@ pub struct Move {
 
 /// The moves that bring every Version up to the Rule, as far as this
 /// Device's Stores allow, in the order the Versions were recorded. A
-/// Version that lacks the offsite Copy the Rule asks for gets it in the
-/// first offsite Store first, then as many more as it is short of in the
-/// other Stores, in order. A Version only other Devices' Vaults hold gets
-/// only its offsite Copy, marked `fetch`, and only when none of them
-/// reaches an offsite Store.
+/// Version that lacks offsite Copies the Rule asks for gets them in the
+/// first offsite Stores first, then as many more as it is short of
+/// (`Rule::missing`) in the other Stores, in order. A Version only other
+/// Devices' Vaults hold gets only its offsite Copy, marked `fetch`, and
+/// only when none of them reaches an offsite Store.
 pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
@@ -102,15 +102,13 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             }
             continue;
         }
-        let held = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
-        let mut wanted = rule.min_copies.saturating_sub(held) as usize;
-        let mut picks: Vec<StoreId> = Vec::new();
-        if rule.lacks_offsite(placement, &snapshot.stores)
-            && let Some(offsite) = open.iter().find(|s| s.kind.offsite())
-        {
-            picks.push(offsite.store);
-            wanted = wanted.max(1);
-        }
+        let wanted = rule.missing(placement, &snapshot.stores) as usize;
+        let short = rule.short(placement, &snapshot.stores);
+        let mut picks: Vec<StoreId> = (open.iter())
+            .filter(|s| s.kind.offsite())
+            .take(short.offsite as usize)
+            .map(|s| s.store)
+            .collect();
         for s in &open {
             if picks.len() >= wanted {
                 break;

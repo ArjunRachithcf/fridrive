@@ -18,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::log::{self, Body};
 use crate::{
     Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId,
-    PROTON, Result, StoreId, StoreKind, VAULT, VersionId, holder, holders, joined, place, shown,
-    to_i64,
+    PROTON, Result, Rule, StoreId, StoreKind, VAULT, VersionId, holder, holders, joined, place,
+    shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -229,11 +229,17 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("no Vault Store {store}")));
             }
         }
-        Fact::RuleSet { min_copies, .. } => {
-            if *min_copies == 0 {
-                return Err(Error("a Rule needs at least 1 Copy".into()));
-            }
+        Fact::RuleSet {
+            min_copies,
+            media,
+            offsite,
+        } => Rule {
+            min_copies: *min_copies,
+            media: *media,
+            offsite: *offsite,
         }
+        .check()
+        .map_err(Error)?,
         Fact::CopyAdded { version, store } | Fact::CopyLost { version, store } => {
             if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
                 return Err(Error(format!("no Version {version}")));
@@ -548,13 +554,16 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         }
         Fact::RuleSet {
             min_copies,
+            media,
             offsite,
         } => db.execute(
-            "INSERT INTO rule (one, min_copies, offsite) VALUES (1, ?1, ?2)
+            "INSERT INTO rule (one, min_copies, media, offsite) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (one) DO UPDATE
-             SET min_copies = excluded.min_copies, offsite = excluded.offsite
-             WHERE min_copies != excluded.min_copies OR offsite != excluded.offsite",
-            params![min_copies, offsite],
+             SET min_copies = excluded.min_copies, media = excluded.media,
+                 offsite = excluded.offsite
+             WHERE min_copies != excluded.min_copies OR media != excluded.media
+                 OR offsite != excluded.offsite",
+            params![min_copies, media, offsite],
         )?,
         Fact::JobWanted {
             job,
@@ -696,7 +705,8 @@ pub(crate) fn log_existing(
         &|r| {
             let fact = Fact::RuleSet {
                 min_copies: r.get(0)?,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             };
             Ok((Body::Fact(fact), r.get(1)?))
         },

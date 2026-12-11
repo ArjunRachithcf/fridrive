@@ -829,17 +829,24 @@ impl Mover {
         for (&(version, store), &job) in &open {
             let needed = match (snapshot.rule, vault, placements.get(&version)) {
                 (Some(rule), Some(vault), Some(p)) => {
-                    let held = u32::try_from(p.stores.len()).unwrap_or(u32::MAX);
-                    let offsite =
-                        (snapshot.stores.iter()).any(|s| s.store == store && s.kind.offsite());
+                    let short = rule.short(p, &snapshot.stores);
+                    let to = (snapshot.stores.iter()).find(|s| s.store == store);
+                    let offsite = to.is_some_and(|s| s.kind.offsite());
+                    let new_media = to.is_some_and(|to| {
+                        !(snapshot.stores.iter()).any(|s| {
+                            p.stores.contains(&s.store) && s.kind.media() == to.kind.media()
+                        })
+                    });
                     // A Version this Vault does not hold is downloaded
                     // first, for as long as the Planner says so.
                     (p.stores.contains(&vault.store) || fetching.contains(&(version, store)))
                         && !p.stores.contains(&store)
-                        && rule.missing(p, &snapshot.stores) > 0
-                        // Only the offsite Copy lacking: only an offsite
-                        // Store's Job is still needed.
-                        && (held < rule.min_copies || offsite)
+                        // Only offsite Copies or kinds of media lacking:
+                        // only a Job of a Store that gives one is still
+                        // needed.
+                        && (short.copies > 0
+                            || (short.offsite > 0 && offsite)
+                            || (short.media > 0 && new_media))
                 }
                 _ => false,
             };
