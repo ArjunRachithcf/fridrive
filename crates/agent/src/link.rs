@@ -886,6 +886,7 @@ impl Links {
             .clone();
         let _asking = asking.lock().await;
         let synced = async {
+            let mut still = None;
             for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
@@ -896,10 +897,19 @@ impl Links {
                 }
                 // In a round in which the other Device took in nothing, it
                 // holds what it said at the start of it, whatever it held
-                // back.
-                let (here, there, theirs) = self.sync_round(device).await?;
+                // back. Took in nothing of what this one sent may also mean
+                // a sync it asked of this one meanwhile brought the same
+                // changes first: so level only once a round sends nothing,
+                // or the next one finds it holding no more, as it then held
+                // those changes back.
+                let (here, sent, there, theirs) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
-                    return Ok(Some(theirs));
+                    if !sent || still.as_ref() == Some(&theirs) {
+                        return Ok(Some(theirs));
+                    }
+                    still = Some(theirs);
+                } else {
+                    still = None;
                 }
             }
             Ok::<Option<Frontier>, String>(None)
@@ -939,9 +949,10 @@ impl Links {
         synced.map(|_| ())
     }
 
-    /// One round of `sync`: how many changes were new here, and there,
-    /// and what the other Device said it holds at its start.
-    async fn sync_round(&self, device: DeviceId) -> Result<(usize, u64, Frontier), String> {
+    /// One round of `sync`: how many changes were new here, whether any
+    /// were sent, how many were new there, and what the other Device said
+    /// it holds at its start.
+    async fn sync_round(&self, device: DeviceId) -> Result<(usize, bool, u64, Frontier), String> {
         // A slow Link, for tests: each round waits this long first.
         if let Some(ms) = for_tests("FRIDRIVE_TEST_ROUND_MS") {
             tokio::time::sleep(Duration::from_millis(ms as u64)).await;
@@ -950,7 +961,7 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let (here, _, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
+            let (here, sent, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -958,7 +969,7 @@ impl Links {
                 .await
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
-            Ok((here, u64::from_le_bytes(added), theirs))
+            Ok((here, sent, u64::from_le_bytes(added), theirs))
         }
         .await;
         // Taken before closing, which would make it this Device's own.
