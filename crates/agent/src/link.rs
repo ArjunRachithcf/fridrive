@@ -950,7 +950,7 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let (here, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
+            let (here, _, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -998,14 +998,14 @@ impl Links {
 
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
-    /// taking in the ones it sends. Returns how many were new here, and
-    /// what the other said it holds.
+    /// taking in the ones it sends. Returns how many were new here, how
+    /// many sent were new there, and what the other said it holds.
     async fn exchange(
         &self,
         conn: &Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<(usize, Frontier), String> {
+    ) -> Result<(usize, usize, Frontier), String> {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
@@ -1028,6 +1028,7 @@ impl Links {
                 .map_err(|e| failed(&e))?,
             false => OpBatch::default(),
         };
+        let sent_new = theirs.lacks(&lacking);
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
@@ -1047,7 +1048,7 @@ impl Links {
                 None => told.remove(&device),
             };
         }
-        Ok((report.added, theirs))
+        Ok((report.added, sent_new, theirs))
     }
 
     /// Writes the contents of `version`, a Version of `file`, as `device`'s
@@ -1455,7 +1456,7 @@ impl Serving {
         }
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
-        let (added, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
+        let (added, sent, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
         if removed {
             tell_removed(conn);
             return Ok(());
@@ -1465,8 +1466,12 @@ impl Serving {
         drop(syncing);
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
         send.finish().map_err(|e| e.to_string())?;
-        self.links.health.synced(device, false);
-        self.links.went_through(device, theirs);
+        // Shown synced only once level, as on the asking side: in a round
+        // in which neither end sent the other anything new.
+        if added == 0 && sent == 0 {
+            self.links.health.synced(device, false);
+            self.links.went_through(device, theirs);
+        }
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())
