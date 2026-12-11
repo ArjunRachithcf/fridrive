@@ -895,19 +895,19 @@ impl Links {
                 if self.held_from(device) {
                     return Ok(None);
                 }
-                // In a round in which the other Device took in nothing, it
-                // holds what it said at the start of it, whatever it held
-                // back. Took in nothing of what this one sent may also mean
-                // a sync it asked of this one meanwhile brought the same
-                // changes first: so level only once a round sends nothing,
-                // or the next one finds it holding no more, as it then held
-                // those changes back.
-                let (here, sent, there, theirs) = self.sync_round(device).await?;
+                // Level after a round in which nothing was sent either way.
+                // A round that sent changes neither end took in is level
+                // only if the next one finds both holding the same as
+                // before, so those changes were held back: the changes may
+                // instead have arrived first by a sync the other asked of
+                // this one meanwhile, with more still to come.
+                let (here, moved, there, theirs) = self.sync_round(device).await?;
                 if here == 0 && there == 0 {
-                    if !sent || still.as_ref() == Some(&theirs) {
-                        return Ok(Some(theirs));
+                    let now = (self.catalog.frontier().map_err(|e| e.to_string())?, theirs);
+                    if !moved || still.as_ref() == Some(&now) {
+                        return Ok(Some(now.1));
                     }
-                    still = Some(theirs);
+                    still = Some(now);
                 } else {
                     still = None;
                 }
@@ -924,9 +924,8 @@ impl Links {
         match &synced {
             // Shown synced only once level, not after `MAX_ROUNDS`.
             Ok(Some(level)) => {
-                // Level only once this Catalog holds all it said it held:
-                // a round can bring nothing new because a sync it asked of
-                // this one meanwhile brought the same changes.
+                // Joined only once this Catalog holds all it said it held,
+                // not while this one holds some of its changes back.
                 let holds = self
                     .catalog
                     .frontier()
@@ -950,7 +949,7 @@ impl Links {
     }
 
     /// One round of `sync`: how many changes were new here, whether any
-    /// were sent, how many were new there, and what the other Device said
+    /// were sent either way, how many were new there, and what the other Device said
     /// it holds at its start.
     async fn sync_round(&self, device: DeviceId) -> Result<(usize, bool, u64, Frontier), String> {
         // A slow Link, for tests: each round waits this long first.
@@ -961,7 +960,7 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let (here, sent, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
+            let (here, moved, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -969,7 +968,7 @@ impl Links {
                 .await
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
-            Ok((here, sent, u64::from_le_bytes(added), theirs))
+            Ok((here, moved, u64::from_le_bytes(added), theirs))
         }
         .await;
         // Taken before closing, which would make it this Device's own.
@@ -1010,7 +1009,7 @@ impl Links {
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
     /// taking in the ones it sends. Returns how many were new here,
-    /// whether any were sent, and what the other said it holds.
+    /// whether any were sent either way, and what the other said it holds.
     async fn exchange(
         &self,
         conn: &Connection,
@@ -1044,6 +1043,7 @@ impl Links {
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+        let moved = sent_any || !heard.0.is_empty();
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
@@ -1059,7 +1059,7 @@ impl Links {
                 None => told.remove(&device),
             };
         }
-        Ok((report.added, sent_any, theirs))
+        Ok((report.added, moved, theirs))
     }
 
     /// Writes the contents of `version`, a Version of `file`, as `device`'s
@@ -1467,7 +1467,7 @@ impl Serving {
         }
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
-        let (added, sent, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
+        let (added, moved, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
         if removed {
             tell_removed(conn);
             return Ok(());
@@ -1482,11 +1482,11 @@ impl Serving {
         // unreached while it catches up.
         self.links.went_through(device, theirs);
         // Shown synced only once level, as on the asking side: in a round
-        // in which neither end sent the other anything. A Device that keeps
-        // holding back some changes this one sends is never shown synced
-        // here, though it shows itself synced; this Device's own syncs with
-        // it, when it can reach it, show it synced.
-        if added == 0 && !sent {
+        // in which neither end sent the other anything. While either end
+        // keeps holding back some changes the other sends, the asker is
+        // never shown synced here, though it shows itself synced; this
+        // Device's own syncs with it, when it can reach it, show it synced.
+        if added == 0 && !moved {
             self.links.health.synced(device, false);
         }
         // Until the asker has read the answer and closes.
