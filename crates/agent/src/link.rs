@@ -1230,9 +1230,14 @@ impl Links {
                         (Some(old), Some(named))
                             if !named.is_empty() && old.to_string().starts_with(&named) => {}
                         (Some(old), _) => {
+                            let unlisted = match self.current(old) {
+                                true => "",
+                                false => " (not listed here)",
+                            };
                             return Err(Refusal::Failed(format!(
-                                "this Device joins in place of Device {old}, which approving \
-                                 it removes; to let it, run `fri approve {code} --replacing {}`",
+                                "this Device joins in place of Device {old}{unlisted}, \
+                                 which approving it removes; to let it, run \
+                                 `fri approve {code} --replacing {}`",
                                 &old.to_string()[..8]
                             )));
                         }
@@ -1427,14 +1432,14 @@ impl Serving {
     /// that Device's key, then its signature that `device` replaces it in
     /// this Library. It may be none this Device knows: one that joined
     /// whose approval this Device does not hold, or that was never
-    /// recorded. It is never this Device.
+    /// recorded. It is never this Device, nor `device` itself.
     fn replaced(&self, device: DeviceId, claim: &[u8; 96]) -> Result<DeviceId, String> {
         let old = DeviceId(claim[..32].try_into().expect("32 bytes"));
         let sig = ed25519_dalek::Signature::from_bytes(claim[32..].try_into().expect("64 bytes"));
         let library = crate::library::library_id(&self.library_key);
         let signed = ed25519_dalek::VerifyingKey::from_bytes(&old.0)
             .and_then(|key| key.verify_strict(&crate::library::replacement(library, device), &sig));
-        if signed.is_err() || old == self.links.device() {
+        if signed.is_err() || old == self.links.device() || old == device {
             return Err("this Device asks to replace one it cannot show it may".into());
         }
         Ok(old)

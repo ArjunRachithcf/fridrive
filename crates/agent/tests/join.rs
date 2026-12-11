@@ -1082,6 +1082,12 @@ async fn a_device_rejoining_through_one_that_never_heard_of_its_approval_leaves_
     let ticket = c_client.invite().await.unwrap().ticket;
     let asked = b_client.join(&ticket).await.unwrap();
     assert_eq!(asked.replaces.as_deref(), Some(old.as_str()));
+    // C removes it, so the user must name it, though C never listed it.
+    let (_, why) = rpc_code(c_client.approve(&asked.code, None).await.unwrap_err());
+    assert!(
+        why.contains("not listed here") && why.contains("--replacing"),
+        "{why}"
+    );
     let approved = c_client
         .approve(&asked.code, Some(&old[..8]))
         .await
@@ -1102,4 +1108,44 @@ async fn a_device_rejoining_through_one_that_never_heard_of_its_approval_leaves_
         devices_of(&mut a_client).await == want && devices_of(&mut c_client).await == want
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_device_claiming_to_replace_itself_is_refused() {
+    let a_home = tempfile::tempdir().unwrap();
+    let a = first_device(a_home.path()).await;
+    let to = address(&a.client().await.invite().await.unwrap().ticket);
+    let (_, invite) = read_ticket(&a.client().await.invite().await.unwrap().ticket);
+
+    // A joining Device signs, with its own key, that it replaces itself.
+    let secret = [9; 32];
+    let me = iroh::SecretKey::from_bytes(&secret);
+    let library_key = std::fs::read(a_home.path().join("keys/library.key")).unwrap();
+    let library = blake3::derive_key("fridrive 2026 library id", &library_key);
+    let own = me.public();
+    let signed = [
+        b"fridrive replace".as_slice(),
+        &library[..16],
+        own.as_bytes(),
+    ]
+    .concat();
+    let sig = ed25519_dalek::Signer::sign(&ed25519_dalek::SigningKey::from_bytes(&secret), &signed);
+    let hello = [b"rejn".as_slice(), &invite, own.as_bytes(), &sig.to_bytes()].concat();
+
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = post_quantum();
+    let joiner = Endpoint::builder(Empty)
+        .secret_key(me)
+        .crypto_provider(Arc::new(provider))
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(&joiner, to, b"fridrive/join/2", &hello),
+    )
+    .await
+    .expect("the request is refused at once, never held for approval");
+    assert_eq!(answer, Err(4));
 }

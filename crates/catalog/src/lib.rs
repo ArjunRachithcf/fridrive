@@ -220,7 +220,8 @@ pub enum Fact {
     /// keeps by removing it again. A Device not approved here yet may be
     /// removed, so an approval of it that arrives later lets it in
     /// nowhere. Removing this Device itself, or one removed already, is an
-    /// error.
+    /// error. Other Devices take in a removal on its signer's word alone,
+    /// as any approved Device may remove any other.
     DeviceRemoved { device: DeviceId },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
