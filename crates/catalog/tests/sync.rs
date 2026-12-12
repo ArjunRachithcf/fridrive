@@ -1327,3 +1327,43 @@ async fn a_whole_log_and_the_changes_after_it_read_as_one_batch_rebuild_the_cata
     bytes.pop();
     assert!(OpBatch::from_bytes(&bytes).is_err(), "cut short");
 }
+
+#[tokio::test]
+async fn stores_added_on_two_devices_at_once_read_in_one_order_on_both() {
+    // Whichever Device hears of the other's Store first, both list them in
+    // the order of their changes, as the Planner ranks them (ADR 0022, P4):
+    // an op older than one applied is applied again in its place.
+    for a_hears_first in [true, false] {
+        let devices = library(2).await;
+        let (a, b) = (&devices[0], &devices[1]);
+        a.clock.0.store(5_000, Ordering::SeqCst);
+        b.clock.0.store(6_000, Ordering::SeqCst);
+        for d in [b, a] {
+            let added = Fact::StoreAdded {
+                store: StoreId::new(),
+                kind: StoreKind::Proton {
+                    device: d.key.device(),
+                    folder: "/my-files/FriDrive".into(),
+                },
+            };
+            d.catalog.record(Origin::User, vec![added]).await.unwrap();
+        }
+        match a_hears_first {
+            true => {
+                send(b, a).await;
+                send(a, b).await;
+            }
+            false => {
+                send(a, b).await;
+                send(b, a).await;
+            }
+        }
+        let order = |d: &Device| -> Vec<DeviceId> {
+            (d.catalog.read(Stores).unwrap().iter())
+                .map(|s| s.kind.device())
+                .collect()
+        };
+        assert_eq!(order(a), vec![a.key.device(), b.key.device()]);
+        assert_eq!(order(b), order(a));
+    }
+}
