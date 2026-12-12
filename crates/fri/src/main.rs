@@ -8,9 +8,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, ClientError, Failing, FileList, FileVersions, Got, Health, Media, Need,
-    PROTOCOL_VERSION, PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status,
-    StoreEntry, StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
+    Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
+    Media, Need, PROTOCOL_VERSION, PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer,
+    Status, StoreEntry, StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -325,19 +325,34 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 /// The Library's Rule and what it still needs, once this Device has caught
 /// up with the Device it joined through, as the Rule comes with its
-/// Catalog. Until then it may hold an older Rule, so it waits a little.
+/// Catalog. Until then it may hold an older Rule, so it waits a little,
+/// for the Agent to say a sync changed rather than asking it again and
+/// again.
 async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Before reading, so the end of catching up is never missed.
+    agent.subscribe().await?;
     let status = loop {
         let status = agent.status().await?;
         if !status.syncs.iter().any(|s| s.catching_up) {
             break status;
         }
-        if std::time::Instant::now() > deadline {
-            println!("`fri rules` shows the Library's Rule once this Device has caught up.");
-            return Ok(());
+        let changed = tokio::time::timeout_at(deadline, async {
+            loop {
+                match agent.next_event().await? {
+                    Event::SyncChanged { sync } if !sync.catching_up => return Ok(()),
+                    Event::Missed => return Ok(()),
+                    _ => {}
+                }
+            }
+        });
+        match changed.await {
+            Ok(read_again) => read_again?,
+            Err(_) => {
+                println!("`fri rules` shows the Library's Rule once this Device has caught up.");
+                return Ok(());
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     match status.rule {
         None => println!("{}", render_rule(None)),
@@ -1048,6 +1063,28 @@ async fn status() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The `fri` command that deals with `alert`, worded here, as the Agent
+/// names none (ADR 0026).
+fn next_step(alert: &Alert, status: &Status) -> String {
+    let store = (status.stores.iter())
+        .find(|s| Some(&s.id) == alert.store.as_ref())
+        .and_then(|s| match &s.kind {
+            StoreEntry::LocalDisk { path } => Some(path.display().to_string()),
+            StoreEntry::Proton { folder } => Some(folder.clone()),
+            StoreEntry::Vault => None,
+        });
+    match (alert.kind, store) {
+        (AlertKind::RuleUnmeetable, _) => "; `fri rules` says what to add".into(),
+        (AlertKind::StoreRetiring, Some(store)) => {
+            format!(": `fri store remove {store}`")
+        }
+        (AlertKind::StoreUnreached, Some(store)) => {
+            format!(": `fri store remove --lost {store}`")
+        }
+        _ => String::new(),
+    }
+}
+
 fn render(status: &Status) -> String {
     let health = match status.health {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
@@ -1087,10 +1124,11 @@ fn render(status: &Status) -> String {
     }
     for alert in &status.alerts {
         out.push_str(&format!(
-            "Alert:    {} since {}: {}\n",
+            "Alert:    {} since {}: {}{}\n",
             alert.what,
             shown_time(alert.since_ms),
-            alert.why
+            alert.why,
+            next_step(alert, status)
         ));
     }
     match status.questions {

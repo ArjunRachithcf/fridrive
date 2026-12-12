@@ -1,5 +1,9 @@
 //! The protocol between the Agent and its clients (ADR 0002, ADR 0007):
 //! JSON-RPC 2.0 over a local Unix socket, one JSON message per line.
+//! Every capability is here as structured data, for a GUI as much as for
+//! `fri` (ADR 0026). A client that calls `subscribe` is also sent events
+//! as JSON-RPC notifications (`method::EVENT`); one that never does gets
+//! only replies.
 
 use std::path::{Path, PathBuf};
 
@@ -153,6 +157,53 @@ pub mod method {
     pub const REMOVE_STORE: &str = "remove_store";
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
+    pub const SUBSCRIBE: &str = "subscribe";
+    /// Not a call: the method of the notifications the Agent pushes to a
+    /// client that subscribed, whose `params` are an `Event`.
+    pub const EVENT: &str = "event";
+}
+
+/// Something that changed in the Agent, pushed to every client that called
+/// `subscribe`, as the `params` of a notification named `method::EVENT`.
+/// Events say what changed from then on: a client reads the state once
+/// after subscribing (`status`), then follows the events. Each carries
+/// the whole changed thing, so it needs no call to show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// The Catalog changed: Files, Versions, Devices, Stores, the Rule or
+    /// the Review queue. Coalesced: one for many writes close together.
+    CatalogChanged,
+    /// An Alert was raised, or changed: one with an `id` already shown
+    /// takes its place.
+    AlertRaised { alert: Alert },
+    /// The Alert with this `id` is over.
+    AlertCleared { id: String },
+    /// A Store was added or changed how it is doing, as with Copies put in
+    /// it (progress) or failing to be.
+    StoreChanged { store: StoreStatus },
+    /// Syncing with another Device changed, as when it stops catching up.
+    SyncChanged { sync: SyncStatus },
+    /// How many questions wait in the Review queue changed.
+    ReviewChanged { questions: u64 },
+    /// A Device asks to join this Library. It is let in with `approve` and
+    /// the code shown on that Device, which this event leaves out so the
+    /// user still compares the two Devices.
+    JoinAsked {
+        /// The Device asking, by its key.
+        device: String,
+        /// The Device it joins in place of, by its key, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+    },
+    /// The Device no longer asks to join: approved, refused or gone.
+    JoinAskEnded { device: String },
+    /// This client fell behind and events were dropped: read the state
+    /// again.
+    Missed,
+    /// An event this client does not know, from a newer Agent.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -538,6 +589,9 @@ pub enum StoreEntry {
 /// A Store and how it is doing, as `status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStatus {
+    /// Its id, which Alerts and events name it by.
+    #[serde(default)]
+    pub id: String,
     #[serde(flatten)]
     pub kind: StoreEntry,
     /// The Device that reaches it, by its key, when that is not this one;
@@ -657,16 +711,79 @@ pub struct Failing {
 
 /// Something the user is told at once, as data is at risk: for now, a
 /// Store this Device uses that has failed for over a day, so the Copies
-/// that should go there have not, or a Rule the Library's Stores cannot
-/// meet, one Alert however many Files it leaves short (ADR 0022, P5).
+/// that should go there have not, a Store not reached for long, or a Rule
+/// the Library's Stores cannot meet, one Alert however many Files it
+/// leaves short (ADR 0022, P5). A client shows it from `kind`, `store`
+/// and `data`; `what` and `why` say it in English for one that does not
+/// know the kind, and name no command to run (ADR 0026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
+    /// The same while the Alert lasts, and for the same thing wrong, such
+    /// as `store_failing:<store id>`: how events and clients tell Alerts
+    /// apart.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: AlertKind,
     /// What is wrong, such as `Copies cannot be put in /my-files/FriDrive
     /// (Proton Drive)`.
     pub what: String,
     /// Since when, in milliseconds since the Unix epoch.
     pub since_ms: u64,
     pub why: String,
+    /// The Store it is about, by its id (`StoreStatus::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    #[serde(default, skip_serializing_if = "AlertData::is_empty")]
+    pub data: AlertData,
+}
+
+/// What an Alert is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// Copies cannot be put in `Alert::store`, for over a day; `why` says
+    /// what the Store answered.
+    StoreFailing,
+    /// `Alert::store` has not been reached since `since_ms`, and is retired
+    /// at `AlertData::retire_ms` at the earliest unless it comes back; the
+    /// user may retire it now with `remove_store`.
+    StoreRetiring,
+    /// `Alert::store` has not been reached since `since_ms` and holds the
+    /// only Copy of `AlertData::only_copies` Versions, so it is not retired
+    /// on its own; `remove_store` with `lost` gives them up.
+    StoreUnreached,
+    /// The Library's Stores cannot meet `AlertData::rule`;
+    /// `AlertData::unmeetable` says what they give and what they need.
+    RuleUnmeetable,
+    /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// The numbers an Alert is about, by its kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertData {
+    /// `StoreRetiring`: when it is retired at the earliest, in
+    /// milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_ms: Option<u64>,
+    /// `StoreUnreached`: how many Versions it holds the only Copy of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_copies: Option<u64>,
+    /// `RuleUnmeetable`: the Rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
+    /// `RuleUnmeetable`: what the Stores give, and what they need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeetable: Option<Unmeetable>,
+}
+
+impl AlertData {
+    fn is_empty(&self) -> bool {
+        *self == AlertData::default()
+    }
 }
 
 /// Parameters of the `versions` call: the File now (or, if it is in the
@@ -883,6 +1000,24 @@ pub struct Response {
     pub error: Option<RpcError>,
 }
 
+/// A JSON-RPC notification the Agent pushes: an `Event`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Notification {
+    pub jsonrpc: String,
+    pub method: String,
+    pub params: Event,
+}
+
+impl Notification {
+    pub fn event(event: Event) -> Self {
+        Notification {
+            jsonrpc: "2.0".into(),
+            method: method::EVENT.into(),
+            params: event,
+        }
+    }
+}
+
 impl Response {
     pub fn ok(id: Value, result: Value) -> Self {
         Response {
@@ -984,6 +1119,14 @@ pub struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     next_id: u64,
+    /// Events that came while a call waited for its reply, oldest first.
+    events: std::collections::VecDeque<Event>,
+}
+
+/// One message from the Agent: the reply to a call, or an event.
+enum Incoming {
+    Reply(Response),
+    Event(Event),
 }
 
 impl Client {
@@ -1002,6 +1145,7 @@ impl Client {
             reader: BufReader::new(read),
             writer,
             next_id: 1,
+            events: std::collections::VecDeque::new(),
         };
         let hello: Hello = client.call(method::HELLO, Value::Null).await?;
         if hello.protocol != PROTOCOL_VERSION {
@@ -1039,8 +1183,24 @@ impl Client {
             .await
             .map_err(ClientError::Io)?;
 
-        let reply = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
-            Line::Text(reply) => reply,
+        // Events that come first wait for `next_event`.
+        let response = loop {
+            match self.incoming().await? {
+                Incoming::Reply(response) => break response,
+                Incoming::Event(event) => self.events.push_back(event),
+            }
+        };
+        if let Some(error) = response.error {
+            return Err(ClientError::Rpc(error));
+        }
+        serde_json::from_value(response.result.unwrap_or(Value::Null))
+            .map_err(|e| ClientError::BadReply(e.to_string()))
+    }
+
+    /// Reads the next message from the Agent.
+    async fn incoming(&mut self) -> Result<Incoming, ClientError> {
+        let line = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
+            Line::Text(line) => line,
             Line::Closed => {
                 return Err(ClientError::BadReply(
                     "the Agent closed the connection".into(),
@@ -1048,13 +1208,35 @@ impl Client {
             }
             Line::TooLong => return Err(ClientError::BadReply("the reply is too long".into())),
         };
-        let response: Response =
-            serde_json::from_slice(&reply).map_err(|e| ClientError::BadReply(e.to_string()))?;
-        if let Some(error) = response.error {
-            return Err(ClientError::Rpc(error));
+        let message: Value =
+            serde_json::from_slice(&line).map_err(|e| ClientError::BadReply(e.to_string()))?;
+        let bad = |e: serde_json::Error| ClientError::BadReply(e.to_string());
+        if message.get("id").is_none() {
+            let notification: Notification = serde_json::from_value(message).map_err(bad)?;
+            return Ok(Incoming::Event(notification.params));
         }
-        serde_json::from_value(response.result.unwrap_or(Value::Null))
-            .map_err(|e| ClientError::BadReply(e.to_string()))
+        serde_json::from_value(message)
+            .map(Incoming::Reply)
+            .map_err(bad)
+    }
+
+    /// Asks the Agent to push every event from now on (ADR 0026). Calls
+    /// still work as before; `next_event` reads the events.
+    pub async fn subscribe(&mut self) -> Result<(), ClientError> {
+        self.call::<Value>(method::SUBSCRIBE, Value::Null)
+            .await
+            .map(drop)
+    }
+
+    /// The next event, waiting for one; only after `subscribe`.
+    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(event);
+        }
+        match self.incoming().await? {
+            Incoming::Event(event) => Ok(event),
+            Incoming::Reply(_) => Err(ClientError::BadReply("a reply came to no call".into())),
+        }
     }
 
     pub async fn status(&mut self) -> Result<Status, ClientError> {

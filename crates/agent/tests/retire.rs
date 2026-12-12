@@ -12,7 +12,9 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, Placements, RetiredStores, StoreId, StoreKind, Stores,
     SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path};
+use fridrive_protocol::{
+    AlertKind, Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -248,7 +250,11 @@ async fn a_store_unseen_for_long_is_retired_on_its_own_after_an_alert() {
     let alert = (status.alerts.iter())
         .find(|a| a.what.contains("will be retired"))
         .unwrap();
-    assert!(alert.why.contains("fri store remove"), "{alert:?}");
+    // Said as data, naming the Store and when, and no command to run.
+    assert_eq!(alert.kind, AlertKind::StoreRetiring);
+    assert_eq!(alert.store, Some(disk.to_string()));
+    assert!(alert.data.retire_ms.is_some_and(|ms| ms > alert.since_ms));
+    assert!(!alert.why.contains("fri "), "{alert:?}");
     std::fs::rename(&dirs.away, &dirs.disks[0]).unwrap();
     status_until(&mut client, |s| !warned(s)).await;
     tokio::time::sleep(Duration::from_millis(4500)).await;
