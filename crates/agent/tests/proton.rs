@@ -1383,6 +1383,80 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
 }
 
 #[tokio::test]
+async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_of_reach() {
+    let dirs = dirs();
+    // B's Vault is recorded first; C joins through B and A through C, so
+    // with direct Links alone B never reaches A. B's clock can be moved on.
+    let clock = dirs.home.with_file_name("clock");
+    let b = start_with(
+        &dirs.home,
+        &dirs.cli,
+        &[("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())],
+    )
+    .await;
+    let mut b_client = b.client().await;
+    b_client.init().await.unwrap();
+    b_client.confirm_phrase().await.unwrap();
+    let (a_home, c_home) = (dirs.home.with_file_name("a"), dirs.home.with_file_name("c"));
+    let c = join(&dirs, &b, &c_home, 2).await;
+    let a = join(&dirs, &c, &a_home, 3).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+
+    // B's Vault is to keep A's File first, which it cannot download.
+    a_holds_one_file(&dirs, &a, rule).await;
+    let claimed = || {
+        let jobs = catalog(&dirs.home).read(Jobs).unwrap();
+        jobs.iter()
+            .find_map(|j| j.claim.map(|claim| (j.job, claim)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let tried = loop {
+        if let Some(tried) = claimed() {
+            break tried;
+        }
+        assert!(Instant::now() < deadline, "B never tried its Job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // An hour on, B has tried it again many times, without claiming it
+    // anew each time: its lease, still live, keeps it from counting as
+    // stuck.
+    std::fs::write(&clock, "3600000").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(claimed(), Some(tried));
+
+    // Then C's File, which it can: that Copy is kept all the same.
+    let c_watched = dirs.watched.with_file_name("c-watched");
+    std::fs::create_dir(&c_watched).unwrap();
+    std::fs::write(c_watched.join("photo.jpg"), noise(50_000, 9)).unwrap();
+    c.client().await.add(&c_watched).await.unwrap();
+    let b_vault = (catalog(&dirs.home).read(Stores).unwrap().into_iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holders(&dirs.home).iter().any(|h| h.contains(&b_vault)) {
+        assert!(
+            Instant::now() < deadline,
+            "B's Vault kept nothing: {:?}",
+            holders(&dirs.home)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    let files = b_client.files().await.unwrap().files;
+    let kept: Vec<_> = (files.iter())
+        .filter(|f| !f.placeholder)
+        .map(|f| f.path.file_name().unwrap())
+        .collect();
+    assert_eq!(kept, ["photo.jpg"], "{files:?}");
+}
+
+#[tokio::test]
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
@@ -1455,6 +1529,81 @@ async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_u
 
     // Once B has been away long enough, with nothing else changing, C
     // passes it over and puts the Copy in its own Store.
+    every_version_has(&c_home, 1, 2).await;
+    let held = &holders(&c_home)[0];
+    let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
+        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
+        .nth(1)
+        .unwrap()
+        .store;
+    assert!(held.contains(&c_proton), "{held:?}");
+    status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_hears_of_it_through_a_third()
+ {
+    let dirs = dirs();
+    // Away for over 3 seconds counts as away for a day.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let a_home = dirs.home.with_file_name("a");
+    let a = start_with(&a_home, &dirs.cli, &alert).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let join = async |home: &Path, devices: u64| {
+        let joining = start_with(home, &dirs.cli, &alert).await;
+        let mut client = joining.client().await;
+        let ticket = a.client().await.invite().await.unwrap().ticket;
+        let code = client.join(&ticket).await.unwrap().code;
+        a.client().await.approve(&code, None).await.unwrap();
+        client.join_finish().await.unwrap();
+        status_until(&mut client, |s| s.devices == devices).await;
+        joining
+    };
+    // B and C both join through A and only ever sync with A: neither
+    // learns where the other is, so they never sync with each other.
+    let b = join(&dirs.home, 2).await;
+    let c_home = dirs.home.with_file_name("c");
+    let c = join(&c_home, 3).await;
+    // B's offsite Store is added first, C's second, once C knows of B's.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(catalog(&c_home).read(Stores).unwrap().iter())
+        .any(|s| matches!(s.kind, StoreKind::Proton { .. }))
+    {
+        assert!(Instant::now() < deadline, "C never learnt of B's Store");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.client()
+        .await
+        .add_proton_store("/my-files/FriDrive-C")
+        .await
+        .unwrap();
+    let mut c_client = c.client().await;
+    status_until(&mut c_client, |s| {
+        (s.stores.iter())
+            .filter(|st| matches!(st.kind, StoreEntry::Proton { .. }))
+            .count()
+            == 2
+            && s.syncs.iter().filter(|d| d.last_sync_ms.is_some()).count() == 1
+    })
+    .await;
+
+    // B goes away for good before A records a File. C never synced with
+    // B, yet once C has heard of no change by B for a day, it passes B
+    // over and puts the Copy in its own Store.
+    drop(b);
+    a_holds_one_file(
+        &dirs,
+        &a,
+        Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        },
+    )
+    .await;
     every_version_has(&c_home, 1, 2).await;
     let held = &holders(&c_home)[0];
     let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
