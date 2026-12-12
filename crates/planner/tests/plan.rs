@@ -494,3 +494,99 @@ fn a_removed_device_neither_gives_a_version_nor_holds_off_a_fetch() {
     snapshot.placements = vec![both.clone()];
     assert_eq!(plan(&snapshot), vec![fetched(&both, &proton)]);
 }
+
+/// A snapshot with the Rule `--copies n --media m --offsite k`.
+fn ruled(n: u32, m: u32, k: u32, stores: &[&StoreRecord], placement: &Placement) -> Snapshot {
+    let mut s = snapshot(n, stores, std::slice::from_ref(placement));
+    s.rule = Some(Rule {
+        min_copies: n,
+        media: m,
+        offsite: k,
+    });
+    s
+}
+
+#[test]
+fn three_copies_on_two_kinds_one_offsite_from_the_vault_go_offsite_then_to_the_disk() {
+    let (vault, disk, proton) = (vault(ME), disk(ME, "/media/a"), proton(ME));
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(3, 2, 1, &[&vault, &disk, &proton], &short));
+    assert_eq!(moves, vec![to(&short, &proton), to(&short, &disk)]);
+}
+
+#[test]
+fn two_copies_on_two_kinds_take_one_disk_not_two_on_device_disk_and_external_disk() {
+    let (vault, a, b) = (vault(ME), disk(ME, "/media/a"), disk(ME, "/media/b"));
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(2, 2, 0, &[&vault, &a, &b], &short));
+    assert_eq!(moves, vec![to(&short, &a)]);
+}
+
+#[test]
+fn two_offsite_copies_fill_both_offsite_stores_or_the_only_one_and_stop() {
+    let (vault, disk, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
+    let short = held_by(&[&vault]);
+
+    let moves = plan(&ruled(2, 1, 2, &[&vault, &disk, &p1, &p2], &short));
+    assert_eq!(moves, vec![to(&short, &p1), to(&short, &p2)]);
+
+    // One offsite Store: it is filled, and the disk adds no offsite Copy.
+    let moves = plan(&ruled(2, 1, 2, &[&vault, &disk, &p1], &short));
+    assert_eq!(moves, vec![to(&short, &p1)]);
+    let filled = held_by(&[&vault, &p1]);
+    assert_eq!(
+        plan(&ruled(2, 1, 2, &[&vault, &disk, &p1], &filled)),
+        vec![]
+    );
+}
+
+#[test]
+fn two_offsite_copies_go_to_the_first_two_of_three_offsite_stores_in_catalog_order() {
+    let (vault, p1, p2, p3) = (vault(ME), proton(ME), proton(ME), proton(ME));
+    let stores = [&vault, &p1, &p2, &p3];
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(2, 1, 2, &stores, &short));
+    assert_eq!(moves, vec![to(&short, &p1), to(&short, &p2)]);
+
+    // The first holding it already: the second, not the third.
+    let one = held_by(&[&vault, &p1]);
+    assert_eq!(plan(&ruled(2, 1, 2, &stores, &one)), vec![to(&one, &p2)]);
+}
+
+#[test]
+fn a_store_adding_nothing_short_is_never_picked_and_a_met_version_gets_nothing() {
+    let theirs = vault(OTHER);
+    let (vault, a, b, proton) = (
+        vault(ME),
+        disk(ME, "/media/a"),
+        disk(ME, "/media/b"),
+        proton(ME),
+    );
+    let stores = [&vault, &a, &b, &proton];
+
+    // Copies met, offsite short: Proton, never the second disk.
+    let held = held_by(&[&vault, &a]);
+    assert_eq!(
+        plan(&ruled(2, 1, 1, &stores, &held)),
+        vec![to(&held, &proton)]
+    );
+    // Copies met by two Vaults, kinds short: one disk, not both.
+    let held = held_by(&[&vault, &theirs]);
+    assert_eq!(
+        plan(&ruled(2, 2, 0, &[&vault, &a, &b, &theirs], &held)),
+        vec![to(&held, &a)]
+    );
+    // Copies met, kinds short: Proton, the one new kind, never disk B.
+    let held = held_by(&[&vault, &a, &b]);
+    assert_eq!(
+        plan(&ruled(3, 3, 0, &stores, &held)),
+        vec![to(&held, &proton)]
+    );
+    // Met in every part: nothing, however many Stores are open.
+    let all = held_by(&[&vault, &a, &b, &proton]);
+    for (n, m, k) in [(1, 1, 0), (2, 2, 1), (3, 2, 1), (4, 3, 1)] {
+        assert_eq!(plan(&ruled(n, m, k, &stores, &all)), vec![], "{n} {m} {k}");
+    }
+    let two = held_by(&[&vault, &proton]);
+    assert_eq!(plan(&ruled(2, 2, 1, &stores, &two)), vec![]);
+}
