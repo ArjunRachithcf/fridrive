@@ -744,7 +744,7 @@ fn a_store_ranked_first_whose_copy_waited_a_day_does_not_hold_up_the_next() {
     // takes the Copy, and B's move stays, so its Job is not ended and
     // wanted again.
     let stuck = |mut s: Snapshot| {
-        s.stuck = vec![b_disk.store];
+        s.stuck = vec![(held.version, b_disk.store)];
         s
     };
     assert_eq!(plan(&stuck(rule(C))), vec![fetched(&held, &c_proton)]);
@@ -765,11 +765,11 @@ fn a_store_of_the_device_holding_the_version_whose_copy_waited_a_day_is_passed_o
 
     let mut c = seen_from(C, ruled(2, 1, 0, &stores, &held));
     assert_eq!(plan(&c), vec![], "A places it itself");
-    c.stuck = vec![a_disk.store];
+    c.stuck = vec![(held.version, a_disk.store)];
     assert_eq!(plan(&c), vec![fetched(&held, &c_proton)]);
     // A, whose disk is reached again, keeps its own move too.
     let mut a = seen_from(A, ruled(2, 1, 0, &stores, &held));
-    a.stuck = vec![a_disk.store];
+    a.stuck = vec![(held.version, a_disk.store)];
     assert_eq!(plan(&a), vec![to(&held, &a_disk)]);
 }
 
@@ -795,11 +795,11 @@ fn a_vault_keeps_a_copy_when_the_only_store_that_could_take_it_waited_a_day() {
     let stores = [&a_vault, &b_vault, &b_disk, &c_vault];
 
     let mut c = seen_from(C, ruled(2, 1, 0, &stores, &held));
-    c.stuck = vec![b_disk.store];
+    c.stuck = vec![(held.version, b_disk.store)];
     // B's Vault ranks first and is not stuck: C waits for it.
     assert_eq!(plan(&c), vec![]);
     let mut b = seen_from(B, ruled(2, 1, 0, &stores, &held));
-    b.stuck = vec![b_disk.store];
+    b.stuck = vec![(held.version, b_disk.store)];
     assert_eq!(
         plan(&b),
         vec![fetched(&held, &b_disk), fetched(&held, &b_vault)]
@@ -856,7 +856,7 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         refused: Vec::new(),
                         removed: Vec::new(),
                         passed_over: Vec::new(),
-                        stuck: stuck.clone(),
+                        stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                     };
                     let moves = plan(&snapshot);
                     let why =
@@ -1056,11 +1056,17 @@ fn a_vault_whose_copy_waited_a_day_does_not_hold_up_the_next() {
 
     let stuck = |device| {
         let mut s = seen_from(device, ruled(2, 1, 0, &stores, &held));
-        s.stuck = vec![b_vault.store];
+        s.stuck = vec![(held.version, b_vault.store)];
         s
     };
     assert_eq!(plan(&stuck(C)), vec![fetched(&held, &c_vault)]);
     assert_eq!(plan(&stuck(B)), vec![fetched(&held, &b_vault)]);
+    // A Version wanted in B's Vault later waits its own day there: another
+    // Version's Job stuck is no help to it, so it gets no Copy more.
+    let later = held_by(&[&a_vault]);
+    let mut s = stuck(C);
+    s.placements = vec![later.clone()];
+    assert_eq!(plan(&s), vec![]);
 }
 
 #[test]
@@ -1140,7 +1146,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     refused: Vec::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
-                    stuck: stuck.clone(),
+                    stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()

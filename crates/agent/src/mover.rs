@@ -200,7 +200,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastCopies, LastHeard, Lease, LibraryRule,
+    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastChanged, LastHeard, Lease, LibraryRule,
     Origin, Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
     VersionId, Versions,
 };
@@ -432,17 +432,13 @@ fn snapshot(
     device: DeviceId,
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
-    jobs: &[Job],
+    stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
 ) -> fridrive_catalog::Result<Snapshot> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     let stores = catalog.read(Stores)?;
-    // No Copy recorded in it for a day while a Job waits there: a disk
-    // unplugged for good or full, a Proton account with no room, or a
-    // Device gone for weeks, not one working through a backlog.
-    let (stuck, _) = health.stuck(&stores, jobs, &catalog.read(LastCopies)?);
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
         .filter(|&d| d != device && health.passed_over(d, heard.get(&d).copied()))
@@ -710,6 +706,8 @@ impl Shared {
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 names_at: 0,
+                unplaced: HashSet::new(),
+                unplaced_at: 0,
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
@@ -824,19 +822,25 @@ impl Mover {
         // has no Job.
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
             let heard = self.shared.catalog.read(LastHeard)?;
+            // Nothing recorded of its Store's Copies for a day while it
+            // waits there: a disk unplugged for good or full, a Proton
+            // account with no room, or a Device gone for weeks, not a
+            // Store working through a backlog.
+            let last_changed = self.shared.catalog.read(LastChanged)?;
+            let (stuck, sticking) = self.shared.health.stuck(&jobs, &last_changed);
             let snapshot = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
                 self.shared.device,
                 unreachable,
                 refused,
-                &jobs,
+                stuck,
                 &heard,
             )?;
-            Ok((jobs, snapshot, heard))
+            Ok((jobs, snapshot, heard, sticking))
         });
         let again = match read {
-            Ok((jobs, snapshot, heard)) => {
+            Ok((jobs, snapshot, heard, sticking)) => {
                 let again = self.want(&snapshot, &jobs, &plan(&snapshot));
                 self.shared.wake_workers(&snapshot.stores);
                 // A Device not passed over yet may be by then, with nothing
@@ -846,9 +850,7 @@ impl Mover {
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
                     .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
-                // So may a Store become stuck.
-                let sticking = (self.shared.catalog.read(LastCopies).ok())
-                    .and_then(|last| self.shared.health.stuck(&snapshot.stores, &jobs, &last).1);
+                // So may a Job become stuck (`sticking`).
                 [again, passing, sticking].into_iter().flatten().min()
             }
             Err(e) => {
@@ -1053,29 +1055,41 @@ enum Next {
 /// as a last resort (ADR 0022): claims each Copy Job of this Vault,
 /// downloads its Version into the Vault as `get` does, and records the
 /// Copy there, ending the Job, so the File is a Placeholder here no more.
-/// A download that fails, as while every Device holding it sleeps, or for
-/// want of room on the Vault's disk, leaves the Job claimed and is tried
-/// again after `RETRY`. No room shows the Vault failing in `fri status`,
-/// an Alert after a day, when the Vault counts as stuck and the next Vault
-/// keeps a Copy too (see `Snapshot::stuck`). Runs until the Agent stops;
-/// `woken` says there may be Jobs.
+/// A Job whose download fails, as while every Device holding it sleeps,
+/// is left claimed; one the Vault's disk has no room for is not claimed.
+/// Either is passed over for `RETRY` while the Jobs after it are tried, so
+/// one Version that cannot be kept now holds up none of the others. No
+/// room shows the Vault failing in `fri status`, an Alert after a day,
+/// when the Vault, with no Copy kept for a day, counts as stuck and the
+/// next Vault keeps a Copy too (see `Snapshot::stuck`). Runs until the
+/// Agent stops; `woken` says there may be Jobs.
 async fn keep(
     shared: Arc<Shared>,
     mut woken: watch::Receiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut said: Option<String> = None;
+    let mut keeping = Keeping::default();
     loop {
         if *stop.borrow() {
             return;
         }
         woken.borrow_and_update();
-        let wait = match keep_one(&shared).await {
-            Ok(true) => {
+        let wait = match keep_one(&shared, &mut keeping).await {
+            Ok(Kept::Done) => {
                 said = None;
                 continue;
             }
-            Ok(false) => None,
+            // The next Job is tried at once.
+            Ok(Kept::Failed(job, why)) => {
+                if keeping.said.get(&job) != Some(&why) {
+                    eprintln!("fridrive-agent: cannot keep a Version in the Vault: {why}");
+                    keeping.said.insert(job, why);
+                }
+                continue;
+            }
+            Ok(Kept::Nothing) => (keeping.skipped.values().min())
+                .map(|&until| until.saturating_duration_since(Instant::now())),
             Err(why) => {
                 if said.as_ref() != Some(&why) {
                     eprintln!("fridrive-agent: cannot keep a Version in the Vault: {why}");
@@ -1098,26 +1112,64 @@ async fn keep(
     }
 }
 
-/// Carries out the next Copy Job of this Vault, if there is one. Returns
-/// whether one was done. Its room is found before the Job is claimed, so
-/// with no room nothing is recorded, and once a Job has waited a day with
-/// no Copy kept in this Vault for as long, the Vault counts as stuck on
-/// every Device (`store_stuck_at`, `Snapshot::stuck`); one keeping a
-/// backlog records a Copy at each Version and never is. With no Job left,
-/// as once another Vault kept the Copy, the Vault is failing no more.
-async fn keep_one(shared: &Shared) -> Result<bool, String> {
+/// What `keep` knows of this Vault's Jobs between tries.
+#[derive(Default)]
+struct Keeping {
+    /// The Jobs that failed, each passed over until the time given.
+    skipped: HashMap<JobId, Instant>,
+    /// The Jobs the Vault's disk last had no room for: the Vault shows
+    /// failing while there is any.
+    no_room: HashSet<JobId>,
+    /// Why each Job last failed, as the log said.
+    said: HashMap<JobId, String>,
+}
+
+/// What came of a try to keep a Version in this Vault.
+enum Kept {
+    /// A Job was carried out.
+    Done,
+    /// No Job is to be tried now.
+    Nothing,
+    /// The Job failed, for the reason given; it is passed over for `RETRY`.
+    Failed(JobId, String),
+}
+
+/// Carries out the next Copy Job of this Vault not passed over, if there
+/// is one. Its room is found before the Job is claimed. A Job that waited
+/// a day with no Copy kept in this Vault for as long, whatever held it up,
+/// counts as stuck on every Device (`Job::stuck_at`, `Snapshot::stuck`);
+/// one keeping a backlog records a Copy at each Version and never is. The
+/// Vault is failing no more once each Job it had no room for has room or
+/// ended, as once another Vault kept the Copy.
+async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String> {
     let vault = shared.here.vault_store;
     let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;
-    let next =
-        (jobs.iter()).find(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == vault));
-    let Some(&Job {
+    let mine: Vec<&Job> = (jobs.iter())
+        .filter(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == vault))
+        .collect();
+    let open = |job: &JobId| mine.iter().any(|j| j.job == *job);
+    let now = Instant::now();
+    keeping
+        .skipped
+        .retain(|job, until| open(job) && *until > now);
+    keeping.said.retain(|job, _| open(job));
+    let short = !keeping.no_room.is_empty();
+    keeping.no_room.retain(|job| open(job));
+    if mine.is_empty() || (short && keeping.no_room.is_empty()) {
+        room_again(shared);
+    }
+    let next = (mine.iter()).find(|j| !keeping.skipped.contains_key(&j.job));
+    let Some(&&Job {
         job,
         kind: JobKind::Copy { version, .. },
         ..
     }) = next
     else {
-        room_again(shared);
-        return Ok(false);
+        return Ok(Kept::Nothing);
+    };
+    let failed = |keeping: &mut Keeping, why: String| {
+        keeping.skipped.insert(job, Instant::now() + shared.retry);
+        Ok(Kept::Failed(job, why))
     };
     let held = (shared
         .catalog
@@ -1128,30 +1180,26 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
     // Kept aside while it downloads, as for a transit fetch, so the two
     // never count on the same room.
     let mut kept = 0;
+    let mut size = 0;
     if !held {
-        let size = (shared.catalog.read(VersionById(version)))
-            .map_err(|e| e.to_string())?
-            .ok_or("the Catalog has no such Version")?
-            .size;
+        size = match shared.catalog.read(VersionById(version)) {
+            Ok(Some(recorded)) => recorded.size,
+            Ok(None) => return failed(keeping, "the Catalog has no such Version".into()),
+            Err(e) => return failed(keeping, e.to_string()),
+        };
         let mut reserved = lock(&shared.reserved);
         if let Err(why) = room_for(&shared.here, size, *reserved) {
-            // Shown failing in `fri status`, an Alert after a day; by then
-            // the next Vault keeps a Copy too (ADR 0022, P4).
             drop(reserved);
-            shared.health.store_failed(vault, &why);
-            if let Some(failing) = shared.health.alert(vault)
-                && lock(&shared.state).alerted.insert(vault)
-            {
-                eprintln!(
-                    "fridrive-agent: alert: the Vault has had no room since {}: {}",
-                    fridrive_protocol::shown_time(failing.since_ms),
-                    failing.why
-                );
-            }
-            return Err(why);
+            no_room(shared, keeping, job, &why);
+            return failed(keeping, why);
         }
         kept = size.saturating_mul(2);
         *reserved += kept;
+        drop(reserved);
+        // Room for this one: failing no more, unless another has none.
+        if keeping.no_room.remove(&job) && keeping.no_room.is_empty() {
+            room_again(shared);
+        }
     }
     let done = async {
         let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
@@ -1168,15 +1216,52 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
             });
         }
         (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
-        // Only a Copy kept shows the Vault has room again: a download that
-        // failed after the room check, as on a full disk, leaves it failing.
-        room_again(shared);
         Ok(true)
     }
     .await;
     let mut reserved = lock(&shared.reserved);
     *reserved = reserved.saturating_sub(kept);
-    done
+    let waiting = *reserved;
+    drop(reserved);
+    match done {
+        Ok(true) => {
+            if keeping.no_room.is_empty() {
+                room_again(shared);
+            }
+            Ok(Kept::Done)
+        }
+        // Not claimed: passed over a while, should it still be listed.
+        Ok(false) => {
+            keeping.skipped.insert(job, Instant::now() + shared.retry);
+            Ok(Kept::Done)
+        }
+        Err(why) => {
+            // A download that failed for want of room, as when the disk
+            // filled meanwhile, shows the Vault failing.
+            if !held && let Err(room) = room_for(&shared.here, size, waiting) {
+                no_room(shared, keeping, job, &room);
+            }
+            failed(keeping, why)
+        }
+    }
+}
+
+/// The Vault's disk has no room for Job `job`, for `why`: shown failing in
+/// `fri status`, an Alert after a day; by then the next Vault keeps a Copy
+/// too (ADR 0022, P4).
+fn no_room(shared: &Shared, keeping: &mut Keeping, job: JobId, why: &str) {
+    let vault = shared.here.vault_store;
+    keeping.no_room.insert(job);
+    shared.health.store_failed(vault, why);
+    if let Some(failing) = shared.health.alert(vault)
+        && lock(&shared.state).alerted.insert(vault)
+    {
+        eprintln!(
+            "fridrive-agent: alert: the Vault has had no room since {}: {}",
+            fridrive_protocol::shown_time(failing.since_ms),
+            failing.why
+        );
+    }
 }
 
 /// This Vault has room again, or nothing to keep: no longer shown failing.
@@ -1234,6 +1319,13 @@ struct Worker {
     /// a write may put a Version's chunks in more packs, as `fri get` of a
     /// Version fetched before through transit packs.
     names_at: u64,
+    /// The Versions in `names_of` with a chunk the Vault held in no pack:
+    /// found again once the Vault's count of writes storing a new chunk
+    /// (`Vault::gained`) moves past `unplaced_at`, as a plain write, such as
+    /// `fri get` of the Version, may have given it one without counting in
+    /// `names_at`.
+    unplaced: HashSet<VersionId>,
+    unplaced_at: u64,
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
@@ -2003,10 +2095,20 @@ impl Worker {
         let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
         let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
         shared.keep_turns(&stores);
-        let writes = lock(&shared.vault).writes();
+        let (writes, gained) = {
+            let vault = lock(&shared.vault);
+            (vault.writes(), vault.gained())
+        };
         if writes != self.names_at {
             self.names_of.clear();
+            self.unplaced.clear();
             self.names_at = writes;
+        }
+        if gained != self.unplaced_at {
+            for version in self.unplaced.drain() {
+                self.names_of.remove(&version);
+            }
+            self.unplaced_at = gained;
         }
         let mut lost = Vec::new();
         let held = match store.list() {
@@ -2268,15 +2370,21 @@ impl Worker {
 
     /// The numbers and names of every pack of this Vault holding a chunk of
     /// `copy`'s Version, own and transit alike, so whichever of them a
-    /// Store holds is checked; found in the Vault once per Version. `None`
-    /// when the Vault cannot tell.
+    /// Store holds is checked; found in the Vault once per Version, and
+    /// again after the Vault stored a new chunk while it held a chunk of
+    /// it in no pack (`unplaced`).
+    /// `None` when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {
             let versions = self.shared.catalog.read(Versions(copy.file)).ok()?;
             let version = vault_version(&versions, copy.version).ok()?;
             let vault = lock(&self.shared.vault);
+            let places = vault.places(&version).ok()?;
+            if places.iter().any(Vec::is_empty) {
+                self.unplaced.insert(copy.version);
+            }
             let mut packs: Vec<u32> = Vec::new();
-            for n in vault.places(&version).ok()?.into_iter().flatten() {
+            for n in places.into_iter().flatten() {
                 if !packs.contains(&n) {
                     packs.push(n);
                 }

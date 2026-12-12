@@ -1383,6 +1383,80 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
 }
 
 #[tokio::test]
+async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_of_reach() {
+    let dirs = dirs();
+    // B's Vault is recorded first; C joins through B and A through C, so
+    // with direct Links alone B never reaches A. B's clock can be moved on.
+    let clock = dirs.home.with_file_name("clock");
+    let b = start_with(
+        &dirs.home,
+        &dirs.cli,
+        &[("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())],
+    )
+    .await;
+    let mut b_client = b.client().await;
+    b_client.init().await.unwrap();
+    b_client.confirm_phrase().await.unwrap();
+    let (a_home, c_home) = (dirs.home.with_file_name("a"), dirs.home.with_file_name("c"));
+    let c = join(&dirs, &b, &c_home, 2).await;
+    let a = join(&dirs, &c, &a_home, 3).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+
+    // B's Vault is to keep A's File first, which it cannot download.
+    a_holds_one_file(&dirs, &a, rule).await;
+    let claimed = || {
+        let jobs = catalog(&dirs.home).read(Jobs).unwrap();
+        jobs.iter()
+            .find_map(|j| j.claim.map(|claim| (j.job, claim)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let tried = loop {
+        if let Some(tried) = claimed() {
+            break tried;
+        }
+        assert!(Instant::now() < deadline, "B never tried its Job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // An hour on, B still holds the Job and tries it; claims do not
+    // count toward a Job being stuck, only Copies recorded do
+    // (`Job::stuck_at`).
+    std::fs::write(&clock, "3600000").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(claimed().map(|(job, _)| job), Some(tried.0));
+
+    // Then C's File, which it can: that Copy is kept all the same.
+    let c_watched = dirs.watched.with_file_name("c-watched");
+    std::fs::create_dir(&c_watched).unwrap();
+    std::fs::write(c_watched.join("photo.jpg"), noise(50_000, 9)).unwrap();
+    c.client().await.add(&c_watched).await.unwrap();
+    let b_vault = (catalog(&dirs.home).read(Stores).unwrap().into_iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holders(&dirs.home).iter().any(|h| h.contains(&b_vault)) {
+        assert!(
+            Instant::now() < deadline,
+            "B's Vault kept nothing: {:?}",
+            holders(&dirs.home)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    let files = b_client.files().await.unwrap().files;
+    let kept: Vec<_> = (files.iter())
+        .filter(|f| !f.placeholder)
+        .map(|f| f.path.file_name().unwrap())
+        .collect();
+    assert_eq!(kept, ["photo.jpg"], "{files:?}");
+}
+
+#[tokio::test]
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.

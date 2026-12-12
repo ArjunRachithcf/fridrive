@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LastCopies, LibraryId,
-    LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId, store_stuck_at,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LastChanged, LibraryId,
+    LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -394,33 +394,32 @@ async fn a_job_needs_a_known_version_store_and_id() {
 }
 
 #[tokio::test]
-async fn a_store_is_stuck_once_a_job_waited_long_enough_with_no_copy_recorded_in_it() {
+async fn a_job_is_stuck_once_it_and_its_stores_last_copy_are_a_day_old() {
     const DAY: u64 = 86_400_000;
     let a = device(1);
     a.record(vec![Fact::DeviceApproved { device: id(1) }])
         .await
         .unwrap();
-    let (version, proton, _) = copy_job(&a).await;
-    let stuck_at = |a: &Device, store| {
+    let (version, proton, first) = copy_job(&a).await;
+    let stuck_at = |a: &Device, job: JobId| {
         let jobs = a.catalog.read(Jobs).unwrap();
-        let last = a.catalog.read(LastCopies).unwrap().get(&store).copied();
-        store_stuck_at(&jobs, store, last, DAY)
+        let job = jobs.iter().find(|j| j.job == job).unwrap();
+        let last = a.catalog.read(LastChanged).unwrap().get(&proton).copied();
+        job.stuck_at(last, DAY)
     };
 
-    // No Job open in another Store: never stuck.
-    assert_eq!(stuck_at(&a, StoreId::new()), None);
     // Never claimed: stuck a day after it was wanted.
-    assert_eq!(stuck_at(&a, proton), Some(1_000 + DAY));
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
     // Claimed and tried again, as on a full Store its Device keeps trying:
     // claims are not progress.
     a.at(DAY / 2);
     a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
-    assert_eq!(stuck_at(&a, proton), Some(1_000 + DAY));
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
 
-    // A Store working through a backlog: each Copy recorded in it puts its
-    // time off, however old the Jobs still waiting there.
+    // A Job wanted later waits a day itself, however old the first.
     let more = VersionId::new();
     let file = a.catalog.read(Placements).unwrap()[0].file;
+    let second = JobId::new();
     a.record(vec![
         Fact::VersionAdded {
             file,
@@ -431,7 +430,7 @@ async fn a_store_is_stuck_once_a_job_waited_long_enough_with_no_copy_recorded_in
             modified_ms: 2,
         },
         Fact::JobWanted {
-            job: JobId::new(),
+            job: second,
             kind: JobKind::Copy {
                 version: more,
                 store: proton,
@@ -440,6 +439,10 @@ async fn a_store_is_stuck_once_a_job_waited_long_enough_with_no_copy_recorded_in
     ])
     .await
     .unwrap();
+    assert_eq!(stuck_at(&a, second), DAY / 2 + DAY);
+
+    // A Store working through a backlog: each Copy recorded in it puts
+    // every Job's time off, however old the Job.
     a.at(DAY - 10);
     a.record(vec![Fact::CopyAdded {
         version,
@@ -447,5 +450,15 @@ async fn a_store_is_stuck_once_a_job_waited_long_enough_with_no_copy_recorded_in
     }])
     .await
     .unwrap();
-    assert_eq!(stuck_at(&a, proton), Some(2 * DAY - 10));
+    assert_eq!(stuck_at(&a, second), 2 * DAY - 10);
+
+    // A Copy lost from it later never moves that back.
+    a.at(DAY);
+    a.record(vec![Fact::CopyLost {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert!(stuck_at(&a, second) >= 2 * DAY - 10);
 }

@@ -37,9 +37,9 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies,
-    LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
-    VersionId, Versions,
+    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastChanged,
+    LastCopies, LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord,
+    Stores, Summary, VersionId, Versions,
 };
 use library::Library;
 
@@ -132,14 +132,9 @@ impl Agent {
             let (last_sync_ms, failing) = health.device(device);
             failing.map(|_| last_sync_ms)
         };
-        // The Jobs waiting in a Store stuck (`Snapshot::stuck`).
-        let (stuck_stores, _) = health.stuck(&stores, &jobs, &last_copies);
-        let stuck: Vec<(VersionId, StoreId)> = (jobs.iter())
-            .map(|j| match j.kind {
-                JobKind::Copy { version, store } => (version, store),
-            })
-            .filter(|(_, store)| stuck_stores.contains(store))
-            .collect();
+        // The Jobs stuck (`Snapshot::stuck`).
+        let last_changed = library.catalog.read(LastChanged).map_err(internal)?;
+        let (stuck, _) = health.stuck(&jobs, &last_changed);
         let (files_short, short) = short_files(
             &library.catalog,
             rule,

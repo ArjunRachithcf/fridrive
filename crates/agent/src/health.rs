@@ -128,37 +128,32 @@ impl Health {
         Some(failing)
     }
 
-    /// How long until `store` is stuck, with a Job of `jobs` open
-    /// `ALERT_AFTER` (a day) and no Copy recorded in it since
-    /// `last_copy_ms` for as long (`store_stuck_at`): zero once it is,
-    /// `None` while it has no Job open. A Store stuck no longer holds up
-    /// the next Store or Vault (ADR 0022, P4).
-    pub fn stuck_in(
-        &self,
-        jobs: &[fridrive_catalog::Job],
-        store: StoreId,
-        last_copy_ms: Option<u64>,
-    ) -> Option<Duration> {
-        let after = self.0.alert_after.as_millis() as u64;
-        let at = fridrive_catalog::store_stuck_at(jobs, store, last_copy_ms, after)?;
-        Some(Duration::from_millis(at.saturating_sub(now_ms())))
-    }
-
-    /// The Stores of `stores` stuck now (`stuck_in`), and how long until
-    /// the next of the others is, if one has a Job open.
+    /// The Copy Jobs of `jobs` stuck now, by Version and Store, open
+    /// `ALERT_AFTER` (a day) with nothing recorded of their Store's Copies
+    /// for as long (`Job::stuck_at`, `last_changed` from `LastChanged`),
+    /// and how long until the next of the others is. A Copy stuck no
+    /// longer holds up the next Store or Vault (ADR 0022, P4).
     pub fn stuck(
         &self,
-        stores: &[fridrive_catalog::StoreRecord],
         jobs: &[fridrive_catalog::Job],
-        last_copies: &std::collections::HashMap<StoreId, u64>,
-    ) -> (Vec<StoreId>, Option<Duration>) {
+        last_changed: &std::collections::HashMap<StoreId, u64>,
+    ) -> (
+        Vec<(fridrive_catalog::VersionId, StoreId)>,
+        Option<Duration>,
+    ) {
+        let after = self.0.alert_after.as_millis() as u64;
+        let now = now_ms();
         let mut stuck = Vec::new();
         let mut next: Option<Duration> = None;
-        for s in stores {
-            match self.stuck_in(jobs, s.store, last_copies.get(&s.store).copied()) {
-                Some(left) if left.is_zero() => stuck.push(s.store),
-                Some(left) => next = Some(next.map_or(left, |n| n.min(left))),
-                None => {}
+        for j in jobs {
+            let fridrive_catalog::JobKind::Copy { version, store } = j.kind;
+            let at = j.stuck_at(last_changed.get(&store).copied(), after);
+            match at.checked_sub(now).filter(|&left| left > 0) {
+                None => stuck.push((version, store)),
+                Some(left) => {
+                    let left = Duration::from_millis(left);
+                    next = Some(next.map_or(left, |n| n.min(left)));
+                }
             }
         }
         (stuck, next)

@@ -10,10 +10,10 @@
 //! short, then any Store while Copies are short, each in the order the
 //! Stores were added. A Store out of reach is passed for the next one this
 //! Device can use; when only another Device's Store comes next, it keeps
-//! its pick, so its Job waits in the Catalog. A Store with a Job open a
-//! day and no Copy recorded in it for as long is stuck, and on every
-//! Device the next Store gives that Copy, so a Store unplugged for good or
-//! full holds up no Copy for long (ADR 0022, P4). The Copy comes from
+//! its pick, so its Job waits in the Catalog. A Job open a day with no
+//! Copy recorded in its Store for as long is stuck, and on every Device
+//! the next Store gives that Copy, so a Store unplugged for good or full
+//! holds up no Copy for long (ADR 0022, P4). The Copy comes from
 //! this Device's Vault, the only place its packs can be made. A Version the
 //! Vault does not hold is fetched for any part it is short of that no
 //! Device whose Vault holds it has a Store of its own to lessen (ADR 0022):
@@ -58,15 +58,16 @@ pub struct Snapshot {
     /// here (ADR 0022, P4). A Device whose Vault holds the Version is never
     /// passed over.
     pub passed_over: Vec<DeviceId>,
-    /// Stores with a Copy Job open for over `ALERT_AFTER` (a day) and no
-    /// Copy recorded in them for as long (`store_stuck_at`), as a disk
-    /// unplugged for good or full, a Proton account with no room, or a
-    /// Device gone for weeks; one working through a backlog records Copies
-    /// and never is. Such a Store, whichever Device reaches it, does not
-    /// hold up the next one, nor a last-resort Copy (ADR 0022, P4), and
-    /// keeps its own move; unless every Device whose Vault holds the
-    /// Version is passed over, when no Store could fetch it either.
-    pub stuck: Vec<StoreId>,
+    /// Copy Jobs, by Version and Store, open for over `ALERT_AFTER` (a
+    /// day) with nothing recorded of that Store's Copies for as long
+    /// (`Job::stuck_at`), as on a disk unplugged for good or full, a
+    /// Proton account with no room, or a Device gone for weeks; a Store
+    /// working through a backlog records Copies and has none. Such a Store,
+    /// whichever Device reaches it, does not hold up the next one for that
+    /// Version, nor a last-resort Copy (ADR 0022, P4), and keeps its own
+    /// move; unless every Device whose Vault holds the Version is passed
+    /// over, when no Store could fetch it either.
+    pub stuck: Vec<(VersionId, StoreId)>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -239,7 +240,7 @@ fn ranked<'a>(
 /// not while every Device whose Vault holds it is passed over, as then
 /// the Store may only be waiting for them, and no other could fetch it.
 fn stuck(snapshot: &Snapshot, placement: &Placement, store: &StoreRecord) -> bool {
-    if !snapshot.stuck.contains(&store.store) {
+    if !snapshot.stuck.contains(&(placement.version, store.store)) {
         return false;
     }
     let mut holders = (snapshot.stores.iter())

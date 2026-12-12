@@ -369,29 +369,23 @@ pub struct Job {
     pub claim: Option<(DeviceId, u64)>,
 }
 
-/// When, in milliseconds since the Unix epoch, the Store `store` counts as
-/// stuck: once one of its `jobs` has been open `after_ms`, and no Copy has
-/// been recorded in it for as long (`last_copy_ms`, from `LastCopies`).
-/// `None` while it has no Job open. Every Device reads the same from its
-/// Catalog. A Store working through a backlog, however slow, records
-/// Copies as it goes, so it never is; one unplugged for good, full or
-/// refusing records none, whether or not its Device still claims its Jobs
-/// to try them. A Store stuck does not hold up the next (ADR 0022, P4).
-pub fn store_stuck_at(
-    jobs: &[Job],
-    store: StoreId,
-    last_copy_ms: Option<u64>,
-    after_ms: u64,
-) -> Option<u64> {
-    let oldest = (jobs.iter())
-        .filter(|j| matches!(j.kind, JobKind::Copy { store: s, .. } if s == store))
-        .map(|j| j.wanted_ms)
-        .min()?;
-    Some(
-        oldest
-            .max(last_copy_ms.unwrap_or(0))
-            .saturating_add(after_ms),
-    )
+impl Job {
+    /// When, in milliseconds since the Unix epoch, this Job counts as
+    /// stuck: once it has been open `after_ms`, and nothing has been
+    /// recorded of its Store's Copies for as long (`last_changed_ms`, from
+    /// `LastChanged`). Every Device reads the same from its Catalog. A
+    /// Store working through a backlog, however slow, records Copies as it
+    /// goes, so none of its Jobs is; one unplugged for good, full or
+    /// refusing records none, whether or not its Device still claims the
+    /// Job to try it. A Job wanted later is not stuck before it has waited
+    /// a day itself. A single Version that takes over a day to put counts
+    /// as stuck too, and gets one Copy more elsewhere. A Copy stuck in one
+    /// Store does not hold up the next (ADR 0022, P4).
+    pub fn stuck_at(&self, last_changed_ms: Option<u64>, after_ms: u64) -> u64 {
+        (self.wanted_ms)
+            .max(last_changed_ms.unwrap_or(0))
+            .saturating_add(after_ms)
+    }
 }
 
 /// A Job this Device holds, from `Catalog::claim`, until `until_ms`.
@@ -1047,6 +1041,23 @@ impl sealed::Run for LastCopies {
     fn run(&self, db: &Connection) -> Result<HashMap<StoreId, u64>> {
         let mut stmt =
             db.prepare("SELECT store, max(recorded_ms) FROM copies WHERE held = 1 GROUP BY store")?;
+        let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// When each Store's Copies last changed, in milliseconds since the Unix
+/// epoch: a Copy recorded in it, or one recorded lost from it, so a Copy
+/// lost or pruned never moves it back. Stores with no Copy ever recorded
+/// are left out.
+pub struct LastChanged;
+
+impl Query for LastChanged {}
+
+impl sealed::Run for LastChanged {
+    type Output = HashMap<StoreId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<StoreId, u64>> {
+        let mut stmt = db.prepare("SELECT store, max(recorded_ms) FROM copies GROUP BY store")?;
         let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
