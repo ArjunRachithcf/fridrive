@@ -771,10 +771,21 @@ impl<'k> Writer<'k> {
         at_ms: u64,
         now: u64,
     ) -> Result<()> {
+        self.append_encoded(db, encode(body), at_ms, now)
+    }
+
+    /// `append`, of a body already encoded: in tests, one of a kind this
+    /// FriDrive cannot read, as a newer one writes.
+    pub(crate) fn append_encoded(
+        &mut self,
+        db: &Connection,
+        body: Vec<u8>,
+        at_ms: u64,
+        now: u64,
+    ) -> Result<()> {
         let hlc = Hlc::after(self.last, now);
         let seq = self.seq + 1;
         let device = self.key.device();
-        let body = encode(body);
         let signing: &SigningKey = &self.key.0;
         let sig = signing
             .sign(&signed_bytes(

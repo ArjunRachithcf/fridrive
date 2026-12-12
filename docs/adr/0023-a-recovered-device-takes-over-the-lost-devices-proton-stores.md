@@ -1,6 +1,6 @@
 # A recovered Device takes over the Proton Stores it recovers from, by an op older Devices hold back
 
-Status: Proposed, 2026-12-12 (#8, PR #148), for Arjun to accept.
+Status: Accepted, 2026-12-12 (#8, PR #148); Arjun may amend it.
 
 ## Context
 
@@ -19,8 +19,8 @@ Two questions:
 
 ## Effects
 
-- **A Device still running elsewhere** holds back every change of the recovered Device, this one included, until it approves it (ADR 0009). No way to approve a recovered Device exists yet. Until one does, the running Device keeps reaching its Store and the recovered Device reaches it too. Packs and Catalog Copies are named by Vault, so the two never write the same pack. The approval path, when it is built, must settle who reaches the Store. It must also settle the recovered Device's `CopyLost` for the running Device's Vault, which is a larger effect of the same premise.
-- **An older Device** that approves the recovered Device holds back its changes from the `ProtonReached` on, until it is updated. No op is half-applied.
+- **A temporary exception to ADR 0022 P3** (one place is reached by the one Device that added it). A Device still running elsewhere holds back every change of the recovered Device, this one included, until it approves it (ADR 0009). No way to approve a recovered Device exists yet, so until one does, the running Device keeps reaching its Store, and the recovered Device reaches it too. Packs and Catalog Copies are named by Vault, so the two never write the same pack. But either can still remove a pack the other counts, such as a pack it finds damaged and puts again. The approval path, when it is built, must settle who reaches the Store, both its writes and its removals. It must also settle the recovered Device's `CopyLost` for the running Device's Vault, which is a larger effect of the same premise.
+- **An older Device** that approves the recovered Device holds back its changes from the first `ProtonReached` on, until it is updated. The recovery's changes are therefore not all-or-nothing there: the ones before that op, such as `StoreReached` for a disk, are taken in, and that op and every later one, such as the `CopyLost`s, are held back. Each change stands on its own, so that is safe. A catalog test checks that a change of an unknown kind is held back with the ones after it.
 - **#127 and #140** (taking over a gone Device's Store when adding one normally) are not settled here; this covers the recover path only.
 
 ## Considered Options

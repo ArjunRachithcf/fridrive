@@ -2042,12 +2042,52 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
     assert!(!new_home.join("library.sqlite").exists());
     assert_eq!(contents(&dirs.proton()), held);
 
+    // Given a downloaded copy of the folder first, as well as the folder:
+    // the Store is still reached in Proton Drive, not at the copy.
+    let downloaded = dirs.home.with_file_name("downloaded");
+    std::fs::create_dir(&downloaded).unwrap();
+    for (name, bytes) in &held {
+        std::fs::write(downloaded.join(name), bytes).unwrap();
+    }
+    // The copy alone recovers, on another Device, but does not reach the
+    // Store, and says so.
+    let other = start(&dirs.home.with_file_name("other"), &dirs.cli).await;
+    let alone = other
+        .client()
+        .await
+        .recover_from(&phrase, std::slice::from_ref(&downloaded), &[])
+        .await
+        .unwrap();
+    assert_eq!((alone.files, alone.versions), (1, 2));
+    assert!(alone.taken_over.is_empty());
+    let [warning] = &alone.warnings[..] else {
+        panic!("{:?}", alone.warnings)
+    };
+    assert!(
+        warning.contains("records as a folder in Proton Drive (recover with --proton"),
+        "{warning}"
+    );
+    drop(other);
     let recovered = client
-        .recover_from(&phrase, &[], &[FOLDER.to_owned()])
+        .recover_from(
+            &phrase,
+            std::slice::from_ref(&downloaded),
+            &[FOLDER.to_owned()],
+        )
         .await
         .unwrap();
     assert_eq!((recovered.files, recovered.versions), (1, 2));
-    assert!(recovered.warnings.is_empty(), "{:?}", recovered.warnings);
+    let [warning] = &recovered.warnings[..] else {
+        panic!("{:?}", recovered.warnings)
+    };
+    assert_eq!(
+        *warning,
+        format!(
+            "{} is the same Store as /my-files/FriDrive in Proton Drive, which this \
+             Device reaches it at; its Catalog Copies were read too",
+            downloaded.display()
+        )
+    );
     // Taking the lost Device's Store over is said.
     let [taken] = &recovered.taken_over[..] else {
         panic!("{:?}", recovered.taken_over)

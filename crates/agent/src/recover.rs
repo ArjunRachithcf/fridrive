@@ -40,7 +40,8 @@ impl std::fmt::Display for Place {
 pub struct Read {
     /// The changes of every Catalog Copy found.
     pub ops: Vec<OpBatch>,
-    /// Each Store, by id, and the place it is in now.
+    /// Each place read, with the Store it holds: one Store may be at
+    /// several, as a folder and a copy of it.
     pub stores: Vec<(StoreId, Place)>,
     /// Catalog Copies passed over, in words.
     pub warnings: Vec<String>,
@@ -111,15 +112,7 @@ pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<R
         }
         let store: StoreId = store.parse().map_err(|_| not_ours())?;
         // A copy of a Store's folder may hold a newer Catalog Copy, so it
-        // is read too; the Store is reached at the first place only.
-        let again = read.stores.iter().find(|(s, _)| *s == store);
-        if let Some((_, first)) = again {
-            read.warnings.push(format!(
-                "{place} is the same Store as {first}, which this Device reaches it at; \
-                 its Catalog Copies were read too"
-            ));
-        }
-        let again = again.is_some();
+        // is read too; `Library::recover` picks the place to reach it at.
         let opened: Box<dyn Store> = match place {
             Place::Disk(folder) => Box::new(LocalDisk::open(folder.clone(), &marker)),
             Place::Proton(folder) => Box::new(ProtonDrive::open(proton_cli(), folder, &marker)),
@@ -138,9 +131,7 @@ pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<R
             (found.passed_over.into_iter().chain(found.left_out))
                 .map(|why| format!("{place}: {why}")),
         );
-        if !again {
-            read.stores.push((store, place.clone()));
-        }
+        read.stores.push((store, place.clone()));
     }
     if read.ops.is_empty() {
         return Err(Refused::Failed(

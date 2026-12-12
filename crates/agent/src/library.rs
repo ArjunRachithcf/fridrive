@@ -678,12 +678,53 @@ async fn take_in(
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
     let mut reached = Vec::new();
     let mut taken_over = Vec::new();
+    // Each Store is reached at the first place given that is of its kind:
+    // a folder on a disk holding a Proton Store's packs, as one
+    // downloaded, is not that Store, though its Catalog Copies were read.
+    let mut stores = stores;
+    let mut seen = Vec::new();
+    stores.retain(|given| {
+        let first = !seen.contains(given);
+        seen.push(given.clone());
+        first
+    });
+    let mut at: Vec<(StoreId, Place)> = Vec::new();
+    for (store, place) in &stores {
+        let kind = known.iter().find(|s| s.store == *store).map(|s| &s.kind);
+        let fits = matches!(
+            (kind, place),
+            (Some(StoreKind::LocalDisk { .. }), Place::Disk(_))
+                | (Some(StoreKind::Proton { .. }), Place::Proton(_))
+        );
+        if fits && !at.iter().any(|(s, _)| s == store) {
+            at.push((*store, place.clone()));
+        }
+    }
     for (store, place) in stores {
         let kind = known.iter().find(|s| s.store == store).map(|s| &s.kind);
-        // A folder on a disk holding a Proton Store's packs, as one
-        // downloaded, is not that Store.
-        match (kind, place) {
-            (Some(StoreKind::LocalDisk { .. }), Place::Disk(path)) => {
+        match (kind, at.iter().find(|(s, _)| *s == store)) {
+            (None, _) => warn(format!(
+                "the recovered Catalog does not know the Store in {place}, so its Copies \
+                 are not used"
+            )),
+            (Some(_), Some((_, reached_at))) if *reached_at != place => warn(format!(
+                "{place} is the same Store as {reached_at}, which this Device reaches it \
+                 at; its Catalog Copies were read too"
+            )),
+            (Some(kind), None) => warn(format!(
+                "{place} holds the Store the recovered Catalog records as {}, so this \
+                 Device does not reach it there; its Catalog Copies were read",
+                match kind {
+                    StoreKind::Vault { .. } => "a Device's Vault",
+                    StoreKind::LocalDisk { .. } => "a folder on a disk",
+                    StoreKind::Proton { .. } =>
+                        "a folder in Proton Drive (recover with --proton to reach it)",
+                }
+            )),
+            (Some(StoreKind::LocalDisk { .. }), Some(_)) => {
+                let Place::Disk(path) = place else {
+                    unreachable!("only a folder on a disk fits")
+                };
                 reached.push(Fact::StoreReached {
                     store,
                     device: this,
@@ -693,8 +734,10 @@ async fn take_in(
             // Every other Device is taken as lost, as their Vaults are
             // below; one still running elsewhere holds this back until it
             // approves this Device (ADR 0009, 0023). Said, not silent.
-            (Some(StoreKind::Proton { device, .. }), Place::Proton(folder)) => {
-                let place = Place::Proton(folder.clone());
+            (Some(StoreKind::Proton { device, .. }), Some(_)) => {
+                let Place::Proton(folder) = place.clone() else {
+                    unreachable!("only a folder in Proton Drive fits")
+                };
                 taken_over.push(format!(
                     "{place}, which Device {} reached",
                     &device.to_string()[..8]
@@ -705,10 +748,7 @@ async fn take_in(
                     folder,
                 });
             }
-            (_, place) => warn(format!(
-                "the recovered Catalog does not know the Store in {place}, so its Copies \
-                 are not used"
-            )),
+            (Some(StoreKind::Vault { .. }), Some(_)) => unreachable!("a Vault never fits"),
         }
     }
     // The lost Devices' Vaults went with them, so their Copies no longer
