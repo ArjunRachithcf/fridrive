@@ -12,6 +12,9 @@
 #              without it every other command says to log in first
 #   offline    every command fails, as without a network
 #   hold       uploads wait while it is there, as a slow upload does
+#   hold-after uploads of packs, not Catalog Copies' (catalog-*), wait while
+#              it is there once their files are in place, so a test can
+#              stop FriDrive between a put and what it records after
 #   hang       listings wait while it is there, as on a network that
 #              stalls
 #   draft      files show no finished upload (no active revision)
@@ -65,6 +68,10 @@ wait_while() {
     kill -0 "$PPID" 2> /dev/null || exit 1
     sleep 0.05
   done
+  # Nor goes on for a program killed during the last wait. A real CLI
+  # orphaned midway may finish its upload; tests that need that put it
+  # in place before the wait (hold-after).
+  kill -0 "$PPID" 2> /dev/null || exit 1
 }
 
 # The SHA-1 of each file named, one a line, in one run for them all.
@@ -183,6 +190,10 @@ case "$1 $2" in
       tmp="$root/uploading.$$"
       cp "$local_file" "$tmp" && mv "$tmp" "$target"
       moved=$((moved + 1))
+      case "$(basename "$local_file")" in
+        catalog-*) ;;
+        *.pack) wait_while "$root/hold-after" ;;
+      esac
     done
     transfer $moved $skipped $failed
     ;;

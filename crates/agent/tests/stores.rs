@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Media, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -129,6 +131,63 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
             offsite: 0
         })
     );
+}
+
+#[tokio::test]
+async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot_be_met() {
+    let (root, home, watched, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+
+    // Each Store's kind of media, whether it is offsite, and whether it is
+    // on this Device's own disk, as a Store added on the same disk is.
+    let status = client.status().await.unwrap();
+    let parts: Vec<_> = (status.stores.iter())
+        .map(|s| (s.media, s.offsite, s.own_disk))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            (Media::DeviceDisk, false, false),
+            (Media::ExternalDisk, false, true)
+        ]
+    );
+    assert_eq!(status.unmeetable, None, "no Rule yet");
+
+    // Two Stores, of two kinds, none offsite: an offsite Copy cannot be had.
+    let rule = |offsite| Rule {
+        min_copies: 2,
+        media: 2,
+        offsite,
+    };
+    client.set_rule(rule(1)).await.unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(
+        status.unmeetable,
+        Some(Unmeetable {
+            stores: 2,
+            media: vec![Media::DeviceDisk, Media::ExternalDisk],
+            offsite: 0,
+        })
+    );
+
+    // A Rule they can meet, with the disk unplugged: a File held only in
+    // the Vault is short of a Copy and of a kind of media, and waits for
+    // no other Device.
+    std::fs::rename(&disk, root.path().join("away")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    client.set_rule(rule(0)).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&watched).await.unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(status.unmeetable, None);
+    assert_eq!(status.files_short, 1, "{status:?}");
+    let short = &status.short[0];
+    assert_eq!((short.copies, short.media, short.offsite), (1, 1, 0));
+    assert_eq!(short.waits_for, None);
+    // Unplugged, it is no longer told to be on this Device's disk.
+    assert!(!status.stores[1].own_disk, "{status:?}");
 }
 
 #[tokio::test]

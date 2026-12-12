@@ -10,10 +10,10 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
-    JoinCode, Line, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response, Restore,
-    Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status,
-    StoreEntry, StoreStatus, SyncStatus, VersionEntry, VersionsOf, home, method, read_line,
-    socket_path,
+    JoinCode, Line, Media, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response,
+    Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
+    Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitsFor,
+    home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -98,6 +98,7 @@ impl Agent {
                 stores: Vec::new(),
                 alerts: Vec::new(),
                 rule: None,
+                unmeetable: None,
                 files_short: 0,
                 short: Vec::new(),
                 questions: 0,
@@ -116,8 +117,28 @@ impl Agent {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        let (files_short, short) =
-            short_files(&library.catalog, rule, &stores).map_err(internal)?;
+        // Every current Device's Stores, asleep or unplugged ones included,
+        // count for what the Rule can have (ADR 0022, P5).
+        let current: Vec<StoreRecord> = (stores.iter())
+            .filter(|s| devices.contains(&s.kind.device()))
+            .cloned()
+            .collect();
+        let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        let health = &library.health;
+        let asleep = |device: DeviceId| {
+            let (last_sync_ms, failing) = health.device(device);
+            failing.map(|_| last_sync_ms)
+        };
+        let (files_short, short) = short_files(
+            &library.catalog,
+            rule,
+            &stores,
+            library.device,
+            &current,
+            asleep,
+        )
+        .map_err(internal)?;
+        let vault_disk = disk::of(&self.home).ok();
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
             problems.push(format!(
@@ -174,6 +195,8 @@ impl Agent {
             stores: stores
                 .into_iter()
                 .map(|s| {
+                    let (media, offsite) = (media(s.kind.media()), s.kind.offsite());
+                    let own_disk = own_disk(library, &s, vault_disk.as_deref());
                     let (kind, device) = match s.kind {
                         StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
                         StoreKind::LocalDisk { path, device } => {
@@ -199,6 +222,9 @@ impl Agent {
                         last_copy_ms: last_copies.get(&s.store).copied(),
                         // Only this Device knows how its own Stores do.
                         failing: here.then(|| library.health.store(s.store)).flatten(),
+                        media,
+                        offsite,
+                        own_disk,
                     }
                 })
                 .collect(),
@@ -207,6 +233,7 @@ impl Agent {
                 media: r.media,
                 offsite: r.offsite,
             }),
+            unmeetable,
             files_short,
             short,
             problems,
@@ -1053,28 +1080,49 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
     )
 }
 
-/// How many Files have a Version below `rule`'s minimum, and the first
-/// `SHORT_LISTED` of them, each with the fewest Copies any Version has.
+/// How many Files have a Version short of `rule`, and the first
+/// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
+/// offsite Copies any short Version has, and the Device it waits for when
+/// every short Version waits for one, while the Stores can meet the Rule.
+/// `current` are the Stores of every current Device, `here` this Device,
+/// and `asleep` says when a Device was last seen if it is unreached now.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
     stores: &[StoreRecord],
+    here: DeviceId,
+    current: &[StoreRecord],
+    asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
 ) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
     let Some(rule) = rule else {
         return Ok((0, Vec::new()));
     };
+    let can_be_met = unmeetable(rule, current).is_none();
     let mut order = Vec::new();
-    let mut fewest: HashMap<FileId, u32> = HashMap::new();
+    let mut fewest: HashMap<FileId, (u32, u32, u32)> = HashMap::new();
+    // The short Versions of the Files listed, to tell what they wait for.
+    let mut versions: HashMap<FileId, Vec<fridrive_catalog::Placement>> = HashMap::new();
     for placement in catalog.read(Placements)? {
-        if rule.missing(&placement, stores) == 0 {
+        let short = rule.short(&placement, stores);
+        if short.copies.max(short.media).max(short.offsite) == 0 {
             continue;
         }
+        // What it holds: what the Rule asks for, less what it is short of.
         let copies = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
-        let held = fewest.entry(placement.file).or_insert_with(|| {
+        let media = rule.media - short.media;
+        let offsite = rule.offsite - short.offsite;
+        let file = fewest.entry(placement.file).or_insert_with(|| {
             order.push(placement.file);
-            copies
+            (copies, media, offsite)
         });
-        *held = (*held).min(copies);
+        *file = (file.0.min(copies), file.1.min(media), file.2.min(offsite));
+        if order
+            .iter()
+            .take(SHORT_LISTED)
+            .any(|f| *f == placement.file)
+        {
+            versions.entry(placement.file).or_default().push(placement);
+        }
     }
     let mut short = Vec::new();
     for file in order.iter().take(SHORT_LISTED) {
@@ -1085,12 +1133,107 @@ fn short_files(
                 None => continue,
             },
         };
+        let (copies, media, offsite) = fewest[file];
+        // It waits for a Device only when every short Version does.
+        let mut waits = None;
+        if can_be_met {
+            for placement in &versions[file] {
+                waits = waits_for(rule, placement, stores, here, current, &asleep);
+                if waits.is_none() {
+                    break;
+                }
+            }
+        }
         short.push(ShortFile {
             path,
-            copies: fewest[file],
+            copies,
+            media,
+            offsite,
+            waits_for: waits.map(|device| WaitsFor {
+                device: device.to_string(),
+                last_seen_ms: asleep(device).flatten(),
+            }),
         });
     }
     Ok((order.len() as u64, short))
+}
+
+/// The Device `placement`'s Version waits for, when it is short only
+/// because that Device is asleep or unreached. The Devices whose Stores
+/// would lessen what it is short of must act, a Vault only as a last
+/// resort, when no other Store would (ADR 0022); and one of them must hold
+/// the Version in its Vault, or else fetch it from a Device that does.
+/// When every Device acting is unreached, it waits for the first of them;
+/// when none of them holds it and every Device holding it is unreached, for
+/// the first of those.
+fn waits_for(
+    rule: fridrive_catalog::Rule,
+    placement: &fridrive_catalog::Placement,
+    stores: &[StoreRecord],
+    here: DeviceId,
+    current: &[StoreRecord],
+    asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
+) -> Option<DeviceId> {
+    let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
+    let helping: Vec<&StoreRecord> = (current.iter())
+        .filter(|s| rule.helps(placement, stores, s.store))
+        .collect();
+    let others: Vec<&StoreRecord> = helping.iter().copied().filter(|s| !is_vault(s)).collect();
+    let acting: Vec<DeviceId> = (if others.is_empty() { helping } else { others })
+        .iter()
+        .map(|s| s.kind.device())
+        .collect();
+    let awake = |d: &DeviceId| *d == here || asleep(*d).is_none();
+    if !acting.iter().any(awake) {
+        return acting.first().copied();
+    }
+    let holders: Vec<DeviceId> = (current.iter())
+        .filter(|s| is_vault(s) && placement.stores.contains(&s.store))
+        .map(|s| s.kind.device())
+        .collect();
+    if acting.iter().any(|d| holders.contains(d)) || holders.iter().any(awake) {
+        return None;
+    }
+    holders.first().copied()
+}
+
+/// What the Stores `current` give toward `rule`, when they cannot meet it
+/// whatever is placed: too few for its Copies (each Store holds a Version
+/// once), of too few kinds of media, or too few offsite.
+fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<Unmeetable> {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let mut kinds: Vec<_> = current.iter().map(|s| s.kind.media()).collect();
+    kinds.sort();
+    kinds.dedup();
+    let stores = count(current.len());
+    let offsite = count(current.iter().filter(|s| s.kind.offsite()).count());
+    let met =
+        stores >= rule.min_copies && count(kinds.len()) >= rule.media && offsite >= rule.offsite;
+    (!met).then(|| Unmeetable {
+        stores,
+        media: kinds.into_iter().map(media).collect(),
+        offsite,
+    })
+}
+
+fn media(media: fridrive_catalog::Media) -> Media {
+    match media {
+        fridrive_catalog::Media::DeviceDisk => Media::DeviceDisk,
+        fridrive_catalog::Media::ExternalDisk => Media::ExternalDisk,
+        fridrive_catalog::Media::Cloud => Media::Cloud,
+    }
+}
+
+/// Whether `store` is a local-disk Store this Device reaches, there now
+/// (its marker in place), on the disk its Vault is on, `vault_disk`.
+fn own_disk(library: &Library, store: &StoreRecord, vault_disk: Option<&str>) -> bool {
+    let StoreKind::LocalDisk { device, path } = &store.kind else {
+        return false;
+    };
+    let marker = format!("{} {}", library.id, store.store);
+    *device == library.device
+        && fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
+        && disk::of(path).ok().as_deref() == vault_disk
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
