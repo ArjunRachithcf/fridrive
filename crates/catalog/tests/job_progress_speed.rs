@@ -137,9 +137,9 @@ async fn time(ended: usize, open: usize) -> Duration {
     took
 }
 
-/// Catches the quadratic query coming back, fast enough for every run: at
-/// 5,000 × 5,000 Jobs the join it replaced took 40 s in a debug build;
-/// now milliseconds. The bound leaves a slow CI runner room.
+/// Catches the quadratic query coming back, fast enough for every run: the
+/// join it replaced fails this many times over (see the benchmark below);
+/// now it takes milliseconds. The bound leaves a slow CI runner room.
 #[tokio::test]
 async fn a_large_backlog_reads_its_progress_quickly() {
     let took = time(5_000, 5_000).await;
@@ -160,12 +160,13 @@ async fn benchmark_reading_job_progress() {
 /// The progress read is the one its definition gives, as a join of every
 /// open Job with the ended Jobs ahead of it in its Store, over Jobs in
 /// several Stores, wanted at the same and different times, ended with a
-/// Copy, with a Copy lost since, or with none.
+/// Copy, with a Copy lost since, or with none, and a Store with open Jobs
+/// but none ended with a Copy held.
 #[tokio::test]
 async fn progress_is_the_newest_copy_of_a_job_ended_ahead_in_its_store() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("catalog.db");
-    let library = library(Db::File(db.clone()), 3).await;
+    let library = library(Db::File(db.clone()), 4).await;
     let ends = [End::Open, End::Copied, End::Lost, End::Dropped, End::Copied];
     // Wanted at a time that rises and falls.
     for step in 0..40u64 {
@@ -182,6 +183,15 @@ async fn progress_is_the_newest_copy_of_a_job_ended_ahead_in_its_store() {
         // recorded later can be of a Job wanted earlier.
         library.jobs(at, 2_000 - step * 7, &jobs).await;
     }
+    // The fourth Store: Jobs open, ended with a Copy lost, or with none.
+    let none = [
+        (3, End::Open),
+        (3, End::Lost),
+        (3, End::Dropped),
+        (3, End::Open),
+    ];
+    library.jobs(90, 95, &none).await;
+    library.jobs(130, 2_100, &none).await;
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let mut stmt = conn
@@ -200,5 +210,16 @@ async fn progress_is_the_newest_copy_of_a_job_ended_ahead_in_its_store() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert!(defined.len() > 10, "{defined:?}");
-    assert_eq!(library.catalog.read(JobProgress).unwrap(), defined);
+    let progress = library.catalog.read(JobProgress).unwrap();
+    assert_eq!(progress, defined);
+    let mut stmt = conn
+        .prepare("SELECT id FROM jobs WHERE store = ?1 AND ended = 0")
+        .unwrap();
+    let unprogressed: Vec<JobId> = stmt
+        .query_map([library.stores[3].0], |r| Ok(JobId(r.get(0)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(unprogressed.len(), 4);
+    assert!(unprogressed.iter().all(|job| !progress.contains_key(job)));
 }

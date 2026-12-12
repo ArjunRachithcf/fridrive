@@ -1187,11 +1187,11 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
 
 /// How many Files have a Version short of `rule`, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
-/// offsite Copies any short Version has, and the Device it waits for when
-/// `waited` the Store a Version's Copy is stuck in and handed on from (`Snapshot::stuck`), and
+/// offsite Copies any short Version has, and the Device it waits for.
 /// `current` are the Stores of every current Device, `here` this Device,
-/// `stuck` the Copy Jobs that waited a day untried (`Snapshot::stuck`), and
-/// `asleep` says when a Device was last seen if it is unreached now.
+/// `waited` gives the Store a Version's Copy has waited over a day in and
+/// is handed on from (`Snapshot::stuck`), and `asleep` says when a Device
+/// was last seen if it is unreached now.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,

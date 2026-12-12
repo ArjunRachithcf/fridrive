@@ -1075,8 +1075,8 @@ impl sealed::Run for JobProgress {
     fn run(&self, db: &Connection) -> Result<HashMap<JobId, u64>> {
         // Each Store's ended Jobs with a Copy held, in the order wanted, with
         // the newest such Copy so far; then a binary search per open Job.
-        // Joining every open Job with every ended one took 33 s at 10,000 of
-        // each (#131).
+        // Joining every open Job with every ended one took 46 s at 10,000 of
+        // each, in release (#131).
         let mut ahead: HashMap<StoreId, Vec<(u64, u64)>> = HashMap::new();
         let mut stmt = db.prepare(
             "SELECT k.store, k.wanted_ms, c.recorded_ms FROM jobs k
