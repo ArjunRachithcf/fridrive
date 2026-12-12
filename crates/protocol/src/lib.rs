@@ -820,7 +820,8 @@ impl RpcError {
     /// No File at the path asked for, or no Version of it at the time asked for.
     pub const NOT_FOUND: i64 = -32003;
     /// Not possible right now: the File is being written, or its watched
-    /// folder is missing; try again later.
+    /// folder is missing, or a Store to add is another Device's whose
+    /// record has not reached this one; try again later.
     pub const BUSY: i64 = -32004;
     /// A join that did not go through: the other Device could not be
     /// reached, refused the connection, or the request was not approved.
