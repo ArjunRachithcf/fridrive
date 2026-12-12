@@ -160,11 +160,13 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
     }
     let held = (catalog.read(HeldIn {
         store: here.vault_store,
-        versions: gone.iter().copied().collect(),
+        versions: gone.iter().chain(&again).copied().collect(),
     }))
     .map_err(fail)?;
     let (busy, lost) = (busy(here)?, lost_by_another(here)?);
-    again.extend(held.iter().copied());
+    // Held here now: one held when read but let go again since stays on
+    // the list.
+    again = held.clone();
     let mut still = HashSet::new();
     for v in gone {
         if !held.contains(&v) && !busy.contains(&v) && !lost.contains(&v) {
@@ -587,8 +589,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("a"), root.path().join("b"));
         let world = World::new(&a).await;
-        let mut let_go = HashSet::new();
+        let (mut let_go, mut order) = (HashSet::new(), Vec::new());
         let mut keys: Vec<FileKey> = Vec::new();
+        let mut saved = Vec::new();
         for i in 0..6u64 {
             let file = world.file(&format!("/f{i}")).await;
             // Some Files added beside another, under its key (ADR 0011).
@@ -600,10 +603,13 @@ mod tests {
             let base = noise(1_500_000, 10 + i % 3);
             for j in 0..3u64 {
                 let content = [base.clone(), noise(400_000, 100 * i + j)].concat();
-                let (v, _) = world.save(file, &key, &content).await;
-                if (i + j) % 2 == 0 {
+                let (v, written) = world.save(file, &key, &content).await;
+                // Every Version of one File, so whole packs go.
+                if i == 1 || (i + j) % 2 == 0 {
                     let_go.insert(v);
+                    order.push(v);
                 }
+                saved.push(serde_json::to_vec(&written).unwrap());
                 if j == 1 {
                     lock(&world.vault).close().unwrap();
                 }
@@ -612,8 +618,32 @@ mod tests {
         for v in &let_go {
             world.release(*v).await;
         }
+        // More Versions than one page holds, held nowhere: copies of a
+        // Version kept, and last of all, on the last page, one of the
+        // first Version let go, whose chunks it then keeps.
+        let mut facts = Vec::new();
+        for n in 0..PAGE as usize + 200 {
+            let (file, path) = (FileId::new(), PathBuf::from(format!("/many/{n}")));
+            let (version, content) = match n {
+                0 => (VersionId([0xff; 16]), saved[14].clone()),
+                _ => (VersionId::new(), saved[1].clone()),
+            };
+            facts.push(Fact::FileAdded {
+                file,
+                path: path.clone(),
+            });
+            facts.push(Fact::VersionAdded {
+                file,
+                version,
+                path,
+                content,
+                size: 1,
+                modified_ms: 1,
+            });
+        }
+        world.record(facts).await;
         // One let go is being put into another Store of this Device.
-        let busy = *let_go.iter().next().unwrap();
+        let busy = order[0];
         (world.record(vec![Fact::JobWanted {
             job: JobId::new(),
             kind: JobKind::Copy {
@@ -624,7 +654,7 @@ mod tests {
         .await;
         // and one held, into another Device's Store, which this Device
         // never puts.
-        let other = *let_go.iter().nth(1).unwrap();
+        let other = order[1];
         (world.record(vec![Fact::JobWanted {
             job: JobId::new(),
             kind: JobKind::Copy {
@@ -650,6 +680,122 @@ mod tests {
         assert_eq!(before.done, now.done);
         assert!(!now.done.contains(&busy));
         assert_eq!(packs_on_disk(&a), packs_on_disk(&b));
+        // Kept by its copy on the last page.
+        let first: Version = serde_json::from_slice(&saved[14]).unwrap();
+        assert!(world.reads(&first).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_version_synced_below_the_page_read_while_the_catalog_is_read_keeps_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        let key = lock(&world.vault).new_file_key().unwrap();
+        let first = noise(3_000_000, 5);
+        let (v1, _) = world.save(file, &key, &first).await;
+        lock(&world.vault).close().unwrap();
+        world.release(v1).await;
+
+        let Waiting::Read(read) = read(&world.here(), &HashSet::from([v1])).unwrap() else {
+            panic!("nothing to forget")
+        };
+        // Taken in from another Device meanwhile, under an id before every
+        // page already read, and held nowhere here.
+        let theirs = lock(&world.vault).write(&key, first.as_slice()).unwrap();
+        lock(&world.vault).settle(&theirs);
+        (world.record(vec![Fact::VersionAdded {
+            file,
+            version: VersionId([0; 16]),
+            path: PathBuf::from("/a"),
+            content: serde_json::to_vec(&theirs).unwrap(),
+            size: first.len() as u64,
+            modified_ms: 2,
+        }]))
+        .await;
+        finish(&world.here(), *read).unwrap().unwrap();
+
+        assert_eq!(world.reads(&theirs), Some(first));
+    }
+
+    #[tokio::test]
+    async fn a_version_lost_by_another_devices_word_while_the_catalog_is_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        let key = lock(&world.vault).new_file_key().unwrap();
+        let (v1, written) = world.save(file, &key, &noise(3_000_000, 6)).await;
+        lock(&world.vault).close().unwrap();
+        // Another Device, as a recovered one taking this one's Stores
+        // over, records it lost first, unknown here until the Catalog
+        // has been read: then its word is the last that changed it.
+        let other_key = DeviceKey::from_bytes(&[8; 32]);
+        let them = other_key.device();
+        let other = Catalog::open(
+            Db::Memory,
+            LibraryId([4; 16]),
+            other_key,
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        (other.record(
+            Origin::User,
+            vec![Fact::DeviceApproved {
+                device: world.device,
+            }],
+        ))
+        .await
+        .unwrap();
+        (other.merge(world.catalog.ops_after(&Default::default()).unwrap()))
+            .await
+            .unwrap();
+        (other.record(
+            Origin::User,
+            vec![Fact::CopyLost {
+                version: v1,
+                store: world.store,
+            }],
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        world.release(v1).await;
+        let Waiting::Read(read) = read(&world.here(), &HashSet::from([v1])).unwrap() else {
+            panic!("nothing to forget")
+        };
+        world
+            .record(vec![Fact::DeviceApproved { device: them }])
+            .await;
+        (world
+            .catalog
+            .merge(other.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+        let forgotten = finish(&world.here(), *read).unwrap().unwrap();
+
+        assert_eq!(world.reads(&written), Some(noise(3_000_000, 6)));
+        assert_eq!(forgotten.forgot.freed, 0);
+        assert!(forgotten.done.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_held_when_read_and_let_go_again_before_the_vault_is_held_stays_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        let key = lock(&world.vault).new_file_key().unwrap();
+        let (v1, _) = world.save(file, &key, &noise(1_000_000, 7)).await;
+        let (v2, _) = world.save(file, &key, &noise(1_000_000, 8)).await;
+        world.release(v1).await;
+        // v2 is on the list but held here again, as after `fri get`.
+        let let_go = HashSet::from([v1, v2]);
+
+        let Waiting::Read(read) = read(&world.here(), &let_go).unwrap() else {
+            panic!("nothing to forget")
+        };
+        world.release(v2).await;
+        let forgotten = finish(&world.here(), *read).unwrap().unwrap();
+
+        assert_eq!(forgotten.done, HashSet::from([v1]));
     }
 
     /// How long the Vault is held while forgetting one Version in a large
