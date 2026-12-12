@@ -1054,9 +1054,9 @@ async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
 /// How many Files have a Version short of `rule`, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
 /// offsite Copies any short Version has, and the Device it waits for when
-/// every short Version waits for one. `current` are the Stores of every
-/// current Device, `here` this Device, and `asleep` says when a Device
-/// was last seen if it is unreached now.
+/// every short Version waits for one, while the Stores can meet the Rule.
+/// `current` are the Stores of every current Device, `here` this Device,
+/// and `asleep` says when a Device was last seen if it is unreached now.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
@@ -1068,8 +1068,11 @@ fn short_files(
     let Some(rule) = rule else {
         return Ok((0, Vec::new()));
     };
+    let can_be_met = unmeetable(rule, current).is_none();
     let mut order = Vec::new();
-    let mut fewest: HashMap<FileId, (u32, u32, u32, Option<DeviceId>)> = HashMap::new();
+    let mut fewest: HashMap<FileId, (u32, u32, u32)> = HashMap::new();
+    // The short Versions of the Files listed, to tell what they wait for.
+    let mut versions: HashMap<FileId, Vec<fridrive_catalog::Placement>> = HashMap::new();
     for placement in catalog.read(Placements)? {
         let short = rule.short(&placement, stores);
         if short.copies.max(short.media).max(short.offsite) == 0 {
@@ -1079,17 +1082,18 @@ fn short_files(
         let copies = u32::try_from(placement.stores.len()).unwrap_or(u32::MAX);
         let media = rule.media - short.media;
         let offsite = rule.offsite - short.offsite;
-        let waits = waits_for(rule, &placement, stores, here, current, &asleep);
         let file = fewest.entry(placement.file).or_insert_with(|| {
             order.push(placement.file);
-            (copies, media, offsite, waits)
+            (copies, media, offsite)
         });
-        *file = (
-            file.0.min(copies),
-            file.1.min(media),
-            file.2.min(offsite),
-            file.3.and(waits),
-        );
+        *file = (file.0.min(copies), file.1.min(media), file.2.min(offsite));
+        if order
+            .iter()
+            .take(SHORT_LISTED)
+            .any(|f| *f == placement.file)
+        {
+            versions.entry(placement.file).or_default().push(placement);
+        }
     }
     let mut short = Vec::new();
     for file in order.iter().take(SHORT_LISTED) {
@@ -1100,7 +1104,17 @@ fn short_files(
                 None => continue,
             },
         };
-        let (copies, media, offsite, waits) = fewest[file];
+        let (copies, media, offsite) = fewest[file];
+        // It waits for a Device only when every short Version does.
+        let mut waits = None;
+        if can_be_met {
+            for placement in &versions[file] {
+                waits = waits_for(rule, placement, stores, here, current, &asleep);
+                if waits.is_none() {
+                    break;
+                }
+            }
+        }
         short.push(ShortFile {
             path,
             copies,
@@ -1116,10 +1130,13 @@ fn short_files(
 }
 
 /// The Device `placement`'s Version waits for, when it is short only
-/// because that Device is asleep or unreached: the Devices whose Stores
-/// would lessen what it is short of must act, and when this Device is one
-/// of them without the Version in its Vault, it needs a Device whose Vault
-/// holds it. When every Device it needs is unreached, the first of them.
+/// because that Device is asleep or unreached. The Devices whose Stores
+/// would lessen what it is short of must act, a Vault only as a last
+/// resort, when no other Store would (ADR 0022); and one of them must hold
+/// the Version in its Vault, or else fetch it from a Device that does.
+/// When every Device acting is unreached, it waits for the first of them;
+/// when none of them holds it and every Device holding it is unreached, for
+/// the first of those.
 fn waits_for(
     rule: fridrive_catalog::Rule,
     placement: &fridrive_catalog::Placement,
@@ -1128,25 +1145,27 @@ fn waits_for(
     current: &[StoreRecord],
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
 ) -> Option<DeviceId> {
-    let acting: Vec<DeviceId> = (current.iter())
+    let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
+    let helping: Vec<&StoreRecord> = (current.iter())
         .filter(|s| rule.helps(placement, stores, s.store))
+        .collect();
+    let others: Vec<&StoreRecord> = helping.iter().copied().filter(|s| !is_vault(s)).collect();
+    let acting: Vec<DeviceId> = (if others.is_empty() { helping } else { others })
+        .iter()
         .map(|s| s.kind.device())
         .collect();
-    let mut needed: Vec<DeviceId> = if acting.contains(&here) {
-        (current.iter())
-            .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
-            .filter(|s| placement.stores.contains(&s.store))
-            .map(|s| s.kind.device())
-            .collect()
-    } else {
-        acting
-    };
-    if needed.contains(&here) {
+    let awake = |d: &DeviceId| *d == here || asleep(*d).is_none();
+    if !acting.iter().any(awake) {
+        return acting.first().copied();
+    }
+    let holders: Vec<DeviceId> = (current.iter())
+        .filter(|s| is_vault(s) && placement.stores.contains(&s.store))
+        .map(|s| s.kind.device())
+        .collect();
+    if acting.iter().any(|d| holders.contains(d)) || holders.iter().any(awake) {
         return None;
     }
-    needed.dedup();
-    let first = *needed.first()?;
-    needed.iter().all(|d| asleep(*d).is_some()).then_some(first)
+    holders.first().copied()
 }
 
 /// What the Stores `current` give toward `rule`, when they cannot meet it

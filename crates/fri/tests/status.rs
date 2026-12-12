@@ -493,18 +493,22 @@ fn three_devices_show_a_file_short_only_of_media_and_an_offsite_part_none_can_me
 fn a_file_waiting_for_an_asleep_device_names_it_and_when_it_was_last_seen() {
     let root = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(root.path()).unwrap();
-    let [a, b, watched, disk] = ["a", "b", "watched", "disk"].map(|d| root.join(d));
+    let [a, b, c, watched, disk] = ["a", "b", "c", "watched", "disk"].map(|d| root.join(d));
     for dir in [&watched, &disk] {
         std::fs::create_dir(dir).unwrap();
     }
     let _a_agent = start(&a);
     let b_agent = start(&b);
+    // C stays awake with only its Vault, a Store of last resort: it does
+    // not act while B's disk could.
+    let _c_agent = start(&c);
     assert!(fri(&a, &["init"]).status.success());
     join_through(&a, &b);
+    join_through(&a, &c);
     add_disk(&b, &disk);
     rules(&a, &["--copies", "2", "--media", "2"]);
     status_until(&a, "A never learns of B's disk", |s| {
-        s.contains("(local disk, external disk)") && s.contains(": last synced 20")
+        s.contains("(local disk, external disk)") && s.matches(": last synced 20").count() == 2
     });
 
     // B sleeps; a File saved on A meanwhile can get its second Copy, on a
