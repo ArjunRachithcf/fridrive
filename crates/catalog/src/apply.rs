@@ -599,9 +599,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             for rowid in held {
                 changed += db
                     .prepare_cached(
-                        "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE rowid = ?1",
+                        "UPDATE copies SET held = 0, recorded_ms = ?2, recorded_by = ?3
+                         WHERE rowid = ?1",
                     )?
-                    .execute(params![rowid, at])?;
+                    .execute(params![rowid, at, by.0.as_slice()])?;
             }
             changed
         }
@@ -618,9 +619,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             for rowid in held {
                 changed += db
                     .prepare_cached(
-                        "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE rowid = ?1",
+                        "UPDATE copies SET held = 0, recorded_ms = ?2, recorded_by = ?3
+                         WHERE rowid = ?1",
                     )?
-                    .execute(params![rowid, at])?;
+                    .execute(params![rowid, at, by.0.as_slice()])?;
             }
             changed
         }
@@ -677,12 +679,12 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             // the Store, as the Job keeping it in a Vault records it
             // (`KeptInVaults`); `fri get` holds no Job.
             db.execute(
-                "INSERT INTO copies (version, store, recorded_ms, held, kept)
+                "INSERT INTO copies (version, store, recorded_ms, held, kept, recorded_by)
                  VALUES (?1, ?2, ?3, ?4, ?4 AND EXISTS (SELECT 1 FROM jobs
-                     WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5))
+                     WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5), ?5)
                  ON CONFLICT (version, store) DO UPDATE
                  SET held = excluded.held, recorded_ms = excluded.recorded_ms,
-                     kept = excluded.kept
+                     kept = excluded.kept, recorded_by = excluded.recorded_by
                  WHERE held != excluded.held",
                 params![
                     version.0.as_slice(),

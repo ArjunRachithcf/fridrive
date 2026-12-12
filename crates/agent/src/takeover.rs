@@ -6,6 +6,8 @@
 //! that added them, which may be running elsewhere. The code is confirmed
 //! by a Device still running, approving this one with it as it approves a
 //! join, or, when none runs, by typing it back here with `fri approve`.
+//! Typed back, it is kept while a Device it counted lost may still
+//! approve this one with it (`Pending::typed`).
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -32,6 +34,13 @@ pub struct Pending {
     /// that joins later is never among them.
     #[serde(default)]
     pub lost: Vec<String>,
+    /// Whether the code was typed back here: then nothing waits, and
+    /// `stores` are those it took over. It is kept while one of `lost`,
+    /// counted lost then, has neither approved this one nor been removed,
+    /// so that one, if it does run, can still approve this one with the
+    /// code (#153).
+    #[serde(default)]
+    pub typed: bool,
 }
 
 impl Pending {
@@ -47,6 +56,7 @@ impl Pending {
                 .collect(),
             approved: Vec::new(),
             lost: lost.iter().map(DeviceId::to_string).collect(),
+            typed: false,
         })
     }
 
@@ -112,6 +122,7 @@ pub fn read(home: &Path) -> Result<Option<Pending>, String> {
 pub fn waiting(home: &Path) -> Option<Vec<StoreId>> {
     match read(home) {
         Ok(None) => Some(Vec::new()),
+        Ok(Some(pending)) if pending.typed => Some(Vec::new()),
         Ok(Some(pending)) => (pending.stores.iter())
             .map(|(store, _)| store.parse().ok())
             .collect(),

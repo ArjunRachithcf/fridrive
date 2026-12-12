@@ -192,7 +192,9 @@ pub struct JoinCode {
     pub replaces: Option<String>,
     /// Set when this Device holds a recovered Library whose takeover waits
     /// for its code (`Takeover`): it asks the other Device to approve it
-    /// with that code, and takes the Stores over once it does.
+    /// with that code, and takes the Stores over once it does. Also when
+    /// the code was typed back while a Device it took as lost may still
+    /// run: that Device may still approve it with the same code.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovered: bool,
 }
@@ -226,7 +228,9 @@ pub struct Approved {
     pub taken_over: Vec<String>,
     /// Set when the code was this Device's own `Takeover`'s, typed back:
     /// the takeover is over, and the other Devices' Vaults, but those that
-    /// approved this one, are counted lost.
+    /// approved this one, are counted lost. One of them still running may
+    /// approve this one afterwards with the same code, and counts its own
+    /// Vault's Copies again (ADR 0023).
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirmed: bool,
     /// When the Device approved is a recovered one: the Stores this Device

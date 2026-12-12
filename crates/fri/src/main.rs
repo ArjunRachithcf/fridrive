@@ -31,8 +31,10 @@ commands:
                  status`), it joins again as a new Device, and approving
                  it removes the old one; one that joined but never
                  learned it was approved joins again in its place. On a
-                 recovered Device whose takeover waits for its code, it
-                 asks that Device to approve it with that code instead
+                 recovered Device whose takeover waits for its code, or
+                 whose code was typed back while a Device taken as lost
+                 may still run, it asks that Device to approve it with
+                 that code instead
   approve <code> [--replacing <device>]
                  let the Device asking to join with this code into the
                  Library; one joining in place of a Device that stopped is
@@ -357,7 +359,10 @@ async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std:
         }
         println!(
             "Recovery is confirmed: the Copies in the Vaults of the Devices that did not \
-             approve this one are counted lost."
+             approve this one are counted lost. If one of them does still run, run \
+             `fri invite` there, `fri join <ticket>` here, and approve it there with this \
+             same code: it then counts its own Copies again and stops keeping Copies in \
+             the Stores this Device took over."
         );
         return Ok(());
     }
