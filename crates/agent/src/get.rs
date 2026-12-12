@@ -131,7 +131,8 @@ pub async fn get(
             .join(hex(&random::<8>().map_err(|e| failed(&e))?));
         let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
         let _ = std::fs::remove_file(&download);
-        let source = downloaded?;
+        // Its chunks are kept until the Copy is recorded (or not).
+        let (source, _written) = downloaded?;
         // The person asked for it: a Job keeping it here as a last resort
         // ends first, so the Copy is theirs and never released.
         let jobs = here.catalog.read(Jobs).map_err(|e| failed(&e))?;
@@ -319,8 +320,10 @@ pub(crate) async fn fetch_for_transit(
 
 /// Downloads `version` into this Device's Vault, as `get` does for a
 /// Placeholder, for the Mover, which keeps it there as a last resort
-/// (ADR 0022), once `room_for` allows it, and records the Copy.
-pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<(), String> {
+/// (ADR 0022), once `room_for` allows it, and records the Copy. The Vault
+/// keeps its chunks while what this returns lives: until the Copy is
+/// recorded.
+pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<Written, String> {
     let fail = |e: &dyn std::fmt::Display| e.to_string();
     let recorded = (here.catalog.read(VersionById(version)))
         .map_err(|e| fail(&e))?
@@ -339,7 +342,7 @@ pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<(),
         download_into_vault(here, &placement, placement.file, &stored, &download).await;
     let _ = std::fs::remove_file(&download);
     match downloaded {
-        Ok(_) => Ok(()),
+        Ok((_, written)) => Ok(written),
         Err(
             GetError::NotFound(e)
             | GetError::Invalid(e)
@@ -392,14 +395,15 @@ pub(crate) fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), Strin
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,
 /// into `download` from the first Store or approved Device that holds it
 /// and can be reached, then into this Device's Vault, checking it makes
-/// `stored`. Returns where it came from.
+/// `stored`. Returns where it came from, and what keeps its chunks in the
+/// Vault until the caller has recorded the Copy.
 async fn download_into_vault(
     here: &Here,
     placement: &Placement,
     file: FileId,
     stored: &fridrive_vault::Version,
     download: &Path,
-) -> Result<Source, GetError> {
+) -> Result<(Source, Written), GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let source = download_from(here, placement, file, stored, download).await?;
     let (vault, download, key) = (
@@ -409,14 +413,14 @@ async fn download_into_vault(
     );
     let written = blocking(move || {
         let content = std::fs::File::open(&download)?;
-        lock(&vault).write(&key, content).map_err(other)
+        let written = lock(&vault).write(&key, content).map_err(other)?;
+        Ok(Written::new(vault, written))
     })
     .await
     .map_err(|e| failed(&e))?;
-    // What the Vault wrote for other contents stays there unreferenced,
-    // as for a read that turned out stale, until the Vault learns to drop
-    // chunks no Version uses.
-    if written != *stored {
+    // What the Vault wrote for other contents is recorded nowhere, and
+    // stays unreferenced in the Vault, as for a read that turned out stale.
+    if written.version != *stored {
         let from = match &source {
             Source::Device(device) => format!("Device {device}"),
             Source::Store(folder) => format!("The Store {}", folder.display()),
@@ -425,7 +429,27 @@ async fn download_into_vault(
             "{from} gave other contents than the Version recorded; nothing was written"
         )));
     }
-    Ok(source)
+    Ok((source, written))
+}
+
+/// A Version just written into the Vault, whose chunks the Vault keeps
+/// until this is dropped (`Vault::settle`): drop it once the Catalog has
+/// recorded the Version or its Copy, or never will.
+pub(crate) struct Written {
+    vault: Arc<Mutex<Vault>>,
+    version: fridrive_vault::Version,
+}
+
+impl Written {
+    pub(crate) fn new(vault: Arc<Mutex<Vault>>, version: fridrive_vault::Version) -> Written {
+        Written { vault, version }
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        lock(&self.vault).settle(&self.version);
+    }
 }
 
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,

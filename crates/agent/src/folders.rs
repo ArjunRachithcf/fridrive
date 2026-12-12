@@ -1311,12 +1311,13 @@ impl Source {
             }
             Err(e) => return Err(e.to_string()),
         };
-        // Chunks of a read that turns out to be stale, or that a crash
-        // leaves unrecorded, stay in the Vault unreferenced until the Vault
-        // learns to drop chunks no Version uses.
+        // The Vault keeps its chunks until this look ends, its Version
+        // recorded or not; those of a read that turns out to be stale, or
+        // that a crash leaves unrecorded, stay unreferenced.
         let stored = lock(&self.vault)
             .write(&key, content)
             .map_err(|e| e.to_string())?;
+        let _written = crate::get::Written::new(self.vault.clone(), stored.clone());
         let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
         if after.ok() != Some(stat) {
             // Changed while it was read, so the read may be torn; the next

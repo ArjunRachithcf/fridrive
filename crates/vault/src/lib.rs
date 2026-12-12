@@ -15,6 +15,15 @@
 //! `drop_transit` deletes one's file once it is put; its place stays in the
 //! map and the index, as a Store still holds it.
 //!
+//! `forget` gives back the space of Versions this Device let go of here
+//! (ADR 0017, ADR 0025), keeping every chunk another Version still needs:
+//! a pack all of whose chunks go is deleted, and a closed pack at least
+//! half of which goes has the other chunks copied, as they are, into new
+//! packs under the next numbers, then is deleted. A forgotten pack keeps its place in the map and the index, as
+//! a Store may hold it, so the map still only grows. The chunks of a
+//! Version written are kept until `settle` says the Catalog has it, and
+//! those being read with `chunks` until the read ends.
+//!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
 //! That map, and the Catalog, go into Stores as packs made by `Pack::seal`.
@@ -27,6 +36,10 @@
 //! <dir>/transit/00000002.pack a transit pack, until it is put; any left
 //!                           when the Vault opens are deleted
 //! ```
+//!
+//! A crash while forgetting leaves either the old packs or the new ones
+//! recorded: a new pack not recorded yet, or an old pack whose deletion
+//! was recorded, is deleted when the Vault opens.
 //!
 //! # Keys, and chunks stored once
 //!
@@ -46,11 +59,12 @@
 //!
 //! Nothing in the Vault directory is plaintext File content.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -424,6 +438,35 @@ pub struct Vault {
     writes: u64,
     /// See [`Vault::gained`].
     gained: u64,
+    /// Chunks of Versions written and not settled yet, with how many such
+    /// writes hold each: `forget` keeps them.
+    unsettled: HashMap<[u8; 32], usize>,
+    /// Chunks of Versions being read with `chunks`, with how many reads
+    /// hold each: `forget` keeps them.
+    reading: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    /// Where `forget` dies, for crash tests.
+    crash: Option<ForgetCrash>,
+}
+
+/// Where [`Vault::forget`] dies when told to, as a process killed there
+/// would: for tests only.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForgetCrash {
+    /// The new packs are written, but the index does not record them yet.
+    BeforeCommit,
+    /// The index is updated, but the old packs are not deleted yet.
+    AfterCommit,
+}
+
+/// What [`Vault::forget`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgot {
+    /// Bytes given back on this disk.
+    pub freed: u64,
+    /// Whether chunks no Version kept needs were held back as they are
+    /// being read: forgetting again once the read ends frees them.
+    pub waiting: bool,
 }
 
 /// The lock on a Vault's directory, given up when dropped. Closing the
@@ -437,11 +480,27 @@ impl Drop for Lock {
     }
 }
 
-/// A checked Version's chunks, read one at a time with `next`.
+/// A checked Version's chunks, read one at a time with `next`. While it
+/// lives, `forget` keeps them.
 pub struct Chunks {
     keys: FileKeys,
     ids: Vec<[u8; 32]>,
     next: usize,
+    reading: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+}
+
+impl Drop for Chunks {
+    fn drop(&mut self) {
+        let mut reading = lock(&self.reading);
+        for id in distinct(&self.ids) {
+            if let Some(n) = reading.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    reading.remove(&id);
+                }
+            }
+        }
+    }
 }
 
 impl Chunks {
@@ -539,41 +598,34 @@ impl Vault {
              CREATE TABLE IF NOT EXISTS mapped (
                  seq  INTEGER PRIMARY KEY,
                  pack INTEGER NOT NULL UNIQUE
-             );",
+             );
+             -- Chunks of own packs `forget` deleted: kept in the map, as a
+             -- Store may hold the pack, but never read.
+             CREATE TABLE IF NOT EXISTS gone (
+                 pack   INTEGER NOT NULL,
+                 id     BLOB NOT NULL,
+                 offset INTEGER NOT NULL,
+                 len    INTEGER NOT NULL,
+                 PRIMARY KEY (pack, id)
+             ) WITHOUT ROWID;
+             -- Packs `forget` wrote, closed at once: never the pack being
+             -- filled, whatever their numbers.
+             CREATE TABLE IF NOT EXISTS rewritten (pack INTEGER PRIMARY KEY);
+             -- Packs `forget` is writing and has not recorded yet: any left
+             -- when the Vault opens are deleted.
+             CREATE TABLE IF NOT EXISTS rewriting (pack INTEGER PRIMARY KEY);",
         )?;
         let mut id = [0; 16];
         random(&mut id)?;
         index.execute("INSERT OR IGNORE INTO vault (one, id) VALUES (1, ?1)", [id])?;
         let id: [u8; 16] = index.query_row("SELECT id FROM vault", [], |r| r.get(0))?;
-        let tail: Option<(i64, i64)> = index
-            .query_row(
-                "SELECT pack, MAX(offset + len) FROM chunks
-                 WHERE pack = (SELECT MAX(pack) FROM chunks) GROUP BY pack",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let tail = match tail {
-            None => None,
-            Some((n, end))
-                if (1..u32::MAX as i64).contains(&n) && (0..=PACK_LIMIT_I64).contains(&end) =>
-            {
-                Some((n as u32, end))
-            }
-            Some(_) => return Err(corrupt("the index points outside any pack")),
-        };
+        finish_forgetting(&index, &packs)?;
+        let (tail, tail_closed) = find_tail(&index)?;
         let pending: Option<(i64, i64)> = index
             .query_row("SELECT tail_pack, tail_end FROM pending", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        let tail_closed = match tail {
-            Some((n, _)) => index
-                .query_row("SELECT 1 FROM closed WHERE pack = ?1", [n], |_| Ok(()))
-                .optional()?
-                .is_some(),
-            None => false,
-        };
 
         let transit = dir.join("transit");
         // A transit pack left over is not needed: a Job still open fetches
@@ -583,7 +635,8 @@ impl Vault {
         }
         std::fs::create_dir_all(&transit)?;
         let last: Option<i64> = index.query_row(
-            "SELECT MAX(pack) FROM (SELECT pack FROM chunks UNION ALL SELECT pack FROM transit)",
+            "SELECT MAX(pack) FROM (SELECT pack FROM chunks UNION ALL SELECT pack FROM transit
+                 UNION ALL SELECT pack FROM gone)",
             [],
             |r| r.get(0),
         )?;
@@ -601,6 +654,9 @@ impl Vault {
             last,
             writes: 0,
             gained: 0,
+            unsettled: HashMap::new(),
+            reading: Arc::new(Mutex::new(HashMap::new())),
+            crash: None,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
@@ -676,6 +732,9 @@ impl Vault {
         if gained {
             self.gained += 1;
         }
+        for id in distinct(&chunks) {
+            *self.unsettled.entry(id).or_default() += 1;
+        }
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
             key: key.clone(),
@@ -683,6 +742,21 @@ impl Vault {
             len,
             tag,
         })
+    }
+
+    /// Says the Catalog now records what `write` returned as `version`, or
+    /// never will: until then `forget` keeps its chunks, even those no
+    /// Version it is given needs. Once for each `write`; a write never
+    /// settled holds its chunks until the Vault is opened again.
+    pub fn settle(&mut self, version: &Version) {
+        for id in distinct(&version.chunks) {
+            if let Some(n) = self.unsettled.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.unsettled.remove(&id);
+                }
+            }
+        }
     }
 
     /// Writes the contents of `version` to `out`, exactly as written, one
@@ -707,10 +781,16 @@ impl Vault {
     /// `read`, one chunk at a time, so a caller can let go of the Vault
     /// between chunks: the Version is checked once, here.
     pub fn chunks(&self, version: &Version) -> Result<Chunks> {
+        let keys = self.checked_keys(version)?;
+        let mut reading = lock(&self.reading);
+        for id in distinct(&version.chunks) {
+            *reading.entry(id).or_default() += 1;
+        }
         Ok(Chunks {
-            keys: self.checked_keys(version)?,
+            keys,
             ids: version.chunks.clone(),
             next: 0,
+            reading: self.reading.clone(),
         })
     }
 
@@ -793,9 +873,9 @@ impl Vault {
         Ok(packs)
     }
 
-    /// For each of `version`'s chunks, every pack holding it, own and
-    /// transit alike: where a Store may hold it, whichever pack this Vault
-    /// put there. A chunk this Vault never held has none.
+    /// For each of `version`'s chunks, every pack holding it, own, transit
+    /// and forgotten alike: where a Store may hold it, whichever pack this
+    /// Vault put there. A chunk this Vault never held has none.
     pub fn places(&self, version: &Version) -> Result<Vec<Vec<u32>>> {
         let keys = self.file_keys(&version.key)?;
         if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
@@ -803,7 +883,7 @@ impl Vault {
         }
         let mut stmt = self.index.prepare(
             "SELECT pack FROM chunks WHERE id = ?1 UNION SELECT pack FROM transit WHERE id = ?1
-             ORDER BY pack",
+             UNION SELECT pack FROM gone WHERE id = ?1 ORDER BY pack",
         )?;
         let mut places = Vec::new();
         for id in &version.chunks {
@@ -922,6 +1002,236 @@ impl Vault {
             .is_some())
     }
 
+    /// Whether pack `n` is one `forget` deleted: a Store may still hold
+    /// it, and its place in the map and the index stays, but this Device
+    /// keeps no copy of it to put back.
+    pub fn forgotten(&self, n: u32) -> Result<bool> {
+        Ok(self.index.query_row(
+            "SELECT EXISTS (SELECT 1 FROM gone WHERE pack = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM chunks WHERE pack = ?1)",
+            [n],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Makes the next `forget` die at `at`, as a process killed there
+    /// would: for crash tests.
+    #[doc(hidden)]
+    pub fn crash_while_forgetting(&mut self, at: ForgetCrash) {
+        self.crash = Some(at);
+    }
+
+    /// Gives back the space of the chunks of `let_go`, the Versions this
+    /// Device itself let go of here, that no Version of `keep` or `busy`
+    /// needs (ADR 0025): `keep`, every other Version that may share their
+    /// chunks, which is any written with the same File key, of any File;
+    /// `busy`, those a worker may be putting into a Store now, whose packs
+    /// are therefore never rewritten. Only a chunk of `let_go`
+    /// is ever dropped; the chunks of a write not settled yet, and of a
+    /// Version being read with `chunks`, are kept too.
+    ///
+    /// A pack all of whose chunks are dropped is deleted, the pack being
+    /// filled too. A closed pack at least half of whose bytes are dropped
+    /// has the others copied, as they are, into new packs under the
+    /// Vault's next numbers, closed at once, and is deleted. A pack less
+    /// unused is left whole, its chunks still read. A deleted pack's
+    /// entries stay in the map, as a Store may hold it, and the new packs'
+    /// are added at its end, so a map given out before is still where the
+    /// next one starts. Every Version not let go reads the same before,
+    /// during, after, and after a crash at any point.
+    ///
+    /// Refused, changing nothing, when a Version given has been altered.
+    pub fn forget(
+        &mut self,
+        let_go: &[Version],
+        keep: &[Version],
+        busy: &[Version],
+    ) -> Result<Forgot> {
+        let mut needed: HashSet<[u8; 32]> = HashSet::new();
+        for version in keep.iter().chain(busy) {
+            self.checked_keys(version)?;
+            needed.extend(version.chunks.iter().copied());
+        }
+        let mut dropped: HashSet<[u8; 32]> = HashSet::new();
+        for version in let_go {
+            self.checked_keys(version)?;
+            dropped.extend(version.chunks.iter().copied());
+        }
+        let busy: HashSet<[u8; 32]> = (busy.iter())
+            .flat_map(|v| v.chunks.iter().copied())
+            .collect();
+        let reading: HashSet<[u8; 32]> = lock(&self.reading).keys().copied().collect();
+        let filling = self.filling();
+
+        let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
+        {
+            let mut stmt = self
+                .index
+                .prepare("SELECT id, pack, offset, len FROM chunks ORDER BY pack, offset")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            for row in rows {
+                let row: Placed = row?;
+                by_pack.entry(row.1).or_default().push(row);
+            }
+        }
+        let mut waiting = false;
+        let mut whole = Vec::new();
+        let mut rewrite: Vec<(u32, Vec<Placed>)> = Vec::new();
+        for (n, rows) in by_pack {
+            let (mut total, mut unused, mut holds_busy) = (0i64, 0i64, false);
+            let mut kept = Vec::new();
+            for row in rows {
+                let (id, _, _, size) = row;
+                total += size;
+                holds_busy |= busy.contains(&id);
+                if !dropped.contains(&id)
+                    || needed.contains(&id)
+                    || self.unsettled.contains_key(&id)
+                {
+                    kept.push(row);
+                } else if reading.contains(&id) {
+                    waiting = true;
+                    kept.push(row);
+                } else {
+                    unused += size;
+                }
+            }
+            if unused == 0 {
+                continue;
+            }
+            if kept.is_empty() {
+                whole.push(n);
+            } else if Some(n) != filling && !holds_busy && unused * 2 >= total {
+                rewrite.push((n, kept));
+            }
+        }
+        if whole.is_empty() && rewrite.is_empty() {
+            return Ok(Forgot { freed: 0, waiting });
+        }
+
+        let mut made: Vec<u32> = Vec::new();
+        let copied = self.copy_kept(&rewrite, &mut made);
+        let added = match copied {
+            Ok(added) => added,
+            Err(e) => {
+                for n in &made {
+                    let _ = std::fs::remove_file(self.pack_path(*n));
+                }
+                let _ = self.index.execute("DELETE FROM rewriting", []);
+                return Err(e);
+            }
+        };
+        if self.crash == Some(ForgetCrash::BeforeCommit) {
+            panic!("the process dies before the rewrite is recorded");
+        }
+        let old: Vec<u32> = (whole.iter().copied())
+            .chain(rewrite.iter().map(|(n, _)| *n))
+            .collect();
+        let tx = self.index.transaction()?;
+        for n in &old {
+            tx.execute(
+                "INSERT INTO gone (pack, id, offset, len)
+                     SELECT pack, id, offset, len FROM chunks WHERE pack = ?1",
+                [n],
+            )?;
+            tx.execute("DELETE FROM chunks WHERE pack = ?1", [n])?;
+        }
+        for (id, n, offset, size) in &added {
+            tx.execute(
+                "INSERT INTO chunks (id, pack, offset, len) VALUES (?1, ?2, ?3, ?4)",
+                params![id, n, offset, size],
+            )?;
+        }
+        for n in &made {
+            tx.execute("INSERT INTO rewritten (pack) VALUES (?1)", [n])?;
+            tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+        }
+        mark_closed(&tx, &made)?;
+        // A pack that becomes the tail only as the one after it went was
+        // closed before; said so, so it is never appended to.
+        if let (Some((n, _)), _) = find_tail(&tx)?
+            && self.tail.is_some_and(|(old, _)| old != n)
+        {
+            tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+        }
+        tx.execute("DELETE FROM rewriting", [])?;
+        tx.commit()?;
+        if self.crash == Some(ForgetCrash::AfterCommit) {
+            panic!("the process dies before the old packs are deleted");
+        }
+
+        let mut freed = 0u64;
+        for n in &old {
+            let path = self.pack_path(*n);
+            if let Ok(meta) = path.metadata() {
+                freed += meta.len();
+            }
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        File::open(&self.packs)?.sync_all()?;
+        let new: u64 = added.iter().map(|(_, _, _, size)| *size as u64).sum();
+        (self.tail, self.tail_closed) = find_tail(&self.index)?;
+        // Chunks moved: what `places` says of a Version may have changed.
+        self.writes += 1;
+        Ok(Forgot {
+            freed: freed.saturating_sub(new),
+            waiting,
+        })
+    }
+
+    /// Copies the `kept` chunks of each pack of `rewrite`, as they are,
+    /// into new packs of at most [`PACK_LIMIT`], each recorded as being
+    /// written before it is made and pushed to `made`. Returns where each
+    /// chunk went; the packs are on disk, synced, once it returns.
+    fn copy_kept(
+        &mut self,
+        rewrite: &[(u32, Vec<Placed>)],
+        made: &mut Vec<u32>,
+    ) -> Result<Vec<Placed>> {
+        let mut added = Vec::new();
+        let mut out: Option<(u32, File, i64)> = None;
+        for (n, kept) in rewrite {
+            let from = File::open(self.pack_path(*n))?;
+            for &(id, _, offset, size) in kept {
+                if !(0..=MAX_STORED).contains(&size) || offset < 0 {
+                    return Err(corrupt("an index entry points outside its pack"));
+                }
+                let mut blob = vec![0; size as usize];
+                from.read_exact_at(&mut blob, offset as u64)?;
+                if out
+                    .as_ref()
+                    .is_none_or(|(_, _, end)| end + size > PACK_LIMIT_I64)
+                {
+                    if let Some((_, full, _)) = out.take() {
+                        full.sync_all()?;
+                    }
+                    let n = self.new_pack_number()?;
+                    self.index
+                        .execute("INSERT INTO rewriting (pack) VALUES (?1)", [n])?;
+                    made.push(n);
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(self.pack_path(n))?;
+                    out = Some((n, file, 0));
+                }
+                let (to, file, end) = out.as_mut().expect("opened above");
+                file.write_all_at(&blob, *end as u64)?;
+                added.push((id, *to, *end, size));
+                *end += size;
+            }
+        }
+        if let Some((_, last, _)) = out {
+            last.sync_all()?;
+        }
+        File::open(&self.packs)?.sync_all()?;
+        Ok(added)
+    }
+
     /// Counts the writes since the Vault opened that may have given a
     /// chunk written before another pack: transit writes, and own writes
     /// of chunks a transit pack holds. While it stays the same, no chunk
@@ -985,6 +1295,9 @@ impl Vault {
                 "pack {n} is still being filled; close it first"
             )));
         }
+        if self.forgotten(n)? {
+            return Err(Error(format!("pack {n} is no longer held on this Device")));
+        }
         let mut bytes = vec![0; self.pack_len(n)? as usize];
         let path = match self.is_transit(n)? {
             true => self.transit_path(n),
@@ -1030,7 +1343,8 @@ impl Vault {
     /// they say nothing about the contents.
     pub fn chunks_in(&self, n: u32) -> Result<Vec<[u8; 32]>> {
         let mut stmt = self.index.prepare(
-            "SELECT id FROM chunks WHERE pack = ?1 UNION SELECT id FROM transit WHERE pack = ?1",
+            "SELECT id FROM chunks WHERE pack = ?1 UNION SELECT id FROM transit WHERE pack = ?1
+             UNION SELECT id FROM gone WHERE pack = ?1",
         )?;
         let ids = stmt
             .query_map([n], |r| r.get(0))?
@@ -1070,7 +1384,8 @@ impl Vault {
         let end: Option<i64> = self.index.query_row(
             "SELECT MAX(offset + len) FROM
                  (SELECT offset, len FROM chunks WHERE pack = ?1
-                  UNION ALL SELECT offset, len FROM transit WHERE pack = ?1)",
+                  UNION ALL SELECT offset, len FROM transit WHERE pack = ?1
+                  UNION ALL SELECT offset, len FROM gone WHERE pack = ?1)",
             [n],
             |r| r.get(0),
         )?;
@@ -1091,11 +1406,12 @@ impl Vault {
     /// with none of this Vault needs to read its packs from a Store. A pack
     /// still being filled is left out, as no Store holds it yet.
     ///
-    /// A map only grows at its end: chunks are never moved or removed, a
-    /// closed pack takes no more, and packs are listed in the order they
-    /// closed, transit packs among them, so a map taken later starts with
-    /// every one taken before it ([`PackMap::after`]), even when a transit
-    /// pack closed while an own pack with a lower number was being filled.
+    /// A map only grows at its end: a closed pack takes no more, a pack
+    /// `forget` deleted keeps its entries, and packs are listed in the
+    /// order they closed, transit and rewritten packs among them, so a map
+    /// taken later starts with every one taken before it
+    /// ([`PackMap::after`]), even when a transit pack closed while an own
+    /// pack with a lower number was being filled.
     pub fn map(&self) -> Result<PackMap> {
         let mut stmt = self.index.prepare(
             "SELECT id, pack, offset, len FROM (
@@ -1104,6 +1420,9 @@ impl Vault {
                  UNION ALL
                  SELECT t.id, t.pack, t.offset, t.len, m.seq
                      FROM transit t JOIN mapped m ON m.pack = t.pack
+                 UNION ALL
+                 SELECT g.id, g.pack, g.offset, g.len, m.seq
+                     FROM gone g JOIN mapped m ON m.pack = g.pack
              ) ORDER BY seq, offset",
         )?;
         let chunks = stmt
@@ -1253,18 +1572,33 @@ impl Vault {
                 file.sync_all()?;
             }
         }
+        let rewritten = self.rewritten()?;
         for (n, path) in self.pack_files()? {
-            if n > last {
+            if n > last && !rewritten.contains(&n) {
                 std::fs::remove_file(&path)?;
             }
         }
         Ok(())
     }
 
+    /// The packs `forget` wrote that the index records.
+    fn rewritten(&self) -> Result<HashSet<u32>> {
+        let mut stmt = self.index.prepare("SELECT pack FROM rewritten")?;
+        let packs = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<HashSet<u32>>>()?;
+        Ok(packs)
+    }
+
     /// Checks the packs hold exactly what the index knows about.
     fn check_packs(&self) -> Result<()> {
         let (last, end) = self.tail.unwrap_or((0, 0));
+        let rewritten = self.rewritten()?;
         for (n, path) in self.pack_files()? {
+            if rewritten.contains(&n) {
+                // Synced whole before the index recorded it.
+                continue;
+            }
             let len = path.metadata()?.len();
             if n > last || (n == last && len > end as u64) {
                 return Err(Error(format!(
@@ -1521,6 +1855,82 @@ impl<'a> Packer<'a> {
             added: self.added,
         })
     }
+}
+
+/// Finishes what a `forget` a crash cut short left: deletes the packs it
+/// was writing and had not recorded, and the packs it recorded deleted.
+fn finish_forgetting(index: &Connection, packs: &Path) -> Result<()> {
+    let numbers = |sql: &str| -> Result<Vec<u32>> {
+        let mut stmt = index.prepare(sql)?;
+        let found = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<u32>>>()?;
+        Ok(found)
+    };
+    let left = [
+        numbers("SELECT pack FROM rewriting")?,
+        numbers("SELECT DISTINCT pack FROM gone WHERE pack NOT IN (SELECT pack FROM chunks)")?,
+    ]
+    .concat();
+    let mut deleted = false;
+    for n in left {
+        match std::fs::remove_file(packs.join(format!("{n:08}.pack"))) {
+            Ok(()) => deleted = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if deleted {
+        File::open(packs)?.sync_all()?;
+    }
+    index.execute("DELETE FROM rewriting", [])?;
+    Ok(())
+}
+
+/// The pack new chunks are appended to and where its data ends, and
+/// whether it is closed: the own pack with the highest number, but for
+/// the packs `forget` wrote, which are never filled.
+fn find_tail(index: &Connection) -> Result<(Tail, bool)> {
+    let tail: Option<(i64, i64)> = index
+        .query_row(
+            "SELECT pack, MAX(offset + len) FROM chunks
+             WHERE pack = (SELECT MAX(pack) FROM chunks
+                           WHERE pack NOT IN (SELECT pack FROM rewritten))
+             GROUP BY pack",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let tail = match tail {
+        None => None,
+        Some((n, end))
+            if (1..u32::MAX as i64).contains(&n) && (0..=PACK_LIMIT_I64).contains(&end) =>
+        {
+            Some((n as u32, end))
+        }
+        Some(_) => return Err(corrupt("the index points outside any pack")),
+    };
+    // A pack is closed once mapped, and one closed while it was the tail
+    // is kept so even in a Vault from before the map kept its order.
+    let closed = match tail {
+        Some((n, _)) => index.query_row(
+            "SELECT EXISTS (SELECT 1 FROM closed WHERE pack = ?1)
+                 OR EXISTS (SELECT 1 FROM mapped WHERE pack = ?1)",
+            [n],
+            |r| r.get(0),
+        )?,
+        None => false,
+    };
+    Ok((tail, closed))
+}
+
+/// The ids of `chunks`, each once.
+fn distinct(chunks: &[[u8; 32]]) -> HashSet<[u8; 32]> {
+    chunks.iter().copied().collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Marks `packs`, in this order, closed after every pack closed before.

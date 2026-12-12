@@ -261,6 +261,11 @@ impl LocalDisk {
     pub fn writable(&self) -> Result<()> {
         let folder = self.folder()?;
         rustix::fs::access(folder, rustix::fs::Access::WRITE_OK).map_err(|e| {
+            // Gone since its marker was read, as a disk unplugged that
+            // moment: not there, as the marker would say a moment later.
+            if e == rustix::io::Errno::NOENT {
+                return self.not_there();
+            }
             Error::Failed(format!(
                 "the Store {} takes no writes: {}",
                 self.root.display(),
@@ -288,11 +293,15 @@ impl LocalDisk {
         match self.marker() {
             Ok(Some(found)) if found == self.id => Ok(&self.root),
             Ok(Some(_)) => Err(self.another()),
-            Ok(None) | Err(_) => Err(Error::Failed(format!(
-                "the Store {} is not there; is its disk connected?",
-                self.root.display()
-            ))),
+            Ok(None) | Err(_) => Err(self.not_there()),
         }
+    }
+
+    fn not_there(&self) -> Error {
+        Error::Failed(format!(
+            "the Store {} is not there; is its disk connected?",
+            self.root.display()
+        ))
     }
 
     fn another(&self) -> Error {

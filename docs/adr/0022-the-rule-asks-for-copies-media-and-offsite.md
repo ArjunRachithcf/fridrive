@@ -142,7 +142,7 @@ Those Stores get fetch moves, as many as the part is short. A Device holding the
 - **Several Vaults at once.** Two Devices may each release before hearing of the other. Each counts the kept Copies in Vaults added after its own as gone too, so the Vault added last lets go first, and whatever they release together, the Rule stays met.
 - **Only Copies a current Device reaches.** A release never counts on a Copy in a Store of a removed Device: no Device may reach it (a Proton Store until `fri recover` takes it over, ADR 0023, a disk for good). Such a kept Copy stays until a reached Store takes its place.
 - **Older Devices.** A Device running a FriDrive from before this counts a kept Copy like any other, so it places no Copy in its stead and that Vault keeps it. Nothing is lost; the Copy is released once a Device from now on, or that one updated, places the Copy.
-- **Space.** The Vault forgets the Version's chunks once it can forget a Version, ADR 0017's own work (#155); until then the Copy no longer counts but its chunks stay, so a worker still putting its packs, or a Device still downloading it, is not cut short. ADR 0017 is accepted on the `drive-plan` branch and is not in `docs/adr/` on main yet.
+- **Space.** The Vault then forgets the Version's chunks (ADR 0025, #155), keeping those a worker is still putting into a Store or another Device is still downloading until they are done. ADR 0017 is accepted on the `drive-plan` branch and is not in `docs/adr/` on main yet.
 
 ### How it holds for each shape
 
