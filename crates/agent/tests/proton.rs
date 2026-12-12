@@ -1540,6 +1540,81 @@ async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_u
     status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
 }
 
+#[tokio::test]
+async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_hears_of_it_through_a_third()
+ {
+    let dirs = dirs();
+    // Away for over 3 seconds counts as away for a day.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let a_home = dirs.home.with_file_name("a");
+    let a = start_with(&a_home, &dirs.cli, &alert).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let join = async |home: &Path, devices: u64| {
+        let joining = start_with(home, &dirs.cli, &alert).await;
+        let mut client = joining.client().await;
+        let ticket = a.client().await.invite().await.unwrap().ticket;
+        let code = client.join(&ticket).await.unwrap().code;
+        a.client().await.approve(&code, None).await.unwrap();
+        client.join_finish().await.unwrap();
+        status_until(&mut client, |s| s.devices == devices).await;
+        joining
+    };
+    // B and C both join through A and only ever sync with A: neither
+    // learns where the other is, so they never sync with each other.
+    let b = join(&dirs.home, 2).await;
+    let c_home = dirs.home.with_file_name("c");
+    let c = join(&c_home, 3).await;
+    // B's offsite Store is added first, C's second, once C knows of B's.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(catalog(&c_home).read(Stores).unwrap().iter())
+        .any(|s| matches!(s.kind, StoreKind::Proton { .. }))
+    {
+        assert!(Instant::now() < deadline, "C never learnt of B's Store");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.client()
+        .await
+        .add_proton_store("/my-files/FriDrive-C")
+        .await
+        .unwrap();
+    let mut c_client = c.client().await;
+    status_until(&mut c_client, |s| {
+        (s.stores.iter())
+            .filter(|st| matches!(st.kind, StoreEntry::Proton { .. }))
+            .count()
+            == 2
+            && s.syncs.iter().filter(|d| d.last_sync_ms.is_some()).count() == 1
+    })
+    .await;
+
+    // B goes away for good before A records a File. C never synced with
+    // B, yet once C has heard of no change by B for a day, it passes B
+    // over and puts the Copy in its own Store.
+    drop(b);
+    a_holds_one_file(
+        &dirs,
+        &a,
+        Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        },
+    )
+    .await;
+    every_version_has(&c_home, 1, 2).await;
+    let held = &holders(&c_home)[0];
+    let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
+        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
+        .nth(1)
+        .unwrap()
+        .store;
+    assert!(held.contains(&c_proton), "{held:?}");
+    status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
+}
+
 /// The contents of the one Version the Library holds, read as a new Device
 /// recovering from the Store in `dir` alone would: the Catalog and the
 /// pack maps from the Catalog Copies there, the chunks from its packs, and

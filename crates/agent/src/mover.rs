@@ -196,8 +196,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, Lease, LibraryRule, Origin, Placement,
-    Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
+    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastHeard, Lease, LibraryRule, Origin,
+    Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
+    VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
@@ -435,6 +436,7 @@ fn snapshot(
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
     jobs: &[Job],
+    heard: &BTreeMap<DeviceId, u64>,
 ) -> fridrive_catalog::Result<Snapshot> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -454,7 +456,7 @@ fn snapshot(
         .collect();
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
-        .filter(|&d| d != device && health.passed_over(d))
+        .filter(|&d| d != device && health.passed_over(d, heard.get(&d).copied()))
         .collect();
     passed_over.sort();
     passed_over.dedup();
@@ -834,6 +836,7 @@ impl Mover {
         // between the two reads then shows as a Copy, never as a move that
         // has no Job.
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
+            let heard = self.shared.catalog.read(LastHeard)?;
             let snapshot = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
@@ -841,11 +844,12 @@ impl Mover {
                 unreachable,
                 refused,
                 &jobs,
+                &heard,
             )?;
-            Ok((jobs, snapshot))
+            Ok((jobs, snapshot, heard))
         });
         let again = match read {
-            Ok((jobs, snapshot)) => {
+            Ok((jobs, snapshot, heard)) => {
                 let again = self.want(&snapshot, &jobs, &plan(&snapshot));
                 self.shared.wake_workers(&snapshot.stores);
                 // A Device not passed over yet may be by then, with nothing
@@ -853,7 +857,7 @@ impl Mover {
                 let passing = (snapshot.stores.iter())
                     .map(|s| s.kind.device())
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
-                    .filter_map(|d| self.shared.health.passed_over_in(d))
+                    .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
                 // So may a Job into a Vault become stuck.
                 let sticking = (jobs.iter())
