@@ -859,8 +859,9 @@ impl Vault {
         self.transit.join(format!("{n:08}.pack"))
     }
 
-    /// Whether pack `n` is a transit pack.
-    fn is_transit(&self, n: u32) -> Result<bool> {
+    /// Whether pack `n` is a transit pack: this Vault keeps no whole copy
+    /// of it once it is put.
+    pub fn is_transit(&self, n: u32) -> Result<bool> {
         Ok(self
             .index
             .query_row("SELECT 1 FROM transit WHERE pack = ?1 LIMIT 1", [n], |_| {
