@@ -162,7 +162,8 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                     let twin: Option<[u8; 16]> = db
                         .query_row(
                             "SELECT id FROM stores
-                             WHERE kind = ?2 AND device = ?3 AND path IS ?4 AND id != ?1",
+                             WHERE kind = ?2 AND device = ?3 AND path IS ?4 AND id != ?1
+                               AND retired_ms IS NULL",
                             params![id, name, device, path],
                             |r| r.get(0),
                         )
@@ -177,6 +178,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
             }
         }
         Fact::StoreMoved { store, path } => {
+            not_retired(db, *store)?;
             if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
                 return Err(Error(format!("no local-disk Store {store}")));
             }
@@ -206,6 +208,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                     "only a Device itself records that it reaches a Store".into(),
                 ));
             }
+            not_retired(db, *store)?;
             if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
                 return Err(Error(format!("no local-disk Store {store}")));
             }
@@ -234,6 +237,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                     "only a Device itself records that it reaches a Store".into(),
                 ));
             }
+            not_retired(db, *store)?;
             if kind(db, *store)?.as_deref() != Some(PROTON) {
                 return Err(Error(format!("no Proton Store {store}")));
             }
@@ -257,6 +261,15 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("no Vault Store {store}")));
             }
         }
+        Fact::StoreRetired { store } => match kind(db, *store)?.as_deref() {
+            None => return Err(Error(format!("no Store {store}"))),
+            Some(VAULT) => {
+                return Err(Error(
+                    "a Device's Vault is not retired; remove its Device instead".into(),
+                ));
+            }
+            Some(_) => not_retired(db, *store)?,
+        },
         Fact::RuleSet {
             min_copies,
             media,
@@ -590,6 +603,25 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             }
             changed
         }
+        Fact::StoreRetired { store } => {
+            let mut changed = db.execute(
+                "UPDATE stores SET retired_ms = ?2 WHERE id = ?1 AND retired_ms IS NULL",
+                params![store.0.as_slice(), at],
+            )?;
+            // A row at a time, as for a Vault made again.
+            let held: Vec<i64> = db
+                .prepare("SELECT rowid FROM copies WHERE store = ?1 AND held = 1")?
+                .query_map([store.0.as_slice()], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for rowid in held {
+                changed += db
+                    .prepare_cached(
+                        "UPDATE copies SET held = 0, recorded_ms = ?2 WHERE rowid = ?1",
+                    )?
+                    .execute(params![rowid, at])?;
+            }
+            changed
+        }
         Fact::RuleSet {
             min_copies,
             media,
@@ -635,6 +667,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 return Ok(false);
             }
             let held = matches!(fact, Fact::CopyAdded { .. });
+            // A retired Store holds no Copy, whatever arrives after.
+            if held && retired(db, *store)? {
+                return Ok(false);
+            }
             db.execute(
                 "INSERT INTO copies (version, store, recorded_ms, held)
                  VALUES (?1, ?2, ?3, ?4)
@@ -939,6 +975,23 @@ fn kind(db: &Connection, store: StoreId) -> Result<Option<String>> {
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// Whether `store` was retired (`Fact::StoreRetired`).
+fn retired(db: &Connection, store: StoreId) -> Result<bool> {
+    exists(
+        db,
+        "SELECT 1 FROM stores WHERE id = ?1 AND retired_ms IS NOT NULL",
+        &store.0,
+    )
+}
+
+/// Refuses a change to `store` once it is retired.
+fn not_retired(db: &Connection, store: StoreId) -> Result<()> {
+    match retired(db, store)? {
+        true => Err(Error(format!("Store {store} was retired"))),
+        false => Ok(()),
+    }
 }
 
 fn exists(db: &Connection, sql: &str, id: &[u8]) -> Result<bool> {

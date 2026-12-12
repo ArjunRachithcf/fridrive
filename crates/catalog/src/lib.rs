@@ -328,6 +328,16 @@ pub enum Fact {
         device: DeviceId,
         folder: String,
     },
+    /// A Store is gone for good, such as a disk lost or broken, and is
+    /// retired: it is no Store any more, nothing is put in it, and every
+    /// Copy recorded in it is lost, so the Planner makes the Copies the Rule
+    /// still needs elsewhere (#140, ADR 0024). A Copy recorded there
+    /// afterwards, in any order, changes nothing. The place may be added
+    /// again only as a new Store. Any Device may record it. A Vault, a
+    /// Store retired already or one the Catalog does not know is an error.
+    /// A kind of op of its own, so a FriDrive from before it holds it back
+    /// as unreadable instead of applying half of it.
+    StoreRetired { store: StoreId },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
@@ -764,7 +774,7 @@ impl sealed::Run for ReviewQueue {
     }
 }
 
-/// Every Store, in the order they were added.
+/// Every Store, in the order they were added; a retired one is left out.
 pub struct Stores;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,8 +789,10 @@ impl Query for Stores {}
 impl sealed::Run for Stores {
     type Output = Vec<StoreRecord>;
     fn run(&self, db: &Connection) -> Result<Vec<StoreRecord>> {
-        let mut stmt =
-            db.prepare("SELECT id, kind, device, path, vault FROM stores ORDER BY rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT id, kind, device, path, vault FROM stores
+                 WHERE retired_ms IS NULL ORDER BY rowid",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -809,6 +821,22 @@ impl sealed::Run for Stores {
                 Ok(StoreRecord { store, kind })
             })
             .collect()
+    }
+}
+
+/// Every Store retired (`Fact::StoreRetired`), in the order they were
+/// added.
+pub struct RetiredStores;
+
+impl Query for RetiredStores {}
+
+impl sealed::Run for RetiredStores {
+    type Output = Vec<StoreId>;
+    fn run(&self, db: &Connection) -> Result<Vec<StoreId>> {
+        let mut stmt =
+            db.prepare("SELECT id FROM stores WHERE retired_ms IS NOT NULL ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0).map(StoreId))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -1002,7 +1030,8 @@ impl sealed::Run for Placements {
     }
 }
 
-/// Every Job not ended yet, in the order they were wanted.
+/// Every Job not ended yet, in the order they were wanted; one of a
+/// retired Store is no longer wanted.
 pub struct Jobs;
 
 impl Query for Jobs {}
@@ -1012,7 +1041,9 @@ impl sealed::Run for Jobs {
     fn run(&self, db: &Connection) -> Result<Vec<Job>> {
         let mut stmt = db.prepare(
             "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
-             WHERE ended = 0 ORDER BY rowid",
+             WHERE ended = 0
+               AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
+             ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |r| {
             let claim = match (
@@ -1291,7 +1322,8 @@ impl Catalog {
                  device BLOB NOT NULL,   -- the Device that reaches it
                  path BLOB,              -- a local disk's or Proton folder
                  vault BLOB,             -- a Vault's own id
-                 added_at_ms INTEGER NOT NULL
+                 added_at_ms INTEGER NOT NULL,
+                 retired_ms INTEGER      -- when it was retired, if it was
              );
              CREATE TABLE IF NOT EXISTS rule (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -1442,6 +1474,15 @@ impl Catalog {
                 "ALTER TABLE rule ADD COLUMN media INTEGER NOT NULL DEFAULT 1",
                 [],
             )?;
+        }
+        // A Catalog made before a Store could be retired.
+        let has_retired: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('stores') WHERE name = 'retired_ms'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_retired {
+            conn.execute("ALTER TABLE stores ADD COLUMN retired_ms INTEGER", [])?;
         }
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
