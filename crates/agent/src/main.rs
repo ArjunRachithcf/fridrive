@@ -685,6 +685,10 @@ impl Agent {
                     found.await.map_err(|e| e.to_string())?
                 })
                 .await?;
+            // Kept before `fri join` returns, so this Device, restarted
+            // from then on, still reaches the Device asked, which may never
+            // have heard where this one is.
+            links.learn(&to);
             // Never told it was approved: a sync round says whether it was,
             // and a Library the other Device refused is put aside, so the
             // user can join again. One that cannot be reached to say is

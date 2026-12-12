@@ -267,13 +267,17 @@ impl Folders {
         // Before the thread starts, so `added` lists every saved folder by
         // the time the Agent answers its first call.
         let mut source = source;
-        source.start_watching();
         for (folder, volume) in source.saved_folders()? {
             if let Some(volume) = volume {
                 source.folder_volumes.insert(folder.clone(), volume);
             }
             lock(&source.added).push(folder.clone());
             source.folders.push(folder);
+        }
+        // Only an Agent with folders to watch takes an inotify instance,
+        // of which each user has few, or says it has none.
+        if !source.folders.is_empty() {
+            source.start_watching();
         }
         let thread = std::thread::Builder::new()
             .name("folders".into())
@@ -797,7 +801,7 @@ impl Source {
                 Ok(Msg::Stop) => return,
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
                     // Watched at last: anything may have changed unwatched.
-                    if self.watcher.is_none() && self.start_watching() {
+                    if self.watcher.is_none() && !self.folders.is_empty() && self.start_watching() {
                         self.look_at_folders(self.folders.clone());
                     }
                     if !self.missing.is_empty() {
@@ -843,7 +847,12 @@ impl Source {
         if !self.folders.contains(&folder) {
             self.folders.push(folder.clone());
         }
-        self.look_at_folders(vec![folder.clone()]);
+        // Watched at last: anything may have changed unwatched.
+        let first = self.watcher.is_none() && self.start_watching();
+        match first {
+            true => self.look_at_folders(self.folders.clone()),
+            false => self.look_at_folders(vec![folder.clone()]),
+        }
         // Files written moments ago are recorded too, unless they keep
         // changing; those are recorded once they stop.
         let deadline = Instant::now() + MOST_DELAY;
@@ -1008,7 +1017,8 @@ impl Source {
             .values()
             .map(|(at, _)| at.saturating_duration_since(Instant::now()))
             .min();
-        let missing = (!self.missing.is_empty() || self.watcher.is_none()).then_some(RETRY);
+        let unwatched = self.watcher.is_none() && !self.folders.is_empty();
+        let missing = (!self.missing.is_empty() || unwatched).then_some(RETRY);
         due.into_iter().chain(missing).min()
     }
 
