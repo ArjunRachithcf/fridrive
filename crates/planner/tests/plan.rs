@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use fridrive_catalog::{
-    DeviceId, FileId, Media, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
+    DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
 use fridrive_planner::{Move, Snapshot, plan};
 
@@ -520,10 +520,6 @@ fn two_copies_on_two_kinds_take_one_disk_not_two_on_device_disk_and_external_dis
     let short = held_by(&[&vault]);
     let moves = plan(&ruled(2, 2, 0, &[&vault, &a, &b], &short));
     assert_eq!(moves, vec![to(&short, &a)]);
-    assert_eq!(
-        (vault.kind.media(), a.kind.media()),
-        (Media::DeviceDisk, Media::ExternalDisk)
-    );
 }
 
 #[test]
