@@ -833,7 +833,11 @@ impl Agent {
         let mut params = params;
         let parsed = Recover::deserialize(&params);
         fridrive_protocol::wipe(&mut params);
-        let Recover { phrase, stores } = parsed.map_err(|_| {
+        let Recover {
+            phrase,
+            stores,
+            proton,
+        } = parsed.map_err(|_| {
             rpc_error(
                 RpcError::INVALID_PARAMS,
                 "recover takes the phrase as a list of words and the Stores as a list of paths",
@@ -873,20 +877,24 @@ impl Agent {
                     home.display()
                 )));
             }
-            folders.push(folder);
+            folders.push(recover::Place::Disk(folder));
         }
+        folders.extend(proton.into_iter().map(recover::Place::Proton));
         let id = library::library_id(&library_key).to_string();
         let read = tokio::task::spawn_blocking(move || recover::read(&id, &library_key, &folders))
             .await
             .map_err(internal)?
-            .map_err(failed)?;
+            .map_err(|refused| match refused {
+                recover::Refused::SignedOut(why) => rpc_error(RpcError::SIGNED_OUT, why),
+                recover::Refused::Failed(why) => failed(why),
+            })?;
         let aside = match replaces {
             Some(_) => Some(set_aside(&self.home, &mut library).await.map_err(failed)?),
             None => None,
         };
         let recovered =
             Library::recover(&self.home, library_key, read.ops, read.stores, replaces).await;
-        let (recovered, warnings) = match recovered {
+        let (recovered, notes) = match recovered {
             Ok(recovered) => recovered,
             Err(e) => {
                 if let Some(aside) = aside {
@@ -901,7 +909,8 @@ impl Agent {
         Ok(to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
-            warnings: read.warnings.into_iter().chain(warnings).collect(),
+            warnings: read.warnings.into_iter().chain(notes.left_out).collect(),
+            taken_over: notes.taken_over,
         }))
     }
 

@@ -316,6 +316,18 @@ pub enum Fact {
         device: DeviceId,
         path: PathBuf,
     },
+    /// A Proton Store is now reached by `device`, at `folder` in Proton
+    /// Drive, as when a Library is recovered on a new Device from it; it
+    /// keeps its Copies. Only `device` itself records it: one signed by
+    /// another Device changes nothing. Another Proton Store of `device` at
+    /// `folder`, or a Store that is not a Proton one, is an error. A kind
+    /// of op of its own, so a FriDrive from before it holds it back as
+    /// unreadable instead of applying half of it (ADR 0023).
+    ProtonReached {
+        store: StoreId,
+        device: DeviceId,
+        folder: String,
+    },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
@@ -1925,5 +1937,49 @@ mod tests {
         assert_eq!(a.read(ReviewQueue).unwrap(), vec![]);
         assert_eq!(a.read(Versions(x)).unwrap().len(), 1);
         assert!(a.read(Get(x)).unwrap().unwrap().path.is_some());
+    }
+
+    /// A change of a kind this FriDrive cannot read, as a newer one writes
+    /// (such as `ProtonReached` to a FriDrive from before it, ADR 0023), is
+    /// held back with every later change of its Device; the ones before it
+    /// are taken in.
+    #[tokio::test]
+    async fn a_change_of_an_unknown_kind_is_held_back_with_those_after_it() {
+        let (a, b) = (open(1), open(2));
+        let approve = |c: &Catalog| Fact::DeviceApproved {
+            device: c.key.device(),
+        };
+        a.record(Origin::User, vec![approve(&a), approve(&b)])
+            .await
+            .unwrap();
+        b.record(Origin::User, vec![approve(&a)]).await.unwrap();
+        let (before, after) = (FileId::new(), FileId::new());
+        {
+            let db = b.lock();
+            let mut log = log::Writer::new(&db, b.library, &b.key).unwrap();
+            let added = |file, path: &str| {
+                log::Body::Fact(Fact::FileAdded {
+                    file,
+                    path: path.into(),
+                })
+            };
+            log.append(&db, &added(before, "/home/u/before.txt"), 1_000, 1_000)
+                .unwrap();
+            log.append_encoded(&db, vec![255, 1, 2, 3], 1_000, 1_000)
+                .unwrap();
+            log.append(&db, &added(after, "/home/u/after.txt"), 1_000, 1_000)
+                .unwrap();
+        }
+        let batch = b.ops_after(&a.frontier().unwrap()).unwrap();
+        let report = a.merge(batch).await.unwrap();
+        assert_eq!(
+            report.held_back,
+            vec![HeldBack {
+                device: b.key.device(),
+                reason: Reason::Unreadable,
+            }]
+        );
+        assert!(a.read(Get(before)).unwrap().is_some());
+        assert!(a.read(Get(after)).unwrap().is_none());
     }
 }
