@@ -25,6 +25,7 @@ mod catalog_copies;
 mod disk;
 mod exchange;
 mod folders;
+mod forget;
 mod get;
 mod health;
 mod library;

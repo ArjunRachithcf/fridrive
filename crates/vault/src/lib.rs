@@ -59,7 +59,7 @@
 //!
 //! Nothing in the Vault directory is plaintext File content.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
@@ -469,6 +469,45 @@ pub struct Forgot {
     pub waiting: bool,
 }
 
+/// What [`Vault::forget`] is to forget, made by [`Vault::forgetting`]:
+/// the chunks of the Versions let go, and of those, the ones a Version
+/// kept needs. Only those are kept in memory, however many Versions are
+/// kept.
+pub struct Forgetting {
+    vault: [u8; 16],
+    wrap: XChaCha20Poly1305,
+    dropped: HashSet<[u8; 32]>,
+    needed: HashSet<[u8; 32]>,
+}
+
+impl Forgetting {
+    /// Keeps every chunk `version` needs, in any order, once or more: one
+    /// let go is then kept whole too.
+    ///
+    /// Refused when `version` has been altered: then nothing is to be
+    /// forgotten, as what it needs cannot be told.
+    pub fn keep(&mut self, version: &Version) -> Result<()> {
+        self.checked(version)?;
+        let dropped = &self.dropped;
+        (self.needed).extend(
+            version
+                .chunks
+                .iter()
+                .filter(|id| dropped.contains(*id))
+                .copied(),
+        );
+        Ok(())
+    }
+
+    fn checked(&self, version: &Version) -> Result<()> {
+        let keys = file_keys(&self.wrap, &version.key)?;
+        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+            return Err(Error("this Version has been altered".into()));
+        }
+        Ok(())
+    }
+}
+
 /// The lock on a Vault's directory, given up when dropped. Closing the
 /// file is not enough: a program being started by another thread holds a
 /// copy of the file until it runs, and with it the lock.
@@ -554,6 +593,9 @@ impl Vault {
                  offset INTEGER NOT NULL,
                  len    INTEGER NOT NULL
              ) WITHOUT ROWID;
+             -- What a pack holds, so `forget` reads only the packs it
+             -- may give back.
+             CREATE INDEX IF NOT EXISTS chunks_by_pack ON chunks (pack, offset, len);
              CREATE TABLE IF NOT EXISTS pending (
                  one       INTEGER PRIMARY KEY CHECK (one = 1),
                  tail_pack INTEGER NOT NULL,
@@ -1021,14 +1063,34 @@ impl Vault {
         self.crash = Some(at);
     }
 
-    /// Gives back the space of the chunks of `let_go`, the Versions this
-    /// Device itself let go of here, that no Version of `keep` or `busy`
-    /// needs (ADR 0025): `keep`, every other Version that may share their
-    /// chunks, which is any written with the same File key, of any File;
-    /// `busy`, those a worker may be putting into a Store now, whose packs
-    /// are therefore never rewritten. Only a chunk of `let_go`
-    /// is ever dropped; the chunks of a write not settled yet, and of a
-    /// Version being read with `chunks`, are kept too.
+    /// Starts forgetting `let_go`, the Versions this Device itself let go
+    /// of here (ADR 0025), for [`Vault::forget`]. Every other Version that
+    /// may share their chunks, which is any written with the same File
+    /// key, of any File, is then given to [`Forgetting::keep`], which
+    /// needs no Vault: the Catalog is read while the Vault is free.
+    ///
+    /// Refused when a Version given has been altered.
+    pub fn forgetting(&self, let_go: &[Version]) -> Result<Forgetting> {
+        let mut plan = Forgetting {
+            vault: self.id,
+            wrap: self.wrap.clone(),
+            dropped: HashSet::new(),
+            needed: HashSet::new(),
+        };
+        for version in let_go {
+            plan.checked(version)?;
+            plan.dropped.extend(version.chunks.iter().copied());
+        }
+        Ok(plan)
+    }
+
+    /// Gives back the space of the chunks of the Versions `plan` lets go
+    /// that no Version it keeps, nor one of `busy`, needs: `busy`, those a
+    /// worker may be putting into a Store now, whose packs are therefore
+    /// never rewritten. Only a chunk of a Version let go is ever dropped;
+    /// the chunks of a write not settled yet, and of a Version being read
+    /// with `chunks`, are kept too. A Version written and settled after
+    /// `plan` was made is kept only once given to `plan`.
     ///
     /// A pack all of whose chunks are dropped is deleted, the pack being
     /// filled too. A closed pack at least half of whose bytes are dropped
@@ -1040,40 +1102,63 @@ impl Vault {
     /// next one starts. Every Version not let go reads the same before,
     /// during, after, and after a crash at any point.
     ///
-    /// Refused, changing nothing, when a Version given has been altered.
-    pub fn forget(
-        &mut self,
-        let_go: &[Version],
-        keep: &[Version],
-        busy: &[Version],
-    ) -> Result<Forgot> {
-        let mut needed: HashSet<[u8; 32]> = HashSet::new();
-        for version in keep.iter().chain(busy) {
-            self.checked_keys(version)?;
-            needed.extend(version.chunks.iter().copied());
+    /// Only the packs holding a chunk that may go are looked at, so the
+    /// time it takes follows what is let go, not the size of the Vault.
+    ///
+    /// Refused, changing nothing, when a Version of `busy` has been
+    /// altered, or `plan` was made by another Vault.
+    pub fn forget(&mut self, plan: Forgetting, busy: &[Version]) -> Result<Forgot> {
+        if plan.vault != self.id {
+            return Err(Error("this was made to forget in another Vault".into()));
         }
-        let mut dropped: HashSet<[u8; 32]> = HashSet::new();
-        for version in let_go {
+        let Forgetting {
+            dropped,
+            mut needed,
+            ..
+        } = plan;
+        let mut busy_chunks: HashSet<[u8; 32]> = HashSet::new();
+        for version in busy {
             self.checked_keys(version)?;
-            dropped.extend(version.chunks.iter().copied());
+            busy_chunks.extend(version.chunks.iter().copied());
         }
-        let busy: HashSet<[u8; 32]> = (busy.iter())
-            .flat_map(|v| v.chunks.iter().copied())
-            .collect();
-        let reading: HashSet<[u8; 32]> = lock(&self.reading).keys().copied().collect();
-        let filling = self.filling();
-
-        let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
+        needed.extend(busy_chunks.iter().copied());
+        // A pack holding no chunk that may go gives nothing back.
+        let mut packs: BTreeSet<u32> = BTreeSet::new();
         {
-            let mut stmt = self
-                .index
-                .prepare("SELECT id, pack, offset, len FROM chunks ORDER BY pack, offset")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            for row in rows {
-                let row: Placed = row?;
-                by_pack.entry(row.1).or_default().push(row);
+            let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
+            for id in dropped.difference(&needed) {
+                if let Some(n) = stmt.query_row([id], |r| r.get(0)).optional()? {
+                    packs.insert(n);
+                }
             }
         }
+        let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
+        {
+            let mut stmt = self.index.prepare_cached(
+                "SELECT id, pack, offset, len FROM chunks WHERE pack = ?1 ORDER BY offset",
+            )?;
+            for n in packs {
+                let rows =
+                    stmt.query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                by_pack.insert(n, rows.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        self.drop_unused(&dropped, &needed, &busy_chunks, by_pack)
+    }
+
+    /// Drops the chunks of `dropped` that `needed` lacks, that no write
+    /// holds unsettled and no read holds, from the packs of `by_pack`, each
+    /// given with every chunk it holds, in order. `busy` chunks' packs are
+    /// never rewritten.
+    fn drop_unused(
+        &mut self,
+        dropped: &HashSet<[u8; 32]>,
+        needed: &HashSet<[u8; 32]>,
+        busy: &HashSet<[u8; 32]>,
+        by_pack: BTreeMap<u32, Vec<Placed>>,
+    ) -> Result<Forgot> {
+        let reading: HashSet<[u8; 32]> = lock(&self.reading).keys().copied().collect();
+        let filling = self.filling();
         let mut waiting = false;
         let mut whole = Vec::new();
         let mut rewrite: Vec<(u32, Vec<Placed>)> = Vec::new();
@@ -1991,4 +2076,189 @@ fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &[u8]) -> Option<Vec<u8>
 
 fn random(buf: &mut [u8]) -> Result<()> {
     getrandom::fill(buf).map_err(|e| Error(format!("no randomness: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    //! `forget` against the way it chose what to drop before #160, with
+    //! every Version kept given at once and every pack looked at: both
+    //! must leave the same packs, byte for byte.
+
+    use super::*;
+
+    const LIBRARY_KEY: [u8; 32] = [9; 32];
+
+    impl Vault {
+        /// `forget` as it was: every chunk of every Version of `keep` and
+        /// `busy` needed, and every pack read.
+        fn forget_as_before(
+            &mut self,
+            let_go: &[Version],
+            keep: &[Version],
+            busy: &[Version],
+        ) -> Result<Forgot> {
+            let mut needed: HashSet<[u8; 32]> = HashSet::new();
+            for version in keep.iter().chain(busy) {
+                self.checked_keys(version)?;
+                needed.extend(version.chunks.iter().copied());
+            }
+            let mut dropped: HashSet<[u8; 32]> = HashSet::new();
+            for version in let_go {
+                self.checked_keys(version)?;
+                dropped.extend(version.chunks.iter().copied());
+            }
+            let busy: HashSet<[u8; 32]> = (busy.iter())
+                .flat_map(|v| v.chunks.iter().copied())
+                .collect();
+            let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
+            {
+                let mut stmt = self
+                    .index
+                    .prepare("SELECT id, pack, offset, len FROM chunks ORDER BY pack, offset")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                for row in rows {
+                    let row: Placed = row?;
+                    by_pack.entry(row.1).or_default().push(row);
+                }
+            }
+            self.drop_unused(&dropped, &needed, &busy, by_pack)
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            let mut out: Vec<u8> = (0..len.div_ceil(8))
+                .flat_map(|_| self.next().to_le_bytes())
+                .collect();
+            out.truncate(len);
+            out
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else if entry.file_name() != "lock" {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    fn packs_on_disk(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        (std::fs::read_dir(dir.join("packs")).unwrap())
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(p).unwrap())
+            })
+            .collect()
+    }
+
+    /// A Vault of Files whose Versions share chunks, some Files under
+    /// another's key, as one added beside it (ADR 0011): every Version,
+    /// and its contents.
+    fn library(dir: &Path, rng: &mut Rng) -> Vec<(Version, Vec<u8>)> {
+        let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+        let mut versions = Vec::new();
+        // Each File's key and first contents.
+        let mut files: Vec<(FileKey, Vec<u8>)> = Vec::new();
+        for _ in 0..3 {
+            let file = match files.is_empty() || rng.below(3) > 0 {
+                true => {
+                    let len = 1_500_000 + rng.below(1_000_000) as usize;
+                    (vault.new_file_key().unwrap(), rng.bytes(len))
+                }
+                false => files[rng.below(files.len() as u64) as usize].clone(),
+            };
+            files.push(file.clone());
+            let (key, first) = file;
+            for _ in 0..2 + rng.below(2) {
+                // The first contents, then some of their own.
+                let len = 300_000 + rng.below(200_000) as usize;
+                let content = [first.clone(), rng.bytes(len)].concat();
+                let version = vault.write(&key, content.as_slice()).unwrap();
+                vault.settle(&version);
+                versions.push((version, content.clone()));
+                if rng.below(2) == 0 {
+                    vault.close().unwrap();
+                }
+            }
+        }
+        versions
+    }
+
+    #[test]
+    fn forget_leaves_the_same_packs_as_reading_every_version_kept_did() {
+        let mut freed = 0;
+        for seed in 1..=4u64 {
+            let root = tempfile::tempdir().unwrap();
+            let (a, b) = (root.path().join("a"), root.path().join("b"));
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let versions = library(&a, &mut rng);
+            copy_dir(&a, &b);
+            let (mut let_go, mut keep, mut busy) = (Vec::new(), Vec::new(), Vec::new());
+            for (v, _) in &versions {
+                match rng.below(10) {
+                    0..5 => let_go.push(v.clone()),
+                    5..8 => busy.push(v.clone()),
+                    _ => keep.push(v.clone()),
+                }
+            }
+            // A write not settled yet, and a read in progress, of Versions
+            // let go, alike in both.
+            let unsettled = let_go.first().cloned().filter(|_| seed % 2 == 0);
+            let read = let_go.last().cloned().filter(|_| seed % 3 == 0);
+            let mut forgot = Vec::new();
+            for (dir, as_before) in [(&a, true), (&b, false)] {
+                let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+                if let Some((v, content)) =
+                    (versions.iter()).find(|(v, _)| Some(v) == unsettled.as_ref())
+                {
+                    vault.write(v.key(), content.as_slice()).unwrap();
+                }
+                let reading = read.as_ref().map(|v| vault.chunks(v).unwrap());
+                forgot.push(match as_before {
+                    true => vault.forget_as_before(&let_go, &keep, &busy).unwrap(),
+                    false => {
+                        let mut plan = vault.forgetting(&let_go).unwrap();
+                        // In another order, some twice.
+                        for v in keep.iter().rev().chain(keep.iter().step_by(2)) {
+                            plan.keep(v).unwrap();
+                        }
+                        vault.forget(plan, &busy).unwrap()
+                    }
+                });
+                drop(reading);
+                for (v, content) in &versions {
+                    if !let_go.contains(v) {
+                        let mut out = Vec::new();
+                        vault.read(v, &mut out).unwrap();
+                        assert_eq!(&out, content, "seed {seed}: a Version kept lost chunks");
+                    }
+                }
+            }
+            assert_eq!(forgot[0], forgot[1], "seed {seed}");
+            freed += forgot[0].freed;
+            assert_eq!(packs_on_disk(&a), packs_on_disk(&b), "seed {seed}");
+        }
+        assert!(freed > 0, "nothing was ever given back");
+    }
 }

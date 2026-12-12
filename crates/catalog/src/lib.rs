@@ -19,7 +19,7 @@ pub use log::{Frontier, HeldBack, LastSent, MergeReport, OpBatch, Reason, Signed
 
 use standing::Standing;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -658,6 +658,80 @@ impl sealed::Run for VersionById {
                 },
             )
             .optional()?)
+    }
+}
+
+/// Every Version the Catalog holds, of every File, a page at a time: at
+/// most `limit` of them, ordered by id, after `after`. A page shorter than
+/// `limit` is the last. The Catalog is held only for one page, so reading
+/// them all does not hold back other reads and writes.
+pub struct AllVersions {
+    pub after: Option<VersionId>,
+    pub limit: u32,
+}
+
+impl Query for AllVersions {}
+
+impl sealed::Run for AllVersions {
+    type Output = Vec<Version>;
+    fn run(&self, db: &Connection) -> Result<Vec<Version>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
+             WHERE id > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        let after = self.after.map_or(Vec::new(), |v| v.0.to_vec());
+        Ok(stmt
+            .query_map(params![after, self.limit], |r| {
+                Ok(Version {
+                    version: VersionId(r.get(0)?),
+                    path: PathBuf::from(OsString::from_vec(r.get(1)?)),
+                    content: r.get(2)?,
+                    size: r.get::<_, i64>(3)? as u64,
+                    modified_ms: r.get::<_, i64>(4)? as u64,
+                    recorded_ms: r.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The id of every Version the Catalog holds: far quicker to read than
+/// the Versions themselves.
+pub struct VersionIds;
+
+impl Query for VersionIds {}
+
+impl sealed::Run for VersionIds {
+    type Output = HashSet<VersionId>;
+    fn run(&self, db: &Connection) -> Result<HashSet<VersionId>> {
+        let mut stmt = db.prepare_cached("SELECT id FROM versions")?;
+        Ok(stmt
+            .query_map([], |r| Ok(VersionId(r.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Which of `versions` `store` holds a Copy of, a Copy lost left out.
+pub struct HeldIn {
+    pub store: StoreId,
+    pub versions: Vec<VersionId>,
+}
+
+impl Query for HeldIn {}
+
+impl sealed::Run for HeldIn {
+    type Output = HashSet<VersionId>;
+    fn run(&self, db: &Connection) -> Result<HashSet<VersionId>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT 1 FROM copies WHERE version = ?1 AND store = ?2 AND held = 1",
+        )?;
+        let mut held = HashSet::new();
+        for v in &self.versions {
+            if stmt.exists(params![v.0.as_slice(), self.store.0.as_slice()])? {
+                held.insert(*v);
+            }
+        }
+        Ok(held)
     }
 }
 

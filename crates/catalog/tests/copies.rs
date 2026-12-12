@@ -1,14 +1,14 @@
 //! Stores, the Library's Rule, and which Copies count toward it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LastCopies, LibraryId, LibraryRule,
-    LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores,
-    VersionId,
+    AllVersions, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, HeldIn, LastCopies,
+    LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind,
+    StoreRecord, Stores, VersionId, VersionIds,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -938,4 +938,68 @@ async fn each_store_tells_when_it_last_had_a_copy_put_in_it() {
         .await
         .unwrap();
     assert_eq!(catalog.read(LastCopies).unwrap()[&disk_store], 4_000);
+}
+
+#[tokio::test]
+async fn every_version_is_read_a_page_at_a_time_and_its_id_at_once() {
+    let catalog = catalog();
+    let mut made = Vec::new();
+    for i in 0..7 {
+        made.push(file_with_a_version(&catalog, &format!("/l/{i}")).await.1);
+    }
+    let mut read = Vec::new();
+    let mut after = None;
+    loop {
+        let page = catalog.read(AllVersions { after, limit: 3 }).unwrap();
+        assert!(page.len() <= 3);
+        read.extend(page.iter().map(|v| v.version));
+        if page.len() < 3 {
+            break;
+        }
+        after = page.last().map(|v| v.version);
+    }
+    let mut expected = made.clone();
+    expected.sort_by_key(|v| v.0);
+    assert_eq!(read, expected);
+    assert_eq!(
+        catalog.read(VersionIds).unwrap(),
+        made.iter().copied().collect::<HashSet<_>>()
+    );
+}
+
+#[tokio::test]
+async fn held_in_tells_which_versions_a_store_holds_a_copy_of() {
+    let catalog = catalog();
+    let store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store,
+            kind: vault(),
+        }],
+    )
+    .await
+    .unwrap();
+    let (_, kept) = file_with_a_version(&catalog, "/a").await;
+    let (_, lost) = file_with_a_version(&catalog, "/b").await;
+    let (_, never) = file_with_a_version(&catalog, "/c").await;
+    let copy = |version| Fact::CopyAdded { version, store };
+    record(&catalog, vec![copy(kept), copy(lost)])
+        .await
+        .unwrap();
+    record(
+        &catalog,
+        vec![Fact::CopyLost {
+            version: lost,
+            store,
+        }],
+    )
+    .await
+    .unwrap();
+    let held = (catalog.read(HeldIn {
+        store,
+        versions: vec![kept, lost, never, VersionId::new()],
+    }))
+    .unwrap();
+    assert_eq!(held, HashSet::from([kept]));
 }
