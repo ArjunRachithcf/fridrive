@@ -2,12 +2,13 @@
 //! snapshot. It holds no state and touches no Store, so it reruns after
 //! every change and its answer depends only on what the Catalog says.
 //!
-//! This cut meets the Library's Rule from this Device: a Version short of
-//! Copies gets one in each Store this Device reaches that lacks it, in the
-//! order the Stores were added, skipping those it cannot reach now and
-//! those that refused that Version, until the Rule is met; while the Rule
-//! asks for more offsite Copies than are held, the first offsite Stores
-//! this Device reaches are picked first. The Copy comes from
+//! This cut meets the Library's Rule from this Device: for each Version it
+//! works out what it is short of in Copies, offsite Copies and kinds of
+//! media, then picks this Device's open Stores (reached now, not holding
+//! the Version, not refused for it) in ADR 0022's order: offsite Stores
+//! while offsite is short, then a Store of a new kind while kinds are
+//! short, then any Store while Copies are short, each in the order the
+//! Stores were added. The Copy comes from
 //! this Device's Vault, the only place its packs can be made; a Version the
 //! Vault does not hold waits for a Device that does, but for its offsite
 //! Copy: when no Device whose Vault holds it reaches an offsite Store of its
@@ -55,9 +56,10 @@ pub struct Move {
 
 /// The moves that bring every Version up to the Rule, as far as this
 /// Device's Stores allow, in the order the Versions were recorded. A
-/// Version that lacks offsite Copies the Rule asks for gets them in the
-/// first offsite Stores first, then as many more as it is short of
-/// (`Rule::missing`) in the other Stores, in order. A Version only other
+/// Version gets the first offsite Stores while offsite Copies are short,
+/// then the first Stores of kinds it lacks while kinds of media are short,
+/// then the next Stores while Copies are short; every pick lessens a short
+/// part (`Rule::helps`). A Version only other
 /// Devices' Vaults hold gets only its offsite Copy, marked `fetch`, and
 /// only when none of them reaches an offsite Store.
 pub fn plan(snapshot: &Snapshot) -> Vec<Move> {

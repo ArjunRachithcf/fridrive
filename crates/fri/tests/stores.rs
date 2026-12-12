@@ -347,3 +347,75 @@ fn fri_status_shows_when_a_failing_proton_store_is_tried_next_and_raises_an_aler
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let (account, cli) = proton_account(&root);
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let _agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", &home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PROTON_CLI", &cli)
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .env("FRIDRIVE_RETRY_MS", "200")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(&home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let rule = ["rules", "--copies", "3", "--media", "2", "--offsite", "1"];
+    let out = fri(&home, &rule);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(
+        fri(&home, &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let met = "Rule:     Every Version keeps at least 3 Copies, on 2 kinds of media, \
+               1 of them offsite (met)";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = text(fri(&home, &["status"]).stdout);
+        // Met with the Version recorded and a Copy in each Store, not
+        // because no Version is recorded yet.
+        let disk_line = format!("  {} (local disk): last Copy", disk.display());
+        if status.contains(met)
+            && status.contains("Versions: 1\n")
+            && status.contains(&disk_line)
+            && status.contains("  /my-files/FriDrive (Proton Drive, offsite): last Copy")
+        {
+            assert!(!status.contains("tax.pdf"), "{status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Rule is still short: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
