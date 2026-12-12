@@ -1073,14 +1073,37 @@ impl Query for JobProgress {}
 impl sealed::Run for JobProgress {
     type Output = HashMap<JobId, u64>;
     fn run(&self, db: &Connection) -> Result<HashMap<JobId, u64>> {
+        // Each Store's ended Jobs with a Copy held, in the order wanted, with
+        // the newest such Copy so far; then a binary search per open Job.
+        // Joining every open Job with every ended one took 33 s at 10,000 of
+        // each (#131).
+        let mut ahead: HashMap<StoreId, Vec<(u64, u64)>> = HashMap::new();
         let mut stmt = db.prepare(
-            "SELECT j.id, max(c.recorded_ms) FROM jobs j
-             JOIN jobs k ON k.store = j.store AND k.ended = 1 AND k.wanted_ms <= j.wanted_ms
+            "SELECT k.store, k.wanted_ms, c.recorded_ms FROM jobs k
              JOIN copies c ON c.version = k.version AND c.store = k.store AND c.held = 1
-             WHERE j.ended = 0 GROUP BY j.id",
+             WHERE k.ended = 1 ORDER BY k.store, k.wanted_ms",
         )?;
-        let rows = stmt.query_map([], |r| Ok((JobId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (wanted, recorded) = (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64);
+            let store = ahead.entry(StoreId(r.get(0)?)).or_default();
+            let newest = store.last().map_or(recorded, |&(_, n)| n.max(recorded));
+            store.push((wanted, newest));
+        }
+        let mut stmt = db.prepare("SELECT id, store, wanted_ms FROM jobs WHERE ended = 0")?;
+        let mut rows = stmt.query([])?;
+        let mut progress = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let Some(store) = ahead.get(&StoreId(r.get(1)?)) else {
+                continue;
+            };
+            let wanted = r.get::<_, i64>(2)? as u64;
+            let before = store.partition_point(|&(w, _)| w <= wanted);
+            if let Some(&(_, newest)) = before.checked_sub(1).and_then(|i| store.get(i)) {
+                progress.insert(JobId(r.get(0)?), newest);
+            }
+        }
+        Ok(progress)
     }
 }
 
