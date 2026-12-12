@@ -420,7 +420,7 @@ pub struct Vault {
     transit: PathBuf,
     /// The highest pack number taken, own or transit.
     last: u32,
-    /// How many writes, own and transit, went in since the Vault opened.
+    /// See [`Vault::writes`].
     writes: u64,
 }
 
@@ -664,7 +664,11 @@ impl Vault {
         }
         self.tail = tail;
         self.last = self.last.max(tail.map_or(0, |(n, _)| n));
-        self.writes += 1;
+        // Only a write giving a chunk a pack besides a transit one changes
+        // what `places` says of a Version written before.
+        if self.in_transit(&chunks)? {
+            self.writes += 1;
+        }
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
             key: key.clone(),
@@ -886,6 +890,19 @@ impl Vault {
         self.transit.join(format!("{n:08}.pack"))
     }
 
+    /// Whether a transit pack holds any of `chunks`.
+    fn in_transit(&self, chunks: &[[u8; 32]]) -> Result<bool> {
+        let mut stmt = self
+            .index
+            .prepare_cached("SELECT 1 FROM transit WHERE id = ?1 LIMIT 1")?;
+        for id in chunks {
+            if stmt.exists([id])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether pack `n` is a transit pack: this Vault keeps no whole copy
     /// of it once it is put.
     pub fn is_transit(&self, n: u32) -> Result<bool> {
@@ -898,8 +915,10 @@ impl Vault {
             .is_some())
     }
 
-    /// How many writes, own and transit, went in since the Vault opened:
-    /// while it stays the same, no chunk gained a pack ([`Vault::places`]).
+    /// Counts the writes since the Vault opened that may have given a
+    /// chunk written before another pack: transit writes, and own writes
+    /// of chunks a transit pack holds. While it stays the same, no chunk
+    /// gained a pack ([`Vault::places`]).
     pub fn writes(&self) -> u64 {
         self.writes
     }
@@ -1026,8 +1045,14 @@ impl Vault {
     }
 
     /// The length of pack `n` in bytes, as `pack` gives it out, found in
-    /// the index without reading the pack.
+    /// the index without reading the pack. Refused for the pack being
+    /// filled, which is not given out and still grows.
     pub fn pack_len(&self, n: u32) -> Result<u64> {
+        if self.filling() == Some(n) {
+            return Err(Error(format!(
+                "pack {n} is still being filled; close it first"
+            )));
+        }
         let end: Option<i64> = self.index.query_row(
             "SELECT MAX(offset + len) FROM
                  (SELECT offset, len FROM chunks WHERE pack = ?1

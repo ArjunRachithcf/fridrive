@@ -1436,9 +1436,10 @@ impl Worker {
                     Some(&ok) => ok,
                     None => {
                         let name = lock(&self.shared.vault).pack_name(n);
-                        let len = self.pack_len(n);
-                        let held = listed.as_ref().expect("listed above").get(&name);
-                        let ok = len.is_some() && held == len.as_ref();
+                        // Only a pack the Store lists, so closed, is asked
+                        // its length.
+                        let held = listed.as_ref().expect("listed above").get(&name).copied();
+                        let ok = held.is_some() && held == self.pack_len(n);
                         whole.insert(n, ok);
                         ok
                     }
@@ -1878,14 +1879,18 @@ impl Worker {
             };
             if transit {
                 // This Device holds no whole copy of it to put back, so
-                // the Store's is kept; its Versions are fetched again into
-                // new transit packs.
+                // the Store's is kept; the Versions it held are fetched
+                // again into new transit packs.
                 eprintln!(
                     "fridrive-agent: Store {} holds transit pack {name} damaged; \
                      keeping it and fetching its Versions again",
                     record.store
                 );
                 shared.transit_damaged(record.store, name);
+                // Taken as gone: the names check below records lost each
+                // Copy no other pack there holds whole.
+                held.remove(name.as_str());
+                continue;
             } else if let Err(e) = self.vault_whole(n, &placements) {
                 eprintln!(
                     "fridrive-agent: pack {name} in Store {} differs from this Device's, \
