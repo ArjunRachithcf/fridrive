@@ -405,6 +405,11 @@ pub struct Got {
     /// The folder of the Store it was read from, when a Store gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
+    /// This Device's Vault kept it as a last resort, and now keeps it for
+    /// the person (`Fact::CopyGot`), which Devices running an older
+    /// FriDrive cannot read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_kept: bool,
 }
 
 /// Parameters of the `recover` call, on a Device without a Library, or

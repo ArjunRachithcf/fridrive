@@ -1162,19 +1162,25 @@ impl Mover {
                 facts.push(Fact::JobEnded { job });
             }
         }
-        // Kept as a last resort and no longer needed: gone from this Vault,
-        // as a Remove download (ADR 0017).
-        facts.extend(released.iter().map(|&version| Fact::CopyLost {
-            version,
-            store: self.shared.here.vault_store,
-        }));
-        if !facts.is_empty() {
-            let recorded = tokio::runtime::Handle::current()
-                .block_on(self.shared.catalog.record(Origin::Automatic, facts));
+        if !facts.is_empty() || !released.is_empty() {
+            let catalog = &self.shared.catalog;
+            let recorded = tokio::runtime::Handle::current().block_on(async {
+                if !facts.is_empty() {
+                    catalog.record(Origin::Automatic, facts).await?;
+                }
+                // Kept as a last resort and no longer needed: gone from
+                // this Vault, as a Remove download (ADR 0017), unless `fri
+                // get` made the Copy the person's since the snapshot.
+                catalog
+                    .release(self.shared.here.vault_store, released)
+                    .await
+            });
             match recorded {
-                Ok(_) => self.catalog_waited = None,
+                Ok(()) => self.catalog_waited = None,
                 Err(e) => {
-                    failed.push(format!("cannot record the Copy Jobs: {e}"));
+                    failed.push(format!(
+                        "cannot record the Copy Jobs or the Copies released: {e}"
+                    ));
                     again = Some(self.catalog_backoff());
                 }
             }

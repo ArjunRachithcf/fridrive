@@ -122,6 +122,7 @@ pub async fn get(
         .into_iter()
         .find(|p| p.version == newest.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
+    wait_for_test(&to).await;
     let (from, store) = if placement.stores.contains(&here.vault_store) {
         (None, None)
     } else {
@@ -157,6 +158,14 @@ pub async fn get(
             Source::Store(folder) => (None, Some(folder)),
         }
     };
+    // Kept here as a last resort, as when this Vault already held it, or
+    // its Job's worker recorded it while this downloaded: the person's now.
+    // Checked in the same write, so a release recorded first leaves it
+    // released, and not `was_kept`. Recorded before it is written out, so
+    // no release of it starts meanwhile; should the writing fail, it only
+    // stays.
+    let was_kept =
+        (here.catalog.got(newest.version, here.vault_store).await).map_err(|e| failed(&e))?;
     let size = newest.size;
     // Made only now, so it lives only while the Vault fills it.
     let aside = aside(&to)?;
@@ -188,6 +197,7 @@ pub async fn get(
             size: newest.size,
             from,
             store,
+            was_kept,
         })
     }
     .await;
@@ -195,6 +205,27 @@ pub async fn get(
         let _ = std::fs::remove_file(&aside);
     }
     got
+}
+
+/// For a test of a Job's worker keeping the Copy while `get` runs: while
+/// the file `FRIDRIVE_TEST_GET_WAIT_FILE` names exists, `get` waits once it
+/// has read where the Version is, having made `<to>.waiting` to say so
+/// (debug builds only).
+async fn wait_for_test(to: &Path) {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os("FRIDRIVE_TEST_GET_WAIT_FILE") {
+        let file = PathBuf::from(file);
+        if file.exists() {
+            let mut waiting = to.as_os_str().to_owned();
+            waiting.push(".waiting");
+            let _ = std::fs::write(waiting, b"");
+        }
+        while file.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = to;
 }
 
 /// The File at `path` as given, or else as this Device resolves it: a
