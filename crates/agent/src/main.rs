@@ -13,7 +13,7 @@ use fridrive_protocol::{
     JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
     RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
     SamePathAnswer, ShortFile, Status, StoreEntry, StoreRemoved, StoreStatus, SyncStatus,
-    Unmeetable, VersionEntry, VersionsOf, WaitsFor, home, method, read_line, socket_path,
+    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,10 +38,11 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies,
-    LibraryRule, Origin, Placements, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord,
-    Stores, Summary, Versions,
+    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, JobProgress, Jobs,
+    LastCopies, LastHeard, LibraryRule, Origin, Placements, RetiredStores, ReviewQueue, StoreId,
+    StoreKind, StoreRecord, Stores, Summary, Versions,
 };
+use fridrive_planner::holders_passed_over;
 use library::Library;
 
 struct Agent {
@@ -134,12 +135,29 @@ impl Agent {
             let (last_sync_ms, failing) = health.device(device);
             failing.map(|_| last_sync_ms)
         };
+        // The Jobs stuck (`Snapshot::stuck`), and the Devices passed over,
+        // as the Mover finds them.
+        let progress = library.catalog.read(JobProgress).map_err(internal)?;
+        let (stuck, _) = health.stuck(&jobs, &progress);
+        let heard = library.catalog.read(LastHeard).map_err(internal)?;
+        let passed_over = |d: DeviceId| health.passed_over(d, heard.get(&d).copied());
+        // A Store a Version's Copy waited in a day, unless the Planner does
+        // not hand it on, as every Device holding it is passed over.
+        let waited = |p: &fridrive_catalog::Placement| {
+            if holders_passed_over(p, &current, library.device, passed_over) {
+                return None;
+            }
+            (stuck.iter())
+                .find(|(v, _)| *v == p.version)
+                .map(|&(_, s)| s)
+        };
         let (files_short, short) = short_files(
             &library.catalog,
             rule,
             &stores,
             library.device,
             &current,
+            waited,
             asleep,
         )
         .map_err(internal)?;
@@ -160,8 +178,7 @@ impl Agent {
                 let failing = library.health.alert(s.store)?;
                 let store = match &s.kind {
                     StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
-                    StoreKind::LocalDisk { path, .. } => format!("{} (local disk)", path.display()),
-                    StoreKind::Proton { folder, .. } => format!("{folder} (Proton Drive)"),
+                    kind => store_name(kind),
                 };
                 Some(Alert {
                     what: format!("Copies cannot be put in {store}"),
@@ -1363,16 +1380,18 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
 
 /// How many Files have a Version short of `rule`, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
-/// offsite Copies any short Version has, and the Device it waits for when
-/// every short Version waits for one, while the Stores can meet the Rule.
+/// offsite Copies any short Version has, and the Device it waits for.
 /// `current` are the Stores of every current Device, `here` this Device,
-/// and `asleep` says when a Device was last seen if it is unreached now.
+/// `waited` gives the Store a Version's Copy has waited over a day in and
+/// is handed on from (`Snapshot::stuck`), and `asleep` says when a Device
+/// was last seen if it is unreached now.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
     stores: &[StoreRecord],
     here: DeviceId,
     current: &[StoreRecord],
+    waited: impl Fn(&fridrive_catalog::Placement) -> Option<StoreId>,
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
 ) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
     let Some(rule) = rule else {
@@ -1425,6 +1444,14 @@ fn short_files(
                 }
             }
         }
+        // The first Store a short Version's Copy waited in a day.
+        let waited_in = (versions[file].iter())
+            .filter_map(&waited)
+            .find_map(|id| stores.iter().find(|s| s.store == id))
+            .map(|s| WaitedIn {
+                store: store_name(&s.kind),
+                device: s.kind.device().to_string(),
+            });
         short.push(ShortFile {
             path,
             copies,
@@ -1434,9 +1461,19 @@ fn short_files(
                 device: device.to_string(),
                 last_seen_ms: asleep(device).flatten(),
             }),
+            waited_in,
         });
     }
     Ok((order.len() as u64, short))
+}
+
+/// A Store as `fri status` names it, such as `/media/b (local disk)`.
+fn store_name(kind: &StoreKind) -> String {
+    match kind {
+        StoreKind::Vault { .. } => "the Vault".to_owned(),
+        StoreKind::LocalDisk { path, .. } => format!("{} (local disk)", path.display()),
+        StoreKind::Proton { folder, .. } => format!("{folder} (Proton Drive)"),
+    }
 }
 
 /// The Device `placement`'s Version waits for, when it is short only

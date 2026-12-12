@@ -1423,8 +1423,7 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
     };
 
     // An hour on, B has tried it again many times, without claiming it
-    // anew each time: its lease, still live, keeps it from counting as
-    // stuck.
+    // anew each time: each claim would be a change every Device syncs.
     std::fs::write(&clock, "3600000").unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(claimed(), Some(tried));
@@ -1613,6 +1612,63 @@ async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_he
         .store;
     assert!(held.contains(&c_proton), "{held:?}");
     status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn a_store_ranked_first_unplugged_for_good_hands_its_copy_to_the_next_after_a_day() {
+    let dirs = dirs();
+    // Waiting over 3 seconds counts as waiting a day on C, which hands
+    // over; B, which only has to keep its Job waiting, asks its disk often
+    // whether it could take a pack.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let b_env = [("FRIDRIVE_REACH_MS", "100")];
+    let (_, a, b) = two_devices(&dirs, &b_env).await;
+    let c_home = dirs.home.with_file_name("c");
+    let c = start_with(&c_home, &dirs.cli, &alert).await;
+    let mut c_client = c.client().await;
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+    let code = c_client.join(&ticket).await.unwrap().code;
+    a.client().await.approve(&code, None).await.unwrap();
+    c_client.join_finish().await.unwrap();
+    status_until(&mut c_client, |s| s.devices == 3).await;
+    // B's disk is added first, C's Proton Store second, once C knows of it.
+    b.client().await.add_store(&dirs.disk, true).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(catalog(&c_home).read(Stores).unwrap().iter())
+        .any(|s| matches!(s.kind, StoreKind::LocalDisk { .. }))
+    {
+        assert!(Instant::now() < deadline, "C never learnt of B's disk");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c_client.add_proton_store(FOLDER).await.unwrap();
+
+    // B stays online, but its disk is unplugged for good, and B knows it.
+    std::fs::rename(&dirs.disk, dirs.disk.with_file_name("unplugged")).unwrap();
+    std::fs::create_dir(&dirs.disk).unwrap();
+    status_until(&mut b.client().await, |s| {
+        s.stores
+            .iter()
+            .any(|st| matches!(st.kind, StoreEntry::LocalDisk { .. }) && st.failing.is_some())
+    })
+    .await;
+    a_holds_one_file(
+        &dirs,
+        &a,
+        Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        },
+    )
+    .await;
+
+    // Once B's Job into its disk has waited a day, C's Store takes the
+    // Copy, and the Rule is met on every Device.
+    every_version_has(&c_home, 1, 2).await;
+    let held = &holders(&c_home)[0];
+    assert!(held.contains(&store_of(&c_home, true)), "{held:?}");
+    assert!(packs(&dirs.disk).is_empty());
+    met_on(&[&a, &b, &c]).await;
 }
 
 /// The contents of the one Version the Library holds, read as a new Device
