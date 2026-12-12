@@ -40,12 +40,19 @@ async fn start(home: &Path) -> RunningAgent {
 /// Starts an Agent that puts the Catalog's Copies on the schedule
 /// `catalog_wait_ms`.
 async fn start_with(home: &Path, catalog_wait_ms: &str) -> RunningAgent {
+    start_env(home, &[("FRIDRIVE_CATALOG_WAIT_MS", catalog_wait_ms)]).await
+}
+
+/// Starts an Agent that closes packs and puts the Catalog's Copies at
+/// once, with more of its environment.
+async fn start_env(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
-            .env("FRIDRIVE_CATALOG_WAIT_MS", catalog_wait_ms)
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -267,6 +274,110 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
             .unwrap_err(),
     );
     assert_eq!(error.code, RpcError::LIBRARY_EXISTS);
+}
+
+/// The packs of Versions in `disk`, leaving out the Catalog's Copies.
+fn data_packs(disk: &Path) -> BTreeSet<PathBuf> {
+    names_in(disk)
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.ends_with(".pack") && !name.starts_with("catalog-")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pack_lost_from_a_store_after_a_recovered_version_is_fetched_is_put_back() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, watched, disk1, disk2, new_home, new_watched, out] = [
+        "home",
+        "watched",
+        "disk1",
+        "disk2",
+        "new",
+        "new-watched",
+        "out",
+    ]
+    .map(|name| real.join(name));
+    for dir in [&watched, &disk1, &disk2, &new_watched, &out] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let tax = watched.join("tax.pdf");
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk1, true).await.unwrap();
+    client.add_store(&disk2, true).await.unwrap();
+    let rule = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(rule).await.unwrap();
+    std::fs::write(&tax, b"as filed".repeat(1000)).unwrap();
+    client.add(&watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    until_both_hold([&disk1, &disk2], &key, 1).await;
+    drop(client);
+    drop(agent);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A new Device, checking its Stores often, recovers. Its disk has no
+    // room to keep Versions as a last resort, so its Vault holds none of
+    // the Version while it checks the Stores.
+    let env = [
+        ("FRIDRIVE_CHECK_MS", "100"),
+        ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
+    ];
+    let agent = start_env(&new_home, &env).await;
+    let mut client = agent.client().await;
+    client
+        .recover(&phrase, &[disk1.clone(), disk2.clone()])
+        .await
+        .unwrap();
+    // A check has run once a pack of a File of its own, lost, is put back.
+    let recovered = data_packs(&disk1);
+    std::fs::write(new_watched.join("photo.jpg"), b"a photo".repeat(1000)).unwrap();
+    client.add(&new_watched).await.unwrap();
+    let own = put_beyond(&disk1, &recovered).await;
+    for pack in &own {
+        std::fs::remove_file(pack).unwrap();
+    }
+    put_beyond(&disk1, &recovered).await;
+
+    // It fetches the Version from a Store into its Vault: a plain write.
+    client.get(&tax, &out.join("tax.pdf")).await.unwrap();
+
+    // The packs of the Version go from one Store; nobody tells the Agent.
+    let before = data_packs(&disk1);
+    for pack in &recovered {
+        std::fs::remove_file(pack).unwrap();
+    }
+    put_beyond(&disk1, &before).await;
+}
+
+/// Waits until `disk` holds packs of Versions besides `these`, and
+/// returns them.
+async fn put_beyond(disk: &Path, these: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let more: BTreeSet<PathBuf> = data_packs(disk).difference(these).cloned().collect();
+        if !more.is_empty() {
+            return more;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no pack was put in {}",
+            disk.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
