@@ -65,7 +65,7 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     assert!(fri(&home, &["init"]).status.success());
 
     let shown = text(fri(&home, &["rules"]).stdout);
-    assert!(shown.contains("No Rule set"), "{shown}");
+    assert!(shown.starts_with(DEFAULT_RULE), "{shown}");
 
     let out = fri(
         &home,
@@ -85,11 +85,11 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
         "{status}"
     );
     assert!(
-        status.contains("Rule:     Every Version keeps at least 2 Copies"),
+        status.contains("Rule:     Every Version keeps at least 2 Copies ("),
         "{status}"
     );
     let shown = text(fri(&home, &["rules"]).stdout);
-    assert!(shown.contains("at least 2 Copies"), "{shown}");
+    assert_eq!(shown, "Every Version keeps at least 2 Copies\n");
 }
 
 #[test]
@@ -136,9 +136,19 @@ fn fri_rules_as_before_shows_and_writes_the_rule_as_before() {
         let out = fri(&home, &[&["rules"][..], args].concat());
         assert!(out.status.success(), "{args:?}: {}", text(out.stderr));
         // Nothing said of older Devices: they read it as before.
-        assert_eq!(text(out.stdout), shown, "{args:?}");
-        assert_eq!(text(fri(&home, &["rules"]).stdout), shown, "{args:?}");
+        let said = text(out.stdout);
+        assert!(!said.contains("older FriDrive"), "{args:?}: {said}");
+        assert_eq!(rule_line(&said), shown.trim_end(), "{args:?}");
+        let again = text(fri(&home, &["rules"]).stdout);
+        assert_eq!(rule_line(&again), shown.trim_end(), "{args:?}");
     }
+}
+
+/// The Rule as `fri rules` shows it, without whether the Stores can meet
+/// it: this Library has only its Vault.
+fn rule_line(shown: &str) -> &str {
+    let line = shown.lines().next().unwrap_or_default();
+    line.strip_suffix(" (cannot be met)").unwrap_or(line)
 }
 
 #[test]
@@ -154,7 +164,7 @@ fn fri_rules_sets_kinds_of_media_and_offsite_counts_and_says_older_devices_hold_
     assert!(out.status.success(), "{}", text(out.stderr));
     let said = text(out.stdout);
     let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
-    assert!(said.starts_with(&format!("{rule}\n")), "{said}");
+    assert_eq!(rule_line(&said), rule, "{said}");
     assert!(
         said.contains(
             "Devices running an older FriDrive cannot read this Rule: they hold back \
@@ -162,7 +172,7 @@ fn fri_rules_sets_kinds_of_media_and_offsite_counts_and_says_older_devices_hold_
         ),
         "{said}"
     );
-    assert_eq!(text(fri(&home, &["rules"]).stdout), format!("{rule}\n"));
+    assert_eq!(rule_line(&text(fri(&home, &["rules"]).stdout)), rule);
     let status = text(fri(&home, &["status"]).stdout);
     assert!(status.contains(&format!("Rule:     {rule}")), "{status}");
 }
@@ -195,8 +205,8 @@ fn fri_rules_refuses_kinds_of_media_or_offsite_copies_a_rule_cannot_have() {
         assert!(err.contains(why), "{args:?}: {err}");
     }
     assert_eq!(
-        text(fri(&home, &["rules"]).stdout),
-        "Every Version keeps at least 2 Copies\n"
+        rule_line(&text(fri(&home, &["rules"]).stdout)),
+        "Every Version keeps at least 2 Copies"
     );
 }
 
@@ -247,7 +257,8 @@ fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
         "{said}"
     );
     assert!(
-        text(out.stdout.clone()).contains("Keeping Copies, offsite, in /my-files/FriDrive"),
+        text(out.stdout.clone())
+            .contains("Keeping Copies in /my-files/FriDrive in Proton Drive (cloud, offsite)"),
         "{}",
         text(out.stdout)
     );
@@ -421,4 +432,185 @@ fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+const DEFAULT_RULE: &str =
+    "Every Version keeps at least 2 Copies, on 2 kinds of media, 1 of them offsite";
+
+/// `fri store add --proton` on `home`, through `cli`, signed in; what it
+/// says.
+fn add_proton(home: &Path, cli: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_PROTON_CLI", cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+    text(out.stdout)
+}
+
+/// Starts an Agent that reaches Proton Drive through `cli`.
+fn start_with_proton(home: &Path, cli: &Path) -> RunningAgent {
+    let agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PROTON_CLI", cli)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    agent
+}
+
+#[test]
+fn fri_init_records_the_default_rule_and_says_what_it_needs() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    let out = fri(&home, &["init"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    let rule = "\nRule: every Version keeps at least 2 Copies, on 2 kinds of media, \
+                1 of them offsite.\n\
+                Now each Version is only in this Device's Vault. To meet the Rule, \
+                add an offsite Store:\n  \
+                fri store add --proton        a folder in your Proton Drive\n\
+                See or change the Rule with `fri rules`.\n";
+    // After the Recovery phrase and its warning.
+    let after = said.find("cannot be recovered").unwrap();
+    assert!(said[after..].ends_with(rule), "{}", &said[after..]);
+
+    let shown = text(fri(&home, &["rules"]).stdout);
+    assert!(shown.starts_with(DEFAULT_RULE), "{shown}");
+}
+
+#[test]
+fn fri_store_add_names_its_media_and_what_the_rule_still_needs() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (root.join("home"), root.join("external"));
+    std::fs::create_dir(&disk).unwrap();
+    let (account, cli) = proton_account(&root);
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let _agent = start_with_proton(&home, &cli);
+    assert!(fri(&home, &["init"]).status.success());
+
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert_eq!(
+        text(out.stdout),
+        format!(
+            "Keeping Copies in {} (external disk, not offsite).\n\
+             The Rule still needs an offsite Store: fri store add --proton\n",
+            disk.display()
+        )
+    );
+
+    assert_eq!(
+        add_proton(&home, &cli),
+        "Keeping Copies in /my-files/FriDrive in Proton Drive (cloud, offsite).\n\
+         The Library's Stores can now meet the Rule.\n"
+    );
+    assert_eq!(
+        text(fri(&home, &["rules"]).stdout),
+        format!("{DEFAULT_RULE}\n")
+    );
+}
+
+#[test]
+fn fri_rules_sets_a_rule_the_stores_cannot_meet_and_says_what_to_add() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let home = root.join("home");
+    let (account, cli) = proton_account(&root);
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let _agent = start_with_proton(&home, &cli);
+    assert!(fri(&home, &["init"]).status.success());
+    add_proton(&home, &cli);
+
+    let out = fri(
+        &home,
+        &["rules", "--copies", "3", "--media", "2", "--offsite", "2"],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
+    // Said on setting it, and on showing it.
+    for shown in [text(out.stdout), text(fri(&home, &["rules"]).stdout)] {
+        assert!(
+            shown.starts_with(&format!("{rule} (cannot be met)\n")),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("  The Library has 2 Stores; the Rule asks for 3 Copies"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("  The Library has 1 offsite Store; the Rule asks for 2.\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "  Add an offsite Store in another place or provider: fri store add --proton\n"
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("  Or lower the Rule: fri rules --copies 2 --media 2 --offsite 1\n"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_that_cannot_be_met_is_one_alert_until_a_store_meets_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    for name in ["a.pdf", "b.pdf", "c.pdf"] {
+        std::fs::write(watched.join(name), name).unwrap();
+    }
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
+    assert!(
+        fri(&home, &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(status.contains("Files:    3\n"), "{status}");
+    let alerts: Vec<&str> = (status.lines())
+        .filter(|l| l.starts_with("Alert:"))
+        .collect();
+    assert_eq!(alerts.len(), 1, "{status}");
+    assert!(
+        alerts[0].starts_with("Alert:    The Library's Stores cannot meet the Rule since 20"),
+        "{status}"
+    );
+    assert!(alerts[0].contains(": 1 of 2 Stores"), "{status}");
+
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    assert!(
+        said.ends_with("The Library's Stores can now meet the Rule.\n"),
+        "{said}"
+    );
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(!status.contains("Alert:"), "{status}");
 }

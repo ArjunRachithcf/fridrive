@@ -360,8 +360,9 @@ fn with_only_a_vault_status_says_once_the_rule_cannot_be_met_and_what_to_add() {
     assert!(!status.contains("tax.pdf"), "no File is listed: {status}");
 }
 
-/// Joins the Device with home `b` to the Library of `a`, through `a`.
-fn join_through(a: &Path, b: &Path) {
+/// Joins the Device with home `b` to the Library of `a`, through `a`;
+/// returns what `fri join` said once approved.
+fn join_through(a: &Path, b: &Path) -> String {
     use std::io::{BufRead, BufReader};
     let after = |out: &str, command: &str| {
         let at = out.find(command).unwrap_or_else(|| panic!("{out}")) + command.len();
@@ -389,6 +390,7 @@ fn join_through(a: &Path, b: &Path) {
     let approve = fri(a, &["approve", &code]);
     assert!(approve.status.success(), "{}", text(approve.stderr));
     assert!(join.0.wait().unwrap().success());
+    lines.map(|l| l.unwrap() + "\n").collect()
 }
 
 /// The Device of `home` as `fri status` shows it: its key's first 8 digits.
@@ -415,6 +417,9 @@ fn three_devices_show_a_file_short_only_of_media_and_an_offsite_part_none_can_me
     let _a_agent = start_with(&a, &[("FRIDRIVE_PROTON_CLI", &cli)]);
     let (_b_agent, _c_agent) = (start(&b), start(&c));
     assert!(fri(&a, &["init"]).status.success());
+    // Met by the Vault alone, so no Copy goes to B's disk before it is
+    // unplugged.
+    rules(&a, &["--copies", "1"]);
     join_through(&a, &b);
     join_through(&a, &c);
     add(&a, &watched);
@@ -527,4 +532,78 @@ fn a_file_waiting_for_an_asleep_device_names_it_and_when_it_was_last_seen() {
     // B's Store still counts for what the Rule can have.
     assert!(!status.contains("cannot be met"), "{status}");
     assert!(status.contains("(short for 1 File)"), "{status}");
+}
+
+#[test]
+fn an_offsite_store_added_on_a_third_device_lets_the_others_meet_the_default_rule() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|d| root.join(d));
+    let (_account, cli) = proton_account(&root);
+    let (_a_agent, _b_agent) = (start(&a), start(&b));
+    let _c_agent = start_with(&c, &[("FRIDRIVE_PROTON_CLI", &cli)]);
+    assert!(fri(&a, &["init"]).status.success());
+    // `fri join` ends with the Library's Rule and what it still needs.
+    let joined = join_through(&a, &b);
+    assert!(
+        joined.ends_with(
+            "Rule: every Version keeps at least 2 Copies, on 2 kinds of media, \
+             1 of them offsite.\n\
+             The Rule still needs an offsite Store: fri store add --proton\n"
+        ),
+        "{joined}"
+    );
+    join_through(&a, &c);
+    let rule = "Rule:     Every Version keeps at least 2 Copies, on 2 kinds of media, \
+                1 of them offsite";
+    status_until(&a, "A never says the Rule cannot be met", |s| {
+        s.contains(&format!("{rule} (cannot be met)\n"))
+    });
+
+    add_proton(&c, &cli);
+    for home in [&a, &b] {
+        let status = status_until(home, "the offsite Store never lets it meet the Rule", |s| {
+            s.contains("(Proton Drive, cloud, offsite)") && s.contains(&format!("{rule} (met)\n"))
+        });
+        assert!(!status.contains("Alert:"), "{status}");
+    }
+}
+
+#[test]
+fn a_library_made_without_a_rule_keeps_none_and_status_suggests_the_default() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    assert!(fri(&home, &["rules", "--copies", "3"]).status.success());
+    drop(agent);
+
+    // A Library with a Rule keeps it as it is.
+    let agent = start(&home);
+    let shown = text(fri(&home, &["rules"]).stdout);
+    assert!(
+        shown.starts_with("Every Version keeps at least 3 Copies (cannot be met)\n"),
+        "{shown}"
+    );
+    drop(agent);
+
+    // As a Library made before a new one had a Rule.
+    let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
+    db.execute_batch("DELETE FROM rule;").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let _agent = start(&home);
+        let suggested = "No Rule set; to keep every Version on 2 kinds of media, \
+                         1 of them offsite: fri rules --copies 2 --media 2 --offsite 1";
+        let status = text(fri(&home, &["status"]).stdout);
+        assert!(
+            status.contains(&format!("Rule:     {suggested}\n")),
+            "{status}"
+        );
+        assert!(!status.contains("Alert:"), "{status}");
+        assert_eq!(
+            text(fri(&home, &["rules"]).stdout),
+            format!("{suggested}\n")
+        );
+    }
 }

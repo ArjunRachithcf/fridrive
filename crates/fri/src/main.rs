@@ -187,7 +187,26 @@ async fn init() -> Result<(), Box<dyn std::error::Error>> {
     out.flush()?;
     // Only now that the phrase is on screen may the Agent stop giving it out.
     agent.confirm_phrase().await?;
+    // The Rule a new Library starts with, and the Store it needs (ADR 0022).
+    let rule = agent.status().await?.rule;
+    writeln!(
+        out,
+        "\nRule: {}.\n\
+         Now each Version is only in this Device's Vault. To meet the Rule, add an offsite Store:\n  \
+         fri store add --proton        a folder in your Proton Drive\n\
+         See or change the Rule with `fri rules`.",
+        rule_sentence(rule)
+    )?;
     Ok(())
+}
+
+/// The Rule as the middle of a sentence: `every Version keeps ...`.
+fn rule_sentence(rule: Option<Rule>) -> String {
+    let rule = render_rule(rule);
+    match rule.strip_prefix("Every") {
+        Some(rest) => format!("every{rest}"),
+        None => rule,
+    }
 }
 
 fn render_phrase(words: &[String]) -> String {
@@ -246,6 +265,27 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
         "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows it \
          catching up with the other Device until they are level."
     );
+    // The Library's Rule comes with its Catalog: waits a little for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        let status = agent.status().await?;
+        let catching_up = status.syncs.iter().any(|s| s.catching_up);
+        if !catching_up || std::time::Instant::now() > deadline {
+            break status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    match status.rule {
+        None if status.syncs.iter().any(|s| s.catching_up) => {
+            println!("`fri rules` shows the Library's Rule once this Device has caught up.")
+        }
+        None => println!("{}", render_rule(None)),
+        Some(_) => print!(
+            "Rule: {}.\n{}",
+            rule_sentence(status.rule),
+            render_needs(&status)
+        ),
+    }
     Ok(())
 }
 
@@ -463,8 +503,91 @@ async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::err
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     agent.add_store(&folder, same_disk).await?;
-    println!("Keeping Copies in {}", folder.display());
+    let entry = StoreEntry::LocalDisk {
+        path: folder.clone(),
+    };
+    added(&mut agent, &folder.display().to_string(), entry).await
+}
+
+/// What `fri store add` says once a Store is added: the Store, its kind
+/// of media and whether it is offsite, then what the Rule still needs.
+async fn added(
+    agent: &mut Client,
+    what: &str,
+    entry: StoreEntry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = agent.status().await?;
+    let store = (status.stores.iter()).find(|s| s.kind == entry && s.device.is_none());
+    match store {
+        Some(store) => {
+            let offsite = if store.offsite {
+                "offsite"
+            } else {
+                "not offsite"
+            };
+            let media = media_name(store.media);
+            println!("Keeping Copies in {what} ({media}, {offsite}).");
+        }
+        None => println!("Keeping Copies in {what}."),
+    }
+    print!("{}", render_needs(&status));
     Ok(())
+}
+
+/// What the Library still needs for its Stores to meet the Rule, by the
+/// command that adds it, or that they now can (ADR 0022, P5).
+fn render_needs(status: &Status) -> String {
+    const PROTON: &str = "fri store add --proton";
+    let Some(rule) = status.rule else {
+        return format!("{}\n", render_rule(None));
+    };
+    let Some(have) = &status.unmeetable else {
+        return "The Library's Stores can now meet the Rule.\n".into();
+    };
+    let mut out = String::new();
+    // What the lines before add, so each line says only what is left.
+    let (mut stores, mut kinds) = (have.stores, have.media.len() as u32);
+    let mut cloud = have.media.contains(&Media::Cloud);
+    if have.offsite < rule.offsite {
+        let n = rule.offsite - have.offsite;
+        let what = match n {
+            1 => "an offsite Store".to_owned(),
+            n => format!("{n} more offsite Stores"),
+        };
+        out.push_str(&format!("The Rule still needs {what}: {PROTON}\n"));
+        stores += n;
+        kinds += u32::from(!cloud);
+        cloud = true;
+    }
+    if kinds < rule.media {
+        let n = rule.media - kinds;
+        let what = match n {
+            1 => "another kind of media".to_owned(),
+            n => format!("{n} more kinds of media"),
+        };
+        let mut commands = Vec::new();
+        if !have.media.contains(&Media::ExternalDisk) {
+            commands.push("fri store add <folder>");
+        }
+        if !cloud {
+            commands.push(PROTON);
+        }
+        out.push_str(&format!(
+            "The Rule still needs {what}: {}\n",
+            commands.join(" or ")
+        ));
+        stores += n;
+    }
+    if stores < rule.min_copies {
+        let what = match rule.min_copies - stores {
+            1 => "another Store".to_owned(),
+            n => format!("{n} more Stores"),
+        };
+        out.push_str(&format!(
+            "The Rule still needs {what}: fri store add <folder>, {PROTON} or fri invite\n"
+        ));
+    }
+    out
 }
 
 /// Adds a Proton Drive folder as a Store. While the Proton Drive CLI is
@@ -491,14 +614,30 @@ async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>
         }
         result => result?,
     }
-    println!("Keeping Copies, offsite, in {folder} in Proton Drive");
-    Ok(())
+    let entry = StoreEntry::Proton {
+        folder: folder.to_owned(),
+    };
+    added(&mut agent, &format!("{folder} in Proton Drive"), entry).await
 }
 
 async fn rules() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    println!("{}", render_rule(agent.status().await?.rule));
+    print!("{}", render_rule_whether_met(&agent.status().await?));
     Ok(())
+}
+
+/// The Rule as `fri rules` shows it, then, when the Library's Stores
+/// cannot meet it, why and what to add (ADR 0022, P5).
+fn render_rule_whether_met(status: &Status) -> String {
+    let mut out = render_rule(status.rule);
+    match (status.rule, &status.unmeetable) {
+        (Some(rule), Some(have)) => {
+            out.push_str(" (cannot be met)\n");
+            render_unmeetable(&mut out, rule, have);
+        }
+        _ => out.push('\n'),
+    }
+    out
 }
 
 /// `fri rules --copies <n> [--media <m>] [--offsite [<k>]]`, the flags in
@@ -507,7 +646,9 @@ async fn set_rule(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let rule = parse_rule(args)?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let set = agent.set_rule(rule).await?;
-    println!("{}", render_rule(Some(rule)));
+    // Set even when the Stores cannot meet it: the user may be about to
+    // add what it needs.
+    print!("{}", render_rule_whether_met(&agent.status().await?));
     if set.older_fridrive_holds_back {
         println!(
             "Devices running an older FriDrive cannot read this Rule: they hold back \
@@ -555,7 +696,10 @@ fn parse_rule(args: &[String]) -> Result<Rule, String> {
 
 fn render_rule(rule: Option<Rule>) -> String {
     match rule {
-        None => "No Rule set (`fri rules --copies <n>` sets one)".into(),
+        // A Library made before a new one started with a Rule (ADR 0022, P1).
+        None => "No Rule set; to keep every Version on 2 kinds of media, 1 of them \
+                 offsite: fri rules --copies 2 --media 2 --offsite 1"
+            .into(),
         Some(Rule {
             min_copies,
             media,

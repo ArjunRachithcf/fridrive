@@ -554,7 +554,8 @@ pub struct Failing {
 
 /// Something the user is told at once, as data is at risk: for now, a
 /// Store this Device uses that has failed for over a day, so the Copies
-/// that should go there have not.
+/// that should go there have not, or a Rule the Library's Stores cannot
+/// meet, one Alert however many Files it leaves short (ADR 0022, P5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     /// What is wrong, such as `Copies cannot be put in /my-files/FriDrive

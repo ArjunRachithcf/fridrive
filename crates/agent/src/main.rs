@@ -50,6 +50,9 @@ struct Agent {
     library: Arc<tokio::sync::Mutex<Option<Library>>>,
     /// The request to join another Device's Library, while one is out.
     joining: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
+    /// Since when, as far as this Agent has seen, the Library's Stores
+    /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
+    unmeetable_since: std::sync::Mutex<Option<u64>>,
 }
 
 impl Agent {
@@ -165,6 +168,16 @@ impl Agent {
                 })
             })
             .collect();
+        let mut since = self.unmeetable_since.lock().expect("never poisoned");
+        match (rule, &unmeetable) {
+            (Some(rule), Some(have)) => alerts.push(Alert {
+                what: "The Library's Stores cannot meet the Rule".into(),
+                since_ms: *since.get_or_insert(now_ms),
+                why: unmet_parts(rule, have),
+            }),
+            _ => *since = None,
+        }
+        drop(since);
         alerts.sort_by_key(|a| a.since_ms);
         Ok(to_value(Status {
             alerts,
@@ -1187,6 +1200,27 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
     })
 }
 
+/// The parts of `rule` the Stores cannot meet, as the Rule's Alert says
+/// them, then where to see what to add.
+fn unmet_parts(rule: fridrive_catalog::Rule, have: &Unmeetable) -> String {
+    let kinds = u32::try_from(have.media.len()).unwrap_or(u32::MAX);
+    let mut parts = Vec::new();
+    if have.stores < rule.min_copies {
+        parts.push(format!("{} of {} Stores", have.stores, rule.min_copies));
+    }
+    if kinds < rule.media {
+        parts.push(format!("{kinds} of {} kinds of media", rule.media));
+    }
+    if have.offsite < rule.offsite {
+        parts.push(format!(
+            "{} of {} offsite Stores",
+            have.offsite, rule.offsite
+        ));
+    }
+    parts.push("`fri rules` says what to add".into());
+    parts.join("; ")
+}
+
 fn media(media: fridrive_catalog::Media) -> Media {
     match media {
         fridrive_catalog::Media::DeviceDisk => Media::DeviceDisk,
@@ -1282,6 +1316,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         home,
         library: Arc::new(tokio::sync::Mutex::new(library)),
         joining: tokio::sync::Mutex::new(None),
+        unmeetable_since: std::sync::Mutex::new(None),
     });
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

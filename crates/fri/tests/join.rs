@@ -173,7 +173,8 @@ fn shows_rule(home: &Path, rule: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let shown = text(fri(home, &["rules"]).stdout);
-        if shown == format!("{rule}\n") {
+        // Whether the Stores can meet it is said after it.
+        if shown.starts_with(&format!("{rule} (cannot be met)\n")) {
             return;
         }
         assert!(
