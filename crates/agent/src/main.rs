@@ -65,6 +65,8 @@ struct Agent {
     /// The `Pushed::seq` of the last event sent; changed only with
     /// `library` held, so `status` reads it level with its own state.
     events_seq: AtomicU64,
+    /// Names this run, for `Status::events_run`.
+    events_run: String,
     /// What the events last told (`events::round`).
     publishing: tokio::sync::Mutex<events::State>,
     /// Told when a Library is put in `library`, so `events` follows it.
@@ -137,6 +139,7 @@ impl Agent {
                 takeover: None,
                 joins_asked: Vec::new(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
+                events_run: self.events_run.clone(),
             }));
         };
         let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
@@ -226,6 +229,7 @@ impl Agent {
             joins_asked: joins_asked(library),
             // Read with the Library held, as events are sent (`events`).
             events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
         }))
     }
 
@@ -1689,6 +1693,13 @@ fn store_name(kind: &StoreKind) -> String {
     }
 }
 
+/// A new random name for this run of the Agent (`Status::events_run`).
+fn run_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1938,6 +1949,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         unmeetable_since: std::sync::Mutex::new(None),
         events: tokio::sync::broadcast::Sender::new(events::KEPT),
         events_seq: AtomicU64::new(0),
+        events_run: run_id()?,
         publishing,
         library_set: Arc::new(tokio::sync::Notify::new()),
     });

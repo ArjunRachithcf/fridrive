@@ -194,7 +194,11 @@ fn look(
     let asking = (joins_asked(library).into_iter())
         .map(|j| (j.device, j.replaces))
         .collect();
-    // Found again only once the Store starts or stops failing.
+    // Found again only once the Store starts or stops failing; a Store
+    // gone is forgotten.
+    own_disks
+        .found
+        .retain(|store, _| stores.iter().any(|s| s.store == *store));
     let own_disk = |s: &fridrive_catalog::StoreRecord| {
         let failing = library.health.store(s.store).map(|f| f.since_ms);
         match own_disks.found.get(&s.store) {

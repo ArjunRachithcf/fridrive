@@ -126,6 +126,7 @@ async fn a_subscriber_hears_the_rules_alert_raised_changed_and_cleared() {
     // `status` lists the same Alert.
     let status = calls.status().await.unwrap();
     assert_eq!(status.alerts, vec![raised.clone()]);
+    assert!(!status.events_run.is_empty());
 
     // Another Rule it cannot meet: the same Alert, its data changed.
     let three = Rule {

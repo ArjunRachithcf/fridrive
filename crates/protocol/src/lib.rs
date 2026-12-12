@@ -921,9 +921,16 @@ pub struct Status {
     pub joins_asked: Vec<JoinAsking>,
     /// The `Pushed::seq` of the last event sent when this was read: events
     /// up to it are already in it (ADR 0026). `Client::status` keeps it,
-    /// and `Client::next_event` skips them.
+    /// and `Client::next_event` skips them. It counts only within one run
+    /// of the Agent, `events_run`.
     #[serde(default)]
     pub events_seq: u64,
+    /// Names this run of the Agent: random, new each time it starts, when
+    /// `events_seq` starts again from 0. A client that keeps a `seq` across
+    /// connections compares this first, and throws the `seq` away when it
+    /// differs.
+    #[serde(default)]
+    pub events_run: String,
 }
 
 /// A Device asking to join this Library, as `status` lists it.
@@ -1032,7 +1039,9 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pushed {
     /// Counts up from 1 with every event the Agent sends, whichever
-    /// clients hear it. An event whose `seq` is at most the
+    /// clients hear it, within one run of the Agent (`Status::events_run`):
+    /// it starts again when the Agent restarts, so it means nothing across
+    /// a reconnection without that check. An event whose `seq` is at most the
     /// `Status::events_seq` of a `status` read after it is already in that
     /// `status`, and older: it is skipped. `Event::Missed` has 0 and is
     /// never skipped.
