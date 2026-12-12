@@ -8,7 +8,7 @@
 //! them and apply those again (`rewind`), so every Device that holds the
 //! same ops holds the same records, whatever order they came in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -453,6 +453,50 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
     Ok(Frontier(held))
 }
 
+/// What one Catalog sent another, kept by the sender from one batch to
+/// the next: what the other held at the last, the Devices with ops it
+/// lacked there, those of them it took none of in the batch before, and
+/// the Devices left out, with how many of their ops the other held when it
+/// took none of those sent.
+#[derive(Debug, Default, Clone)]
+pub struct LastSent {
+    theirs: Frontier,
+    devices: BTreeSet<DeviceId>,
+    untaken_before: BTreeSet<DeviceId>,
+    left_out: BTreeMap<DeviceId, u64>,
+}
+
+impl LastSent {
+    /// The Devices to leave out of the batch for a Catalog holding
+    /// `theirs`: those whose ops it took none of in the last two batches,
+    /// and those left out before for which it still holds no more. One
+    /// batch alone may simply have been lost on the way.
+    pub(crate) fn untaken(&mut self, theirs: &Frontier) -> BTreeSet<DeviceId> {
+        let at = |f: &Frontier, d: &DeviceId| f.0.get(d).copied().unwrap_or(0);
+        let mut untaken = BTreeSet::new();
+        for device in &self.devices {
+            if at(theirs, device) != at(&self.theirs, device) {
+                continue;
+            }
+            if self.untaken_before.contains(device) {
+                self.left_out.insert(*device, at(theirs, device));
+            } else {
+                untaken.insert(*device);
+            }
+        }
+        self.untaken_before = untaken;
+        (self.left_out).retain(|device, held| at(theirs, device) == *held);
+        self.left_out.keys().copied().collect()
+    }
+
+    /// Notes `batch`, made for a Catalog holding `theirs`.
+    pub(crate) fn sent(&mut self, theirs: &Frontier, batch: &OpBatch) {
+        let lacked = |op: &&SignedOp| op.seq > theirs.0.get(&op.device).copied().unwrap_or(0);
+        self.devices = batch.0.iter().filter(lacked).map(|op| op.device).collect();
+        self.theirs = theirs.clone();
+    }
+}
+
 /// Every op `theirs` lacks, and the newest op of each Device that both
 /// hold, so the receiver can tell if that Device gave the two Catalogs
 /// different ops.
@@ -478,11 +522,13 @@ pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
 /// in clock order, and each Device's in the order it numbered them, so
 /// cutting the ones `theirs` lacks after the first that does not fit
 /// leaves a run of each Device's ops with no gap: the receiver's Frontier
-/// moves up and its next `ops_after` asks for the rest.
+/// moves up and its next `ops_after` asks for the rest. The ops `theirs`
+/// lacks of each Device in `leave_out` are left out.
 pub(crate) fn ops_after_within(
     db: &Connection,
     theirs: &Frontier,
     max_bytes: usize,
+    leave_out: &BTreeSet<DeviceId>,
 ) -> Result<OpBatch> {
     // Each Device's ops in the order it numbered them, which is clock order
     // too, read only as far as the batch takes, so a long log is never read
@@ -516,6 +562,11 @@ pub(crate) fn ops_after_within(
             kept.push(op);
         }
     }
+    // Past that, a Device left out sends nothing.
+    let mut runs: Vec<_> = (runs.into_iter().zip(&starts))
+        .filter(|(_, (device, _))| !leave_out.contains(device))
+        .map(|(run, _)| run)
+        .collect();
     let mut new = 0;
     loop {
         let mut first: Option<(usize, (Hlc, DeviceId, u64))> = None;

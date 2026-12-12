@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    JobId, JobKind, Jobs, LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason,
-    Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+    JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, MergeReport, OpBatch, Origin,
+    Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId,
+    Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -1183,6 +1184,112 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
     assert_eq!(
         new.catalog.read(LibraryRule).unwrap().map(|r| r.min_copies),
         Some(2)
+    );
+}
+
+/// D's Catalog is rolled back after B took in its first change, and the
+/// copy that carries on gives C more changes than one batch holds, all
+/// older than A's after them. B holds D's back for good, yet A's still
+/// reach it before a round sends B nothing it lacks and B takes in
+/// nothing, which is when a sync shows the two level (#108).
+#[tokio::test]
+async fn changes_held_back_filling_a_batch_keep_no_others_out() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    send(d, b).await;
+    let again = device(4);
+    for n in 0..8u8 {
+        let file = FileId::new();
+        let path = format!("/l/d{n}");
+        let facts = vec![
+            Fact::FileAdded {
+                file,
+                path: path.clone().into(),
+            },
+            Fact::VersionAdded {
+                file,
+                version: VersionId::new(),
+                path: path.into(),
+                content: vec![n; 100],
+                size: 100,
+                modified_ms: 0,
+            },
+        ];
+        again.catalog.record(Origin::User, facts).await.unwrap();
+    }
+    send(&again, c).await;
+    a.clock.0.store(100_000, Ordering::SeqCst);
+    for n in 0..3 {
+        let fact = Fact::FileAdded {
+            file: FileId::new(),
+            path: format!("/l/a{n}").into(),
+        };
+        a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+    }
+    send(a, c).await;
+    assert!(
+        c.catalog
+            .frontier()
+            .unwrap()
+            .includes(&a.catalog.frontier().unwrap())
+    );
+
+    let mut last = LastSent::default();
+    let mut level = false;
+    for _ in 0..100 {
+        let theirs = b.catalog.frontier().unwrap();
+        let batch = c.catalog.next_batch(&theirs, 400, &mut last).unwrap();
+        let lacked = theirs.lacks(&batch);
+        let report = b.catalog.merge(batch).await.unwrap();
+        assert_eq!(report.held_back, held_back(d, Reason::Reused));
+        if lacked == 0 && report.added == 0 {
+            level = true;
+            break;
+        }
+    }
+    assert!(level, "never level");
+    assert!(
+        (b.catalog.frontier().unwrap()).includes(&a.catalog.frontier().unwrap()),
+        "B shown level without A's changes"
+    );
+    // Left out only by what C noted: noted anew, D's changes go again.
+    let theirs = b.catalog.frontier().unwrap();
+    let batch = (c.catalog)
+        .next_batch(&theirs, 400, &mut LastSent::default())
+        .unwrap();
+    assert!(theirs.lacks(&batch) > 0);
+}
+
+/// A batch B never took in, as when it restarted midway, is no change it
+/// holds back: the next goes all the same, and B is never level while it
+/// lacks one of A's changes (#108).
+#[tokio::test]
+async fn a_batch_lost_on_the_way_goes_again() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    send(b, a).await;
+    for n in 0..3 {
+        let fact = Fact::FileAdded {
+            file: FileId::new(),
+            path: format!("/l/{n}").into(),
+        };
+        a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+    }
+    let mut last = LastSent::default();
+    let theirs = b.catalog.frontier().unwrap();
+    let lost = a.catalog.next_batch(&theirs, 1 << 20, &mut last).unwrap();
+    assert!(theirs.lacks(&lost) > 0);
+    loop {
+        let theirs = b.catalog.frontier().unwrap();
+        let batch = a.catalog.next_batch(&theirs, 1 << 20, &mut last).unwrap();
+        if theirs.lacks(&batch) == 0 {
+            break;
+        }
+        b.catalog.merge(batch).await.unwrap();
+    }
+    assert!(
+        (b.catalog.frontier().unwrap()).includes(&a.catalog.frontier().unwrap()),
+        "B shown level without A's changes"
     );
 }
 

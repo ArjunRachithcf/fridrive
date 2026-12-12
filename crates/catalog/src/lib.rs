@@ -15,7 +15,7 @@ mod log;
 mod rewind;
 mod standing;
 
-pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
+pub use log::{Frontier, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
 
 use standing::Standing;
 
@@ -1598,7 +1598,28 @@ impl Catalog {
     /// `max_bytes` as bytes (at least one): a receiver that merges them
     /// asks for the rest with its next Frontier.
     pub fn ops_after_within(&self, theirs: &Frontier, max_bytes: usize) -> Result<OpBatch> {
-        log::ops_after_within(&self.lock(), theirs, max_bytes)
+        log::ops_after_within(&self.lock(), theirs, max_bytes, &BTreeSet::new())
+    }
+
+    /// `ops_after_within` for the next of a run of batches sent to one
+    /// Catalog, `last` noting what went in those before. The changes of a
+    /// Device the other took none of in two batches running, so not just
+    /// one lost on the way, are left out while it holds no more of them:
+    /// it may hold them back for good, and in clock order they
+    /// could then fill every batch, keeping later changes from ever being
+    /// sent (#108). A new `LastSent` sends them again, in case the other
+    /// takes them in by then. Left out, they are only delayed, so changes
+    /// still arrive in clock order otherwise, and none sooner.
+    pub fn next_batch(
+        &self,
+        theirs: &Frontier,
+        max_bytes: usize,
+        last: &mut LastSent,
+    ) -> Result<OpBatch> {
+        let leave_out = last.untaken(theirs);
+        let batch = log::ops_after_within(&self.lock(), theirs, max_bytes, &leave_out)?;
+        last.sent(theirs, &batch);
+        Ok(batch)
     }
 
     /// Takes in changes from another Catalog. Catalogs that hold the same
