@@ -188,6 +188,14 @@
 //! one at a time, downloads each Version into the Vault as `fri get`
 //! does, and records the Copy there, ending its Job: the Version is kept
 //! and counted, and the File is no longer a Placeholder here.
+//!
+//! Such a Copy is released once the Rule is met without it (`released`),
+//! as a Remove download (ADR 0017): the planning side records it gone from
+//! this Vault, and the File is a Placeholder here again. Only a Copy a Job
+//! kept is released, never one of a File at home here, in a folder this
+//! Device watches. The Vault keeps the Version's chunks until it can
+//! forget a Version, ADR 0017's own work, so a worker still putting its
+//! packs, or a Device still downloading it, is not cut short.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -196,16 +204,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastHeard, Lease, LibraryRule, Origin,
-    Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
-    VersionId, Versions,
+    Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, Jobs, KeptInVaults, LastHeard, Lease,
+    LibraryRule, Origin, Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores,
+    VersionById, VersionId, Versions,
 };
-use fridrive_planner::{Move, Snapshot, plan};
+use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
+use crate::folders::Folders;
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
@@ -278,10 +287,12 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 /// how each Store does, leaving out a Store that failed as `retries` says,
 /// and trying every Store again when `woke` says the Device woke from
 /// sleep. Keeps which pack each Store's checks read last
-/// in `home`.
+/// in `home`. `folders` says which Files are at home here, whose Copies in
+/// this Vault are never released.
 pub fn start(
     home: &Path,
     here: Here,
+    folders: Folders,
     health: Arc<Health>,
     retries: Arc<Retries>,
     mut woke: watch::Receiver<()>,
@@ -299,6 +310,7 @@ pub fn start(
         library: here.library.clone(),
         library_key: here.library_key,
         here,
+        folders,
         health,
         retry,
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
@@ -429,14 +441,17 @@ pub fn start(
     });
 }
 
+/// What the Planner reads, as this Device sees it. A Copy in this Vault of
+/// a File in `at_home`, at home here, is no last resort (ADR 0017); when
+/// which are is not known, none in this Vault is.
 fn snapshot(
     catalog: &Catalog,
     health: &Health,
     device: DeviceId,
-    unreachable: Vec<StoreId>,
-    refused: Vec<(VersionId, StoreId)>,
+    (unreachable, refused): (Vec<StoreId>, Vec<(VersionId, StoreId)>),
     jobs: &[Job],
     heard: &BTreeMap<DeviceId, u64>,
+    at_home: Option<&HashSet<FileId>>,
 ) -> fridrive_catalog::Result<Snapshot> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -460,16 +475,28 @@ fn snapshot(
         .collect();
     passed_over.sort();
     passed_over.dedup();
+    let placements = catalog.read(Placements)?;
+    let mine = (stores.iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
+        .map(|s| s.store);
+    let home: HashSet<VersionId> = (placements.iter())
+        .filter(|p| at_home.is_none_or(|files| files.contains(&p.file)))
+        .map(|p| p.version)
+        .collect();
+    let kept = (catalog.read(KeptInVaults)?.into_iter())
+        .filter(|(version, store)| Some(*store) != mine || !home.contains(version))
+        .collect();
     Ok(Snapshot {
         device,
         rule: catalog.read(LibraryRule)?,
         stores,
-        placements: catalog.read(Placements)?,
+        placements,
         unreachable,
         refused,
         removed: catalog.read(Removed)?,
         passed_over,
         stuck,
+        kept,
     })
 }
 
@@ -485,6 +512,8 @@ struct Shared {
     library_key: [u8; 32],
     /// What downloading a Version into the Vault needs.
     here: Here,
+    /// Which Files are at home here.
+    folders: Folders,
     /// Where `fri status` learns how each Store does.
     health: Arc<Health>,
     /// How long each Store that failed is left out.
@@ -831,26 +860,30 @@ impl Mover {
         if self.reached_at.is_none() {
             self.reach();
         }
-        let (unreachable, refused) = self.shared.left_out();
+        let left_out = self.shared.left_out();
         // The Jobs are read before the snapshot: a Job a worker finished
         // between the two reads then shows as a Copy, never as a move that
         // has no Job.
+        // Not known, no Copy in this Vault is released this round.
+        let at_home = (self.shared.folders.at_home())
+            .inspect_err(|e| eprintln!("fridrive-agent: cannot tell which Files are at home: {e}"))
+            .ok();
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
             let heard = self.shared.catalog.read(LastHeard)?;
             let snapshot = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
                 self.shared.device,
-                unreachable,
-                refused,
+                left_out,
                 &jobs,
                 &heard,
+                at_home.as_ref(),
             )?;
             Ok((jobs, snapshot, heard))
         });
         let again = match read {
             Ok((jobs, snapshot, heard)) => {
-                let again = self.want(&snapshot, &jobs, &plan(&snapshot));
+                let again = self.want(&snapshot, &jobs, &plan(&snapshot), &released(&snapshot));
                 self.shared.wake_workers(&snapshot.stores);
                 // A Device not passed over yet may be by then, with nothing
                 // else changing: the plan is made again at that time.
@@ -878,11 +911,18 @@ impl Mover {
     }
 
     /// Records a Job for each of `moves` that has none, once the packs it
-    /// needs are closed, and ends each Job of this Device's Stores that no
+    /// needs are closed, ends each Job of this Device's Stores that no
     /// Version needs any more, and each of a Store whose Device was
-    /// removed. Returns when to look again, if before the next change:
-    /// when the pack a move waits for closes.
-    fn want(&mut self, snapshot: &Snapshot, jobs: &[Job], moves: &[Move]) -> Option<Duration> {
+    /// removed, and records the Copies of `released` gone from this Vault.
+    /// Returns when to look again, if before the next change: when the
+    /// pack a move waits for closes.
+    fn want(
+        &mut self,
+        snapshot: &Snapshot,
+        jobs: &[Job],
+        moves: &[Move],
+        released: &[VersionId],
+    ) -> Option<Duration> {
         let mut again: Option<Duration> = None;
         let mut failed = Vec::new();
         let removed = match self.shared.catalog.read(Removed) {
@@ -953,10 +993,11 @@ impl Mover {
                 (Some(rule), Some(vault), Some(p)) => {
                     // A Version this Vault does not hold is downloaded
                     // first, for as long as the Planner says so. A Job is
-                    // needed while its Store lessens a short part, the
-                    // same test the Planner picks Stores by.
+                    // needed while its Store lessens a short part of the
+                    // Copies the Planner counts, the test it picks Stores
+                    // by.
                     (p.stores.contains(&vault.store) || fetching.contains(&(version, store)))
-                        && rule.helps(p, &snapshot.stores, store)
+                        && rule.helps(&counted(snapshot, p), &snapshot.stores, store)
                 }
                 _ => false,
             };
@@ -964,6 +1005,12 @@ impl Mover {
                 facts.push(Fact::JobEnded { job });
             }
         }
+        // Kept as a last resort and no longer needed: gone from this Vault,
+        // as a Remove download (ADR 0017).
+        facts.extend(released.iter().map(|&version| Fact::CopyLost {
+            version,
+            store: self.shared.here.vault_store,
+        }));
         if !facts.is_empty() {
             let recorded = tokio::runtime::Handle::current()
                 .block_on(self.shared.catalog.record(Origin::Automatic, facts));

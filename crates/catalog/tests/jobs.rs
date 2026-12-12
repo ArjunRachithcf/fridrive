@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LibraryId, LibraryRule,
-    Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, KeptInVaults,
+    LibraryId, LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -421,4 +421,62 @@ async fn a_job_is_stuck_once_open_long_enough_with_no_live_lease() {
     let until = job(&a).claim.unwrap().1;
     assert!(until > 2 * DAY - LEASE.as_millis() as u64);
     assert_eq!(job(&a).stuck_at(DAY), until);
+}
+
+#[tokio::test]
+async fn a_copy_job_into_a_vault_marks_the_copy_kept_there_ended_or_not_and_syncs() {
+    let (a, b) = two().await;
+    let (version, _, proton_job) = copy_job(&a).await;
+    let (vault, other) = (StoreId::new(), StoreId::new());
+    let vault_of = |n: u8| StoreKind::Vault {
+        device: id(n),
+        vault: [n; 16],
+    };
+    a.record(vec![
+        Fact::StoreAdded {
+            store: vault,
+            kind: vault_of(2),
+        },
+        Fact::StoreAdded {
+            store: other,
+            kind: vault_of(1),
+        },
+    ])
+    .await
+    .unwrap();
+    // A Job into another Store marks nothing kept.
+    assert_eq!(a.catalog.read(KeptInVaults).unwrap(), vec![]);
+
+    let job = JobId::new();
+    let kind = JobKind::Copy {
+        version,
+        store: vault,
+    };
+    a.record(vec![Fact::JobWanted { job, kind }]).await.unwrap();
+    assert_eq!(
+        a.catalog.read(KeptInVaults).unwrap(),
+        vec![(version, vault)]
+    );
+    // Ended, it still says the Copy there was kept as a last resort; so
+    // does a second Job for it, once.
+    a.record(vec![
+        Fact::JobEnded { job },
+        Fact::JobEnded { job: proton_job },
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind,
+        },
+    ])
+    .await
+    .unwrap();
+    assert_eq!(
+        a.catalog.read(KeptInVaults).unwrap(),
+        vec![(version, vault)]
+    );
+
+    send(&a, &b).await;
+    assert_eq!(
+        b.catalog.read(KeptInVaults).unwrap(),
+        vec![(version, vault)]
+    );
 }

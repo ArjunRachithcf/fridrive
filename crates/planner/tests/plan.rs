@@ -1,11 +1,12 @@
 //! The Planner, from snapshots alone: no Catalog, no Store.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
-use fridrive_planner::{Move, Snapshot, plan};
+use fridrive_planner::{Move, Snapshot, counted, plan, released};
 
 const ME: DeviceId = DeviceId([1; 32]);
 const OTHER: DeviceId = DeviceId([2; 32]);
@@ -53,6 +54,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         removed: Vec::new(),
         passed_over: Vec::new(),
         stuck: Vec::new(),
+        kept: HashSet::new(),
     }
 }
 
@@ -345,6 +347,7 @@ fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
                     removed: Vec::new(),
                     passed_over: Vec::new(),
                     stuck: Vec::new(),
+                    kept: HashSet::new(),
                 };
                 let moves = plan(&snapshot);
                 for m in &moves {
@@ -758,6 +761,7 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         removed: Vec::new(),
                         passed_over: Vec::new(),
                         stuck: Vec::new(),
+                        kept: HashSet::new(),
                     };
                     let moves = plan(&snapshot);
                     let why = format!("{rule:?} held {held:?} theirs {theirs_has:?}");
@@ -1013,6 +1017,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     removed: Vec::new(),
                     passed_over: Vec::new(),
                     stuck: stuck.clone(),
+                    kept: HashSet::new(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()
@@ -1045,6 +1050,266 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                 }
                 if beyond > 0 && !others.iter().any(|s| s.kind.device() == A) {
                     assert_eq!(placed.len(), can_take, "{why}");
+                }
+            }
+        }
+    }
+}
+
+// A Copy kept in a Vault as a last resort is released once the Rule is
+// met without it, as a Remove download (ADR 0017, ADR 0022): the Planner
+// plans as if it were not there, so a Store that can take a Copy takes
+// it, and the Vault lets its Copy go once that one is recorded.
+
+/// `snapshot`, with the Copies of `kept` kept in Vaults as a last resort.
+fn kept(mut snapshot: Snapshot, kept: &[(&Placement, &StoreRecord)]) -> Snapshot {
+    snapshot.kept = (kept.iter()).map(|(p, s)| (p.version, s.store)).collect();
+    snapshot
+}
+
+/// `placement`'s Version, held by `stores`.
+fn now_in(placement: &Placement, stores: &[&StoreRecord]) -> Placement {
+    Placement {
+        stores: stores.iter().map(|s| s.store).collect(),
+        ..placement.clone()
+    }
+}
+
+#[test]
+fn a_kept_copy_is_released_once_a_store_holds_the_copy_it_stood_for() {
+    // Two Devices with only their Vaults and two Copies: B's Vault kept
+    // the second. Then A adds a disk.
+    let (a_vault, b_vault, a_disk) = (vault(A), vault(B), disk(A, "/media/a"));
+    let stores = [&a_vault, &b_vault, &a_disk];
+    let held = held_by(&[&a_vault, &b_vault]);
+    let seen = |placement: &Placement, device| {
+        let snapshot = seen_from(device, ruled(2, 1, 0, &stores, placement));
+        kept(snapshot, &[(placement, &b_vault)])
+    };
+
+    // The disk takes the Copy B's Vault stood for, from A's Vault, and B
+    // keeps its own until that one is recorded.
+    assert_eq!(plan(&seen(&held, A)), vec![to(&held, &a_disk)]);
+    assert_eq!(plan(&seen(&held, B)), vec![]);
+    assert_eq!(released(&seen(&held, B)), vec![]);
+
+    let placed = now_in(&held, &[&a_vault, &b_vault, &a_disk]);
+    assert_eq!(released(&seen(&placed, B)), vec![placed.version]);
+    assert_eq!(released(&seen(&placed, A)), vec![], "only B lets go of B's");
+    for device in [A, B] {
+        assert_eq!(plan(&seen(&placed, device)), vec![]);
+    }
+
+    // Released, nothing comes back.
+    let after = now_in(&held, &[&a_vault, &a_disk]);
+    for device in [A, B] {
+        assert_eq!(plan(&seen(&after, device)), vec![]);
+        assert_eq!(released(&seen(&after, device)), vec![]);
+    }
+}
+
+#[test]
+fn under_the_default_rule_a_new_offsite_store_frees_the_vault_that_kept_the_copy() {
+    // Two Copies, two kinds, one offsite, and only Vaults: B's Vault keeps
+    // the second Copy, and the kinds and offsite cannot be met (P5). A
+    // then adds Proton Drive.
+    let (a_vault, b_vault, a_proton) = (vault(A), vault(B), proton(A));
+    let stores = [&a_vault, &b_vault, &a_proton];
+    let held = held_by(&[&a_vault, &b_vault]);
+    let seen = |placement: &Placement, device| {
+        let snapshot = seen_from(device, ruled(2, 2, 1, &stores, placement));
+        kept(snapshot, &[(placement, &b_vault)])
+    };
+
+    assert_eq!(plan(&seen(&held, A)), vec![to(&held, &a_proton)]);
+    assert_eq!(released(&seen(&held, B)), vec![]);
+    let placed = now_in(&held, &[&a_vault, &b_vault, &a_proton]);
+    assert_eq!(released(&seen(&placed, B)), vec![placed.version]);
+}
+
+#[test]
+fn a_kept_copy_the_rule_still_needs_stays_and_no_other_vault_keeps_one() {
+    let (a_vault, b_vault, c_vault) = (vault(A), vault(B), vault(C));
+    let stores = [&a_vault, &b_vault, &c_vault];
+    let held = held_by(&[&a_vault, &b_vault]);
+    for device in [A, B, C] {
+        let snapshot = seen_from(device, ruled(2, 1, 0, &stores, &held));
+        let snapshot = kept(snapshot, &[(&held, &b_vault)]);
+        assert_eq!(plan(&snapshot), vec![], "{device:?}");
+        assert_eq!(released(&snapshot), vec![], "{device:?}");
+    }
+}
+
+#[test]
+fn a_copy_not_kept_as_a_last_resort_is_never_released_and_counts() {
+    // B's Copy came from `fri get`, or is of a File at home on B: no Job
+    // kept it, so it counts like any Copy and stays.
+    let (a_vault, b_vault, a_disk) = (vault(A), vault(B), disk(A, "/media/a"));
+    let stores = [&a_vault, &b_vault, &a_disk];
+    let held = held_by(&[&a_vault, &b_vault]);
+    for device in [A, B] {
+        let snapshot = seen_from(device, ruled(2, 1, 0, &stores, &held));
+        assert_eq!(plan(&snapshot), vec![]);
+        assert_eq!(released(&snapshot), vec![]);
+    }
+    let more = now_in(&held, &[&a_vault, &b_vault, &a_disk]);
+    let snapshot = seen_from(B, ruled(2, 1, 0, &stores, &more));
+    assert_eq!(released(&snapshot), vec![]);
+}
+
+#[test]
+fn of_two_kept_copies_one_store_frees_only_the_vault_added_last() {
+    // Three Copies with only Vaults: B and C each kept one. A adds a
+    // disk, which stands for one of them: C's, the Vault added last, so
+    // the two never let go at once.
+    let (a_vault, b_vault, c_vault, a_disk) = (vault(A), vault(B), vault(C), disk(A, "/a"));
+    let stores = [&a_vault, &b_vault, &c_vault, &a_disk];
+    let held = held_by(&[&a_vault, &b_vault, &c_vault, &a_disk]);
+    let seen = |n, device| {
+        let snapshot = seen_from(device, ruled(n, 1, 0, &stores, &held));
+        kept(snapshot, &[(&held, &b_vault), (&held, &c_vault)])
+    };
+    assert_eq!(released(&seen(3, C)), vec![held.version]);
+    assert_eq!(released(&seen(3, B)), vec![]);
+    // Two Copies: both may go together, as A's Vault and the disk meet it.
+    assert_eq!(released(&seen(2, C)), vec![held.version]);
+    assert_eq!(released(&seen(2, B)), vec![held.version]);
+}
+
+#[test]
+fn a_kept_copy_no_other_vault_holds_goes_to_a_store_of_its_own_device_first() {
+    // A was removed; B's Vault kept the only Vault Copy, and B adds a disk.
+    let (a_vault, b_vault, c_vault, b_disk) = (vault(A), vault(B), vault(C), disk(B, "/b"));
+    let stores = [&a_vault, &b_vault, &c_vault, &b_disk];
+    let held = held_by(&[&b_vault, &c_vault]);
+    let seen = |placement: &Placement, device| {
+        let mut snapshot = seen_from(device, ruled(2, 1, 0, &stores, placement));
+        snapshot.removed = vec![A];
+        kept(snapshot, &[(placement, &b_vault)])
+    };
+    assert_eq!(plan(&seen(&held, B)), vec![to(&held, &b_disk)]);
+    assert_eq!(plan(&seen(&held, C)), vec![]);
+    let placed = now_in(&held, &[&b_vault, &c_vault, &b_disk]);
+    assert_eq!(released(&seen(&placed, B)), vec![placed.version]);
+}
+
+#[test]
+fn without_a_rule_nothing_is_released() {
+    let (a_vault, b_vault) = (vault(A), vault(B));
+    let held = held_by(&[&a_vault, &b_vault]);
+    let snapshot = seen_from(B, ruled(1, 1, 0, &[&a_vault, &b_vault], &held));
+    let mut snapshot = kept(snapshot, &[(&held, &b_vault)]);
+    assert_eq!(released(&snapshot), vec![held.version]);
+    snapshot.rule = None;
+    assert_eq!(released(&snapshot), vec![]);
+}
+
+/// Every Device plans and releases from the same Catalog, as when none
+/// has heard of the others' work yet, and all of it is recorded, until
+/// nothing changes. Panics if it never settles, or if a round leaves the
+/// Version short of any part of `rule` more than before it.
+fn settle(
+    rule: Rule,
+    stores: &[StoreRecord],
+    placement: &mut Placement,
+    kept: &mut HashSet<(VersionId, StoreId)>,
+) {
+    let vault_of = |device| {
+        (stores.iter())
+            .find(|s| matches!(s.kind, StoreKind::Vault { .. }) && s.kind.device() == device)
+            .unwrap()
+            .store
+    };
+    for _ in 0..10 {
+        let seen = |device| Snapshot {
+            device,
+            rule: Some(rule),
+            stores: stores.to_vec(),
+            placements: vec![placement.clone()],
+            unreachable: Vec::new(),
+            refused: Vec::new(),
+            removed: Vec::new(),
+            passed_over: Vec::new(),
+            stuck: Vec::new(),
+            kept: kept.clone(),
+        };
+        let moves: Vec<Move> = [A, B, C].into_iter().flat_map(|d| plan(&seen(d))).collect();
+        // The Mover keeps each Job by the same test.
+        let counted = counted(&seen(A), placement);
+        for m in &moves {
+            assert!(rule.helps(&counted, stores, m.to), "{rule:?} {m:?}");
+        }
+        let freed: Vec<StoreId> = ([A, B, C].into_iter())
+            .filter(|&d| !released(&seen(d)).is_empty())
+            .map(vault_of)
+            .collect();
+        if moves.is_empty() && freed.is_empty() {
+            return;
+        }
+        let before = rule.short(placement, stores);
+        for m in &moves {
+            if !placement.stores.contains(&m.to) {
+                placement.stores.push(m.to);
+            }
+            if [A, B, C].into_iter().any(|d| vault_of(d) == m.to) {
+                kept.insert((m.version, m.to));
+            }
+        }
+        placement.stores.retain(|s| !freed.contains(s));
+        let after = rule.short(placement, stores);
+        let why = format!("{rule:?} {stores:?} {moves:?} freed {freed:?}");
+        assert!(after.copies <= before.copies, "{why}");
+        assert!(after.media <= before.media, "{why}");
+        assert!(after.offsite <= before.offsite, "{why}");
+    }
+    panic!("{rule:?} with {stores:?} never settled: {placement:?}");
+}
+
+#[test]
+fn keeping_and_releasing_settle_and_never_leave_a_version_shorter() {
+    // Three Devices with only their Vaults: A holds a Version, and the
+    // others keep Copies of it as the Rule needs. Then Stores are added,
+    // then the Rule is lowered to one Copy, which A's Vault meets alone.
+    let vaults = [vault(A), vault(B), vault(C)];
+    let pool = [disk(A, "/a"), proton(A), disk(B, "/b"), proton(C)];
+    let one = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    for n in 1..=3 {
+        for m in 1..=n {
+            for k in 0..=n.min(2) {
+                let rule = Rule {
+                    min_copies: n,
+                    media: m,
+                    offsite: k,
+                };
+                for others in subsets(&pool) {
+                    let mut placement = held_by(&[&vaults[0]]);
+                    let mut kept = HashSet::new();
+                    settle(rule, &vaults, &mut placement, &mut kept);
+                    assert_eq!(placement.stores.len(), n as usize, "{rule:?}");
+
+                    let stores: Vec<StoreRecord> =
+                        vaults.iter().chain(others.iter()).cloned().collect();
+                    settle(rule, &stores, &mut placement, &mut kept);
+                    assert_eq!(rule.short(&placement, &stores).copies, 0);
+                    // A kept Copy stays only for Copies no Store can give.
+                    let kept_now = (placement.stores.iter())
+                        .filter(|&&s| kept.contains(&(placement.version, s)))
+                        .count();
+                    let why = format!("{rule:?} {others:?}: {placement:?}");
+                    if kept_now > 0 {
+                        assert_eq!(placement.stores.len(), n as usize, "{why}");
+                    }
+
+                    settle(one, &stores, &mut placement, &mut kept);
+                    assert_eq!(placement.stores[0], vaults[0].store, "{why}");
+                    let kept_now = (placement.stores.iter())
+                        .filter(|&&s| kept.contains(&(placement.version, s)))
+                        .count();
+                    assert_eq!(kept_now, 0, "{why}");
                 }
             }
         }

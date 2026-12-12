@@ -1036,6 +1036,27 @@ impl sealed::Run for Jobs {
     }
 }
 
+/// Every Version and Vault a Copy Job was ever wanted for, ended or not,
+/// in the order first wanted. Only the Planner's last resort wants a Job
+/// into a Vault (ADR 0022), so a Copy there is one kept as a last resort,
+/// released once the Rule is met without it.
+pub struct KeptInVaults;
+
+impl Query for KeptInVaults {}
+
+impl sealed::Run for KeptInVaults {
+    type Output = Vec<(VersionId, StoreId)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+        let mut stmt = db.prepare(
+            "SELECT jobs.version, jobs.store FROM jobs
+             JOIN stores ON stores.id = jobs.store AND stores.kind = ?1
+             GROUP BY jobs.version, jobs.store ORDER BY min(jobs.rowid)",
+        )?;
+        let rows = stmt.query_map([VAULT], |r| Ok((VersionId(r.get(0)?), StoreId(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
 /// epoch. A Store holding no Copy is left out.
