@@ -9,7 +9,7 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Media, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
+    Client, ClientError, Media, Need, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
 };
 
 struct RunningAgent {
@@ -90,7 +90,8 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
 
     let status = client.status().await.unwrap();
     assert_eq!(kinds(status.clone()), vec![StoreEntry::Vault]);
-    assert_eq!(status.rule, None);
+    // A new Library starts with the default Rule (ADR 0022, P1).
+    assert_eq!(status.rule, Some(DEFAULT_RULE));
 
     client.add_store(&disk, true).await.unwrap();
     client.add_store(&disk, true).await.unwrap();
@@ -153,24 +154,42 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
             (Media::ExternalDisk, false, true)
         ]
     );
-    assert_eq!(status.unmeetable, None, "no Rule yet");
 
-    // Two Stores, of two kinds, none offsite: an offsite Copy cannot be had.
+    // Two Stores, of two kinds, none offsite: the default Rule's offsite
+    // Copy cannot be had.
     let rule = |offsite| Rule {
         min_copies: 2,
         media: 2,
         offsite,
     };
-    client.set_rule(rule(1)).await.unwrap();
-    let status = client.status().await.unwrap();
+    assert_eq!(status.rule, Some(rule(1)));
     assert_eq!(
         status.unmeetable,
         Some(Unmeetable {
             stores: 2,
             media: vec![Media::DeviceDisk, Media::ExternalDisk],
             offsite: 0,
+            // One offsite Store meets it all.
+            needs: vec![Need::Offsite(1)],
         })
     );
+
+    // Each need counted after the ones before it: two offsite Stores give
+    // the third kind and two of the four Stores.
+    client
+        .set_rule(Rule {
+            min_copies: 5,
+            media: 3,
+            offsite: 2,
+        })
+        .await
+        .unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(
+        status.unmeetable.map(|u| u.needs),
+        Some(vec![Need::Offsite(2), Need::Stores(1)])
+    );
+    client.set_rule(rule(1)).await.unwrap();
 
     // A Rule they can meet, with the disk unplugged: a File held only in
     // the Vault is short of a Copy and of a kind of media, and waits for
@@ -275,8 +294,14 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
 
     let status = client.status().await.unwrap();
     assert_eq!(kinds(status.clone()), vec![StoreEntry::Vault]);
-    assert_eq!(status.rule, None);
+    assert_eq!(status.rule, Some(DEFAULT_RULE));
 }
+
+const DEFAULT_RULE: Rule = Rule {
+    min_copies: 2,
+    media: 2,
+    offsite: 1,
+};
 
 #[tokio::test]
 async fn stores_and_rules_need_a_library() {
