@@ -37,8 +37,9 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies, LibraryRule,
-    Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
+    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies,
+    LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
+    Versions,
 };
 use library::Library;
 
@@ -369,6 +370,12 @@ impl Agent {
                 let (library_id, store) = marker.split_once(' ')?;
                 (library_id == library.id).then_some(store.parse().ok()?)
             });
+        if let Some(device) = reached_elsewhere(&stores, marked, library.device) {
+            return Err(invalid(already_a_store(
+                &folder.display().to_string(),
+                device,
+            )));
+        }
         let moved = marked.filter(|marked| {
             stores.iter().any(|s| {
                 s.store == *marked
@@ -460,24 +467,29 @@ impl Agent {
         let store = tokio::task::spawn_blocking(move || {
             // A marker this Library wrote for a Store it never recorded
             // (the Agent stopped in between) is taken up again.
-            let marked = fridrive_store::ProtonDrive::id_in(cli.clone(), &folder)?;
-            let unrecorded = marked
-                .and_then(|marker| {
+            let marked =
+                fridrive_store::ProtonDrive::id_in(cli.clone(), &folder)?.and_then(|marker| {
                     let (of, store) = marker.split_once(' ')?;
                     (of == library_id).then(|| store.parse::<StoreId>().ok())?
-                })
-                .filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
+                });
+            if let Some(device) = reached_elsewhere(&recorded, marked, device) {
+                let place = format!("{folder} in Proton Drive");
+                return Ok(Err(already_a_store(&place, device)));
+            }
+            let unrecorded =
+                marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
             let store = unrecorded.unwrap_or_else(StoreId::new);
             fridrive_store::ProtonDrive::create(
                 cli,
                 &folder,
                 &reached::marker(&library_id, store),
             )?;
-            Ok(store)
+            Ok(Ok(store))
         })
         .await
         .map_err(internal)?
-        .map_err(failed)?;
+        .map_err(failed)?
+        .map_err(invalid)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
@@ -1025,6 +1037,24 @@ async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
 
 /// How many Files have a Version below `rule`'s minimum, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies any Version has.
+/// The Device that reaches the Store `marked`, when this Library records
+/// it and that is not `device`: one place is one Store (ADR 0022 P3).
+fn reached_elsewhere(
+    stores: &[StoreRecord],
+    marked: Option<StoreId>,
+    device: DeviceId,
+) -> Option<DeviceId> {
+    let store = stores.iter().find(|s| Some(s.store) == marked)?;
+    (store.kind.device() != device).then(|| store.kind.device())
+}
+
+fn already_a_store(place: &str, device: DeviceId) -> String {
+    format!(
+        "{place} is already a Store of this Library, reached by Device {device}; \
+         its Copies count once"
+    )
+}
+
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
