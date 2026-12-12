@@ -662,8 +662,14 @@ impl Shared {
                 more = Some(Duration::ZERO);
                 break;
             }
-            if !self.holds_whole(version) {
+            let Some(whole) = self.whole(version) else {
                 lock(&self.not_whole).insert(version);
+                continue;
+            };
+            // Held again without a write: its chunks are never forgotten
+            // then, whatever a Catalog rolled back says (ADR 0025).
+            if let Err(e) = lock(&self.vault).hold(&whole) {
+                eprintln!("fridrive-agent: cannot record Version {version} held again: {e}");
                 continue;
             }
             facts.extend(
@@ -700,25 +706,18 @@ impl Shared {
         }
     }
 
-    /// Whether this Vault holds every chunk of `version`, each read,
+    /// `version`, when this Vault holds every chunk of it, each read,
     /// decrypted and checked against its id, the chunk list against the
     /// Version's tag. The Vault is let go between chunks, so saves go on.
-    fn holds_whole(&self, version: VersionId) -> bool {
-        let Ok(Some(recorded)) = self.catalog.read(VersionById(version)) else {
-            return false;
-        };
-        let Ok(version) = serde_json::from_slice::<fridrive_vault::Version>(&recorded.content)
-        else {
-            return false;
-        };
-        let Ok(mut chunks) = lock(&self.vault).chunks(&version) else {
-            return false;
-        };
+    fn whole(&self, version: VersionId) -> Option<fridrive_vault::Version> {
+        let recorded = self.catalog.read(VersionById(version)).ok()??;
+        let version: fridrive_vault::Version = serde_json::from_slice(&recorded.content).ok()?;
+        let mut chunks = lock(&self.vault).chunks(&version).ok()?;
         loop {
             match chunks.next(&lock(&self.vault)) {
                 Ok(Some(_)) => {}
-                Ok(None) => return true,
-                Err(_) => return false,
+                Ok(None) => return Some(version),
+                Err(_) => return None,
             }
         }
     }

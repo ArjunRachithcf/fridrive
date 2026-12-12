@@ -279,10 +279,14 @@ mod tests {
 
     impl World {
         async fn new(dir: &Path) -> World {
+            World::with(dir, Db::Memory).await
+        }
+
+        /// A World whose Catalog is kept in `db`.
+        async fn with(dir: &Path, db: Db) -> World {
             let key = DeviceKey::from_bytes(&[7; 32]);
             let device = key.device();
-            let catalog =
-                Catalog::open(Db::Memory, LibraryId([4; 16]), key, Arc::new(SystemClock)).unwrap();
+            let catalog = World::catalog(db);
             let vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
             let (store, disk, others) = (StoreId::new(), StoreId::new(), StoreId::new());
             let other = DeviceKey::from_bytes(&[8; 32]).device();
@@ -317,6 +321,11 @@ mod tests {
                 others,
                 reaches: Box::new(move |s: &StoreRecord| s.kind.device() == device),
             }
+        }
+
+        fn catalog(db: Db) -> Catalog {
+            let key = DeviceKey::from_bytes(&[7; 32]);
+            Catalog::open(db, LibraryId([4; 16]), key, Arc::new(SystemClock)).unwrap()
         }
 
         fn here(&self) -> ThisDevice<'_> {
@@ -505,6 +514,50 @@ mod tests {
         assert_eq!(forgotten.done, HashSet::from([v1]));
     }
 
+    /// Copies the Catalog's files in `dir` to `to`, as a backup does.
+    fn back_up(dir: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            if name.to_string_lossy().starts_with("library.sqlite") {
+                std::fs::copy(dir.join(&name), to.join(&name)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_catalog_rolled_back_behind_a_later_version_never_loses_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let catalog = Db::File(home.join("library.sqlite"));
+        let mut world = World::with(&dir.path().join("vault"), catalog).await;
+        let file = world.file("/a").await;
+        let key = lock(&world.vault).new_file_key().unwrap();
+        let first = noise(3_000_000, 7);
+        let (v1, _) = world.save(file, &key, &first).await;
+        lock(&world.vault).close().unwrap();
+        // Let go, and still waiting on the list, as on a read in progress.
+        world.release(v1).await;
+        let backup = dir.path().join("backup");
+        back_up(&home, &backup);
+
+        // The File's next Version, whose only Copy is this Vault's: it
+        // shares every chunk of the first but one.
+        let mut second = first.clone();
+        second[..100].copy_from_slice(&[0; 100]);
+        let (_, v2) = world.save(file, &key, &second).await;
+
+        // `library.sqlite` restored: the Catalog no longer has the second
+        // Version, and nothing has shown this Device it was rolled back.
+        world.catalog = World::catalog(Db::File(backup.join("library.sqlite")));
+        forget(&world.here(), &HashSet::from([v1]))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(world.reads(&v2), Some(second));
+    }
+
     #[tokio::test]
     async fn a_version_held_here_again_while_the_catalog_is_read_is_kept_whole() {
         let dir = tempfile::tempdir().unwrap();
@@ -600,9 +653,14 @@ mod tests {
                 _ => lock(&world.vault).new_file_key().unwrap(),
             };
             keys.push(key.clone());
-            let base = noise(1_500_000, 10 + i % 3);
             for j in 0..3u64 {
-                let content = [base.clone(), noise(400_000, 100 * i + j)].concat();
+                // One File's Versions share nothing, so the chunks they
+                // stored are each put once, and can go (ADR 0025).
+                let base = match i {
+                    1 => noise(1_500_000, 50 + j),
+                    _ => noise(1_500_000, 10 + i % 3),
+                };
+                let content = [base, noise(400_000, 100 * i + j)].concat();
                 let (v, written) = world.save(file, &key, &content).await;
                 // Every Version of one File, so whole packs go.
                 if i == 1 || (i + j) % 2 == 0 {
