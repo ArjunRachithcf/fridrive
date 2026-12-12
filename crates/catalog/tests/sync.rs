@@ -151,7 +151,7 @@ enum Write {
     MoveDisk(usize, usize),
     CopyAdded(usize, usize),
     CopyLost(usize, usize),
-    Rule(u32, bool),
+    Rule(u32, u32, u32),
     AddProton(usize),
     WantJob(usize, usize),
     /// Claims the `n`th Job until the given time.
@@ -197,7 +197,7 @@ fn any_write() -> impl Strategy<Value = Write> {
         (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::MoveDisk(s, p)),
         (i(), i()).prop_map(|(v, s)| Write::CopyAdded(v, s)),
         (i(), i()).prop_map(|(v, s)| Write::CopyLost(v, s)),
-        (1..4u32, any::<bool>()).prop_map(|(n, offsite)| Write::Rule(n, offsite)),
+        (1..4u32, 1..4u32, 0..4u32).prop_map(|(n, m, k)| Write::Rule(n, m.min(n), k.min(n))),
         (0..DISKS.len()).prop_map(Write::AddProton),
         (i(), i()).prop_map(|(v, s)| Write::WantJob(v, s)),
         (i(), 0..6_000u64).prop_map(|(j, until)| Write::ClaimJob(j, until)),
@@ -304,9 +304,10 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
             version: pick(&ids.versions, *v)?,
             store: pick(&ids.stores, *s)?,
         },
-        Write::Rule(n, offsite) => Fact::RuleSet {
+        Write::Rule(n, m, k) => Fact::RuleSet {
             min_copies: *n,
-            offsite: *offsite,
+            media: *m,
+            offsite: *k,
         },
         Write::AddProton(p) => {
             let store = StoreId::new();
@@ -448,7 +449,8 @@ async fn the_newest_change_wins() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 3,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -458,7 +460,8 @@ async fn the_newest_change_wins() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -574,7 +577,8 @@ async fn a_change_made_after_another_wins_even_by_a_slower_clock() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 3,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -586,7 +590,8 @@ async fn a_change_made_after_another_wins_even_by_a_slower_clock() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 1,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -608,7 +613,8 @@ async fn changes_from_a_device_not_approved_are_refused() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 4,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -643,7 +649,8 @@ async fn a_device_approved_by_an_approved_device_is_approved() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -662,7 +669,8 @@ async fn a_change_not_signed_by_the_device_it_names_is_refused() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 4,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -880,7 +888,8 @@ async fn a_device_reusing_its_change_numbers_is_refused() {
     let rule = |min_copies| {
         vec![Fact::RuleSet {
             min_copies,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         }]
     };
     first.catalog.record(Origin::User, rule(2)).await.unwrap();
@@ -910,7 +919,8 @@ async fn a_change_stamped_far_ahead_waits_for_the_clock() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 4,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -943,7 +953,8 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
                 Origin::User,
                 vec![Fact::RuleSet {
                     min_copies,
-                    offsite: false,
+                    media: 1,
+                    offsite: 0,
                 }],
             )
             .await
@@ -957,7 +968,8 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 5,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -968,7 +980,8 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 3,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -1089,7 +1102,8 @@ async fn changes_made_in_another_library_are_dropped() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 4,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await
@@ -1139,7 +1153,8 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await

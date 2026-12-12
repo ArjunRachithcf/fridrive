@@ -157,7 +157,8 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     client
         .set_rule(Rule {
             min_copies: 3,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();

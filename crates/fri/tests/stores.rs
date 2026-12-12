@@ -105,6 +105,101 @@ fn fri_refuses_a_rule_of_no_copies() {
     }
 }
 
+#[test]
+fn fri_rules_as_before_shows_and_writes_the_rule_as_before() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    for (args, shown) in [
+        (
+            &["--copies", "2", "--offsite"][..],
+            "Every Version keeps at least 2 Copies, 1 of them offsite\n",
+        ),
+        (
+            &["--offsite", "--copies", "2"][..],
+            "Every Version keeps at least 2 Copies, 1 of them offsite\n",
+        ),
+        (
+            &["--copies", "1"][..],
+            "Every Version keeps at least 1 Copy\n",
+        ),
+        (
+            &["--copies", "1", "--offsite"][..],
+            "Every Version keeps at least 1 Copy, offsite\n",
+        ),
+        (
+            &["--copies", "2", "--media", "1", "--offsite", "0"][..],
+            "Every Version keeps at least 2 Copies\n",
+        ),
+    ] {
+        let out = fri(&home, &[&["rules"][..], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", text(out.stderr));
+        // Nothing said of older Devices: they read it as before.
+        assert_eq!(text(out.stdout), shown, "{args:?}");
+        assert_eq!(text(fri(&home, &["rules"]).stdout), shown, "{args:?}");
+    }
+}
+
+#[test]
+fn fri_rules_sets_kinds_of_media_and_offsite_counts_and_says_older_devices_hold_it_back() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(
+        &home,
+        &["rules", "--offsite", "2", "--media", "2", "--copies", "3"],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
+    assert!(said.starts_with(&format!("{rule}\n")), "{said}");
+    assert!(
+        said.contains(
+            "Devices running an older FriDrive cannot read this Rule: they hold back \
+             this Device's changes until they are updated."
+        ),
+        "{said}"
+    );
+    assert_eq!(text(fri(&home, &["rules"]).stdout), format!("{rule}\n"));
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(status.contains(&format!("Rule:     {rule}")), "{status}");
+}
+
+#[test]
+fn fri_rules_refuses_kinds_of_media_or_offsite_copies_a_rule_cannot_have() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
+    for (args, why) in [
+        (&["--copies", "2", "--media", "0"][..], "at least 1"),
+        (
+            &["--copies", "4", "--media", "4"][..],
+            "at most 3 kinds of media",
+        ),
+        (
+            &["--media", "3", "--copies", "2"][..],
+            "3 kinds of media need at least 3 Copies",
+        ),
+        (
+            &["--copies", "2", "--offsite", "3"][..],
+            "3 offsite Copies need at least 3 Copies",
+        ),
+    ] {
+        let out = fri(&home, &[&["rules"][..], args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let err = text(out.stderr);
+        assert!(err.contains(why), "{args:?}: {err}");
+    }
+    assert_eq!(
+        text(fri(&home, &["rules"]).stdout),
+        "Every Version keeps at least 2 Copies\n"
+    );
+}
+
 /// A fake Proton Drive account, signed out, and a CLI that reaches it,
 /// standing in for `proton-drive`: no test reaches a real account.
 fn proton_account(root: &Path) -> (PathBuf, PathBuf) {

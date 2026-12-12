@@ -166,7 +166,8 @@ async fn the_rule_is_set_and_replaced() {
         &catalog,
         vec![Fact::RuleSet {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         }],
     )
     .await
@@ -175,14 +176,16 @@ async fn the_rule_is_set_and_replaced() {
         catalog.read(LibraryRule).unwrap(),
         Some(Rule {
             min_copies: 2,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
     record(
         &catalog,
         vec![Fact::RuleSet {
             min_copies: 3,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         }],
     )
     .await
@@ -191,7 +194,8 @@ async fn the_rule_is_set_and_replaced() {
         catalog.read(LibraryRule).unwrap(),
         Some(Rule {
             min_copies: 3,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
     assert!(
@@ -199,7 +203,8 @@ async fn the_rule_is_set_and_replaced() {
             &catalog,
             vec![Fact::RuleSet {
                 min_copies: 0,
-                offsite: false
+                media: 1,
+                offsite: 0
             }]
         )
         .await
@@ -209,7 +214,8 @@ async fn the_rule_is_set_and_replaced() {
         catalog.read(LibraryRule).unwrap(),
         Some(Rule {
             min_copies: 3,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
 }
@@ -231,7 +237,8 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
             },
             Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             },
         ],
     )
@@ -560,7 +567,8 @@ async fn a_lost_copy_no_longer_counts() {
             },
             Fact::RuleSet {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             },
         ],
     )

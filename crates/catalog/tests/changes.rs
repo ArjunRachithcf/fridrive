@@ -29,7 +29,8 @@ async fn writes_wake_a_listener_once_however_many_were_made() {
                 Origin::User,
                 vec![Fact::RuleSet {
                     min_copies,
-                    offsite: false,
+                    media: 1,
+                    offsite: 0,
                 }],
             )
             .await
@@ -48,7 +49,8 @@ async fn a_refused_write_wakes_no_one() {
             Origin::User,
             vec![Fact::RuleSet {
                 min_copies: 0,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             }],
         )
         .await

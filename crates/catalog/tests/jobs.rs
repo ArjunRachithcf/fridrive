@@ -176,7 +176,8 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
         },
         Fact::RuleSet {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         },
         Fact::CopyAdded {
             version,
@@ -194,7 +195,8 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
         rule,
         Rule {
             min_copies: 2,
-            offsite: true
+            media: 1,
+            offsite: 1
         }
     );
     let stores = a.catalog.read(Stores).unwrap();
@@ -215,12 +217,13 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     // Without the offsite part, two Copies anywhere meet it again.
     a.record(vec![Fact::RuleSet {
         min_copies: 2,
-        offsite: false,
+        media: 1,
+        offsite: 0,
     }])
     .await
     .unwrap();
     let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
-    assert!(!rule.offsite);
+    assert_eq!(rule.offsite, 0);
 }
 
 #[tokio::test]

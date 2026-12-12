@@ -70,7 +70,7 @@ fn kinds(status: Status) -> Vec<StoreEntry> {
     status.stores.into_iter().map(|s| s.kind).collect()
 }
 
-fn invalid(result: Result<(), ClientError>) -> String {
+fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
     match result {
         Err(ClientError::Rpc(RpcError {
             code: RpcError::INVALID_PARAMS,
@@ -95,7 +95,8 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -109,7 +110,8 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
         status.rule,
         Some(Rule {
             min_copies: 2,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
 
@@ -123,7 +125,8 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
         status.rule,
         Some(Rule {
             min_copies: 2,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
 }
@@ -204,7 +207,8 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
         client
             .set_rule(Rule {
                 min_copies: 0,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             })
             .await,
     );
@@ -225,9 +229,11 @@ async fn stores_and_rules_need_a_library() {
         client
             .set_rule(Rule {
                 min_copies: 2,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             })
-            .await,
+            .await
+            .map(drop),
     ] {
         assert!(matches!(
             result,
@@ -250,7 +256,8 @@ async fn a_watched_files_versions_count_once_in_the_vault() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();

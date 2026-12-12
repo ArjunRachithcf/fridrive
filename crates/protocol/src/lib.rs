@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -410,13 +410,30 @@ pub const PROTON_FOLDER: &str = "/my-files/FriDrive";
 
 /// Parameters of the `set_rule` call, and the Rule `status` reports: every
 /// Version should have at least `min_copies` Copies, counting only Copies
-/// held encrypted in a Store, and one of them offsite, such as in Proton
-/// Drive, when `offsite` is set. One Rule covers every File for now.
+/// held encrypted in a Store, on at least `media` kinds of media (a
+/// Device's disk, an external disk, the cloud), `offsite` of them offsite,
+/// such as in Proton Drive (ADR 0022). One Rule covers every File for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub min_copies: u32,
+    #[serde(default = "one")]
+    pub media: u32,
     #[serde(default)]
-    pub offsite: bool,
+    pub offsite: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// The reply to `set_rule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSet {
+    /// Devices running a FriDrive from before kinds of media and offsite
+    /// counts cannot read this Rule: they hold back this Device's changes
+    /// until they are updated.
+    #[serde(default)]
+    pub older_fridrive_holds_back: bool,
 }
 
 /// What a Store is, as `status` lists it.
@@ -923,13 +940,12 @@ impl Client {
         .map(drop)
     }
 
-    pub async fn set_rule(&mut self, rule: Rule) -> Result<(), ClientError> {
-        self.call::<Value>(
+    pub async fn set_rule(&mut self, rule: Rule) -> Result<RuleSet, ClientError> {
+        self.call(
             method::SET_RULE,
             serde_json::to_value(rule).expect("serialises"),
         )
         .await
-        .map(drop)
     }
 
     pub async fn invite(&mut self) -> Result<Invite, ClientError> {

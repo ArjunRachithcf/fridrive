@@ -193,7 +193,8 @@ async fn two_copies_one_offsite_is_met_by_the_vault_and_proton() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -213,7 +214,8 @@ async fn two_copies_one_offsite_is_met_by_the_vault_and_proton() {
         status.rule,
         Some(Rule {
             min_copies: 2,
-            offsite: true
+            media: 1,
+            offsite: 1
         })
     );
     assert_eq!(status.stores.len(), 2, "{status:#?}");
@@ -305,7 +307,8 @@ async fn a_slow_proton_upload_holds_up_no_other_store() {
     client
         .set_rule(Rule {
             min_copies: 3,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -337,7 +340,8 @@ async fn an_upload_cut_short_by_a_restart_is_taken_up_again_from_its_job() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -370,7 +374,8 @@ async fn proton_out_of_reach_is_shown_failing_and_filled_once_back() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -407,7 +412,8 @@ async fn a_stalled_proton_check_holds_up_neither_planning_nor_the_disks() {
     client
         .set_rule(Rule {
             min_copies: 3,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -462,7 +468,8 @@ async fn a_pack_gone_since_an_earlier_job_put_it_is_put_again_before_a_copy_coun
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -499,7 +506,8 @@ async fn when_proton_was_last_checked_outlives_a_restart() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -576,7 +584,8 @@ async fn the_jobs_of_a_removed_devices_proton_store_end() {
     b_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -623,7 +632,8 @@ async fn checked_once(dirs: &Dirs) -> (std::path::PathBuf, String, u64) {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -719,7 +729,8 @@ async fn uploads_to_proton_carry_a_few_packs_at_a_time() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -757,7 +768,8 @@ async fn proton_failing_is_tried_less_often_shown_when_next_and_raised_as_an_ale
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -833,7 +845,8 @@ async fn proton_that_lists_but_takes_no_uploads_is_raised_as_an_alert() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -892,7 +905,8 @@ async fn a_catalog_copy_that_gets_through_does_not_cut_short_the_wait_of_failing
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -937,7 +951,8 @@ async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -1010,7 +1025,8 @@ async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -1083,7 +1099,8 @@ async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();
@@ -1111,7 +1128,8 @@ async fn several_small_versions_another_device_holds_travel_in_one_transit_pack(
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: true,
+            media: 1,
+            offsite: 1,
         })
         .await
         .unwrap();

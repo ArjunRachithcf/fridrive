@@ -185,7 +185,8 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -217,7 +218,8 @@ async fn after_every_device_is_lost_the_key_and_a_store_give_back_every_version(
         client
             .set_rule(Rule {
                 min_copies,
-                offsite: false,
+                media: 1,
+                offsite: 0,
             })
             .await
             .unwrap();
