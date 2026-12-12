@@ -718,3 +718,59 @@ fn a_vault_from_before_the_map_kept_its_order_gives_the_same_map_and_grows_it_at
     }
     assert_eq!(read_through_map(&vault, &written[0].0), noise(60_000, 76));
 }
+
+#[test]
+fn the_length_of_the_pack_being_filled_is_refused_until_it_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    vault.write(&key, noise(100_000, 70).as_slice()).unwrap();
+    let n = vault
+        .filling()
+        .expect("a small Version leaves its pack open");
+
+    // It still grows, so no length is given that a Store's could be held to.
+    assert!(vault.pack_len(n).is_err());
+    vault.write(&key, noise(100_000, 71).as_slice()).unwrap();
+    assert_eq!(vault.filling(), Some(n));
+    assert!(vault.pack_len(n).is_err());
+
+    vault.close().unwrap();
+    let len = vault.pack_len(n).unwrap();
+    assert_eq!(len, vault.pack(n).unwrap().bytes().len() as u64);
+}
+
+#[test]
+fn places_gives_every_pack_a_chunk_is_in_and_writes_count_only_those_adding_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(100_000, 72);
+    let (fetched, transit) = vault
+        .write_transit([(&key, content.as_slice())])
+        .unwrap()
+        .remove(0);
+    let after_transit = vault.writes();
+
+    // An unrelated save adds no pack to any chunk written before.
+    let other = vault.new_file_key().unwrap();
+    vault.write(&other, noise(50_000, 73).as_slice()).unwrap();
+    assert_eq!(vault.writes(), after_transit);
+    assert!(
+        vault
+            .places(&fetched)
+            .unwrap()
+            .iter()
+            .all(|p| *p == transit)
+    );
+
+    // Writing the fetched Version into the Vault's own packs, as `fri get`
+    // does, gives each chunk a second pack, and counts.
+    let got = vault.write(&key, content.as_slice()).unwrap();
+    assert_eq!(got, fetched);
+    assert!(vault.writes() > after_transit);
+    let own = vault.filling().unwrap();
+    for packs in vault.places(&fetched).unwrap() {
+        assert_eq!(packs, vec![transit[0], own].into_iter().collect::<Vec<_>>());
+    }
+}

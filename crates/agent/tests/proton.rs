@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, Jobs, LibraryId, LibraryRule, Placements, StoreId, StoreKind, Stores,
-    SystemClock,
+    Catalog, Db, DeviceKey, Fact, Jobs, LibraryId, LibraryRule, OpBatch, Origin, Placements,
+    StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
     Client, ClientError, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
 };
+use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
 struct RunningAgent {
     child: Child,
@@ -1196,4 +1197,285 @@ async fn a_version_only_another_device_holds_is_not_downloaded_onto_a_disk_short
     assert!(packs(&dirs.home.join("vault/packs")).is_empty());
     assert!(packs(&dirs.home.join("vault/transit")).is_empty());
     assert!(packs(&dirs.proton()).is_empty());
+}
+
+/// The contents of the one Version the Library holds, read as a new Device
+/// recovering from the Store in `dir` alone would: the Catalog and the
+/// pack maps from the Catalog Copies there, the chunks from its packs, and
+/// nothing else but the Library key. `None` until the Store holds all that
+/// takes.
+async fn read_back(dir: &Path, key: &[u8; 32], library: LibraryId) -> Option<Vec<u8>> {
+    let marker = LocalDisk::id_in(dir).ok()??;
+    let store = LocalDisk::open(dir.to_owned(), &marker);
+    let found = catalog_copies(&store, key).ok()?;
+    let catalog = Catalog::open(
+        Db::Memory,
+        library,
+        DeviceKey::from_bytes(&[42; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let mut maps = Vec::new();
+    for copy in found.copies {
+        let ops = OpBatch::from_bytes(&copy.catalog).unwrap();
+        let approvals = (ops.founders(library).into_iter())
+            .map(|device| Fact::DeviceApproved { device })
+            .collect();
+        catalog.record(Origin::User, approvals).await.unwrap();
+        catalog.merge(ops).await.unwrap();
+        maps.push(copy.map);
+    }
+    let [placement] = &catalog.read(Placements).unwrap()[..] else {
+        return None;
+    };
+    let recorded = catalog.read(VersionById(placement.version)).unwrap()?;
+    let version: fridrive_vault::Version = serde_json::from_slice(&recorded.content).unwrap();
+    let mut out = Vec::new();
+    fridrive_vault::read_packed(
+        key,
+        &version,
+        &maps,
+        |name| {
+            let name = PackName::new(name).map_err(|e| e.to_string())?;
+            store.get(&name).map_err(|e| e.to_string())
+        },
+        &mut out,
+    )
+    .ok()?;
+    Some(out)
+}
+
+#[tokio::test]
+async fn the_offsite_store_alone_gives_back_a_version_another_device_passed_through() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    emptied(&dirs.home.join("vault/transit")).await;
+
+    // Every Device is lost; Proton Drive's folder, downloaded, holds B's
+    // Catalog Copy, whose map places the Version in B's transit pack.
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let library = library_id(&a_home);
+    drop(a);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let read = loop {
+        if let Some(read) = read_back(&dirs.proton(), &key, library).await {
+            break read;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Proton never gave the Version back"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    drop(b);
+    assert_eq!(read, noise(100_000, 7));
+}
+
+/// A and B, the Version only A's Vault holds put in B's Proton Store
+/// through B's transit packs, B checking Proton every 300 ms. Returns A's
+/// home, A, B, and the name of the transit pack in Proton.
+async fn passed_through(dirs: &Dirs) -> (PathBuf, RunningAgent, RunningAgent, String) {
+    let (a_home, a, b) = two_devices(dirs, &[("FRIDRIVE_PROTON_CHECK_MS", "300")]).await;
+    held_by_a_alone(dirs, &a).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    emptied(&dirs.home.join("vault/transit")).await;
+    let [(name, _)] = &packs(&dirs.proton())[..] else {
+        panic!("one transit pack in Proton")
+    };
+    (a_home, a, b, name.clone())
+}
+
+#[tokio::test]
+async fn a_transit_pack_gone_from_the_store_is_found_and_its_version_fetched_again() {
+    let dirs = dirs();
+    let (a_home, a, b, first) = passed_through(&dirs).await;
+
+    // A sleeps, so the Version cannot be fetched again meanwhile.
+    drop(a);
+    std::fs::remove_file(dirs.proton().join(&first)).unwrap();
+    every_version_has(&dirs.home, 1, 1).await;
+
+    // Once A wakes, it is fetched into a new transit pack and put again.
+    let _a = start(&a_home, &dirs.cli).await;
+    every_version_has(&dirs.home, 1, 2).await;
+    let now = packs(&dirs.proton());
+    assert_eq!(now.len(), 1, "{now:?}");
+    assert_ne!(now[0].0, first, "a new transit pack");
+    emptied(&dirs.home.join("vault/transit")).await;
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+}
+
+/// The names of the packs in the fake account's trash, where Proton keeps
+/// what FriDrive deletes.
+fn trashed(dirs: &Dirs) -> Vec<String> {
+    std::fs::read_dir(dirs.account.join("trash"))
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().to_str().unwrap().to_owned())
+                .filter(|name| !name.starts_with("catalog-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_transit_pack_damaged_in_place_is_kept_in_the_store_and_its_version_fetched_again() {
+    let dirs = dirs();
+    let (a_home, a, b, first) = passed_through(&dirs).await;
+
+    // A sleeps; the pack is damaged in Proton, its length kept.
+    drop(a);
+    let path = dirs.proton().join(&first);
+    let mut damaged = std::fs::read(&path).unwrap();
+    for byte in &mut damaged[100..200] {
+        *byte ^= 0xff;
+    }
+    std::fs::write(&path, &damaged).unwrap();
+    every_version_has(&dirs.home, 1, 1).await;
+
+    // Fetched again into a new transit pack once A wakes; the damaged one
+    // stays as it is, as this Device has no whole copy of it.
+    let _a = start(&a_home, &dirs.cli).await;
+    every_version_has(&dirs.home, 1, 2).await;
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+    // Several checks later, the Rule is still met by the new pack alone.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(copies(&dirs.home), vec![2]);
+    let now = packs(&dirs.proton());
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&(first.clone(), damaged)), "{now:?}");
+    assert!(trashed(&dirs).is_empty(), "{:?}", trashed(&dirs));
+    emptied(&dirs.home.join("vault/transit")).await;
+}
+
+/// How many uploads to Proton carried the pack `name`.
+fn uploads_of(dirs: &Dirs, name: &str) -> usize {
+    std::fs::read_to_string(dirs.account.join("calls"))
+        .unwrap()
+        .lines()
+        .filter(|call| call.starts_with("filesystem upload") && call.contains(name))
+        .count()
+}
+
+/// Waits until `dir` holds a pack, and returns their names.
+async fn holds_a_pack(dir: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now: Vec<String> = packs(dir).into_iter().map(|(name, _)| name).collect();
+        if !now.is_empty() {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "{} holds no pack", dir.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn killed_after_the_put_the_copy_is_recorded_on_restart_without_fetching_or_putting_again() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+
+    // B is killed once the transit pack is in Proton, before the Copy is
+    // recorded; A sleeps from then on, so nothing can be fetched again.
+    std::fs::write(dirs.account.join("hold-after"), b"").unwrap();
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let [name] = &holds_a_pack(&dirs.proton()).await[..] else {
+        panic!("one transit pack in Proton")
+    };
+    let name = name.clone();
+    drop(b);
+    drop(a);
+    std::fs::remove_file(dirs.account.join("hold-after")).unwrap();
+    assert_eq!(copies(&dirs.home), vec![1]);
+    assert_eq!(packs(&dirs.home.join("vault/transit")).len(), 1);
+
+    let b = start(&dirs.home, &dirs.cli).await;
+    assert!(packs(&dirs.home.join("vault/transit")).is_empty());
+    every_version_has(&dirs.home, 1, 2).await;
+    assert_eq!(catalog(&dirs.home).read(Jobs).unwrap(), vec![]);
+    let held: Vec<String> = packs(&dirs.proton()).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(held, vec![name.clone()]);
+    assert_eq!(uploads_of(&dirs, &name), 1);
+    assert!(packs(&dirs.home.join("vault/transit")).is_empty());
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+
+    // B is killed once the Version is in a transit pack, before its put.
+    dirs.hold();
+    held_by_a_alone(&dirs, &a).await;
+    let [left] = &holds_a_pack(&dirs.home.join("vault/transit")).await[..] else {
+        panic!("one transit pack")
+    };
+    let left = left.clone();
+    drop(b);
+    dirs.release();
+    assert!(packs(&dirs.proton()).is_empty());
+
+    let b = start(&dirs.home, &dirs.cli).await;
+    every_version_has(&dirs.home, 1, 2).await;
+    emptied(&dirs.home.join("vault/transit")).await;
+    let put = pack_numbers(&dirs);
+    assert_eq!(put.len(), 1, "{put:?}");
+    assert_ne!(put[0], left, "fetched again into a new transit pack");
+    assert!(
+        std::fs::read_dir(dirs.home.join("vault/transit"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing is left in the transit folder"
+    );
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+}
+
+#[tokio::test]
+async fn a_transit_pack_holding_a_copy_is_checked_after_the_version_is_got_into_the_vault() {
+    let dirs = dirs();
+    let (_a_home, _a, b, first) = passed_through(&dirs).await;
+
+    // `fri get` on B puts the Version in B's own packs too; Proton's Copy
+    // still rests on the transit pack alone.
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    b.client()
+        .await
+        .get(&dirs.watched.join("tax.pdf"), &out.join("tax.pdf"))
+        .await
+        .unwrap();
+    every_version_has(&dirs.home, 1, 3).await;
+    assert_eq!(packs(&dirs.proton()).len(), 1);
+
+    // Damaged in place, length kept: found, kept, and the Copy put again
+    // from B's own pack.
+    let path = dirs.proton().join(&first);
+    let mut damaged = std::fs::read(&path).unwrap();
+    for byte in &mut damaged[100..200] {
+        *byte ^= 0xff;
+    }
+    std::fs::write(&path, &damaged).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while packs(&dirs.proton()).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the damaged transit pack was never found"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    every_version_has(&dirs.home, 1, 3).await;
+    let now = packs(&dirs.proton());
+    assert!(now.contains(&(first.clone(), damaged)), "{now:?}");
+    assert!(trashed(&dirs).is_empty(), "{:?}", trashed(&dirs));
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
 }
