@@ -180,6 +180,14 @@
 //! once one fails, as from a
 //! Device still joining through another, which says to try again, none is
 //! tried for `RETRY`, while the worker goes on with the rest.
+//!
+//! # A Copy kept in this Vault as a last resort
+//!
+//! A `fetch` Job into this Device's own Vault is a Copy no Store can take
+//! (ADR 0022). It has no worker of its own Store; `keep` claims such Jobs
+//! one at a time, downloads each Version into the Vault as `fri get`
+//! does, and records the Copy there, ending its Job: the Version is kept
+//! and counted, and the File is no longer a Placeholder here.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -197,7 +205,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
-use crate::get::{Here, download_path, fetch_for_transit, room_for};
+use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 
@@ -650,13 +658,20 @@ impl Shared {
         let mut workers = lock(&self.workers);
         workers.retain(|_, wake| !wake.is_closed());
         for record in stores {
-            let Some(store) = Reached::of(&self.library, record, self.device) else {
-                continue;
-            };
             if let Some(wake) = workers.get(&record.store) {
                 wake.send_replace(());
                 continue;
             }
+            if record.store == self.here.vault_store {
+                let (wake, woken) = watch::channel(());
+                let keeping = keep(self.clone(), woken, self.stop.clone());
+                tokio::runtime::Handle::current().spawn(keeping);
+                workers.insert(record.store, wake);
+                continue;
+            }
+            let Some(store) = Reached::of(&self.library, record, self.device) else {
+                continue;
+            };
             let proton = matches!(store, Reached::Proton(_));
             if proton {
                 // A Store new here is due a check's time from now.
@@ -847,6 +862,7 @@ impl Mover {
         let mine: HashSet<StoreId> = (snapshot.stores.iter())
             .filter(|s| Reached::of(&self.shared.library, s, self.shared.device).is_some())
             .map(|s| s.store)
+            .chain([self.shared.here.vault_store])
             .collect();
         let gone: HashSet<StoreId> = (snapshot.stores.iter())
             .filter(|s| removed.contains(&s.kind.device()))
@@ -1013,6 +1029,82 @@ enum Next {
     After(Duration),
     /// This Device no longer reaches the Store.
     Gone,
+}
+
+/// Keeps in this Vault, one at a time, the Versions the Planner gives it
+/// as a last resort (ADR 0022): claims each Copy Job of this Vault,
+/// downloads its Version into the Vault as `get` does, and records the
+/// Copy there, ending the Job, so the File is a Placeholder here no more.
+/// A download that fails, as while every Device holding it sleeps, or for
+/// want of room on the Vault's disk, leaves the Job claimed and is tried
+/// again after `RETRY`. Runs until the Agent stops; `woken` says there may
+/// be Jobs.
+async fn keep(
+    shared: Arc<Shared>,
+    mut woken: watch::Receiver<()>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut said: Option<String> = None;
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        woken.borrow_and_update();
+        let wait = match keep_one(&shared).await {
+            Ok(true) => {
+                said = None;
+                continue;
+            }
+            Ok(false) => None,
+            Err(why) => {
+                if said.as_ref() != Some(&why) {
+                    eprintln!("fridrive-agent: cannot keep a Version in the Vault: {why}");
+                    said = Some(why);
+                }
+                Some(shared.retry)
+            }
+        };
+        let wait = async {
+            match wait {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            changed = woken.changed() => if changed.is_err() { return },
+            _ = stop.changed() => return,
+            () = wait => {}
+        }
+    }
+}
+
+/// Carries out the next Copy Job of this Vault, if there is one. Returns
+/// whether there was.
+async fn keep_one(shared: &Shared) -> Result<bool, String> {
+    let vault = shared.here.vault_store;
+    let mine = |job: &Job| matches!(job.kind, JobKind::Copy { store, .. } if store == vault);
+    let claimed = shared.catalog.claim(mine, LEASE).await;
+    let Some(lease) = claimed.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let JobKind::Copy { version, .. } = lease.job.kind;
+    let held = (shared
+        .catalog
+        .read(Placements)
+        .map_err(|e| e.to_string())?
+        .iter())
+    .any(|p| p.version == version && p.stores.contains(&vault));
+    let mut facts = Vec::new();
+    if !held {
+        let room = |size| room_for(&shared.here, size, *lock(&shared.reserved));
+        keep_in_vault(&shared.here, version, room).await?;
+        facts.push(Fact::CopyAdded {
+            version,
+            store: vault,
+        });
+    }
+    (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Why a Version could not be fetched.

@@ -1000,6 +1000,15 @@ async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
     assert_eq!(proton_of(&status).failing, None);
 }
 
+/// A Rule short only of an offsite Copy while A's Vault alone holds a
+/// Version: two Copies would have B's Vault keep the second as a last
+/// resort until an offsite Store is added (ADR 0022).
+const OFFSITE_ONLY: Rule = Rule {
+    min_copies: 1,
+    media: 1,
+    offsite: 1,
+};
+
 /// Device A, with a new Library, and B, joined through it and synced: B's
 /// Agent in the home of `dirs`, started with `b_env` too, A's beside it,
 /// in the home returned.
@@ -1019,18 +1028,11 @@ async fn two_devices(dirs: &Dirs, b_env: &[(&str, &str)]) -> (PathBuf, RunningAg
     (a_home, a, b)
 }
 
-/// A holds a File in its Vault alone, under a Rule of two Copies, one
-/// offsite, and B, whose Vault holds none of it, learns of it.
+/// A holds a File in its Vault alone, under `OFFSITE_ONLY`, and B, whose
+/// Vault holds none of it, learns of it.
 async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     std::fs::write(dirs.watched.join("tax.pdf"), noise(100_000, 7)).unwrap();
     a_client.add(&dirs.watched).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1097,14 +1099,7 @@ async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
     let dirs = dirs();
     let (_a_home, a, b) = two_devices(&dirs, &[]).await;
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     std::fs::write(dirs.watched.join("empty.pdf"), b"").unwrap();
     a_client.add(&dirs.watched).await.unwrap();
     every_version_has(&dirs.home, 1, 1).await;
@@ -1126,14 +1121,7 @@ async fn several_small_versions_another_device_holds_travel_in_one_transit_pack(
     let dirs = dirs();
     let (_a_home, a, b) = two_devices(&dirs, &[]).await;
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     for i in 0..3 {
         std::fs::write(
             dirs.watched.join(format!("small-{i}.pdf")),
@@ -1301,6 +1289,37 @@ async fn of_three_devices_each_store_takes_the_part_only_it_gives() {
         assert!(packs(&home.join("vault/packs")).is_empty());
     }
     met_on(&[&a, &b, &c]).await;
+}
+
+#[tokio::test]
+async fn a_copy_no_store_can_take_is_kept_in_the_vault_of_the_other_device() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    // B reaches Proton Drive, A only its Vault: three Copies, one offsite,
+    // leave the third for B's Vault, as a last resort.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let rule = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 1,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    every_version_has(&dirs.home, 1, 3).await;
+    every_version_has(&a_home, 1, 3).await;
+    met_on(&[&a, &b]).await;
+    assert!(holders(&dirs.home)[0].contains(&store_of(&dirs.home, true)));
+    assert!(!packs(&dirs.proton()).is_empty());
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    emptied(&dirs.home.join("vault/transit")).await;
+    let files = b.client().await.files().await.unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(!files[0].placeholder, "downloaded: {files:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "a Job never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
