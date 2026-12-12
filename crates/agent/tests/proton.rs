@@ -1410,16 +1410,15 @@ async fn killed_after_the_put_the_copy_is_recorded_on_restart_without_fetching_o
 #[tokio::test]
 async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put() {
     let dirs = dirs();
-    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
     b.client().await.add_proton_store(FOLDER).await.unwrap();
 
-    // B is killed once the Version is in a transit pack, before its put.
+    // B is killed once the Version is being written into a transit pack,
+    // before its put. Killed before the pack was committed, its number was
+    // never recorded, given out or put, so the fetch again may take it.
     dirs.hold();
     held_by_a_alone(&dirs, &a).await;
-    let [left] = &holds_a_pack(&dirs.home.join("vault/transit")).await[..] else {
-        panic!("one transit pack")
-    };
-    let left = left.clone();
+    holds_a_pack(&dirs.home.join("vault/transit")).await;
     drop(b);
     dirs.release();
     assert!(packs(&dirs.proton()).is_empty());
@@ -1427,9 +1426,9 @@ async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put()
     let b = start(&dirs.home, &dirs.cli).await;
     every_version_has(&dirs.home, 1, 2).await;
     emptied(&dirs.home.join("vault/transit")).await;
-    let put = pack_numbers(&dirs);
+    let put: Vec<String> = packs(&dirs.proton()).into_iter().map(|(n, _)| n).collect();
     assert_eq!(put.len(), 1, "{put:?}");
-    assert_ne!(put[0], left, "fetched again into a new transit pack");
+    assert_eq!(uploads_of(&dirs, &put[0]), 1, "put once");
     assert!(
         std::fs::read_dir(dirs.home.join("vault/transit"))
             .unwrap()
@@ -1438,6 +1437,25 @@ async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put()
         "nothing is left in the transit folder"
     );
     status_until(&mut b.client().await, |s| s.files_short == 0).await;
+
+    // The pack put is whole: Proton alone gives the Version back.
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let library = library_id(&a_home);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let read = loop {
+        if let Some(read) = read_back(&dirs.proton(), &key, library).await {
+            break read;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Proton never gave the Version back"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(read, noise(100_000, 7));
 }
 
 #[tokio::test]
