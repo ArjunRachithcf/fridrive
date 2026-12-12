@@ -158,4 +158,38 @@ async fn a_device_is_last_heard_of_at_its_newest_change_by_any_path() {
     // C itself made no change yet: it was heard of when it was approved.
     assert_eq!(heard.get(&c_id), Some(&2_000));
     assert_eq!(heard.get(&a_id), Some(&2_000));
+
+    // B's clock falls far behind, but a change it makes after hearing of
+    // A's at 9,000 is heard of at 9,000 at least: not as long gone.
+    a_clock.0.store(9_000, Ordering::SeqCst);
+    let file = Fact::FileAdded {
+        file: FileId::new(),
+        path: "/later.txt".into(),
+    };
+    a.record(Origin::User, vec![file]).await.unwrap();
+    b.merge(a.ops_after(&b.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    b_clock.0.store(100, Ordering::SeqCst);
+    let file = Fact::FileAdded {
+        file: FileId::new(),
+        path: "/behind.txt".into(),
+    };
+    b.record(Origin::User, vec![file]).await.unwrap();
+    a.merge(b.ops_after(&a.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    c.merge(a.ops_after(&c.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert!(c.read(LastHeard).unwrap()[&b_id] >= 9_000);
+
+    // A removed Device is not heard of at all.
+    a.record(Origin::User, vec![Fact::DeviceRemoved { device: b_id }])
+        .await
+        .unwrap();
+    c.merge(a.ops_after(&c.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert!(!c.read(LastHeard).unwrap().contains_key(&b_id));
 }

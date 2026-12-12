@@ -471,8 +471,12 @@ impl sealed::Run for Devices {
 }
 
 /// When this Catalog last heard of each Device in the Library, by any path:
-/// the time, by that Device's own clock, of its newest change held here,
-/// or when it was approved, if later or it made none.
+/// the clock time of its newest change held here, or when it was approved,
+/// if later or it made none. The clock is the one changes are ordered by,
+/// which every change merged pulls forward, so a Device whose own clock runs
+/// behind is not taken as long gone. Changes held back (from a newer
+/// FriDrive, say) do not count, so such a Device may be heard of later
+/// than it was.
 pub struct LastHeard;
 
 impl Query for LastHeard {}
@@ -482,7 +486,7 @@ impl sealed::Run for LastHeard {
     fn run(&self, db: &Connection) -> Result<BTreeMap<DeviceId, u64>> {
         let mut stmt = db.prepare(
             "SELECT id, max(approved_at_ms, coalesce(
-                 (SELECT at_ms FROM ops WHERE ops.device = devices.id
+                 (SELECT ms FROM ops WHERE ops.device = devices.id
                   ORDER BY seq DESC LIMIT 1), 0))
              FROM devices WHERE id NOT IN (SELECT device FROM removed)",
         )?;

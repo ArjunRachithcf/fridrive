@@ -151,7 +151,11 @@ impl Health {
     /// Devices that only sync through a third judge each other by the
     /// changes it passes on, and one gone before they ever met is passed
     /// over all the same. With neither, it is away since this Device
-    /// cannot reach it.
+    /// cannot reach it; an approved Device is always heard of at its
+    /// approval at least, so that is left for one the Catalog lacks.
+    /// A Device whose changes this Catalog holds back (from a newer
+    /// FriDrive, say) may be passed over while it acts: at worst an extra
+    /// Copy, as ADR 0022 accepts.
     pub fn passed_over(&self, device: DeviceId, heard_ms: Option<u64>) -> bool {
         self.passed_over_in(device, heard_ms)
             .is_some_and(|left| left.is_zero())
@@ -387,5 +391,27 @@ mod tests {
         health.store_put_failed(store);
         assert!(health.store_reached(store));
         assert!(!Health::open(path).put_failing(store));
+    }
+
+    #[test]
+    fn a_device_heard_of_through_a_third_is_not_passed_over() {
+        let home = tempfile::tempdir().unwrap();
+        let health = Health::open(home.path().join("health.json"));
+        let device = DeviceId([9; 32]);
+        let day = ALERT_AFTER.as_millis() as u64;
+
+        // Never synced with here, nor failing: only what the Catalog heard
+        // of it by any path counts.
+        let recent = health.passed_over_in(device, Some(now_ms() - 1_000));
+        assert!(recent.is_some_and(|left| !left.is_zero()), "{recent:?}");
+        assert!(!health.passed_over(device, Some(now_ms() - 1_000)));
+        assert!(health.passed_over(device, Some(now_ms() - 2 * day)));
+
+        // Not reached from here, a change heard of through a third keeps
+        // it from being passed over; a sync here does too.
+        assert!(health.sync_failed(device, "not reached"));
+        assert!(!health.passed_over(device, Some(now_ms() - 1_000)));
+        health.synced(device, false);
+        assert!(!health.passed_over(device, Some(now_ms() - 2 * day)));
     }
 }
