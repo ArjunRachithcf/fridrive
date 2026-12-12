@@ -1386,8 +1386,14 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
 async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_of_reach() {
     let dirs = dirs();
     // B's Vault is recorded first; C joins through B and A through C, so
-    // with direct Links alone B never reaches A.
-    let b = start(&dirs.home, &dirs.cli).await;
+    // with direct Links alone B never reaches A. B's clock can be moved on.
+    let clock = dirs.home.with_file_name("clock");
+    let b = start_with(
+        &dirs.home,
+        &dirs.cli,
+        &[("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())],
+    )
+    .await;
     let mut b_client = b.client().await;
     b_client.init().await.unwrap();
     b_client.confirm_phrase().await.unwrap();
@@ -1402,12 +1408,26 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
 
     // B's Vault is to keep A's File first, which it cannot download.
     a_holds_one_file(&dirs, &a, rule).await;
+    let claimed = || {
+        let jobs = catalog(&dirs.home).read(Jobs).unwrap();
+        jobs.iter()
+            .find_map(|j| j.claim.map(|claim| (j.job, claim)))
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "B never learnt of its Job");
+    let tried = loop {
+        if let Some(tried) = claimed() {
+            break tried;
+        }
+        assert!(Instant::now() < deadline, "B never tried its Job");
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+
+    // An hour on, B has tried it again many times, without claiming it
+    // anew each time: its lease, still live, keeps it from counting as
+    // stuck.
+    std::fs::write(&clock, "3600000").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(claimed(), Some(tried));
 
     // Then C's File, which it can: that Copy is kept all the same.
     let c_watched = dirs.watched.with_file_name("c-watched");
@@ -1428,6 +1448,12 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    let files = b_client.files().await.unwrap().files;
+    let kept: Vec<_> = (files.iter())
+        .filter(|f| !f.placeholder)
+        .map(|f| f.path.file_name().unwrap())
+        .collect();
+    assert_eq!(kept, ["photo.jpg"], "{files:?}");
 }
 
 #[tokio::test]

@@ -231,6 +231,13 @@ const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 const REACH: Duration = Duration::from_secs(30);
 /// How long a worker holds a Job before another Device may claim it.
 const LEASE: Duration = Duration::from_secs(40 * 60);
+/// How long this Device holds a Job to keep a Copy in its own Vault: no
+/// other Device does such a Job, so the lease only keeps it from counting
+/// as stuck while this Device tries it. Long, so a Job whose Version every
+/// holder of sleeps is claimed again about four times a day
+/// (`Catalog::claim` renews a lease only once half of it is gone), not at
+/// every try; a Device that stops trying lets it lapse within half a day.
+const KEEP_LEASE: Duration = Duration::from_secs(12 * 60 * 60);
 /// A lease with less than this left is renewed before the next pack is
 /// put: longer than one pack's upload may take (`ProtonDrive`'s 30
 /// minutes), so the lease holds through any one put.
@@ -1140,8 +1147,8 @@ enum Kept {
 /// is one. Its room is found before the Job is claimed, so with no room
 /// its lease lapses, and once open a day it counts as stuck on every
 /// Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while every
-/// Device holding the Version sleeps is claimed again at each try and
-/// never is. The Vault is failing no more once each Job it had no room
+/// Device holding the Version sleeps is claimed for `KEEP_LEASE` and so
+/// never is, its lease renewed only once half of it is gone. The Vault is failing no more once each Job it had no room
 /// for has room or ended, as once another Vault kept the Copy.
 async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String> {
     let vault = shared.here.vault_store;
@@ -1184,10 +1191,11 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
     let mut kept = 0;
     let mut size = 0;
     if !held {
-        size = (shared.catalog.read(VersionById(version)))
-            .map_err(|e| e.to_string())?
-            .ok_or("the Catalog has no such Version")?
-            .size;
+        size = match shared.catalog.read(VersionById(version)) {
+            Ok(Some(recorded)) => recorded.size,
+            Ok(None) => return failed(keeping, "the Catalog has no such Version".into()),
+            Err(e) => return failed(keeping, e.to_string()),
+        };
         let mut reserved = lock(&shared.reserved);
         if let Err(why) = room_for(&shared.here, size, *reserved) {
             drop(reserved);
@@ -1203,7 +1211,7 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
         }
     }
     let done = async {
-        let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
+        let claimed = shared.catalog.claim(|j| j.job == job, KEEP_LEASE).await;
         // Ended since it was read: woken again by the next round.
         let Some(lease) = claimed.map_err(|e| e.to_string())? else {
             return Ok(false);
