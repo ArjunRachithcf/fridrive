@@ -550,7 +550,9 @@ async fn a_file_still_being_written_is_recorded_once_it_stops() {
     agent.wait_for(1, 1).await;
 
     // inotify reports opens: this test's own, and one read by the Agent.
-    if cfg!(target_os = "linux") && longest_pause < Duration::from_millis(250) {
+    if longest_pause >= Duration::from_millis(250) {
+        eprintln!("skipped counting reads: a write was held up {longest_pause:?}");
+    } else if cfg!(target_os = "linux") {
         let reads = opens.opened(None).iter().filter(|p| **p == iso).count();
         assert_eq!(reads, 2, "the Agent read it more than once while it grew");
     }

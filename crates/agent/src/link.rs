@@ -635,9 +635,15 @@ impl Addresses {
         let all: Vec<&EndpointAddr> = known.values().collect();
         let json = serde_json::to_vec(&all).expect("addresses serialise");
         let aside = self.path.with_extension("json.new");
+        // Synced before and after it is put in place, like the joining
+        // mark, so a power cut never leaves an empty book in its place.
         let written = std::fs::File::create(&aside)
-            .and_then(|mut f| f.write_all(&json))
-            .and_then(|()| std::fs::rename(&aside, &self.path));
+            .and_then(|mut f| f.write_all(&json).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&aside, &self.path))
+            .and_then(|()| match self.path.parent() {
+                Some(dir) => std::fs::File::open(dir).and_then(|d| d.sync_all()),
+                None => Ok(()),
+            });
         if let Err(e) = written {
             eprintln!(
                 "fridrive-agent: cannot keep Devices' addresses in {}: {e}",
