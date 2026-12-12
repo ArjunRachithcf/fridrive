@@ -998,7 +998,11 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
             let mut held: Vec<&StoreRecord> = in_stores.iter().collect();
             held.push(&a_vault);
             let placement = held_by(&held);
-            for rule in rules.iter().copied() {
+            // B's Vault, ranked first, stuck or not.
+            let stucks = [vec![], vec![(placement.version, b_vault.store)]];
+            for (rule, stuck) in
+                (rules.iter().copied()).flat_map(|r| stucks.iter().map(move |s| (r, s)))
+            {
                 let snapshot = |device| Snapshot {
                     device,
                     rule: Some(rule),
@@ -1008,13 +1012,14 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     refused: Vec::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
-                    stuck: Vec::new(),
+                    stuck: stuck.clone(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()
                     .flat_map(|d| plan(&snapshot(d)))
                     .collect();
-                let why = format!("{rule:?} stores {others:?} held {held:?}: {moves:?}");
+                let why =
+                    format!("{rule:?} stuck {stuck:?} stores {others:?} held {held:?}: {moves:?}");
                 for m in &moves {
                     assert!(rule.helps(&placement, &stores, m.to), "{why}");
                 }
@@ -1030,8 +1035,14 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                 // Store can take, one for each, as far as the two Vaults
                 // not holding it go; and then every such Store is filled,
                 // at once when A has no Store of its own to fill first.
+                // B stuck keeps its move, and C keeps one more.
                 let beyond = (short.copies as usize).saturating_sub(can_take);
-                assert_eq!(kept.len(), beyond.min(2), "{why}");
+                let more = usize::from(beyond > 0 && !stuck.is_empty());
+                assert_eq!(kept.len(), (beyond + more).min(2), "{why}");
+                if more == 1 {
+                    assert!(kept.iter().any(|m| m.to == b_vault.store), "{why}");
+                    assert!(kept.iter().any(|m| m.to == c_vault.store), "{why}");
+                }
                 if beyond > 0 && !others.iter().any(|s| s.kind.device() == A) {
                     assert_eq!(placed.len(), can_take, "{why}");
                 }

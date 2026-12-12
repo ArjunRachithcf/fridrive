@@ -1374,6 +1374,12 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
     assert!(!files[0].placeholder, "{files:?}");
     assert!(packs(&dirs.home.join("vault/packs")).is_empty());
     met_on(&[&a, &c]).await;
+    // B's Job ends once the Rule is met: its Vault no longer shows failing.
+    status_until(&mut b_client, |s| {
+        (s.stores.iter()).any(|st| matches!(st.kind, StoreEntry::Vault) && st.failing.is_none())
+            && s.alerts.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]

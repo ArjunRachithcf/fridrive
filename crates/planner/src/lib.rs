@@ -52,7 +52,8 @@ pub struct Snapshot {
     /// passed over.
     pub passed_over: Vec<DeviceId>,
     /// Copy Jobs into a Vault, by Version and Store, open for over
-    /// `ALERT_AFTER` (a day), as on a disk with no room: that Vault does
+    /// `ALERT_AFTER` (a day) and never claimed, as on a disk with no room
+    /// (a Job waiting for a holder to wake is claimed): that Vault does
     /// not hold up the next one keeping a last-resort Copy (ADR 0022, P4).
     pub stuck: Vec<(VersionId, StoreId)>,
 }

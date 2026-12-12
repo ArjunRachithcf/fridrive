@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, FileEntry, RpcError, socket_path};
+use fridrive_protocol::{Client, ClientError, FileEntry, RpcError, Rule, socket_path};
 use iroh::endpoint::presets::Empty;
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -76,12 +76,22 @@ fn dirs() -> Dirs {
     }
 }
 
-/// A Device with a new Library, and one more that joined it.
+const ONE_COPY: Rule = Rule {
+    min_copies: 1,
+    media: 1,
+    offsite: 0,
+};
+
+/// A Device with a new Library under `ONE_COPY`, and one more that joined
+/// it.
 async fn two_devices(a: &Dirs, b: &Dirs) -> (RunningAgent, RunningAgent) {
     let a_agent = start(&a.home).await;
     let mut a_client = a_agent.client().await;
     a_client.init().await.unwrap();
     a_client.confirm_phrase().await.unwrap();
+    // One Copy: under the default Rule, B's Vault would keep A's Files as
+    // a last resort (ADR 0022), and none would stay a Placeholder.
+    a_client.set_rule(ONE_COPY).await.unwrap();
     let b_agent = start(&b.home).await;
     let mut b_client = b_agent.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;

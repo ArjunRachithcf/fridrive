@@ -436,8 +436,10 @@ fn snapshot(
     let vault = |id: StoreId| {
         (stores.iter()).any(|s| s.store == id && matches!(s.kind, StoreKind::Vault { .. }))
     };
+    // Never claimed: its Vault's Device would not take it on, as with no
+    // room, rather than waiting for a Device holding it to wake.
     let stuck = (jobs.iter())
-        .filter(|j| health.waited_in(j.wanted_ms).is_zero())
+        .filter(|j| j.claim.is_none() && health.waited_in(j.wanted_ms).is_zero())
         .map(|j| match j.kind {
             JobKind::Copy { version, store } => (version, store),
         })
@@ -1099,64 +1101,87 @@ async fn keep(
 }
 
 /// Carries out the next Copy Job of this Vault, if there is one. Returns
-/// whether there was.
+/// whether there was. Its room is found before the Job is claimed: a Job
+/// its Vault never claimed, open for a day, counts as stuck on every
+/// Device (`Snapshot::stuck`), which a Job waiting for a Device holding
+/// the Version to wake, claimed and tried here, never does. With no Job
+/// left, as once another Vault kept the Copy, the Vault is failing no more.
 async fn keep_one(shared: &Shared) -> Result<bool, String> {
     let vault = shared.here.vault_store;
-    let mine = |job: &Job| matches!(job.kind, JobKind::Copy { store, .. } if store == vault);
-    let claimed = shared.catalog.claim(mine, LEASE).await;
-    let Some(lease) = claimed.map_err(|e| e.to_string())? else {
+    let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;
+    let next =
+        (jobs.iter()).find(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == vault));
+    let Some(&Job {
+        job,
+        kind: JobKind::Copy { version, .. },
+        ..
+    }) = next
+    else {
+        room_again(shared);
         return Ok(false);
     };
-    let JobKind::Copy { version, .. } = lease.job.kind;
     let held = (shared
         .catalog
         .read(Placements)
         .map_err(|e| e.to_string())?
         .iter())
     .any(|p| p.version == version && p.stores.contains(&vault));
-    let mut facts = Vec::new();
+    // Kept aside while it downloads, as for a transit fetch, so the two
+    // never count on the same room.
+    let mut kept = 0;
     if !held {
         let size = (shared.catalog.read(VersionById(version)))
             .map_err(|e| e.to_string())?
             .ok_or("the Catalog has no such Version")?
             .size;
-        // Kept aside while it downloads, as for a transit fetch, so the two
-        // never count on the same room.
-        let kept = size.saturating_mul(2);
-        {
-            let mut reserved = lock(&shared.reserved);
-            if let Err(why) = room_for(&shared.here, size, *reserved) {
-                // Shown failing in `fri status`, an Alert after a day; by
-                // then the next Vault keeps a Copy too (ADR 0022, P4).
-                drop(reserved);
-                shared.health.store_failed(vault, &why);
-                if let Some(failing) = shared.health.alert(vault)
-                    && lock(&shared.state).alerted.insert(vault)
-                {
-                    eprintln!(
-                        "fridrive-agent: alert: the Vault has had no room since {}: {}",
-                        fridrive_protocol::shown_time(failing.since_ms),
-                        failing.why
-                    );
-                }
-                return Err(why);
-            }
-            *reserved += kept;
-        }
-        let kept_in = keep_in_vault(&shared.here, version).await;
         let mut reserved = lock(&shared.reserved);
-        *reserved = reserved.saturating_sub(kept);
-        drop(reserved);
-        kept_in?;
-        lock(&shared.state).alerted.remove(&vault);
-        shared.health.store_reached(vault);
-        facts.push(Fact::CopyAdded {
-            version,
-            store: vault,
-        });
+        if let Err(why) = room_for(&shared.here, size, *reserved) {
+            // Shown failing in `fri status`, an Alert after a day; by then
+            // the next Vault keeps a Copy too (ADR 0022, P4).
+            drop(reserved);
+            shared.health.store_failed(vault, &why);
+            if let Some(failing) = shared.health.alert(vault)
+                && lock(&shared.state).alerted.insert(vault)
+            {
+                eprintln!(
+                    "fridrive-agent: alert: the Vault has had no room since {}: {}",
+                    fridrive_protocol::shown_time(failing.since_ms),
+                    failing.why
+                );
+            }
+            return Err(why);
+        }
+        kept = size.saturating_mul(2);
+        *reserved += kept;
     }
-    (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
-    Ok(true)
+    let done = async {
+        room_again(shared);
+        let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
+        let Some(lease) = claimed.map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let mut facts = Vec::new();
+        if !held {
+            keep_in_vault(&shared.here, version).await?;
+            facts.push(Fact::CopyAdded {
+                version,
+                store: vault,
+            });
+        }
+        (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    let mut reserved = lock(&shared.reserved);
+    *reserved = reserved.saturating_sub(kept);
+    done.map(|()| true)
+}
+
+/// This Vault has room again, or nothing to keep: no longer shown failing.
+fn room_again(shared: &Shared) {
+    let vault = shared.here.vault_store;
+    lock(&shared.state).alerted.remove(&vault);
+    shared.health.store_reached(vault);
 }
 
 /// Why a Version could not be fetched.
