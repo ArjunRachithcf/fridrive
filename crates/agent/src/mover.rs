@@ -436,10 +436,10 @@ fn snapshot(
     let vault = |id: StoreId| {
         (stores.iter()).any(|s| s.store == id && matches!(s.kind, StoreKind::Vault { .. }))
     };
-    // Never claimed: its Vault's Device would not take it on, as with no
-    // room, rather than waiting for a Device holding it to wake.
+    // No live lease: its Vault's Device does not try it, as with no room or
+    // gone for weeks, rather than trying while every holder sleeps.
     let stuck = (jobs.iter())
-        .filter(|j| j.claim.is_none() && health.waited_in(j.wanted_ms).is_zero())
+        .filter(|j| health.stuck_in(j).is_zero())
         .map(|j| match j.kind {
             JobKind::Copy { version, store } => (version, store),
         })
@@ -848,7 +848,7 @@ impl Mover {
                     .min();
                 // So may a Job into a Vault become stuck.
                 let sticking = (jobs.iter())
-                    .map(|j| self.shared.health.waited_in(j.wanted_ms))
+                    .map(|j| self.shared.health.stuck_in(j))
                     .filter(|left| !left.is_zero())
                     .min();
                 [again, passing, sticking].into_iter().flatten().min()
@@ -1101,11 +1101,12 @@ async fn keep(
 }
 
 /// Carries out the next Copy Job of this Vault, if there is one. Returns
-/// whether there was. Its room is found before the Job is claimed: a Job
-/// its Vault never claimed, open for a day, counts as stuck on every
-/// Device (`Snapshot::stuck`), which a Job waiting for a Device holding
-/// the Version to wake, claimed and tried here, never does. With no Job
-/// left, as once another Vault kept the Copy, the Vault is failing no more.
+/// whether one was done. Its room is found before the Job is claimed, so
+/// with no room its lease lapses, and once open a day it counts as stuck
+/// on every Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while
+/// every Device holding the Version sleeps is claimed again at each try
+/// and never is. With no Job left, as once another Vault kept the Copy,
+/// the Vault is failing no more.
 async fn keep_one(shared: &Shared) -> Result<bool, String> {
     let vault = shared.here.vault_store;
     let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;
@@ -1155,10 +1156,10 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
         *reserved += kept;
     }
     let done = async {
-        room_again(shared);
         let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
+        // Ended since it was read: woken again by the next round.
         let Some(lease) = claimed.map_err(|e| e.to_string())? else {
-            return Ok(());
+            return Ok(false);
         };
         let mut facts = Vec::new();
         if !held {
@@ -1169,12 +1170,15 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
             });
         }
         (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
-        Ok(())
+        // Only a Copy kept shows the Vault has room again: a download that
+        // failed after the room check, as on a full disk, leaves it failing.
+        room_again(shared);
+        Ok(true)
     }
     .await;
     let mut reserved = lock(&shared.reserved);
     *reserved = reserved.saturating_sub(kept);
-    done.map(|()| true)
+    done
 }
 
 /// This Vault has room again, or nothing to keep: no longer shown failing.

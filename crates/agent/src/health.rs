@@ -128,12 +128,12 @@ impl Health {
         Some(failing)
     }
 
-    /// How long until a Job wanted at `wanted_ms` has waited `ALERT_AFTER`
-    /// (a day): zero once it has. A last-resort Copy waiting that long no
-    /// longer holds up the next Vault (ADR 0022, P4).
-    pub fn waited_in(&self, wanted_ms: u64) -> Duration {
+    /// How long until `job` is stuck, open `ALERT_AFTER` (a day) with no
+    /// live lease (`Job::stuck_at`): zero once it is. A last-resort Copy
+    /// stuck so no longer holds up the next Vault (ADR 0022, P4).
+    pub fn stuck_in(&self, job: &fridrive_catalog::Job) -> Duration {
         let after = self.0.alert_after.as_millis() as u64;
-        Duration::from_millis((wanted_ms + after).saturating_sub(now_ms()))
+        Duration::from_millis(job.stuck_at(after).saturating_sub(now_ms()))
     }
 
     /// Since when this Device cannot use `store`, when that is over
