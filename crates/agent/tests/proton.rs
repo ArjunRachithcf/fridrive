@@ -1544,10 +1544,11 @@ async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_he
 #[tokio::test]
 async fn a_store_ranked_first_unplugged_for_good_hands_its_copy_to_the_next_after_a_day() {
     let dirs = dirs();
-    // Waiting over 3 seconds counts as waiting a day; B asks its disk
-    // often whether it could take a pack.
+    // Waiting over 3 seconds counts as waiting a day on C, which hands
+    // over; B, which only has to keep its Job waiting, asks its disk often
+    // whether it could take a pack.
     let alert = [("FRIDRIVE_ALERT_MS", "3000")];
-    let b_env = [alert[0], ("FRIDRIVE_REACH_MS", "100")];
+    let b_env = [("FRIDRIVE_REACH_MS", "100")];
     let (_, a, b) = two_devices(&dirs, &b_env).await;
     let c_home = dirs.home.with_file_name("c");
     let c = start_with(&c_home, &dirs.cli, &alert).await;

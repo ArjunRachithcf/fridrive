@@ -44,9 +44,10 @@
 //!
 //! A Store that fails, such as a disk that is not connected or Proton Drive
 //! with no network or signed out, is left out of the plan for a while, so
-//! its Versions get Jobs in the next Store at once, while its own Jobs
-//! wait, unclaimed, where every Device sees them; one that waits a day is
-//! stuck, and a Store of another Device ranked next takes the Copy
+//! its Versions get Jobs in the next Store at once; when only another
+//! Device's Store comes next, its Jobs wait where every Device sees them,
+//! and once one has waited a day with no Copy recorded in the Store for
+//! as long, the Store is stuck and the next one takes the Copy
 //! (`Snapshot::stuck`). It is left out for `RETRY` after it
 //! fails, then twice as long after each try that fails again, up to an
 //! hour (see `backoff`). It is shown failing in `fri status` (see
@@ -199,8 +200,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastHeard, Lease, LibraryRule, Origin,
-    Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
+    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastCopies, LastHeard, Lease, LibraryRule,
+    Origin, Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
     VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, plan};
@@ -438,15 +439,10 @@ fn snapshot(
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     let stores = catalog.read(Stores)?;
-    // No live lease: its Store's Device does not try it, as with a disk
-    // unplugged for good or full, or gone for weeks, rather than trying
-    // while every holder sleeps.
-    let stuck = (jobs.iter())
-        .filter(|j| health.stuck_in(j).is_zero())
-        .map(|j| match j.kind {
-            JobKind::Copy { version, store } => (version, store),
-        })
-        .collect();
+    // No Copy recorded in it for a day while a Job waits there: a disk
+    // unplugged for good or full, a Proton account with no room, or a
+    // Device gone for weeks, not one working through a backlog.
+    let (stuck, _) = health.stuck(&stores, jobs, &catalog.read(LastCopies)?);
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
         .filter(|&d| d != device && health.passed_over(d, heard.get(&d).copied()))
@@ -850,11 +846,9 @@ impl Mover {
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
                     .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
-                // So may a Job become stuck.
-                let sticking = (jobs.iter())
-                    .map(|j| self.shared.health.stuck_in(j))
-                    .filter(|left| !left.is_zero())
-                    .min();
+                // So may a Store become stuck.
+                let sticking = (self.shared.catalog.read(LastCopies).ok())
+                    .and_then(|last| self.shared.health.stuck(&snapshot.stores, &jobs, &last).1);
                 [again, passing, sticking].into_iter().flatten().min()
             }
             Err(e) => {
@@ -1062,7 +1056,7 @@ enum Next {
 /// A download that fails, as while every Device holding it sleeps, or for
 /// want of room on the Vault's disk, leaves the Job claimed and is tried
 /// again after `RETRY`. No room shows the Vault failing in `fri status`,
-/// an Alert after a day, when the Job counts as stuck and the next Vault
+/// an Alert after a day, when the Vault counts as stuck and the next Vault
 /// keeps a Copy too (see `Snapshot::stuck`). Runs until the Agent stops;
 /// `woken` says there may be Jobs.
 async fn keep(
@@ -1106,11 +1100,11 @@ async fn keep(
 
 /// Carries out the next Copy Job of this Vault, if there is one. Returns
 /// whether one was done. Its room is found before the Job is claimed, so
-/// with no room its lease lapses, and once open a day it counts as stuck
-/// on every Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while
-/// every Device holding the Version sleeps is claimed again at each try
-/// and never is. With no Job left, as once another Vault kept the Copy,
-/// the Vault is failing no more.
+/// with no room nothing is recorded, and once a Job has waited a day with
+/// no Copy kept in this Vault for as long, the Vault counts as stuck on
+/// every Device (`store_stuck_at`, `Snapshot::stuck`); one keeping a
+/// backlog records a Copy at each Version and never is. With no Job left,
+/// as once another Vault kept the Copy, the Vault is failing no more.
 async fn keep_one(shared: &Shared) -> Result<bool, String> {
     let vault = shared.here.vault_store;
     let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;

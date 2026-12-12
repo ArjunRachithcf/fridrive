@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LibraryId, LibraryRule,
-    Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LastCopies, LibraryId,
+    LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId, store_stuck_at,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -394,31 +394,58 @@ async fn a_job_needs_a_known_version_store_and_id() {
 }
 
 #[tokio::test]
-async fn a_job_is_stuck_once_open_long_enough_with_no_live_lease() {
+async fn a_store_is_stuck_once_a_job_waited_long_enough_with_no_copy_recorded_in_it() {
     const DAY: u64 = 86_400_000;
     let a = device(1);
     a.record(vec![Fact::DeviceApproved { device: id(1) }])
         .await
         .unwrap();
-    copy_job(&a).await;
-    let job = |a: &Device| a.catalog.read(Jobs).unwrap()[0];
+    let (version, proton, _) = copy_job(&a).await;
+    let stuck_at = |a: &Device, store| {
+        let jobs = a.catalog.read(Jobs).unwrap();
+        let last = a.catalog.read(LastCopies).unwrap().get(&store).copied();
+        store_stuck_at(&jobs, store, last, DAY)
+    };
 
+    // No Job open in another Store: never stuck.
+    assert_eq!(stuck_at(&a, StoreId::new()), None);
     // Never claimed: stuck a day after it was wanted.
-    assert_eq!(job(&a).stuck_at(DAY), 1_000 + DAY);
+    assert_eq!(stuck_at(&a, proton), Some(1_000 + DAY));
+    // Claimed and tried again, as on a full Store its Device keeps trying:
+    // claims are not progress.
+    a.at(DAY / 2);
+    a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    assert_eq!(stuck_at(&a, proton), Some(1_000 + DAY));
 
-    // Claimed and tried again, as while every Device holding its Version
-    // sleeps: each try renews the lease, so it is never stuck.
-    let mut at = 1_000;
-    while at < 2 * DAY {
-        a.at(at);
-        a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
-        assert!(job(&a).stuck_at(DAY) > at, "stuck at {at} while tried");
-        at += LEASE.as_millis() as u64 / 3;
-    }
-
-    // No longer tried, as with no room or the Device gone for weeks: stuck
-    // once its lease lapses, though it was claimed.
-    let until = job(&a).claim.unwrap().1;
-    assert!(until > 2 * DAY - LEASE.as_millis() as u64);
-    assert_eq!(job(&a).stuck_at(DAY), until);
+    // A Store working through a backlog: each Copy recorded in it puts its
+    // time off, however old the Jobs still waiting there.
+    let more = VersionId::new();
+    let file = a.catalog.read(Placements).unwrap()[0].file;
+    a.record(vec![
+        Fact::VersionAdded {
+            file,
+            version: more,
+            path: "/home/me/tax.pdf".into(),
+            content: vec![2],
+            size: 1,
+            modified_ms: 2,
+        },
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind: JobKind::Copy {
+                version: more,
+                store: proton,
+            },
+        },
+    ])
+    .await
+    .unwrap();
+    a.at(DAY - 10);
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert_eq!(stuck_at(&a, proton), Some(2 * DAY - 10));
 }

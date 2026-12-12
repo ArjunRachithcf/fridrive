@@ -8,11 +8,12 @@
 //! not refused for it) in ADR 0022's order: offsite Stores
 //! while offsite is short, then a Store of a new kind while kinds are
 //! short, then any Store while Copies are short, each in the order the
-//! Stores were added. A Store out of reach keeps its pick, so its Job
-//! waits in the Catalog, and the next Store reached is picked too; a Job
-//! that waits a day with no live lease is stuck, and on every Device the
-//! next Store gives that Copy, so a Store unplugged for good or full holds
-//! up no Copy for long (ADR 0022, P4). The Copy comes from
+//! Stores were added. A Store out of reach is passed for the next one this
+//! Device can use; when only another Device's Store comes next, it keeps
+//! its pick, so its Job waits in the Catalog. A Store with a Job open a
+//! day and no Copy recorded in it for as long is stuck, and on every
+//! Device the next Store gives that Copy, so a Store unplugged for good or
+//! full holds up no Copy for long (ADR 0022, P4). The Copy comes from
 //! this Device's Vault, the only place its packs can be made. A Version the
 //! Vault does not hold is fetched for any part it is short of that no
 //! Device whose Vault holds it has a Store of its own to lessen (ADR 0022):
@@ -42,8 +43,9 @@ pub struct Snapshot {
     /// Where every Version's Copies are (`Placements`).
     pub placements: Vec<Placement>,
     /// Stores the Device could not reach lately, such as a disk that is
-    /// not connected: the next Store is used too, and a move into one that
-    /// comes first stays, so its Job waits where every Device sees it.
+    /// not connected: the next Store is used instead. When no Store of
+    /// this Device's can, a move into one that comes first stays, so its
+    /// Job waits where every Device sees it (see `stuck`).
     pub unreachable: Vec<StoreId>,
     /// Stores that lately held a different pack under a name a Version
     /// needs; that Version goes to the next Store instead.
@@ -56,13 +58,15 @@ pub struct Snapshot {
     /// here (ADR 0022, P4). A Device whose Vault holds the Version is never
     /// passed over.
     pub passed_over: Vec<DeviceId>,
-    /// Copy Jobs, by Version and Store, open for over `ALERT_AFTER` (a
-    /// day) with no live lease (`Job::stuck_at`), as on a disk unplugged
-    /// for good or with no room, or a Device gone for weeks (a Job tried
-    /// while its holders sleep keeps its lease live): that Store, whichever
-    /// Device reaches it, does not hold up the next one, nor a last-resort
-    /// Copy (ADR 0022, P4), and keeps its own move.
-    pub stuck: Vec<(VersionId, StoreId)>,
+    /// Stores with a Copy Job open for over `ALERT_AFTER` (a day) and no
+    /// Copy recorded in them for as long (`store_stuck_at`), as a disk
+    /// unplugged for good or full, a Proton account with no room, or a
+    /// Device gone for weeks; one working through a backlog records Copies
+    /// and never is. Such a Store, whichever Device reaches it, does not
+    /// hold up the next one, nor a last-resort Copy (ADR 0022, P4), and
+    /// keeps its own move; unless every Device whose Vault holds the
+    /// Version is passed over, when no Store could fetch it either.
+    pub stuck: Vec<StoreId>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -110,7 +114,7 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             continue;
         }
         // Reached now or not: one out of reach keeps its place, as every
-        // other Device ranks it, so its Job waits there (`Snapshot::stuck`).
+        // other Device ranks it (`ranked`).
         let open: Vec<&StoreRecord> = targets
             .iter()
             .filter(|s| !placement.stores.contains(&s.store))
@@ -200,12 +204,15 @@ fn picks<'a>(
     picks
 }
 
-/// `picks` of `candidates`, and of those this Device can use for
-/// `placement` now, as many as the Rule is short of: not out of its reach,
-/// if its own, and not `stuck`. A pick it cannot use keeps its move, so
-/// its Job waits, or stays, where every Device sees it, and is ended once
-/// the next Store gives the Copy; a Job that waits a day with no live
-/// lease is `stuck`, and the next Store gives it on every Device.
+/// The `picks` of those of `candidates` this Device can count on for
+/// `placement` now: not out of its reach, if its own, and not `stuck`.
+/// When those leave the Copy to another Device's Store, which waits for
+/// the ones ranked ahead, or to none, the `picks` of every candidate
+/// keep their moves too, so a Job waits in a Store out of reach where
+/// every Device sees it; once it has waited a day with no Copy recorded
+/// there, the Store is `stuck`, and on every Device the next Store gives
+/// the Copy. When this Device's own Stores give it, a Store out of reach
+/// gets no move, so a disk unplugged for a moment adds no second Job.
 fn ranked<'a>(
     snapshot: &Snapshot,
     rule: &Rule,
@@ -214,16 +221,35 @@ fn ranked<'a>(
     parts: Parts,
 ) -> Vec<&'a StoreRecord> {
     let usable: Vec<&StoreRecord> = (candidates.iter().copied())
-        .filter(|s| !snapshot.stuck.contains(&(placement.version, s.store)))
+        .filter(|s| !stuck(snapshot, placement, s))
         .filter(|s| s.kind.device() != snapshot.device || !snapshot.unreachable.contains(&s.store))
         .collect();
-    let mut to = picks(snapshot, rule, placement, candidates, parts);
-    for s in picks(snapshot, rule, placement, &usable, parts) {
-        if !to.contains(&s) {
-            to.push(s);
+    let mut to = picks(snapshot, rule, placement, &usable, parts);
+    if to.is_empty() || to.iter().any(|s| s.kind.device() != snapshot.device) {
+        for s in picks(snapshot, rule, placement, candidates, parts) {
+            if !to.contains(&s) {
+                to.push(s);
+            }
         }
     }
     to
+}
+
+/// Whether `store` is stuck for `placement`'s Version (`Snapshot::stuck`):
+/// not while every Device whose Vault holds it is passed over, as then
+/// the Store may only be waiting for them, and no other could fetch it.
+fn stuck(snapshot: &Snapshot, placement: &Placement, store: &StoreRecord) -> bool {
+    if !snapshot.stuck.contains(&store.store) {
+        return false;
+    }
+    let mut holders = (snapshot.stores.iter())
+        .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .filter(|s| placement.stores.contains(&s.store))
+        .map(|s| s.kind.device())
+        .filter(|d| !snapshot.removed.contains(d))
+        .peekable();
+    holders.peek().is_none()
+        || holders.any(|d| d == snapshot.device || !snapshot.passed_over.contains(&d))
 }
 
 /// The fetch moves for `placement`'s Version, which this Vault does not
@@ -254,7 +280,7 @@ fn fetches(
     let theirs: Vec<&StoreRecord> = (snapshot.stores.iter().filter(current))
         .filter(|s| holders.contains(&s.kind.device()))
         .filter(|s| !placement.stores.contains(&s.store))
-        .filter(|s| !snapshot.stuck.contains(&(placement.version, s.store)))
+        .filter(|s| !stuck(snapshot, placement, s))
         .collect();
     let held_media: Vec<_> = (snapshot.stores.iter())
         .filter(|s| placement.stores.contains(&s.store))
@@ -307,9 +333,9 @@ fn last_resort<'a>(
         s.kind.device() != snapshot.device && snapshot.passed_over.contains(&s.kind.device())
     };
     let vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
-    let stuck = |s: &StoreRecord| snapshot.stuck.contains(&(placement.version, s.store));
+    let is_stuck = |s: &StoreRecord| stuck(snapshot, placement, s);
     let can_take = (snapshot.stores.iter().filter(current))
-        .filter(|s| !vault(s) && !away(s) && !stuck(s) && !placement.stores.contains(&s.store))
+        .filter(|s| !vault(s) && !away(s) && !is_stuck(s) && !placement.stores.contains(&s.store))
         .count();
     let mut beyond =
         (rule.short(placement, &snapshot.stores).copies as usize).saturating_sub(can_take);
@@ -321,7 +347,7 @@ fn last_resort<'a>(
             break;
         }
         picks.push(s);
-        if !snapshot.stuck.contains(&(placement.version, s.store)) {
+        if !is_stuck(s) {
             beyond -= 1;
         }
     }

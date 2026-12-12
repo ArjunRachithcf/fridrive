@@ -132,11 +132,13 @@ impl Agent {
             let (last_sync_ms, failing) = health.device(device);
             failing.map(|_| last_sync_ms)
         };
+        // The Jobs waiting in a Store stuck (`Snapshot::stuck`).
+        let (stuck_stores, _) = health.stuck(&stores, &jobs, &last_copies);
         let stuck: Vec<(VersionId, StoreId)> = (jobs.iter())
-            .filter(|j| health.stuck_in(j).is_zero())
             .map(|j| match j.kind {
                 JobKind::Copy { version, store } => (version, store),
             })
+            .filter(|(_, store)| stuck_stores.contains(store))
             .collect();
         let (files_short, short) = short_files(
             &library.catalog,

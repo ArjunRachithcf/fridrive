@@ -369,18 +369,29 @@ pub struct Job {
     pub claim: Option<(DeviceId, u64)>,
 }
 
-impl Job {
-    /// When, in milliseconds since the Unix epoch, this Job counts as
-    /// stuck: once it has been open `after_ms`, and no lease on it is live.
-    /// A Device trying it, as while every Device holding its Version
-    /// sleeps, renews its lease each time (`Catalog::claim`), so it never
-    /// is; one that stopped trying, as with no room or gone for weeks, lets
-    /// it lapse. A Copy stuck in one Store does not hold up the next
-    /// (ADR 0022, P4).
-    pub fn stuck_at(&self, after_ms: u64) -> u64 {
-        let lapses = self.claim.map_or(0, |(_, until)| until);
-        self.wanted_ms.saturating_add(after_ms).max(lapses)
-    }
+/// When, in milliseconds since the Unix epoch, the Store `store` counts as
+/// stuck: once one of its `jobs` has been open `after_ms`, and no Copy has
+/// been recorded in it for as long (`last_copy_ms`, from `LastCopies`).
+/// `None` while it has no Job open. Every Device reads the same from its
+/// Catalog. A Store working through a backlog, however slow, records
+/// Copies as it goes, so it never is; one unplugged for good, full or
+/// refusing records none, whether or not its Device still claims its Jobs
+/// to try them. A Store stuck does not hold up the next (ADR 0022, P4).
+pub fn store_stuck_at(
+    jobs: &[Job],
+    store: StoreId,
+    last_copy_ms: Option<u64>,
+    after_ms: u64,
+) -> Option<u64> {
+    let oldest = (jobs.iter())
+        .filter(|j| matches!(j.kind, JobKind::Copy { store: s, .. } if s == store))
+        .map(|j| j.wanted_ms)
+        .min()?;
+    Some(
+        oldest
+            .max(last_copy_ms.unwrap_or(0))
+            .saturating_add(after_ms),
+    )
 }
 
 /// A Job this Device holds, from `Catalog::claim`, until `until_ms`.

@@ -128,12 +128,40 @@ impl Health {
         Some(failing)
     }
 
-    /// How long until `job` is stuck, open `ALERT_AFTER` (a day) with no
-    /// live lease (`Job::stuck_at`): zero once it is. A Copy stuck so no
-    /// longer holds up the next Store or Vault (ADR 0022, P4).
-    pub fn stuck_in(&self, job: &fridrive_catalog::Job) -> Duration {
+    /// How long until `store` is stuck, with a Job of `jobs` open
+    /// `ALERT_AFTER` (a day) and no Copy recorded in it since
+    /// `last_copy_ms` for as long (`store_stuck_at`): zero once it is,
+    /// `None` while it has no Job open. A Store stuck no longer holds up
+    /// the next Store or Vault (ADR 0022, P4).
+    pub fn stuck_in(
+        &self,
+        jobs: &[fridrive_catalog::Job],
+        store: StoreId,
+        last_copy_ms: Option<u64>,
+    ) -> Option<Duration> {
         let after = self.0.alert_after.as_millis() as u64;
-        Duration::from_millis(job.stuck_at(after).saturating_sub(now_ms()))
+        let at = fridrive_catalog::store_stuck_at(jobs, store, last_copy_ms, after)?;
+        Some(Duration::from_millis(at.saturating_sub(now_ms())))
+    }
+
+    /// The Stores of `stores` stuck now (`stuck_in`), and how long until
+    /// the next of the others is, if one has a Job open.
+    pub fn stuck(
+        &self,
+        stores: &[fridrive_catalog::StoreRecord],
+        jobs: &[fridrive_catalog::Job],
+        last_copies: &std::collections::HashMap<StoreId, u64>,
+    ) -> (Vec<StoreId>, Option<Duration>) {
+        let mut stuck = Vec::new();
+        let mut next: Option<Duration> = None;
+        for s in stores {
+            match self.stuck_in(jobs, s.store, last_copies.get(&s.store).copied()) {
+                Some(left) if left.is_zero() => stuck.push(s.store),
+                Some(left) => next = Some(next.map_or(left, |n| n.min(left))),
+                None => {}
+            }
+        }
+        (stuck, next)
     }
 
     /// Since when this Device cannot use `store`, when that is over
