@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, LibraryId, LibraryRule,
-    MergeReport, Origin, Removed, Stopped, Summary,
+    Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, LastSent, LibraryId,
+    LibraryRule, MergeReport, Origin, Removed, Stopped, Summary,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -205,6 +205,47 @@ async fn a_change_taken_in_before_the_removal_arrived_counts_everywhere() {
         (rule_of(c), files_of(c), c.catalog.read(Devices).unwrap()),
         rebuilt(&c.catalog, 3).await
     );
+}
+
+/// B, removed, goes on writing, and C takes its changes in after the
+/// removal, so they do not count. D, new, catches up from C over many
+/// batches: none brings B's later changes before the removal, which would
+/// make them count, and each applies again at most D's own change, not
+/// the changes of the batches before.
+#[tokio::test]
+async fn a_device_catching_up_in_batches_counts_nothing_a_removed_device_wrote_after() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    for _ in 0..10 {
+        add_file(a).await;
+    }
+    remove(a, b).await;
+    b.clock.0.store(1_000_000, Ordering::SeqCst);
+    for _ in 0..10 {
+        add_file(b).await;
+    }
+    send(a, c).await;
+    send(b, c).await;
+    assert_eq!(files_of(c), 10);
+
+    let mut last = LastSent::default();
+    let mut batches = 0;
+    loop {
+        let theirs = d.catalog.frontier().unwrap();
+        let batch = c.catalog.next_batch(&theirs, 400, &mut last).unwrap();
+        if theirs.lacks(&batch) == 0 {
+            break;
+        }
+        let report = d.catalog.merge(batch).await.unwrap();
+        // At most D's own approval of A, newer than C's first changes.
+        assert_eq!(report.held_back, vec![]);
+        assert!(report.rewound <= 1, "{} applied again", report.rewound);
+        batches += 1;
+    }
+    assert!(batches > 5, "caught up in {batches} batches");
+    assert!((d.catalog.frontier().unwrap()).includes(&c.catalog.frontier().unwrap()));
+    assert_eq!(files_of(d), 10);
+    assert_eq!(d.catalog.read(Removed).unwrap(), vec![b.key.device()]);
 }
 
 #[tokio::test]

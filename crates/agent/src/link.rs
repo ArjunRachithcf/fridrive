@@ -103,8 +103,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, OpBatch, Origin, Removed, VersionId,
-    Versions,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, LastSent, OpBatch, Origin, Removed,
+    VersionId, Versions,
 };
 use fridrive_vault::Vault;
 use iroh::Watcher;
@@ -216,6 +216,9 @@ const MAX_ROUNDS: usize = 10_000;
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
 const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How long changes another Device took none of are left out of what is
+/// sent it, before they go again in case it takes them in by then.
+const LEAVE_OUT_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long reaching another Device may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How long a sync or download may go without a byte moving, written or
@@ -489,9 +492,11 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
-    /// What this Device, then each other one, held at the end of the last
-    /// sync round this one served it.
-    served: Mutex<HashMap<DeviceId, (Frontier, Frontier)>>,
+    /// What this Device sent each other one in the rounds that went
+    /// through, since when, asking (`true`) and answering apart: each is
+    /// one round after another, so the other's Frontier at the next round
+    /// says what it took of the last.
+    sent: Mutex<HashMap<(DeviceId, bool), (Instant, LastSent)>>,
     /// The Device this one joined through, while it takes the Catalog.
     joining: Mutex<Option<JoinMark>>,
     /// Told once joining is over, so every other Device is synced with.
@@ -515,7 +520,7 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
-            served: Mutex::default(),
+            sent: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
         }
@@ -970,7 +975,6 @@ impl Links {
             .clone();
         let _asking = asking.lock().await;
         let synced = async {
-            let mut still = None;
             for _ in 0..MAX_ROUNDS {
                 if !self.current(device) {
                     return Err("that Device was removed from the Library".to_owned());
@@ -979,21 +983,14 @@ impl Links {
                 if self.held_from(device) {
                     return Ok(None);
                 }
-                // Level after a round in which nothing was sent either way.
-                // A round that sent changes neither end took in is level
-                // only if the next one finds both holding the same as
-                // before, so those changes were held back: the changes may
-                // instead have arrived first by a sync the other asked of
-                // this one meanwhile, with more still to come.
-                let (here, moved, there, theirs) = self.sync_round(device).await?;
-                if here == 0 && there == 0 {
-                    let now = (self.catalog.frontier().map_err(|e| e.to_string())?, theirs);
-                    if !moved || still.as_ref() == Some(&now) {
-                        return Ok(Some(now.1));
-                    }
-                    still = Some(now);
-                } else {
-                    still = None;
+                // Level after a round in which neither end sent a change
+                // the other lacked. Changes one end took none of are left
+                // out of the next round, so changes held back, even a run
+                // of them filling a whole batch, keep it level all the same
+                // and keep no others from being sent (#108).
+                let (_, moved, _, theirs) = self.sync_round(device).await?;
+                if !moved {
+                    return Ok(Some(theirs));
                 }
             }
             Ok::<Option<Frontier>, String>(None)
@@ -1032,9 +1029,9 @@ impl Links {
         synced.map(|_| ())
     }
 
-    /// One round of `sync`: how many changes were new here, whether any
-    /// were sent either way, how many were new there, and what the other Device said
-    /// it holds at its start.
+    /// One round of `sync`: how many changes were new here, whether either
+    /// end sent one the other lacked, how many were new there, and what the
+    /// other Device said it holds at its start.
     async fn sync_round(&self, device: DeviceId) -> Result<(usize, bool, u64, Frontier), String> {
         // A slow Link, for tests: each round waits this long first.
         if let Some(ms) = for_tests("FRIDRIVE_TEST_ROUND_MS") {
@@ -1044,7 +1041,7 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let (here, moved, theirs) = self.exchange(&conn, &mut send, &mut recv).await?;
+            let (here, moved, theirs) = self.exchange(&conn, true, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -1093,10 +1090,12 @@ impl Links {
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
     /// taking in the ones it sends. Returns how many were new here,
-    /// whether any were sent either way, and what the other said it holds.
+    /// whether either end sent any the other lacked, and what the other
+    /// said it holds.
     async fn exchange(
         &self,
         conn: &Connection,
+        asking: bool,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<(usize, bool, Frontier), String> {
@@ -1116,19 +1115,36 @@ impl Links {
         // Checked here, just before choosing what to send: a Device removed,
         // even while this sync was under way, is sent nothing, though its
         // own changes are taken in.
+        let key = (device_of(conn), asking);
+        let mut noted = None;
         let lacking = match self.current(device_of(conn)) {
-            true => (self.catalog)
-                .ops_after_within(&theirs, self.batch_bytes)
-                .map_err(|e| failed(&e))?,
+            true => {
+                let sent = self.shared.sent.lock().expect("never poisoned");
+                let (since, mut last) = match sent.get(&key) {
+                    Some((since, last)) if since.elapsed() <= LEAVE_OUT_FOR => {
+                        (*since, last.clone())
+                    }
+                    _ => (Instant::now(), LastSent::default()),
+                };
+                drop(sent);
+                let batch = (self.catalog)
+                    .next_batch(&theirs, self.batch_bytes, &mut last)
+                    .map_err(|e| failed(&e))?;
+                noted = Some((since, last));
+                batch
+            }
             false => OpBatch::default(),
         };
-        let sent_any = !lacking.0.is_empty();
+        let sent_new = theirs.lacks(&lacking) > 0;
         let lacking = lacking.to_bytes();
         let (sent, heard) = tokio::join!(write_blob(send, &lacking), read_blob(recv, MAX_OPS));
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
-        let moved = sent_any || !heard.0.is_empty();
+        let moved = sent_new || ours.lacks(&heard) > 0;
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
+        if let Some(noted) = noted {
+            (self.shared.sent.lock().expect("never poisoned")).insert(key, noted);
+        }
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
             .then(|| format!("{:?} {}", report.held_back, report.forged));
@@ -1548,7 +1564,9 @@ impl Serving {
         }
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
-        let (added, moved, theirs) = self.links.exchange(conn, &mut send, &mut recv).await?;
+        let (added, moved, theirs) = (self.links)
+            .exchange(conn, false, &mut send, &mut recv)
+            .await?;
         if removed {
             tell_removed(conn);
             return Ok(());
@@ -1563,16 +1581,8 @@ impl Serving {
         // unreached while it catches up.
         self.links.went_through(device, theirs.clone());
         // Shown synced only once level, as on the asking side: after a
-        // round in which nothing was sent either way, or nothing new was
-        // taken in and both held the same as at the round served before,
-        // so what was sent is what either end keeps holding back. Changes
-        // held back that fill a whole batch keep later ones from being
-        // sent at all, so the asker can then be shown synced while lacking
-        // them, as on the asking side.
-        let now = (self.catalog.frontier().map_err(|e| e.to_string())?, theirs);
-        let before =
-            (self.shared.served.lock().expect("never poisoned")).insert(device, now.clone());
-        if added == 0 && (!moved || before == Some(now)) {
+        // round in which neither end sent a change the other lacked.
+        if !moved {
             self.links.health.synced(device, false);
         }
         // Until the asker has read the answer and closes.

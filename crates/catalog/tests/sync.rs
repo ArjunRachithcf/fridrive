@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    JobId, JobKind, Jobs, LibraryId, LibraryRule, MergeReport, OpBatch, Origin, Placements, Reason,
-    Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions,
+    JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, MergeReport, OpBatch, Origin,
+    Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId,
+    Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -1189,8 +1190,8 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
 /// D's Catalog is rolled back after B took in its first change, and the
 /// copy that carries on gives C more changes than one batch holds, all
 /// older than A's after them. B holds D's back for good, yet A's still
-/// reach it before a round finds B holding what it held at the one
-/// before, which is when a sync shows the two level (#108).
+/// reach it before a round sends B nothing it lacks and B takes in
+/// nothing, which is when a sync shows the two level (#108).
 #[tokio::test]
 async fn changes_held_back_filling_a_batch_keep_no_others_out() {
     let devices = library(4).await;
@@ -1233,21 +1234,30 @@ async fn changes_held_back_filling_a_batch_keep_no_others_out() {
             .includes(&a.catalog.frontier().unwrap())
     );
 
-    let mut before = b.catalog.frontier().unwrap();
+    let mut last = LastSent::default();
+    let mut level = false;
     for _ in 0..100 {
-        let batch = c.catalog.ops_after_within(&before, 1500).unwrap();
+        let theirs = b.catalog.frontier().unwrap();
+        let batch = c.catalog.next_batch(&theirs, 400, &mut last).unwrap();
+        let lacked = theirs.lacks(&batch);
         let report = b.catalog.merge(batch).await.unwrap();
         assert_eq!(report.held_back, held_back(d, Reason::Reused));
-        let now = b.catalog.frontier().unwrap();
-        if now == before {
+        if lacked == 0 && report.added == 0 {
+            level = true;
             break;
         }
-        before = now;
     }
+    assert!(level, "never level");
     assert!(
-        before.includes(&a.catalog.frontier().unwrap()),
+        (b.catalog.frontier().unwrap()).includes(&a.catalog.frontier().unwrap()),
         "B shown level without A's changes"
     );
+    // Left out only by what C noted: noted anew, D's changes go again.
+    let theirs = b.catalog.frontier().unwrap();
+    let batch = (c.catalog)
+        .next_batch(&theirs, 400, &mut LastSent::default())
+        .unwrap();
+    assert!(theirs.lacks(&batch) > 0);
 }
 
 #[tokio::test]
