@@ -239,6 +239,9 @@ const JOBS_AT_ONCE: usize = 32;
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
+/// How long one planning round reads this Vault's Copies another Device
+/// counted lost before recording what it found (`Shared::held_again`).
+const HELD_AGAIN_FOR: Duration = Duration::from_secs(1);
 /// How often each Proton Drive Store is checked for lost Copies.
 /// `FRIDRIVE_PROTON_CHECK_MS` overrides it.
 const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
@@ -586,9 +589,14 @@ impl Shared {
     /// again ends, in the same change, any Copy Job into this Vault for
     /// its Version, so it is never one kept as a last resort, and is not
     /// released.
-    fn held_again(&self) {
+    ///
+    /// Reading is cut off after `HELD_AGAIN_FOR` and what was found
+    /// recorded then, so a large Vault never holds up the round's planning
+    /// for long, and a restart or failure loses at most that much. Returns
+    /// when to go on, if Versions are left: at once, on the next round.
+    fn held_again(&self) -> Option<Duration> {
         if self.catalog.stopped().ok().flatten().is_some() {
-            return;
+            return None;
         }
         let vault_store = self.here.vault_store;
         let lost = self.catalog.read(LostByAnother {
@@ -604,21 +612,27 @@ impl Shared {
             }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read this Vault's Copies: {e}");
-                return;
+                return None;
             }
         };
         if lost.is_empty() {
-            return;
+            return None;
         }
         let jobs = match self.catalog.read(Jobs) {
             Ok(jobs) => jobs,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read the Jobs: {e}");
-                return;
+                return Some(self.retry);
             }
         };
         let mut facts = Vec::new();
+        let started = Instant::now();
+        let mut more = None;
         for version in lost {
+            if started.elapsed() >= HELD_AGAIN_FOR {
+                more = Some(Duration::ZERO);
+                break;
+            }
             if !self.holds_whole(version) {
                 lock(&self.not_whole).insert(version);
                 continue;
@@ -640,7 +654,7 @@ impl Shared {
             });
         }
         if facts.is_empty() {
-            return;
+            return more;
         }
         eprintln!(
             "fridrive-agent: another Device recorded Copies in this Vault lost, which it \
@@ -648,8 +662,12 @@ impl Shared {
         );
         let recorded = tokio::runtime::Handle::current()
             .block_on(self.catalog.record(Origin::Automatic, facts));
-        if let Err(e) = recorded {
-            eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+        match recorded {
+            Ok(_) => more,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+                Some(self.retry)
+            }
         }
     }
 
@@ -986,7 +1004,7 @@ impl Mover {
         if self.reached_at.is_none() {
             self.reach();
         }
-        self.shared.held_again();
+        let held_again = self.shared.held_again();
         let left_out = self.shared.left_out();
         // The Jobs are read before the snapshot: a Job a worker finished
         // between the two reads then shows as a Copy, never as a move that
@@ -1043,7 +1061,7 @@ impl Mover {
                 Some(self.catalog_backoff())
             }
         };
-        [again, self.shared.back_in_reach()]
+        [again, self.shared.back_in_reach(), held_again]
             .into_iter()
             .flatten()
             .min()
