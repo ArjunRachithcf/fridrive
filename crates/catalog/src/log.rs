@@ -1036,7 +1036,7 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&version.0);
             w.extend_from_slice(&store.0);
         }
-        Fact::CopyClaimed { version, store } => {
+        Fact::CopyGot { version, store } => {
             w.push(22);
             w.extend_from_slice(&version.0);
             w.extend_from_slice(&store.0);
@@ -1170,7 +1170,7 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             version: VersionId(r.array()?),
             store: StoreId(r.array()?),
         },
-        22 => Fact::CopyClaimed {
+        22 => Fact::CopyGot {
             version: VersionId(r.array()?),
             store: StoreId(r.array()?),
         },

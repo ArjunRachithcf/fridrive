@@ -367,7 +367,7 @@ pub enum Fact {
     /// it is; an unknown Version or Store is an error. A kind of op of its
     /// own, so a FriDrive from before it holds it back as unreadable and
     /// keeps counting the Copy as kept, which loses nothing.
-    CopyClaimed { version: VersionId, store: StoreId },
+    CopyGot { version: VersionId, store: StoreId },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
     JobWanted { job: JobId, kind: JobKind },
@@ -1284,6 +1284,12 @@ fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<
 /// A write `Catalog::write` makes.
 enum Write {
     Fact(Fact),
+    /// `Fact::CopyLost`, only while the Copy is still kept
+    /// (`Catalog::release`).
+    Release {
+        version: VersionId,
+        store: StoreId,
+    },
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -1668,6 +1674,21 @@ impl Catalog {
         Ok(Receipt { facts: n })
     }
 
+    /// Records each of `versions` gone from the Vault `store`, as
+    /// `Fact::CopyLost`, only while its Copy there is still kept as a last
+    /// resort (`KeptInVaults`), checked in the same write: a Copy the
+    /// person got since (`Fact::CopyGot`) stays, whatever the plan to
+    /// release it was made from (ADR 0022).
+    pub async fn release(&self, store: StoreId, versions: &[VersionId]) -> Result<()> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let writes = (versions.iter())
+            .map(|&version| Write::Release { version, store })
+            .collect();
+        self.write(writes)
+    }
+
     /// Records `writes` as `record` documents.
     fn write(&self, writes: Vec<Write>) -> Result<()> {
         let me = self.key.device();
@@ -1694,12 +1715,19 @@ impl Catalog {
         // Where the first removal recorded here is: whether it counts is
         // known only once it is in the log.
         let mut removal = None;
+        let body_of = |fact: Fact| -> Result<log::Body> {
+            let fact = canonical_fact(&fact)?;
+            apply::check(&tx, &fact, me)?;
+            apply::body(&tx, fact, me)
+        };
         for write in writes {
             let body = match write {
-                Write::Fact(fact) => {
-                    let fact = canonical_fact(&fact)?;
-                    apply::check(&tx, &fact, me)?;
-                    apply::body(&tx, fact, me)?
+                Write::Fact(fact) => body_of(fact)?,
+                Write::Release { version, store } => {
+                    if !(apply::kept(&tx, version, store)?) {
+                        continue;
+                    }
+                    body_of(Fact::CopyLost { version, store })?
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };

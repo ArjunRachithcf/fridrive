@@ -283,7 +283,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
         .map_err(Error)?,
         Fact::CopyAdded { version, store }
         | Fact::CopyLost { version, store }
-        | Fact::CopyClaimed { version, store } => {
+        | Fact::CopyGot { version, store } => {
             if !exists(db, "SELECT 1 FROM versions WHERE id = ?1", &version.0)? {
                 return Err(Error(format!("no Version {version}")));
             }
@@ -694,7 +694,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             )?
         }
         // The person's: kept as a last resort no more (`KeptInVaults`).
-        Fact::CopyClaimed { version, store } => db.execute(
+        Fact::CopyGot { version, store } => db.execute(
             "UPDATE copies SET kept = 0
              WHERE version = ?1 AND store = ?2 AND held = 1 AND kept = 1",
             params![version.0.as_slice(), store.0.as_slice()],
@@ -994,6 +994,17 @@ fn kind(db: &Connection, store: StoreId) -> Result<Option<String>> {
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// Whether `store` holds a Copy of `version` kept as a last resort
+/// (`KeptInVaults`).
+pub(crate) fn kept(db: &Connection, version: VersionId, store: StoreId) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM copies
+             WHERE version = ?1 AND store = ?2 AND held = 1 AND kept = 1)",
+        params![version.0.as_slice(), store.0.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether `store` was retired (`Fact::StoreRetired`).

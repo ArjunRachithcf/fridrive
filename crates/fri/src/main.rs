@@ -871,7 +871,7 @@ async fn get(file: &str, to: Option<&str>) -> Result<(), Box<dyn std::error::Err
 
 fn render_got(got: &Got) -> String {
     let to = got.to.display();
-    match (&got.from, &got.store) {
+    let mut out = match (&got.from, &got.store) {
         (Some(device), _) => format!(
             "Downloaded {} bytes from Device {device} to {to}; it stays on this Device",
             got.size
@@ -882,7 +882,15 @@ fn render_got(got: &Got) -> String {
             store.display()
         ),
         (None, None) => format!("Wrote {} bytes to {to}", got.size),
+    };
+    if got.was_kept {
+        out.push_str(
+            "\nThis Device's Vault kept it as a last resort; now it stays here. Devices \
+             running an older FriDrive hold back this Device's changes from now on, until \
+             they are updated.",
+        );
     }
+    out
 }
 
 async fn versions(file: &str) -> Result<(), Box<dyn std::error::Error>> {

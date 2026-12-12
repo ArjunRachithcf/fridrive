@@ -1407,42 +1407,128 @@ async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     assert!(!files[0].placeholder, "at home: {files:?}");
 }
 
+/// After `fri get` on B made B's kept Copy the person's: kept no more on
+/// either Device, and once A adds a Store that could take the Copy, B's
+/// Copy still counts, the Rule is met, and nothing releases it.
+async fn theirs_for_good(dirs: &Dirs, a_home: &Path, a: &RunningAgent, b: &RunningAgent) {
+    let [a_vault, b_vault] = holders(&dirs.home)[0][..] else {
+        panic!("two Copies")
+    };
+    assert!(catalog(&dirs.home).read(KeptInVaults).unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !catalog(a_home).read(KeptInVaults).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "A still counts it kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for home in [a_home, &dirs.home] {
+        held_by(home, &[a_vault, b_vault]).await;
+    }
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "released: {files:?}");
+}
+
 #[tokio::test]
 async fn a_kept_copy_the_person_gets_is_theirs_and_never_released() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;
-    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+    kept_in_b(&dirs, &a, &b).await;
     assert_eq!(catalog(&dirs.home).read(KeptInVaults).unwrap().len(), 1);
 
     // `fri get` on B, which already holds the Copy: nothing to download,
-    // but the Copy is the person's now, on both Devices.
+    // but the Copy is the person's now, and `fri get` says so.
     let out = dirs.home.with_file_name("out");
     std::fs::create_dir(&out).unwrap();
     let got = (b.client().await)
         .get(&dirs.watched.join("tax.pdf"), &out.join("tax.pdf"))
         .await
         .unwrap();
-    assert_eq!((got.from, got.store), (None, None));
+    assert_eq!((&got.from, &got.store, got.was_kept), (&None, &None, true));
     assert_eq!(
         std::fs::read(out.join("tax.pdf")).unwrap(),
         noise(100_000, 7)
     );
-    assert!(catalog(&dirs.home).read(KeptInVaults).unwrap().is_empty());
+    theirs_for_good(&dirs, &a_home, &a, &b).await;
+}
+
+#[tokio::test]
+async fn a_copy_its_job_keeps_while_the_person_gets_it_is_theirs_and_never_released() {
+    let dirs = dirs();
+    let wait = dirs.home.with_file_name("get-wait");
+    let wait_env = wait.to_str().unwrap();
+    let (a_home, a, b) = two_devices(&dirs, &[("FRIDRIVE_TEST_GET_WAIT_FILE", wait_env)]).await;
+    // One Copy is enough: B learns of A's File and holds none of it.
+    let one = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, one).await;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !catalog(&a_home).read(KeptInVaults).unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "A still counts it kept");
+    while copies(&dirs.home) != vec![1] {
+        assert!(Instant::now() < deadline, "B never learnt of the Version");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // A Store that could take the Copy is added: B's Copy counts, the Rule
-    // is met, and nothing releases it.
-    a.client().await.add_proton_store(FOLDER).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    for home in [&a_home, &dirs.home] {
-        held_by(home, &[a_vault, b_vault]).await;
+    // `fri get` on B finds a Placeholder and waits there, before it
+    // downloads.
+    std::fs::write(&wait, b"").unwrap();
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    let to = out.join("tax.pdf");
+    let mut b_client = b.client().await;
+    let (path, to_now) = (dirs.watched.join("tax.pdf"), to.clone());
+    let get = tokio::spawn(async move { b_client.get(&path, &to_now).await });
+    let waiting = out.join("tax.pdf.waiting");
+    while !waiting.exists() {
+        assert!(Instant::now() < deadline, "`fri get` never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let files = b.client().await.files().await.unwrap().files;
-    assert!(!files[0].placeholder, "released: {files:?}");
+
+    // Meanwhile the Rule asks for two Copies, and B's Job's worker keeps
+    // the second in B's Vault, as a last resort.
+    let two = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    a.client().await.set_rule(two).await.unwrap();
+    while catalog(&dirs.home).read(KeptInVaults).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "B's Vault never kept the Copy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // `fri get` goes on: the Copy is the person's.
+    std::fs::remove_file(&wait).unwrap();
+    let got = get.await.unwrap().unwrap();
+    assert!(got.was_kept, "{got:?}");
+    assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
+    theirs_for_good(&dirs, &a_home, &a, &b).await;
+}
+
+#[tokio::test]
+async fn a_got_copy_that_was_never_kept_says_nothing_of_older_devices() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let one = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, one).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies(&dirs.home) != vec![1] {
+        assert!(Instant::now() < deadline, "B never learnt of the Version");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    let got = (b.client().await)
+        .get(&dirs.watched.join("tax.pdf"), &out.join("tax.pdf"))
+        .await
+        .unwrap();
+    assert!(got.from.is_some() && !got.was_kept, "{got:?}");
 }
 
 #[tokio::test]

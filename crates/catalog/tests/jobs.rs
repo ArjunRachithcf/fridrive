@@ -618,23 +618,29 @@ async fn a_catalog_made_before_kept_copies_were_told_apart_finds_them_again() {
 /// recorded by the Job keeping it there.
 async fn kept_in_vault(d: &Device, version: VersionId) -> StoreId {
     let vault = StoreId::new();
+    d.record(vec![Fact::StoreAdded {
+        store: vault,
+        kind: StoreKind::Vault {
+            device: id(1),
+            vault: [1; 16],
+        },
+    }])
+    .await
+    .unwrap();
+    kept_by_job(d, version, vault).await;
+    vault
+}
+
+/// Keeps `version` in `vault` through a Copy Job, as the last resort does.
+async fn kept_by_job(d: &Device, version: VersionId, vault: StoreId) {
     let kind = JobKind::Copy {
         version,
         store: vault,
     };
-    d.record(vec![
-        Fact::StoreAdded {
-            store: vault,
-            kind: StoreKind::Vault {
-                device: id(1),
-                vault: [1; 16],
-            },
-        },
-        Fact::JobWanted {
-            job: JobId::new(),
-            kind,
-        },
-    ])
+    d.record(vec![Fact::JobWanted {
+        job: JobId::new(),
+        kind,
+    }])
     .await
     .unwrap();
     let lease = (d.catalog.claim(|j| j.kind == kind, LEASE).await)
@@ -649,64 +655,117 @@ async fn kept_in_vault(d: &Device, version: VersionId) -> StoreId {
         d.catalog.read(KeptInVaults).unwrap(),
         vec![(version, vault)]
     );
-    vault
 }
 
-#[tokio::test]
-async fn a_kept_copy_the_person_claims_is_kept_no_more_on_every_device_in_any_order() {
+/// What a Device reads of one Version: its kept Copies and its Stores.
+type Seen = (Vec<(VersionId, StoreId)>, Vec<StoreId>);
+
+/// A's Vault keeps a Version at 2_000 (B hears of it); at 3_000 `fri get`
+/// on A finds the Copy its Job's worker recorded while it downloaded, so
+/// its own `CopyAdded` changes nothing, and it records `CopyGot`. B, not
+/// hearing of that, records `b_facts` at `b_at`. Then they sync, A's ops
+/// reaching B first when `a_first`. Returns what each Device reads.
+async fn got_while_b_acts(
+    b_facts: fn(VersionId, StoreId) -> Vec<Fact>,
+    b_at: u64,
+    a_first: bool,
+) -> [Seen; 2] {
     let (a, b) = two().await;
     let (version, _, _) = copy_job(&a).await;
-    send(&a, &b).await;
     a.at(2_000);
     let vault = kept_in_vault(&a, version).await;
-    let claim = Fact::CopyClaimed {
+    send(&a, &b).await;
+    a.at(3_000);
+    let added = Fact::CopyAdded {
         version,
         store: vault,
     };
-    // `fri get` while the worker recorded the Copy: its own `CopyAdded`
-    // changes nothing, and its claim makes the Copy the person's.
-    a.at(3_000);
-    a.record(vec![
-        Fact::CopyAdded {
-            version,
-            store: vault,
-        },
-        claim.clone(),
-    ])
-    .await
-    .unwrap();
+    let got = Fact::CopyGot {
+        version,
+        store: vault,
+    };
+    a.record(vec![added, got]).await.unwrap();
     assert_eq!(a.catalog.read(KeptInVaults).unwrap(), vec![]);
-    // B changes something meanwhile, between the two by clock, so each
-    // Device applies the ops in another order as they arrive.
-    b.at(2_500);
-    b.record(vec![Fact::RuleSet {
-        min_copies: 2,
-        media: 1,
-        offsite: 0,
+    b.at(b_at);
+    b.record(b_facts(version, vault)).await.unwrap();
+    if a_first {
+        send(&a, &b).await;
+        send(&b, &a).await;
+    } else {
+        send(&b, &a).await;
+        send(&a, &b).await;
+    }
+    [&a, &b].map(|d| {
+        let stores = d.catalog.read(Placements).unwrap()[0].stores.clone();
+        (d.catalog.read(KeptInVaults).unwrap(), stores)
+    })
+}
+
+#[tokio::test]
+async fn a_kept_copy_the_person_gets_is_kept_no_more_on_every_device_in_any_order() {
+    let lost = |version, store| vec![Fact::CopyLost { version, store }];
+    let again = |version, store| {
+        vec![
+            Fact::CopyLost { version, store },
+            Fact::CopyAdded { version, store },
+        ]
+    };
+    for a_first in [true, false] {
+        // B records the Copy gone, before `CopyGot` by clock or after: it
+        // is gone on both Devices, kept nowhere.
+        for at in [2_500, 3_500] {
+            let [on_a, on_b] = got_while_b_acts(lost, at, a_first).await;
+            assert_eq!(on_a, on_b);
+            assert_eq!(on_a, (vec![], vec![]), "B at {at}");
+        }
+        // B records it gone and held again, holding no Job into the Vault:
+        // held, kept nowhere.
+        for at in [2_500, 3_500] {
+            let [on_a, on_b] = got_while_b_acts(again, at, a_first).await;
+            assert_eq!(on_a, on_b);
+            assert!(
+                on_a.0.is_empty() && on_a.1.len() == 1,
+                "B at {at}: {on_a:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_planned_before_the_person_got_the_copy_is_dropped() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, _, _) = copy_job(&a).await;
+    let vault = kept_in_vault(&a, version).await;
+    let held = |d: &Device| d.catalog.read(Placements).unwrap()[0].stores.clone();
+
+    // The Mover planned the release from a snapshot taken before `fri get`
+    // recorded `CopyGot`, and records it after: nothing changes.
+    a.record(vec![Fact::CopyGot {
+        version,
+        store: vault,
     }])
     .await
     .unwrap();
-    send(&a, &b).await;
-    send(&b, &a).await;
-    for d in [&a, &b] {
-        assert_eq!(d.catalog.read(KeptInVaults).unwrap(), vec![]);
-        assert_eq!(d.catalog.read(Placements).unwrap()[0].stores, vec![vault]);
-    }
+    a.catalog.release(vault, &[version]).await.unwrap();
+    assert_eq!(held(&a), vec![vault]);
 
-    // A claim where no Copy is kept, or none is held, changes nothing.
-    a.record(vec![claim.clone()]).await.unwrap();
+    // A Copy still kept is released.
     a.record(vec![Fact::CopyLost {
         version,
         store: vault,
     }])
     .await
     .unwrap();
-    a.record(vec![claim]).await.unwrap();
-    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![]);
+    kept_by_job(&a, version, vault).await;
+    a.catalog.release(vault, &[version]).await.unwrap();
+    assert_eq!(held(&a), vec![]);
 }
 
 #[tokio::test]
-async fn a_claim_is_an_op_kind_of_its_own() {
+async fn a_copy_got_is_an_op_kind_of_its_own() {
     let a = device(1);
     a.record(vec![Fact::DeviceApproved { device: id(1) }])
         .await
@@ -714,7 +773,7 @@ async fn a_claim_is_an_op_kind_of_its_own() {
     let (version, _, _) = copy_job(&a).await;
     let vault = kept_in_vault(&a, version).await;
     let before = a.catalog.frontier().unwrap();
-    a.record(vec![Fact::CopyClaimed {
+    a.record(vec![Fact::CopyGot {
         version,
         store: vault,
     }])
