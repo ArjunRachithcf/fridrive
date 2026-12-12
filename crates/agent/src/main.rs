@@ -876,6 +876,7 @@ impl Agent {
                         device: library.device.to_string(),
                         replaced: None,
                         taken_over,
+                        confirmed: true,
                         gives_up: Vec::new(),
                     }));
                 }
@@ -911,6 +912,7 @@ impl Agent {
                     device: approved.device.to_string(),
                     replaced: approved.replaced.map(|d| d.to_string()),
                     taken_over: Vec::new(),
+                    confirmed: false,
                     gives_up,
                 }))
             }

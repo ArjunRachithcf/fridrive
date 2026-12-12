@@ -2274,3 +2274,62 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(holders(&a_home), held);
 }
+
+#[tokio::test]
+async fn a_lost_devices_vault_counts_until_the_code_is_typed_even_once_every_store_was_approved() {
+    let dirs = dirs();
+    // C keeps a File in its Vault; A passes it into A's Proton Store.
+    let (a_home, a, c) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 5)).unwrap();
+    c.client().await.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [2] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let c_id = this_device(&mut c.client().await).await;
+    // C is lost; A still runs.
+    drop(c);
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r_home = dirs.home.with_file_name("recovered");
+    let r = start(&r_home, &dirs.cli).await;
+    let mut r_client = r.client().await;
+    let takeover = (r_client.recover_from(&phrase, &[], &[FOLDER.to_owned()]))
+        .await
+        .unwrap()
+        .takeover
+        .expect("a takeover waiting");
+    // Until the code is typed, C's Vault Copy still counts, and says so.
+    assert_eq!(holders(&r_home)[0].len(), 2);
+    assert_eq!(takeover.devices.len(), 2, "{:?}", takeover.devices);
+
+    // A approves R and gives up its Store: no Store waits any more, but
+    // C was never confirmed lost, so the code still waits for that.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    r_client.join(&ticket).await.unwrap();
+    a_client.approve(&takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    let status = r_client.status().await.unwrap();
+    let waiting = status.takeover.expect("C's Vault still waits for the code");
+    assert!(waiting.stores.is_empty(), "{:?}", waiting.stores);
+    assert_eq!(waiting.devices, [c_id[..8].to_owned()]);
+    assert_eq!(holders(&r_home)[0].len(), 2);
+
+    // Typed back, C's Vault Copy is counted lost; A's Store's stays.
+    let typed = r_client.approve(&waiting.code, None).await.unwrap();
+    assert!(typed.confirmed);
+    assert!(typed.taken_over.is_empty());
+    assert_eq!(r_client.status().await.unwrap().takeover, None);
+    assert_eq!(holders(&r_home)[0].len(), 1);
+}

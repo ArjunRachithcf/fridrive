@@ -436,8 +436,9 @@ enum Asks {
     },
 }
 
-/// The most Stores a recovered Device names when it asks to be approved.
-const MAX_WAITING_STORES: usize = 64;
+/// The most Stores a recovered Device names when it asks to be approved:
+/// their count is one byte. One with more waiting does not ask.
+const MAX_WAITING_STORES: usize = 255;
 
 /// Shows that the Device asking over `conn` with `code`, naming `stores`,
 /// holds the Library key `library_key`: bound to the connection, so it
@@ -1385,10 +1386,15 @@ impl Links {
                     .into(),
             );
         }
+        if stores.len() > MAX_WAITING_STORES {
+            return Err(format!(
+                "more than {MAX_WAITING_STORES} Stores wait for the code, too many to name \
+                 in one request; confirm the takeover by typing the code here"
+            ));
+        }
         let conn = connect(&self.endpoint, to.clone(), JOIN_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("asking to be approved failed: {e}");
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-        let stores = &stores[..stores.len().min(MAX_WAITING_STORES)];
         let proof = recovered_proof(&conn, library_key, code, stores)?;
         let mut hello = [
             b"rcvr".as_slice(),

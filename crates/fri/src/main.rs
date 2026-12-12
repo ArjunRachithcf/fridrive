@@ -334,10 +334,14 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
 async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let approved = agent.approve(code, replacing).await?;
-    if !approved.taken_over.is_empty() {
+    if approved.confirmed {
         for store in &approved.taken_over {
             println!("This Device keeps Copies in {store}.");
         }
+        println!(
+            "Recovery is confirmed: the Copies in the Vaults of the Devices that did not \
+             approve this one are counted lost."
+        );
         return Ok(());
     }
     println!("Device {} joined the Library.", approved.device);
@@ -561,18 +565,25 @@ fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
 
 /// What a recovered Device's takeover waits for, and how to confirm it.
 fn render_takeover(t: &fridrive_protocol::Takeover) -> String {
-    let mut out = String::from(
-        "This Device reads these Stores but does not keep Copies in them yet, as the \
-         Device that reaches each may still be running:\n",
-    );
-    for store in &t.stores {
-        out.push_str(&format!("  {store}\n"));
+    let mut out = String::from("Recovery waits for its code, as other Devices may still run.\n");
+    if !t.stores.is_empty() {
+        out.push_str("  This Device reads these Stores but does not keep Copies in them yet:\n");
+        for store in &t.stores {
+            out.push_str(&format!("    {store}\n"));
+        }
+    }
+    if !t.devices.is_empty() {
+        out.push_str(&format!(
+            "  The Rule still counts the Copies in the Vaults of Device {}, which may be \
+             gone, so Files may have fewer Copies than shown.\n",
+            t.devices.join(", ")
+        ));
     }
     out.push_str(&format!(
-        "To let this Device keep Copies there, confirm with the code {code}:\n\
-         - if another Device of this Library still runs, run `fri invite` there, then \
-         `fri join <ticket>` here, and approve it there with `fri approve {code}`;\n\
-         - if none does, run `fri approve {code}` here.\n",
+        "Confirm with the code {code}:\n\
+         - for each other Device of this Library still running, run `fri invite` there, \
+         then `fri join <ticket>` here, and approve it there with `fri approve {code}`;\n\
+         - once no other Device runs, run `fri approve {code}` here.\n",
         code = t.code
     ));
     out

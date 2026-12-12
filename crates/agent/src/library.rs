@@ -524,8 +524,9 @@ impl Library {
     ///   other Devices, but those that approved this one, are counted lost.
     /// - Approved by a Device still running, only the Stores that Device
     ///   reaches are taken over, and no Vault is counted lost: it says
-    ///   nothing of the others. The rest wait for the code still, until
-    ///   none is left.
+    ///   nothing of the others. The takeover still waits for the code, for
+    ///   the other Stores and for the other Devices' Vaults, which count
+    ///   until it is typed back, even once no Store is left.
     ///
     /// What one confirmation takes over is recorded in one change.
     pub async fn take_over(&self, confirm: Confirm<'_>) -> Result<Option<Vec<String>>, String> {
@@ -580,7 +581,9 @@ impl Library {
                 facts.extend(lost_vaults(&self.catalog, self.device, &spared)?);
             }
             Confirm::ApprovedBy(by) => {
-                pending.approved.push(by.to_string());
+                if !pending.approved.contains(&by.to_string()) {
+                    pending.approved.push(by.to_string());
+                }
                 let left: Vec<(String, String)> = (pending.stores.iter())
                     .filter(|(store, _)| {
                         let store = store.parse().ok();
@@ -594,8 +597,12 @@ impl Library {
         if !facts.is_empty() {
             (self.catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
         }
+        // Kept after an approval, even with no Store left, until typed
+        // back: only then are the other Vaults counted lost. Done once no
+        // Store waits and every other Device approved.
+        let unconfirmed = unconfirmed(&self.catalog, self.device, &pending)?;
         match confirm {
-            Confirm::ApprovedBy(_) if !pending.stores.is_empty() => {
+            Confirm::ApprovedBy(_) if !pending.stores.is_empty() || !unconfirmed.is_empty() => {
                 takeover::write(&self.home, &pending)?
             }
             _ => takeover::clear(&self.home)?,
@@ -940,10 +947,37 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
             }
         })
         .collect();
+    let devices = (unconfirmed(catalog, this, pending)?.into_iter())
+        .map(|device| device.to_string()[..8].to_owned())
+        .collect();
     Ok(Takeover {
         code: pending.shown(),
         stores,
+        devices,
     })
+}
+
+/// The other Devices with a Vault that neither approved this one with the
+/// code of `pending` nor were confirmed lost: their Vaults' Copies still
+/// count toward the Rule until the code is typed back.
+fn unconfirmed(
+    catalog: &Catalog,
+    this: DeviceId,
+    pending: &Pending,
+) -> Result<Vec<DeviceId>, String> {
+    let approved = pending.approved();
+    let known = catalog.read(Stores).map_err(|e| e.to_string())?;
+    let mut devices = Vec::new();
+    for s in known {
+        if let StoreKind::Vault { device, .. } = s.kind
+            && device != this
+            && !approved.contains(&device)
+            && !devices.contains(&device)
+        {
+            devices.push(device);
+        }
+    }
+    Ok(devices)
 }
 
 /// The Store that is `device`'s Vault, whose id is `vault`.

@@ -247,6 +247,11 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
     let status = text(fri(&b, &["status"]).stdout);
     assert!(status.contains("Devices:  2"), "{status}");
     assert!(status.contains(&format!("fri approve {code}")), "{status}");
+    // Until then the lost Device's Vault still counts, and that is said.
+    assert!(
+        status.contains("The Rule still counts the Copies in the Vaults of Device "),
+        "{status}"
+    );
 
     // No other Device runs: typed back here, the code takes it over.
     let out = fri(&b, &["approve", &code]);

@@ -223,6 +223,11 @@ pub struct Approved {
     /// reaches from now on, each said in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken_over: Vec<String>,
+    /// Set when the code was this Device's own `Takeover`'s, typed back:
+    /// the takeover is over, and the other Devices' Vaults, but those that
+    /// approved this one, are counted lost.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirmed: bool,
     /// When the Device approved is a recovered one: the Stores this Device
     /// reaches that it takes over, each in words. This Device stops
     /// reaching them once it syncs with it (ADR 0023).
@@ -411,8 +416,14 @@ pub struct Recovered {
 pub struct Takeover {
     /// Six digits, shown as `123-456`.
     pub code: String,
-    /// Each Store, with the Device that reaches it now, in words.
+    /// Each Store still waiting, with the Device that reaches it now, in
+    /// words; none once every one was taken over by approvals.
     pub stores: Vec<String>,
+    /// The other Devices, by the start of their key, that have not
+    /// approved this one: until the code is typed back, the Copies in
+    /// their Vaults still count toward the Rule, though they may be gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
