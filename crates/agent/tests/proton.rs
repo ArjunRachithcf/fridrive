@@ -1378,6 +1378,8 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
     met_on(&[&a, &b]).await;
     let files = b.client().await.files().await.unwrap().files;
     assert!(files[0].placeholder, "released: {files:?}");
+    // B's Vault forgets it: its disk gets the space back (ADR 0025).
+    emptied(&dirs.home.join("vault/packs")).await;
 
     // Nothing wants it back: no Job, and no Copy kept again.
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1405,6 +1407,15 @@ async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
     let files = b.client().await.files().await.unwrap().files;
     assert!(!files[0].placeholder, "at home: {files:?}");
+    // Still held, so its chunks stay, and it reads back whole.
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    let got = dirs.home.with_file_name("got.pdf");
+    b.client()
+        .await
+        .get(&dirs.watched.join("tax.pdf"), &got)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), noise(100_000, 7));
 }
 
 #[tokio::test]

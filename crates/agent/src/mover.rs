@@ -146,12 +146,14 @@
 //! it must read back from the Vault. Otherwise the Store's pack, damaged
 //! or not, may be the only one left of some chunks, and it is kept.
 //!
-//! A transit pack (ADR 0021) is checked like any pack this Vault put, by
-//! the length and hash its index keeps, but this Device holds no whole copy
-//! of it to put back: one found damaged is never deleted. Its Copies are
-//! recorded lost, so the Planner has their Versions fetched again into new
-//! transit packs, and its name is kept in `damaged-packs.json` beside the
-//! Library, so it is never again taken as holding anything.
+//! A transit pack (ADR 0021), or one the Vault forgot (ADR 0025), is
+//! checked like any pack this Vault put, by the length and hash its index
+//! keeps, but this Device holds no whole copy of it to put back: one found
+//! damaged is never deleted. Its Copies are recorded lost, so the Planner
+//! has their Versions fetched again into new transit packs, or put again
+//! from the packs this Vault holds them in now, and its name is kept in
+//! `damaged-packs.json` beside the Library, so it is never again taken as
+//! holding anything.
 //!
 //! # The pack being filled
 //!
@@ -198,10 +200,20 @@
 //! as a Remove download (ADR 0017): the planning side records it gone from
 //! this Vault, and the File is a Placeholder here again. Only a Copy its
 //! Job recorded is released, never one `fri get` brought, nor one of a
-//! File at home here, which a folder this Device watches held. The Vault
-//! keeps the Version's chunks until it can forget a Version, ADR 0017's
-//! own work (#155), so a worker still putting its packs, or a Device still
-//! downloading it, is not cut short.
+//! File at home here, which a folder this Device watches held.
+//!
+//! # Giving the Vault's space back
+//!
+//! Once a Version this Vault held a Copy of is let go, as by a release, a
+//! Remove download, or its Job ending, the planning side has the Vault
+//! forget every Version but those it still holds a Copy of and those a
+//! Job of this Device's Stores may be putting (`forget`, ADR 0025), and so
+//! it does once when the Agent starts. The Vault itself keeps what a write
+//! not recorded yet stored, and what is being read, as by another Device
+//! downloading over the Link; when a read held something back, it forgets
+//! again after `RETRY`. A pack it forgot stays where Stores hold it, and
+//! still counts there through the map; one such found damaged is kept, as
+//! a transit pack is, and its Versions are put again from this Vault.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -354,6 +366,8 @@ pub fn start(
             waiting: None,
             failed: Vec::new(),
             catalog_waited: None,
+            held_before: None,
+            forget_at: None,
         }
     };
     let mut mover = fresh();
@@ -855,6 +869,12 @@ struct Mover {
     /// How long the last round waited after the Catalog failed, while it
     /// keeps failing.
     catalog_waited: Option<Duration>,
+    /// The Versions the Vault was to keep at the last round (see
+    /// `forget`); `None` before the first.
+    held_before: Option<HashSet<VersionId>>,
+    /// When the Vault forgets again, as a read held some chunks back or it
+    /// failed.
+    forget_at: Option<Instant>,
 }
 
 impl Mover {
@@ -913,7 +933,11 @@ impl Mover {
                     .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
                 // So may a Job become stuck (`sticking`).
-                [again, passing, sticking].into_iter().flatten().min()
+                let forget = self.forget(&snapshot, &jobs);
+                [again, passing, sticking, forget]
+                    .into_iter()
+                    .flatten()
+                    .min()
             }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
@@ -1043,6 +1067,86 @@ impl Mover {
         }
         self.failed = failed;
         again
+    }
+
+    /// Has the Vault give back the space of what this Device no longer
+    /// holds (ADR 0025) when a Version it kept last time is let go, as by
+    /// a release, a Remove download, or its Job ending, and when the Agent
+    /// starts. It keeps every Version recorded in this Vault and every one
+    /// a Job of this Device's Stores may be putting; the Vault itself keeps
+    /// what a write not recorded yet stored, and what is being read, as by
+    /// another Device downloading it. Nothing is forgotten on a Device
+    /// removed from the Library. Returns when to look again, if before the
+    /// next change.
+    fn forget(&mut self, snapshot: &Snapshot, jobs: &[Job]) -> Option<Duration> {
+        let shared = self.shared.clone();
+        if snapshot.removed.contains(&shared.device) {
+            return None;
+        }
+        let (held, busy) = held_here(&shared, &snapshot.placements, &snapshot.stores, jobs);
+        let now: HashSet<VersionId> = held.union(&busy).copied().collect();
+        let due = self.forget_at.is_some_and(|at| at <= Instant::now());
+        let let_go = (self.held_before.replace(now)).is_none_or(|before| {
+            before
+                .iter()
+                .any(|v| !held.contains(v) && !busy.contains(v))
+        });
+        if !due && !let_go {
+            return (self.forget_at).map(|at| at.saturating_duration_since(Instant::now()));
+        }
+        // The Catalog is read again with the Vault held: the Vault keeps a
+        // Version written until its Copy is recorded, which is then in
+        // what is read here.
+        let mut vault = lock(&shared.vault);
+        let forgot = (|| {
+            let catalog = &shared.catalog;
+            let fail = |e: fridrive_catalog::Error| e.to_string();
+            if catalog
+                .read(Removed)
+                .map_err(fail)?
+                .contains(&shared.device)
+            {
+                return Ok(fridrive_vault::Forgot::default());
+            }
+            let placements = catalog.read(Placements).map_err(fail)?;
+            let stores = catalog.read(Stores).map_err(fail)?;
+            let jobs = catalog.read(Jobs).map_err(fail)?;
+            let (held, busy) = held_here(&shared, &placements, &stores, &jobs);
+            let file_of: HashMap<VersionId, FileId> =
+                placements.iter().map(|p| (p.version, p.file)).collect();
+            let mut by_file: HashMap<FileId, Vec<fridrive_catalog::Version>> = HashMap::new();
+            let mut contents = |ids: &HashSet<VersionId>| -> Result<Vec<_>, String> {
+                let mut found = Vec::new();
+                for &id in ids {
+                    let file = *file_of.get(&id).ok_or("the Catalog has no such Version")?;
+                    if let std::collections::hash_map::Entry::Vacant(new) = by_file.entry(file) {
+                        new.insert(catalog.read(Versions(file)).map_err(fail)?);
+                    }
+                    found.push(vault_version(&by_file[&file], id)?);
+                }
+                Ok(found)
+            };
+            let (keep, busy_versions) = (contents(&held)?, contents(&busy)?);
+            (vault.forget(&keep, &busy_versions)).map_err(|e| e.to_string())
+        })();
+        drop(vault);
+        match forgot {
+            Ok(forgot) => {
+                self.forget_at = forgot.waiting.then(|| Instant::now() + shared.retry);
+                if forgot.freed > 0 {
+                    eprintln!(
+                        "fridrive-agent: the Vault gave back {} bytes of Versions this Device \
+                         no longer holds",
+                        forgot.freed
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot give back the Vault's space: {e}");
+                self.forget_at = Some(Instant::now() + shared.retry);
+            }
+        }
+        (self.forget_at).map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// Closes the Vault's pack being filled when `m`'s Version needs it and
@@ -1375,8 +1479,10 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
             return Ok(false);
         };
         let mut facts = Vec::new();
+        // Its chunks stay in the Vault until its Copy is recorded.
+        let mut _written = None;
         if !held {
-            keep_in_vault(&shared.here, version).await?;
+            _written = Some(keep_in_vault(&shared.here, version).await?);
             facts.push(Fact::CopyAdded {
                 version,
                 store: vault,
@@ -2321,22 +2427,30 @@ impl Worker {
         };
         for name in &damaged {
             let n = needed[name].0;
-            let transit = match lock(&shared.vault).is_transit(n) {
-                Ok(transit) => transit,
+            // A transit pack, or one the Vault forgot (ADR 0025): this
+            // Device keeps no copy of it to put back.
+            let vault = lock(&shared.vault);
+            let not_here = vault
+                .is_transit(n)
+                .and_then(|transit| Ok(transit || vault.forgotten(n)?));
+            drop(vault);
+            let not_here = match not_here {
+                Ok(not_here) => not_here,
                 Err(e) => {
                     eprintln!("fridrive-agent: cannot check pack {name}: {e}");
                     continue;
                 }
             };
-            if transit {
+            if not_here {
                 // This Device holds no whole copy of it to put back, so
-                // the Store's is kept; the Versions it held are fetched
-                // again into new transit packs.
+                // the Store's is kept; the Versions it held are put again
+                // from this Vault, or fetched again into new transit packs.
                 eprintln!(
-                    "fridrive-agent: Store {} holds transit pack {name} damaged; \
-                     keeping it and fetching its Versions again",
+                    "fridrive-agent: Store {} holds pack {name} damaged, which this Device \
+                     no longer holds; keeping it and copying its Versions again",
                     record.store
                 );
+
                 shared.transit_damaged(record.store, name);
                 // Taken as gone: the names check below records lost each
                 // Copy no other pack there holds whole.
@@ -2563,6 +2677,34 @@ impl Worker {
         }
         self.names_of.get(&copy.version).map(Vec::as_slice)
     }
+}
+
+/// The Versions this Device's Vault holds a Copy of, as `placements`
+/// record, and those with a Job open in a Store of this Device's, whose
+/// packs a worker may be putting: what the Vault keeps when it forgets.
+fn held_here(
+    shared: &Shared,
+    placements: &[Placement],
+    stores: &[StoreRecord],
+    jobs: &[Job],
+) -> (HashSet<VersionId>, HashSet<VersionId>) {
+    let vault = shared.here.vault_store;
+    let mine: HashSet<StoreId> = (stores.iter())
+        .filter(|s| Reached::of(&shared.library, s, shared.device).is_some())
+        .map(|s| s.store)
+        .chain([vault])
+        .collect();
+    let held = (placements.iter())
+        .filter(|p| p.stores.contains(&vault))
+        .map(|p| p.version)
+        .collect();
+    let busy = (jobs.iter())
+        .filter_map(|j| {
+            let JobKind::Copy { version, store } = j.kind;
+            mine.contains(&store).then_some(version)
+        })
+        .collect();
+    (held, busy)
 }
 
 /// How long until something done every `every`, last done `at`, is due
