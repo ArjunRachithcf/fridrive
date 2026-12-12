@@ -464,8 +464,10 @@ impl Agent {
                 // A marker this Library wrote for a Store it never recorded
                 // (the Agent stopped in between) is taken up again.
                 let unrecorded = marked.filter(|m| !stores.iter().any(|s| s.store == *m));
-                if unrecorded.is_some_and(|m| minted_elsewhere(m, library.device)) {
-                    return Err(invalid(added_unheard(&folder.display().to_string())));
+                if let Some(m) = unrecorded {
+                    let devices = library.catalog.read(Devices).map_err(internal)?;
+                    let place = folder.display().to_string();
+                    minted_by_another(m, library.device, &devices, &place)?;
                 }
                 let store = unrecorded.unwrap_or_else(|| mint_store(library.device));
                 let marker = format!("{} {store}", library.id);
@@ -488,11 +490,12 @@ impl Agent {
     async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
         let AddProtonStore { folder } = parse(params)?;
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
-        let (id, device, stores) = {
+        let (id, device, stores, devices) = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
             let stores = library.catalog.read(Stores).map_err(internal)?;
-            (library.id.clone(), library.device, stores)
+            let devices = library.catalog.read(Devices).map_err(internal)?;
+            (library.id.clone(), library.device, stores, devices)
         };
         let kind = StoreKind::Proton {
             device,
@@ -517,12 +520,18 @@ impl Agent {
                 });
             if let Some(device) = reached_elsewhere(&recorded, marked, device) {
                 let place = format!("{folder} in Proton Drive");
-                return Ok(Err(already_a_store(&place, device)));
+                return Ok(Err(rpc_error(
+                    RpcError::INVALID_PARAMS,
+                    already_a_store(&place, device),
+                )));
             }
             let unrecorded =
                 marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
-            if unrecorded.is_some_and(|m| minted_elsewhere(m, device)) {
-                return Ok(Err(added_unheard(&format!("{folder} in Proton Drive"))));
+            if let Some(m) = unrecorded
+                && let Err(e) =
+                    minted_by_another(m, device, &devices, &format!("{folder} in Proton Drive"))
+            {
+                return Ok(Err(e));
             }
             let store = unrecorded.unwrap_or_else(|| mint_store(device));
             fridrive_store::ProtonDrive::create(
@@ -534,8 +543,7 @@ impl Agent {
         })
         .await
         .map_err(internal)?
-        .map_err(failed)?
-        .map_err(invalid)?;
+        .map_err(failed)??;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
@@ -1112,17 +1120,34 @@ fn mint_store(device: DeviceId) -> StoreId {
     StoreId(id)
 }
 
-/// Whether the Store id `store` was minted by a Device other than `device`.
-fn minted_elsewhere(store: StoreId, device: DeviceId) -> bool {
+/// Refuses, as not yet, to take up the unrecorded marker of the Store
+/// `store` at `place` for this Device `device` when another current Device
+/// of `devices` minted it: that Device recorded the Store, or will when it
+/// adds the place again, and its record has not reached this one. A marker
+/// minted by this Device, by a Device removed or replaced (ADR 0010), by no
+/// Device known here, or before Store ids said their Device, is taken up,
+/// so no place is lost for good to a Device that is gone.
+fn minted_by_another(
+    store: StoreId,
+    device: DeviceId,
+    devices: &[DeviceId],
+    place: &str,
+) -> Result<(), RpcError> {
     let version_8 = store.0[6] >> 4 == 8 && store.0[8] >> 6 == 0b10;
-    version_8 && mint_store(device).0[..8] != store.0[..8]
-}
-
-fn added_unheard(place: &str) -> String {
-    format!(
-        "{place} is already a Store of this Library, added by a Device this one \
-         has not heard from since; its Copies count once"
-    )
+    let minter = devices
+        .iter()
+        .find(|d| version_8 && mint_store(**d).0[..8] == store.0[..8]);
+    match minter {
+        Some(minter) if *minter != device => Err(rpc_error(
+            RpcError::BUSY,
+            format!(
+                "{place} is already a Store of this Library, added by Device {minter}, \
+                 whose record of it has not reached this Device yet; its Copies count \
+                 once. Try again once that Device has synced with this one"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn already_a_store(place: &str, device: DeviceId) -> String {

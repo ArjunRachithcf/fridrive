@@ -333,15 +333,42 @@ async fn with_three_devices_a_copy_in_a_shared_store_counts_once_everywhere() {
     }
 }
 
-/// Before A's Store records reach B (#128): B finds A's markers in the
-/// shared folder and the Proton folder, records no Store of its own, and
-/// changes neither marker. Once they sync, both Stores are A's.
-#[tokio::test]
-async fn a_place_another_device_added_is_refused_before_its_store_reaches_this_one() {
-    let dirs = dirs(2);
-    let mut agents = devices(&dirs).await;
-    let (a_home, b_home) = (&dirs.homes[0], &dirs.homes[1]);
-    // B is away while A adds both places, and A is away while B tries.
+fn busy<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
+    match result {
+        Err(ClientError::Rpc(RpcError {
+            code: RpcError::BUSY,
+            message,
+        })) => message,
+        other => panic!("expected BUSY, got {other:?}"),
+    }
+}
+
+/// Why `place`, added by the Device in `home`, is not taken yet.
+fn not_yet(place: &str, home: &Path) -> String {
+    format!(
+        "{place} is already a Store of this Library, added by Device {}, whose \
+         record of it has not reached this Device yet; its Copies count once. \
+         Try again once that Device has synced with this one",
+        device_of(home)
+    )
+}
+
+/// The marker that a Store id minted by the Device whose key is `device`
+/// gives a folder of the Library in `home`.
+fn minted_marker(home: &Path, device: &[u8]) -> String {
+    let hash = blake3::derive_key("fridrive 2026 store minted by", device);
+    let mut id = StoreId::new().0;
+    id[..8].copy_from_slice(&hash[..8]);
+    id[6] = 0x80 | (hash[6] & 0x0f);
+    id[8] = 0x80 | (id[8] & 0x3f);
+    format!("{} {}", library_id(home), StoreId(id))
+}
+
+/// Two Devices where A added the shared folder and the Proton folder while
+/// B was away, and B is back while A is away (#128). Returns B and the
+/// shared folder's marker.
+async fn added_while_away(dirs: &Dirs) -> (RunningAgent, String) {
+    let mut agents = devices(dirs).await;
     drop(agents.pop());
     let mut a = agents[0].client().await;
     a.add_store(&dirs.shared, true).await.unwrap();
@@ -349,25 +376,22 @@ async fn a_place_another_device_added_is_refused_before_its_store_reaches_this_o
     let marker = std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap();
     drop(a);
     drop(agents.pop());
-    let b = start(b_home, &dirs.cli).await;
+    (start(&dirs.homes[1], &dirs.cli).await, marker)
+}
 
-    let why = invalid(b.client().await.add_store(&dirs.shared, true).await);
-    assert_eq!(
-        why,
-        format!(
-            "{} is already a Store of this Library, added by a Device this one \
-             has not heard from since; its Copies count once",
-            dirs.shared.display()
-        )
-    );
-    let why = invalid(b.client().await.add_proton_store(FOLDER).await);
-    assert_eq!(
-        why,
-        format!(
-            "{FOLDER} in Proton Drive is already a Store of this Library, added by a \
-             Device this one has not heard from since; its Copies count once"
-        )
-    );
+/// Before A's Store records reach B, B finds A's markers in the shared
+/// folder and the Proton folder, is told to wait for A, records no Store of
+/// its own and changes neither marker. Once they sync, both Stores are A's.
+#[tokio::test]
+async fn a_place_another_device_added_waits_for_its_store_to_reach_this_one() {
+    let dirs = dirs(2);
+    let (a_home, b_home) = (&dirs.homes[0], &dirs.homes[1]);
+    let (b, marker) = added_while_away(&dirs).await;
+
+    let why = busy(b.client().await.add_store(&dirs.shared, true).await);
+    assert_eq!(why, not_yet(&dirs.shared.display().to_string(), a_home));
+    let why = busy(b.client().await.add_proton_store(FOLDER).await);
+    assert_eq!(why, not_yet(&format!("{FOLDER} in Proton Drive"), a_home));
     assert_eq!(stores_beyond_vaults(b_home), vec![]);
     assert_eq!(
         std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap(),
@@ -376,9 +400,67 @@ async fn a_place_another_device_added_is_refused_before_its_store_reaches_this_o
 
     let _a = start(a_home, &dirs.cli).await;
     for home in [a_home, b_home] {
-        let stores = knows_stores(home, 2).await;
-        for store in stores {
+        for store in knows_stores(home, 2).await {
             assert_eq!(store.kind.device().to_string(), device_of(a_home));
         }
     }
+}
+
+/// A place is not lost when the Device that added it is removed (or
+/// replaced, which removes it) before its record reached anyone: B takes
+/// up its markers as they are.
+#[tokio::test]
+async fn a_place_a_removed_device_added_is_taken_up() {
+    let dirs = dirs(2);
+    let (a_home, b_home) = (&dirs.homes[0], &dirs.homes[1]);
+    let (b, marker) = added_while_away(&dirs).await;
+    let mut b = b.client().await;
+    busy(b.add_store(&dirs.shared, true).await);
+
+    b.remove_device(&device_of(a_home)).await.unwrap();
+    b.add_store(&dirs.shared, true).await.unwrap();
+    b.add_proton_store(FOLDER).await.unwrap();
+    let stores = stores_beyond_vaults(b_home);
+    assert_eq!(stores.len(), 2, "{stores:?}");
+    for store in &stores {
+        assert_eq!(store.kind.device().to_string(), device_of(b_home));
+    }
+    assert!(
+        stores
+            .iter()
+            .any(|s| marker.ends_with(&s.store.to_string()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap(),
+        marker
+    );
+}
+
+/// A Device takes up a marker it minted itself and never recorded (it
+/// stopped in between), and one minted by a Device it never heard of.
+#[tokio::test]
+async fn a_marker_minted_here_or_by_an_unknown_device_is_taken_up() {
+    let dirs = dirs(1);
+    let agents = devices(&dirs).await;
+    let home = &dirs.homes[0];
+    let device = data_encoding::HEXLOWER
+        .decode(device_of(home).as_bytes())
+        .unwrap();
+    let other = dirs.shared.parent().unwrap().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let own = minted_marker(home, &device);
+    let unknown = minted_marker(home, &[7; 32]);
+    std::fs::write(dirs.shared.join("fridrive-store"), &own).unwrap();
+    std::fs::write(other.join("fridrive-store"), &unknown).unwrap();
+
+    let mut client = agents[0].client().await;
+    client.add_store(&dirs.shared, true).await.unwrap();
+    client.add_store(&other, true).await.unwrap();
+    let mut recorded: Vec<String> = (stores_beyond_vaults(home).iter())
+        .map(|s| format!("{} {}", library_id(home), s.store))
+        .collect();
+    recorded.sort();
+    let mut markers = vec![own, unknown];
+    markers.sort();
+    assert_eq!(recorded, markers);
 }
