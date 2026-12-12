@@ -465,8 +465,14 @@ async fn a_copy_is_kept_in_a_vault_only_when_recorded_while_a_copy_job_into_it_w
     a.record(vec![copy(vault)]).await.unwrap();
     assert_eq!(kept(&a), vec![]);
 
-    // Gone, then kept by a Job: kept, on every Device.
+    // Got by the person while a Job into the Vault is open but held by no
+    // one: not kept.
     a.record(vec![lost.clone(), job_into(vault)]).await.unwrap();
+    a.record(vec![copy(vault)]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+
+    // Gone, then kept by its Job: kept, on every Device.
+    a.record(vec![lost.clone()]).await.unwrap();
     finish(&a, vault).await;
     assert_eq!(kept(&a), vec![(version, vault)]);
     send(&a, &b).await;
@@ -532,7 +538,7 @@ async fn a_catalog_made_before_kept_copies_were_told_apart_finds_them_again() {
     drop(a);
     // As a Catalog made before kept Copies were told apart.
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute("ALTER TABLE copies DROP COLUMN kept", [])
+    db.execute_batch("DROP INDEX copies_kept; ALTER TABLE copies DROP COLUMN kept")
         .unwrap();
     drop(db);
 

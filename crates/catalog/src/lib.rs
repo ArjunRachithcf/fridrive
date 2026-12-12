@@ -1476,12 +1476,21 @@ impl Catalog {
             [],
             |r| r.get(0),
         )?;
+        // One transaction, so the column is never added without the
+        // rebuild being asked for.
         if !has_kept {
-            conn.execute_batch(
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
                 "ALTER TABLE copies ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;
                  DELETE FROM rewind_upto;",
             )?;
+            tx.commit()?;
         }
+        // For `KeptInVaults`, which every planning round reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_kept ON copies (store) WHERE kept = 1",
+            [],
+        )?;
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
