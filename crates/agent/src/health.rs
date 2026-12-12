@@ -129,14 +129,14 @@ impl Health {
     }
 
     /// The Copy Jobs of `jobs` stuck now, by Version and Store, open
-    /// `ALERT_AFTER` (a day) with nothing recorded of their Store's Copies
-    /// for as long (`Job::stuck_at`, `last_changed` from `LastChanged`),
+    /// `ALERT_AFTER` (a day) with no Job ahead of them in their Store ended
+    /// with its Copy for as long (`Job::stuck_at`, `progress` from `JobProgress`),
     /// and how long until the next of the others is. A Copy stuck no
     /// longer holds up the next Store or Vault (ADR 0022, P4).
     pub fn stuck(
         &self,
         jobs: &[fridrive_catalog::Job],
-        last_changed: &std::collections::HashMap<StoreId, u64>,
+        progress: &std::collections::HashMap<fridrive_catalog::JobId, u64>,
     ) -> (
         Vec<(fridrive_catalog::VersionId, StoreId)>,
         Option<Duration>,
@@ -147,7 +147,7 @@ impl Health {
         let mut next: Option<Duration> = None;
         for j in jobs {
             let fridrive_catalog::JobKind::Copy { version, store } = j.kind;
-            let at = j.stuck_at(last_changed.get(&store).copied(), after);
+            let at = j.stuck_at(progress.get(&j.job).copied(), after);
             match at.checked_sub(now).filter(|&left| left > 0) {
                 None => stuck.push((version, store)),
                 Some(left) => {

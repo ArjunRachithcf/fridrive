@@ -1422,12 +1422,11 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
 
-    // An hour on, B still holds the Job and tries it; claims do not
-    // count toward a Job being stuck, only Copies recorded do
-    // (`Job::stuck_at`).
+    // An hour on, B has tried it again many times, without claiming it
+    // anew each time: each claim would be a change every Device syncs.
     std::fs::write(&clock, "3600000").unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(claimed().map(|(job, _)| job), Some(tried.0));
+    assert_eq!(claimed(), Some(tried));
 
     // Then C's File, which it can: that Copy is kept all the same.
     let c_watched = dirs.watched.with_file_name("c-watched");

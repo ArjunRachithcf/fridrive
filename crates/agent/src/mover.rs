@@ -46,7 +46,7 @@
 //! with no network or signed out, is left out of the plan for a while, so
 //! its Versions get Jobs in the next Store at once; when only another
 //! Device's Store comes next, its Jobs wait where every Device sees them,
-//! and once one has waited a day with no Copy recorded in the Store for
+//! and once one has waited a day with no Job ahead of it ended there for
 //! as long, the Store is stuck and the next one takes the Copy
 //! (`Snapshot::stuck`). It is left out for `RETRY` after it
 //! fails, then twice as long after each try that fails again, up to an
@@ -200,7 +200,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastChanged, LastHeard, Lease, LibraryRule,
+    Catalog, DeviceId, Fact, Job, JobId, JobKind, JobProgress, Jobs, LastHeard, Lease, LibraryRule,
     Origin, Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
     VersionId, Versions,
 };
@@ -236,6 +236,14 @@ const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 const REACH: Duration = Duration::from_secs(30);
 /// How long a worker holds a Job before another Device may claim it.
 const LEASE: Duration = Duration::from_secs(40 * 60);
+/// How long this Device holds a Job to keep a Copy in its own Vault. No
+/// other Device does such a Job, and a claim has no bearing on whether it
+/// counts as stuck (`Job::stuck_at`), so the lease only keeps the claims
+/// few: long, so a Job whose Version every holder of sleeps is claimed
+/// again about four times a day (`Catalog::claim` renews a lease only once
+/// half of it is gone), not at every try, and each claim is a change every
+/// Device syncs.
+const KEEP_LEASE: Duration = Duration::from_secs(12 * 60 * 60);
 /// A lease with less than this left is renewed before the next pack is
 /// put: longer than one pack's upload may take (`ProtonDrive`'s 30
 /// minutes), so the lease holds through any one put.
@@ -826,8 +834,8 @@ impl Mover {
             // waits there: a disk unplugged for good or full, a Proton
             // account with no room, or a Device gone for weeks, not a
             // Store working through a backlog.
-            let last_changed = self.shared.catalog.read(LastChanged)?;
-            let (stuck, sticking) = self.shared.health.stuck(&jobs, &last_changed);
+            let progress = self.shared.catalog.read(JobProgress)?;
+            let (stuck, sticking) = self.shared.health.stuck(&jobs, &progress);
             let snapshot = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
@@ -1060,7 +1068,7 @@ enum Next {
 /// Either is passed over for `RETRY` while the Jobs after it are tried, so
 /// one Version that cannot be kept now holds up none of the others. No
 /// room shows the Vault failing in `fri status`, an Alert after a day,
-/// when the Vault, with no Copy kept for a day, counts as stuck and the
+/// when the Job, with none ahead of it kept for a day, counts as stuck and the
 /// next Vault keeps a Copy too (see `Snapshot::stuck`). Runs until the
 /// Agent stops; `woken` says there may be Jobs.
 async fn keep(
@@ -1136,7 +1144,7 @@ enum Kept {
 
 /// Carries out the next Copy Job of this Vault not passed over, if there
 /// is one. Its room is found before the Job is claimed. A Job that waited
-/// a day with no Copy kept in this Vault for as long, whatever held it up,
+/// a day with no Job ahead of it kept in this Vault for as long, whatever held it up,
 /// counts as stuck on every Device (`Job::stuck_at`, `Snapshot::stuck`);
 /// one keeping a backlog records a Copy at each Version and never is. The
 /// Vault is failing no more once each Job it had no room for has room or
@@ -1202,7 +1210,7 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
         }
     }
     let done = async {
-        let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
+        let claimed = shared.catalog.claim(|j| j.job == job, KEEP_LEASE).await;
         // Ended since it was read: woken again by the next round.
         let Some(lease) = claimed.map_err(|e| e.to_string())? else {
             return Ok(false);

@@ -371,19 +371,21 @@ pub struct Job {
 
 impl Job {
     /// When, in milliseconds since the Unix epoch, this Job counts as
-    /// stuck: once it has been open `after_ms`, and nothing has been
-    /// recorded of its Store's Copies for as long (`last_changed_ms`, from
-    /// `LastChanged`). Every Device reads the same from its Catalog. A
-    /// Store working through a backlog, however slow, records Copies as it
-    /// goes, so none of its Jobs is; one unplugged for good, full or
-    /// refusing records none, whether or not its Device still claims the
-    /// Job to try it. A Job wanted later is not stuck before it has waited
-    /// a day itself. A single Version that takes over a day to put counts
-    /// as stuck too, and gets one Copy more elsewhere. A Copy stuck in one
-    /// Store does not hold up the next (ADR 0022, P4).
-    pub fn stuck_at(&self, last_changed_ms: Option<u64>, after_ms: u64) -> u64 {
+    /// stuck: once it has been open `after_ms`, and its Store has made no
+    /// progress on the Jobs ahead of it for as long (`progress_ms`, from
+    /// `JobProgress`). Every Device reads the same from its Catalog. A
+    /// Store working through a backlog, however slow, ends the Jobs ahead
+    /// with their Copies as it goes, so the Jobs behind are not stuck; one
+    /// unplugged for good, full or refusing ends none, whether or not its
+    /// Device still claims the Job to try it, and whatever else it takes:
+    /// a Vault keeping the Versions saved on its own Device, or a Store
+    /// that takes later, smaller Versions but not this one. A single
+    /// Version that takes over a day to put counts as stuck too, and gets
+    /// one Copy more elsewhere. A Copy stuck in one Store does not hold up
+    /// the next (ADR 0022, P4).
+    pub fn stuck_at(&self, progress_ms: Option<u64>, after_ms: u64) -> u64 {
         (self.wanted_ms)
-            .max(last_changed_ms.unwrap_or(0))
+            .max(progress_ms.unwrap_or(0))
             .saturating_add(after_ms)
     }
 }
@@ -1046,19 +1048,26 @@ impl sealed::Run for LastCopies {
     }
 }
 
-/// When each Store's Copies last changed, in milliseconds since the Unix
-/// epoch: a Copy recorded in it, or one recorded lost from it, so a Copy
-/// lost or pruned never moves it back. Stores with no Copy ever recorded
-/// are left out.
-pub struct LastChanged;
+/// For each open Job, when its Store last made progress on the Jobs ahead
+/// of it, in milliseconds since the Unix epoch: the newest Copy held there
+/// whose own Job, wanted no later than this one, has ended (`Job::stuck_at`).
+/// A Copy recorded with no Job, as each Version saved into its own
+/// Device's Vault, a Copy recorded lost, and a Job wanted after this one
+/// are no progress on it. Jobs with none are left out.
+pub struct JobProgress;
 
-impl Query for LastChanged {}
+impl Query for JobProgress {}
 
-impl sealed::Run for LastChanged {
-    type Output = HashMap<StoreId, u64>;
-    fn run(&self, db: &Connection) -> Result<HashMap<StoreId, u64>> {
-        let mut stmt = db.prepare("SELECT store, max(recorded_ms) FROM copies GROUP BY store")?;
-        let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
+impl sealed::Run for JobProgress {
+    type Output = HashMap<JobId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<JobId, u64>> {
+        let mut stmt = db.prepare(
+            "SELECT j.id, max(c.recorded_ms) FROM jobs j
+             JOIN jobs k ON k.store = j.store AND k.ended = 1 AND k.wanted_ms <= j.wanted_ms
+             JOIN copies c ON c.version = k.version AND c.store = k.store AND c.held = 1
+             WHERE j.ended = 0 GROUP BY j.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((JobId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -1453,6 +1462,11 @@ impl Catalog {
                 [],
             )?;
         }
+        // For `JobProgress`, which the Mover reads every round.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS jobs_by_store ON jobs (store, ended, wanted_ms)",
+            [],
+        )?;
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",

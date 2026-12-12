@@ -37,10 +37,11 @@ mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastChanged,
-    LastCopies, LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord,
-    Stores, Summary, VersionId, Versions,
+    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, JobProgress, Jobs,
+    LastCopies, LastHeard, LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind,
+    StoreRecord, Stores, Summary, Versions,
 };
+use fridrive_planner::holders_passed_over;
 use library::Library;
 
 struct Agent {
@@ -132,16 +133,29 @@ impl Agent {
             let (last_sync_ms, failing) = health.device(device);
             failing.map(|_| last_sync_ms)
         };
-        // The Jobs stuck (`Snapshot::stuck`).
-        let last_changed = library.catalog.read(LastChanged).map_err(internal)?;
-        let (stuck, _) = health.stuck(&jobs, &last_changed);
+        // The Jobs stuck (`Snapshot::stuck`), and the Devices passed over,
+        // as the Mover finds them.
+        let progress = library.catalog.read(JobProgress).map_err(internal)?;
+        let (stuck, _) = health.stuck(&jobs, &progress);
+        let heard = library.catalog.read(LastHeard).map_err(internal)?;
+        let passed_over = |d: DeviceId| health.passed_over(d, heard.get(&d).copied());
+        // A Store a Version's Copy waited in a day, unless the Planner does
+        // not hand it on, as every Device holding it is passed over.
+        let waited = |p: &fridrive_catalog::Placement| {
+            if holders_passed_over(p, &current, library.device, passed_over) {
+                return None;
+            }
+            (stuck.iter())
+                .find(|(v, _)| *v == p.version)
+                .map(|&(_, s)| s)
+        };
         let (files_short, short) = short_files(
             &library.catalog,
             rule,
             &stores,
             library.device,
             &current,
-            &stuck,
+            waited,
             asleep,
         )
         .map_err(internal)?;
@@ -1103,7 +1117,7 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
 /// How many Files have a Version short of `rule`, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
 /// offsite Copies any short Version has, and the Device it waits for when
-/// every short Version waits for one, while the Stores can meet the Rule.
+/// `waited` the Store a Version's Copy is stuck in and handed on from (`Snapshot::stuck`), and
 /// `current` are the Stores of every current Device, `here` this Device,
 /// `stuck` the Copy Jobs that waited a day untried (`Snapshot::stuck`), and
 /// `asleep` says when a Device was last seen if it is unreached now.
@@ -1113,7 +1127,7 @@ fn short_files(
     stores: &[StoreRecord],
     here: DeviceId,
     current: &[StoreRecord],
-    stuck: &[(VersionId, StoreId)],
+    waited: impl Fn(&fridrive_catalog::Placement) -> Option<StoreId>,
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
 ) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
     let Some(rule) = rule else {
@@ -1168,8 +1182,8 @@ fn short_files(
         }
         // The first Store a short Version's Copy waited in a day.
         let waited_in = (versions[file].iter())
-            .flat_map(|p| stuck.iter().filter(move |(v, _)| *v == p.version))
-            .find_map(|(_, id)| stores.iter().find(|s| s.store == *id))
+            .filter_map(&waited)
+            .find_map(|id| stores.iter().find(|s| s.store == id))
             .map(|s| WaitedIn {
                 store: store_name(&s.kind),
                 device: s.kind.device().to_string(),

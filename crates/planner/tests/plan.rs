@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
-use fridrive_planner::{Move, Snapshot, plan};
+use fridrive_planner::{Move, Snapshot, holders_passed_over, plan};
 
 const ME: DeviceId = DeviceId([1; 32]);
 const OTHER: DeviceId = DeviceId([2; 32]);
@@ -740,7 +740,7 @@ fn a_store_ranked_first_whose_copy_waited_a_day_does_not_hold_up_the_next() {
     b.unreachable = vec![b_disk.store];
     assert_eq!(plan(&b), vec![fetched(&held, &b_disk)]);
 
-    // That Job open a day with no Copy recorded in B's disk: C's Store
+    // That Job open a day with no Job ahead of it ended in B's disk: C's Store
     // takes the Copy, and B's move stays, so its Job is not ended and
     // wanted again.
     let stuck = |mut s: Snapshot| {
@@ -754,6 +754,27 @@ fn a_store_ranked_first_whose_copy_waited_a_day_does_not_hold_up_the_next() {
     let mut asleep = stuck(rule(C));
     asleep.passed_over = vec![A];
     assert_eq!(plan(&asleep), vec![]);
+}
+
+#[test]
+fn a_copy_stuck_is_handed_on_only_while_a_device_holding_it_is_not_passed_over() {
+    // What `fri status` asks too, so it says a Copy waited only when the
+    // Planner hands it on.
+    let (a_vault, b_vault, c_vault) = (vault(A), vault(B), vault(C));
+    let stores = [a_vault.clone(), b_vault.clone(), c_vault.clone()];
+    let by_a_and_b = held_by(&[&a_vault, &b_vault]);
+    let away = |gone: &'static [DeviceId]| move |d: DeviceId| gone.contains(&d);
+    assert!(holders_passed_over(&by_a_and_b, &stores, C, away(&[A, B])));
+    assert!(!holders_passed_over(&by_a_and_b, &stores, C, away(&[A])));
+    // This Device holding it is never passed over.
+    assert!(!holders_passed_over(&by_a_and_b, &stores, A, away(&[A, B])));
+    // Held by no Vault: nothing to wait for.
+    assert!(!holders_passed_over(
+        &held_by(&[]),
+        &stores,
+        C,
+        away(&[A, B])
+    ));
 }
 
 #[test]

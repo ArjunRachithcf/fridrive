@@ -11,7 +11,7 @@
 //! Stores were added. A Store out of reach is passed for the next one this
 //! Device can use; when only another Device's Store comes next, it keeps
 //! its pick, so its Job waits in the Catalog. A Job open a day with no
-//! Copy recorded in its Store for as long is stuck, and on every Device
+//! Job ahead of it in its Store ended with its Copy for as long is stuck, and on every Device
 //! the next Store gives that Copy, so a Store unplugged for good or full
 //! holds up no Copy for long (ADR 0022, P4). The Copy comes from
 //! this Device's Vault, the only place its packs can be made. A Version the
@@ -59,10 +59,10 @@ pub struct Snapshot {
     /// passed over.
     pub passed_over: Vec<DeviceId>,
     /// Copy Jobs, by Version and Store, open for over `ALERT_AFTER` (a
-    /// day) with nothing recorded of that Store's Copies for as long
+    /// day) with no Job ahead of them in that Store ended with its Copy for as long
     /// (`Job::stuck_at`), as on a disk unplugged for good or full, a
     /// Proton account with no room, or a Device gone for weeks; a Store
-    /// working through a backlog records Copies and has none. Such a Store,
+    /// working through a backlog ends Jobs as it goes and has none. Such a Store,
     /// whichever Device reaches it, does not hold up the next one for that
     /// Version, nor a last-resort Copy (ADR 0022, P4), and keeps its own
     /// move; unless every Device whose Vault holds the Version is passed
@@ -240,17 +240,30 @@ fn ranked<'a>(
 /// not while every Device whose Vault holds it is passed over, as then
 /// the Store may only be waiting for them, and no other could fetch it.
 fn stuck(snapshot: &Snapshot, placement: &Placement, store: &StoreRecord) -> bool {
-    if !snapshot.stuck.contains(&(placement.version, store.store)) {
-        return false;
-    }
-    let mut holders = (snapshot.stores.iter())
+    let current = (snapshot.stores.iter()).filter(|s| !snapshot.removed.contains(&s.kind.device()));
+    snapshot.stuck.contains(&(placement.version, store.store))
+        && !holders_passed_over(placement, current, snapshot.device, |d| {
+            snapshot.passed_over.contains(&d)
+        })
+}
+
+/// Whether every Device of `current` (the Stores of current Devices)
+/// whose Vault holds `placement`'s Version is `passed_over`, as seen from
+/// `device`, which never is: then a Job stuck for it is not handed on, as
+/// its Store may only be waiting for them (`Snapshot::stuck`). `false`
+/// when no Vault holds it.
+pub fn holders_passed_over<'a>(
+    placement: &Placement,
+    current: impl IntoIterator<Item = &'a StoreRecord>,
+    device: DeviceId,
+    passed_over: impl Fn(DeviceId) -> bool,
+) -> bool {
+    let mut holders = (current.into_iter())
         .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .filter(|s| placement.stores.contains(&s.store))
         .map(|s| s.kind.device())
-        .filter(|d| !snapshot.removed.contains(d))
         .peekable();
-    holders.peek().is_none()
-        || holders.any(|d| d == snapshot.device || !snapshot.passed_over.contains(&d))
+    holders.peek().is_some() && holders.all(|d| d != device && passed_over(d))
 }
 
 /// The fetch moves for `placement`'s Version, which this Vault does not
