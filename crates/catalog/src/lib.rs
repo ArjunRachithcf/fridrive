@@ -306,17 +306,27 @@ pub enum Fact {
     /// rules on `FileAt`. Another Store of the same Device at `path`, or a
     /// Store that is not a local disk, is an error.
     StoreMoved { store: StoreId, path: PathBuf },
-    /// A local-disk or Proton Store is now reached by `device`, at `path`
-    /// (for Proton, its folder there), as when a Library is recovered on a
-    /// new Device; it keeps its Copies. `path` follows the rules on
-    /// `FileAt`. Only `device` itself records it: one signed by another
-    /// Device changes nothing. Another Store of the same kind of `device`
-    /// at `path`, or a Vault, is an error. An Agent from before Proton
-    /// Stores were reached so leaves a Proton Store as it was.
+    /// A local-disk Store is now reached by `device`, at `path`, as when a
+    /// Library is recovered on a new Device; it keeps its Copies. `path`
+    /// follows the rules on `FileAt`. Only `device` itself records it: one
+    /// signed by another Device changes nothing. Another Store of `device`
+    /// at `path`, or a Store that is not a local disk, is an error.
     StoreReached {
         store: StoreId,
         device: DeviceId,
         path: PathBuf,
+    },
+    /// A Proton Store is now reached by `device`, at `folder` in Proton
+    /// Drive, as when a Library is recovered on a new Device from it; it
+    /// keeps its Copies. Only `device` itself records it: one signed by
+    /// another Device changes nothing. Another Proton Store of `device` at
+    /// `folder`, or a Store that is not a Proton one, is an error. A kind
+    /// of op of its own, so a FriDrive from before it holds it back as
+    /// unreadable instead of applying half of it (ADR 0023).
+    ProtonReached {
+        store: StoreId,
+        device: DeviceId,
+        folder: String,
     },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.

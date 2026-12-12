@@ -955,6 +955,16 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&device.0);
             put_bytes(&mut w, path.as_os_str().as_bytes());
         }
+        Fact::ProtonReached {
+            store,
+            device,
+            folder,
+        } => {
+            w.push(20);
+            w.extend_from_slice(&store.0);
+            w.extend_from_slice(&device.0);
+            put_bytes(&mut w, folder.as_bytes());
+        }
         Fact::VaultReplaced { store, vault } => {
             w.push(8);
             w.extend_from_slice(&store.0);
@@ -1154,6 +1164,12 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             store: StoreId(r.array()?),
             device: DeviceId(r.array()?),
             path: r.path()?,
+        },
+        20 => Fact::ProtonReached {
+            store: StoreId(r.array()?),
+            device: DeviceId(r.array()?),
+            folder: String::from_utf8(r.bytes()?)
+                .map_err(|_| Error("a Proton folder in an op is not UTF-8".into()))?,
         },
         15 => {
             let (file, beside) = (FileId(r.array()?), FileId(r.array()?));

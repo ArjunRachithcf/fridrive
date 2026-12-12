@@ -542,11 +542,24 @@ async fn a_proton_store_reached_by_another_device_keeps_its_copies() {
         .await
         .unwrap();
 
-    let reached = |path: &str| Fact::StoreReached {
+    let reached = |folder: &str| Fact::ProtonReached {
         store,
         device: new,
-        path: PathBuf::from(path),
+        folder: folder.to_owned(),
     };
+    // Only by the Device that reaches it, and only a Proton Store.
+    let for_another = Fact::ProtonReached {
+        store,
+        device: ME,
+        folder: "/my-files/FriDrive".into(),
+    };
+    assert!(record(&catalog, vec![for_another]).await.is_err());
+    let not_proton = Fact::StoreReached {
+        store,
+        device: new,
+        path: PathBuf::from("/media/backup"),
+    };
+    assert!(record(&catalog, vec![not_proton]).await.is_err());
     // Not onto a folder that Device already has a Proton Store in.
     assert!(
         record(&catalog, vec![reached("/my-files/Other")])
