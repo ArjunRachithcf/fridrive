@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, Health, RpcError, socket_path};
+use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, socket_path};
 use iroh::endpoint::{ConnectionError, ReadToEndError, presets::Empty};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -49,12 +49,24 @@ async fn start(home: &Path) -> RunningAgent {
     agent
 }
 
-/// An Agent with a new Library.
+/// One Copy. These tests are about joining and syncing: under the default
+/// Rule, a joining Device's Vault would keep every File as a last resort
+/// (ADR 0022), and the Jobs and Copies it records while downloading them
+/// keep its Catalog changing, so its syncs end level only once it has
+/// downloaded the whole Library.
+const ONE_COPY: Rule = Rule {
+    min_copies: 1,
+    media: 1,
+    offsite: 0,
+};
+
+/// An Agent with a new Library, under `ONE_COPY`.
 async fn first_device(home: &Path) -> RunningAgent {
     let agent = start(home).await;
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.confirm_phrase().await.unwrap();
+    client.set_rule(ONE_COPY).await.unwrap();
     agent
 }
 
@@ -394,6 +406,7 @@ async fn a_device_joining_a_large_library_takes_every_file_by_syncing() {
     let mut client = a.client().await;
     client.init().await.unwrap();
     client.confirm_phrase().await.unwrap();
+    client.set_rule(ONE_COPY).await.unwrap();
     drop(client);
     let mut a_client = a.client().await;
     a_client.add(&watched).await.unwrap();
@@ -767,6 +780,7 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
     let mut a_client = a.client().await;
     a_client.init().await.unwrap();
     a_client.confirm_phrase().await.unwrap();
+    a_client.set_rule(ONE_COPY).await.unwrap();
     let devices = a_client.devices().await.unwrap().devices;
     let a_id = devices.iter().find(|d| d.this).unwrap().device.clone();
 
@@ -829,12 +843,14 @@ const SMALL: [(&str, &str); 2] = [
     ("FRIDRIVE_TEST_ROUND_MS", "100"),
 ];
 
-/// A Device with a new Library, started with `env`, recording `watched`.
+/// A Device with a new Library under `ONE_COPY`, started with `env`,
+/// recording `watched`.
 async fn first_device_with(home: &Path, env: &[(&str, &str)], watched: &Path) -> RunningAgent {
     let a = start_with(home, env).await;
     let mut client = a.client().await;
     client.init().await.unwrap();
     client.confirm_phrase().await.unwrap();
+    client.set_rule(ONE_COPY).await.unwrap();
     client.add(watched).await.unwrap();
     a
 }
