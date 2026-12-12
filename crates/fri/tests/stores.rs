@@ -403,11 +403,14 @@ fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
         let status = text(fri(&home, &["status"]).stdout);
         // Met with the Version recorded and a Copy in each Store, not
         // because no Version is recorded yet.
-        let disk_line = format!("  {} (local disk): last Copy", disk.display());
+        let disk_line = format!(
+            "  {} (local disk, external disk), on this Device's own disk: last Copy",
+            disk.display()
+        );
         if status.contains(met)
             && status.contains("Versions: 1\n")
             && status.contains(&disk_line)
-            && status.contains("  /my-files/FriDrive (Proton Drive, offsite): last Copy")
+            && status.contains("  /my-files/FriDrive (Proton Drive, cloud, offsite): last Copy")
         {
             assert!(!status.contains("tax.pdf"), "{status}");
             break;
