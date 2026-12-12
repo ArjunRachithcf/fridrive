@@ -464,7 +464,10 @@ impl Agent {
                 // A marker this Library wrote for a Store it never recorded
                 // (the Agent stopped in between) is taken up again.
                 let unrecorded = marked.filter(|m| !stores.iter().any(|s| s.store == *m));
-                let store = unrecorded.unwrap_or_else(StoreId::new);
+                if unrecorded.is_some_and(|m| minted_elsewhere(m, library.device)) {
+                    return Err(invalid(added_unheard(&folder.display().to_string())));
+                }
+                let store = unrecorded.unwrap_or_else(|| mint_store(library.device));
                 let marker = format!("{} {store}", library.id);
                 fridrive_store::LocalDisk::create(folder, &marker)
                     .map_err(|e| invalid(e.to_string()))?;
@@ -518,7 +521,10 @@ impl Agent {
             }
             let unrecorded =
                 marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
-            let store = unrecorded.unwrap_or_else(StoreId::new);
+            if unrecorded.is_some_and(|m| minted_elsewhere(m, device)) {
+                return Ok(Err(added_unheard(&format!("{folder} in Proton Drive"))));
+            }
+            let store = unrecorded.unwrap_or_else(|| mint_store(device));
             fridrive_store::ProtonDrive::create(
                 cli,
                 &folder,
@@ -1088,6 +1094,35 @@ fn reached_elsewhere(
 ) -> Option<DeviceId> {
     let store = stores.iter().find(|s| Some(s.store) == marked)?;
     (store.kind.device() != device).then(|| store.kind.device())
+}
+
+/// A new Store's id, which says the Device `device` minted it, so that a
+/// Device finding the Store's marker before the Store's record knows
+/// whether the marker is its own, left when it stopped before recording the
+/// Store, or another Device's (#128). It is a version 8 UUID: 60 bits of the
+/// Device's hash, then 62 random bits. A Store id minted before is a random
+/// version 4 UUID, which says nothing of its Device. The marker keeps its
+/// form, so every Agent reads it as before.
+fn mint_store(device: DeviceId) -> StoreId {
+    let mut id = StoreId::new().0;
+    let hash = blake3::derive_key("fridrive 2026 store minted by", &device.0);
+    id[..8].copy_from_slice(&hash[..8]);
+    id[6] = 0x80 | (hash[6] & 0x0f);
+    id[8] = 0x80 | (id[8] & 0x3f);
+    StoreId(id)
+}
+
+/// Whether the Store id `store` was minted by a Device other than `device`.
+fn minted_elsewhere(store: StoreId, device: DeviceId) -> bool {
+    let version_8 = store.0[6] >> 4 == 8 && store.0[8] >> 6 == 0b10;
+    version_8 && mint_store(device).0[..8] != store.0[..8]
+}
+
+fn added_unheard(place: &str) -> String {
+    format!(
+        "{place} is already a Store of this Library, added by a Device this one \
+         has not heard from since; its Copies count once"
+    )
 }
 
 fn already_a_store(place: &str, device: DeviceId) -> String {

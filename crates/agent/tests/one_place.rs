@@ -332,3 +332,53 @@ async fn with_three_devices_a_copy_in_a_shared_store_counts_once_everywhere() {
         assert_eq!(stores_beyond_vaults(home).len(), 1);
     }
 }
+
+/// Before A's Store records reach B (#128): B finds A's markers in the
+/// shared folder and the Proton folder, records no Store of its own, and
+/// changes neither marker. Once they sync, both Stores are A's.
+#[tokio::test]
+async fn a_place_another_device_added_is_refused_before_its_store_reaches_this_one() {
+    let dirs = dirs(2);
+    let mut agents = devices(&dirs).await;
+    let (a_home, b_home) = (&dirs.homes[0], &dirs.homes[1]);
+    // B is away while A adds both places, and A is away while B tries.
+    drop(agents.pop());
+    let mut a = agents[0].client().await;
+    a.add_store(&dirs.shared, true).await.unwrap();
+    a.add_proton_store(FOLDER).await.unwrap();
+    let marker = std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap();
+    drop(a);
+    drop(agents.pop());
+    let b = start(b_home, &dirs.cli).await;
+
+    let why = invalid(b.client().await.add_store(&dirs.shared, true).await);
+    assert_eq!(
+        why,
+        format!(
+            "{} is already a Store of this Library, added by a Device this one \
+             has not heard from since; its Copies count once",
+            dirs.shared.display()
+        )
+    );
+    let why = invalid(b.client().await.add_proton_store(FOLDER).await);
+    assert_eq!(
+        why,
+        format!(
+            "{FOLDER} in Proton Drive is already a Store of this Library, added by a \
+             Device this one has not heard from since; its Copies count once"
+        )
+    );
+    assert_eq!(stores_beyond_vaults(b_home), vec![]);
+    assert_eq!(
+        std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap(),
+        marker
+    );
+
+    let _a = start(a_home, &dirs.cli).await;
+    for home in [a_home, b_home] {
+        let stores = knows_stores(home, 2).await;
+        for store in stores {
+            assert_eq!(store.kind.device().to_string(), device_of(a_home));
+        }
+    }
+}
