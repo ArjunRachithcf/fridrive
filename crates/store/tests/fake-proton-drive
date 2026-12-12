@@ -68,7 +68,9 @@ wait_while() {
     kill -0 "$PPID" 2> /dev/null || exit 1
     sleep 0.05
   done
-  # Nor goes on for a program killed during the last wait.
+  # Nor goes on for a program killed during the last wait. A real CLI
+  # orphaned midway may finish its upload; tests that need that put it
+  # in place before the wait (hold-after).
   kill -0 "$PPID" 2> /dev/null || exit 1
 }
 

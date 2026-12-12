@@ -420,6 +420,8 @@ pub struct Vault {
     transit: PathBuf,
     /// The highest pack number taken, own or transit.
     last: u32,
+    /// How many writes, own and transit, went in since the Vault opened.
+    writes: u64,
 }
 
 /// The lock on a Vault's directory, given up when dropped. Closing the
@@ -595,6 +597,7 @@ impl Vault {
             packs,
             transit,
             last,
+            writes: 0,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
@@ -661,6 +664,7 @@ impl Vault {
         }
         self.tail = tail;
         self.last = self.last.max(tail.map_or(0, |(n, _)| n));
+        self.writes += 1;
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
             key: key.clone(),
@@ -778,6 +782,28 @@ impl Vault {
         Ok(packs)
     }
 
+    /// For each of `version`'s chunks, every pack holding it, own and
+    /// transit alike: where a Store may hold it, whichever pack this Vault
+    /// put there. A chunk this Vault never held has none.
+    pub fn places(&self, version: &Version) -> Result<Vec<Vec<u32>>> {
+        let keys = self.file_keys(&version.key)?;
+        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+            return Err(Error("this Version has been altered".into()));
+        }
+        let mut stmt = self.index.prepare(
+            "SELECT pack FROM chunks WHERE id = ?1 UNION SELECT pack FROM transit WHERE id = ?1
+             ORDER BY pack",
+        )?;
+        let mut places = Vec::new();
+        for id in &version.chunks {
+            let packs = stmt
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<u32>>>()?;
+            places.push(packs);
+        }
+        Ok(places)
+    }
+
     /// Writes each of `contents`, as a Version of the File whose key comes
     /// with it, into new transit packs (ADR 0021), and returns each Version
     /// with the transit packs that hold it: [`Vault::transit`], one
@@ -843,6 +869,7 @@ impl Vault {
         }
         tx.commit()?;
         transit.committed = true;
+        self.writes += 1;
         Ok(())
     }
 
@@ -869,6 +896,12 @@ impl Vault {
             })
             .optional()?
             .is_some())
+    }
+
+    /// How many writes, own and transit, went in since the Vault opened:
+    /// while it stays the same, no chunk gained a pack ([`Vault::places`]).
+    pub fn writes(&self) -> u64 {
+        self.writes
     }
 
     /// This Vault's random id, made with it: a Vault made again in the

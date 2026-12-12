@@ -672,6 +672,7 @@ impl Shared {
                 catalog_waited: None,
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
+                names_at: 0,
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
@@ -1040,11 +1041,15 @@ struct Worker {
     catalog_waited: Option<Duration>,
     /// `State::check_disks` when this worker last went by it.
     disks_checked: u64,
-    /// The numbers and names of the packs each Version needs, as the Vault
-    /// found them for a check. They never change: a Version's chunks stay
-    /// in the packs they were written to, and a Vault made again comes with
-    /// a new Agent.
+    /// The numbers and names of every pack holding a chunk of each
+    /// Version, as the Vault found them for a check. A chunk stays in the
+    /// packs it was written to, but a later write may put it in more, so
+    /// they are found again after the Vault took a write.
     names_of: HashMap<VersionId, Vec<(u32, String)>>,
+    /// The Vault's count of writes when `names_of` was last found right:
+    /// a write may put a Version's chunks in more packs, as `fri get` of a
+    /// Version fetched before through transit packs.
+    names_at: u64,
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
@@ -1282,7 +1287,7 @@ impl Worker {
         // pack's number, so saves and other Stores' puts go on meanwhile.
         let mut transit = lock(&shared.vault).transit();
         // The Store's packs, listed once some Version may be there already.
-        let mut listed: Option<HashSet<String>> = None;
+        let mut listed: Option<HashMap<String, u64>> = None;
         loop {
             // Renewed between downloads, so a slow batch keeps its Jobs.
             for list in [&mut todo, &mut group, &mut fetched] {
@@ -1389,17 +1394,17 @@ impl Worker {
         }
     }
 
-    /// Whether `store` holds, whole as far as is known, the transit packs
-    /// this Vault last wrote `version` into, as when the Agent stopped
-    /// after putting them but before recording the Copy (ADR 0021): the
-    /// Copy is then recorded without fetching or putting again. The Store
-    /// is listed into `listed` once, and only for a Version this Vault
-    /// wrote into transit packs before.
+    /// Whether `store` holds, for every chunk of `version`, a pack this
+    /// Vault's map places it in, at the length this Vault gave it and not
+    /// found damaged, as when the Agent stopped after putting transit packs
+    /// but before recording the Copy (ADR 0021): the Copy is then recorded
+    /// without fetching or putting again. The Store is listed into `listed`
+    /// once, and only for a Version this Vault wrote into packs before.
     fn put_before(
-        &self,
+        &mut self,
         store: &Reached,
         version: VersionId,
-        listed: &mut Option<HashSet<String>>,
+        listed: &mut Option<HashMap<String, u64>>,
     ) -> bool {
         let recorded = self.shared.catalog.read(VersionById(version));
         let Some(stored) = (recorded.ok().flatten())
@@ -1407,14 +1412,9 @@ impl Worker {
         else {
             return false;
         };
-        let names: Vec<String> = {
-            let vault = lock(&self.shared.vault);
-            match vault.packs(&stored) {
-                Ok(packs) if !packs.is_empty() => {
-                    packs.into_iter().map(|n| vault.pack_name(n)).collect()
-                }
-                _ => return false,
-            }
+        let places = match lock(&self.shared.vault).places(&stored) {
+            Ok(places) if !places.is_empty() && places.iter().all(|p| !p.is_empty()) => places,
+            _ => return false,
         };
         if listed.is_none() {
             let Ok(held) = store.list() else {
@@ -1423,13 +1423,36 @@ impl Worker {
             let damaged = self.shared.damaged_in(self.store);
             *listed = Some(
                 (held.into_iter())
-                    .map(|l| l.name.as_str().to_owned())
-                    .filter(|name| !damaged.contains(name))
+                    .map(|l| (l.name.as_str().to_owned(), l.len))
+                    .filter(|(name, _)| !damaged.contains(name))
                     .collect(),
             );
         }
-        let held = listed.as_ref().expect("listed above");
-        names.iter().all(|name| held.contains(name))
+        let mut whole: HashMap<u32, bool> = HashMap::new();
+        for packs in places {
+            let mut found = false;
+            for n in packs {
+                let ok = match whole.get(&n) {
+                    Some(&ok) => ok,
+                    None => {
+                        let name = lock(&self.shared.vault).pack_name(n);
+                        let len = self.pack_len(n);
+                        let held = listed.as_ref().expect("listed above").get(&name);
+                        let ok = len.is_some() && held == len.as_ref();
+                        whole.insert(n, ok);
+                        ok
+                    }
+                };
+                if ok {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
     /// Downloads `version` and writes it into `transit`, with room for it
@@ -1797,6 +1820,11 @@ impl Worker {
         let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
         let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
         shared.keep_turns(&stores);
+        let writes = lock(&shared.vault).writes();
+        if writes != self.names_at {
+            self.names_of.clear();
+            self.names_at = writes;
+        }
         let mut lost = Vec::new();
         let held = match store.list() {
             Ok(held) => held,
@@ -2051,14 +2079,22 @@ impl Worker {
         self.lens.get(&n).copied()
     }
 
-    /// The numbers and names of the packs `copy`'s Version needs, found in
-    /// the Vault once per Version; `None` when the Vault cannot tell.
+    /// The numbers and names of every pack of this Vault holding a chunk of
+    /// `copy`'s Version, own and transit alike, so whichever of them a
+    /// Store holds is checked; found in the Vault once per Version. `None`
+    /// when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {
             let versions = self.shared.catalog.read(Versions(copy.file)).ok()?;
             let version = vault_version(&versions, copy.version).ok()?;
             let vault = lock(&self.shared.vault);
-            let names = (vault.packs(&version).ok()?.into_iter())
+            let mut packs: Vec<u32> = Vec::new();
+            for n in vault.places(&version).ok()?.into_iter().flatten() {
+                if !packs.contains(&n) {
+                    packs.push(n);
+                }
+            }
+            let names = (packs.into_iter())
                 .map(|n| (n, vault.pack_name(n)))
                 .collect();
             self.names_of.insert(copy.version, names);

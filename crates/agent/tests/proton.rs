@@ -1421,3 +1421,43 @@ async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put()
     );
     status_until(&mut b.client().await, |s| s.files_short == 0).await;
 }
+
+#[tokio::test]
+async fn a_transit_pack_holding_a_copy_is_checked_after_the_version_is_got_into_the_vault() {
+    let dirs = dirs();
+    let (_a_home, _a, b, first) = passed_through(&dirs).await;
+
+    // `fri get` on B puts the Version in B's own packs too; Proton's Copy
+    // still rests on the transit pack alone.
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    b.client()
+        .await
+        .get(&dirs.watched.join("tax.pdf"), &out.join("tax.pdf"))
+        .await
+        .unwrap();
+    every_version_has(&dirs.home, 1, 3).await;
+    assert_eq!(packs(&dirs.proton()).len(), 1);
+
+    // Damaged in place, length kept: found, kept, and the Copy put again
+    // from B's own pack.
+    let path = dirs.proton().join(&first);
+    let mut damaged = std::fs::read(&path).unwrap();
+    for byte in &mut damaged[100..200] {
+        *byte ^= 0xff;
+    }
+    std::fs::write(&path, &damaged).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while packs(&dirs.proton()).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the damaged transit pack was never found"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    every_version_has(&dirs.home, 1, 3).await;
+    let now = packs(&dirs.proton());
+    assert!(now.contains(&(first.clone(), damaged)), "{now:?}");
+    assert!(trashed(&dirs).is_empty(), "{:?}", trashed(&dirs));
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+}
