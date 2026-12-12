@@ -712,6 +712,7 @@ impl Shared {
                 disks_checked: lock(&self.state).check_disks,
                 names_of: HashMap::new(),
                 names_at: 0,
+                unplaced: HashSet::new(),
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
@@ -1236,6 +1237,11 @@ struct Worker {
     /// a write may put a Version's chunks in more packs, as `fri get` of a
     /// Version fetched before through transit packs.
     names_at: u64,
+    /// The Versions in `names_of` with a chunk the Vault held in no pack:
+    /// found again at the next check, as a plain write, such as `fri get`
+    /// of the Version, may have given it one since without counting in
+    /// `names_at`.
+    unplaced: HashSet<VersionId>,
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
@@ -2010,6 +2016,9 @@ impl Worker {
             self.names_of.clear();
             self.names_at = writes;
         }
+        for version in self.unplaced.drain() {
+            self.names_of.remove(&version);
+        }
         let mut lost = Vec::new();
         let held = match store.list() {
             Ok(held) => held,
@@ -2270,15 +2279,20 @@ impl Worker {
 
     /// The numbers and names of every pack of this Vault holding a chunk of
     /// `copy`'s Version, own and transit alike, so whichever of them a
-    /// Store holds is checked; found in the Vault once per Version. `None`
-    /// when the Vault cannot tell.
+    /// Store holds is checked; found in the Vault once per Version, or
+    /// once per check while the Vault holds a chunk of it in no pack.
+    /// `None` when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {
             let versions = self.shared.catalog.read(Versions(copy.file)).ok()?;
             let version = vault_version(&versions, copy.version).ok()?;
             let vault = lock(&self.shared.vault);
+            let places = vault.places(&version).ok()?;
+            if places.iter().any(Vec::is_empty) {
+                self.unplaced.insert(copy.version);
+            }
             let mut packs: Vec<u32> = Vec::new();
-            for n in vault.places(&version).ok()?.into_iter().flatten() {
+            for n in places.into_iter().flatten() {
                 if !packs.contains(&n) {
                     packs.push(n);
                 }
