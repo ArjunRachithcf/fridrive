@@ -357,15 +357,20 @@ pub struct Got {
 /// whose Library stopped (`Health::Stopped`), whose old keys and Catalog
 /// are then moved to `replaced/` and whose old Device is removed:
 /// rebuild the Library whose Recovery phrase is `phrase` from the Stores
-/// in `stores`, absolute paths of folders such as ones on external drives.
-/// Every Catalog Copy in every Store given is taken in, so a Store that
-/// holds an older one rolls nothing back. A wrong phrase, or a folder that
-/// is not one of its Library's Stores, fails with `RECOVER_FAILED` and
-/// changes nothing.
+/// in `stores`, absolute paths of folders such as ones on external drives,
+/// and in `proton`, folders in Proton Drive such as `/my-files/FriDrive`,
+/// reached through the Proton Drive CLI this Device signed in to (fails
+/// with `RpcError::SIGNED_OUT` while it has no session). This Device
+/// reaches each of them from then on. Every Catalog Copy in every Store
+/// given is taken in, so a Store that holds an older one rolls nothing
+/// back. A wrong phrase, or a folder that is not one of its Library's
+/// Stores, fails with `RECOVER_FAILED` and changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recover {
     pub phrase: Vec<String>,
     pub stores: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proton: Vec<String>,
 }
 
 /// Result of the `recover` call. The Files are Placeholders on this
@@ -377,6 +382,11 @@ pub struct Recovered {
     /// What was left out, such as a Catalog Copy a Store holds damaged,
     /// each said in words.
     pub warnings: Vec<String>,
+    /// The Proton Stores another Device reached that this one reaches from
+    /// now on, each said in words: recovery takes every other Device as
+    /// lost (ADR 0009, 0023).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over: Vec<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
@@ -834,7 +844,8 @@ impl RpcError {
     /// No File at the path asked for, or no Version of it at the time asked for.
     pub const NOT_FOUND: i64 = -32003;
     /// Not possible right now: the File is being written, or its watched
-    /// folder is missing; try again later.
+    /// folder is missing, or a Store to add is another Device's whose
+    /// record has not reached this one; try again later.
     pub const BUSY: i64 = -32004;
     /// A join that did not go through: the other Device could not be
     /// reached, refused the connection, or the request was not approved.
@@ -1138,9 +1149,21 @@ impl Client {
         phrase: &[String],
         stores: &[PathBuf],
     ) -> Result<Recovered, ClientError> {
+        self.recover_from(phrase, stores, &[]).await
+    }
+
+    /// `recover`, from the folders `stores` and the Proton Drive folders
+    /// `proton`.
+    pub async fn recover_from(
+        &mut self,
+        phrase: &[String],
+        stores: &[PathBuf],
+        proton: &[String],
+    ) -> Result<Recovered, ClientError> {
         let mut params = Recover {
             phrase: phrase.to_vec(),
             stores: stores.to_vec(),
+            proton: proton.to_vec(),
         };
         let value = serde_json::to_value(&params).expect("serialises");
         zeroize::Zeroize::zeroize(&mut params.phrase);

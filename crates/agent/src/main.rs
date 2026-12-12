@@ -481,7 +481,12 @@ impl Agent {
                 // A marker this Library wrote for a Store it never recorded
                 // (the Agent stopped in between) is taken up again.
                 let unrecorded = marked.filter(|m| !stores.iter().any(|s| s.store == *m));
-                let store = unrecorded.unwrap_or_else(StoreId::new);
+                if let Some(m) = unrecorded {
+                    let devices = library.catalog.read(Devices).map_err(internal)?;
+                    let place = folder.display().to_string();
+                    minted_by_another(m, library.device, &devices, &place)?;
+                }
+                let store = unrecorded.unwrap_or_else(|| mint_store(library.device));
                 let marker = format!("{} {store}", library.id);
                 fridrive_store::LocalDisk::create(folder, &marker)
                     .map_err(|e| invalid(e.to_string()))?;
@@ -502,11 +507,12 @@ impl Agent {
     async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
         let AddProtonStore { folder } = parse(params)?;
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
-        let (id, device, stores) = {
+        let (id, device, stores, devices) = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
             let stores = library.catalog.read(Stores).map_err(internal)?;
-            (library.id.clone(), library.device, stores)
+            let devices = library.catalog.read(Devices).map_err(internal)?;
+            (library.id.clone(), library.device, stores, devices)
         };
         let kind = StoreKind::Proton {
             device,
@@ -531,11 +537,20 @@ impl Agent {
                 });
             if let Some(device) = reached_elsewhere(&recorded, marked, device) {
                 let place = format!("{folder} in Proton Drive");
-                return Ok(Err(already_a_store(&place, device)));
+                return Ok(Err(rpc_error(
+                    RpcError::INVALID_PARAMS,
+                    already_a_store(&place, device),
+                )));
             }
             let unrecorded =
                 marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
-            let store = unrecorded.unwrap_or_else(StoreId::new);
+            if let Some(m) = unrecorded
+                && let Err(e) =
+                    minted_by_another(m, device, &devices, &format!("{folder} in Proton Drive"))
+            {
+                return Ok(Err(e));
+            }
+            let store = unrecorded.unwrap_or_else(|| mint_store(device));
             fridrive_store::ProtonDrive::create(
                 cli,
                 &folder,
@@ -545,8 +560,7 @@ impl Agent {
         })
         .await
         .map_err(internal)?
-        .map_err(failed)?
-        .map_err(invalid)?;
+        .map_err(failed)??;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
@@ -836,7 +850,11 @@ impl Agent {
         let mut params = params;
         let parsed = Recover::deserialize(&params);
         fridrive_protocol::wipe(&mut params);
-        let Recover { phrase, stores } = parsed.map_err(|_| {
+        let Recover {
+            phrase,
+            stores,
+            proton,
+        } = parsed.map_err(|_| {
             rpc_error(
                 RpcError::INVALID_PARAMS,
                 "recover takes the phrase as a list of words and the Stores as a list of paths",
@@ -876,20 +894,24 @@ impl Agent {
                     home.display()
                 )));
             }
-            folders.push(folder);
+            folders.push(recover::Place::Disk(folder));
         }
+        folders.extend(proton.into_iter().map(recover::Place::Proton));
         let id = library::library_id(&library_key).to_string();
         let read = tokio::task::spawn_blocking(move || recover::read(&id, &library_key, &folders))
             .await
             .map_err(internal)?
-            .map_err(failed)?;
+            .map_err(|refused| match refused {
+                recover::Refused::SignedOut(why) => rpc_error(RpcError::SIGNED_OUT, why),
+                recover::Refused::Failed(why) => failed(why),
+            })?;
         let aside = match replaces {
             Some(_) => Some(set_aside(&self.home, &mut library).await.map_err(failed)?),
             None => None,
         };
         let recovered =
             Library::recover(&self.home, library_key, read.ops, read.stores, replaces).await;
-        let (recovered, warnings) = match recovered {
+        let (recovered, notes) = match recovered {
             Ok(recovered) => recovered,
             Err(e) => {
                 if let Some(aside) = aside {
@@ -904,7 +926,8 @@ impl Agent {
         Ok(to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
-            warnings: read.warnings.into_iter().chain(warnings).collect(),
+            warnings: read.warnings.into_iter().chain(notes.left_out).collect(),
+            taken_over: notes.taken_over,
         }))
     }
 
@@ -1105,6 +1128,54 @@ fn reached_elsewhere(
 ) -> Option<DeviceId> {
     let store = stores.iter().find(|s| Some(s.store) == marked)?;
     (store.kind.device() != device).then(|| store.kind.device())
+}
+
+/// A new Store's id, which says the Device `device` minted it, so that a
+/// Device finding the Store's marker before the Store's record knows
+/// whether the marker is its own, left when it stopped before recording the
+/// Store, or another Device's (#128). It is a version 8 UUID: 60 bits of the
+/// Device's hash, then 62 random bits. A Store id minted before is a random
+/// version 4 UUID, which says nothing of its Device. The marker keeps its
+/// form, so every Agent reads it as before.
+fn mint_store(device: DeviceId) -> StoreId {
+    let mut id = StoreId::new().0;
+    let hash = blake3::derive_key("fridrive 2026 store minted by", &device.0);
+    id[..8].copy_from_slice(&hash[..8]);
+    id[6] = 0x80 | (hash[6] & 0x0f);
+    id[8] = 0x80 | (id[8] & 0x3f);
+    StoreId(id)
+}
+
+/// Refuses, as not yet, to take up the unrecorded marker of the Store
+/// `store` at `place` for this Device `device` when another current Device
+/// of `devices` minted it: that Device recorded the Store, or will when it
+/// adds the place again, and its record has not reached this one. A marker
+/// minted by this Device, by a Device removed or replaced (ADR 0010), by no
+/// Device known here, or before Store ids said their Device, is taken up,
+/// so no place is lost for good to a Device that is gone.
+fn minted_by_another(
+    store: StoreId,
+    device: DeviceId,
+    devices: &[DeviceId],
+    place: &str,
+) -> Result<(), RpcError> {
+    let version_8 = store.0[6] >> 4 == 8 && store.0[8] >> 6 == 0b10;
+    let minter = devices
+        .iter()
+        .find(|d| version_8 && mint_store(**d).0[..8] == store.0[..8]);
+    match minter {
+        Some(minter) if *minter != device => Err(rpc_error(
+            RpcError::BUSY,
+            format!(
+                "{place} is already a Store of this Library, added by Device {minter}, \
+                 whose record of it has not reached this Device yet; its Copies count \
+                 once. Try again once that Device has synced with this one; if it is \
+                 gone for good, remove it with `fri devices remove {minter}` and add \
+                 the place again"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn already_a_store(place: &str, device: DeviceId) -> String {

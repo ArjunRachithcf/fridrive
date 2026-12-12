@@ -224,6 +224,34 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 )));
             }
         }
+        Fact::ProtonReached {
+            store,
+            device,
+            folder,
+        } => {
+            if *device != by {
+                return Err(Error(
+                    "only a Device itself records that it reaches a Store".into(),
+                ));
+            }
+            if kind(db, *store)?.as_deref() != Some(PROTON) {
+                return Err(Error(format!("no Proton Store {store}")));
+            }
+            let twin: Option<[u8; 16]> = db
+                .query_row(
+                    "SELECT id FROM stores
+                     WHERE kind = ?2 AND path = ?3 AND device = ?4 AND id != ?1",
+                    params![store.0.as_slice(), PROTON, folder.as_bytes(), device.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(twin) = twin {
+                return Err(Error(format!(
+                    "that folder is already Store {}",
+                    StoreId(twin)
+                )));
+            }
+        }
         Fact::VaultReplaced { store, .. } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Err(Error(format!("no Vault Store {store}")));
@@ -528,6 +556,16 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             "UPDATE stores SET device = ?2, path = ?3
              WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
             params![store.0.as_slice(), device.0, bytes(path), LOCAL_DISK],
+        )?,
+        Fact::ProtonReached { device, .. } if *device != by => 0,
+        Fact::ProtonReached {
+            store,
+            device,
+            folder,
+        } => db.execute(
+            "UPDATE stores SET device = ?2, path = ?3
+             WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
+            params![store.0.as_slice(), device.0, folder.as_bytes(), PROTON],
         )?,
         Fact::VaultReplaced { store, vault } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {

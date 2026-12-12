@@ -514,6 +514,86 @@ async fn a_store_reached_by_another_device_keeps_its_copies() {
 }
 
 #[tokio::test]
+async fn a_proton_store_reached_by_another_device_keeps_its_copies() {
+    let catalog = catalog();
+    let (store, theirs) = (StoreId::new(), StoreId::new());
+    let new = DeviceKey::from_bytes(&[7; 32]).device();
+    let proton = |device, folder: &str| StoreKind::Proton {
+        device,
+        folder: folder.to_owned(),
+    };
+    record(
+        &catalog,
+        vec![
+            Fact::StoreAdded {
+                store,
+                kind: proton(ME, "/my-files/FriDrive"),
+            },
+            Fact::StoreAdded {
+                store: theirs,
+                kind: proton(new, "/my-files/Other"),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    record(&catalog, vec![Fact::CopyAdded { version, store }])
+        .await
+        .unwrap();
+
+    let reached = |folder: &str| Fact::ProtonReached {
+        store,
+        device: new,
+        folder: folder.to_owned(),
+    };
+    // Only by the Device that reaches it, and only a Proton Store.
+    let for_another = Fact::ProtonReached {
+        store,
+        device: ME,
+        folder: "/my-files/FriDrive".into(),
+    };
+    assert!(record(&catalog, vec![for_another]).await.is_err());
+    let not_proton = Fact::StoreReached {
+        store,
+        device: new,
+        path: PathBuf::from("/media/backup"),
+    };
+    assert!(record(&catalog, vec![not_proton]).await.is_err());
+    // Not onto a folder that Device already has a Proton Store in.
+    assert!(
+        record(&catalog, vec![reached("/my-files/Other")])
+            .await
+            .is_err()
+    );
+    record(&catalog, vec![reached("/my-files/FriDrive")])
+        .await
+        .unwrap();
+    let stores = catalog.read(Stores).unwrap();
+    let reached_now = stores.iter().find(|s| s.store == store).unwrap();
+    assert_eq!(reached_now.kind, proton(new, "/my-files/FriDrive"));
+    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+
+    // Another Device takes it in the same way.
+    let other = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[8; 32]),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    let writer = DeviceKey::from_bytes(&[7; 32]).device();
+    record(&other, vec![Fact::DeviceApproved { device: writer }])
+        .await
+        .unwrap();
+    other
+        .merge(catalog.ops_after(&Default::default()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(other.read(Stores).unwrap(), catalog.read(Stores).unwrap());
+}
+
+#[tokio::test]
 async fn a_vault_made_again_holds_none_of_the_old_copies() {
     let catalog = catalog();
     let store = StoreId::new();

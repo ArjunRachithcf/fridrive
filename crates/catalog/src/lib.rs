@@ -15,7 +15,7 @@ mod log;
 mod rewind;
 mod standing;
 
-pub use log::{Frontier, HeldBack, MergeReport, OpBatch, Reason, SignedOp};
+pub use log::{Frontier, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
 
 use standing::Standing;
 
@@ -315,6 +315,18 @@ pub enum Fact {
         store: StoreId,
         device: DeviceId,
         path: PathBuf,
+    },
+    /// A Proton Store is now reached by `device`, at `folder` in Proton
+    /// Drive, as when a Library is recovered on a new Device from it; it
+    /// keeps its Copies. Only `device` itself records it: one signed by
+    /// another Device changes nothing. Another Proton Store of `device` at
+    /// `folder`, or a Store that is not a Proton one, is an error. A kind
+    /// of op of its own, so a FriDrive from before it holds it back as
+    /// unreadable instead of applying half of it (ADR 0023).
+    ProtonReached {
+        store: StoreId,
+        device: DeviceId,
+        folder: String,
     },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
@@ -1634,7 +1646,28 @@ impl Catalog {
     /// `max_bytes` as bytes (at least one): a receiver that merges them
     /// asks for the rest with its next Frontier.
     pub fn ops_after_within(&self, theirs: &Frontier, max_bytes: usize) -> Result<OpBatch> {
-        log::ops_after_within(&self.lock(), theirs, max_bytes)
+        log::ops_after_within(&self.lock(), theirs, max_bytes, &BTreeSet::new())
+    }
+
+    /// `ops_after_within` for the next of a run of batches sent to one
+    /// Catalog, `last` noting what went in those before. The changes of a
+    /// Device the other took none of in two batches running, so not just
+    /// one lost on the way, are left out while it holds no more of them:
+    /// it may hold them back for good, and in clock order they
+    /// could then fill every batch, keeping later changes from ever being
+    /// sent (#108). A new `LastSent` sends them again, in case the other
+    /// takes them in by then. Left out, they are only delayed, so changes
+    /// still arrive in clock order otherwise, and none sooner.
+    pub fn next_batch(
+        &self,
+        theirs: &Frontier,
+        max_bytes: usize,
+        last: &mut LastSent,
+    ) -> Result<OpBatch> {
+        let leave_out = last.untaken(theirs);
+        let batch = log::ops_after_within(&self.lock(), theirs, max_bytes, &leave_out)?;
+        last.sent(theirs, &batch);
+        Ok(batch)
     }
 
     /// Takes in changes from another Catalog. Catalogs that hold the same
@@ -1940,5 +1973,49 @@ mod tests {
         assert_eq!(a.read(ReviewQueue).unwrap(), vec![]);
         assert_eq!(a.read(Versions(x)).unwrap().len(), 1);
         assert!(a.read(Get(x)).unwrap().unwrap().path.is_some());
+    }
+
+    /// A change of a kind this FriDrive cannot read, as a newer one writes
+    /// (such as `ProtonReached` to a FriDrive from before it, ADR 0023), is
+    /// held back with every later change of its Device; the ones before it
+    /// are taken in.
+    #[tokio::test]
+    async fn a_change_of_an_unknown_kind_is_held_back_with_those_after_it() {
+        let (a, b) = (open(1), open(2));
+        let approve = |c: &Catalog| Fact::DeviceApproved {
+            device: c.key.device(),
+        };
+        a.record(Origin::User, vec![approve(&a), approve(&b)])
+            .await
+            .unwrap();
+        b.record(Origin::User, vec![approve(&a)]).await.unwrap();
+        let (before, after) = (FileId::new(), FileId::new());
+        {
+            let db = b.lock();
+            let mut log = log::Writer::new(&db, b.library, &b.key).unwrap();
+            let added = |file, path: &str| {
+                log::Body::Fact(Fact::FileAdded {
+                    file,
+                    path: path.into(),
+                })
+            };
+            log.append(&db, &added(before, "/home/u/before.txt"), 1_000, 1_000)
+                .unwrap();
+            log.append_encoded(&db, vec![255, 1, 2, 3], 1_000, 1_000)
+                .unwrap();
+            log.append(&db, &added(after, "/home/u/after.txt"), 1_000, 1_000)
+                .unwrap();
+        }
+        let batch = b.ops_after(&a.frontier().unwrap()).unwrap();
+        let report = a.merge(batch).await.unwrap();
+        assert_eq!(
+            report.held_back,
+            vec![HeldBack {
+                device: b.key.device(),
+                reason: Reason::Unreadable,
+            }]
+        );
+        assert!(a.read(Get(before)).unwrap().is_some());
+        assert!(a.read(Get(after)).unwrap().is_none());
     }
 }
