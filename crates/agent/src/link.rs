@@ -108,7 +108,7 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileId, Frontier, LastSent, OpBatch, Origin, Removed,
-    VersionId, Versions,
+    StoreId, VersionId, Versions,
 };
 use fridrive_vault::Vault;
 use iroh::Watcher;
@@ -427,30 +427,34 @@ fn join_code(conn: &Connection) -> Result<String, String> {
 enum Asks {
     /// To join, in place of the Device the claim names, if any.
     Join(Option<[u8; 96]>),
-    /// To be approved, as a recovered Device: its takeover's code and
-    /// `recovered_proof` of it.
-    Recovered([u8; RECOVERED_HELLO]),
+    /// To be approved, as a recovered Device: its takeover's code, the
+    /// Stores waiting for it, and `recovered_proof` of both.
+    Recovered {
+        code: String,
+        stores: Vec<StoreId>,
+        proof: [u8; 32],
+    },
 }
 
-/// What a recovered Device sends after `rcvr` and the invite: its code's
-/// six digits, then their proof.
-const RECOVERED_HELLO: usize = 6 + 32;
+/// The most Stores a recovered Device names when it asks to be approved.
+const MAX_WAITING_STORES: usize = 64;
 
-/// Shows that the Device asking over `conn` with `code` holds the Library
-/// key `library_key`: bound to the connection, so it cannot be replayed.
+/// Shows that the Device asking over `conn` with `code`, naming `stores`,
+/// holds the Library key `library_key`: bound to the connection, so it
+/// cannot be replayed.
 fn recovered_proof(
     conn: &Connection,
     library_key: &[u8; 32],
     code: &str,
+    stores: &[StoreId],
 ) -> Result<blake3::Hash, String> {
     let mut bound = [0; 32];
     conn.export_keying_material(&mut bound, b"fridrive recovered device", b"")
         .map_err(|_| "cannot work out the proof of the Library key".to_owned())?;
     let key = blake3::derive_key("fridrive 2026 recovered device", library_key);
-    Ok(blake3::keyed_hash(
-        &key,
-        &[&bound, code.as_bytes()].concat(),
-    ))
+    let mut said = [bound.as_slice(), code.as_bytes()].concat();
+    said.extend(stores.iter().flat_map(|s| s.0));
+    Ok(blake3::keyed_hash(&key, &said))
 }
 
 /// The digits of a code as the user typed it.
@@ -609,6 +613,9 @@ struct Waiting {
     /// in the Library here, as one that never learned whether it was
     /// approved, and whose approval this Device may not hold yet.
     replaces: Option<DeviceId>,
+    /// For a recovered Device, the Stores waiting for its code: those this
+    /// Device reaches it takes over once approved (ADR 0023).
+    stores: Vec<StoreId>,
     /// The secret of the invite it came with.
     invite: [u8; 16],
     /// Takes where to say whether the new Device got the Library.
@@ -1286,16 +1293,11 @@ impl Links {
     }
 
     /// Lets the Device asking to join with `code` into the Library, once it
-    /// holds it. Returns that Device, and the Device it replaces, now
-    /// removed, if any. A request to replace a Device is approved only
+    /// holds it. A request to replace a Device is approved only
     /// when `replacing` names that Device (its key or the start of it), so
     /// the user sees which Device goes before it does; a request that
     /// replaces none, only when `replacing` is `None`.
-    pub async fn approve(
-        &self,
-        code: &str,
-        replacing: Option<&str>,
-    ) -> Result<(DeviceId, Option<DeviceId>), Refusal> {
+    pub async fn approve(&self, code: &str, replacing: Option<&str>) -> Result<Approved, Refusal> {
         let code = digits(code);
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -1355,17 +1357,23 @@ impl Links {
             .await
             .map_err(|_| gone())?
             .map_err(Refusal::Failed)?;
-        Ok((request.device, request.replaces))
+        Ok(Approved {
+            device: request.device,
+            replaced: request.replaces,
+            stores: request.stores,
+        })
     }
 
     /// Asks the Device that gave `ticket`, which must be one of this
     /// Library's, to approve this recovered Device with `code`, the code
-    /// of its takeover, showing it holds the Library key `library_key`.
-    /// Returns once that Device holds the request.
+    /// of its takeover, naming the `stores` waiting for it, and showing it
+    /// holds the Library key `library_key`. Returns once that Device holds
+    /// the request.
     pub async fn ask_approval(
         &self,
         ticket: &str,
         code: &str,
+        stores: &[StoreId],
         library_key: &[u8; 32],
     ) -> Result<Approval, String> {
         let (to, invite) = read_ticket(ticket)?;
@@ -1380,14 +1388,17 @@ impl Links {
         let conn = connect(&self.endpoint, to.clone(), JOIN_ALPN).await?;
         let failed = |e: &dyn std::fmt::Display| format!("asking to be approved failed: {e}");
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-        let proof = recovered_proof(&conn, library_key, code)?;
-        let hello = [
+        let stores = &stores[..stores.len().min(MAX_WAITING_STORES)];
+        let proof = recovered_proof(&conn, library_key, code, stores)?;
+        let mut hello = [
             b"rcvr".as_slice(),
             &invite,
             code.as_bytes(),
-            proof.as_bytes(),
+            &[stores.len() as u8],
         ]
         .concat();
+        hello.extend(stores.iter().flat_map(|s| s.0));
+        hello.extend(proof.as_bytes());
         send.write_all(&hello).await.map_err(|e| failed(&e))?;
         let mut heard = [0; 1];
         if recv.read_exact(&mut heard).await.is_err() || heard != *b"w" {
@@ -1435,6 +1446,16 @@ impl Approval {
         self.conn.close(0u32.into(), b"done");
         result
     }
+}
+
+/// A Device `Links::approve` let in.
+pub struct Approved {
+    pub device: DeviceId,
+    /// The Device it replaces, now removed, if any.
+    pub replaced: Option<DeviceId>,
+    /// For a recovered Device, the Stores waiting for its code: it takes
+    /// over those this Device reaches.
+    pub stores: Vec<StoreId>,
 }
 
 pub enum Refusal {
@@ -1515,9 +1536,25 @@ impl Serving {
                     Asks::Join(Some(claim))
                 }
                 b"rcvr" => {
-                    let mut said = [0; RECOVERED_HELLO];
-                    recv.read_exact(&mut said).await.ok()?;
-                    Asks::Recovered(said)
+                    // Its code's six digits, how many Stores wait, each
+                    // Store's id, then the proof.
+                    let mut head = [0; 7];
+                    recv.read_exact(&mut head).await.ok()?;
+                    let n = head[6] as usize;
+                    if n > MAX_WAITING_STORES || !head[..6].iter().all(u8::is_ascii_digit) {
+                        return None;
+                    }
+                    let mut ids = vec![0; n * 16];
+                    recv.read_exact(&mut ids).await.ok()?;
+                    let mut proof = [0; 32];
+                    recv.read_exact(&mut proof).await.ok()?;
+                    Asks::Recovered {
+                        code: String::from_utf8(head[..6].to_vec()).ok()?,
+                        stores: (ids.chunks(16))
+                            .map(|id| StoreId(id.try_into().expect("16 bytes")))
+                            .collect(),
+                        proof,
+                    }
                 }
                 _ => return None,
             };
@@ -1528,24 +1565,6 @@ impl Serving {
             conn.close(0u32.into(), b"not a request to join");
             return Ok(());
         };
-        // A recovered Device asks with the code of its takeover, and shows
-        // it holds the Library key, bound to this connection.
-        let (replacing, recovered) = match asks {
-            Asks::Join(replacing) => (replacing, None),
-            Asks::Recovered(said) => {
-                let code = String::from_utf8_lossy(&said[..6]).into_owned();
-                let proof = recovered_proof(conn, &self.library_key, &code)?;
-                let shown: [u8; 32] = said[6..].try_into().expect("32 bytes");
-                if !code.chars().all(|c| c.is_ascii_digit()) || blake3::Hash::from(shown) != proof {
-                    conn.close(
-                        NO_INVITE.into(),
-                        b"this Device cannot show it holds the Library key",
-                    );
-                    return Ok(());
-                }
-                (None, Some(code))
-            }
-        };
         let mut send = answer.expect("the stream heard from");
         if !self.shared.invited(&invite) {
             conn.close(
@@ -1554,6 +1573,26 @@ impl Serving {
             );
             return Ok(());
         }
+        // A recovered Device asks with the code of its takeover, and shows
+        // it holds the Library key, bound to this connection.
+        let (replacing, recovered) = match asks {
+            Asks::Join(replacing) => (replacing, None),
+            Asks::Recovered {
+                code,
+                stores,
+                proof,
+            } => {
+                let expected = recovered_proof(conn, &self.library_key, &code, &stores)?;
+                if blake3::Hash::from(proof) != expected {
+                    conn.close(
+                        NO_INVITE.into(),
+                        b"this Device cannot show it holds the Library key",
+                    );
+                    return Ok(());
+                }
+                (None, Some((code, stores)))
+            }
+        };
         let replaces = match replacing {
             None => None,
             Some(claim) => match self.replaced(device, &claim) {
@@ -1564,9 +1603,9 @@ impl Serving {
                 }
             },
         };
-        let code = match &recovered {
-            Some(code) => code.clone(),
-            None => digits(&join_code(conn)?),
+        let (code, stores) = match &recovered {
+            Some((code, stores)) => (code.clone(), stores.clone()),
+            None => (digits(&join_code(conn)?), Vec::new()),
         };
         let (approve, approved) = oneshot::channel();
         let id = {
@@ -1584,6 +1623,7 @@ impl Serving {
                 code,
                 device,
                 replaces,
+                stores,
                 invite,
                 approve,
             });

@@ -288,8 +288,8 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     agent.join_finish().await?;
     if asked.recovered {
         println!(
-            "Approved. This Device keeps Copies in the Stores it recovered from; \
-             `fri status` shows them."
+            "Approved. This Device keeps Copies in that Device's Stores it recovered \
+             from; `fri status` shows any other Store still waiting for the code."
         );
         return Ok(());
     }
@@ -341,6 +341,12 @@ async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std:
         return Ok(());
     }
     println!("Device {} joined the Library.", approved.device);
+    for store in &approved.gives_up {
+        println!(
+            "It was recovered, and keeps Copies in {store} from now on; this Device stops \
+             keeping Copies there."
+        );
+    }
     if let Some(replaced) = approved.replaced {
         println!("It replaces Device {replaced}, which is removed from the Library.");
     }

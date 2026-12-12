@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use fridrive_catalog::StoreId;
+use fridrive_catalog::{DeviceId, StoreId};
 use serde::{Deserialize, Serialize};
 
 /// What waits for the code.
@@ -19,8 +19,13 @@ use serde::{Deserialize, Serialize};
 pub struct Pending {
     /// Six digits.
     pub code: String,
-    /// Each Store, with the folder in Proton Drive the user named it by.
+    /// Each Store still waiting, with the folder in Proton Drive the user
+    /// named it by.
     pub stores: Vec<(String, String)>,
+    /// The Devices that approved this one with the code, so are running:
+    /// their Vaults are never counted lost.
+    #[serde(default)]
+    pub approved: Vec<String>,
 }
 
 impl Pending {
@@ -33,6 +38,7 @@ impl Pending {
             stores: (stores.iter())
                 .map(|(store, folder)| (store.to_string(), folder.clone()))
                 .collect(),
+            approved: Vec::new(),
         })
     }
 
@@ -45,6 +51,16 @@ impl Pending {
     pub fn matches(&self, typed: &str) -> bool {
         let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
         digits == self.code
+    }
+
+    /// The Devices that approved this one with the code.
+    pub fn approved(&self) -> Vec<DeviceId> {
+        (self.approved.iter())
+            .filter_map(|hex| {
+                let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).ok()?;
+                Some(DeviceId(bytes.try_into().ok()?))
+            })
+            .collect()
     }
 
     /// Each Store by id, with its folder.
@@ -73,15 +89,17 @@ pub fn read(home: &Path) -> Result<Option<Pending>, String> {
     }
 }
 
-/// The Stores waiting in `home`; none when it cannot be read.
-pub fn waiting(home: &Path) -> Vec<StoreId> {
+/// The Stores waiting in `home`. `None` when that cannot be told, as when
+/// the file cannot be read: then any other Device's Store may be waiting.
+pub fn waiting(home: &Path) -> Option<Vec<StoreId>> {
     match read(home) {
-        Ok(pending) => pending
-            .map(|p| p.stores().into_iter().map(|(s, _)| s).collect())
-            .unwrap_or_default(),
+        Ok(None) => Some(Vec::new()),
+        Ok(Some(pending)) => (pending.stores.iter())
+            .map(|(store, _)| store.parse().ok())
+            .collect(),
         Err(e) => {
             eprintln!("fridrive-agent: {e}");
-            Vec::new()
+            None
         }
     }
 }

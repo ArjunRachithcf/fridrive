@@ -223,6 +223,11 @@ pub struct Approved {
     /// reaches from now on, each said in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken_over: Vec<String>,
+    /// When the Device approved is a recovered one: the Stores this Device
+    /// reaches that it takes over, each in words. This Device stops
+    /// reaching them once it syncs with it (ADR 0023).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_up: Vec<String>,
 }
 
 /// Result of the `devices` call: every Device in the Library, in the order

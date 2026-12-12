@@ -2154,40 +2154,62 @@ async fn this_device(client: &mut Client) -> String {
     devices.into_iter().find(|d| d.this).unwrap().device
 }
 
-#[tokio::test]
-async fn a_device_still_running_approves_a_recovered_one_which_then_takes_its_proton_store_over() {
-    let dirs = dirs();
-    let a = start(&dirs.home, &dirs.cli).await;
-    let mut a_client = a.client().await;
-    a_client.init().await.unwrap();
-    a_client.confirm_phrase().await.unwrap();
-    a_client.add_proton_store(FOLDER).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !names(&dirs.proton())
+/// The Proton Store in `folder`, as `status` lists it.
+fn proton_at<'a>(status: &'a Status, folder: &str) -> &'a StoreStatus {
+    status
+        .stores
         .iter()
-        .any(|n| n.starts_with("catalog-"))
-    {
-        assert!(Instant::now() < deadline, "no Catalog Copy of A in Proton");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let key: [u8; 32] = std::fs::read(dirs.home.join("keys/library.key"))
+        .find(|s| matches!(&s.kind, StoreEntry::Proton { folder: f } if f == folder))
+        .expect("that Proton Store")
+}
+
+#[tokio::test]
+async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_its_stores_over() {
+    const OTHER_FOLDER: &str = "/my-files/Other";
+    let dirs = dirs();
+    // A keeps a File in its Vault and its Proton Store; B, also running,
+    // has a Proton Store of its own.
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    b.client()
+        .await
+        .add_proton_store(OTHER_FOLDER)
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 3)).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&a_home, 1, 2).await;
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
         .unwrap()
         .try_into()
         .unwrap();
+    let library = library_id(&a_home);
+    let other_folder = dirs.account.join("drive/my-files/Other");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library).await != [2]
+        || !(other_folder.exists()
+            && (names(&other_folder).iter()).any(|n| n.starts_with("catalog-")))
+    {
+        assert!(Instant::now() < deadline, "the Catalog Copies never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let held = holders(&a_home);
     let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
         .unwrap()
         .words()
         .map(str::to_owned)
         .collect();
 
-    // A still runs, yet the Library is recovered on a new Device.
+    // A and B still run, yet the Library is recovered on a new Device.
     let r = start(&dirs.home.with_file_name("recovered"), &dirs.cli).await;
     let mut r_client = r.client().await;
     let recovered = r_client
-        .recover_from(&phrase, &[], &[FOLDER.to_owned()])
+        .recover_from(&phrase, &[], &[FOLDER.to_owned(), OTHER_FOLDER.to_owned()])
         .await
         .unwrap();
     let takeover = recovered.takeover.expect("a takeover waiting");
+    assert_eq!(takeover.stores.len(), 2, "{:?}", takeover.stores);
     let r_id = this_device(&mut r_client).await;
 
     // A ticket from a Device of another Library is refused.
@@ -2216,16 +2238,39 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_its_pr
     let error = rpc_error(a_client.approve(wrong, None).await.unwrap_err());
     assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
     assert!(r_client.status().await.unwrap().takeover.is_some());
+    // A says which of its Stores it gives up.
     let approved = a_client.approve(&takeover.code, None).await.unwrap();
     assert_eq!(approved.device, r_id);
+    assert_eq!(approved.gives_up, ["/my-files/FriDrive in Proton Drive"]);
     r_client.join_finish().await.unwrap();
 
-    // R reaches the Store now, and A learns so and stops reaching it.
+    // R reaches A's Store now, and A learns so and stops reaching it. B's
+    // Store still waits: A's approval says nothing of B.
     let status = r_client.status().await.unwrap();
-    assert_eq!(status.takeover, None);
-    assert_eq!(proton_of(&status).device, None, "{status:#?}");
+    assert_eq!(proton_at(&status, FOLDER).device, None, "{status:#?}");
+    assert!(proton_at(&status, OTHER_FOLDER).device.is_some());
+    let waiting = status.takeover.expect("B's Store still waiting");
+    let [left] = &waiting.stores[..] else {
+        panic!("{:?}", waiting.stores)
+    };
+    assert!(
+        left.starts_with("/my-files/Other in Proton Drive"),
+        "{left}"
+    );
     status_until(&mut a_client, |s| {
-        s.devices == 2 && proton_of(s).device.as_deref() == Some(r_id.as_str())
+        s.devices == 3 && proton_at(s, FOLDER).device.as_deref() == Some(r_id.as_str())
     })
     .await;
+    // A's Vault still counts its Copy: R counted no Vault lost.
+    assert_eq!(holders(&a_home), held);
+
+    // Typed back on R, the code takes the rest over, and counts lost the
+    // Vaults of the Devices that did not approve R, never A's.
+    let typed = r_client.approve(&waiting.code, None).await.unwrap();
+    assert_eq!(typed.taken_over, waiting.stores);
+    let status = r_client.status().await.unwrap();
+    assert_eq!(status.takeover, None);
+    assert_eq!(proton_at(&status, OTHER_FOLDER).device, None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(holders(&a_home), held);
 }

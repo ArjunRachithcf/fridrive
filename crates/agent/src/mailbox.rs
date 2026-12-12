@@ -414,7 +414,12 @@ impl Mailbox {
                 continue;
             };
             let id = record.store;
-            if waiting.contains(&id) {
+            // Not knowing which wait, none of another Device's is used.
+            let held = match &waiting {
+                Some(waiting) => waiting.contains(&id),
+                None => device != self.device,
+            };
+            if held {
                 continue;
             }
             let store = Arc::new(ProtonDrive::open(

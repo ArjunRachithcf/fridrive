@@ -42,7 +42,7 @@ use fridrive_catalog::{
     LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
     Versions,
 };
-use library::Library;
+use library::{Confirm, Library};
 
 struct Agent {
     home: PathBuf,
@@ -802,12 +802,22 @@ impl Agent {
             (links, pending, library.library_key, library.device)
         };
         let asked = links
-            .ask_approval(ticket, &pending.code, &library_key)
+            .ask_approval(
+                ticket,
+                &pending.code,
+                &pending
+                    .stores()
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .collect::<Vec<_>>(),
+                &library_key,
+            )
             .await
             .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
         let slot = self.library.clone();
         let waiting = tokio::spawn(async move {
             let to = asked.to.clone();
+            let by = DeviceId(*to.id.as_bytes());
             // The word may be lost after the approval: a sync tells.
             if let Err(why) = asked.approved().await
                 && links.approved_by(to.clone()).await != Ok(true)
@@ -819,7 +829,7 @@ impl Agent {
                 let library = (slot.as_ref())
                     .filter(|l| l.device == device)
                     .ok_or("this Device's Library changed meanwhile")?;
-                library.take_over(None).await?;
+                library.take_over(Confirm::ApprovedBy(by)).await?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -857,24 +867,53 @@ impl Agent {
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() => {
-                if let Some(taken_over) = library.take_over(Some(&code)).await.map_err(internal)? {
+                if let Some(taken_over) = library
+                    .take_over(Confirm::Typed(&code))
+                    .await
+                    .map_err(internal)?
+                {
                     return Ok(to_value(Approved {
                         device: library.device.to_string(),
                         replaced: None,
                         taken_over,
+                        gives_up: Vec::new(),
                     }));
                 }
-                library.links.clone()
+                (
+                    library.links.clone(),
+                    library.catalog.clone(),
+                    library.device,
+                )
             }
-            Some(library) => library.links.clone(),
+            Some(library) => (
+                library.links.clone(),
+                library.catalog.clone(),
+                library.device,
+            ),
             None => return Err(no_library()),
         };
+        let (links, catalog, this) = links;
         match links.approve(&code, replacing.as_deref()).await {
-            Ok((device, replaced)) => Ok(to_value(Approved {
-                device: device.to_string(),
-                replaced: replaced.map(|d| d.to_string()),
-                taken_over: Vec::new(),
-            })),
+            Ok(approved) => {
+                // A recovered Device takes over the Stores it waits for
+                // that this Device reaches: said, so the user sees it.
+                let stores = catalog.read(Stores).map_err(internal)?;
+                let gives_up = (stores.iter())
+                    .filter(|s| approved.stores.contains(&s.store))
+                    .filter_map(|s| match &s.kind {
+                        StoreKind::Proton { device, folder } if *device == this => {
+                            Some(format!("{folder} in Proton Drive"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(to_value(Approved {
+                    device: approved.device.to_string(),
+                    replaced: approved.replaced.map(|d| d.to_string()),
+                    taken_over: Vec::new(),
+                    gives_up,
+                }))
+            }
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
                 format!("no Device is asking to join with the code {code}"),
