@@ -1791,7 +1791,14 @@ impl Source {
         }
         if !already_newest {
             // The same contents as the chosen Version, so the same chunks:
-            // nothing new goes into the Vault.
+            // nothing new goes into the Vault, but they are now held for
+            // two Versions, which forgetting the chosen one must never
+            // drop, whatever a Catalog rolled back says (ADR 0025).
+            let version: fridrive_vault::Version = serde_json::from_slice(&chosen.content)
+                .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
+            lock(&self.vault)
+                .hold(&version)
+                .map_err(|e| RestoreError::from(e.to_string()))?;
             facts.push(Fact::VersionAdded {
                 file,
                 version: VersionId::new(),
