@@ -9,13 +9,16 @@
 //! while offsite is short, then a Store of a new kind while kinds are
 //! short, then any Store while Copies are short, each in the order the
 //! Stores were added. The Copy comes from
-//! this Device's Vault, the only place its packs can be made; a Version the
-//! Vault does not hold waits for a Device that does, but for its offsite
-//! Copy: when no Device whose Vault holds it reaches an offsite Store of its
-//! own, this Device's first offsite Store gets it, marked `fetch`: the
-//! Version is downloaded from one that holds it and passes through transit
-//! packs into that Store (ADR 0021), so this Vault never holds a Copy of it
-//! and the Planner sees the Copy only once it is in the offsite Store.
+//! this Device's Vault, the only place its packs can be made. A Version the
+//! Vault does not hold is fetched for any part it is short of that no
+//! Device whose Vault holds it has a Store of its own to lessen (ADR 0022):
+//! the moves are marked `fetch`, the Version is downloaded from one that
+//! holds it and passes through transit packs into the Store (ADR 0021), so
+//! this Vault never holds a Copy of it and the Planner sees the Copy only
+//! once it is in that Store. When several Devices could each give it, the
+//! Stores are taken in the order they were added, the same on every
+//! Device, and this Device fetches only for those of its own that come
+//! first.
 
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
@@ -40,6 +43,11 @@ pub struct Snapshot {
     /// Devices removed from the Library (`Removed`): their Vaults give no
     /// Version, and their Stores are no Device's to fill.
     pub removed: Vec<DeviceId>,
+    /// Devices this one has not synced with for over `ALERT_AFTER` (a
+    /// day): a Store of theirs that comes first does not hold up a fetch
+    /// here (ADR 0022, P4). A Device whose Vault holds the Version is never
+    /// passed over.
+    pub passed_over: Vec<DeviceId>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -60,8 +68,9 @@ pub struct Move {
 /// then the first Stores of kinds it lacks while kinds of media are short,
 /// then the next Stores while Copies are short; every pick lessens a short
 /// part (`Rule::helps`). A Version only other
-/// Devices' Vaults hold gets only its offsite Copy, marked `fetch`, and
-/// only when none of them reaches an offsite Store.
+/// Devices' Vaults hold is fetched, in the same order, into the Stores
+/// here that would lessen a part none of those Devices has a Store for,
+/// as `fetches` says.
 pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
@@ -92,81 +101,142 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             .copied()
             .collect();
         if !placement.stores.contains(&vault.store) {
-            if let Some(offsite) = open.iter().find(|s| s.kind.offsite())
-                && fetchable(snapshot, &rule, placement)
-            {
-                moves.push(Move {
-                    file: placement.file,
-                    version: placement.version,
-                    to: offsite.store,
-                    fetch: true,
-                });
-            }
+            moves.extend(fetches(snapshot, &rule, placement, &open));
             continue;
         }
-        // ADR 0022's order: offsite Stores while offsite Copies are short,
-        // then Stores of a kind not held yet while kinds are short, then
-        // any Store only while Copies are short. Each pick lessens a short
-        // part, as `Rule::helps` says, which is how the mover tells a Job
-        // still needed: a Store that would lessen none is never picked.
-        let short = rule.short(placement, &snapshot.stores);
-        let mut picks: Vec<StoreId> = (open.iter())
-            .filter(|s| s.kind.offsite())
-            .take(short.offsite as usize)
-            .map(|s| s.store)
-            .collect();
-        // While kinds of media are short, a Store of a kind not held yet,
-        // so a Store that adds no kind is never picked for one.
-        let kind = |store: &StoreId| {
-            (snapshot.stores.iter())
-                .find(|s| s.store == *store)
-                .map(|s| s.kind.media())
-        };
-        let mut kinds: Vec<_> = (placement.stores.iter().chain(&picks))
-            .filter_map(kind)
-            .collect();
-        kinds.sort();
-        kinds.dedup();
-        for s in &open {
-            if kinds.len() >= rule.media as usize {
-                break;
-            }
-            if !picks.contains(&s.store) && !kinds.contains(&s.kind.media()) {
-                picks.push(s.store);
-                kinds.push(s.kind.media());
-            }
-        }
-        for s in &open {
-            if picks.len() >= short.copies as usize {
-                break;
-            }
-            if !picks.contains(&s.store) {
-                picks.push(s.store);
-            }
-        }
+        let picks = picks(snapshot, &rule, placement, &open, Parts::ALL);
         moves.extend(picks.into_iter().map(|to| Move {
             file: placement.file,
             version: placement.version,
-            to,
+            to: to.store,
             fetch: false,
         }));
     }
     moves
 }
 
-/// Whether `placement`'s Version, which this Vault does not hold, is to be
-/// downloaded here for its offsite Copy: it lacks one, another Device's
-/// Vault holds it, and no Device whose Vault does reaches an offsite Store.
-/// Removed Devices count for neither.
-fn fetchable(snapshot: &Snapshot, rule: &Rule, placement: &Placement) -> bool {
+/// The parts of the Rule a pick may lessen.
+#[derive(Clone, Copy)]
+struct Parts {
+    offsite: bool,
+    media: bool,
+    copies: bool,
+}
+
+impl Parts {
+    const ALL: Parts = Parts {
+        offsite: true,
+        media: true,
+        copies: true,
+    };
+}
+
+/// The Stores of `candidates`, in their order, that bring `placement` up
+/// to `rule` in ADR 0022's order: offsite Stores while offsite Copies are
+/// short, then Stores of a kind not held yet while kinds are short, then
+/// any Store only while Copies are short, each part only if `parts` lets
+/// it. Each pick lessens a short part, as `Rule::helps` says, which is how
+/// the mover tells a Job still needed: a Store that would lessen none is
+/// never picked.
+fn picks<'a>(
+    snapshot: &Snapshot,
+    rule: &Rule,
+    placement: &Placement,
+    candidates: &[&'a StoreRecord],
+    parts: Parts,
+) -> Vec<&'a StoreRecord> {
+    let short = rule.short(placement, &snapshot.stores);
+    let mut picks: Vec<&StoreRecord> = match parts.offsite {
+        true => (candidates.iter())
+            .filter(|s| s.kind.offsite())
+            .take(short.offsite as usize)
+            .copied()
+            .collect(),
+        false => Vec::new(),
+    };
+    // While kinds of media are short, a Store of a kind not held yet, so a
+    // Store that adds no kind is never picked for one.
+    let mut kinds: Vec<_> = (snapshot.stores.iter())
+        .filter(|s| placement.stores.contains(&s.store))
+        .chain(picks.iter().copied())
+        .map(|s| s.kind.media())
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    for s in candidates.iter().filter(|_| parts.media) {
+        if kinds.len() >= rule.media as usize {
+            break;
+        }
+        if !picks.contains(s) && !kinds.contains(&s.kind.media()) {
+            picks.push(s);
+            kinds.push(s.kind.media());
+        }
+    }
+    for s in candidates.iter().filter(|_| parts.copies) {
+        if picks.len() >= short.copies as usize {
+            break;
+        }
+        if !picks.contains(s) {
+            picks.push(s);
+        }
+    }
+    picks
+}
+
+/// The fetch moves for `placement`'s Version, which this Vault does not
+/// hold (ADR 0022): for each part it is short of, when another current
+/// Device's Vault holds it and none of those holder Devices has a Store of
+/// its own, not holding it yet, that would lessen that part, even one away
+/// for now. The Stores that could take it are every current Device's but
+/// the holders', in the order they were added, leaving out those of a
+/// Device passed over and, of this Device's, those not open; they are
+/// picked as for a Version this Vault holds, and this Device fetches for
+/// the picks that are its own (P4). Removed Devices count for neither side.
+fn fetches(
+    snapshot: &Snapshot,
+    rule: &Rule,
+    placement: &Placement,
+    open: &[&StoreRecord],
+) -> Vec<Move> {
     let current = |s: &&StoreRecord| !snapshot.removed.contains(&s.kind.device());
     let holders: Vec<DeviceId> = (snapshot.stores.iter().filter(current))
         .filter(|s| placement.stores.contains(&s.store))
         .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .map(|s| s.kind.device())
         .collect();
-    rule.lacks_offsite(placement, &snapshot.stores)
-        && !holders.is_empty()
-        && !(snapshot.stores.iter().filter(current))
-            .any(|s| s.kind.offsite() && holders.contains(&s.kind.device()))
+    if holders.is_empty() {
+        return Vec::new();
+    }
+    let theirs: Vec<&StoreRecord> = (snapshot.stores.iter().filter(current))
+        .filter(|s| holders.contains(&s.kind.device()))
+        .filter(|s| !placement.stores.contains(&s.store))
+        .collect();
+    let held_media: Vec<_> = (snapshot.stores.iter())
+        .filter(|s| placement.stores.contains(&s.store))
+        .map(|s| s.kind.media())
+        .collect();
+    let parts = Parts {
+        offsite: !theirs.iter().any(|s| s.kind.offsite()),
+        media: !theirs.iter().any(|s| !held_media.contains(&s.kind.media())),
+        copies: theirs.is_empty(),
+    };
+    let candidates: Vec<&StoreRecord> = (snapshot.stores.iter().filter(current))
+        .filter(|s| !matches!(s.kind, StoreKind::Vault { .. }))
+        .filter(|s| !holders.contains(&s.kind.device()))
+        .filter(|s| !placement.stores.contains(&s.store))
+        .filter(|s| match s.kind.device() == snapshot.device {
+            true => open.iter().any(|o| o.store == s.store),
+            false => !snapshot.passed_over.contains(&s.kind.device()),
+        })
+        .collect();
+    picks(snapshot, rule, placement, &candidates, parts)
+        .into_iter()
+        .filter(|s| s.kind.device() == snapshot.device)
+        .map(|to| Move {
+            file: placement.file,
+            version: placement.version,
+            to: to.store,
+            fetch: true,
+        })
+        .collect()
 }
