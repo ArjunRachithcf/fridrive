@@ -165,6 +165,7 @@ impl Library {
                 library: id.clone(),
                 library_key,
             },
+            folders.clone(),
             health.clone(),
             retries.clone(),
             woke.subscribe(),

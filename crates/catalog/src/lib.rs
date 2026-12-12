@@ -1043,6 +1043,29 @@ impl sealed::Run for Jobs {
     }
 }
 
+/// Every Copy a Vault holds as a last resort (ADR 0022), by Version and
+/// Vault, in the order recorded: one recorded while a Copy Job into that
+/// Vault was open, as the Job that keeps it records it. A Copy recorded
+/// otherwise, as by `fri get` or a watched folder, is not one, even after
+/// a Job into that Vault ended unneeded; it is released once the Rule is
+/// met without it.
+pub struct KeptInVaults;
+
+impl Query for KeptInVaults {}
+
+impl sealed::Run for KeptInVaults {
+    type Output = Vec<(VersionId, StoreId)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+        let mut stmt = db.prepare(
+            "SELECT copies.version, copies.store FROM copies
+             JOIN stores ON stores.id = copies.store AND stores.kind = ?1
+             WHERE copies.held = 1 AND copies.kept = 1 ORDER BY copies.rowid",
+        )?;
+        let rows = stmt.query_map([VAULT], |r| Ok((VersionId(r.get(0)?), StoreId(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
 /// epoch. A Store holding no Copy is left out.
@@ -1369,6 +1392,9 @@ impl Catalog {
                  store BLOB NOT NULL REFERENCES stores (id),
                  recorded_ms INTEGER NOT NULL, -- when `held` last changed
                  held INTEGER NOT NULL DEFAULT 1,
+                 -- 1 when recorded held while a Copy Job into its Store
+                 -- was open: a Copy a Vault keeps as a last resort.
+                 kept INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (version, store)
              );
              CREATE TABLE IF NOT EXISTS library (
@@ -1497,6 +1523,28 @@ impl Catalog {
                 [],
             )?;
         }
+        // A Catalog made before a Vault's kept Copies were told apart: the
+        // tables are built again from the log below, which marks them.
+        let has_kept: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'kept'",
+            [],
+            |r| r.get(0),
+        )?;
+        // One transaction, so the column is never added without the
+        // rebuild being asked for.
+        if !has_kept {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // For `KeptInVaults`, which every planning round reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_kept ON copies (store) WHERE kept = 1",
+            [],
+        )?;
         // For `JobProgress`, which the Mover reads every round.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS jobs_by_store ON jobs (store, ended, wanted_ms)",

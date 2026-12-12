@@ -27,6 +27,14 @@
 //! current Device can take, the first Vaults not holding it keep one each,
 //! as a last resort (ADR 0022): a fetch move into this Device's own Vault,
 //! a download kept and recorded there, as after `fri get`.
+//!
+//! A Copy kept so is planned as if it were not there (`counted`), so once
+//! a Store can take a Copy, it takes the one the Vault stood for; once that
+//! one is recorded, the Vault lets its Copy go (`released`), as a Remove
+//! download (ADR 0017). Both ask `Rule::helps` of the same Copies, so a
+//! Copy released is never wanted back, nor one wanted released.
+
+use std::collections::HashSet;
 
 use fridrive_catalog::{
     DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
@@ -68,6 +76,11 @@ pub struct Snapshot {
     /// move; unless every Device whose Vault holds the Version is passed
     /// over, when no Store could fetch it either.
     pub stuck: Vec<(VersionId, StoreId)>,
+    /// Copies kept in Vaults as a last resort, by Version and Vault: those
+    /// recorded while a Copy Job into that Vault was open (`KeptInVaults`).
+    /// A Copy in this Device's Vault of a File at home here (one a folder
+    /// it watches ever held) is left out: it is no last resort (ADR 0017).
+    pub kept: HashSet<(VersionId, StoreId)>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -111,7 +124,8 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
         .collect();
     let mut moves = Vec::new();
     for placement in &snapshot.placements {
-        if rule.missing(placement, &snapshot.stores) == 0 {
+        let counted = counted(snapshot, placement);
+        if rule.missing(&counted, &snapshot.stores) == 0 {
             continue;
         }
         // Reached now or not: one out of reach keeps its place, as every
@@ -123,10 +137,10 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
             .copied()
             .collect();
         if !placement.stores.contains(&vault.store) {
-            moves.extend(fetches(snapshot, &rule, placement, &open));
+            moves.extend(fetches(snapshot, &rule, placement, &counted, &open));
             continue;
         }
-        let picks = ranked(snapshot, &rule, placement, &open, Parts::ALL);
+        let picks = ranked(snapshot, &rule, placement, &counted, &open, Parts::ALL);
         moves.extend(picks.into_iter().map(|to| Move {
             file: placement.file,
             version: placement.version,
@@ -135,6 +149,61 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
         }));
     }
     moves
+}
+
+/// The Copies of `placement`'s Version the Rule is planned by: all but
+/// those kept in Vaults as a last resort (`Snapshot::kept`), so a Store
+/// that can take a Copy takes the one a Vault kept, which is then
+/// released. A Copy Job is needed while its Store lessens a short part of
+/// these, as `Rule::helps` says: the Mover asks it of the same Copies.
+pub fn counted(snapshot: &Snapshot, placement: &Placement) -> Placement {
+    let mut counted = placement.clone();
+    (counted.stores).retain(|&s| !snapshot.kept.contains(&(placement.version, s)));
+    counted
+}
+
+/// The Versions whose Copy this Device's Vault kept as a last resort is
+/// no longer needed, in the order they were recorded: the Rule is met
+/// without it, by Copies recorded already, so it lessens no short part
+/// (`Rule::helps`), and the Planner would not keep it again. Other Vaults
+/// may let theirs go at the same time, before either hears of the other,
+/// so the Copies kept in Vaults added after this one count as gone too:
+/// the Vault added last lets go first, and whatever all of them release
+/// together, the Rule stays met. Only Copies a current Device reaches
+/// count: one in a Store of a removed Device may be out of every Device's
+/// reach. A Copy no Job kept, as one `fri get` downloaded, is never
+/// released.
+pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
+    let Some(rule) = snapshot.rule else {
+        return Vec::new();
+    };
+    let mine = |s: &&StoreRecord| {
+        matches!(s.kind, StoreKind::Vault { .. }) && s.kind.device() == snapshot.device
+    };
+    let Some(at) = snapshot.stores.iter().position(|s| mine(&s)) else {
+        return Vec::new();
+    };
+    let vault = snapshot.stores[at].store;
+    let later: Vec<StoreId> = (snapshot.stores[at..].iter())
+        .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .map(|s| s.store)
+        .collect();
+    let unreached: Vec<StoreId> = (snapshot.stores.iter())
+        .filter(|s| snapshot.removed.contains(&s.kind.device()))
+        .map(|s| s.store)
+        .collect();
+    (snapshot.placements.iter())
+        .filter(|p| p.stores.contains(&vault) && snapshot.kept.contains(&(p.version, vault)))
+        .filter(|p| {
+            let mut without = (*p).clone();
+            (without.stores).retain(|&s| {
+                !unreached.contains(&s)
+                    && !(later.contains(&s) && snapshot.kept.contains(&(p.version, s)))
+            });
+            !rule.helps(&without, &snapshot.stores, vault)
+        })
+        .map(|p| p.version)
+        .collect()
 }
 
 /// The parts of the Rule a pick may lessen.
@@ -214,10 +283,12 @@ fn picks<'a>(
 /// there, the Store is `stuck`, and on every Device the next Store gives
 /// the Copy. When this Device's own Stores give it, a Store out of reach
 /// gets no move, so a disk unplugged for a moment adds no second Job.
+/// They are picked by the `counted` Copies of `placement`.
 fn ranked<'a>(
     snapshot: &Snapshot,
     rule: &Rule,
     placement: &Placement,
+    counted: &Placement,
     candidates: &[&'a StoreRecord],
     parts: Parts,
 ) -> Vec<&'a StoreRecord> {
@@ -225,9 +296,9 @@ fn ranked<'a>(
         .filter(|s| !stuck(snapshot, placement, s))
         .filter(|s| s.kind.device() != snapshot.device || !snapshot.unreachable.contains(&s.store))
         .collect();
-    let mut to = picks(snapshot, rule, placement, &usable, parts);
+    let mut to = picks(snapshot, rule, counted, &usable, parts);
     if to.is_empty() || to.iter().any(|s| s.kind.device() != snapshot.device) {
-        for s in picks(snapshot, rule, placement, candidates, parts) {
+        for s in picks(snapshot, rule, counted, candidates, parts) {
             if !to.contains(&s) {
                 to.push(s);
             }
@@ -280,6 +351,7 @@ fn fetches(
     snapshot: &Snapshot,
     rule: &Rule,
     placement: &Placement,
+    counted: &Placement,
     open: &[&StoreRecord],
 ) -> Vec<Move> {
     let current = |s: &&StoreRecord| !snapshot.removed.contains(&s.kind.device());
@@ -297,7 +369,7 @@ fn fetches(
         .filter(|s| !stuck(snapshot, placement, s))
         .collect();
     let held_media: Vec<_> = (snapshot.stores.iter())
-        .filter(|s| placement.stores.contains(&s.store))
+        .filter(|s| counted.stores.contains(&s.store))
         .map(|s| s.kind.media())
         .collect();
     let parts = Parts {
@@ -314,8 +386,8 @@ fn fetches(
             false => !snapshot.passed_over.contains(&s.kind.device()),
         })
         .collect();
-    let mut to = ranked(snapshot, rule, placement, &candidates, parts);
-    to.extend(last_resort(snapshot, rule, placement));
+    let mut to = ranked(snapshot, rule, placement, counted, &candidates, parts);
+    to.extend(last_resort(snapshot, rule, placement, counted));
     to.into_iter()
         .filter(|s| s.kind.device() == snapshot.device)
         .map(|to| Move {
@@ -336,11 +408,15 @@ fn fetches(
 /// out those of a Device passed over. A Vault whose Copy of it is `stuck`
 /// keeps its place, so its Job is not ended and wanted again, but the
 /// next Vault keeps one too. A Vault adds only Device disk, so it is never
-/// picked for kinds of media or offsite Copies.
+/// picked for kinds of media or offsite Copies. The Copies `counted` leaves
+/// out, kept already, are short too, and are given first by the Vaults
+/// holding them, in the order they were added, with no move: the first
+/// keep theirs, and those after are released (`released`).
 fn last_resort<'a>(
     snapshot: &'a Snapshot,
     rule: &Rule,
     placement: &Placement,
+    counted: &Placement,
 ) -> Vec<&'a StoreRecord> {
     let current = |s: &&StoreRecord| !snapshot.removed.contains(&s.kind.device());
     let away = |s: &StoreRecord| {
@@ -351,8 +427,12 @@ fn last_resort<'a>(
     let can_take = (snapshot.stores.iter().filter(current))
         .filter(|s| !vault(s) && !away(s) && !is_stuck(s) && !placement.stores.contains(&s.store))
         .count();
-    let mut beyond =
-        (rule.short(placement, &snapshot.stores).copies as usize).saturating_sub(can_take);
+    let kept = (placement.stores.iter())
+        .filter(|s| !counted.stores.contains(s))
+        .count();
+    let mut beyond = (rule.short(counted, &snapshot.stores).copies as usize)
+        .saturating_sub(can_take)
+        .saturating_sub(kept);
     let mut picks = Vec::new();
     let vaults = (snapshot.stores.iter().filter(current))
         .filter(|s| vault(s) && !away(s) && !placement.stores.contains(&s.store));
