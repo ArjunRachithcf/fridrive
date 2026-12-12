@@ -884,17 +884,12 @@ impl Mover {
         for (&(version, store), &job) in &open {
             let needed = match (snapshot.rule, vault, placements.get(&version)) {
                 (Some(rule), Some(vault), Some(p)) => {
-                    let held = u32::try_from(p.stores.len()).unwrap_or(u32::MAX);
-                    let offsite =
-                        (snapshot.stores.iter()).any(|s| s.store == store && s.kind.offsite());
                     // A Version this Vault does not hold is downloaded
-                    // first, for as long as the Planner says so.
+                    // first, for as long as the Planner says so. A Job is
+                    // needed while its Store lessens a short part, the
+                    // same test the Planner picks Stores by.
                     (p.stores.contains(&vault.store) || fetching.contains(&(version, store)))
-                        && !p.stores.contains(&store)
-                        && rule.missing(p, &snapshot.stores) > 0
-                        // Only the offsite Copy lacking: only an offsite
-                        // Store's Job is still needed.
-                        && (held < rule.min_copies || offsite)
+                        && rule.helps(p, &snapshot.stores, store)
                 }
                 _ => false,
             };

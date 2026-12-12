@@ -164,7 +164,8 @@ async fn with_two_stores_and_a_rule_of_two_every_version_ends_up_with_two_copies
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -196,7 +197,8 @@ async fn killing_the_agent_mid_copy_loses_nothing_and_the_next_run_finishes() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -234,7 +236,8 @@ async fn a_disk_that_is_not_connected_is_passed_over_for_one_that_is() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -259,7 +262,8 @@ async fn a_store_holding_a_different_pack_is_passed_over_for_that_version() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -293,7 +297,8 @@ async fn a_damaged_pack_is_put_back(damage: fn(&mut Vec<u8>)) {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -329,7 +334,8 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -378,7 +384,8 @@ async fn a_pack_deleted_from_a_store_is_noticed_and_put_back() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -412,7 +419,8 @@ async fn a_disk_that_is_not_connected_has_lost_nothing() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();

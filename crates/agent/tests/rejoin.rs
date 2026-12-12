@@ -139,7 +139,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     b_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -154,7 +155,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .await
         .set_rule(Rule {
             min_copies: 3,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -174,7 +176,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let refused = b_client
         .set_rule(Rule {
             min_copies: 4,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap_err();
@@ -209,7 +212,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
             2,
             Some(Rule {
                 min_copies: 3,
-                offsite: false
+                media: 1,
+                offsite: 0
             })
         )
     );
@@ -229,7 +233,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     b_client
         .set_rule(Rule {
             min_copies: 1,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -253,7 +258,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .await
         .set_rule(Rule {
             min_copies: 9,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -288,7 +294,8 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     a_client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -342,7 +349,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     client
         .set_rule(Rule {
             min_copies: 2,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -364,7 +372,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     client
         .set_rule(Rule {
             min_copies: 3,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         })
         .await
         .unwrap();
@@ -396,7 +405,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
         now.rule,
         Some(Rule {
             min_copies: 3,
-            offsite: false
+            media: 1,
+            offsite: 0
         })
     );
     let listed = client.devices().await.unwrap().devices;

@@ -43,7 +43,8 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         device: ME,
         rule: Some(Rule {
             min_copies,
-            offsite: false,
+            media: 1,
+            offsite: 0,
         }),
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
@@ -187,7 +188,7 @@ fn proton(device: DeviceId) -> StoreRecord {
 }
 
 fn offsite(mut snapshot: Snapshot) -> Snapshot {
-    snapshot.rule.as_mut().unwrap().offsite = true;
+    snapshot.rule.as_mut().unwrap().offsite = 1;
     snapshot
 }
 
@@ -233,6 +234,141 @@ fn three_copies_one_offsite_fills_the_rest_in_order() {
         std::slice::from_ref(&short),
     )));
     assert_eq!(moves, vec![to(&short, &proton), to(&short, &a)]);
+}
+
+#[test]
+fn a_kind_of_media_short_goes_to_a_store_of_a_new_kind_not_the_next_disk() {
+    let (vault, d1, d2, d3, proton) = (
+        vault(ME),
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        disk(ME, "/media/3"),
+        proton(ME),
+    );
+    let stores = [&vault, &d1, &d2, &d3, &proton];
+    let three_kinds = |placement: &Placement| {
+        let mut s = snapshot(3, &stores, std::slice::from_ref(placement));
+        s.rule.as_mut().unwrap().media = 3;
+        plan(&s)
+    };
+    // 3 Copies on 2 kinds: only the cloud adds the third.
+    let short = held_by(&[&vault, &d1, &d2]);
+    assert_eq!(three_kinds(&short), vec![to(&short, &proton)]);
+    // From the Vault alone: one disk and Proton, never a second disk.
+    let alone = held_by(&[&vault]);
+    assert_eq!(
+        three_kinds(&alone),
+        vec![to(&alone, &d1), to(&alone, &proton)]
+    );
+    assert_eq!(three_kinds(&held_by(&[&vault, &d1, &proton])), vec![]);
+}
+
+#[test]
+fn a_store_that_gives_no_short_part_is_never_picked() {
+    let (vault, d1, d2, d3, proton) = (
+        vault(ME),
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        disk(ME, "/media/3"),
+        proton(ME),
+    );
+    let with = |rule: Rule, held: &Placement| {
+        let mut s = snapshot(rule.min_copies, &[&vault, &d1, &d2, &d3, &proton], &[]);
+        s.rule = Some(rule);
+        s.placements = vec![held.clone()];
+        s.unreachable = vec![proton.store];
+        plan(&s)
+    };
+    // Only offsite short, Proton away: no other disk is any use.
+    let rule = Rule {
+        min_copies: 2,
+        media: 2,
+        offsite: 1,
+    };
+    assert_eq!(with(rule, &held_by(&[&vault, &d1])), vec![]);
+    // Only kinds of media short, Proton away: a third disk adds no kind.
+    let rule = Rule {
+        min_copies: 3,
+        media: 3,
+        offsite: 0,
+    };
+    assert_eq!(with(rule, &held_by(&[&vault, &d1, &d2])), vec![]);
+}
+
+/// Every subset of `items`.
+fn subsets<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    (0..1u32 << items.len())
+        .map(|bits| {
+            (items.iter().enumerate())
+                .filter(|(i, _)| bits & (1 << i) != 0)
+                .map(|(_, s)| s.clone())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
+    let vault = vault(ME);
+    let others = [
+        disk(ME, "/media/1"),
+        disk(ME, "/media/2"),
+        proton(ME),
+        proton(ME),
+    ];
+    let mut stores = vec![vault.clone()];
+    stores.extend(others.iter().cloned());
+    let mut rules = Vec::new();
+    for n in 1..=4 {
+        for m in 1..=n.min(3) {
+            for k in 0..=n {
+                rules.push(Rule {
+                    min_copies: n,
+                    media: m,
+                    offsite: k,
+                });
+            }
+        }
+    }
+    for rule in rules {
+        for held in subsets(&others) {
+            let mut held: Vec<&StoreRecord> = held.iter().collect();
+            held.push(&vault);
+            let placement = held_by(&held);
+            for away in subsets(&others) {
+                let snapshot = Snapshot {
+                    device: ME,
+                    rule: Some(rule),
+                    stores: stores.clone(),
+                    placements: vec![placement.clone()],
+                    unreachable: away.iter().map(|s| s.store).collect(),
+                    refused: Vec::new(),
+                    removed: Vec::new(),
+                };
+                let moves = plan(&snapshot);
+                for m in &moves {
+                    assert!(
+                        rule.helps(&placement, &stores, m.to),
+                        "{rule:?} held {held:?}: {m:?}"
+                    );
+                }
+                // A move for each Copy missing, unless no open Store helps.
+                let open = (others.iter())
+                    .filter(|s| !away.contains(s))
+                    .any(|s| rule.helps(&placement, &stores, s.store));
+                assert_eq!(moves.is_empty(), !open, "{rule:?} held {held:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn two_offsite_copies_go_to_the_first_two_offsite_stores() {
+    let (vault, a, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
+    let short = held_by(&[&vault]);
+    let mut two_offsite = snapshot(3, &[&vault, &a, &p1, &p2], std::slice::from_ref(&short));
+    two_offsite.rule.as_mut().unwrap().offsite = 2;
+    assert_eq!(plan(&two_offsite), vec![to(&short, &p1), to(&short, &p2)]);
 }
 
 #[test]
@@ -357,4 +493,100 @@ fn a_removed_device_neither_gives_a_version_nor_holds_off_a_fetch() {
     let both = held_by(&[&theirs, &gone]);
     snapshot.placements = vec![both.clone()];
     assert_eq!(plan(&snapshot), vec![fetched(&both, &proton)]);
+}
+
+/// A snapshot with the Rule `--copies n --media m --offsite k`.
+fn ruled(n: u32, m: u32, k: u32, stores: &[&StoreRecord], placement: &Placement) -> Snapshot {
+    let mut s = snapshot(n, stores, std::slice::from_ref(placement));
+    s.rule = Some(Rule {
+        min_copies: n,
+        media: m,
+        offsite: k,
+    });
+    s
+}
+
+#[test]
+fn three_copies_on_two_kinds_one_offsite_from_the_vault_go_offsite_then_to_the_disk() {
+    let (vault, disk, proton) = (vault(ME), disk(ME, "/media/a"), proton(ME));
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(3, 2, 1, &[&vault, &disk, &proton], &short));
+    assert_eq!(moves, vec![to(&short, &proton), to(&short, &disk)]);
+}
+
+#[test]
+fn two_copies_on_two_kinds_take_one_disk_not_two_on_device_disk_and_external_disk() {
+    let (vault, a, b) = (vault(ME), disk(ME, "/media/a"), disk(ME, "/media/b"));
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(2, 2, 0, &[&vault, &a, &b], &short));
+    assert_eq!(moves, vec![to(&short, &a)]);
+}
+
+#[test]
+fn two_offsite_copies_fill_both_offsite_stores_or_the_only_one_and_stop() {
+    let (vault, disk, p1, p2) = (vault(ME), disk(ME, "/media/a"), proton(ME), proton(ME));
+    let short = held_by(&[&vault]);
+
+    let moves = plan(&ruled(2, 1, 2, &[&vault, &disk, &p1, &p2], &short));
+    assert_eq!(moves, vec![to(&short, &p1), to(&short, &p2)]);
+
+    // One offsite Store: it is filled, and the disk adds no offsite Copy.
+    let moves = plan(&ruled(2, 1, 2, &[&vault, &disk, &p1], &short));
+    assert_eq!(moves, vec![to(&short, &p1)]);
+    let filled = held_by(&[&vault, &p1]);
+    assert_eq!(
+        plan(&ruled(2, 1, 2, &[&vault, &disk, &p1], &filled)),
+        vec![]
+    );
+}
+
+#[test]
+fn two_offsite_copies_go_to_the_first_two_of_three_offsite_stores_in_catalog_order() {
+    let (vault, p1, p2, p3) = (vault(ME), proton(ME), proton(ME), proton(ME));
+    let stores = [&vault, &p1, &p2, &p3];
+    let short = held_by(&[&vault]);
+    let moves = plan(&ruled(2, 1, 2, &stores, &short));
+    assert_eq!(moves, vec![to(&short, &p1), to(&short, &p2)]);
+
+    // The first holding it already: the second, not the third.
+    let one = held_by(&[&vault, &p1]);
+    assert_eq!(plan(&ruled(2, 1, 2, &stores, &one)), vec![to(&one, &p2)]);
+}
+
+#[test]
+fn a_store_adding_nothing_short_is_never_picked_and_a_met_version_gets_nothing() {
+    let theirs = vault(OTHER);
+    let (vault, a, b, proton) = (
+        vault(ME),
+        disk(ME, "/media/a"),
+        disk(ME, "/media/b"),
+        proton(ME),
+    );
+    let stores = [&vault, &a, &b, &proton];
+
+    // Copies met, offsite short: Proton, never the second disk.
+    let held = held_by(&[&vault, &a]);
+    assert_eq!(
+        plan(&ruled(2, 1, 1, &stores, &held)),
+        vec![to(&held, &proton)]
+    );
+    // Copies met by two Vaults, kinds short: one disk, not both.
+    let held = held_by(&[&vault, &theirs]);
+    assert_eq!(
+        plan(&ruled(2, 2, 0, &[&vault, &a, &b, &theirs], &held)),
+        vec![to(&held, &a)]
+    );
+    // Copies met, kinds short: Proton, the one new kind, never disk B.
+    let held = held_by(&[&vault, &a, &b]);
+    assert_eq!(
+        plan(&ruled(3, 3, 0, &stores, &held)),
+        vec![to(&held, &proton)]
+    );
+    // Met in every part: nothing, however many Stores are open.
+    let all = held_by(&[&vault, &a, &b, &proton]);
+    for (n, m, k) in [(1, 1, 0), (2, 2, 1), (3, 2, 1), (4, 3, 1)] {
+        assert_eq!(plan(&ruled(n, m, k, &stores, &all)), vec![], "{n} {m} {k}");
+    }
+    let two = held_by(&[&vault, &proton]);
+    assert_eq!(plan(&ruled(2, 2, 1, &stores, &two)), vec![]);
 }

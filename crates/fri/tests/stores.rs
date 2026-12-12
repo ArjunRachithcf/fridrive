@@ -105,6 +105,101 @@ fn fri_refuses_a_rule_of_no_copies() {
     }
 }
 
+#[test]
+fn fri_rules_as_before_shows_and_writes_the_rule_as_before() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    for (args, shown) in [
+        (
+            &["--copies", "2", "--offsite"][..],
+            "Every Version keeps at least 2 Copies, 1 of them offsite\n",
+        ),
+        (
+            &["--offsite", "--copies", "2"][..],
+            "Every Version keeps at least 2 Copies, 1 of them offsite\n",
+        ),
+        (
+            &["--copies", "1"][..],
+            "Every Version keeps at least 1 Copy\n",
+        ),
+        (
+            &["--copies", "1", "--offsite"][..],
+            "Every Version keeps at least 1 Copy, offsite\n",
+        ),
+        (
+            &["--copies", "2", "--media", "1", "--offsite", "0"][..],
+            "Every Version keeps at least 2 Copies\n",
+        ),
+    ] {
+        let out = fri(&home, &[&["rules"][..], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", text(out.stderr));
+        // Nothing said of older Devices: they read it as before.
+        assert_eq!(text(out.stdout), shown, "{args:?}");
+        assert_eq!(text(fri(&home, &["rules"]).stdout), shown, "{args:?}");
+    }
+}
+
+#[test]
+fn fri_rules_sets_kinds_of_media_and_offsite_counts_and_says_older_devices_hold_it_back() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(
+        &home,
+        &["rules", "--offsite", "2", "--media", "2", "--copies", "3"],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    let rule = "Every Version keeps at least 3 Copies, on 2 kinds of media, 2 of them offsite";
+    assert!(said.starts_with(&format!("{rule}\n")), "{said}");
+    assert!(
+        said.contains(
+            "Devices running an older FriDrive cannot read this Rule: they hold back \
+             this Device's changes until they are updated."
+        ),
+        "{said}"
+    );
+    assert_eq!(text(fri(&home, &["rules"]).stdout), format!("{rule}\n"));
+    let status = text(fri(&home, &["status"]).stdout);
+    assert!(status.contains(&format!("Rule:     {rule}")), "{status}");
+}
+
+#[test]
+fn fri_rules_refuses_kinds_of_media_or_offsite_copies_a_rule_cannot_have() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
+    for (args, why) in [
+        (&["--copies", "2", "--media", "0"][..], "at least 1"),
+        (
+            &["--copies", "4", "--media", "4"][..],
+            "at most 3 kinds of media",
+        ),
+        (
+            &["--media", "3", "--copies", "2"][..],
+            "3 kinds of media need at least 3 Copies",
+        ),
+        (
+            &["--copies", "2", "--offsite", "3"][..],
+            "3 offsite Copies need at least 3 Copies",
+        ),
+    ] {
+        let out = fri(&home, &[&["rules"][..], args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let err = text(out.stderr);
+        assert!(err.contains(why), "{args:?}: {err}");
+    }
+    assert_eq!(
+        text(fri(&home, &["rules"]).stdout),
+        "Every Version keeps at least 2 Copies\n"
+    );
+}
+
 /// A fake Proton Drive account, signed out, and a CLI that reaches it,
 /// standing in for `proton-drive`: no test reaches a real account.
 fn proton_account(root: &Path) -> (PathBuf, PathBuf) {
@@ -248,6 +343,78 @@ fn fri_status_shows_when_a_failing_proton_store_is_tried_next_and_raises_an_aler
         assert!(
             Instant::now() < deadline,
             "no retry time or Alert shown: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let (account, cli) = proton_account(&root);
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let _agent = RunningAgent(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", &home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PROTON_CLI", &cli)
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .env("FRIDRIVE_RETRY_MS", "200")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(&home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(
+        &home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &home)
+        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let rule = ["rules", "--copies", "3", "--media", "2", "--offsite", "1"];
+    let out = fri(&home, &rule);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(
+        fri(&home, &["add", watched.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let met = "Rule:     Every Version keeps at least 3 Copies, on 2 kinds of media, \
+               1 of them offsite (met)";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = text(fri(&home, &["status"]).stdout);
+        // Met with the Version recorded and a Copy in each Store, not
+        // because no Version is recorded yet.
+        let disk_line = format!("  {} (local disk): last Copy", disk.display());
+        if status.contains(met)
+            && status.contains("Versions: 1\n")
+            && status.contains(&disk_line)
+            && status.contains("  /my-files/FriDrive (Proton Drive, offsite): last Copy")
+        {
+            assert!(!status.contains("tax.pdf"), "{status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Rule is still short: {status}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
