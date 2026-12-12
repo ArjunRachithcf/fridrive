@@ -382,6 +382,11 @@ pub struct Recovered {
     /// What was left out, such as a Catalog Copy a Store holds damaged,
     /// each said in words.
     pub warnings: Vec<String>,
+    /// The Proton Stores another Device reached that this one reaches from
+    /// now on, each said in words: recovery takes every other Device as
+    /// lost (ADR 0009, 0023).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over: Vec<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to

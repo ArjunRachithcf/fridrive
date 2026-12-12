@@ -42,18 +42,17 @@ commands:
                  the Library for good, as when it was lost or its key was
                  copied: nothing it does after counts, on any Device, and it
                  can come back only by joining again as a new Device
-  recover <store folder>...
+  recover [<store folder>...] [--proton [<folder>]]
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
-                 standard input) and the Stores it kept Copies in; its
+                 standard input) and the Stores it kept Copies in: folders
+                 on disks, and with --proton a folder in your Proton Drive
+                 (by default /my-files/FriDrive), reached through the
+                 Proton Drive CLI, signing in as `store add --proton`
+                 does. This Device keeps Copies in them from now on. Its
                  Files are Placeholders here until `fri get` fetches them.
                  On a Device that stopped with no other Device to approve
                  it joining again, it replaces the old Device
-  recover --proton [<folder>]
-                 the same, from a folder in your Proton Drive (by default
-                 /my-files/FriDrive) that a lost Device kept Copies in,
-                 through the Proton Drive CLI, signing in as `store add
-                 --proton` does; this Device keeps Copies there from now on
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state: when this Device last synced
                  with each other one, when each Store last had a Copy put
@@ -144,12 +143,22 @@ fn main() {
         Some("devices") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_device(&args[2]))
         }
-        Some("recover") if (2..=3).contains(&args.len()) && args[1] == "--proton" => runtime
-            .block_on(recover(
-                &[],
-                Some(args.get(2).map_or(PROTON_FOLDER, String::as_str)),
-            )),
-        Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..], None)),
+        Some("recover") if args.len() >= 2 => {
+            // Folders on disks, then --proton with at most one folder.
+            let at = args.iter().position(|a| a == "--proton");
+            let (folders, proton) = match at {
+                None => (&args[1..], None),
+                Some(at) if args.len() - at <= 2 => (
+                    &args[1..at],
+                    Some(args.get(at + 1).map_or(PROTON_FOLDER, String::as_str)),
+                ),
+                Some(_) => {
+                    eprintln!("fri: --proton takes one Proton Drive folder at most, given last");
+                    std::process::exit(2);
+                }
+            };
+            runtime.block_on(recover(folders, proton))
+        }
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if (3..=4).contains(&args.len()) && args[1..3] == ["add", "--proton"] => {
             runtime.block_on(add_proton_store(
@@ -396,7 +405,7 @@ async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Recovers from the Store folders `folders`, or from the Proton Drive
+/// Recovers from the Store folders `folders` and the Proton Drive
 /// folder `proton`. While the Proton Drive CLI is signed out, runs its
 /// `auth login` here, then tries once more.
 async fn recover(
@@ -518,6 +527,15 @@ fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
     );
     for warning in &r.warnings {
         out.push_str(&format!("  left out: {warning}\n"));
+    }
+    for store in &r.taken_over {
+        out.push_str(&format!("  this Device keeps Copies in {store}\n"));
+    }
+    if !r.taken_over.is_empty() {
+        out.push_str(
+            "A Device still running elsewhere keeps its own Stores until it approves this \
+             one; recover only once every Device is lost, else use `fri join`.\n",
+        );
     }
     out
 }

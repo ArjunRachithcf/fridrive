@@ -215,6 +215,9 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
     assert!(error.contains("not a Recovery phrase"), "{error}");
     assert!(error.contains("nothing was changed"), "{error}");
     assert!(text(fri(&b, &["status"]).stdout).contains("no Library"));
+    let out = fri_recover_proton(&b, &cli, &phrase, &["--proton", "/my-files/Backup", "/x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(out.stderr).contains("--proton takes one Proton Drive folder at most"));
 
     // Signed out: fri runs the CLI's sign-in, then recovers.
     let out = fri_recover_proton(&b, &cli, &phrase, &["--proton", "/my-files/Backup"]);
@@ -229,5 +232,12 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
         said.contains("Recovered the Library: 0 Files, 0 Versions"),
         "{said}"
     );
+    assert!(
+        said.contains(
+            "this Device keeps Copies in /my-files/Backup in Proton Drive, which Device "
+        ),
+        "{said}"
+    );
+    assert!(said.contains("else use `fri join`"), "{said}");
     assert!(text(fri(&b, &["status"]).stdout).contains("Devices:  2"));
 }

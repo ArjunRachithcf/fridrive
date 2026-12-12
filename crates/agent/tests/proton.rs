@@ -1924,6 +1924,16 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Every file in `dir`, by name, with its contents.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    (names(dir).into_iter())
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
 /// How many Copies each Version has, as the Catalog Copies in `dir` record
 /// them.
 async fn copies_in(dir: &Path, key: &[u8; 32], library: LibraryId) -> Vec<usize> {
@@ -1970,9 +1980,16 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
         .try_into()
         .unwrap();
     let library = library_id(&a_home);
-    // Once B's Catalog Copy there records the Copy in Proton.
+    // A second Version, passed through the same way.
+    let tax = dirs.watched.join("tax.pdf");
+    std::fs::write(&tax, noise(80_000, 9)).unwrap();
+    every_version_has(&dirs.home, 2, 2).await;
+    emptied(&dirs.home.join("vault/transit")).await;
+    let history = b.client().await.versions(&tax).await.unwrap();
+    assert_eq!(history.versions.len(), 2);
+    // Once B's Catalog Copy there records both Copies in Proton.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while copies_in(&dirs.proton(), &key, library).await != [2] {
+    while copies_in(&dirs.proton(), &key, library).await != [2, 2] {
         assert!(Instant::now() < deadline, "B's Catalog Copy never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1989,6 +2006,7 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
         .map(str::to_owned)
         .collect();
     let before = names(&dirs.proton());
+    let held = contents(&dirs.proton());
 
     // A new Device, signed in to the same Proton account. A wrong phrase,
     // or a folder that is no Store, fails and changes nothing.
@@ -2022,24 +2040,31 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
     }
     assert!(!new_home.join("keys").exists());
     assert!(!new_home.join("library.sqlite").exists());
-    assert_eq!(names(&dirs.proton()), before);
+    assert_eq!(contents(&dirs.proton()), held);
 
     let recovered = client
         .recover_from(&phrase, &[], &[FOLDER.to_owned()])
         .await
         .unwrap();
-    assert_eq!((recovered.files, recovered.versions), (1, 1));
+    assert_eq!((recovered.files, recovered.versions), (1, 2));
     assert!(recovered.warnings.is_empty(), "{:?}", recovered.warnings);
+    // Taking the lost Device's Store over is said.
+    let [taken] = &recovered.taken_over[..] else {
+        panic!("{:?}", recovered.taken_over)
+    };
+    assert!(taken.starts_with("/my-files/FriDrive in Proton Drive, which Device "));
     let files = client.files().await.unwrap().files;
     assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, tax);
     assert!(files[0].placeholder);
+    assert_eq!(client.versions(&tax).await.unwrap(), history);
 
     // The Version B only passed through comes back byte for byte.
     let out = dirs.home.with_file_name("out");
     std::fs::create_dir(&out).unwrap();
     let to = out.join("tax.pdf");
-    let got = client.get(&files[0].path, &to).await.unwrap();
-    assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
+    let got = client.get(&tax, &to).await.unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), noise(80_000, 9));
     assert!(got.store.is_some(), "{got:?}");
 
     // This Device reaches the Proton Store now, and keeps its own Catalog

@@ -331,7 +331,7 @@ impl Library {
         ops: Vec<OpBatch>,
         stores: Vec<(StoreId, Place)>,
         replaces: Option<DeviceId>,
-    ) -> Result<(Library, Vec<String>), String> {
+    ) -> Result<(Library, Notes), String> {
         let recovered = Founding::Recovered {
             ops,
             stores,
@@ -366,7 +366,7 @@ impl Library {
         library_key: [u8; 32],
         device: [u8; 32],
         founding: Founding,
-    ) -> Result<(Library, Vec<String>), String> {
+    ) -> Result<(Library, Notes), String> {
         Library::can_found(home)?;
         let keys = keys_dir(home);
         std::fs::DirBuilder::new()
@@ -378,7 +378,7 @@ impl Library {
         std::fs::write(&founding_mark, b"")
             .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
-        let mut warnings = Vec::new();
+        let mut notes = Notes::default();
         let built = async {
             let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
             let _ = std::fs::remove_file(keys.join(APPROVED));
@@ -443,7 +443,7 @@ impl Library {
                     stores,
                     replaces,
                 } => {
-                    warnings = take_in(&catalog, ops, this, stores).await?;
+                    notes = take_in(&catalog, ops, this, stores).await?;
                     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
                     if let Some(old) = replaces.filter(|old| current.contains(old)) {
                         let facts = removal(&catalog, old)?;
@@ -467,7 +467,7 @@ impl Library {
         let library = Library::open(home)
             .await?
             .ok_or_else(|| "the new Library vanished".to_owned())?;
-        Ok((library, warnings))
+        Ok((library, notes))
     }
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
@@ -635,7 +635,7 @@ async fn take_in(
     ops: Vec<OpBatch>,
     this: DeviceId,
     stores: Vec<(StoreId, Place)>,
-) -> Result<Vec<String>, String> {
+) -> Result<Notes, String> {
     let mut warnings = Vec::new();
     let mut warn = |why: String| {
         if !warnings.contains(&why) {
@@ -677,22 +677,35 @@ async fn take_in(
     }
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
     let mut reached = Vec::new();
+    let mut taken_over = Vec::new();
     for (store, place) in stores {
         let kind = known.iter().find(|s| s.store == store).map(|s| &s.kind);
-        // A Proton Store's folder is its path; a folder on a disk holding
-        // a Proton Store's packs, as one downloaded, is not that Store.
-        let path = match (kind, &place) {
-            (Some(StoreKind::LocalDisk { .. }), Place::Disk(path)) => Some(path.clone()),
-            (Some(StoreKind::Proton { .. }), Place::Proton(folder)) => Some(PathBuf::from(folder)),
-            _ => None,
-        };
-        match path {
-            Some(path) => reached.push(Fact::StoreReached {
-                store,
-                device: this,
-                path,
-            }),
-            None => warn(format!(
+        // A folder on a disk holding a Proton Store's packs, as one
+        // downloaded, is not that Store.
+        match (kind, place) {
+            (Some(StoreKind::LocalDisk { .. }), Place::Disk(path)) => {
+                reached.push(Fact::StoreReached {
+                    store,
+                    device: this,
+                    path,
+                });
+            }
+            // Every other Device is taken as lost, as their Vaults are
+            // below; one still running elsewhere holds this back until it
+            // approves this Device (ADR 0009, 0023). Said, not silent.
+            (Some(StoreKind::Proton { device, .. }), Place::Proton(folder)) => {
+                let place = Place::Proton(folder.clone());
+                taken_over.push(format!(
+                    "{place}, which Device {} reached",
+                    &device.to_string()[..8]
+                ));
+                reached.push(Fact::ProtonReached {
+                    store,
+                    device: this,
+                    folder,
+                });
+            }
+            (_, place) => warn(format!(
                 "the recovered Catalog does not know the Store in {place}, so its Copies \
                  are not used"
             )),
@@ -718,7 +731,19 @@ async fn take_in(
         .record(Origin::User, reached)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(warnings)
+    Ok(Notes {
+        left_out: warnings,
+        taken_over,
+    })
+}
+
+/// What a recovery says besides its counts, each in words.
+#[derive(Default)]
+pub struct Notes {
+    /// What was left out, such as a Catalog Copy a Store holds damaged.
+    pub left_out: Vec<String>,
+    /// Proton Stores another Device reached that this Device reaches now.
+    pub taken_over: Vec<String>,
 }
 
 /// The Store that is `device`'s Vault, whose id is `vault`.

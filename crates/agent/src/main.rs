@@ -894,7 +894,7 @@ impl Agent {
         };
         let recovered =
             Library::recover(&self.home, library_key, read.ops, read.stores, replaces).await;
-        let (recovered, warnings) = match recovered {
+        let (recovered, notes) = match recovered {
             Ok(recovered) => recovered,
             Err(e) => {
                 if let Some(aside) = aside {
@@ -909,7 +909,8 @@ impl Agent {
         Ok(to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
-            warnings: read.warnings.into_iter().chain(warnings).collect(),
+            warnings: read.warnings.into_iter().chain(notes.left_out).collect(),
+            taken_over: notes.taken_over,
         }))
     }
 
