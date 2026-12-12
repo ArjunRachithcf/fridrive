@@ -361,6 +361,13 @@ pub enum Fact {
     /// sync (ADR 0003); a `CopyAdded` after it does. Recording it again
     /// changes nothing; an unknown Version or Store is an error.
     CopyLost { version: VersionId, store: StoreId },
+    /// The person asked for the Copy of a Version in a Vault (`fri get`):
+    /// it is theirs, so one kept there as a last resort is kept no more and
+    /// never released (ADR 0022). A Copy not kept, or not held, is left as
+    /// it is; an unknown Version or Store is an error. A kind of op of its
+    /// own, so a FriDrive from before it holds it back as unreadable and
+    /// keeps counting the Copy as kept, which loses nothing.
+    CopyGot { version: VersionId, store: StoreId },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
     JobWanted { job: JobId, kind: JobKind },
@@ -1304,6 +1311,14 @@ fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<
 /// A write `Catalog::write` makes.
 enum Write {
     Fact(Fact),
+    /// `Fact::CopyLost` (`lost`) or `Fact::CopyGot`, only while the Copy
+    /// of `version` in `store` is still kept (`Catalog::release`,
+    /// `Catalog::got`).
+    IfKept {
+        version: VersionId,
+        store: StoreId,
+        lost: bool,
+    },
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -1705,8 +1720,41 @@ impl Catalog {
         Ok(Receipt { facts: n })
     }
 
-    /// Records `writes` as `record` documents.
-    fn write(&self, writes: Vec<Write>) -> Result<()> {
+    /// Records each of `versions` gone from the Vault `store`, as
+    /// `Fact::CopyLost`, only while its Copy there is still kept as a last
+    /// resort (`KeptInVaults`), checked in the same write: a Copy the
+    /// person got since (`Fact::CopyGot`) stays, whatever the plan to
+    /// release it was made from (ADR 0022).
+    pub async fn release(&self, store: StoreId, versions: &[VersionId]) -> Result<()> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let writes = (versions.iter())
+            .map(|&version| Write::IfKept {
+                version,
+                store,
+                lost: true,
+            })
+            .collect();
+        self.write(writes).map(drop)
+    }
+
+    /// Records that the person got the Copy of `version` in the Vault
+    /// `store` (`Fact::CopyGot`), only while it is still kept, checked in
+    /// the same write. Returns whether it was: a Copy released first is
+    /// not got back, nor one that never was kept.
+    pub async fn got(&self, version: VersionId, store: StoreId) -> Result<bool> {
+        let write = Write::IfKept {
+            version,
+            store,
+            lost: false,
+        };
+        Ok(self.write(vec![write])? > 0)
+    }
+
+    /// Records `writes` as `record` documents. Returns how many of its
+    /// `Write::IfKept` found the Copy kept.
+    fn write(&self, writes: Vec<Write>) -> Result<usize> {
         let me = self.key.device();
         let mut db = self.lock();
         let tx = writing(&mut db)?;
@@ -1731,12 +1779,28 @@ impl Catalog {
         // Where the first removal recorded here is: whether it counts is
         // known only once it is in the log.
         let mut removal = None;
+        let body_of = |fact: Fact| -> Result<log::Body> {
+            let fact = canonical_fact(&fact)?;
+            apply::check(&tx, &fact, me)?;
+            apply::body(&tx, fact, me)
+        };
+        let mut kept = 0;
         for write in writes {
             let body = match write {
-                Write::Fact(fact) => {
-                    let fact = canonical_fact(&fact)?;
-                    apply::check(&tx, &fact, me)?;
-                    apply::body(&tx, fact, me)?
+                Write::Fact(fact) => body_of(fact)?,
+                Write::IfKept {
+                    version,
+                    store,
+                    lost,
+                } => {
+                    if !(apply::kept(&tx, version, store)?) {
+                        continue;
+                    }
+                    kept += 1;
+                    match lost {
+                        true => body_of(Fact::CopyLost { version, store })?,
+                        false => body_of(Fact::CopyGot { version, store })?,
+                    }
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };
@@ -1775,7 +1839,7 @@ impl Catalog {
         if changed {
             self.changed.send_replace(());
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// Why this Device stopped writing, if it did: once stopped, it stays

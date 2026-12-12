@@ -232,6 +232,7 @@ fn grants_authority(body: &Body) -> bool {
                 | Fact::FilePutBack { .. }
                 | Fact::CopyAdded { .. }
                 | Fact::CopyLost { .. }
+                | Fact::CopyGot { .. }
                 | Fact::JobWanted { .. }
                 | Fact::JobClaimed { .. }
                 | Fact::JobEnded { .. }
