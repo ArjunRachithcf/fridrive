@@ -233,11 +233,36 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
         "{said}"
     );
     assert!(
+        said.contains("  /my-files/Backup in Proton Drive, which Device "),
+        "{said}"
+    );
+    // It waits for the code: shown, and shown again by `fri status`.
+    let code = said
+        .split("fri approve ")
+        .nth(1)
+        .and_then(|rest| rest.get(..7))
+        .unwrap_or_else(|| panic!("no code in {said}"))
+        .to_owned();
+    assert!(said.contains("then `fri join <ticket>` here"), "{said}");
+    let status = text(fri(&b, &["status"]).stdout);
+    assert!(status.contains("Devices:  2"), "{status}");
+    assert!(status.contains(&format!("fri approve {code}")), "{status}");
+    // Until then the lost Device's Vault still counts, and that is said.
+    assert!(
+        status.contains("The Rule still counts the Copies in the Vaults of Device "),
+        "{status}"
+    );
+
+    // No other Device runs: typed back here, the code takes it over.
+    let out = fri(&b, &["approve", &code]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    assert!(
         said.contains(
-            "this Device keeps Copies in /my-files/Backup in Proton Drive, which Device "
+            "This Device keeps Copies in /my-files/Backup in Proton Drive, which Device "
         ),
         "{said}"
     );
-    assert!(said.contains("else use `fri join`"), "{said}");
-    assert!(text(fri(&b, &["status"]).stdout).contains("Devices:  2"));
+    let status = text(fri(&b, &["status"]).stdout);
+    assert!(!status.contains("fri approve"), "{status}");
 }
