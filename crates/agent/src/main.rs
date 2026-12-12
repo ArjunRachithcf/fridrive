@@ -1035,8 +1035,6 @@ async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
     }
 }
 
-/// How many Files have a Version below `rule`'s minimum, and the first
-/// `SHORT_LISTED` of them, each with the fewest Copies any Version has.
 /// The Device that reaches the Store `marked`, when this Library records
 /// it and that is not `device`: one place is one Store (ADR 0022 P3).
 fn reached_elsewhere(
@@ -1055,6 +1053,8 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
     )
 }
 
+/// How many Files have a Version below `rule`'s minimum, and the first
+/// `SHORT_LISTED` of them, each with the fewest Copies any Version has.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
