@@ -713,6 +713,7 @@ impl Shared {
                 names_of: HashMap::new(),
                 names_at: 0,
                 unplaced: HashSet::new(),
+                unplaced_at: 0,
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
@@ -1320,10 +1321,12 @@ struct Worker {
     /// Version fetched before through transit packs.
     names_at: u64,
     /// The Versions in `names_of` with a chunk the Vault held in no pack:
-    /// found again at the next check, as a plain write, such as `fri get`
-    /// of the Version, may have given it one since without counting in
+    /// found again once the Vault's count of writes storing a new chunk
+    /// (`Vault::gained`) moves past `unplaced_at`, as a plain write, such as
+    /// `fri get` of the Version, may have given it one without counting in
     /// `names_at`.
     unplaced: HashSet<VersionId>,
+    unplaced_at: u64,
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
@@ -2093,13 +2096,20 @@ impl Worker {
         let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
         let stores = catalog.read(Stores).map_err(|e| e.to_string())?;
         shared.keep_turns(&stores);
-        let writes = lock(&shared.vault).writes();
+        let (writes, gained) = {
+            let vault = lock(&shared.vault);
+            (vault.writes(), vault.gained())
+        };
         if writes != self.names_at {
             self.names_of.clear();
+            self.unplaced.clear();
             self.names_at = writes;
         }
-        for version in self.unplaced.drain() {
-            self.names_of.remove(&version);
+        if gained != self.unplaced_at {
+            for version in self.unplaced.drain() {
+                self.names_of.remove(&version);
+            }
+            self.unplaced_at = gained;
         }
         let mut lost = Vec::new();
         let held = match store.list() {
@@ -2361,8 +2371,9 @@ impl Worker {
 
     /// The numbers and names of every pack of this Vault holding a chunk of
     /// `copy`'s Version, own and transit alike, so whichever of them a
-    /// Store holds is checked; found in the Vault once per Version, or
-    /// once per check while the Vault holds a chunk of it in no pack.
+    /// Store holds is checked; found in the Vault once per Version, and
+    /// again after the Vault stored a new chunk while it held a chunk of
+    /// it in no pack (`unplaced`).
     /// `None` when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {

@@ -291,9 +291,17 @@ fn data_packs(disk: &Path) -> BTreeSet<PathBuf> {
 async fn a_pack_lost_from_a_store_after_a_recovered_version_is_fetched_is_put_back() {
     let root = tempfile::tempdir().unwrap();
     let real = std::fs::canonicalize(root.path()).unwrap();
-    let [home, watched, disk1, disk2, new_home, out] =
-        ["home", "watched", "disk1", "disk2", "new", "out"].map(|name| real.join(name));
-    for dir in [&watched, &disk1, &disk2, &out] {
+    let [home, watched, disk1, disk2, new_home, new_watched, out] = [
+        "home",
+        "watched",
+        "disk1",
+        "disk2",
+        "new",
+        "new-watched",
+        "out",
+    ]
+    .map(|name| real.join(name));
+    for dir in [&watched, &disk1, &disk2, &new_watched, &out] {
         std::fs::create_dir(dir).unwrap();
     }
     let tax = watched.join("tax.pdf");
@@ -320,30 +328,53 @@ async fn a_pack_lost_from_a_store_after_a_recovered_version_is_fetched_is_put_ba
     drop(agent);
     std::fs::remove_dir_all(&home).unwrap();
 
-    // A new Device, checking its Stores often, recovers: its Vault holds
-    // none of the Version while it checks them.
-    let agent = start_env(&new_home, &[("FRIDRIVE_CHECK_MS", "100")]).await;
+    // A new Device, checking its Stores often, recovers. Its disk has no
+    // room to keep Versions as a last resort, so its Vault holds none of
+    // the Version while it checks the Stores.
+    let env = [
+        ("FRIDRIVE_CHECK_MS", "100"),
+        ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
+    ];
+    let agent = start_env(&new_home, &env).await;
     let mut client = agent.client().await;
     client
         .recover(&phrase, &[disk1.clone(), disk2.clone()])
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    // It fetches the Version from a Store into its Vault: a plain write.
-    client.get(&tax, &out.join("tax.pdf")).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    // The packs of the Version go from one Store; nobody tells the Agent.
-    let gone = data_packs(&disk1);
-    assert!(!gone.is_empty());
-    for pack in &gone {
+    // A check has run once a pack of a File of its own, lost, is put back.
+    let recovered = data_packs(&disk1);
+    std::fs::write(new_watched.join("photo.jpg"), b"a photo".repeat(1000)).unwrap();
+    client.add(&new_watched).await.unwrap();
+    let own = put_beyond(&disk1, &recovered).await;
+    for pack in &own {
         std::fs::remove_file(pack).unwrap();
     }
+    put_beyond(&disk1, &recovered).await;
+
+    // It fetches the Version from a Store into its Vault: a plain write.
+    client.get(&tax, &out.join("tax.pdf")).await.unwrap();
+
+    // The packs of the Version go from one Store; nobody tells the Agent.
+    let before = data_packs(&disk1);
+    for pack in &recovered {
+        std::fs::remove_file(pack).unwrap();
+    }
+    put_beyond(&disk1, &before).await;
+}
+
+/// Waits until `disk` holds packs of Versions besides `these`, and
+/// returns them.
+async fn put_beyond(disk: &Path, these: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while data_packs(&disk1).is_empty() {
+    loop {
+        let more: BTreeSet<PathBuf> = data_packs(disk).difference(these).cloned().collect();
+        if !more.is_empty() {
+            return more;
+        }
         assert!(
             Instant::now() < deadline,
-            "the lost Copy was never put back"
+            "no pack was put in {}",
+            disk.display()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

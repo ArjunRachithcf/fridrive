@@ -741,6 +741,30 @@ fn the_length_of_the_pack_being_filled_is_refused_until_it_closes() {
 }
 
 #[test]
+fn gained_counts_the_writes_that_store_a_chunk_the_vault_had_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(100_000, 74);
+    let start = vault.gained();
+
+    let version = vault.write(&key, content.as_slice()).unwrap();
+    let after_first = vault.gained();
+    assert!(after_first > start);
+    assert!(
+        vault
+            .places(&version)
+            .unwrap()
+            .iter()
+            .all(|p| !p.is_empty())
+    );
+
+    // The same content again stores nothing new.
+    vault.write(&key, content.as_slice()).unwrap();
+    assert_eq!(vault.gained(), after_first);
+}
+
+#[test]
 fn places_gives_every_pack_a_chunk_is_in_and_writes_count_only_those_adding_one() {
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();

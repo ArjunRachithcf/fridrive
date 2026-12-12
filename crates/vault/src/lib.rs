@@ -422,6 +422,8 @@ pub struct Vault {
     last: u32,
     /// See [`Vault::writes`].
     writes: u64,
+    /// See [`Vault::gained`].
+    gained: u64,
 }
 
 /// The lock on a Vault's directory, given up when dropped. Closing the
@@ -598,6 +600,7 @@ impl Vault {
             transit,
             last,
             writes: 0,
+            gained: 0,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
             tail_closed,
@@ -643,12 +646,13 @@ impl Vault {
             Ok((chunks, len, packed)) => {
                 let closes = packed.own.then_some(packed.tail).flatten();
                 let filling = (!packed.own).then_some(packed.tail).flatten();
+                let gained = !packed.added.is_empty();
                 self.commit(&packed.added, closes, filling.map(|(n, _)| n))
-                    .map(|()| (chunks, len, packed.tail, packed.own))
+                    .map(|()| (chunks, len, packed.tail, packed.own, gained))
             }
             Err(e) => Err(e),
         };
-        let (chunks, len, tail, own) = match stored {
+        let (chunks, len, tail, own, gained) = match stored {
             Ok(stored) => stored,
             Err(e) => {
                 if self.cut_to_tail().is_ok() {
@@ -668,6 +672,9 @@ impl Vault {
         // what `places` says of a Version written before.
         if self.in_transit(&chunks)? {
             self.writes += 1;
+        }
+        if gained {
+            self.gained += 1;
         }
         let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
         Ok(Version {
@@ -921,6 +928,13 @@ impl Vault {
     /// gained a pack ([`Vault::places`]).
     pub fn writes(&self) -> u64 {
         self.writes
+    }
+
+    /// Counts the own writes since the Vault opened that stored a chunk
+    /// it held in no own pack before. While it and [`Vault::writes`] stay
+    /// the same, a chunk [`Vault::places`] gives no pack still has none.
+    pub fn gained(&self) -> u64 {
+        self.gained
     }
 
     /// This Vault's random id, made with it: a Vault made again in the
