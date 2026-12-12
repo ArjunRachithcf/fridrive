@@ -10,10 +10,10 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
-    JoinCode, Line, Media, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response,
-    Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitsFor,
-    home, method, read_line, socket_path,
+    JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
+    Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
+    ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf,
+    WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -50,6 +50,9 @@ struct Agent {
     library: Arc<tokio::sync::Mutex<Option<Library>>>,
     /// The request to join another Device's Library, while one is out.
     joining: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
+    /// Since when, as far as this Agent has seen, the Library's Stores
+    /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
+    unmeetable_since: std::sync::Mutex<Option<u64>>,
 }
 
 impl Agent {
@@ -165,6 +168,16 @@ impl Agent {
                 })
             })
             .collect();
+        let mut since = self.unmeetable_since.lock().expect("never poisoned");
+        match (rule, &unmeetable) {
+            (Some(rule), Some(have)) => alerts.push(Alert {
+                what: "The Library's Stores cannot meet the Rule".into(),
+                since_ms: *since.get_or_insert(now_ms),
+                why: unmet_parts(rule, have),
+            }),
+            _ => *since = None,
+        }
+        drop(since);
         alerts.sort_by_key(|a| a.since_ms);
         Ok(to_value(Status {
             alerts,
@@ -397,6 +410,12 @@ impl Agent {
                 let (library_id, store) = marker.split_once(' ')?;
                 (library_id == library.id).then_some(store.parse().ok()?)
             });
+        if let Some(device) = reached_elsewhere(&stores, marked, library.device) {
+            return Err(invalid(already_a_store(
+                &folder.display().to_string(),
+                device,
+            )));
+        }
         let moved = marked.filter(|marked| {
             stores.iter().any(|s| {
                 s.store == *marked
@@ -488,24 +507,29 @@ impl Agent {
         let store = tokio::task::spawn_blocking(move || {
             // A marker this Library wrote for a Store it never recorded
             // (the Agent stopped in between) is taken up again.
-            let marked = fridrive_store::ProtonDrive::id_in(cli.clone(), &folder)?;
-            let unrecorded = marked
-                .and_then(|marker| {
+            let marked =
+                fridrive_store::ProtonDrive::id_in(cli.clone(), &folder)?.and_then(|marker| {
                     let (of, store) = marker.split_once(' ')?;
                     (of == library_id).then(|| store.parse::<StoreId>().ok())?
-                })
-                .filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
+                });
+            if let Some(device) = reached_elsewhere(&recorded, marked, device) {
+                let place = format!("{folder} in Proton Drive");
+                return Ok(Err(already_a_store(&place, device)));
+            }
+            let unrecorded =
+                marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
             let store = unrecorded.unwrap_or_else(StoreId::new);
             fridrive_store::ProtonDrive::create(
                 cli,
                 &folder,
                 &reached::marker(&library_id, store),
             )?;
-            Ok(store)
+            Ok(Ok(store))
         })
         .await
         .map_err(internal)?
-        .map_err(failed)?;
+        .map_err(failed)?
+        .map_err(invalid)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
@@ -1055,6 +1079,24 @@ async fn bring_back(home: &Path, aside: &Path) -> Option<Library> {
     }
 }
 
+/// The Device that reaches the Store `marked`, when this Library records
+/// it and that is not `device`: one place is one Store (ADR 0022 P3).
+fn reached_elsewhere(
+    stores: &[StoreRecord],
+    marked: Option<StoreId>,
+    device: DeviceId,
+) -> Option<DeviceId> {
+    let store = stores.iter().find(|s| Some(s.store) == marked)?;
+    (store.kind.device() != device).then(|| store.kind.device())
+}
+
+fn already_a_store(place: &str, device: DeviceId) -> String {
+    format!(
+        "{place} is already a Store of this Library, reached by Device {device}; \
+         its Copies count once"
+    )
+}
+
 /// How many Files have a Version short of `rule`, and the first
 /// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
 /// offsite Copies any short Version has, and the Device it waits for when
@@ -1184,11 +1226,61 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
     let offsite = count(current.iter().filter(|s| s.kind.offsite()).count());
     let met =
         stores >= rule.min_copies && count(kinds.len()) >= rule.media && offsite >= rule.offsite;
-    (!met).then(|| Unmeetable {
+    if met {
+        return None;
+    }
+    let media: Vec<Media> = kinds.into_iter().map(media).collect();
+    // Each need counted after the ones before it: an offsite Store is
+    // also a Store, and a cloud one a kind of media.
+    let mut needs = Vec::new();
+    let (mut more_stores, mut more_kinds, mut cloud) =
+        (stores, count(media.len()), media.contains(&Media::Cloud));
+    if offsite < rule.offsite {
+        let more = rule.offsite - offsite;
+        needs.push(Need::Offsite(more));
+        more_stores += more;
+        more_kinds += u32::from(!cloud);
+        cloud = true;
+    }
+    if more_kinds < rule.media {
+        let more = rule.media - more_kinds;
+        let of = [Media::DeviceDisk, Media::ExternalDisk, Media::Cloud]
+            .into_iter()
+            .filter(|m| !media.contains(m) && (*m != Media::Cloud || !cloud))
+            .collect();
+        needs.push(Need::Media { more, of });
+        more_stores += more;
+    }
+    if more_stores < rule.min_copies {
+        needs.push(Need::Stores(rule.min_copies - more_stores));
+    }
+    Some(Unmeetable {
         stores,
-        media: kinds.into_iter().map(media).collect(),
+        media,
         offsite,
+        needs,
     })
+}
+
+/// The parts of `rule` the Stores cannot meet, as the Rule's Alert says
+/// them, then where to see what to add.
+fn unmet_parts(rule: fridrive_catalog::Rule, have: &Unmeetable) -> String {
+    let kinds = u32::try_from(have.media.len()).unwrap_or(u32::MAX);
+    let mut parts = Vec::new();
+    if have.stores < rule.min_copies {
+        parts.push(format!("{} of {} Stores", have.stores, rule.min_copies));
+    }
+    if kinds < rule.media {
+        parts.push(format!("{kinds} of {} kinds of media", rule.media));
+    }
+    if have.offsite < rule.offsite {
+        parts.push(format!(
+            "{} of {} offsite Stores",
+            have.offsite, rule.offsite
+        ));
+    }
+    parts.push("`fri rules` says what to add".into());
+    parts.join("; ")
 }
 
 fn media(media: fridrive_catalog::Media) -> Media {
@@ -1286,6 +1378,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         home,
         library: Arc::new(tokio::sync::Mutex::new(library)),
         joining: tokio::sync::Mutex::new(None),
+        unmeetable_since: std::sync::Mutex::new(None),
     });
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

@@ -419,7 +419,20 @@ impl Library {
                 .await
                 .map_err(|e| e.to_string())?;
             match founding {
-                Founding::New => {}
+                // A new Library starts with the default Rule (ADR 0022, P1);
+                // one joined or recovered has the Rule its Catalog brings.
+                Founding::New => catalog
+                    .record(
+                        Origin::User,
+                        vec![Fact::RuleSet {
+                            min_copies: 2,
+                            media: 2,
+                            offsite: 1,
+                        }],
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())?,
                 // Before the Catalog is in place, so a Library joined never
                 // lacks it until it has taken the Catalog in.
                 Founding::Joined { by } => crate::link::mark_joining(home, by)?,
