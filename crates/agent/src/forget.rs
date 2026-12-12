@@ -661,6 +661,11 @@ mod tests {
                     _ => noise(1_500_000, 10 + i % 3),
                 };
                 let content = [base, noise(400_000, 100 * i + j)].concat();
+                // Its packs hold nothing else, so they go whole, however
+                // the File keys cut the chunks.
+                if i == 1 && j == 0 {
+                    lock(&world.vault).close().unwrap();
+                }
                 let (v, written) = world.save(file, &key, &content).await;
                 // Every Version of one File, so whole packs go.
                 if i == 1 || (i + j) % 2 == 0 {
@@ -668,7 +673,7 @@ mod tests {
                     order.push(v);
                 }
                 saved.push(serde_json::to_vec(&written).unwrap());
-                if j == 1 {
+                if j == 1 || (i == 1 && j == 2) {
                     lock(&world.vault).close().unwrap();
                 }
             }
