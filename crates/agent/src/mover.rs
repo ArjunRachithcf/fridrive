@@ -211,8 +211,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
-    LastHeard, Lease, LibraryRule, Origin, Placement, Placements, Removed, StoreId, StoreKind,
-    StoreRecord, Stores, VersionById, VersionId, Versions,
+    LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, Removed, StoreId,
+    StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
@@ -568,6 +568,59 @@ struct State {
 }
 
 impl Shared {
+    /// Records again each Copy this Vault holds whole that another Device
+    /// recorded lost: only this Device can tell what its Vault holds. A
+    /// recovered Device whose code was typed back while this one still
+    /// ran takes this Vault as lost (ADR 0023, #153); this Device takes
+    /// that in once any Device approves it, and answers so. Recorded after
+    /// the loss it answers, by the clock changes are ordered by, so it
+    /// wins on every Device. A Copy recorded again is not one kept as a
+    /// last resort, so it is not released.
+    fn held_again(&self) {
+        if self.catalog.stopped().ok().flatten().is_some() {
+            return;
+        }
+        let vault_store = self.here.vault_store;
+        let lost = self.catalog.read(LostByAnother {
+            store: vault_store,
+            device: self.device,
+        });
+        let lost = match lost {
+            Ok(lost) => lost,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read this Vault's Copies: {e}");
+                return;
+            }
+        };
+        let holds = |version: VersionId| {
+            let Ok(Some(recorded)) = self.catalog.read(VersionById(version)) else {
+                return false;
+            };
+            serde_json::from_slice::<fridrive_vault::Version>(&recorded.content)
+                .is_ok_and(|version| lock(&self.vault).packs(&version).is_ok())
+        };
+        let facts: Vec<Fact> = (lost.into_iter())
+            .filter(|&version| holds(version))
+            .map(|version| Fact::CopyAdded {
+                version,
+                store: vault_store,
+            })
+            .collect();
+        if facts.is_empty() {
+            return;
+        }
+        eprintln!(
+            "fridrive-agent: another Device recorded {} Copies in this Vault lost, \
+             which it holds; recording them again",
+            facts.len()
+        );
+        let recorded = tokio::runtime::Handle::current()
+            .block_on(self.catalog.record(Origin::Automatic, facts));
+        if let Err(e) = recorded {
+            eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+        }
+    }
+
     /// The Stores left out of the plan for now, and those left out for
     /// one Version. A Store found unusable stays out until it is usable,
     /// however long that takes and whatever wakes the Mover.
@@ -878,6 +931,7 @@ impl Mover {
         if self.reached_at.is_none() {
             self.reach();
         }
+        self.shared.held_again();
         let left_out = self.shared.left_out();
         // The Jobs are read before the snapshot: a Job a worker finished
         // between the two reads then shows as a Copy, never as a move that
@@ -911,9 +965,10 @@ impl Mover {
                 // the Rule still counts Copies in Vaults that may be gone
                 // and in Stores no running Device may reach: no Copy in
                 // this Vault is released on the strength of them (ADR
-                // 0023). Not known, none is either.
+                // 0023). Not known, none is either. Typed back, it waits
+                // no more.
                 let releasing = match crate::takeover::read(&self.shared.home) {
-                    Ok(None) => released(&snapshot),
+                    Ok(pending) if pending.as_ref().is_none_or(|p| p.typed) => released(&snapshot),
                     _ => Vec::new(),
                 };
                 let again = self.want(&snapshot, &jobs, &plan(&snapshot), &releasing);

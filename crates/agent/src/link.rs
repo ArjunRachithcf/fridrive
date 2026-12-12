@@ -26,7 +26,8 @@
 //!   `rejn` instead, followed by its old key and that key's signature over
 //!   the new one for this Library; approving it also removes the old
 //!   Device. A recovered Device whose takeover waits for its code (ADR
-//!   0023) asks with `rcvr` instead, followed by that code and a proof,
+//!   0023), or whose code was typed back while a Device it took as lost
+//!   may still run, asks with `rcvr` instead, followed by that code and a proof,
 //!   bound to the connection, that it holds the Library key; that code is
 //!   the one approved, and approving it records the Device approved and
 //!   tells it so (`in`), handing nothing over.

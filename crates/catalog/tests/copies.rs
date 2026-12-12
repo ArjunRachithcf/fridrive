@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, LastCopies, LibraryId, LibraryRule,
-    Origin, Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores, VersionId,
+    LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind, StoreRecord, Stores,
+    VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -688,6 +689,100 @@ async fn a_lost_copy_no_longer_counts() {
         catalog.read(Placements).unwrap()[0].stores,
         vec![vault_store, disk_store]
     );
+}
+
+#[tokio::test]
+async fn a_vault_copy_another_device_recorded_lost_is_told_apart_until_recorded_again() {
+    // The Vault's own Device holds a Copy in it.
+    let catalog = catalog();
+    let own = DeviceKey::from_bytes(&[7; 32]).device();
+    let vault_store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store: vault_store,
+            kind: StoreKind::Vault {
+                device: own,
+                vault: [3; 16],
+            },
+        }],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    let copy = Fact::CopyAdded {
+        version,
+        store: vault_store,
+    };
+    record(&catalog, vec![copy.clone()]).await.unwrap();
+    let lost_by_another = |catalog: &Catalog, device| {
+        (catalog.read(LostByAnother {
+            store: vault_store,
+            device,
+        }))
+        .unwrap()
+    };
+    assert!(lost_by_another(&catalog, own).is_empty());
+
+    // Another Device, as a recovered one taking every other as lost,
+    // records it lost.
+    let other = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[8; 32]),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    let them = DeviceKey::from_bytes(&[8; 32]).device();
+    record(&other, vec![Fact::DeviceApproved { device: own }])
+        .await
+        .unwrap();
+    (other.merge(catalog.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+    record(
+        &other,
+        vec![Fact::CopyLost {
+            version,
+            store: vault_store,
+        }],
+    )
+    .await
+    .unwrap();
+    // Its own loss, to the Device that recorded it.
+    assert!(lost_by_another(&other, them).is_empty());
+
+    // Taken in by the Vault's Device, it is told apart from one of its own.
+    record(&catalog, vec![Fact::DeviceApproved { device: them }])
+        .await
+        .unwrap();
+    (catalog.merge(other.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+    assert!(catalog.read(Placements).unwrap()[0].stores.is_empty());
+    assert_eq!(lost_by_another(&catalog, own), [version]);
+
+    // Recorded again by the Vault's Device, it counts again on both.
+    record(&catalog, vec![copy]).await.unwrap();
+    assert!(lost_by_another(&catalog, own).is_empty());
+    (other.merge(catalog.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+    for catalog in [&catalog, &other] {
+        assert_eq!(catalog.read(Placements).unwrap()[0].stores, [vault_store]);
+    }
+
+    // A loss the Vault's Device records itself is its own.
+    record(
+        &catalog,
+        vec![Fact::CopyLost {
+            version,
+            store: vault_store,
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(lost_by_another(&catalog, own).is_empty());
 }
 
 struct ManualClock(AtomicU64);

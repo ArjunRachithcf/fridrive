@@ -837,8 +837,10 @@ impl Agent {
     }
 
     /// When this Device holds a recovered Library whose takeover waits for
-    /// its code: asks the Device that gave `ticket` to approve this one with
-    /// that code, as it approves a join. Returns the code, with the task
+    /// its code, or whose code was typed back while a Device it took as
+    /// lost may still run (#153): asks the Device that gave `ticket` to
+    /// approve this one with that code, as it approves a join, naming the
+    /// Stores waiting, or once typed back those taken over. Returns the code, with the task
     /// that waits for the approval and then takes the Stores over (ADR
     /// 0023). `None` on any other Device.
     async fn ask_approval(&self, ticket: &str) -> Result<Option<AskedApproval>, RpcError> {

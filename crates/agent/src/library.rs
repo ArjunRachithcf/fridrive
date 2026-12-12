@@ -511,7 +511,7 @@ impl Library {
     }
 
     /// The takeover of a recovered Library still waiting for its code, if
-    /// any (ADR 0023).
+    /// any (ADR 0023). One whose code was typed back waits no more.
     /// One left with no Store waiting and no Device unconfirmed, as once
     /// the last of them was removed or retired, is over, and ends here.
     pub fn takeover(&self) -> Result<Option<Takeover>, String> {
@@ -520,14 +520,15 @@ impl Library {
         };
         // A Store retired since is left out of what waits (ADR 0024).
         let waiting = waiting_in(&self.catalog, self.device, &pending)?;
-        if waiting.stores.is_empty() && waiting.devices.is_empty() {
+        if waiting.devices.is_empty() && (pending.typed || waiting.stores.is_empty()) {
             takeover::clear(&self.home)?;
             return Ok(None);
         }
-        Ok(Some(waiting))
+        Ok((!pending.typed).then_some(waiting))
     }
 
-    /// The takeover waiting, as kept, if any.
+    /// The takeover as kept, if any: waiting for its code, or typed back
+    /// while a Device it took as lost may still approve this one.
     pub fn pending_takeover(&self) -> Result<Option<Pending>, String> {
         takeover::read(&self.home)
     }
@@ -544,6 +545,15 @@ impl Library {
     ///   nothing of the others. The takeover still waits for the code, for
     ///   the other Stores and for the other Devices' Vaults, which count
     ///   until it is typed back, even once no Store is left.
+    /// - Approved by a Device still running after the code was typed back
+    ///   (#153), nothing is taken over: the Stores were already. That
+    ///   Device takes in this one's changes, and records again the Copies
+    ///   its Vault holds that they counted lost (`mover`).
+    ///
+    /// The takeover is kept, once typed back, while a Device it counted
+    /// lost has neither approved this one nor been removed: it may still
+    /// run, and approve this one with the same code. Typing it again is
+    /// not taken.
     ///
     /// What one confirmation takes over is recorded in one change.
     pub async fn take_over(&self, confirm: Confirm<'_>) -> Result<Option<Vec<String>>, String> {
@@ -551,7 +561,7 @@ impl Library {
             return Ok(None);
         };
         if let Confirm::Typed(typed) = confirm
-            && !pending.matches(typed)
+            && (pending.typed || !pending.matches(typed))
         {
             return Ok(None);
         }
@@ -596,33 +606,42 @@ impl Library {
             Confirm::Typed(_) => {
                 let lost = unconfirmed(&self.catalog, &pending)?;
                 facts.extend(lost_vaults(&self.catalog, &lost)?);
+                // Kept to ask with, should one of them still run.
+                pending.typed = true;
+                pending.stores = (taken.iter())
+                    .map(|(s, f)| (s.to_string(), f.clone()))
+                    .collect();
             }
             Confirm::ApprovedBy(by) => {
                 if !pending.approved.contains(&by.to_string()) {
                     pending.approved.push(by.to_string());
                 }
-                let left: Vec<(String, String)> = (pending.stores.iter())
-                    .filter(|(store, _)| {
-                        let store = store.parse().ok();
-                        store.and_then(reacher).is_some_and(|device| device != by)
-                    })
-                    .cloned()
-                    .collect();
-                pending.stores = left;
             }
+        }
+        // Once typed back, the Stores are kept as they are, to ask with.
+        if let Confirm::ApprovedBy(by) = confirm
+            && !pending.typed
+        {
+            let left: Vec<(String, String)> = (pending.stores.iter())
+                .filter(|(store, _)| {
+                    let store = store.parse().ok();
+                    store.and_then(reacher).is_some_and(|device| device != by)
+                })
+                .cloned()
+                .collect();
+            pending.stores = left;
         }
         if !facts.is_empty() {
             (self.catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
         }
         // Kept after an approval, even with no Store left, until typed
-        // back: only then are the other Vaults counted lost. Done once no
-        // Store waits and every other Device approved.
+        // back: only then are the other Vaults counted lost. Kept after
+        // that while a Device counted lost may yet approve this one. Done
+        // once no Store waits and every other Device approved.
         let unconfirmed = unconfirmed(&self.catalog, &pending)?;
-        match confirm {
-            Confirm::ApprovedBy(_) if !pending.stores.is_empty() || !unconfirmed.is_empty() => {
-                takeover::write(&self.home, &pending)?
-            }
-            _ => takeover::clear(&self.home)?,
+        match !unconfirmed.is_empty() || (!pending.typed && !pending.stores.is_empty()) {
+            true => takeover::write(&self.home, &pending)?,
+            false => takeover::clear(&self.home)?,
         }
         Ok(Some(said))
     }
