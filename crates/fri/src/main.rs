@@ -579,10 +579,13 @@ async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::err
 
 /// Retires the Store `named` (ADR 0024).
 async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error::Error>> {
-    // A folder that is there is resolved here, as the Agent runs in
-    // another working directory; one gone, or a Proton folder, is sent as
-    // given.
-    let resolved = std::fs::canonicalize(named).ok();
+    // A relative folder that is there is resolved here, as the Agent runs
+    // in another working directory. A whole path is sent as given, so the
+    // Agent compares it with disk folders and Proton folders alike, and
+    // says so when it fits both.
+    let resolved = (!named.starts_with('/'))
+        .then(|| std::fs::canonicalize(named).ok())
+        .flatten();
     let named = resolved
         .as_deref()
         .and_then(|p| p.to_str())

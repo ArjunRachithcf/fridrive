@@ -263,3 +263,47 @@ async fn a_store_unseen_for_long_is_retired_on_its_own_after_an_alert() {
     assert!(!held_in(&dirs.home).contains(&disk));
     status_until(&mut client, |s| !warned(s)).await;
 }
+
+/// The notice before a Store is retired is counted while the Agent runs:
+/// an Agent stopped after warning, and started again long past the date it
+/// named, warns again rather than retiring at once. And a disk plugged
+/// back in while it was stopped is kept, though no worker used it yet.
+#[tokio::test]
+async fn a_restart_long_after_the_warning_neither_retires_a_disk_back_nor_one_away_at_once() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_RETIRE_MS", "4000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "2000"),
+    ];
+    let agent = library_with_a_copy_on_disk(&dirs, &env).await;
+    let disk = store_at(&dirs.home, &dirs.disks[0]);
+    let warned = |s: &Status| s.alerts.iter().any(|a| a.what.contains("will be retired"));
+    let not_retired = || catalog(&dirs.home).read(RetiredStores).unwrap().is_empty();
+
+    // Warned, then the Agent is stopped well past the date it named; the
+    // disk is plugged back in meanwhile.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    status_until(&mut agent.client().await, warned).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    std::fs::rename(&dirs.away, &dirs.disks[0]).unwrap();
+    let agent = start(&dirs.home, &env).await;
+    status_until(&mut agent.client().await, |s| !warned(s)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(not_retired());
+    assert!(held_in(&dirs.home).contains(&disk));
+
+    // Warned, stopped past its date with the disk still away: started
+    // again, it warns before it retires.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    status_until(&mut agent.client().await, warned).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let agent = start(&dirs.home, &env).await;
+    status_until(&mut agent.client().await, warned).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(not_retired());
+    until(|| !not_retired()).await;
+    assert!(!held_in(&dirs.home).contains(&disk));
+    drop(agent);
+}

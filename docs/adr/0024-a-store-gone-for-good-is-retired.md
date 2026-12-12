@@ -30,9 +30,9 @@ Why these numbers:
 
 - A holiday, a business trip or a disk at the office over the holidays is two to six weeks; a Proton outage is hours or days. None comes near 90 days, nor does a disk rotated offsite monthly. A quarterly rotation is warned of in its third month and kept by plugging it in.
 - Retiring too early costs space and uploads, not data: nothing is deleted, the Copies are made again elsewhere, and the user is told a month ahead. Retiring too late leaves the Rule looking met by a disk that is gone; P5 and the Vault of last resort can then not do their job. 90 days keeps that window to one season.
-- The 30 days of notice are counted while the Agent runs, so a Device off for months with its disk away does not retire it the moment it starts: it warns from then, and the disk has a month to come back.
+- The 30 days of notice are the Agent's running time while it warns, kept across restarts, not wall-clock time: a Device off or asleep for months, warned before or not, does not retire a Store the moment it starts, but warns for whatever notice is left. Each look adds the time since the last on the monotonic clock, which stops in sleep, and at most 10 minutes. And right before retiring, the Store is looked at once more: a disk plugged in while the Agent was stopped is found there and kept, before any worker uses it.
 
-What counts as unseen: the Store failing and not found there. A disk that is full or takes no writes still has its marker read, so it is seen and never retired on its own; a Proton Store failing for any reason, a lapsed sign-in included, is unseen, as FriDrive cannot tell it from one gone. Only the Device that reaches a Store judges it: another Device cannot tell an unplugged disk from one gone, and a Store of a Device that is away waits for that Device (P4) or for the user.
+What counts as unseen: the Store failing and not found there. A disk that is full or takes no writes still has its marker read, and a Store listed whole, such as a Proton Store that lists but takes no uploads (its quota full), is there too: each is seen and never retired on its own. A Proton Store that cannot be listed, a lapsed sign-in included, is unseen, as FriDrive cannot tell it from one gone. Only the Device that reaches a Store judges it: another Device cannot tell an unplugged disk from one gone, and a Store of a Device that is away waits for that Device (P4) or for the user.
 
 **A Store holding the only Copy of a Version is never retired on its own.** Its Alert says so and points to `fri store remove --lost`.
 
@@ -45,6 +45,7 @@ Adding a place whose marker names a Store of a removed Device takes that Store o
 - ADR 0022 P5 now reads: every current Device's Stores count, unplugged and asleep ones included, until retired.
 - An auto-retired disk that comes back needs its marker deleted to be added again, and its packs are put again as the new Store's. Taking a retired place back as the same Store would need another op; left out until it is asked for.
 - The Alert is in `fri status` and the Agent's log only; notifications come with the app.
+- The only-Copy guard looks at one Store and one Catalog at a time. Two Devices that each retire their own disk in the same window, each disk holding the other Copy of a Version, can leave that Version recorded with no Copy. Nothing is deleted, so its packs are still on both disks, but the Library no longer counts them. Both disks have then been unseen for 90 days with a month of Alerts on both Devices, so this is accepted rather than guarded with a Catalog-wide lock.
 
 ## Considered Options
 

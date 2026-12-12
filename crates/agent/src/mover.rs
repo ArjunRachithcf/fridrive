@@ -211,6 +211,7 @@ use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 use crate::retire::{Due, Retiring, only_copies};
+use fridrive_protocol::shown_time;
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
@@ -232,6 +233,10 @@ const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 /// within a minute.
 /// `FRIDRIVE_REACH_MS` overrides it.
 const REACH: Duration = Duration::from_secs(30);
+/// The most running time one look at the Stores to be retired counts
+/// toward their notice (see `retire`): well above `REACH`, so a busy
+/// Agent loses none, and well below the notice.
+const NOTICE_STEP: Duration = Duration::from_secs(10 * 60);
 /// How long a worker holds a Job before another Device may claim it.
 const LEASE: Duration = Duration::from_secs(40 * 60);
 /// How long this Device holds a Job to keep a Copy in its own Vault: no
@@ -325,6 +330,7 @@ pub fn start(
             pack_wait,
             reach_every,
             retiring: Retiring::from_env(),
+            noticed_at: None,
             only_copy: HashSet::new(),
             reached_at: None,
             waiting: None,
@@ -607,6 +613,8 @@ impl Shared {
     /// take up count: not those `passed_over`, nor those of a Version the
     /// Store holds a different pack for, which no put would clear.
     fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
+        // Listed, it is there, even while it takes no uploads.
+        self.health.store_seen(store);
         if self.health.put_failing(store) {
             let refused = self.refused_in(store);
             let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
@@ -806,6 +814,9 @@ struct Mover {
     reach_every: Duration,
     /// When a Store not reached for long is retired (see `retire`).
     retiring: Retiring,
+    /// When Stores to be retired were last looked at, for the running
+    /// time their warning counts.
+    noticed_at: Option<Instant>,
     /// Stores due to be retired that are kept, as they hold the only Copy
     /// of a Version, so that is said once.
     only_copy: HashSet<StoreId>,
@@ -1039,6 +1050,9 @@ impl Mover {
             };
             match usable {
                 Ok(()) => {
+                    // There, so no warning that it is to be retired stands,
+                    // even before a worker uses it.
+                    self.shared.health.store_seen(record.store);
                     let mut state = lock(&self.shared.state);
                     if state.unusable.remove(&record.store) {
                         state.check_now.insert(record.store);
@@ -1063,6 +1077,8 @@ impl Mover {
                 }
             }
         }
+        let ids: Vec<StoreId> = stores.iter().map(|s| s.store).collect();
+        self.shared.health.keep_stores(&ids);
         changed | self.retire_unseen(&stores)
     }
 
@@ -1072,34 +1088,46 @@ impl Mover {
     fn retire_unseen(&mut self, stores: &[StoreRecord]) -> bool {
         let shared = self.shared.clone();
         let health = &shared.health;
+        // The running time since the last look, which a warning counts:
+        // an `Instant`, which stops while the Device sleeps, and never
+        // more than `NOTICE_STEP`, so time the Agent was not running
+        // never counts as notice given.
+        let ran = (self.noticed_at.replace(Instant::now()))
+            .map_or(Duration::ZERO, |at| at.elapsed().min(NOTICE_STEP));
         let mut retired = false;
         for record in stores {
-            if Reached::of(&shared.library, record, shared.device).is_none() {
+            let Some(store) = Reached::of(&shared.library, record, shared.device) else {
                 continue;
-            }
+            };
             let id = record.store;
             let unseen = health.unseen_since(id);
             if self.retiring.due(unseen, None, now_ms()).is_none() {
                 self.only_copy.remove(&id);
                 continue;
             }
-            let Some((warned, news)) = health.warn(id) else {
+            let Some((noticed, news)) = health.notice(id, ran) else {
                 continue;
             };
-            match self.retiring.due(unseen, Some(warned), now_ms()) {
+            let since = shown_time(unseen.unwrap_or_else(now_ms));
+            match self.retiring.due(unseen, Some(noticed), now_ms()) {
                 None => continue,
                 Some(Due::Warn { retire_ms }) => {
                     if news {
                         eprintln!(
-                            "fridrive-agent: alert: Store {id} has not been reached since {}; \
-                             it is retired on {} unless it is reached before",
-                            fridrive_protocol::shown_time(unseen.unwrap_or(warned)),
-                            fridrive_protocol::shown_time(retire_ms)
+                            "fridrive-agent: alert: Store {id} has not been reached since \
+                             {since}; it is retired on {} unless it is reached before",
+                            shown_time(retire_ms)
                         );
                     }
                     continue;
                 }
                 Some(Due::Retire) => {}
+            }
+            // Looked at once more, as a disk plugged in while the Agent
+            // was stopped is not known to be back until it is.
+            if store.reach().is_ok() {
+                health.store_seen(id);
+                continue;
             }
             let only = match shared.catalog.read(Placements) {
                 Ok(placements) => only_copies(&placements, id),
@@ -1123,9 +1151,8 @@ impl Mover {
             match recorded {
                 Ok(_) => {
                     eprintln!(
-                        "fridrive-agent: retired Store {id}, not reached since {}; its Copies \
-                         are made again elsewhere",
-                        fridrive_protocol::shown_time(unseen.unwrap_or(warned))
+                        "fridrive-agent: retired Store {id}, not reached since {since}; its \
+                         Copies are made again elsewhere"
                     );
                     retired = true;
                 }

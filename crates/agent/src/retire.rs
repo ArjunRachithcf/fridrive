@@ -2,12 +2,14 @@
 //! own (ADR 0024): one unseen for `RETIRE_AFTER` (90 days), and never
 //! before `fri status` has warned of it for `NOTICE` (30 days) while this
 //! Agent ran. A disk unplugged for a holiday, or Proton Drive out for a
-//! day or a week, is never near it; a Device off for months with its disk
-//! away warns from when it is back, and retires the disk a notice later.
+//! day or a week, is never near it. The notice is the Agent's running time
+//! (`Health::notice`), so a Device off for months, warned before or not,
+//! warns for what notice is left once it is back before it retires.
 //!
 //! Unseen means failing and not found there: a disk that is full or takes
-//! no writes is still found, its marker read (`Health::store_seen`), and is
-//! never retired on its own. A Store holding the only Copy of a Version is
+//! no writes is still found, its marker read, and so is a Store listed
+//! whole, such as Proton Drive with no room left (`Health::store_seen`);
+//! neither is retired on its own. A Store holding the only Copy of a Version is
 //! not retired on its own either; `fri status` says so, and the user may
 //! retire it with `fri store remove --lost`.
 
@@ -48,14 +50,15 @@ impl Retiring {
     }
 
     /// What is due at `now_ms` for a Store unseen since `unseen_since`
-    /// (`None` while it is reached) and warned of since `warned_ms`, if it
-    /// is: nothing until a notice before its time; then a warning; then,
-    /// once it is unseen for its time and was warned of for a notice,
-    /// retirement.
+    /// (`None` while it is reached), warned of for `noticed_ms` of the
+    /// Agent's running time, if it is: nothing until a notice before its
+    /// time; then a warning, saying when it is retired if the Agent runs
+    /// until then; then, once it is unseen for its time and was warned of
+    /// for a notice while the Agent ran, retirement.
     pub(crate) fn due(
         &self,
         unseen_since: Option<u64>,
-        warned_ms: Option<u64>,
+        noticed_ms: Option<u64>,
         now_ms: u64,
     ) -> Option<Due> {
         let unseen = unseen_since?;
@@ -63,9 +66,9 @@ impl Retiring {
         if now_ms < warn_from {
             return None;
         }
-        let warned = warned_ms.unwrap_or(now_ms);
-        let retire_ms =
-            (unseen.saturating_add(self.after_ms)).max(warned.saturating_add(self.notice_ms));
+        let noticed = noticed_ms.unwrap_or(0);
+        let retire_ms = (unseen.saturating_add(self.after_ms))
+            .max(now_ms.saturating_add(self.notice_ms.saturating_sub(noticed)));
         Some(match now_ms >= retire_ms {
             true => Due::Retire,
             false => Due::Warn { retire_ms },
@@ -109,13 +112,14 @@ mod tests {
                 retire_ms: 90 * DAY
             })
         );
+        // Warned for 29 days of the Agent running: one day left.
         assert_eq!(
-            r.due(Some(0), Some(60 * DAY), 89 * DAY),
+            r.due(Some(0), Some(29 * DAY), 89 * DAY),
             Some(Due::Warn {
                 retire_ms: 90 * DAY
             })
         );
-        assert_eq!(r.due(Some(0), Some(60 * DAY), 90 * DAY), Some(Due::Retire));
+        assert_eq!(r.due(Some(0), Some(30 * DAY), 90 * DAY), Some(Due::Retire));
     }
 
     #[test]
@@ -128,15 +132,35 @@ mod tests {
                 retire_ms: 150 * DAY
             })
         );
+        // Warned for a day, then off for months: the notice left is the
+        // running time it still lacks, whatever the wall clock says.
         assert_eq!(
-            r.due(Some(0), Some(120 * DAY), 149 * DAY),
+            r.due(Some(0), Some(DAY), 200 * DAY),
             Some(Due::Warn {
-                retire_ms: 150 * DAY
+                retire_ms: 229 * DAY
             })
         );
+        assert_eq!(r.due(Some(0), Some(30 * DAY), 200 * DAY), Some(Due::Retire));
+    }
+
+    #[test]
+    fn a_store_due_to_be_retired_holding_the_only_copy_of_a_version_is_kept() {
+        let (gone, other) = (StoreId::new(), StoreId::new());
+        let placement = |stores: Vec<StoreId>| Placement {
+            file: fridrive_catalog::FileId::new(),
+            version: fridrive_catalog::VersionId::new(),
+            stores,
+        };
         assert_eq!(
-            r.due(Some(0), Some(120 * DAY), 150 * DAY),
+            retiring().due(Some(0), Some(30 * DAY), 90 * DAY),
             Some(Due::Retire)
         );
+        // Held there and elsewhere, or only elsewhere: it may go.
+        let placements = vec![placement(vec![gone, other]), placement(vec![other])];
+        assert_eq!(only_copies(&placements, gone), 0);
+        // Held only there: it stays, as retiring it would leave none.
+        let placements = vec![placement(vec![gone]), placement(vec![gone, other])];
+        assert_eq!(only_copies(&placements, gone), 1);
+        assert_eq!(only_copies(&placements, other), 0);
     }
 }

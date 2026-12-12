@@ -1301,7 +1301,7 @@ fn retiring_alerts(
         let Some(since) = health.unseen_since(s.store) else {
             continue;
         };
-        let alert = match retiring.due(Some(since), health.warned_since(s.store), now_ms) {
+        let alert = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
             None => continue,
             Some(retire::Due::Warn { retire_ms }) => Alert {
                 what: format!("{name} will be retired on {}", shown(retire_ms)),
