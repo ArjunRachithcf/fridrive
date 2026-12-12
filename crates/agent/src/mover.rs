@@ -427,11 +427,22 @@ fn snapshot(
     device: DeviceId,
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
+    jobs: &[Job],
 ) -> fridrive_catalog::Result<Snapshot> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     let stores = catalog.read(Stores)?;
+    let vault = |id: StoreId| {
+        (stores.iter()).any(|s| s.store == id && matches!(s.kind, StoreKind::Vault { .. }))
+    };
+    let stuck = (jobs.iter())
+        .filter(|j| health.waited_in(j.wanted_ms).is_zero())
+        .map(|j| match j.kind {
+            JobKind::Copy { version, store } => (version, store),
+        })
+        .filter(|&(_, store)| vault(store))
+        .collect();
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
         .filter(|&d| d != device && health.passed_over(d))
@@ -447,6 +458,7 @@ fn snapshot(
         refused,
         removed: catalog.read(Removed)?,
         passed_over,
+        stuck,
     })
 }
 
@@ -817,6 +829,7 @@ impl Mover {
                 self.shared.device,
                 unreachable,
                 refused,
+                &jobs,
             )?;
             Ok((jobs, snapshot))
         });
@@ -831,7 +844,12 @@ impl Mover {
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
                     .filter_map(|d| self.shared.health.passed_over_in(d))
                     .min();
-                [again, passing].into_iter().flatten().min()
+                // So may a Job into a Vault become stuck.
+                let sticking = (jobs.iter())
+                    .map(|j| self.shared.health.waited_in(j.wanted_ms))
+                    .filter(|left| !left.is_zero())
+                    .min();
+                [again, passing, sticking].into_iter().flatten().min()
             }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
@@ -1037,8 +1055,10 @@ enum Next {
 /// Copy there, ending the Job, so the File is a Placeholder here no more.
 /// A download that fails, as while every Device holding it sleeps, or for
 /// want of room on the Vault's disk, leaves the Job claimed and is tried
-/// again after `RETRY`. Runs until the Agent stops; `woken` says there may
-/// be Jobs.
+/// again after `RETRY`. No room shows the Vault failing in `fri status`,
+/// an Alert after a day, when the Job counts as stuck and the next Vault
+/// keeps a Copy too (see `Snapshot::stuck`). Runs until the Agent stops;
+/// `woken` says there may be Jobs.
 async fn keep(
     shared: Arc<Shared>,
     mut woken: watch::Receiver<()>,
@@ -1096,8 +1116,40 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
     .any(|p| p.version == version && p.stores.contains(&vault));
     let mut facts = Vec::new();
     if !held {
-        let room = |size| room_for(&shared.here, size, *lock(&shared.reserved));
-        keep_in_vault(&shared.here, version, room).await?;
+        let size = (shared.catalog.read(VersionById(version)))
+            .map_err(|e| e.to_string())?
+            .ok_or("the Catalog has no such Version")?
+            .size;
+        // Kept aside while it downloads, as for a transit fetch, so the two
+        // never count on the same room.
+        let kept = size.saturating_mul(2);
+        {
+            let mut reserved = lock(&shared.reserved);
+            if let Err(why) = room_for(&shared.here, size, *reserved) {
+                // Shown failing in `fri status`, an Alert after a day; by
+                // then the next Vault keeps a Copy too (ADR 0022, P4).
+                drop(reserved);
+                shared.health.store_failed(vault, &why);
+                if let Some(failing) = shared.health.alert(vault)
+                    && lock(&shared.state).alerted.insert(vault)
+                {
+                    eprintln!(
+                        "fridrive-agent: alert: the Vault has had no room since {}: {}",
+                        fridrive_protocol::shown_time(failing.since_ms),
+                        failing.why
+                    );
+                }
+                return Err(why);
+            }
+            *reserved += kept;
+        }
+        let kept_in = keep_in_vault(&shared.here, version).await;
+        let mut reserved = lock(&shared.reserved);
+        *reserved = reserved.saturating_sub(kept);
+        drop(reserved);
+        kept_in?;
+        lock(&shared.state).alerted.remove(&vault);
+        shared.health.store_reached(vault);
         facts.push(Fact::CopyAdded {
             version,
             store: vault,

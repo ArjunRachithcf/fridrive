@@ -52,6 +52,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         refused: Vec::new(),
         removed: Vec::new(),
         passed_over: Vec::new(),
+        stuck: Vec::new(),
     }
 }
 
@@ -343,6 +344,7 @@ fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
                     refused: Vec::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
+                    stuck: Vec::new(),
                 };
                 let moves = plan(&snapshot);
                 for m in &moves {
@@ -755,6 +757,7 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         refused: Vec::new(),
                         removed: Vec::new(),
                         passed_over: Vec::new(),
+                        stuck: Vec::new(),
                     };
                     let moves = plan(&snapshot);
                     let why = format!("{rule:?} held {held:?} theirs {theirs_has:?}");
@@ -900,6 +903,43 @@ fn of_three_devices_with_only_their_vaults_the_first_other_keeps_the_second_copy
 }
 
 #[test]
+fn a_store_of_a_device_passed_over_does_not_hold_up_a_vault_copy() {
+    // B, with a disk, has been away for weeks; C has only its Vault.
+    let a_vault = vault(A);
+    let (b_vault, b_disk) = (vault(B), disk(B, "/media/b"));
+    let c_vault = vault(C);
+    let held = held_by(&[&a_vault]);
+    let stores = [&a_vault, &b_vault, &b_disk, &c_vault];
+
+    let mut c = seen_from(C, ruled(2, 1, 0, &stores, &held));
+    assert_eq!(plan(&c), vec![], "B's disk takes it once B is back");
+    c.passed_over = vec![B];
+    assert_eq!(plan(&c), vec![fetched(&held, &c_vault)]);
+}
+
+#[test]
+fn a_vault_whose_copy_waited_a_day_does_not_hold_up_the_next() {
+    // B ranks first but its Job has waited for over a day, as on a disk
+    // with no room: C keeps the Copy too, and B's move stays, so its Job
+    // is not ended and wanted again.
+    let (a_vault, b_vault, c_vault) = (vault(A), vault(B), vault(C));
+    let held = held_by(&[&a_vault]);
+    let stores = [&a_vault, &b_vault, &c_vault];
+
+    let stuck = |device| {
+        let mut s = seen_from(device, ruled(2, 1, 0, &stores, &held));
+        s.stuck = vec![(held.version, b_vault.store)];
+        s
+    };
+    assert_eq!(plan(&stuck(C)), vec![fetched(&held, &c_vault)]);
+    assert_eq!(plan(&stuck(B)), vec![fetched(&held, &b_vault)]);
+    // Another Version's Job: no help to this one.
+    let mut other = seen_from(C, ruled(2, 1, 0, &stores, &held));
+    other.stuck = vec![(VersionId::new(), b_vault.store)];
+    assert_eq!(plan(&other), vec![]);
+}
+
+#[test]
 fn one_device_with_only_its_vault_moves_nothing() {
     let vault = vault(ME);
     let held = held_by(&[&vault]);
@@ -968,6 +1008,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     refused: Vec::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
+                    stuck: Vec::new(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()

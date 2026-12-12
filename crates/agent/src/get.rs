@@ -277,13 +277,8 @@ pub(crate) async fn fetch_for_transit(
 
 /// Downloads `version` into this Device's Vault, as `get` does for a
 /// Placeholder, for the Mover, which keeps it there as a last resort
-/// (ADR 0022) and records the Copy. `room` refuses a download that would
-/// leave the Vault's disk too full (see `room_for`).
-pub(crate) async fn keep_in_vault(
-    here: &Here,
-    version: VersionId,
-    room: impl FnOnce(u64) -> Result<(), String>,
-) -> Result<(), String> {
+/// (ADR 0022), once `room_for` allows it, and records the Copy.
+pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| e.to_string();
     let recorded = (here.catalog.read(VersionById(version)))
         .map_err(|e| fail(&e))?
@@ -297,7 +292,6 @@ pub(crate) async fn keep_in_vault(
         .into_iter())
     .find(|p| p.version == version)
     .ok_or("the Catalog has no Placement for this Version")?;
-    room(recorded.size)?;
     let download = download_path(here)?;
     let downloaded =
         download_into_vault(here, &placement, placement.file, &stored, &download).await;

@@ -128,6 +128,14 @@ impl Health {
         Some(failing)
     }
 
+    /// How long until a Job wanted at `wanted_ms` has waited `ALERT_AFTER`
+    /// (a day): zero once it has. A last-resort Copy waiting that long no
+    /// longer holds up the next Vault (ADR 0022, P4).
+    pub fn waited_in(&self, wanted_ms: u64) -> Duration {
+        let after = self.0.alert_after.as_millis() as u64;
+        Duration::from_millis((wanted_ms + after).saturating_sub(now_ms()))
+    }
+
     /// Since when this Device cannot use `store`, when that is over
     /// `ALERT_AFTER` ago: an Alert.
     pub fn alert(&self, store: StoreId) -> Option<Failing> {

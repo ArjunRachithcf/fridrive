@@ -1323,6 +1323,60 @@ async fn a_copy_no_store_can_take_is_kept_in_the_vault_of_the_other_device() {
 }
 
 #[tokio::test]
+async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_day() {
+    let dirs = dirs();
+    // A day is 3 seconds here; B's disk never has room to spare.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let full = [
+        ("FRIDRIVE_ALERT_MS", "3000"),
+        ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
+    ];
+    // B's Vault is recorded first, then A's, then C's; A joins through B
+    // and C through A, so A, which holds the File, syncs with both.
+    let b = start_with(&dirs.home, &dirs.cli, &full).await;
+    let mut b_client = b.client().await;
+    b_client.init().await.unwrap();
+    b_client.confirm_phrase().await.unwrap();
+    let join = async |through: &RunningAgent, home: &Path, devices: u64| {
+        let joining = start_with(home, &dirs.cli, &alert).await;
+        let mut client = joining.client().await;
+        let ticket = through.client().await.invite().await.unwrap().ticket;
+        let code = client.join(&ticket).await.unwrap().code;
+        through.client().await.approve(&code, None).await.unwrap();
+        client.join_finish().await.unwrap();
+        status_until(&mut client, |s| s.devices == devices).await;
+        joining
+    };
+    let (a_home, c_home) = (dirs.home.with_file_name("a"), dirs.home.with_file_name("c"));
+    let a = join(&b, &a_home, 2).await;
+    let c = join(&a, &c_home, 3).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    // B, ranked first, cannot make room, and says so on its Vault's line.
+    let status = status_until(&mut b_client, |s| {
+        (s.stores.iter()).any(|st| matches!(st.kind, StoreEntry::Vault) && st.failing.is_some())
+    })
+    .await;
+    let vault = (status.stores.iter())
+        .find(|st| matches!(st.kind, StoreEntry::Vault))
+        .unwrap();
+    let why = &vault.failing.as_ref().unwrap().why;
+    assert!(why.contains("free"), "{why}");
+    // Once its Job has waited a day, C keeps the Copy instead.
+    every_version_has(&c_home, 1, 2).await;
+    assert!(!packs(&c_home.join("vault/packs")).is_empty());
+    let files = c.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "{files:?}");
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    met_on(&[&a, &c]).await;
+}
+
+#[tokio::test]
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
