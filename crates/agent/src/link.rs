@@ -888,11 +888,16 @@ impl Links {
         self.shared.joined.notify_one();
     }
 
+    /// Keeps `to` as where its Device is.
+    pub fn learn(&self, to: &EndpointAddr) {
+        self.addresses
+            .learn(DeviceId(*to.id.as_bytes()), to.clone());
+    }
+
     /// Keeps `to` as where its Device is, and syncs with it.
     pub async fn sync_with(&self, to: EndpointAddr) -> Result<(), String> {
-        let device = DeviceId(*to.id.as_bytes());
-        self.addresses.learn(device, to);
-        self.sync(device).await
+        self.learn(&to);
+        self.sync(DeviceId(*to.id.as_bytes())).await
     }
 
     /// Whether the Device at `to` approved this one, for a Device that
