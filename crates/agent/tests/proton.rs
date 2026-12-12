@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, Fact, Jobs, LibraryId, LibraryRule, OpBatch, Origin, Placements,
-    StoreId, StoreKind, Stores, SystemClock, VersionById,
+    Catalog, Db, DeviceKey, Fact, Jobs, KeptInVaults, LibraryId, LibraryRule, OpBatch, Origin,
+    Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
     Client, ClientError, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
@@ -1405,6 +1405,44 @@ async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
     let files = b.client().await.files().await.unwrap().files;
     assert!(!files[0].placeholder, "at home: {files:?}");
+}
+
+#[tokio::test]
+async fn a_kept_copy_the_person_gets_is_theirs_and_never_released() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+    assert_eq!(catalog(&dirs.home).read(KeptInVaults).unwrap().len(), 1);
+
+    // `fri get` on B, which already holds the Copy: nothing to download,
+    // but the Copy is the person's now, on both Devices.
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    let got = (b.client().await)
+        .get(&dirs.watched.join("tax.pdf"), &out.join("tax.pdf"))
+        .await
+        .unwrap();
+    assert_eq!((got.from, got.store), (None, None));
+    assert_eq!(
+        std::fs::read(out.join("tax.pdf")).unwrap(),
+        noise(100_000, 7)
+    );
+    assert!(catalog(&dirs.home).read(KeptInVaults).unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !catalog(&a_home).read(KeptInVaults).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "A still counts it kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A Store that could take the Copy is added: B's Copy counts, the Rule
+    // is met, and nothing releases it.
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for home in [&a_home, &dirs.home] {
+        held_by(home, &[a_vault, b_vault]).await;
+    }
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "released: {files:?}");
 }
 
 #[tokio::test]

@@ -613,3 +613,126 @@ async fn a_catalog_made_before_kept_copies_were_told_apart_finds_them_again() {
         vec![(version, vault)]
     );
 }
+
+/// A Vault of Device 1, holding the Version as a last resort: its Copy
+/// recorded by the Job keeping it there.
+async fn kept_in_vault(d: &Device, version: VersionId) -> StoreId {
+    let vault = StoreId::new();
+    let kind = JobKind::Copy {
+        version,
+        store: vault,
+    };
+    d.record(vec![
+        Fact::StoreAdded {
+            store: vault,
+            kind: StoreKind::Vault {
+                device: id(1),
+                vault: [1; 16],
+            },
+        },
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind,
+        },
+    ])
+    .await
+    .unwrap();
+    let lease = (d.catalog.claim(|j| j.kind == kind, LEASE).await)
+        .unwrap()
+        .unwrap();
+    let copy = Fact::CopyAdded {
+        version,
+        store: vault,
+    };
+    d.catalog.finish(lease, vec![copy]).await.unwrap();
+    assert_eq!(
+        d.catalog.read(KeptInVaults).unwrap(),
+        vec![(version, vault)]
+    );
+    vault
+}
+
+#[tokio::test]
+async fn a_kept_copy_the_person_claims_is_kept_no_more_on_every_device_in_any_order() {
+    let (a, b) = two().await;
+    let (version, _, _) = copy_job(&a).await;
+    send(&a, &b).await;
+    a.at(2_000);
+    let vault = kept_in_vault(&a, version).await;
+    let claim = Fact::CopyClaimed {
+        version,
+        store: vault,
+    };
+    // `fri get` while the worker recorded the Copy: its own `CopyAdded`
+    // changes nothing, and its claim makes the Copy the person's.
+    a.at(3_000);
+    a.record(vec![
+        Fact::CopyAdded {
+            version,
+            store: vault,
+        },
+        claim.clone(),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(a.catalog.read(KeptInVaults).unwrap(), vec![]);
+    // B changes something meanwhile, between the two by clock, so each
+    // Device applies the ops in another order as they arrive.
+    b.at(2_500);
+    b.record(vec![Fact::RuleSet {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    }])
+    .await
+    .unwrap();
+    send(&a, &b).await;
+    send(&b, &a).await;
+    for d in [&a, &b] {
+        assert_eq!(d.catalog.read(KeptInVaults).unwrap(), vec![]);
+        assert_eq!(d.catalog.read(Placements).unwrap()[0].stores, vec![vault]);
+    }
+
+    // A claim where no Copy is kept, or none is held, changes nothing.
+    a.record(vec![claim.clone()]).await.unwrap();
+    a.record(vec![Fact::CopyLost {
+        version,
+        store: vault,
+    }])
+    .await
+    .unwrap();
+    a.record(vec![claim]).await.unwrap();
+    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![]);
+}
+
+#[tokio::test]
+async fn a_claim_is_an_op_kind_of_its_own() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, _, _) = copy_job(&a).await;
+    let vault = kept_in_vault(&a, version).await;
+    let before = a.catalog.frontier().unwrap();
+    a.record(vec![Fact::CopyClaimed {
+        version,
+        store: vault,
+    }])
+    .await
+    .unwrap();
+    let mut batch = a.catalog.ops_after(&before).unwrap();
+    // The newest op is the claim.
+    batch.0.drain(..batch.0.len() - 1);
+    // After the Device (32 bytes), its number, clock time and count, and
+    // time (8, 8, 4 and 8), the body's length (8), then the body: a kind
+    // no FriDrive before it knows, so it holds the op back as unreadable
+    // (`log::decode`'s `unknown op kind`), and keeps counting the Copy as
+    // kept, which loses nothing.
+    let bytes = batch.to_bytes();
+    let at = 8 + 32 + 8 + 8 + 4 + 8;
+    let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let mut expected = vec![22];
+    expected.extend_from_slice(&version.0);
+    expected.extend_from_slice(&vault.0);
+    assert_eq!(&bytes[at + 8..at + 8 + len], expected);
+}

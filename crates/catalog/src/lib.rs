@@ -361,6 +361,13 @@ pub enum Fact {
     /// sync (ADR 0003); a `CopyAdded` after it does. Recording it again
     /// changes nothing; an unknown Version or Store is an error.
     CopyLost { version: VersionId, store: StoreId },
+    /// The person asked for the Copy of a Version in a Vault (`fri get`):
+    /// it is theirs, so one kept there as a last resort is kept no more and
+    /// never released (ADR 0022). A Copy not kept, or not held, is left as
+    /// it is; an unknown Version or Store is an error. A kind of op of its
+    /// own, so a FriDrive from before it holds it back as unreadable and
+    /// keeps counting the Copy as kept, which loses nothing.
+    CopyClaimed { version: VersionId, store: StoreId },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
     JobWanted { job: JobId, kind: JobKind },

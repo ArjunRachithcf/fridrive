@@ -1036,6 +1036,11 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&version.0);
             w.extend_from_slice(&store.0);
         }
+        Fact::CopyClaimed { version, store } => {
+            w.push(22);
+            w.extend_from_slice(&version.0);
+            w.extend_from_slice(&store.0);
+        }
         Fact::FileAddedBeside { file, path, beside } => {
             w.push(15);
             w.extend_from_slice(&file.0);
@@ -1162,6 +1167,10 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             store: StoreId(r.array()?),
         },
         11 => Fact::CopyLost {
+            version: VersionId(r.array()?),
+            store: StoreId(r.array()?),
+        },
+        22 => Fact::CopyClaimed {
             version: VersionId(r.array()?),
             store: StoreId(r.array()?),
         },
