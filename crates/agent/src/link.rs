@@ -25,7 +25,11 @@
 //!   the Library. A Device whose Library stopped (ADR 0010) asks with
 //!   `rejn` instead, followed by its old key and that key's signature over
 //!   the new one for this Library; approving it also removes the old
-//!   Device.
+//!   Device. A recovered Device whose takeover waits for its code (ADR
+//!   0023) asks with `rcvr` instead, followed by that code and a proof,
+//!   bound to the connection, that it holds the Library key; that code is
+//!   the one approved, and approving it records the Device approved and
+//!   tells it so (`in`), handing nothing over.
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
@@ -417,6 +421,36 @@ fn join_code(conn: &Connection) -> Result<String, String> {
         .map_err(|_| "cannot work out the join code".to_owned())?;
     let n = u64::from_le_bytes(bytes) % 1_000_000;
     Ok(format!("{:03}-{:03}", n / 1000, n % 1000))
+}
+
+/// What a request to join asks after its invite.
+enum Asks {
+    /// To join, in place of the Device the claim names, if any.
+    Join(Option<[u8; 96]>),
+    /// To be approved, as a recovered Device: its takeover's code and
+    /// `recovered_proof` of it.
+    Recovered([u8; RECOVERED_HELLO]),
+}
+
+/// What a recovered Device sends after `rcvr` and the invite: its code's
+/// six digits, then their proof.
+const RECOVERED_HELLO: usize = 6 + 32;
+
+/// Shows that the Device asking over `conn` with `code` holds the Library
+/// key `library_key`: bound to the connection, so it cannot be replayed.
+fn recovered_proof(
+    conn: &Connection,
+    library_key: &[u8; 32],
+    code: &str,
+) -> Result<blake3::Hash, String> {
+    let mut bound = [0; 32];
+    conn.export_keying_material(&mut bound, b"fridrive recovered device", b"")
+        .map_err(|_| "cannot work out the proof of the Library key".to_owned())?;
+    let key = blake3::derive_key("fridrive 2026 recovered device", library_key);
+    Ok(blake3::keyed_hash(
+        &key,
+        &[&bound, code.as_bytes()].concat(),
+    ))
 }
 
 /// The digits of a code as the user typed it.
@@ -1323,6 +1357,84 @@ impl Links {
             .map_err(Refusal::Failed)?;
         Ok((request.device, request.replaces))
     }
+
+    /// Asks the Device that gave `ticket`, which must be one of this
+    /// Library's, to approve this recovered Device with `code`, the code
+    /// of its takeover, showing it holds the Library key `library_key`.
+    /// Returns once that Device holds the request.
+    pub async fn ask_approval(
+        &self,
+        ticket: &str,
+        code: &str,
+        library_key: &[u8; 32],
+    ) -> Result<Approval, String> {
+        let (to, invite) = read_ticket(ticket)?;
+        let by = DeviceId(*to.id.as_bytes());
+        if by == self.device() || !self.current(by) {
+            return Err(
+                "the Device that showed this ticket is not a Device of this Library; \
+                        run `fri invite` on one of its Devices"
+                    .into(),
+            );
+        }
+        let conn = connect(&self.endpoint, to.clone(), JOIN_ALPN).await?;
+        let failed = |e: &dyn std::fmt::Display| format!("asking to be approved failed: {e}");
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
+        let proof = recovered_proof(&conn, library_key, code)?;
+        let hello = [
+            b"rcvr".as_slice(),
+            &invite,
+            code.as_bytes(),
+            proof.as_bytes(),
+        ]
+        .concat();
+        send.write_all(&hello).await.map_err(|e| failed(&e))?;
+        let mut heard = [0; 1];
+        if recv.read_exact(&mut heard).await.is_err() || heard != *b"w" {
+            let why = match conn.close_reason() {
+                Some(reason) => format!("the other Device refused the request: {reason}"),
+                None => "the other Device did not take the request".to_owned(),
+            };
+            conn.close(0u32.into(), b"done");
+            return Err(why);
+        }
+        Ok(Approval {
+            conn,
+            _send: send,
+            recv,
+            to,
+        })
+    }
+}
+
+/// A recovered Device's request to be approved, held by the Device asked.
+pub struct Approval {
+    conn: Connection,
+    /// Kept open until the answer comes.
+    _send: SendStream,
+    recv: RecvStream,
+    /// The Device asked.
+    pub to: EndpointAddr,
+}
+
+impl Approval {
+    /// Waits until the Device asked says it approved this one (`in`).
+    /// Fails when it ended the request first, or the word was lost: the
+    /// caller learns which by syncing (`Links::approved_by`).
+    pub async fn approved(mut self) -> Result<(), String> {
+        let mut said = [0; 2];
+        let heard = self.recv.read_exact(&mut said).await;
+        let result = match heard {
+            Ok(()) if said == *b"in" => Ok(()),
+            Ok(()) => Err("the other Device answered otherwise".to_owned()),
+            Err(e) => Err(match self.conn.close_reason() {
+                Some(reason) => format!("the other Device ended the request: {reason}"),
+                None => format!("the request was not approved: {e}"),
+            }),
+        };
+        self.conn.close(0u32.into(), b"done");
+        result
+    }
 }
 
 pub enum Refusal {
@@ -1395,21 +1507,44 @@ impl Serving {
             let mut hello = [0; 20];
             recv.read_exact(&mut hello).await.ok()?;
             let invite: [u8; 16] = hello[4..].try_into().expect("16 bytes");
-            let replacing = match &hello[..4] {
-                b"join" => None,
+            let asks = match &hello[..4] {
+                b"join" => Asks::Join(None),
                 b"rejn" => {
                     let mut claim = [0; 96];
                     recv.read_exact(&mut claim).await.ok()?;
-                    Some(claim)
+                    Asks::Join(Some(claim))
+                }
+                b"rcvr" => {
+                    let mut said = [0; RECOVERED_HELLO];
+                    recv.read_exact(&mut said).await.ok()?;
+                    Asks::Recovered(said)
                 }
                 _ => return None,
             };
-            Some((recv, invite, replacing))
+            Some((recv, invite, asks))
         };
-        let Ok(Some((mut recv, invite, replacing))) = tokio::time::timeout(HELLO_WAIT, hello).await
+        let Ok(Some((mut recv, invite, asks))) = tokio::time::timeout(HELLO_WAIT, hello).await
         else {
             conn.close(0u32.into(), b"not a request to join");
             return Ok(());
+        };
+        // A recovered Device asks with the code of its takeover, and shows
+        // it holds the Library key, bound to this connection.
+        let (replacing, recovered) = match asks {
+            Asks::Join(replacing) => (replacing, None),
+            Asks::Recovered(said) => {
+                let code = String::from_utf8_lossy(&said[..6]).into_owned();
+                let proof = recovered_proof(conn, &self.library_key, &code)?;
+                let shown: [u8; 32] = said[6..].try_into().expect("32 bytes");
+                if !code.chars().all(|c| c.is_ascii_digit()) || blake3::Hash::from(shown) != proof {
+                    conn.close(
+                        NO_INVITE.into(),
+                        b"this Device cannot show it holds the Library key",
+                    );
+                    return Ok(());
+                }
+                (None, Some(code))
+            }
         };
         let mut send = answer.expect("the stream heard from");
         if !self.shared.invited(&invite) {
@@ -1429,7 +1564,10 @@ impl Serving {
                 }
             },
         };
-        let code = digits(&join_code(conn)?);
+        let code = match &recovered {
+            Some(code) => code.clone(),
+            None => digits(&join_code(conn)?),
+        };
         let (approve, approved) = oneshot::channel();
         let id = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -1468,11 +1606,32 @@ impl Serving {
         let Some(done) = done else {
             return Ok(());
         };
-        let handed = self.hand_over(device, replaces, &mut send, &mut recv).await;
+        let handed = match recovered {
+            None => self.hand_over(device, replaces, &mut send, &mut recv).await,
+            Some(_) => self.approve_recovered(device, &mut send).await,
+        };
         let _ = done.send(handed.clone());
         // Until the joining Device has read that it is approved and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         handed
+    }
+
+    /// Approves `device`, a recovered Device that holds the Library already
+    /// and asked with the code of its takeover, and tells it so (`in`): it
+    /// then takes its Stores over (ADR 0023). Nothing is handed over.
+    async fn approve_recovered(
+        &self,
+        device: DeviceId,
+        send: &mut SendStream,
+    ) -> Result<(), String> {
+        self.catalog
+            .record(Origin::User, vec![Fact::DeviceApproved { device }])
+            .await
+            .map_err(|e| e.to_string())?;
+        if write_paced(send, b"in").await.is_ok() {
+            let _ = send.finish();
+        }
+        Ok(())
     }
 
     /// The Device a request to join from `device` replaces, from `claim`:

@@ -189,11 +189,17 @@ pub struct JoinCode {
     /// stopped; the user names it when approving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Set when this Device holds a recovered Library whose takeover waits
+    /// for its code (`Takeover`): it asks the other Device to approve it
+    /// with that code, and takes the Stores over once it does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovered: bool,
 }
 
 /// Parameters of the `approve` call: let the Device asking to join with
 /// this code into the Library. The Agent replies once that Device holds
-/// the Library.
+/// the Library. On a recovered Device, the code of its own `Takeover`
+/// confirms that takeover instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approve {
     pub code: String,
@@ -213,6 +219,10 @@ pub struct Approved {
     /// when it joined again in place of one that stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<String>,
+    /// When the code was this Device's own `Takeover`'s: the Stores it
+    /// reaches from now on, each said in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over: Vec<String>,
 }
 
 /// Result of the `devices` call: every Device in the Library, in the order
@@ -382,11 +392,22 @@ pub struct Recovered {
     /// What was left out, such as a Catalog Copy a Store holds damaged,
     /// each said in words.
     pub warnings: Vec<String>,
-    /// The Proton Stores another Device reached that this one reaches from
-    /// now on, each said in words: recovery takes every other Device as
-    /// lost (ADR 0009, 0023).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub taken_over: Vec<String>,
+    /// The Proton Stores another Device reached that this one takes over
+    /// once their code is confirmed (ADR 0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<Takeover>,
+}
+
+/// Proton Stores a recovered Device reads but does not reach or write to
+/// until `code` is confirmed: approved by another Device still running,
+/// through `join`, or typed back on this one with `approve` when none
+/// runs (ADR 0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takeover {
+    /// Six digits, shown as `123-456`.
+    pub code: String,
+    /// Each Store, with the Device that reaches it now, in words.
+    pub stores: Vec<String>,
 }
 
 /// Parameters of the `add_store` call: a folder, as an absolute path, to
@@ -718,6 +739,9 @@ pub struct Status {
     /// do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
+    /// A recovered Device's takeover still waiting for its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<Takeover>,
 }
 
 /// The most Files `status` lists in `Status::short`.

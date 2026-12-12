@@ -12,6 +12,9 @@
 //! <home>/keys/approved      present once a Device that joined learned it was
 //!                           approved
 //! <home>/founding           present while a Library is being made
+//! <home>/takeover           the Proton Stores a recovered Library takes
+//!                           over once their code is confirmed (see
+//!                           `takeover`)
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
 //! <home>/port               the ports this Device listened on last, IPv4
@@ -53,7 +56,9 @@ use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
 use crate::recover::Place;
+use crate::takeover::{self, Pending};
 use crate::{catalog_copies, get, mailbox, mover, wake};
+use fridrive_protocol::Takeover;
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -320,8 +325,9 @@ impl Library {
     /// Devices that made the Library (`OpBatch::founders`), as the Device
     /// that made it did, and through their approvals every Device they let
     /// in: every Catalog Copy opens only with the Library key, which only
-    /// the Library's own Devices held. Each Store is now reached by this
-    /// Device, at its folder here or through its Proton Drive CLI.
+    /// the Library's own Devices held. Each disk Store is now reached by
+    /// this Device at its folder here; each Proton Store only once the
+    /// code of its takeover is confirmed (`take_over`, ADR 0023).
     ///
     /// `replaces` is the Device that stopped here, put aside (`put_aside`)
     /// first, if any: it is removed from the Library.
@@ -382,6 +388,7 @@ impl Library {
         let built = async {
             let _ = std::fs::remove_file(keys.join(PHRASE_SHOWN));
             let _ = std::fs::remove_file(keys.join(APPROVED));
+            takeover::clear(home)?;
             write_key(&keys.join("library.key"), &library_key)?;
             write_key(&keys.join("device.key"), &device)?;
             if let Founding::Joined { .. } | Founding::Recovered { .. } = founding {
@@ -443,7 +450,13 @@ impl Library {
                     stores,
                     replaces,
                 } => {
-                    notes = take_in(&catalog, ops, this, stores).await?;
+                    let (left_out, waiting) = take_in(&catalog, ops, this, stores).await?;
+                    notes.left_out = left_out;
+                    if !waiting.is_empty() {
+                        let pending = Pending::new(&waiting)?;
+                        takeover::write(home, &pending)?;
+                        notes.takeover = Some(waiting_in(&catalog, this, &pending)?);
+                    }
                     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
                     if let Some(old) = replaces.filter(|old| current.contains(old)) {
                         let facts = removal(&catalog, old)?;
@@ -486,6 +499,54 @@ impl Library {
     pub fn confirm_phrase(&self) -> Result<(), String> {
         let path = keys_dir(&self.home).join(PHRASE_SHOWN);
         std::fs::write(&path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// The takeover of a recovered Library still waiting for its code, if
+    /// any (ADR 0023).
+    pub fn takeover(&self) -> Result<Option<Takeover>, String> {
+        match takeover::read(&self.home)? {
+            Some(pending) => Ok(Some(waiting_in(&self.catalog, self.device, &pending)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The takeover waiting, as kept, if any.
+    pub fn pending_takeover(&self) -> Result<Option<Pending>, String> {
+        takeover::read(&self.home)
+    }
+
+    /// Takes over the Proton Stores waiting, once their code is confirmed:
+    /// `typed` back here, or, with `None`, by another Device approving
+    /// this one with it. Every one is reached in one change, so none is
+    /// taken over without the others. Returns them in words; `None` when
+    /// no takeover waits or `typed` is not its code.
+    pub async fn take_over(&self, typed: Option<&str>) -> Result<Option<Vec<String>>, String> {
+        let Some(pending) = takeover::read(&self.home)? else {
+            return Ok(None);
+        };
+        if typed.is_some_and(|typed| !pending.matches(typed)) {
+            return Ok(None);
+        }
+        let said = waiting_in(&self.catalog, self.device, &pending)?.stores;
+        let known = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        let reached: Vec<Fact> = (pending.stores().into_iter())
+            .filter(|(store, _)| {
+                known.iter().any(|s| {
+                    s.store == *store
+                        && matches!(s.kind, StoreKind::Proton { device, .. } if device != self.device)
+                })
+            })
+            .map(|(store, folder)| Fact::ProtonReached {
+                store,
+                device: self.device,
+                folder,
+            })
+            .collect();
+        if !reached.is_empty() {
+            (self.catalog.record(Origin::User, reached).await).map_err(|e| e.to_string())?;
+        }
+        takeover::clear(&self.home)?;
+        Ok(Some(said))
     }
 }
 
@@ -618,24 +679,27 @@ pub fn put_back(home: &Path, aside: &Path) -> Result<(), String> {
 /// What `put_aside` moves: the Catalog, with what SQLite may have left
 /// beside it, and the keys. The Vault and the watched folders stay, for
 /// the new Device.
-const AWAY: [&str; 5] = [
+const AWAY: [&str; 6] = [
     "library.sqlite",
     "library.sqlite-wal",
     "library.sqlite-shm",
     "keys",
     crate::link::JOINING,
+    takeover::FILE,
 ];
 
 /// Takes the changes of every Catalog Copy, `ops`, into `catalog`, being
 /// recovered on the Device `this`, which then reaches each of `stores` at
 /// its folder; the other Devices' Vaults, lost with them, hold no Copies
-/// from now on. Returns what was left out, in words.
+/// from now on. A Proton Store is only read until a code is confirmed
+/// (ADR 0023). Returns what was left out, in words, and those Proton
+/// Stores, each with the folder it was named by.
 async fn take_in(
     catalog: &Catalog,
     ops: Vec<OpBatch>,
     this: DeviceId,
     stores: Vec<(StoreId, Place)>,
-) -> Result<Notes, String> {
+) -> Result<(Vec<String>, Vec<(StoreId, String)>), String> {
     let mut warnings = Vec::new();
     let mut warn = |why: String| {
         if !warnings.contains(&why) {
@@ -731,22 +795,13 @@ async fn take_in(
                     path,
                 });
             }
-            // Every other Device is taken as lost, as their Vaults are
-            // below; one still running elsewhere holds this back until it
-            // approves this Device (ADR 0009, 0023). Said, not silent.
-            (Some(StoreKind::Proton { device, .. }), Some(_)) => {
-                let Place::Proton(folder) = place.clone() else {
+            // The Device that reaches it may still run elsewhere, so it is
+            // only read until a code is confirmed (ADR 0023).
+            (Some(StoreKind::Proton { .. }), Some(_)) => {
+                let Place::Proton(folder) = place else {
                     unreachable!("only a folder in Proton Drive fits")
                 };
-                taken_over.push(format!(
-                    "{place}, which Device {} reached",
-                    &device.to_string()[..8]
-                ));
-                reached.push(Fact::ProtonReached {
-                    store,
-                    device: this,
-                    folder,
-                });
+                taken_over.push((store, folder));
             }
             (Some(StoreKind::Vault { .. }), Some(_)) => unreachable!("a Vault never fits"),
         }
@@ -771,10 +826,7 @@ async fn take_in(
         .record(Origin::User, reached)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Notes {
-        left_out: warnings,
-        taken_over,
-    })
+    Ok((warnings, taken_over))
 }
 
 /// What a recovery says besides its counts, each in words.
@@ -782,8 +834,32 @@ async fn take_in(
 pub struct Notes {
     /// What was left out, such as a Catalog Copy a Store holds damaged.
     pub left_out: Vec<String>,
-    /// Proton Stores another Device reached that this Device reaches now.
-    pub taken_over: Vec<String>,
+    /// Proton Stores another Device reached that this Device takes over
+    /// once the code is confirmed.
+    pub takeover: Option<Takeover>,
+}
+
+/// The Stores waiting in `pending`, each in words with the Device that
+/// reaches it now; one no longer another Device's Proton Store is left
+/// out.
+fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Takeover, String> {
+    let known = catalog.read(Stores).map_err(|e| e.to_string())?;
+    let stores = (pending.stores().into_iter())
+        .filter_map(|(store, folder)| {
+            match known.iter().find(|s| s.store == store).map(|s| &s.kind) {
+                Some(StoreKind::Proton { device, .. }) if *device != this => Some(format!(
+                    "{}, which Device {} reached",
+                    Place::Proton(folder),
+                    &device.to_string()[..8]
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+    Ok(Takeover {
+        code: pending.shown(),
+        stores,
+    })
 }
 
 /// The Store that is `device`'s Vault, whose id is `vault`.
@@ -855,6 +931,7 @@ fn forget(home: &Path) {
         keys.join(APPROVED),
         home.join(FOUNDING),
         home.join(crate::link::JOINING),
+        home.join(takeover::FILE),
     ] {
         let _ = std::fs::remove_file(file);
     }
