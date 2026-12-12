@@ -1566,9 +1566,11 @@ impl Catalog {
         log::ops_after(&self.lock(), theirs)
     }
 
-    /// The first of the changes `ops_after` gives, as many as fit in
-    /// `max_bytes` as bytes (at least one): a receiver that merges them
-    /// asks for the rest with its next Frontier.
+    /// The changes `ops_after` gives, as many as fit in `max_bytes` as
+    /// bytes (at least one), each Device's first ones and with room for
+    /// every Device's, so changes held back for good cannot keep others
+    /// out: a receiver that merges them asks for the rest with its next
+    /// Frontier.
     pub fn ops_after_within(&self, theirs: &Frontier, max_bytes: usize) -> Result<OpBatch> {
         log::ops_after_within(&self.lock(), theirs, max_bytes)
     }

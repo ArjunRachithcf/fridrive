@@ -474,11 +474,15 @@ pub(crate) fn ops_after(db: &Connection, theirs: &Frontier) -> Result<OpBatch> {
 
 /// `ops_after`, cut so that `to_bytes` takes at most `max_bytes`, yet
 /// always holding one op `theirs` lacks, so a sync moves on. The newest op
-/// of each Device both hold is always kept, for `merge`'s check. Ops are
-/// in clock order, and each Device's in the order it numbered them, so
-/// cutting the ones `theirs` lacks after the first that does not fit
-/// leaves a run of each Device's ops with no gap: the receiver's Frontier
-/// moves up and its next `ops_after` asks for the rest.
+/// of each Device both hold is always kept, for `merge`'s check. Each
+/// Device's ops `theirs` lacks are taken in the order it numbered them, up
+/// to the first left out, so each is a run with no gap: the receiver's
+/// Frontier moves up and its next `ops_after` asks for the rest.
+///
+/// A receiver may hold one Device's ops back for good, so no Device's ops
+/// may fill a cut batch alone (#108): first each Device with ops `theirs`
+/// lacks takes, in clock order, up to an equal share of the room, and at
+/// least its first op if it fits; then the room left goes in clock order.
 pub(crate) fn ops_after_within(
     db: &Connection,
     theirs: &Frontier,
@@ -516,30 +520,44 @@ pub(crate) fn ops_after_within(
             kept.push(op);
         }
     }
+    let lacking = runs.iter_mut().filter_map(|run| run.peek()).count();
+    let share = max_bytes.saturating_sub(size) / lacking.max(1);
+    let mut taken = vec![0; runs.len()];
     let mut new = 0;
-    loop {
-        let mut first: Option<(usize, (Hlc, DeviceId, u64))> = None;
-        for (i, run) in runs.iter_mut().enumerate() {
-            match run.peek() {
-                Some(Ok(op)) => {
-                    if first.is_none_or(|(_, key)| op.key() < key) {
-                        first = Some((i, op.key()));
+    // Each Device's share, then the room left.
+    for shared in [true, false] {
+        let mut stopped = vec![false; runs.len()];
+        loop {
+            let mut first: Option<(usize, (Hlc, DeviceId, u64), usize)> = None;
+            for (i, run) in runs.iter_mut().enumerate() {
+                match run.peek() {
+                    _ if stopped[i] => {}
+                    Some(Ok(op)) => {
+                        if first.is_none_or(|(_, key, _)| op.key() < key) {
+                            first = Some((i, op.key(), op.encoded_len()));
+                        }
                     }
+                    Some(Err(_)) => {
+                        run.next().expect("peeked")?;
+                    }
+                    None => {}
                 }
-                Some(Err(_)) => {
-                    run.next().expect("peeked")?;
-                }
-                None => {}
             }
+            let Some((i, _, len)) = first else { break };
+            let fits = size + len <= max_bytes || new == 0;
+            if !fits || (shared && taken[i] > 0 && taken[i] + len > share) {
+                // A run stops at its first op left out, so it has no gap.
+                stopped[i] = true;
+                match shared {
+                    true => continue,
+                    false => break,
+                }
+            }
+            kept.push(runs[i].next().expect("peeked")?);
+            size += len;
+            taken[i] += len;
+            new += 1;
         }
-        let Some((i, _)) = first else { break };
-        let op = runs[i].next().expect("peeked")?;
-        size += op.encoded_len();
-        if size > max_bytes && new > 0 {
-            break;
-        }
-        new += 1;
-        kept.push(op);
     }
     kept.sort_by_key(SignedOp::key);
     Ok(OpBatch(kept))

@@ -1186,6 +1186,70 @@ async fn a_catalog_from_before_changes_named_their_library_signs_them_again() {
     );
 }
 
+/// D's Catalog is rolled back after B took in its first change, and the
+/// copy that carries on gives C more changes than one batch holds, all
+/// older than A's after them. B holds D's back for good, yet A's still
+/// reach it before a round finds B holding what it held at the one
+/// before, which is when a sync shows the two level (#108).
+#[tokio::test]
+async fn changes_held_back_filling_a_batch_keep_no_others_out() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    send(d, b).await;
+    let again = device(4);
+    for n in 0..8u8 {
+        let file = FileId::new();
+        let path = format!("/l/d{n}");
+        let facts = vec![
+            Fact::FileAdded {
+                file,
+                path: path.clone().into(),
+            },
+            Fact::VersionAdded {
+                file,
+                version: VersionId::new(),
+                path: path.into(),
+                content: vec![n; 100],
+                size: 100,
+                modified_ms: 0,
+            },
+        ];
+        again.catalog.record(Origin::User, facts).await.unwrap();
+    }
+    send(&again, c).await;
+    a.clock.0.store(100_000, Ordering::SeqCst);
+    for n in 0..3 {
+        let fact = Fact::FileAdded {
+            file: FileId::new(),
+            path: format!("/l/a{n}").into(),
+        };
+        a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+    }
+    send(a, c).await;
+    assert!(
+        c.catalog
+            .frontier()
+            .unwrap()
+            .includes(&a.catalog.frontier().unwrap())
+    );
+
+    let mut before = b.catalog.frontier().unwrap();
+    for _ in 0..100 {
+        let batch = c.catalog.ops_after_within(&before, 1500).unwrap();
+        let report = b.catalog.merge(batch).await.unwrap();
+        assert_eq!(report.held_back, held_back(d, Reason::Reused));
+        let now = b.catalog.frontier().unwrap();
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+    assert!(
+        before.includes(&a.catalog.frontier().unwrap()),
+        "B shown level without A's changes"
+    );
+}
+
 #[tokio::test]
 async fn batches_cut_to_a_size_converge_over_several_rounds() {
     let devices = library(2).await;
