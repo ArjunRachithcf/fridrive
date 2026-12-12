@@ -166,7 +166,8 @@ pub mod method {
 /// Something that changed in the Agent, pushed to every client that called
 /// `subscribe`, as the `params` of a notification named `method::EVENT`.
 /// Events say what changed from then on: a client reads the state once
-/// after subscribing (`status`), then follows the events. Each carries
+/// after subscribing (`status`), then follows the events, skipping those
+/// that `status` already shows (`Pushed::seq`). Each carries
 /// the whole changed thing, so it needs no call to show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -914,6 +915,25 @@ pub struct Status {
     /// A recovered Device's takeover still waiting for its code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Takeover>,
+    /// The Devices asking to join this Library now, as `Event::JoinAsked`
+    /// says them, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins_asked: Vec<JoinAsking>,
+    /// The `Pushed::seq` of the last event sent when this was read: events
+    /// up to it are already in it (ADR 0026). `Client::status` keeps it,
+    /// and `Client::next_event` skips them.
+    #[serde(default)]
+    pub events_seq: u64,
+}
+
+/// A Device asking to join this Library, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinAsking {
+    /// The Device asking, by its key.
+    pub device: String,
+    /// The Device it joins in place of, by its key, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// The most Files `status` lists in `Status::short`.
@@ -1000,20 +1020,33 @@ pub struct Response {
     pub error: Option<RpcError>,
 }
 
-/// A JSON-RPC notification the Agent pushes: an `Event`.
+/// A JSON-RPC notification the Agent pushes: an `Event`, numbered.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Notification {
     pub jsonrpc: String,
     pub method: String,
-    pub params: Event,
+    pub params: Pushed,
+}
+
+/// An event as pushed: `{"seq": 7, "event": "alert_cleared", ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pushed {
+    /// Counts up from 1 with every event the Agent sends, whichever
+    /// clients hear it. An event whose `seq` is at most the
+    /// `Status::events_seq` of a `status` read after it is already in that
+    /// `status`, and older: it is skipped. `Event::Missed` has 0 and is
+    /// never skipped.
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: Event,
 }
 
 impl Notification {
-    pub fn event(event: Event) -> Self {
+    pub fn pushed(pushed: Pushed) -> Self {
         Notification {
             jsonrpc: "2.0".into(),
             method: method::EVENT.into(),
-            params: event,
+            params: pushed,
         }
     }
 }
@@ -1119,14 +1152,22 @@ pub struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     next_id: u64,
-    /// Events that came while a call waited for its reply, oldest first.
-    events: std::collections::VecDeque<Event>,
+    /// Events that came while a call waited for its reply, oldest first,
+    /// at most `QUEUED_EVENTS`.
+    events: std::collections::VecDeque<Pushed>,
+    /// `Status::events_seq` of the last `status` read: events up to it
+    /// are already shown by it.
+    read_at: u64,
 }
+
+/// The most events a `Client` keeps while calls wait; past it the oldest
+/// make way for one `Event::Missed`.
+const QUEUED_EVENTS: usize = 1024;
 
 /// One message from the Agent: the reply to a call, or an event.
 enum Incoming {
     Reply(Response),
-    Event(Event),
+    Event(Pushed),
 }
 
 impl Client {
@@ -1146,6 +1187,7 @@ impl Client {
             writer,
             next_id: 1,
             events: std::collections::VecDeque::new(),
+            read_at: 0,
         };
         let hello: Hello = client.call(method::HELLO, Value::Null).await?;
         if hello.protocol != PROTOCOL_VERSION {
@@ -1187,7 +1229,7 @@ impl Client {
         let response = loop {
             match self.incoming().await? {
                 Incoming::Reply(response) => break response,
-                Incoming::Event(event) => self.events.push_back(event),
+                Incoming::Event(pushed) => self.keep(pushed),
             }
         };
         if let Some(error) = response.error {
@@ -1228,19 +1270,41 @@ impl Client {
             .map(drop)
     }
 
-    /// The next event, waiting for one; only after `subscribe`.
-    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
-        if let Some(event) = self.events.pop_front() {
-            return Ok(event);
+    /// Keeps an event that came while a call waited.
+    fn keep(&mut self, pushed: Pushed) {
+        if self.events.len() >= QUEUED_EVENTS {
+            self.events.clear();
+            self.events.push_back(Pushed {
+                seq: 0,
+                event: Event::Missed,
+            });
         }
-        match self.incoming().await? {
-            Incoming::Event(event) => Ok(event),
-            Incoming::Reply(_) => Err(ClientError::BadReply("a reply came to no call".into())),
+        self.events.push_back(pushed);
+    }
+
+    /// The next event, waiting for one; only after `subscribe`. Events
+    /// the last `status` read already shows are skipped.
+    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
+        loop {
+            let pushed = match self.events.pop_front() {
+                Some(pushed) => pushed,
+                None => match self.incoming().await? {
+                    Incoming::Event(pushed) => pushed,
+                    Incoming::Reply(_) => {
+                        return Err(ClientError::BadReply("a reply came to no call".into()));
+                    }
+                },
+            };
+            if pushed.event == Event::Missed || pushed.seq > self.read_at {
+                return Ok(pushed.event);
+            }
         }
     }
 
     pub async fn status(&mut self) -> Result<Status, ClientError> {
-        self.call(method::STATUS, Value::Null).await
+        let status: Status = self.call(method::STATUS, Value::Null).await?;
+        self.read_at = status.events_seq;
+        Ok(status)
     }
 
     pub async fn init(&mut self) -> Result<Init, ClientError> {

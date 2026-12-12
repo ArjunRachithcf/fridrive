@@ -330,12 +330,22 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// again.
 async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    // Before reading, so the end of catching up is never missed.
-    agent.subscribe().await?;
+    const LATER: &str = "`fri rules` shows the Library's Rule once this Device has caught up.";
+    // Before reading, so the end of catching up is never missed. An Agent
+    // from before events (ADR 0026) is read once.
+    let subscribed = match agent.subscribe().await {
+        Ok(()) => true,
+        Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => false,
+        Err(e) => return Err(e),
+    };
     let status = loop {
         let status = agent.status().await?;
         if !status.syncs.iter().any(|s| s.catching_up) {
             break status;
+        }
+        if !subscribed {
+            println!("{LATER}");
+            return Ok(());
         }
         let changed = tokio::time::timeout_at(deadline, async {
             loop {
@@ -349,7 +359,7 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
         match changed.await {
             Ok(read_again) => read_again?,
             Err(_) => {
-                println!("`fri rules` shows the Library's Rule once this Device has caught up.");
+                println!("{LATER}");
                 return Ok(());
             }
         }

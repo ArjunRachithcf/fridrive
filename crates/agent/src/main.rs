@@ -6,15 +6,16 @@ use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
-    Approved, DeviceEntry, DeviceList, DeviceRemoved, Event, FileList, FileVersions, GetFile,
-    Health, Hello, Init, Invite, Join, JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION,
-    Recover, Recovered, RemoveDevice, RemoveStore, Response, Restore, Review, RpcError, Rule,
-    RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry, StoreRemoved,
-    StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, home,
-    method, read_line, socket_path,
+    Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
+    Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION,
+    Pushed, Recover, Recovered, RemoveDevice, RemoveStore, Response, Restore, Review, RpcError,
+    Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
+    StoreRemoved, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitedIn,
+    WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,7 +61,12 @@ struct Agent {
     /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
     unmeetable_since: std::sync::Mutex<Option<u64>>,
     /// Every client that subscribed hears these (`events`, ADR 0026).
-    events: tokio::sync::broadcast::Sender<Event>,
+    events: tokio::sync::broadcast::Sender<Pushed>,
+    /// The `Pushed::seq` of the last event sent; changed only with
+    /// `library` held, so `status` reads it level with its own state.
+    events_seq: AtomicU64,
+    /// What the events last told (`events::round`).
+    publishing: tokio::sync::Mutex<events::State>,
     /// Told when a Library is put in `library`, so `events` follows it.
     library_set: Arc<tokio::sync::Notify>,
 }
@@ -129,6 +135,8 @@ impl Agent {
                 problems: Vec::new(),
                 stopped: None,
                 takeover: None,
+                joins_asked: Vec::new(),
+                events_seq: self.events_seq.load(Ordering::SeqCst),
             }));
         };
         let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
@@ -180,6 +188,7 @@ impl Agent {
             ));
         }
         let stopped = library.stopped().map_err(internal)?;
+        let vault_disk = disk::of(&self.home).ok();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
             .map_err(internal)?;
@@ -199,7 +208,9 @@ impl Agent {
             },
             syncs: syncs(library, devices),
             stores: self
-                .store_statuses(library, stores, &jobs, now_ms)
+                .store_statuses(library, stores, &jobs, now_ms, |s| {
+                    own_disk(library, s, vault_disk.as_deref())
+                })
                 .map_err(internal)?,
             rule: rule.map(|r| Rule {
                 min_copies: r.min_copies,
@@ -212,6 +223,9 @@ impl Agent {
             problems,
             stopped,
             takeover: library.takeover().map_err(internal)?,
+            joins_asked: joins_asked(library),
+            // Read with the Library held, as events are sent (`events`).
+            events_seq: self.events_seq.load(Ordering::SeqCst),
         }))
     }
 
@@ -280,14 +294,14 @@ impl Agent {
         stores: Vec<StoreRecord>,
         jobs: &[fridrive_catalog::Job],
         now_ms: u64,
+        mut own_disk: impl FnMut(&StoreRecord) -> bool,
     ) -> Result<Vec<StoreStatus>, fridrive_catalog::Error> {
         let last_copies = library.catalog.read(LastCopies)?;
-        let vault_disk = disk::of(&self.home).ok();
         Ok(stores
             .into_iter()
             .map(|s| {
                 let (media, offsite) = (media(s.kind.media()), s.kind.offsite());
-                let own_disk = own_disk(library, &s, vault_disk.as_deref());
+                let own_disk = own_disk(&s);
                 let (kind, device) = match s.kind {
                     StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
                     StoreKind::LocalDisk { path, device } => {
@@ -1690,6 +1704,16 @@ fn current_stores(stores: &[StoreRecord], devices: &[DeviceId]) -> Vec<StoreReco
         .collect()
 }
 
+/// The Devices asking to join, as `status` lists them.
+fn joins_asked(library: &Library) -> Vec<JoinAsking> {
+    (library.links.asking_to_join().into_iter())
+        .map(|(device, replaces)| JoinAsking {
+            device: device.to_string(),
+            replaces: replaces.map(|d| d.to_string()),
+        })
+        .collect()
+}
+
 /// Every other Device of the Library, in the order they were approved,
 /// and how syncing with it goes.
 fn syncs(library: &Library, devices: Vec<DeviceId>) -> Vec<SyncStatus> {
@@ -1906,12 +1930,15 @@ async fn run(home: PathBuf) -> Result<(), String> {
         socket.display()
     );
 
+    let publishing = tokio::sync::Mutex::new(events::State::new(&home));
     let agent = Arc::new(Agent {
         home,
         library: Arc::new(tokio::sync::Mutex::new(library)),
         joining: tokio::sync::Mutex::new(None),
         unmeetable_since: std::sync::Mutex::new(None),
         events: tokio::sync::broadcast::Sender::new(events::KEPT),
+        events_seq: AtomicU64::new(0),
+        publishing,
         library_set: Arc::new(tokio::sync::Notify::new()),
     });
     tokio::spawn(events::publish(agent.clone()));
@@ -2011,6 +2038,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
                 if subscribes && forwarding.is_none() {
                     let heard = agent.events.subscribe();
                     forwarding = Some(tokio::spawn(events::forward(heard, out.clone())));
+                    events::round(&agent, false).await;
                 }
                 (reply, false)
             }

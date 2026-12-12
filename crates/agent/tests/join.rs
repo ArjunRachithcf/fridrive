@@ -220,6 +220,40 @@ async fn a_device_joins_only_once_approved_with_its_code() {
     .await;
 }
 
+/// A client that subscribes while a Device already asks to join finds it
+/// in `status`, and hears it end once approved (ADR 0026).
+#[tokio::test]
+async fn a_client_subscribing_while_a_device_asks_finds_it_and_hears_it_end() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+
+    let mut events = a.client().await;
+    events.subscribe().await.unwrap();
+    let asked = events.status().await.unwrap().joins_asked;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].replaces, None);
+
+    let approved = a_client.approve(&code, None).await.unwrap();
+    assert_eq!(asked[0].device, approved.device);
+    b_client.join_finish().await.unwrap();
+    let ended = loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.next_event())
+            .await
+            .expect("the request never ended")
+            .unwrap();
+        if let Event::JoinAskEnded { device } = event {
+            break device;
+        }
+    };
+    assert_eq!(ended, approved.device);
+    assert!(events.status().await.unwrap().joins_asked.is_empty());
+}
+
 /// A client that subscribed hears a Device ask to join, without its code,
 /// so the user still compares it on that Device, and hears it stop asking
 /// once approved (ADR 0026).
