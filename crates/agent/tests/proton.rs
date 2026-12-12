@@ -1301,3 +1301,87 @@ async fn of_three_devices_each_store_takes_the_part_only_it_gives() {
     }
     met_on(&[&a, &b, &c]).await;
 }
+
+#[tokio::test]
+async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
+    let dirs = dirs();
+    // Away for over 3 seconds counts as away for a day.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let a_home = dirs.home.with_file_name("a");
+    let a = start_with(&a_home, &dirs.cli, &alert).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    let join = async |through: &RunningAgent, home: &Path, devices: u64| {
+        let joining = start_with(home, &dirs.cli, &alert).await;
+        let mut client = joining.client().await;
+        let ticket = through.client().await.invite().await.unwrap().ticket;
+        let code = client.join(&ticket).await.unwrap().code;
+        through.client().await.approve(&code, None).await.unwrap();
+        client.join_finish().await.unwrap();
+        status_until(&mut client, |s| s.devices == devices).await;
+        joining
+    };
+    // C joins through A and B through C, so C syncs with both itself: with
+    // direct Links alone, B and A never meet.
+    let c_home = dirs.home.with_file_name("c");
+    let c = join(&a, &c_home, 2).await;
+    let b = join(&c, &dirs.home, 3).await;
+    // B's offsite Store is added first, C's second, once C knows of B's.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(catalog(&c_home).read(Stores).unwrap().iter())
+        .any(|s| matches!(s.kind, StoreKind::Proton { .. }))
+    {
+        assert!(Instant::now() < deadline, "C never learnt of B's Store");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.client()
+        .await
+        .add_proton_store("/my-files/FriDrive-C")
+        .await
+        .unwrap();
+    let mut c_client = c.client().await;
+    status_until(&mut c_client, |s| {
+        s.stores
+            .iter()
+            .filter(|st| matches!(st.kind, StoreEntry::Proton { .. }))
+            .count()
+            == 2
+            && s.syncs.len() == 2
+            && s.syncs.iter().all(|d| d.last_sync_ms.is_some())
+    })
+    .await;
+
+    // B goes away just as A records a File: C, ranked after B, waits.
+    drop(b);
+    a_holds_one_file(
+        &dirs,
+        &a,
+        Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        },
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while copies(&c_home) != vec![1] {
+        assert!(Instant::now() < deadline, "C never learnt of the Version");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(copies(&c_home), vec![1], "C waits for B at first");
+
+    // Once B has been away long enough, with nothing else changing, C
+    // passes it over and puts the Copy in its own Store.
+    every_version_has(&c_home, 1, 2).await;
+    let held = &holders(&c_home)[0];
+    let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
+        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
+        .nth(1)
+        .unwrap()
+        .store;
+    assert!(held.contains(&c_proton), "{held:?}");
+    status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
+}

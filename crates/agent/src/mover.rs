@@ -765,7 +765,14 @@ impl Mover {
             Ok((jobs, snapshot)) => {
                 let again = self.want(&snapshot, &jobs, &plan(&snapshot));
                 self.shared.wake_workers(&snapshot.stores);
-                again
+                // A Device not passed over yet may be by then, with nothing
+                // else changing: the plan is made again at that time.
+                let passing = (snapshot.stores.iter())
+                    .map(|s| s.kind.device())
+                    .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
+                    .filter_map(|d| self.shared.health.passed_over_in(d))
+                    .min();
+                [again, passing].into_iter().flatten().min()
             }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot plan: {e}");
