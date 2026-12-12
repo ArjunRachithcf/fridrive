@@ -383,15 +383,22 @@ pub struct Job {
 
 impl Job {
     /// When, in milliseconds since the Unix epoch, this Job counts as
-    /// stuck: once it has been open `after_ms`, and no lease on it is live.
-    /// A Device trying it, as while every Device holding its Version
-    /// sleeps, renews its lease each time (`Catalog::claim`), so it never
-    /// is; one that stopped trying, as with no room or gone for weeks, lets
-    /// it lapse. A last-resort Copy stuck in one Vault does not hold up the
-    /// next (ADR 0022, P4).
-    pub fn stuck_at(&self, after_ms: u64) -> u64 {
-        let lapses = self.claim.map_or(0, |(_, until)| until);
-        self.wanted_ms.saturating_add(after_ms).max(lapses)
+    /// stuck: once it has been open `after_ms`, and its Store has made no
+    /// progress on the Jobs ahead of it for as long (`progress_ms`, from
+    /// `JobProgress`). Every Device reads the same from its Catalog. A
+    /// Store working through a backlog, however slow, ends the Jobs ahead
+    /// with their Copies as it goes, so the Jobs behind are not stuck; one
+    /// unplugged for good, full or refusing ends none, whether or not its
+    /// Device still claims the Job to try it, and whatever else it takes:
+    /// a Vault keeping the Versions saved on its own Device, or a Store
+    /// that takes later, smaller Versions but not this one. A single
+    /// Version that takes over a day to put counts as stuck too, and gets
+    /// one Copy more elsewhere. A Copy stuck in one Store does not hold up
+    /// the next (ADR 0022, P4).
+    pub fn stuck_at(&self, progress_ms: Option<u64>, after_ms: u64) -> u64 {
+        (self.wanted_ms)
+            .max(progress_ms.unwrap_or(0))
+            .saturating_add(after_ms)
     }
 }
 
@@ -1053,6 +1060,53 @@ impl sealed::Run for LastCopies {
     }
 }
 
+/// For each open Job, when its Store last made progress on the Jobs ahead
+/// of it, in milliseconds since the Unix epoch: the newest Copy held there
+/// whose own Job, wanted no later than this one, has ended (`Job::stuck_at`).
+/// A Copy recorded with no Job, as each Version saved into its own
+/// Device's Vault, a Copy recorded lost, and a Job wanted after this one
+/// are no progress on it. Jobs with none are left out.
+pub struct JobProgress;
+
+impl Query for JobProgress {}
+
+impl sealed::Run for JobProgress {
+    type Output = HashMap<JobId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<JobId, u64>> {
+        // Each Store's ended Jobs with a Copy held, in the order wanted, with
+        // the newest such Copy so far; then a binary search per open Job.
+        // Joining every open Job with every ended one took 46 s at 10,000 of
+        // each, in release (#131).
+        let mut ahead: HashMap<StoreId, Vec<(u64, u64)>> = HashMap::new();
+        let mut stmt = db.prepare(
+            "SELECT k.store, k.wanted_ms, c.recorded_ms FROM jobs k
+             JOIN copies c ON c.version = k.version AND c.store = k.store AND c.held = 1
+             WHERE k.ended = 1 ORDER BY k.store, k.wanted_ms",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (wanted, recorded) = (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64);
+            let store = ahead.entry(StoreId(r.get(0)?)).or_default();
+            let newest = store.last().map_or(recorded, |&(_, n)| n.max(recorded));
+            store.push((wanted, newest));
+        }
+        let mut stmt = db.prepare("SELECT id, store, wanted_ms FROM jobs WHERE ended = 0")?;
+        let mut rows = stmt.query([])?;
+        let mut progress = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let Some(store) = ahead.get(&StoreId(r.get(1)?)) else {
+                continue;
+            };
+            let wanted = r.get::<_, i64>(2)? as u64;
+            let before = store.partition_point(|&(w, _)| w <= wanted);
+            if let Some(&(_, newest)) = before.checked_sub(1).and_then(|i| store.get(i)) {
+                progress.insert(JobId(r.get(0)?), newest);
+            }
+        }
+        Ok(progress)
+    }
+}
+
 /// The canonical form of a path, as documented on `FileAt`. v1 runs on Mac
 /// and Linux, where a path is bytes.
 fn canonical(path: &Path) -> Result<Vec<u8>> {
@@ -1443,6 +1497,11 @@ impl Catalog {
                 [],
             )?;
         }
+        // For `JobProgress`, which the Mover reads every round.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS jobs_by_store ON jobs (store, ended, wanted_ms)",
+            [],
+        )?;
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",

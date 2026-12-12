@@ -128,12 +128,35 @@ impl Health {
         Some(failing)
     }
 
-    /// How long until `job` is stuck, open `ALERT_AFTER` (a day) with no
-    /// live lease (`Job::stuck_at`): zero once it is. A last-resort Copy
-    /// stuck so no longer holds up the next Vault (ADR 0022, P4).
-    pub fn stuck_in(&self, job: &fridrive_catalog::Job) -> Duration {
+    /// The Copy Jobs of `jobs` stuck now, by Version and Store, open
+    /// `ALERT_AFTER` (a day) with no Job ahead of them in their Store ended
+    /// with its Copy for as long (`Job::stuck_at`, `progress` from `JobProgress`),
+    /// and how long until the next of the others is. A Copy stuck no
+    /// longer holds up the next Store or Vault (ADR 0022, P4).
+    pub fn stuck(
+        &self,
+        jobs: &[fridrive_catalog::Job],
+        progress: &std::collections::HashMap<fridrive_catalog::JobId, u64>,
+    ) -> (
+        Vec<(fridrive_catalog::VersionId, StoreId)>,
+        Option<Duration>,
+    ) {
         let after = self.0.alert_after.as_millis() as u64;
-        Duration::from_millis(job.stuck_at(after).saturating_sub(now_ms()))
+        let now = now_ms();
+        let mut stuck = Vec::new();
+        let mut next: Option<Duration> = None;
+        for j in jobs {
+            let fridrive_catalog::JobKind::Copy { version, store } = j.kind;
+            let at = j.stuck_at(progress.get(&j.job).copied(), after);
+            match at.checked_sub(now).filter(|&left| left > 0) {
+                None => stuck.push((version, store)),
+                Some(left) => {
+                    let left = Duration::from_millis(left);
+                    next = Some(next.map_or(left, |n| n.min(left)));
+                }
+            }
+        }
+        (stuck, next)
     }
 
     /// Since when this Device cannot use `store`, when that is over

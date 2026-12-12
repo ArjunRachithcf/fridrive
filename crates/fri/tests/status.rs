@@ -535,6 +535,47 @@ fn a_file_waiting_for_an_asleep_device_names_it_and_when_it_was_last_seen() {
 }
 
 #[test]
+fn a_file_whose_copy_waited_a_day_in_a_store_unplugged_for_good_says_where() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, watched, disk] = ["a", "b", "watched", "disk"].map(|d| root.join(d));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // Waiting over 2 seconds counts as waiting a day.
+    let day = [("FRIDRIVE_ALERT_MS", Path::new("2000"))];
+    let _a_agent = start_with(&a, &day);
+    let reach = [day[0], ("FRIDRIVE_REACH_MS", Path::new("100"))];
+    let _b_agent = start_with(&b, &reach);
+    assert!(fri(&a, &["init"]).status.success());
+    join_through(&a, &b);
+    add_disk(&b, &disk);
+    rules(&a, &["--copies", "2", "--media", "2"]);
+    status_until(&a, "A never learns of B's disk", |s| {
+        s.contains("(local disk, external disk)")
+    });
+
+    // B stays online, but its disk is gone for good: the File saved on A
+    // can get its second kind of media only there.
+    unplug(&disk);
+    status_until(&b, "B never sees its disk unplugged", |s| {
+        s.contains("is its disk connected?")
+    });
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    add(&a, &watched);
+    let line = format!(
+        "1 of 2 kinds of media; its Copy in {} (local disk) on Device {} has waited over a day",
+        disk.display(),
+        device_of(&b),
+    );
+    for home in [&a, &b] {
+        status_until(home, "the File never says where its Copy waits", |s| {
+            s.contains(&line)
+        });
+    }
+}
+
+#[test]
 fn an_offsite_store_added_on_a_third_device_lets_the_others_meet_the_default_rule() {
     let root = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(root.path()).unwrap();
