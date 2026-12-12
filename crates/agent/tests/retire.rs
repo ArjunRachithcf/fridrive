@@ -1,0 +1,309 @@
+//! Retiring a Store gone for good (#140, ADR 0024): by `fri store remove`,
+//! and on its own once this Device has not reached it for long, after an
+//! Alert. Through a real Agent, its socket and temporary folders standing
+//! in for disks.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fridrive_catalog::{
+    Catalog, Db, DeviceKey, LibraryId, Placements, RetiredStores, StoreId, StoreKind, Stores,
+    SystemClock,
+};
+use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn start(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_RETRY_MS", "200")
+            .env("FRIDRIVE_REACH_MS", "100")
+            .envs(env.iter().copied())
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    agent
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+struct Dirs {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    watched: PathBuf,
+    disks: [PathBuf; 2],
+    /// Where a disk goes while it is unplugged.
+    away: PathBuf,
+}
+
+fn dirs() -> Dirs {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let dirs = Dirs {
+        home: real.join("home"),
+        watched: real.join("watched"),
+        disks: [real.join("disk1"), real.join("disk2")],
+        away: real.join("away"),
+        _root: root,
+    };
+    for dir in [&dirs.watched, &dirs.disks[0], &dirs.disks[1]] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    dirs
+}
+
+/// A Library whose Rule asks for 2 Copies on one kind of media, with a
+/// watched File whose Version is in the Vault and in the first disk.
+async fn library_with_a_copy_on_disk(dirs: &Dirs, env: &[(&str, &str)]) -> RunningAgent {
+    let agent = start(&dirs.home, env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    client.add_store(&dirs.disks[0], true).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    let disk = store_at(&dirs.home, &dirs.disks[0]);
+    until(|| held_in(&dirs.home).contains(&disk)).await;
+    agent
+}
+
+fn library_id(home: &Path) -> LibraryId {
+    let key = std::fs::read(home.join("keys/library.key")).unwrap();
+    let derived = blake3::derive_key("fridrive 2026 library id", &key);
+    LibraryId(derived[..16].try_into().unwrap())
+}
+
+fn catalog(home: &Path) -> Catalog {
+    Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        library_id(home),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap()
+}
+
+/// The Store at the folder `path`.
+fn store_at(home: &Path, path: &Path) -> StoreId {
+    (catalog(home).read(Stores).unwrap().into_iter())
+        .find(|s| matches!(&s.kind, StoreKind::LocalDisk { path: p, .. } if p == path))
+        .unwrap()
+        .store
+}
+
+/// The Stores holding the one Version.
+fn held_in(home: &Path) -> Vec<StoreId> {
+    let placements = catalog(home).read(Placements).unwrap();
+    placements.first().map_or(Vec::new(), |p| p.stores.clone())
+}
+
+async fn until(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "never came true");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn status_until(client: &mut Client, done: impl Fn(&Status) -> bool) -> Status {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = client.status().await.unwrap();
+        if done(&status) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "status is still {status:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn error<T: std::fmt::Debug>(result: Result<T, ClientError>, code: i64) -> String {
+    match result {
+        Err(ClientError::Rpc(RpcError { code: c, message })) if c == code => message,
+        other => panic!("expected error {code}, got {other:?}"),
+    }
+}
+
+/// A Store the user says is gone is retired: it leaves `fri status`, its
+/// Copies are lost, and the Planner makes them again in another Store.
+#[tokio::test]
+async fn a_store_removed_is_retired_and_its_copies_made_again_elsewhere() {
+    let dirs = dirs();
+    let agent = library_with_a_copy_on_disk(&dirs, &[]).await;
+    let mut client = agent.client().await;
+    let disk = store_at(&dirs.home, &dirs.disks[0]);
+
+    // Named by nothing the Library has, or by the Vault, it is refused.
+    let why = error(
+        client.remove_store("/media/nothing", false).await,
+        RpcError::NOT_FOUND,
+    );
+    assert!(why.contains("no Store"), "{why}");
+    let vault = (catalog(&dirs.home).read(Stores).unwrap().into_iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let why = error(
+        client.remove_store(&vault.to_string()[..8], false).await,
+        RpcError::INVALID_PARAMS,
+    );
+    assert!(why.contains("Vault"), "{why}");
+
+    // The disk is lost; the second disk is added in its place.
+    client.add_store(&dirs.disks[1], true).await.unwrap();
+    let removed = client
+        .remove_store(dirs.disks[0].to_str().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        removed.store,
+        StoreEntry::LocalDisk {
+            path: dirs.disks[0].clone()
+        }
+    );
+    assert_eq!((removed.copies_lost, removed.versions_lost), (1, 0));
+
+    let status = client.status().await.unwrap();
+    let listed: Vec<StoreEntry> = status.stores.into_iter().map(|s| s.kind).collect();
+    assert!(
+        !listed.contains(&StoreEntry::LocalDisk {
+            path: dirs.disks[0].clone()
+        }),
+        "{listed:?}"
+    );
+    assert_eq!(catalog(&dirs.home).read(RetiredStores).unwrap(), vec![disk]);
+    let second = store_at(&dirs.home, &dirs.disks[1]);
+    until(|| held_in(&dirs.home).contains(&second)).await;
+    assert!(!held_in(&dirs.home).contains(&disk));
+
+    // Retired once; the folder is a Store again only as a new one.
+    let why = error(
+        client
+            .remove_store(dirs.disks[0].to_str().unwrap(), false)
+            .await,
+        RpcError::NOT_FOUND,
+    );
+    assert!(why.contains("no Store"), "{why}");
+    let why = error(
+        client.add_store(&dirs.disks[0], true).await,
+        RpcError::INVALID_PARAMS,
+    );
+    assert!(why.contains("retired"), "{why}");
+}
+
+/// A disk this Device has not reached for long is an Alert first, then
+/// retired on its own; one that comes back before then is kept.
+#[tokio::test]
+async fn a_store_unseen_for_long_is_retired_on_its_own_after_an_alert() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_RETIRE_MS", "4000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "2000"),
+    ];
+    let agent = library_with_a_copy_on_disk(&dirs, &env).await;
+    let mut client = agent.client().await;
+    let disk = store_at(&dirs.home, &dirs.disks[0]);
+    let warned = |s: &Status| s.alerts.iter().any(|a| a.what.contains("will be retired"));
+
+    // Unplugged, warned, plugged back in before its time: kept.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    let status = status_until(&mut client, warned).await;
+    let alert = (status.alerts.iter())
+        .find(|a| a.what.contains("will be retired"))
+        .unwrap();
+    assert!(alert.why.contains("fri store remove"), "{alert:?}");
+    std::fs::rename(&dirs.away, &dirs.disks[0]).unwrap();
+    status_until(&mut client, |s| !warned(s)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert!(catalog(&dirs.home).read(RetiredStores).unwrap().is_empty());
+    assert!(held_in(&dirs.home).contains(&disk));
+
+    // Unplugged for good: warned, then retired, its Copy lost.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    status_until(&mut client, warned).await;
+    until(|| !catalog(&dirs.home).read(RetiredStores).unwrap().is_empty()).await;
+    assert_eq!(catalog(&dirs.home).read(RetiredStores).unwrap(), vec![disk]);
+    assert!(!held_in(&dirs.home).contains(&disk));
+    status_until(&mut client, |s| !warned(s)).await;
+}
+
+/// The notice before a Store is retired is counted while the Agent runs:
+/// an Agent stopped after warning, and started again long past the date it
+/// named, warns again rather than retiring at once. And a disk plugged
+/// back in while it was stopped is kept, though no worker used it yet.
+#[tokio::test]
+async fn a_restart_long_after_the_warning_neither_retires_a_disk_back_nor_one_away_at_once() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_RETIRE_MS", "4000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "2000"),
+    ];
+    let agent = library_with_a_copy_on_disk(&dirs, &env).await;
+    let disk = store_at(&dirs.home, &dirs.disks[0]);
+    let warned = |s: &Status| s.alerts.iter().any(|a| a.what.contains("will be retired"));
+    let not_retired = || catalog(&dirs.home).read(RetiredStores).unwrap().is_empty();
+
+    // Warned, then the Agent is stopped well past the date it named; the
+    // disk is plugged back in meanwhile.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    status_until(&mut agent.client().await, warned).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    std::fs::rename(&dirs.away, &dirs.disks[0]).unwrap();
+    let agent = start(&dirs.home, &env).await;
+    status_until(&mut agent.client().await, |s| !warned(s)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(not_retired());
+    assert!(held_in(&dirs.home).contains(&disk));
+
+    // Warned, stopped past its date with the disk still away: started
+    // again, it warns before it retires.
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    status_until(&mut agent.client().await, warned).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let agent = start(&dirs.home, &env).await;
+    status_until(&mut agent.client().await, warned).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(not_retired());
+    until(|| !not_retired()).await;
+    assert!(!held_in(&dirs.home).contains(&disk));
+    drop(agent);
+}

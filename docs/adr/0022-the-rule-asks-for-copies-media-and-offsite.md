@@ -81,7 +81,7 @@ or `The Library's Stores can now meet the Rule.` `fri join` ends with the Librar
 
 ### A Rule the Stores cannot meet
 
-**Accepted (P5).** A Rule is never refused for the Stores the Library has now, because the user may be about to add them. It is counted against the Stores of every current Device, unplugged and asleep ones included (a Store that is only away will come back), and each part is checked: too few Stores for n, too few kinds for m, too few offsite Stores for k. When a part cannot be met:
+**Accepted (P5).** A Rule is never refused for the Stores the Library has now, because the user may be about to add them. It is counted against the Stores of every current Device, unplugged and asleep ones included (a Store that is only away will come back), until a Store is retired (amended by ADR 0024: by `fri store remove`, or on its own after 90 days unseen), and each part is checked: too few Stores for n, too few kinds for m, too few offsite Stores for k. When a part cannot be met:
 
 - `fri rules`, on setting or showing it, says so, with what to add;
 - `fri status` says so once, instead of listing every File as short;

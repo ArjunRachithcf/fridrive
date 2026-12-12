@@ -11,9 +11,9 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
     JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
-    Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
-    ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf,
-    WaitedIn, WaitsFor, home, method, read_line, socket_path,
+    RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
+    SamePathAnswer, ShortFile, Status, StoreEntry, StoreRemoved, StoreStatus, SyncStatus,
+    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,13 +33,14 @@ mod mailbox;
 mod mover;
 mod reached;
 mod recover;
+mod retire;
 mod wake;
 
 use folders::{Folders, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, JobProgress, Jobs,
-    LastCopies, LastHeard, LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind,
-    StoreRecord, Stores, Summary, Versions,
+    LastCopies, LastHeard, LibraryRule, Origin, Placements, RetiredStores, ReviewQueue, StoreId,
+    StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use fridrive_planner::holders_passed_over;
 use library::Library;
@@ -80,6 +81,7 @@ impl Agent {
             method::RECOVER => self.recover(params).await,
             method::DEVICES => self.devices().await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
+            method::REMOVE_STORE => self.remove_store(params).await,
             method::REVIEW => self.review().await,
             method::ANSWER => self.answer(params).await,
             other => Err(rpc_error(
@@ -185,6 +187,7 @@ impl Agent {
                 })
             })
             .collect();
+        alerts.extend(retiring_alerts(library, &stores, now_ms).map_err(internal)?);
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
         match (rule, &unmeetable) {
             (Some(rule), Some(have)) => alerts.push(Alert {
@@ -427,12 +430,21 @@ impl Agent {
                 let (library_id, store) = marker.split_once(' ')?;
                 (library_id == library.id).then_some(store.parse().ok()?)
             });
-        if let Some(device) = reached_elsewhere(&stores, marked, library.device) {
-            return Err(invalid(already_a_store(
-                &folder.display().to_string(),
-                device,
-            )));
+        let place = folder.display().to_string();
+        let retired = library.catalog.read(RetiredStores).map_err(internal)?;
+        if marked.is_some_and(|m| retired.contains(&m)) {
+            return Err(invalid(retired_place(&place)));
         }
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        // A Store whose Device was removed is taken over, Copies and all
+        // (#127); a current Device's is its own (ADR 0022 P3).
+        let taken = match reached_elsewhere(&stores, marked, library.device) {
+            Some(device) if devices.contains(&device) => {
+                return Err(invalid(already_a_store(&place, device)));
+            }
+            Some(_) => marked,
+            None => None,
+        };
         let moved = marked.filter(|marked| {
             stores.iter().any(|s| {
                 s.store == *marked
@@ -472,18 +484,21 @@ impl Agent {
                 folder.display()
             )));
         }
-        let fact = match moved {
-            Some(store) => Fact::StoreMoved {
+        let fact = match (moved, taken) {
+            (Some(store), _) => Fact::StoreMoved {
                 store,
                 path: folder,
             },
-            None => {
+            (None, Some(store)) => Fact::StoreReached {
+                store,
+                device: library.device,
+                path: folder,
+            },
+            (None, None) => {
                 // A marker this Library wrote for a Store it never recorded
                 // (the Agent stopped in between) is taken up again.
                 let unrecorded = marked.filter(|m| !stores.iter().any(|s| s.store == *m));
                 if let Some(m) = unrecorded {
-                    let devices = library.catalog.read(Devices).map_err(internal)?;
-                    let place = folder.display().to_string();
                     minted_by_another(m, library.device, &devices, &place)?;
                 }
                 let store = unrecorded.unwrap_or_else(|| mint_store(library.device));
@@ -507,12 +522,13 @@ impl Agent {
     async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
         let AddProtonStore { folder } = parse(params)?;
         let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
-        let (id, device, stores, devices) = {
+        let (id, device, stores, devices, retired) = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
             let stores = library.catalog.read(Stores).map_err(internal)?;
             let devices = library.catalog.read(Devices).map_err(internal)?;
-            (library.id.clone(), library.device, stores, devices)
+            let retired = library.catalog.read(RetiredStores).map_err(internal)?;
+            (library.id.clone(), library.device, stores, devices, retired)
         };
         let kind = StoreKind::Proton {
             device,
@@ -527,7 +543,7 @@ impl Agent {
         };
         let cli = fridrive_protocol::proton_cli();
         let (library_id, recorded) = (id.clone(), stores.clone());
-        let store = tokio::task::spawn_blocking(move || {
+        let (store, taken) = tokio::task::spawn_blocking(move || {
             // A marker this Library wrote for a Store it never recorded
             // (the Agent stopped in between) is taken up again.
             let marked =
@@ -535,18 +551,29 @@ impl Agent {
                     let (of, store) = marker.split_once(' ')?;
                     (of == library_id).then(|| store.parse::<StoreId>().ok())?
                 });
-            if let Some(device) = reached_elsewhere(&recorded, marked, device) {
-                let place = format!("{folder} in Proton Drive");
+            let place = format!("{folder} in Proton Drive");
+            if marked.is_some_and(|m| retired.contains(&m)) {
                 return Ok(Err(rpc_error(
                     RpcError::INVALID_PARAMS,
-                    already_a_store(&place, device),
+                    retired_place(&place),
                 )));
+            }
+            // A Store whose Device was removed is taken over, Copies and
+            // all (#127); a current Device's is its own (ADR 0022 P3).
+            match (reached_elsewhere(&recorded, marked, device), marked) {
+                (Some(other), _) if devices.contains(&other) => {
+                    return Ok(Err(rpc_error(
+                        RpcError::INVALID_PARAMS,
+                        already_a_store(&place, other),
+                    )));
+                }
+                (Some(_), Some(taken)) => return Ok(Ok((taken, true))),
+                _ => {}
             }
             let unrecorded =
                 marked.filter(|m| !recorded.iter().any(|s: &StoreRecord| s.store == *m));
             if let Some(m) = unrecorded
-                && let Err(e) =
-                    minted_by_another(m, device, &devices, &format!("{folder} in Proton Drive"))
+                && let Err(e) = minted_by_another(m, device, &devices, &place)
             {
                 return Ok(Err(e));
             }
@@ -556,7 +583,7 @@ impl Agent {
                 &folder,
                 &reached::marker(&library_id, store),
             )?;
-            Ok(Ok(store))
+            Ok(Ok((store, false)))
         })
         .await
         .map_err(internal)?
@@ -566,9 +593,17 @@ impl Agent {
         if library.id != id {
             return Err(internal("the Library changed while the Store was added"));
         }
+        let fact = match (taken, kind) {
+            (true, StoreKind::Proton { device, folder }) => Fact::ProtonReached {
+                store,
+                device,
+                folder,
+            },
+            (_, kind) => Fact::StoreAdded { store, kind },
+        };
         library
             .catalog
-            .record(Origin::User, vec![Fact::StoreAdded { store, kind }])
+            .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
         Ok(Value::Null)
@@ -986,6 +1021,89 @@ impl Agent {
         }))
     }
 
+    /// Retires the Store named as `status` shows it, or by the start of
+    /// its id (ADR 0024).
+    async fn remove_store(&self, params: Value) -> Result<Value, RpcError> {
+        let RemoveStore { store: named, lost } = parse(params)?;
+        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let given = named.trim();
+        let id = given.to_lowercase();
+        // A folder that is there is compared as the Agent records it.
+        let path = std::fs::canonicalize(given).unwrap_or_else(|_| PathBuf::from(given));
+        let matching: Vec<&StoreRecord> = (stores.iter())
+            .filter(|s| {
+                let place = match &s.kind {
+                    StoreKind::LocalDisk { path: p, .. } => *p == path || p == Path::new(given),
+                    StoreKind::Proton { folder, .. } => folder == given,
+                    StoreKind::Vault { .. } => false,
+                };
+                place || (id.len() >= 4 && s.store.to_string().starts_with(&id))
+            })
+            .collect();
+        let record = match matching[..] {
+            [] => {
+                return Err(rpc_error(
+                    RpcError::NOT_FOUND,
+                    format!("no Store of this Library is {named:?}; `fri status` lists them"),
+                ));
+            }
+            [one] => one,
+            _ => {
+                let each: Vec<String> = (matching.iter())
+                    .map(|s| format!("{} (Device {})", s.store, &s.kind.device().to_string()[..8]))
+                    .collect();
+                return Err(invalid(format!(
+                    "{named:?} names {} Stores: {}; give the id of the one to retire",
+                    matching.len(),
+                    each.join(", ")
+                )));
+            }
+        };
+        let store = match &record.kind {
+            StoreKind::Vault { .. } => {
+                return Err(invalid(
+                    "a Device's Vault is not retired; remove its Device instead, with \
+                     `fri devices remove`"
+                        .into(),
+                ));
+            }
+            StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path: path.clone() },
+            StoreKind::Proton { folder, .. } => StoreEntry::Proton {
+                folder: folder.clone(),
+            },
+        };
+        let placements = library.catalog.read(Placements).map_err(internal)?;
+        let versions_lost = retire::only_copies(&placements, record.store);
+        if versions_lost > 0 && !lost {
+            return Err(invalid(format!(
+                "{versions_lost} Versions have their only Copy in {named}; retiring it loses \
+                 them. Connect it to keep them, or if it is gone for good, retire it anyway \
+                 with `fri store remove --lost {named}`"
+            )));
+        }
+        let copies_lost = (placements.iter())
+            .filter(|p| p.stores.contains(&record.store))
+            .count() as u64;
+        library
+            .catalog
+            .record(
+                Origin::User,
+                vec![Fact::StoreRetired {
+                    store: record.store,
+                }],
+            )
+            .await
+            .map_err(internal)?;
+        Ok(to_value(StoreRemoved {
+            store,
+            copies_lost,
+            versions_lost,
+        }))
+    }
+
     async fn review(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
@@ -1176,6 +1294,81 @@ fn minted_by_another(
         )),
         _ => Ok(()),
     }
+}
+
+/// The Alerts for this Device's Stores it has not reached for long: each
+/// is to be retired on a date, or kept as it holds the only Copy of some
+/// Version (see `retire`).
+fn retiring_alerts(
+    library: &Library,
+    stores: &[StoreRecord],
+    now_ms: u64,
+) -> Result<Vec<Alert>, fridrive_catalog::Error> {
+    let retiring = retire::Retiring::from_env();
+    let health = &library.health;
+    let shown = fridrive_protocol::shown_time;
+    let mut alerts = Vec::new();
+    let mut placements = None;
+    for s in stores.iter().filter(|s| s.kind.device() == library.device) {
+        let name = match &s.kind {
+            StoreKind::Vault { .. } => continue,
+            StoreKind::LocalDisk { path, .. } => path.display().to_string(),
+            StoreKind::Proton { folder, .. } => folder.clone(),
+        };
+        let Some(since) = health.unseen_since(s.store) else {
+            continue;
+        };
+        let alert = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
+            None => continue,
+            Some(retire::Due::Warn { retire_ms }) => Alert {
+                what: format!(
+                    "{name} will be retired on {} at the earliest",
+                    shown(retire_ms)
+                ),
+                since_ms: since,
+                why: format!(
+                    "This Device has not reached it since {}. The notice counts only while \
+                     FriDrive runs, so it is later if this Device is off. Once retired, its Copies no \
+                     longer count, and those the Rule needs are made again in other Stores. \
+                     Connect it before then to keep it; if it is gone for good, retire it \
+                     now with `fri store remove {name}`",
+                    shown(since)
+                ),
+            },
+            Some(retire::Due::Retire) => {
+                let placements = match &placements {
+                    Some(p) => p,
+                    None => placements.insert(library.catalog.read(Placements)?),
+                };
+                let only = retire::only_copies(placements, s.store);
+                if only == 0 {
+                    // Retired at the Mover's next look.
+                    continue;
+                }
+                Alert {
+                    what: format!("{name} has not been reached since {}", shown(since)),
+                    since_ms: since,
+                    why: format!(
+                        "It holds the only Copy of {only} Versions, so it is not retired on \
+                         its own. Connect it to keep them; if it is gone for good, they are \
+                         lost with it: `fri store remove --lost {name}`"
+                    ),
+                }
+            }
+        };
+        alerts.push(alert);
+    }
+    Ok(alerts)
+}
+
+/// Why `place`, which held a Store this Library retired, is not a Store
+/// again as it is (ADR 0024).
+fn retired_place(place: &str) -> String {
+    format!(
+        "{place} was a Store of this Library, retired since, so its Copies no longer \
+         count. To keep Copies there again, delete the file fridrive-store in it and add \
+         it again, or choose another folder"
+    )
 }
 
 fn already_a_store(place: &str, device: DeviceId) -> String {

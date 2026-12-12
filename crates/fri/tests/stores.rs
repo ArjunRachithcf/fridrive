@@ -614,3 +614,31 @@ fn a_rule_that_cannot_be_met_is_one_alert_until_a_store_meets_it() {
     let status = text(fri(&home, &["status"]).stdout);
     assert!(!status.contains("Alert:"), "{status}");
 }
+
+#[test]
+fn fri_store_remove_retires_a_store_and_says_what_follows() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (root.join("home"), root.join("external"));
+    std::fs::create_dir(&disk).unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    let disk = disk.to_str().unwrap();
+    let out = fri(&home, &["store", "add", "--same-disk", disk]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+
+    let out = fri(&home, &["store", "remove", disk]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    assert!(
+        said.starts_with(&format!("Retired the Store {disk}")),
+        "{said}"
+    );
+    assert!(said.contains("older FriDrive"), "{said}");
+    assert!(!text(fri(&home, &["status"]).stdout).contains(disk));
+
+    let out = fri(&home, &["store", "remove", disk]);
+    assert!(!out.status.success());
+    let why = text(out.stderr);
+    assert!(why.contains("no Store"), "{why}");
+}

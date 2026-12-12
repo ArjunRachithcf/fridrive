@@ -29,7 +29,7 @@ How a **Library** appears in a **Device**'s file browser (Finder, Files, Nautilu
 _Avoid_: library drive, mount, virtual library
 
 **Store**:
-A place that holds encrypted **Copies**: a **Device**'s disk, Proton Drive, S3 or a NAS, Google Drive, the iCloud folder. One place is one **Store**, reached by the **Device** that added it.
+A place that holds encrypted **Copies**: a **Device**'s disk, Proton Drive, S3 or a NAS, Google Drive, the iCloud folder. One place is one **Store**, reached by the **Device** that added it. A **Store** gone for good is _retired_: it no longer counts, and its **Copies** are recorded lost (ADR 0024).
 _Avoid_: backend, remote, target, destination
 
 **Source**:

@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
 const SYNCS_KEPT_EVERY: Duration = Duration::from_secs(60);
+/// How often, at most, a failing Store found there all the same is kept
+/// as seen (`Health::store_seen`).
+const SEEN_KEPT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How long a Store fails before it is an Alert.
 /// `FRIDRIVE_ALERT_MS` overrides it.
 const ALERT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -77,6 +80,15 @@ struct Outage {
     /// `mover`). Kept, so a restart does not clear it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     put: bool,
+    /// When the Store was last found there all the same, its marker read,
+    /// as a disk that is full or takes no writes: it is not gone, only
+    /// failing (see `unseen_since`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_ms: Option<u64>,
+    /// For how long, counted while the Agent ran, `fri status` has warned
+    /// that it is to be retired (see `retire`); `None` while it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    noticed_ms: Option<u64>,
 }
 
 impl From<Outage> for Failing {
@@ -267,6 +279,60 @@ impl Health {
         })
     }
 
+    /// `store`, which is failing, was found there all the same, as a disk
+    /// that is full, or plugged back in: it is not gone, and no warning
+    /// that it is to be retired stands. Kept at most every
+    /// `SEEN_KEPT_EVERY` while nothing warns, so a disk asked every few
+    /// seconds does not write the file each time.
+    pub fn store_seen(&self, store: StoreId) {
+        let now = now_ms();
+        let every = SEEN_KEPT_EVERY.as_millis() as u64;
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string())
+                && (o.noticed_ms.is_some()
+                    || o.seen_ms
+                        .is_none_or(|seen| now.saturating_sub(seen) >= every))
+            {
+                o.seen_ms = Some(now);
+                o.noticed_ms = None;
+            }
+        })
+    }
+
+    /// Since when this Device has not reached `store`, while it fails: since
+    /// it began failing, or since it was last found there all the same
+    /// (`store_seen`). `None` while it does not fail.
+    pub fn unseen_since(&self, store: StoreId) -> Option<u64> {
+        let kept = self.lock();
+        let o = kept.stores.get(&store.to_string())?;
+        Some(o.since_ms.max(o.seen_ms.unwrap_or(0)))
+    }
+
+    /// For how long, counted while the Agent ran, `fri status` has warned
+    /// that `store` is to be retired, if it does.
+    pub fn noticed(&self, store: StoreId) -> Option<u64> {
+        self.lock().stores.get(&store.to_string())?.noticed_ms
+    }
+
+    /// `fri status` warns that `store`, which is failing, is to be
+    /// retired, and has for `ran` more of the Agent's running time. Returns
+    /// for how long it has warned in all, and whether the warning is news.
+    pub fn notice(&self, store: StoreId, ran: Duration) -> Option<(u64, bool)> {
+        self.change(|kept| {
+            let o = kept.stores.get_mut(&store.to_string())?;
+            let news = o.noticed_ms.is_none();
+            let total = o.noticed_ms.unwrap_or(0) + ran.as_millis() as u64;
+            o.noticed_ms = Some(total);
+            Some((total, news))
+        })
+    }
+
+    /// Forgets every Store but `stores`, as those retired.
+    pub fn keep_stores(&self, stores: &[StoreId]) {
+        let keep: Vec<String> = stores.iter().map(StoreId::to_string).collect();
+        self.change(|kept| kept.stores.retain(|id, _| keep.contains(id)));
+    }
+
     /// `store`, which is failing, is tried next at `retry_ms`, or at a time
     /// not known (`None`), as a disk is when it is usable again.
     pub fn store_retries(&self, store: StoreId, retry_ms: Option<u64>) {
@@ -329,7 +395,14 @@ impl Kept {
             let devices: Vec<_> = (kept.devices.iter())
                 .filter_map(|(d, link)| Some((d.clone(), link.failing.clone()?)))
                 .collect();
-            (devices, kept.stores.clone())
+            // What is seen and noticed of a Store is kept with the sync
+            // times, as it changes at every look while a Store fails.
+            let mut stores = kept.stores.clone();
+            for o in stores.values_mut() {
+                o.seen_ms = None;
+                o.noticed_ms = o.noticed_ms.map(|_| 0);
+            }
+            (devices, stores)
         };
         failures(self) == failures(other)
     }
@@ -354,6 +427,8 @@ fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
                 why: why.to_owned(),
                 retry_ms: None,
                 put: false,
+                seen_ms: None,
+                noticed_ms: None,
             });
             true
         }
