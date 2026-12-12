@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, Frontier, LibraryId, Origin, Summary, SummaryOutput,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Frontier, LastHeard, LibraryId, Origin, Summary,
+    SummaryOutput,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -106,4 +107,55 @@ async fn the_device_that_made_a_library_is_its_founder() {
     assert_eq!(all.founders(LIBRARY), vec![founder]);
     // Only for the Library it was signed for.
     assert!(all.founders(LibraryId([4; 16])).is_empty());
+}
+
+#[tokio::test]
+async fn a_device_is_last_heard_of_at_its_newest_change_by_any_path() {
+    let open = |n: u8| {
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        let key = DeviceKey::from_bytes(&[n; 32]);
+        let catalog = Catalog::open(Db::Memory, LIBRARY, key, clock.clone()).unwrap();
+        (catalog, DeviceKey::from_bytes(&[n; 32]).device(), clock)
+    };
+    let (a, a_id, a_clock) = open(1);
+    let (b, b_id, b_clock) = open(2);
+    let (c, c_id, _) = open(3);
+    a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
+        .await
+        .unwrap();
+    a_clock.0.store(2_000, Ordering::SeqCst);
+    for device in [b_id, c_id] {
+        a.record(Origin::User, vec![Fact::DeviceApproved { device }])
+            .await
+            .unwrap();
+    }
+    // B and C join through A, approving it first, as a joined Device does.
+    for joined in [&b, &c] {
+        (joined.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }]))
+            .await
+            .unwrap();
+        joined
+            .merge(a.ops_after(&Frontier::default()).unwrap())
+            .await
+            .unwrap();
+    }
+    // B changes something at 5,000 and syncs with A alone; C syncs with A
+    // alone, so it hears of B's change only through A.
+    b_clock.0.store(5_000, Ordering::SeqCst);
+    let file = Fact::FileAdded {
+        file: FileId::new(),
+        path: "/notes.txt".into(),
+    };
+    b.record(Origin::User, vec![file]).await.unwrap();
+    a.merge(b.ops_after(&a.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    c.merge(a.ops_after(&c.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    let heard = c.read(LastHeard).unwrap();
+    assert_eq!(heard.get(&b_id), Some(&5_000));
+    // C itself made no change yet: it was heard of when it was approved.
+    assert_eq!(heard.get(&c_id), Some(&2_000));
+    assert_eq!(heard.get(&a_id), Some(&2_000));
 }
