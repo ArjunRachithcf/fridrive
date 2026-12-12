@@ -12,7 +12,9 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, Placements, RetiredStores, StoreId, StoreKind, Stores,
     SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, StoreEntry, socket_path};
+use fridrive_protocol::{
+    AlertKind, Client, ClientError, Event, RpcError, Rule, Status, StoreEntry, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -248,7 +250,11 @@ async fn a_store_unseen_for_long_is_retired_on_its_own_after_an_alert() {
     let alert = (status.alerts.iter())
         .find(|a| a.what.contains("will be retired"))
         .unwrap();
-    assert!(alert.why.contains("fri store remove"), "{alert:?}");
+    // Said as data, naming the Store and when, and no command to run.
+    assert_eq!(alert.kind, AlertKind::StoreRetiring);
+    assert_eq!(alert.store, Some(disk.to_string()));
+    assert!(alert.data.retire_ms.is_some_and(|ms| ms > alert.since_ms));
+    assert!(!alert.why.contains("fri "), "{alert:?}");
     std::fs::rename(&dirs.away, &dirs.disks[0]).unwrap();
     status_until(&mut client, |s| !warned(s)).await;
     tokio::time::sleep(Duration::from_millis(4500)).await;
@@ -262,6 +268,44 @@ async fn a_store_unseen_for_long_is_retired_on_its_own_after_an_alert() {
     assert_eq!(catalog(&dirs.home).read(RetiredStores).unwrap(), vec![disk]);
     assert!(!held_in(&dirs.home).contains(&disk));
     status_until(&mut client, |s| !warned(s)).await;
+}
+
+/// The date a Store is retired on moves a little at every look of the
+/// Mover, as the notice is counted while the Agent runs; its Alert is
+/// pushed once all the same, not at every look, then cleared once it is
+/// retired (ADR 0026).
+#[tokio::test]
+async fn a_retiring_alert_is_pushed_once_while_its_date_moves() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_RETIRE_MS", "6000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "4000"),
+    ];
+    let agent = library_with_a_copy_on_disk(&dirs, &env).await;
+    let mut events = agent.client().await;
+    events.subscribe().await.unwrap();
+    let id = format!("store_retiring:{}", store_at(&dirs.home, &dirs.disks[0]));
+
+    std::fs::rename(&dirs.disks[0], &dirs.away).unwrap();
+    let (mut raised, mut dates) = (0, Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = tokio::time::timeout(left, events.next_event())
+            .await
+            .expect("the Alert was never cleared")
+            .unwrap();
+        match event {
+            Event::AlertRaised { alert } if alert.id == id => {
+                raised += 1;
+                dates.push(alert.data.retire_ms);
+            }
+            Event::AlertCleared { id: cleared } if cleared == id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(raised, 1, "{dates:?}");
+    assert_eq!(catalog(&dirs.home).read(RetiredStores).unwrap().len(), 1);
 }
 
 /// The notice before a Store is retired is counted while the Agent runs:

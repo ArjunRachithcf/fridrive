@@ -833,6 +833,7 @@ dependencies = [
  "fridrive-protocol",
  "jiff",
  "libc",
+ "serde_json",
  "tempfile",
  "tokio",
  "zeroize",
@@ -894,6 +895,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "zeroize",
 ]

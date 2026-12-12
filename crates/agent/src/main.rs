@@ -6,14 +6,16 @@ use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
-    Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
-    DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
-    JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
-    RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
-    SamePathAnswer, ShortFile, Status, StoreEntry, StoreRemoved, StoreStatus, SyncStatus,
-    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, home, method, read_line, socket_path,
+    Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
+    Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
+    Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION,
+    Pushed, Recover, Recovered, RemoveDevice, RemoveStore, Response, Restore, Review, RpcError,
+    Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
+    StoreRemoved, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitedIn,
+    WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,6 +25,7 @@ use tokio::net::{UnixListener, UnixStream};
 mod backoff;
 mod catalog_copies;
 mod disk;
+mod events;
 mod exchange;
 mod folders;
 mod forget;
@@ -57,6 +60,17 @@ struct Agent {
     /// Since when, as far as this Agent has seen, the Library's Stores
     /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
     unmeetable_since: std::sync::Mutex<Option<u64>>,
+    /// Every client that subscribed hears these (`events`, ADR 0026).
+    events: tokio::sync::broadcast::Sender<Pushed>,
+    /// The `Pushed::seq` of the last event sent; changed only with
+    /// `library` held, so `status` reads it level with its own state.
+    events_seq: AtomicU64,
+    /// Names this run, for `Status::events_run`.
+    events_run: String,
+    /// What the events last told (`events::round`).
+    publishing: tokio::sync::Mutex<events::State>,
+    /// Told when a Library is put in `library`, so `events` follows it.
+    library_set: Arc<tokio::sync::Notify>,
 }
 
 /// A recovered Device's request to be approved, out (`Agent::ask_approval`).
@@ -94,6 +108,8 @@ impl Agent {
             method::REMOVE_STORE => self.remove_store(params).await,
             method::REVIEW => self.review().await,
             method::ANSWER => self.answer(params).await,
+            // `serve` starts sending this client the events.
+            method::SUBSCRIBE => Ok(Value::Null),
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown method `{other}`"),
@@ -121,25 +137,19 @@ impl Agent {
                 problems: Vec::new(),
                 stopped: None,
                 takeover: None,
+                joins_asked: Vec::new(),
+                events_seq: self.events_seq.load(Ordering::SeqCst),
+                events_run: self.events_run.clone(),
             }));
         };
         let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
         let summary = library.catalog.read(Summary).map_err(internal)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
-        let last_copies = library.catalog.read(LastCopies).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
-        let joining = library.links.joining();
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let jobs = library.catalog.read(Jobs).map_err(internal)?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        // Every current Device's Stores, asleep or unplugged ones included,
-        // count for what the Rule can have (ADR 0022, P5).
-        let current: Vec<StoreRecord> = (stores.iter())
-            .filter(|s| devices.contains(&s.kind.device()))
-            .cloned()
-            .collect();
+        let now_ms = now_ms();
+        let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
         let health = &library.health;
         let asleep = |device: DeviceId| {
@@ -172,7 +182,6 @@ impl Agent {
             asleep,
         )
         .map_err(internal)?;
-        let vault_disk = disk::of(&self.home).ok();
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
             problems.push(format!(
@@ -182,34 +191,10 @@ impl Agent {
             ));
         }
         let stopped = library.stopped().map_err(internal)?;
-        // Only this Device knows how its own Stores do.
-        let mut alerts: Vec<Alert> = (stores.iter())
-            .filter(|s| s.kind.device() == library.device)
-            .filter_map(|s| {
-                let failing = library.health.alert(s.store)?;
-                let store = match &s.kind {
-                    StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
-                    kind => store_name(kind),
-                };
-                Some(Alert {
-                    what: format!("Copies cannot be put in {store}"),
-                    since_ms: failing.since_ms,
-                    why: failing.why,
-                })
-            })
-            .collect();
-        alerts.extend(retiring_alerts(library, &stores, now_ms).map_err(internal)?);
-        let mut since = self.unmeetable_since.lock().expect("never poisoned");
-        match (rule, &unmeetable) {
-            (Some(rule), Some(have)) => alerts.push(Alert {
-                what: "The Library's Stores cannot meet the Rule".into(),
-                since_ms: *since.get_or_insert(now_ms),
-                why: unmet_parts(rule, have),
-            }),
-            _ => *since = None,
-        }
-        drop(since);
-        alerts.sort_by_key(|a| a.since_ms);
+        let vault_disk = disk::of(&self.home).ok();
+        let alerts = self
+            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
+            .map_err(internal)?;
         Ok(to_value(Status {
             alerts,
             questions,
@@ -224,54 +209,12 @@ impl Agent {
             } else {
                 Health::Incomplete
             },
-            syncs: (devices.into_iter())
-                .filter(|d| *d != library.device)
-                .map(|device| {
-                    let (last_sync_ms, failing) = library.health.device(device);
-                    SyncStatus {
-                        device: device.to_string(),
-                        last_sync_ms,
-                        failing,
-                        catching_up: joining == Some(device),
-                    }
+            syncs: syncs(library, devices),
+            stores: self
+                .store_statuses(library, stores, &jobs, now_ms, |s| {
+                    own_disk(library, s, vault_disk.as_deref())
                 })
-                .collect(),
-            stores: stores
-                .into_iter()
-                .map(|s| {
-                    let (media, offsite) = (media(s.kind.media()), s.kind.offsite());
-                    let own_disk = own_disk(library, &s, vault_disk.as_deref());
-                    let (kind, device) = match s.kind {
-                        StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
-                        StoreKind::LocalDisk { path, device } => {
-                            (StoreEntry::LocalDisk { path }, device)
-                        }
-                        StoreKind::Proton { folder, device } => {
-                            (StoreEntry::Proton { folder }, device)
-                        }
-                    };
-                    let here = device == library.device;
-                    let to_put: Vec<_> = (jobs.iter())
-                        .filter(
-                            |j| matches!(j.kind, JobKind::Copy { store, .. } if store == s.store),
-                        )
-                        .collect();
-                    StoreStatus {
-                        copies_to_put: to_put.len() as u64,
-                        putting: to_put
-                            .iter()
-                            .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
-                        kind,
-                        device: (!here).then(|| device.to_string()),
-                        last_copy_ms: last_copies.get(&s.store).copied(),
-                        // Only this Device knows how its own Stores do.
-                        failing: here.then(|| library.health.store(s.store)).flatten(),
-                        media,
-                        offsite,
-                        own_disk,
-                    }
-                })
-                .collect(),
+                .map_err(internal)?,
             rule: rule.map(|r| Rule {
                 min_copies: r.min_copies,
                 media: r.media,
@@ -283,13 +226,121 @@ impl Agent {
             problems,
             stopped,
             takeover: library.takeover().map_err(internal)?,
+            joins_asked: joins_asked(library),
+            // Read with the Library held, as events are sent (`events`).
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
         }))
+    }
+
+    /// The Alerts, the most pressing first: this Device's Stores failing
+    /// or unreached for long, and the Rule when the Stores cannot meet it,
+    /// whose `unmeetable` is given.
+    fn alerts(
+        &self,
+        library: &Library,
+        stores: &[StoreRecord],
+        rule: Option<fridrive_catalog::Rule>,
+        unmeetable: Option<&Unmeetable>,
+        now_ms: u64,
+    ) -> Result<Vec<Alert>, fridrive_catalog::Error> {
+        // Only this Device knows how its own Stores do.
+        let mut alerts: Vec<Alert> = (stores.iter())
+            .filter(|s| s.kind.device() == library.device)
+            .filter_map(|s| {
+                let failing = library.health.alert(s.store)?;
+                let store = match &s.kind {
+                    StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
+                    kind => store_name(kind),
+                };
+                Some(Alert {
+                    id: format!("store_failing:{}", s.store),
+                    kind: AlertKind::StoreFailing,
+                    what: format!("Copies cannot be put in {store}"),
+                    since_ms: failing.since_ms,
+                    why: failing.why,
+                    store: Some(s.store.to_string()),
+                    data: AlertData::default(),
+                })
+            })
+            .collect();
+        alerts.extend(retiring_alerts(library, stores, now_ms)?);
+        let mut since = self.unmeetable_since.lock().expect("never poisoned");
+        match (rule, unmeetable) {
+            (Some(rule), Some(have)) => alerts.push(Alert {
+                id: "rule_unmeetable".into(),
+                kind: AlertKind::RuleUnmeetable,
+                what: "The Library's Stores cannot meet the Rule".into(),
+                since_ms: *since.get_or_insert(now_ms),
+                why: unmet_parts(rule, have),
+                store: None,
+                data: AlertData {
+                    rule: Some(Rule {
+                        min_copies: rule.min_copies,
+                        media: rule.media,
+                        offsite: rule.offsite,
+                    }),
+                    unmeetable: Some(have.clone()),
+                    ..AlertData::default()
+                },
+            }),
+            _ => *since = None,
+        }
+        drop(since);
+        alerts.sort_by_key(|a| a.since_ms);
+        Ok(alerts)
+    }
+
+    /// Every Store, in the order they were added, and how it is doing.
+    fn store_statuses(
+        &self,
+        library: &Library,
+        stores: Vec<StoreRecord>,
+        jobs: &[fridrive_catalog::Job],
+        now_ms: u64,
+        mut own_disk: impl FnMut(&StoreRecord) -> bool,
+    ) -> Result<Vec<StoreStatus>, fridrive_catalog::Error> {
+        let last_copies = library.catalog.read(LastCopies)?;
+        Ok(stores
+            .into_iter()
+            .map(|s| {
+                let (media, offsite) = (media(s.kind.media()), s.kind.offsite());
+                let own_disk = own_disk(&s);
+                let (kind, device) = match s.kind {
+                    StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
+                    StoreKind::LocalDisk { path, device } => {
+                        (StoreEntry::LocalDisk { path }, device)
+                    }
+                    StoreKind::Proton { folder, device } => (StoreEntry::Proton { folder }, device),
+                };
+                let here = device == library.device;
+                let to_put: Vec<_> = (jobs.iter())
+                    .filter(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == s.store))
+                    .collect();
+                StoreStatus {
+                    id: s.store.to_string(),
+                    copies_to_put: to_put.len() as u64,
+                    putting: to_put
+                        .iter()
+                        .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
+                    kind,
+                    device: (!here).then(|| device.to_string()),
+                    last_copy_ms: last_copies.get(&s.store).copied(),
+                    // Only this Device knows how its own Stores do.
+                    failing: here.then(|| library.health.store(s.store)).flatten(),
+                    media,
+                    offsite,
+                    own_disk,
+                }
+            })
+            .collect())
     }
 
     async fn init(&self) -> Result<Value, RpcError> {
         let mut library = self.library.lock().await;
         if library.is_none() {
             *library = Some(Library::create(&self.home).await.map_err(internal)?);
+            self.library_set.notify_one();
         }
         let library = library.as_ref().expect("set above");
         match library.unseen_phrase().map_err(internal)? {
@@ -727,6 +778,7 @@ impl Agent {
         let code = asked.code.clone();
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
+        let library_set = self.library_set.clone();
         let (home_again, slot_again) = (home.clone(), slot.clone());
         *joining = Some(tokio::spawn(async move {
             let to = asked.to.clone();
@@ -760,7 +812,11 @@ impl Agent {
                         let joined =
                             Library::join(&home, handed.library_key, device_key, handed.by).await;
                         match joined {
-                            Ok(library) => Ok((slot.insert(library).links.clone(), aside)),
+                            Ok(library) => {
+                                let links = slot.insert(library).links.clone();
+                                library_set.notify_one();
+                                Ok((links, aside))
+                            }
                             Err(e) => {
                                 if let Some(aside) = aside {
                                     *slot = bring_back(&home, &aside).await;
@@ -1103,6 +1159,7 @@ impl Agent {
         };
         // In the slot first, so the running Library is never dropped.
         let recovered = library.insert(recovered);
+        self.library_set.notify_one();
         let summary = recovered.catalog.read(Summary).map_err(internal)?;
         Ok(to_value(Recovered {
             files: summary.files,
@@ -1467,6 +1524,8 @@ fn retiring_alerts(
         let alert = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
             None => continue,
             Some(retire::Due::Warn { retire_ms }) => Alert {
+                id: format!("store_retiring:{}", s.store),
+                kind: AlertKind::StoreRetiring,
                 what: format!(
                     "{name} will be retired on {} at the earliest",
                     shown(retire_ms)
@@ -1476,10 +1535,15 @@ fn retiring_alerts(
                     "This Device has not reached it since {}. The notice counts only while \
                      FriDrive runs, so it is later if this Device is off. Once retired, its Copies no \
                      longer count, and those the Rule needs are made again in other Stores. \
-                     Connect it before then to keep it; if it is gone for good, retire it \
-                     now with `fri store remove {name}`",
+                     Connect it before then to keep it; if it is gone for good, it can be \
+                     retired now",
                     shown(since)
                 ),
+                store: Some(s.store.to_string()),
+                data: AlertData {
+                    retire_ms: Some(retire_ms),
+                    ..AlertData::default()
+                },
             },
             Some(retire::Due::Retire) => {
                 let placements = match &placements {
@@ -1492,13 +1556,20 @@ fn retiring_alerts(
                     continue;
                 }
                 Alert {
+                    id: format!("store_unreached:{}", s.store),
+                    kind: AlertKind::StoreUnreached,
                     what: format!("{name} has not been reached since {}", shown(since)),
                     since_ms: since,
                     why: format!(
                         "It holds the only Copy of {only} Versions, so it is not retired on \
                          its own. Connect it to keep them; if it is gone for good, they are \
-                         lost with it: `fri store remove --lost {name}`"
+                         lost with it"
                     ),
+                    store: Some(s.store.to_string()),
+                    data: AlertData {
+                        only_copies: Some(only),
+                        ..AlertData::default()
+                    },
                 }
             }
         };
@@ -1622,6 +1693,56 @@ fn store_name(kind: &StoreKind) -> String {
     }
 }
 
+/// A new random name for this run of the Agent (`Status::events_run`).
+fn run_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Every current Device's Stores, asleep or unplugged ones included: what
+/// counts for what the Rule can have (ADR 0022, P5).
+fn current_stores(stores: &[StoreRecord], devices: &[DeviceId]) -> Vec<StoreRecord> {
+    (stores.iter())
+        .filter(|s| devices.contains(&s.kind.device()))
+        .cloned()
+        .collect()
+}
+
+/// The Devices asking to join, as `status` lists them.
+fn joins_asked(library: &Library) -> Vec<JoinAsking> {
+    (library.links.asking_to_join().into_iter())
+        .map(|(device, replaces)| JoinAsking {
+            device: device.to_string(),
+            replaces: replaces.map(|d| d.to_string()),
+        })
+        .collect()
+}
+
+/// Every other Device of the Library, in the order they were approved,
+/// and how syncing with it goes.
+fn syncs(library: &Library, devices: Vec<DeviceId>) -> Vec<SyncStatus> {
+    let joining = library.links.joining();
+    (devices.into_iter())
+        .filter(|d| *d != library.device)
+        .map(|device| {
+            let (last_sync_ms, failing) = library.health.device(device);
+            SyncStatus {
+                device: device.to_string(),
+                last_sync_ms,
+                failing,
+                catching_up: joining == Some(device),
+            }
+        })
+        .collect()
+}
+
 /// The Device `placement`'s Version waits for, when it is short only
 /// because that Device is asleep or unreached. The Devices whose Stores
 /// would lessen what it is short of must act, a Vault only as a last
@@ -1710,7 +1831,7 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
 }
 
 /// The parts of `rule` the Stores cannot meet, as the Rule's Alert says
-/// them, then where to see what to add.
+/// them; `Unmeetable::needs` says what to add.
 fn unmet_parts(rule: fridrive_catalog::Rule, have: &Unmeetable) -> String {
     let kinds = u32::try_from(have.media.len()).unwrap_or(u32::MAX);
     let mut parts = Vec::new();
@@ -1726,7 +1847,6 @@ fn unmet_parts(rule: fridrive_catalog::Rule, have: &Unmeetable) -> String {
             have.offsite, rule.offsite
         ));
     }
-    parts.push("`fri rules` says what to add".into());
     parts.join("; ")
 }
 
@@ -1821,12 +1941,19 @@ async fn run(home: PathBuf) -> Result<(), String> {
         socket.display()
     );
 
+    let publishing = tokio::sync::Mutex::new(events::State::new(&home));
     let agent = Arc::new(Agent {
         home,
         library: Arc::new(tokio::sync::Mutex::new(library)),
         joining: tokio::sync::Mutex::new(None),
         unmeetable_since: std::sync::Mutex::new(None),
+        events: tokio::sync::broadcast::Sender::new(events::KEPT),
+        events_seq: AtomicU64::new(0),
+        events_run: run_id()?,
+        publishing,
+        library_set: Arc::new(tokio::sync::Notify::new()),
     });
+    tokio::spawn(events::publish(agent.clone()));
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("can listen for SIGTERM");
@@ -1901,12 +2028,30 @@ fn bind(socket: &Path) -> Result<UnixListener, String> {
 async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
+    // Replies and events share the one writer. Bounded, so a client that
+    // stops reading holds back only its own events (`events::forward`).
+    let (out, mut lines) = tokio::sync::mpsc::channel::<Vec<u8>>(events::QUEUED);
+    let writer = tokio::spawn(async move {
+        while let Some(line) = lines.recv().await {
+            if write.write_all(&line).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut forwarding = None;
     loop {
         let (reply, close) = match read_line(&mut reader).await {
             Ok(Line::Text(mut line)) => {
-                let reply = answer(&agent, &line).await;
+                let (reply, subscribes) = answer(&agent, &line).await;
                 // A request can carry the Recovery phrase.
                 zeroize::Zeroize::zeroize(&mut line);
+                // Heard from before the reply goes, so nothing after it is
+                // missed.
+                if subscribes && forwarding.is_none() {
+                    let heard = agent.events.subscribe();
+                    forwarding = Some(tokio::spawn(events::forward(heard, out.clone())));
+                    events::round(&agent, false).await;
+                }
                 (reply, false)
             }
             Ok(Line::TooLong) => (
@@ -1919,9 +2064,9 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             Ok(Line::Closed) | Err(_) => break,
         };
         if let Some(reply) = reply {
-            let mut out = serde_json::to_vec(&reply).expect("a response always serialises");
-            out.push(b'\n');
-            if write.write_all(&out).await.is_err() {
+            let mut line = serde_json::to_vec(&reply).expect("a response always serialises");
+            line.push(b'\n');
+            if out.send(line).await.is_err() {
                 break;
             }
         }
@@ -1929,17 +2074,22 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             break;
         }
     }
+    if let Some(forwarding) = forwarding {
+        forwarding.abort();
+    }
+    // What was queued is written before the connection closes.
+    drop(out);
+    let _ = writer.await;
 }
 
 /// Answers one JSON-RPC 2.0 message; notifications (no `id`) get no reply.
-async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
+/// Also says whether it is a `subscribe` call, which `serve` acts on.
+async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
     let mut message: Value = match serde_json::from_slice(line) {
         Ok(message) => message,
         Err(e) => {
-            return Some(Response::err(
-                Value::Null,
-                rpc_error(RpcError::PARSE_ERROR, e.to_string()),
-            ));
+            let error = rpc_error(RpcError::PARSE_ERROR, e.to_string());
+            return (Some(Response::err(Value::Null, error)), false);
         }
     };
     // Taken out, so the message keeps no copy of what `handle` wipes.
@@ -1952,18 +2102,17 @@ async fn answer(agent: &Agent, line: &[u8]) -> Option<Response> {
     let is_v2 = message.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let method = message.get("method").and_then(Value::as_str);
     let (Some(method), true, true) = (method, valid_id, is_v2) else {
-        return Some(Response::err(
-            id.unwrap_or(Value::Null),
-            rpc_error(RpcError::INVALID_REQUEST, "not a JSON-RPC 2.0 request"),
-        ));
+        let error = rpc_error(RpcError::INVALID_REQUEST, "not a JSON-RPC 2.0 request");
+        return (Some(Response::err(id.unwrap_or(Value::Null), error)), false);
     };
+    let subscribes = method == method::SUBSCRIBE;
     let params = params.unwrap_or(Value::Null);
     let result = agent.handle(method, params).await;
-    let id = id?;
-    Some(match result {
+    let reply = id.map(|id| match result {
         Ok(value) => Response::ok(id, value),
         Err(error) => Response::err(id, error),
-    })
+    });
+    (reply, subscribes)
 }
 
 fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {

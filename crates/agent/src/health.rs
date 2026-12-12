@@ -47,6 +47,8 @@ struct Inner {
     /// When the file was last written.
     written: Mutex<Option<Instant>>,
     alert_after: Duration,
+    /// Woken whenever what is kept changes (`Health::changes`).
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,6 +120,7 @@ impl Health {
             writing: Mutex::new(()),
             written: Mutex::new(None),
             alert_after: crate::mover::ms_from_env("FRIDRIVE_ALERT_MS", ALERT_AFTER),
+            changed: tokio::sync::watch::Sender::new(()),
         }))
     }
 
@@ -343,6 +346,12 @@ impl Health {
         })
     }
 
+    /// Wakes after anything kept here changes, coalesced as the Catalog's
+    /// `changes` are.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.0.changed.subscribe()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
         lock(&self.0.kept)
     }
@@ -356,6 +365,9 @@ impl Health {
             let result = f(&mut kept);
             (result, !kept.same_failures(&before), *kept != before)
         };
+        if changed {
+            self.0.changed.send_replace(());
+        }
         let due = lock(&self.0.written).is_none_or(|at| at.elapsed() >= SYNCS_KEPT_EVERY);
         if failures_changed || (changed && due) {
             *lock(&self.0.written) = Some(Instant::now());

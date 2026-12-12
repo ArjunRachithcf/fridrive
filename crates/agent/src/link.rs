@@ -545,6 +545,8 @@ struct Shared {
     joining: Mutex<Option<JoinMark>>,
     /// Told once joining is over, so every other Device is synced with.
     joined: tokio::sync::Notify,
+    /// Woken when `waiting` or `joining` changes (`Links::changes`).
+    changed: watch::Sender<()>,
 }
 
 impl Default for Shared {
@@ -567,6 +569,7 @@ impl Default for Shared {
             sent: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
+            changed: watch::Sender::new(()),
         }
     }
 }
@@ -944,6 +947,20 @@ impl Links {
             );
         }
         self.shared.joined.notify_one();
+        self.shared.changed.send_replace(());
+    }
+
+    /// Wakes after a Device starts or stops asking to join, or joining
+    /// through another ends (`joining`), coalesced.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.shared.changed.subscribe()
+    }
+
+    /// The Devices asking to join now, each with the Device it replaces.
+    pub fn asking_to_join(&self) -> Vec<(DeviceId, Option<DeviceId>)> {
+        (self.shared.waiting.lock().expect("never poisoned").iter())
+            .map(|w| (w.device, w.replaces))
+            .collect()
     }
 
     /// Keeps `to` as where its Device is.
@@ -1636,6 +1653,7 @@ impl Serving {
             });
             id
         };
+        self.shared.changed.send_replace(());
         // Tells the joining Device its code can be approved now.
         let done = match send.write_all(b"w").await {
             Err(_) => None,
@@ -1650,6 +1668,7 @@ impl Serving {
             .lock()
             .expect("never poisoned")
             .retain(|w| w.id != id);
+        self.shared.changed.send_replace(());
         let Some(done) = done else {
             return Ok(());
         };

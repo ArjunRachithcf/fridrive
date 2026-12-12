@@ -600,6 +600,11 @@ fn a_rule_that_cannot_be_met_is_one_alert_until_a_store_meets_it() {
         "{status}"
     );
     assert!(alerts[0].contains(": 1 of 2 Stores"), "{status}");
+    // `fri` words the next step; the Agent names no command (ADR 0026).
+    assert!(
+        alerts[0].ends_with("; `fri rules` says what to add"),
+        "{status}"
+    );
 
     let out = fri(
         &home,

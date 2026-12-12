@@ -278,3 +278,57 @@ fn two_devices_with_different_files_at_one_path_are_asked_and_answered() {
     assert_eq!(listed.matches("note").count(), 2, "{listed}");
     assert!(!fri(b.path(), &["review", &id, "maybe"]).status.success());
 }
+
+/// An Agent from before events (ADR 0026), at the same protocol version:
+/// it answers `subscribe` as an unknown method, and says this Device is
+/// still catching up.
+fn older_agent(home: &Path) {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    let listener = std::os::unix::net::UnixListener::bind(home.join("agent.sock")).unwrap();
+    let protocol = fridrive_protocol::PROTOCOL_VERSION;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let id = request["id"].clone();
+                    let result = match request["method"].as_str().unwrap() {
+                        "hello" => json!({"protocol": protocol}),
+                        "join" => json!({"code": "123-456"}),
+                        "join_finish" => Value::Null,
+                        "status" => json!({
+                            "protocol": protocol,
+                            "devices": 2, "files": 0, "versions": 0, "health": "ok",
+                            "syncs": [{"device": "ab".repeat(32), "catching_up": true}],
+                        }),
+                        _ => {
+                            let error = json!({"code": -32601, "message": "unknown method"});
+                            let reply = json!({"jsonrpc": "2.0", "id": id, "error": error});
+                            writeln!(out, "{reply}").unwrap();
+                            continue;
+                        }
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    writeln!(out, "{reply}").unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn fri_join_against_an_agent_without_events_says_where_the_rule_shows() {
+    let home = tempfile::tempdir().unwrap();
+    older_agent(home.path());
+    let out = fri(home.path(), &["join", "fri-ticket"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let stdout = text(out.stdout);
+    assert!(
+        stdout.contains("`fri rules` shows the Library's Rule once this Device has caught up."),
+        "{stdout}"
+    );
+    assert_eq!(text(out.stderr), "");
+}
