@@ -1000,6 +1000,15 @@ async fn a_pack_proton_holds_different_sends_only_its_versions_elsewhere() {
     assert_eq!(proton_of(&status).failing, None);
 }
 
+/// A Rule short only of an offsite Copy while A's Vault alone holds a
+/// Version: two Copies would have B's Vault keep the second as a last
+/// resort until an offsite Store is added (ADR 0022).
+const OFFSITE_ONLY: Rule = Rule {
+    min_copies: 1,
+    media: 1,
+    offsite: 1,
+};
+
 /// Device A, with a new Library, and B, joined through it and synced: B's
 /// Agent in the home of `dirs`, started with `b_env` too, A's beside it,
 /// in the home returned.
@@ -1019,18 +1028,11 @@ async fn two_devices(dirs: &Dirs, b_env: &[(&str, &str)]) -> (PathBuf, RunningAg
     (a_home, a, b)
 }
 
-/// A holds a File in its Vault alone, under a Rule of two Copies, one
-/// offsite, and B, whose Vault holds none of it, learns of it.
+/// A holds a File in its Vault alone, under `OFFSITE_ONLY`, and B, whose
+/// Vault holds none of it, learns of it.
 async fn held_by_a_alone(dirs: &Dirs, a: &RunningAgent) {
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     std::fs::write(dirs.watched.join("tax.pdf"), noise(100_000, 7)).unwrap();
     a_client.add(&dirs.watched).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1097,14 +1099,7 @@ async fn an_empty_files_version_fetched_for_its_offsite_copy_ends_its_job() {
     let dirs = dirs();
     let (_a_home, a, b) = two_devices(&dirs, &[]).await;
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     std::fs::write(dirs.watched.join("empty.pdf"), b"").unwrap();
     a_client.add(&dirs.watched).await.unwrap();
     every_version_has(&dirs.home, 1, 1).await;
@@ -1126,14 +1121,7 @@ async fn several_small_versions_another_device_holds_travel_in_one_transit_pack(
     let dirs = dirs();
     let (_a_home, a, b) = two_devices(&dirs, &[]).await;
     let mut a_client = a.client().await;
-    a_client
-        .set_rule(Rule {
-            min_copies: 2,
-            media: 1,
-            offsite: 1,
-        })
-        .await
-        .unwrap();
+    a_client.set_rule(OFFSITE_ONLY).await.unwrap();
     for i in 0..3 {
         std::fs::write(
             dirs.watched.join(format!("small-{i}.pdf")),
@@ -1301,6 +1289,97 @@ async fn of_three_devices_each_store_takes_the_part_only_it_gives() {
         assert!(packs(&home.join("vault/packs")).is_empty());
     }
     met_on(&[&a, &b, &c]).await;
+}
+
+#[tokio::test]
+async fn a_copy_no_store_can_take_is_kept_in_the_vault_of_the_other_device() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    // B reaches Proton Drive, A only its Vault: three Copies, one offsite,
+    // leave the third for B's Vault, as a last resort.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let rule = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 1,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    every_version_has(&dirs.home, 1, 3).await;
+    every_version_has(&a_home, 1, 3).await;
+    met_on(&[&a, &b]).await;
+    assert!(holders(&dirs.home)[0].contains(&store_of(&dirs.home, true)));
+    assert!(!packs(&dirs.proton()).is_empty());
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+    emptied(&dirs.home.join("vault/transit")).await;
+    let files = b.client().await.files().await.unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(!files[0].placeholder, "downloaded: {files:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "a Job never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_day() {
+    let dirs = dirs();
+    // A day is 3 seconds here; B's disk never has room to spare.
+    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let full = [
+        ("FRIDRIVE_ALERT_MS", "3000"),
+        ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
+    ];
+    // B's Vault is recorded first, then A's, then C's; A joins through B
+    // and C through A, so A, which holds the File, syncs with both.
+    let b = start_with(&dirs.home, &dirs.cli, &full).await;
+    let mut b_client = b.client().await;
+    b_client.init().await.unwrap();
+    b_client.confirm_phrase().await.unwrap();
+    let join = async |through: &RunningAgent, home: &Path, devices: u64| {
+        let joining = start_with(home, &dirs.cli, &alert).await;
+        let mut client = joining.client().await;
+        let ticket = through.client().await.invite().await.unwrap().ticket;
+        let code = client.join(&ticket).await.unwrap().code;
+        through.client().await.approve(&code, None).await.unwrap();
+        client.join_finish().await.unwrap();
+        status_until(&mut client, |s| s.devices == devices).await;
+        joining
+    };
+    let (a_home, c_home) = (dirs.home.with_file_name("a"), dirs.home.with_file_name("c"));
+    let a = join(&b, &a_home, 2).await;
+    let c = join(&a, &c_home, 3).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    // B, ranked first, cannot make room, and says so on its Vault's line.
+    let status = status_until(&mut b_client, |s| {
+        (s.stores.iter()).any(|st| matches!(st.kind, StoreEntry::Vault) && st.failing.is_some())
+    })
+    .await;
+    let vault = (status.stores.iter())
+        .find(|st| matches!(st.kind, StoreEntry::Vault))
+        .unwrap();
+    let why = &vault.failing.as_ref().unwrap().why;
+    assert!(why.contains("free"), "{why}");
+    // Once its Job has waited a day, C keeps the Copy instead.
+    every_version_has(&c_home, 1, 2).await;
+    assert!(!packs(&c_home.join("vault/packs")).is_empty());
+    let files = c.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "{files:?}");
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    met_on(&[&a, &c]).await;
+    // B's Job ends once the Rule is met: its Vault no longer shows failing.
+    status_until(&mut b_client, |s| {
+        (s.stores.iter()).any(|st| matches!(st.kind, StoreEntry::Vault) && st.failing.is_none())
+            && s.alerts.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test]

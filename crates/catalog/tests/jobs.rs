@@ -392,3 +392,33 @@ async fn a_job_needs_a_known_version_store_and_id() {
     .unwrap();
     assert_eq!(a.catalog.read(Jobs).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_job_is_stuck_once_open_long_enough_with_no_live_lease() {
+    const DAY: u64 = 86_400_000;
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    copy_job(&a).await;
+    let job = |a: &Device| a.catalog.read(Jobs).unwrap()[0];
+
+    // Never claimed: stuck a day after it was wanted.
+    assert_eq!(job(&a).stuck_at(DAY), 1_000 + DAY);
+
+    // Claimed and tried again, as while every Device holding its Version
+    // sleeps: each try renews the lease, so it is never stuck.
+    let mut at = 1_000;
+    while at < 2 * DAY {
+        a.at(at);
+        a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+        assert!(job(&a).stuck_at(DAY) > at, "stuck at {at} while tried");
+        at += LEASE.as_millis() as u64 / 3;
+    }
+
+    // No longer tried, as with no room or the Device gone for weeks: stuck
+    // once its lease lapses, though it was claimed.
+    let until = job(&a).claim.unwrap().1;
+    assert!(until > 2 * DAY - LEASE.as_millis() as u64);
+    assert_eq!(job(&a).stuck_at(DAY), until);
+}

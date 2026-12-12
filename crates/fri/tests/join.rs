@@ -94,7 +94,11 @@ fn a_second_device_joins_with_a_ticket_and_an_approved_code() {
 fn a_file_saved_on_one_device_is_a_placeholder_on_the_other_until_got() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
-    join(a.path(), b.path());
+    // One Copy: the default Rule would have B's Vault keep A's File as a
+    // last resort (ADR 0022), so it would be a Placeholder only briefly.
+    assert!(fri(a.path(), &["init"]).status.success());
+    assert!(fri(a.path(), &["rules", "--copies", "1"]).status.success());
+    join_through(a.path(), b.path());
     let folder = tempfile::tempdir().unwrap();
     let watched = std::fs::canonicalize(folder.path()).unwrap();
     let saved = watched.join("note.txt");

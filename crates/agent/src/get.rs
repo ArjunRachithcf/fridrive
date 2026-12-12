@@ -275,6 +275,38 @@ pub(crate) async fn fetch_for_transit(
     }
 }
 
+/// Downloads `version` into this Device's Vault, as `get` does for a
+/// Placeholder, for the Mover, which keeps it there as a last resort
+/// (ADR 0022), once `room_for` allows it, and records the Copy.
+pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| e.to_string();
+    let recorded = (here.catalog.read(VersionById(version)))
+        .map_err(|e| fail(&e))?
+        .ok_or("the Catalog has no such Version")?;
+    let stored: fridrive_vault::Version =
+        serde_json::from_slice(&recorded.content).map_err(|e| fail(&e))?;
+    let placement = (here
+        .catalog
+        .read(Placements)
+        .map_err(|e| fail(&e))?
+        .into_iter())
+    .find(|p| p.version == version)
+    .ok_or("the Catalog has no Placement for this Version")?;
+    let download = download_path(here)?;
+    let downloaded =
+        download_into_vault(here, &placement, placement.file, &stored, &download).await;
+    let _ = std::fs::remove_file(&download);
+    match downloaded {
+        Ok(_) => Ok(()),
+        Err(
+            GetError::NotFound(e)
+            | GetError::Invalid(e)
+            | GetError::Unreachable(e)
+            | GetError::Failed(e),
+        ) => Err(e),
+    }
+}
+
 /// A new name for a download in `<home>/downloads/`.
 pub(crate) fn download_path(here: &Here) -> Result<PathBuf, String> {
     Ok(here.downloads.join(hex(&random::<8>()?)))

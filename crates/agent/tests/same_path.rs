@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, Restored, RpcError, SamePathAnswer, Status, socket_path,
+    Client, ClientError, FileEntry, Restored, RpcError, Rule, SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -107,6 +107,14 @@ async fn library(dirs: &Dirs, contents: &[u8]) -> Vec<RunningAgent> {
     let mut client = first.client().await;
     client.init().await.unwrap();
     client.confirm_phrase().await.unwrap();
+    // One Copy: under the default Rule, the next Vault would keep the File
+    // as a last resort (ADR 0022), and it would be a Placeholder nowhere.
+    let one_copy = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(one_copy).await.unwrap();
     std::fs::write(dirs.watched.join("notes.txt"), contents).unwrap();
     client.add(&dirs.watched).await.unwrap();
     let mut agents = vec![first];
