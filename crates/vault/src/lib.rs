@@ -828,17 +828,28 @@ impl Vault {
     }
 
     /// Says `version`, whose chunks the Vault already holds, is about to be
-    /// recorded held here without a write, as a Version restored from
-    /// another with the same contents, or a Copy recorded again: its
-    /// chunks are then never forgotten, like those of any second write
-    /// (ADR 0025). Call it before the Catalog records it.
+    /// recorded held here as a new Version without a write, as a restore
+    /// of an older Version's contents is: its chunks are then never
+    /// forgotten, like those of any second write (ADR 0025). Call it
+    /// before the Catalog records it.
+    ///
+    /// Refused, changing nothing, when a chunk of it is not held, as when
+    /// the Version was forgotten meanwhile: it cannot be recorded held.
     pub fn hold(&mut self, version: &Version) -> Result<()> {
         let tx = self.index.transaction()?;
         for id in distinct(&version.chunks) {
-            tx.execute(
+            let held = tx.execute(
                 "INSERT OR IGNORE INTO held_twice (id) SELECT id FROM chunks WHERE id = ?1",
                 [id],
-            )?;
+            )? == 1
+                || tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            if !held {
+                return Err(Error("a chunk of this Version is missing".into()));
+            }
         }
         tx.commit()?;
         Ok(())

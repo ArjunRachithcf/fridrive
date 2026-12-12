@@ -302,7 +302,11 @@ fn a_version_written_but_not_settled_is_never_forgotten() {
     // Both let go: the chunks the second write put again stay, as only
     // the Vault's own count can tell they are not needed (ADR 0025).
     forget(&mut vault, &[v1, v2], &[], &[]).unwrap();
-    assert!(!packs(dir.path()).is_empty());
+    // Written again, the chunks they shared are not stored again.
+    let before = pack_bytes(dir.path());
+    let again = vault.write(&key, second.as_slice()).unwrap();
+    assert!(pack_bytes(dir.path()) - before < second.len() as u64 - MIB as u64 / 4);
+    assert_eq!(read(&vault, &again), second);
 }
 
 #[test]
@@ -662,4 +666,15 @@ fn chunks_stored_before_the_vault_counted_its_writes_are_never_forgotten() {
     vault.close().unwrap();
     let forgot = forget(&mut vault, std::slice::from_ref(&w), &[], &[]).unwrap();
     assert!(forgot.freed >= 3 * MIB as u64);
+}
+
+#[test]
+fn a_version_forgotten_cannot_be_held_again_without_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let v = written(&mut vault, &noise(3 * MIB, 44));
+    vault.close().unwrap();
+    forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+
+    assert!(vault.hold(&v).is_err());
 }
