@@ -11,7 +11,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Version of the socket protocol. `Client::connect` checks it with `hello`
 /// and refuses to talk to an Agent that speaks another version.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -475,6 +475,43 @@ pub struct StoreStatus {
     /// lease.
     #[serde(default, skip_serializing_if = "is_false")]
     pub putting: bool,
+    /// Its kind of media, by its Store kind (ADR 0022).
+    pub media: Media,
+    /// Whether it is offsite, such as in Proton Drive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offsite: bool,
+    /// A Store this Device reaches that is on this Device's own disk, as
+    /// one added with `AddStore::same_disk` may be: it still counts as an
+    /// external disk, though its Copies are lost with this Device's disk.
+    /// Only the Device that reaches it can tell, and only while it is
+    /// there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub own_disk: bool,
+}
+
+/// A kind of media a Store keeps its Copies on (ADR 0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Media {
+    /// A Device's own disk, where its Vault is.
+    DeviceDisk,
+    /// A disk apart from the Device, such as an external drive.
+    ExternalDisk,
+    /// A cloud provider's storage.
+    Cloud,
+}
+
+/// What the Stores of every current Device, unplugged and asleep ones
+/// included, give toward the Rule, when they are too few, of too few kinds
+/// of media or too few offsite for it to be met (ADR 0022, P5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unmeetable {
+    /// How many Stores there are: the most Copies a Version can have.
+    pub stores: u32,
+    /// Their kinds of media, each once.
+    pub media: Vec<Media>,
+    /// How many of them are offsite.
+    pub offsite: u32,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -627,10 +664,16 @@ pub struct Status {
     /// The Library's Rule, once one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,
-    /// How many Files have a Version with fewer Copies than the Rule asks
-    /// for; the Rule is met when there are none. A File just saved counts
-    /// until its pack closes and is copied, up to the Agent's pack wait
-    /// (5 minutes): it really has only the Vault's Copy until then.
+    /// Set when the Library's Stores cannot meet the Rule at all, whatever
+    /// is placed: what they give, so the client can say once what to add
+    /// instead of listing every File as short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeetable: Option<Unmeetable>,
+    /// How many Files have a Version short of the Rule: of Copies, kinds
+    /// of media or offsite Copies; the Rule is met when there are none. A
+    /// File just saved counts until its pack closes and is copied, up to
+    /// the Agent's pack wait (5 minutes): it really has only the Vault's
+    /// Copy until then.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub files_short: u64,
     /// The first of those Files, at most `SHORT_LISTED`, in the order their
@@ -652,14 +695,34 @@ pub struct Status {
 /// The most Files `status` lists in `Status::short`.
 pub const SHORT_LISTED: usize = 5;
 
-/// A File below the Rule's minimum, as `status` lists it.
+/// A File short of the Rule, as `status` lists it. Each count is the
+/// fewest any of its short Versions has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortFile {
     /// Where it is, or, once no longer at any path, where its newest
     /// Version was made.
     pub path: PathBuf,
-    /// The fewest Copies any of its Versions has.
+    /// Copies held.
     pub copies: u32,
+    /// Kinds of media among the Stores holding them.
+    pub media: u32,
+    /// Offsite Copies held.
+    pub offsite: u32,
+    /// When it is short only because the Device that must act is asleep
+    /// or unreached: that Device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
+}
+
+/// The Device a short File waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitsFor {
+    /// The Device, by its key.
+    pub device: String,
+    /// When this Device last synced with it; milliseconds since the Unix
+    /// epoch. `None` if it never has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
 }
 
 fn is_zero(n: &u64) -> bool {

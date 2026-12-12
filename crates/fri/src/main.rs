@@ -8,9 +8,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, ClientError, Failing, FileList, FileVersions, Got, Health, PROTOCOL_VERSION,
-    PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status, StoreEntry, home,
-    proton_cli, shown_time, socket_path,
+    Client, ClientError, Failing, FileList, FileVersions, Got, Health, Media, PROTOCOL_VERSION,
+    PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status, StoreEntry,
+    StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -789,73 +789,193 @@ fn render(status: &Status) -> String {
         return out;
     }
     out.push_str(&format!("Stores:   {}\n", status.stores.len()));
-    for store in &status.stores {
-        let of = store.device.as_deref().map(short);
-        match (&store.kind, &of) {
-            (StoreEntry::Vault, None) => out.push_str("  this Device's Vault"),
-            (StoreEntry::Vault, Some(device)) => {
-                out.push_str(&format!("  Device {device}'s Vault"))
-            }
-            (StoreEntry::LocalDisk { path }, None) => {
-                out.push_str(&format!("  {} (local disk)", path.display()))
-            }
-            (StoreEntry::LocalDisk { path }, Some(device)) => out.push_str(&format!(
-                "  {} (local disk of Device {device})",
-                path.display()
-            )),
-            (StoreEntry::Proton { folder }, None) => {
-                out.push_str(&format!("  {folder} (Proton Drive, offsite)"))
-            }
-            (StoreEntry::Proton { folder }, Some(device)) => out.push_str(&format!(
-                "  {folder} (Proton Drive, offsite, of Device {device})"
-            )),
+    // This Device's Stores, then each other Device's under it.
+    let mut others: Vec<&str> = Vec::new();
+    for device in status.stores.iter().filter_map(|s| s.device.as_deref()) {
+        if !others.contains(&device) {
+            others.push(device);
         }
-        match store.last_copy_ms {
-            Some(ms) => out.push_str(&format!(": last Copy {}", shown_time(ms))),
-            None => out.push_str(": no Copies yet"),
-        }
-        match (store.copies_to_put, store.putting) {
-            (0, _) => {}
-            (n, putting) => {
-                let copies = if n == 1 { "Copy" } else { "Copies" };
-                let now = if putting { ", putting one now" } else { "" };
-                out.push_str(&format!("; {n} {copies} to put{now}"));
-            }
-        }
-        out.push_str(&failing("cannot be used", store.failing.as_ref()));
-        if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
-            out.push_str(&format!("; trying again {}", shown_time(ms)));
-        }
-        out.push('\n');
     }
+    for of in [None].into_iter().chain(others.into_iter().map(Some)) {
+        let indent = match of {
+            None => "  ",
+            Some(device) => {
+                out.push_str(&format!("  Device {}:\n", short(device)));
+                "    "
+            }
+        };
+        for store in status.stores.iter().filter(|s| s.device.as_deref() == of) {
+            out.push_str(indent);
+            render_store(&mut out, store);
+        }
+    }
+    render_rule_status(&mut out, status);
+    out
+}
+
+/// A Store's line in `fri status`, after its indent: what it is, its kind
+/// of media, and how it is doing.
+fn render_store(out: &mut String, store: &StoreStatus) {
+    let (what, kind) = match (&store.kind, &store.device) {
+        (StoreEntry::Vault, None) => ("this Device's Vault".to_owned(), ""),
+        (StoreEntry::Vault, Some(_)) => ("Vault".to_owned(), ""),
+        (StoreEntry::LocalDisk { path }, _) => (path.display().to_string(), "local disk, "),
+        (StoreEntry::Proton { folder }, _) => (folder.clone(), "Proton Drive, "),
+    };
+    let media = media_name(store.media);
+    let offsite = if store.offsite { ", offsite" } else { "" };
+    out.push_str(&format!("{what} ({kind}{media}{offsite})"));
+    if store.own_disk {
+        out.push_str(", on this Device's own disk");
+    }
+    match store.last_copy_ms {
+        Some(ms) => out.push_str(&format!(": last Copy {}", shown_time(ms))),
+        None => out.push_str(": no Copies yet"),
+    }
+    match (store.copies_to_put, store.putting) {
+        (0, _) => {}
+        (n, putting) => {
+            let copies = if n == 1 { "Copy" } else { "Copies" };
+            let now = if putting { ", putting one now" } else { "" };
+            out.push_str(&format!("; {n} {copies} to put{now}"));
+        }
+    }
+    out.push_str(&failing("cannot be used", store.failing.as_ref()));
+    if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
+        out.push_str(&format!("; trying again {}", shown_time(ms)));
+    }
+    out.push('\n');
+}
+
+fn media_name(media: Media) -> &'static str {
+    match media {
+        Media::DeviceDisk => "Device disk",
+        Media::ExternalDisk => "external disk",
+        Media::Cloud => "cloud",
+    }
+}
+
+/// The Rule's lines in `fri status`: whether it is met, and either what
+/// the Stores lack to meet it at all, with what to add, or each File short
+/// of it, with the parts it is short of.
+fn render_rule_status(out: &mut String, status: &Status) {
     out.push_str(&format!("Rule:     {}", render_rule(status.rule)));
     let Some(rule) = status.rule else {
         out.push('\n');
-        return out;
+        return;
     };
+    if let Some(have) = &status.unmeetable {
+        out.push_str(" (cannot be met)\n");
+        render_unmeetable(out, rule, have);
+        return;
+    }
     match status.files_short {
         0 => out.push_str(" (met)\n"),
         1 => out.push_str(" (short for 1 File)\n"),
         n => out.push_str(&format!(" (short for {n} Files)\n")),
     }
     for file in &status.short {
-        let shown = if file.copies < rule.min_copies {
-            format!("{} of {} Copies", file.copies, rule.min_copies)
-        } else if rule.media == 1 && rule.offsite == 1 {
-            format!("{} Copies, none offsite", file.copies)
-        } else {
-            format!(
-                "{} Copies, too few offsite or on too few kinds of media",
-                file.copies
-            )
-        };
-        out.push_str(&format!("  {}: {shown}\n", file.path.display()));
+        // Copies always; the other parts only when short.
+        let mut parts = vec![format!("{} of {} Copies", file.copies, rule.min_copies)];
+        if file.media < rule.media {
+            parts.push(format!("{} of {} kinds of media", file.media, rule.media));
+        }
+        if file.offsite < rule.offsite {
+            parts.push(format!("{} of {} offsite", file.offsite, rule.offsite));
+        }
+        if let Some(waits) = &file.waits_for {
+            let seen = match waits.last_seen_ms {
+                Some(ms) => format!("last seen {}", shown_time(ms)),
+                None => "never seen".to_owned(),
+            };
+            parts.push(format!("waits for Device {}, {seen}", short(&waits.device)));
+        }
+        out.push_str(&format!(
+            "  {}: {}\n",
+            file.path.display(),
+            parts.join("; ")
+        ));
     }
     let listed = status.short.len() as u64;
     if status.files_short > listed {
         out.push_str(&format!("  and {} more\n", status.files_short - listed));
     }
-    out
+}
+
+/// What the Library's Stores lack to meet `rule` at all, what to add, and
+/// the most they can meet (ADR 0022, P5).
+fn render_unmeetable(out: &mut String, rule: Rule, have: &Unmeetable) {
+    const DISK: (&str, &str) = ("an external disk", "fri store add <folder>");
+    const PROTON: &str = "fri store add --proton";
+    let kinds = u32::try_from(have.media.len()).unwrap_or(u32::MAX);
+    // What would lessen each short part, by command, each command once.
+    let mut add: Vec<(&str, &str)> = Vec::new();
+    if have.stores < rule.min_copies {
+        let stores = match have.stores {
+            1 => "1 Store".to_owned(),
+            n => format!("{n} Stores"),
+        };
+        out.push_str(&format!(
+            "  The Library has {stores}; the Rule asks for {} Copies, each in its own Store.\n",
+            rule.min_copies
+        ));
+    }
+    if kinds < rule.media {
+        let named: Vec<&str> = have.media.iter().map(|m| media_name(*m)).collect();
+        let kind = if kinds == 1 { "kind" } else { "kinds" };
+        out.push_str(&format!(
+            "  The Library's Stores are of {kinds} {kind} of media ({}); the Rule asks for {}.\n",
+            named.join(", "),
+            rule.media
+        ));
+    }
+    if have.offsite < rule.offsite {
+        let stores = if have.offsite == 1 { "Store" } else { "Stores" };
+        out.push_str(&format!(
+            "  The Library has {} offsite {stores}; the Rule asks for {}.\n",
+            have.offsite, rule.offsite
+        ));
+        add.push(("an offsite Store in another place or provider", PROTON));
+    }
+    if kinds < rule.media {
+        for missing in [Media::DeviceDisk, Media::ExternalDisk, Media::Cloud] {
+            if !have.media.contains(&missing) {
+                add.push(match missing {
+                    Media::DeviceDisk => ("another Device", "fri invite"),
+                    Media::ExternalDisk => DISK,
+                    Media::Cloud => ("an offsite Store", PROTON),
+                });
+            }
+        }
+    }
+    if have.stores < rule.min_copies {
+        add.extend([
+            DISK,
+            ("an offsite Store", PROTON),
+            ("another Device", "fri invite"),
+        ]);
+    }
+    let mut said: Vec<&str> = Vec::new();
+    for (what, command) in add {
+        if said.contains(&command) {
+            continue;
+        }
+        let lead = if said.is_empty() { "Add" } else { "Or add" };
+        out.push_str(&format!("  {lead} {what}: {command}\n"));
+        said.push(command);
+    }
+    // The most the Stores can meet.
+    let copies = rule.min_copies.min(have.stores).max(1);
+    let media = rule.media.min(kinds).min(copies).max(1);
+    let offsite = rule.offsite.min(have.offsite).min(copies);
+    let mut lower = format!("fri rules --copies {copies}");
+    if media > 1 {
+        lower.push_str(&format!(" --media {media}"));
+    }
+    if offsite > 0 {
+        lower.push_str(&format!(" --offsite {offsite}"));
+    }
+    out.push_str(&format!("  Or lower the Rule: {lower}\n"));
 }
 
 /// A Device's key as `status` shows it: its first 8 digits, enough to tell
