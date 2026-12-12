@@ -357,15 +357,20 @@ pub struct Got {
 /// whose Library stopped (`Health::Stopped`), whose old keys and Catalog
 /// are then moved to `replaced/` and whose old Device is removed:
 /// rebuild the Library whose Recovery phrase is `phrase` from the Stores
-/// in `stores`, absolute paths of folders such as ones on external drives.
-/// Every Catalog Copy in every Store given is taken in, so a Store that
-/// holds an older one rolls nothing back. A wrong phrase, or a folder that
-/// is not one of its Library's Stores, fails with `RECOVER_FAILED` and
-/// changes nothing.
+/// in `stores`, absolute paths of folders such as ones on external drives,
+/// and in `proton`, folders in Proton Drive such as `/my-files/FriDrive`,
+/// reached through the Proton Drive CLI this Device signed in to (fails
+/// with `RpcError::SIGNED_OUT` while it has no session). This Device
+/// reaches each of them from then on. Every Catalog Copy in every Store
+/// given is taken in, so a Store that holds an older one rolls nothing
+/// back. A wrong phrase, or a folder that is not one of its Library's
+/// Stores, fails with `RECOVER_FAILED` and changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recover {
     pub phrase: Vec<String>,
     pub stores: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proton: Vec<String>,
 }
 
 /// Result of the `recover` call. The Files are Placeholders on this
@@ -1125,9 +1130,21 @@ impl Client {
         phrase: &[String],
         stores: &[PathBuf],
     ) -> Result<Recovered, ClientError> {
+        self.recover_from(phrase, stores, &[]).await
+    }
+
+    /// `recover`, from the folders `stores` and the Proton Drive folders
+    /// `proton`.
+    pub async fn recover_from(
+        &mut self,
+        phrase: &[String],
+        stores: &[PathBuf],
+        proton: &[String],
+    ) -> Result<Recovered, ClientError> {
         let mut params = Recover {
             phrase: phrase.to_vec(),
             stores: stores.to_vec(),
+            proton: proton.to_vec(),
         };
         let value = serde_json::to_value(&params).expect("serialises");
         zeroize::Zeroize::zeroize(&mut params.phrase);

@@ -1913,3 +1913,143 @@ async fn a_transit_pack_holding_a_copy_is_checked_after_the_version_is_got_into_
     assert!(trashed(&dirs).is_empty(), "{:?}", trashed(&dirs));
     status_until(&mut b.client().await, |s| s.files_short == 0).await;
 }
+
+/// The names in `dir`, Catalog Copies and the marker too.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// How many Copies each Version has, as the Catalog Copies in `dir` record
+/// them.
+async fn copies_in(dir: &Path, key: &[u8; 32], library: LibraryId) -> Vec<usize> {
+    let Some(marker) = LocalDisk::id_in(dir).unwrap() else {
+        return Vec::new();
+    };
+    let found = catalog_copies(&LocalDisk::open(dir.to_owned(), &marker), key).unwrap();
+    let catalog = Catalog::open(
+        Db::Memory,
+        library,
+        DeviceKey::from_bytes(&[42; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    for copy in found.copies {
+        let ops = OpBatch::from_bytes(&copy.catalog).unwrap();
+        let approvals = (ops.founders(library).into_iter())
+            .map(|device| Fact::DeviceApproved { device })
+            .collect();
+        catalog.record(Origin::User, approvals).await.unwrap();
+        catalog.merge(ops).await.unwrap();
+    }
+    let placements = catalog.read(Placements).unwrap();
+    placements.iter().map(|p| p.stores.len()).collect()
+}
+
+fn rpc_error(error: ClientError) -> RpcError {
+    match error {
+        ClientError::Rpc(error) => error,
+        other => panic!("expected an RPC error, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_passed_through() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    emptied(&dirs.home.join("vault/transit")).await;
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let library = library_id(&a_home);
+    // Once B's Catalog Copy there records the Copy in Proton.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library).await != [2] {
+        assert!(Instant::now() < deadline, "B's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Every Device is lost: only Proton Drive is left, and the phrase.
+    drop(a);
+    drop(b);
+    std::fs::remove_dir_all(&a_home).unwrap();
+    std::fs::remove_dir_all(&dirs.home).unwrap();
+    std::fs::remove_dir_all(&dirs.watched).unwrap();
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let before = names(&dirs.proton());
+
+    // A new Device, signed in to the same Proton account. A wrong phrase,
+    // or a folder that is no Store, fails and changes nothing.
+    let new_home = dirs.home.with_file_name("new");
+    let agent = start(&new_home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    let mut mistyped = phrase.clone();
+    mistyped[23] = if phrase[23] == "zoo" { "zone" } else { "zoo" }.into();
+    let another: Vec<String> = bip39::Mnemonic::from_entropy(&[9; 32])
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let wrong = [
+        (mistyped, FOLDER),
+        (another, FOLDER),
+        (phrase.clone(), "/my-files/Elsewhere"),
+    ];
+    for (words, folder) in wrong {
+        let error = client
+            .recover_from(&words, &[], &[folder.to_owned()])
+            .await
+            .unwrap_err();
+        let error = rpc_error(error);
+        assert_eq!(error.code, RpcError::RECOVER_FAILED, "{}", error.message);
+        assert!(
+            error.message.contains("nothing was changed"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(!new_home.join("keys").exists());
+    assert!(!new_home.join("library.sqlite").exists());
+    assert_eq!(names(&dirs.proton()), before);
+
+    let recovered = client
+        .recover_from(&phrase, &[], &[FOLDER.to_owned()])
+        .await
+        .unwrap();
+    assert_eq!((recovered.files, recovered.versions), (1, 1));
+    assert!(recovered.warnings.is_empty(), "{:?}", recovered.warnings);
+    let files = client.files().await.unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(files[0].placeholder);
+
+    // The Version B only passed through comes back byte for byte.
+    let out = dirs.home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    let to = out.join("tax.pdf");
+    let got = client.get(&files[0].path, &to).await.unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
+    assert!(got.store.is_some(), "{got:?}");
+
+    // This Device reaches the Proton Store now, and keeps its own Catalog
+    // Copy there from now on.
+    let status = client.status().await.unwrap();
+    assert_eq!(proton_of(&status).device, None, "{status:#?}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(names(&dirs.proton()).iter()).any(|n| n.starts_with("catalog-") && !before.contains(n))
+    {
+        assert!(Instant::now() < deadline, "no Catalog Copy of this Device");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

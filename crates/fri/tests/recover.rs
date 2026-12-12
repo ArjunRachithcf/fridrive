@@ -123,3 +123,111 @@ fn the_phrase_as_init_showed_it_recovers_the_library_and_a_wrong_one_changes_not
     );
     assert!(text(fri(&b, &["status"]).stdout).contains("Devices:  2"));
 }
+
+/// `fri recover <args>` reaching Proton Drive through `cli`, typing
+/// `phrase` on its standard input.
+fn fri_recover_proton(home: &Path, cli: &Path, phrase: &str, args: &[&str]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_PROTON_CLI", cli)
+        .arg("recover")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(phrase.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Starts an Agent reaching Proton Drive through `cli`.
+fn start_proton(home: &Path, cli: &Path) -> Running {
+    let agent = Running(
+        Command::new(agent_exe())
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .env("FRIDRIVE_PROTON_CLI", cli)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fri(home, &["status"]).status.success() {
+        assert!(Instant::now() < deadline, "the Agent never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    agent
+}
+
+#[test]
+fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b, account) = (real.join("a"), real.join("b"), real.join("account"));
+    std::fs::create_dir(&account).unwrap();
+    // A fake Proton Drive CLI and account: no test reaches a real one.
+    let cli = account.join("proton-drive");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/tests/fake-proton-drive");
+    std::os::unix::fs::symlink(fake, &cli).unwrap();
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    let folder = account.join("drive/my-files/Backup");
+
+    let a_agent = start_proton(&a, &cli);
+    let shown = text(fri(&a, &["init"]).stdout);
+    let phrase: String = shown
+        .lines()
+        .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let added = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &a)
+        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .args(["store", "add", "--proton", "/my-files/Backup"])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", text(added.stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_dir(&folder).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("catalog-")
+    }) {
+        assert!(Instant::now() < deadline, "no Catalog Copy in Proton");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Every Device is lost, and the new one's CLI is signed out.
+    drop(a_agent);
+    std::fs::remove_dir_all(&a).unwrap();
+    std::fs::remove_file(account.join("signed-in")).unwrap();
+    let _b_agent = start_proton(&b, &cli);
+    let wrong = phrase.replacen(". ", ". zoo zoo ", 1);
+    let out = fri_recover_proton(&b, &cli, &wrong, &["--proton", "/my-files/Backup"]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = text(out.stderr);
+    assert!(error.contains("not a Recovery phrase"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(text(fri(&b, &["status"]).stdout).contains("no Library"));
+
+    // Signed out: fri runs the CLI's sign-in, then recovers.
+    let out = fri_recover_proton(&b, &cli, &phrase, &["--proton", "/my-files/Backup"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stderr);
+    assert!(
+        said.contains("signing in through the Proton Drive CLI"),
+        "{said}"
+    );
+    let said = text(out.stdout);
+    assert!(
+        said.contains("Recovered the Library: 0 Files, 0 Versions"),
+        "{said}"
+    );
+    assert!(text(fri(&b, &["status"]).stdout).contains("Devices:  2"));
+}

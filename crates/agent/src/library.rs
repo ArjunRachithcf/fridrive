@@ -52,6 +52,7 @@ use crate::backoff::Retries;
 use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
+use crate::recover::Place;
 use crate::{catalog_copies, get, mailbox, mover, wake};
 
 pub struct Library {
@@ -89,10 +90,10 @@ enum Founding {
     /// changes come by syncing with it.
     Joined { by: DeviceId },
     /// Rebuilt from the Recovery phrase and the Catalog Copies in `stores`,
-    /// each the local-disk Store in its folder, whose changes are `ops`.
+    /// each a Store at its place, whose changes are `ops`.
     Recovered {
         ops: Vec<OpBatch>,
-        stores: Vec<(StoreId, PathBuf)>,
+        stores: Vec<(StoreId, Place)>,
         /// The Device that stopped here, if any, removed once recovered.
         replaces: Option<DeviceId>,
     },
@@ -309,8 +310,9 @@ impl Library {
     }
 
     /// Rebuilds the Library whose root key is `library_key` from `ops`, the
-    /// changes in the Catalog Copies found in `stores` (each a local-disk
-    /// Store of it, by id, and the folder it is in now), the same way
+    /// changes in the Catalog Copies found in `stores` (each a Store of it,
+    /// by id, and the place it is in now: a folder on a disk or in Proton
+    /// Drive), the same way
     /// `create` makes one. Returns it, with what was left out in words.
     ///
     /// This Device starts with a new key of its own, so it never signs a
@@ -319,7 +321,7 @@ impl Library {
     /// that made it did, and through their approvals every Device they let
     /// in: every Catalog Copy opens only with the Library key, which only
     /// the Library's own Devices held. Each Store is now reached by this
-    /// Device, at its folder here.
+    /// Device, at its folder here or through its Proton Drive CLI.
     ///
     /// `replaces` is the Device that stopped here, put aside (`put_aside`)
     /// first, if any: it is removed from the Library.
@@ -327,7 +329,7 @@ impl Library {
         home: &Path,
         library_key: [u8; 32],
         ops: Vec<OpBatch>,
-        stores: Vec<(StoreId, PathBuf)>,
+        stores: Vec<(StoreId, Place)>,
         replaces: Option<DeviceId>,
     ) -> Result<(Library, Vec<String>), String> {
         let recovered = Founding::Recovered {
@@ -632,7 +634,7 @@ async fn take_in(
     catalog: &Catalog,
     ops: Vec<OpBatch>,
     this: DeviceId,
-    stores: Vec<(StoreId, PathBuf)>,
+    stores: Vec<(StoreId, Place)>,
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     let mut warn = |why: String| {
@@ -675,22 +677,25 @@ async fn take_in(
     }
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
     let mut reached = Vec::new();
-    for (store, path) in stores {
-        let local = known
-            .iter()
-            .any(|s| s.store == store && matches!(s.kind, StoreKind::LocalDisk { .. }));
-        if local {
-            reached.push(Fact::StoreReached {
+    for (store, place) in stores {
+        let kind = known.iter().find(|s| s.store == store).map(|s| &s.kind);
+        // A Proton Store's folder is its path; a folder on a disk holding
+        // a Proton Store's packs, as one downloaded, is not that Store.
+        let path = match (kind, &place) {
+            (Some(StoreKind::LocalDisk { .. }), Place::Disk(path)) => Some(path.clone()),
+            (Some(StoreKind::Proton { .. }), Place::Proton(folder)) => Some(PathBuf::from(folder)),
+            _ => None,
+        };
+        match path {
+            Some(path) => reached.push(Fact::StoreReached {
                 store,
                 device: this,
                 path,
-            });
-        } else {
-            warn(format!(
-                "the recovered Catalog does not know the Store in {}, so its Copies \
-                 are not used",
-                path.display()
-            ));
+            }),
+            None => warn(format!(
+                "the recovered Catalog does not know the Store in {place}, so its Copies \
+                 are not used"
+            )),
         }
     }
     // The lost Devices' Vaults went with them, so their Copies no longer

@@ -49,6 +49,11 @@ commands:
                  Files are Placeholders here until `fri get` fetches them.
                  On a Device that stopped with no other Device to approve
                  it joining again, it replaces the old Device
+  recover --proton [<folder>]
+                 the same, from a folder in your Proton Drive (by default
+                 /my-files/FriDrive) that a lost Device kept Copies in,
+                 through the Proton Drive CLI, signing in as `store add
+                 --proton` does; this Device keeps Copies there from now on
   add <folder>   watch a folder and keep a Version of every saved change
   status         show the Library's state: when this Device last synced
                  with each other one, when each Store last had a Copy put
@@ -139,7 +144,12 @@ fn main() {
         Some("devices") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_device(&args[2]))
         }
-        Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..])),
+        Some("recover") if (2..=3).contains(&args.len()) && args[1] == "--proton" => runtime
+            .block_on(recover(
+                &[],
+                Some(args.get(2).map_or(PROTON_FOLDER, String::as_str)),
+            )),
+        Some("recover") if args.len() >= 2 => runtime.block_on(recover(&args[1..], None)),
         Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
         Some("store") if (3..=4).contains(&args.len()) && args[1..3] == ["add", "--proton"] => {
             runtime.block_on(add_proton_store(
@@ -386,16 +396,29 @@ async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-async fn recover(folders: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+/// Recovers from the Store folders `folders`, or from the Proton Drive
+/// folder `proton`. While the Proton Drive CLI is signed out, runs its
+/// `auth login` here, then tries once more.
+async fn recover(
+    folders: &[String],
+    proton: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let stores = folders
         .iter()
         .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
+    let proton: Vec<String> = proton.into_iter().map(str::to_owned).collect();
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     // Read, never taken as an argument, so it shows in no process list.
     let phrase = read_phrase()?;
-    let recovered = agent.recover(&phrase, &stores).await?;
+    let recovered = match agent.recover_from(&phrase, &stores, &proton).await {
+        Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
+            sign_in()?;
+            agent.recover_from(&phrase, &stores, &proton).await?
+        }
+        result => result?,
+    };
     print!("{}", render_recovered(&recovered));
     Ok(())
 }
@@ -594,19 +617,7 @@ async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     match agent.add_proton_store(folder).await {
         Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
-            let cli = proton_cli();
-            eprintln!(
-                "Proton Drive is signed out; signing in through the Proton Drive CLI \
-                 ({}), in your browser",
-                cli.display()
-            );
-            let signed_in = std::process::Command::new(&cli)
-                .args(["auth", "login"])
-                .status()
-                .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
-            if !signed_in.success() {
-                return Err(format!("signing in to Proton Drive failed ({signed_in})").into());
-            }
+            sign_in()?;
             agent.add_proton_store(folder).await?;
         }
         result => result?,
@@ -615,6 +626,25 @@ async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>
         folder: folder.to_owned(),
     };
     added(&mut agent, &format!("{folder} in Proton Drive"), entry).await
+}
+
+/// Runs the Proton Drive CLI's `auth login` here, which signs in in the
+/// browser.
+fn sign_in() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = proton_cli();
+    eprintln!(
+        "Proton Drive is signed out; signing in through the Proton Drive CLI \
+         ({}), in your browser",
+        cli.display()
+    );
+    let signed_in = std::process::Command::new(&cli)
+        .args(["auth", "login"])
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+    if !signed_in.success() {
+        return Err(format!("signing in to Proton Drive failed ({signed_in})").into());
+    }
+    Ok(())
 }
 
 async fn rules() -> Result<(), Box<dyn std::error::Error>> {
