@@ -8,9 +8,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use fridrive_protocol::{
-    Client, ClientError, Failing, FileList, FileVersions, Got, Health, Media, PROTOCOL_VERSION,
-    PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status, StoreEntry,
-    StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
+    Client, ClientError, Failing, FileList, FileVersions, Got, Health, Media, Need,
+    PROTOCOL_VERSION, PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer, Status,
+    StoreEntry, StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -265,20 +265,30 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
         "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows it \
          catching up with the other Device until they are level."
     );
-    // The Library's Rule comes with its Catalog: waits a little for it.
+    // Joined: what follows only tells, and never fails the join.
+    if let Err(e) = joined_rule(&mut agent).await {
+        eprintln!("fri: cannot show the Library's Rule yet ({e}); `fri rules` shows it");
+    }
+    Ok(())
+}
+
+/// The Library's Rule and what it still needs, once this Device has caught
+/// up with the Device it joined through, as the Rule comes with its
+/// Catalog. Until then it may hold an older Rule, so it waits a little.
+async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
         let status = agent.status().await?;
-        let catching_up = status.syncs.iter().any(|s| s.catching_up);
-        if !catching_up || std::time::Instant::now() > deadline {
+        if !status.syncs.iter().any(|s| s.catching_up) {
             break status;
+        }
+        if std::time::Instant::now() > deadline {
+            println!("`fri rules` shows the Library's Rule once this Device has caught up.");
+            return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     match status.rule {
-        None if status.syncs.iter().any(|s| s.catching_up) => {
-            println!("`fri rules` shows the Library's Rule once this Device has caught up.")
-        }
         None => println!("{}", render_rule(None)),
         Some(_) => print!(
             "Rule: {}.\n{}",
@@ -534,58 +544,45 @@ async fn added(
     Ok(())
 }
 
-/// What the Library still needs for its Stores to meet the Rule, by the
-/// command that adds it, or that they now can (ADR 0022, P5).
+/// What the Library still needs for its Stores to meet the Rule, as the
+/// Agent counts it, by the command that adds it, or that they now can
+/// (ADR 0022, P5).
 fn render_needs(status: &Status) -> String {
     const PROTON: &str = "fri store add --proton";
-    let Some(rule) = status.rule else {
+    if status.rule.is_none() {
         return format!("{}\n", render_rule(None));
-    };
+    }
     let Some(have) = &status.unmeetable else {
         return "The Library's Stores can now meet the Rule.\n".into();
     };
     let mut out = String::new();
-    // What the lines before add, so each line says only what is left.
-    let (mut stores, mut kinds) = (have.stores, have.media.len() as u32);
-    let mut cloud = have.media.contains(&Media::Cloud);
-    if have.offsite < rule.offsite {
-        let n = rule.offsite - have.offsite;
-        let what = match n {
-            1 => "an offsite Store".to_owned(),
-            n => format!("{n} more offsite Stores"),
+    for need in &have.needs {
+        let (what, how) = match need {
+            Need::Offsite(1) => ("an offsite Store".to_owned(), PROTON.to_owned()),
+            Need::Offsite(n) => (format!("{n} more offsite Stores"), PROTON.to_owned()),
+            Need::Media { more, of } => {
+                let what = match more {
+                    1 => "another kind of media".to_owned(),
+                    n => format!("{n} more kinds of media"),
+                };
+                let how: Vec<&str> = (of.iter())
+                    .map(|m| match m {
+                        Media::DeviceDisk => "fri invite",
+                        Media::ExternalDisk => "fri store add <folder>",
+                        Media::Cloud => PROTON,
+                    })
+                    .collect();
+                (what, how.join(" or "))
+            }
+            Need::Stores(n) => (
+                match n {
+                    1 => "another Store".to_owned(),
+                    n => format!("{n} more Stores"),
+                },
+                format!("fri store add <folder>, {PROTON} or fri invite"),
+            ),
         };
-        out.push_str(&format!("The Rule still needs {what}: {PROTON}\n"));
-        stores += n;
-        kinds += u32::from(!cloud);
-        cloud = true;
-    }
-    if kinds < rule.media {
-        let n = rule.media - kinds;
-        let what = match n {
-            1 => "another kind of media".to_owned(),
-            n => format!("{n} more kinds of media"),
-        };
-        let mut commands = Vec::new();
-        if !have.media.contains(&Media::ExternalDisk) {
-            commands.push("fri store add <folder>");
-        }
-        if !cloud {
-            commands.push(PROTON);
-        }
-        out.push_str(&format!(
-            "The Rule still needs {what}: {}\n",
-            commands.join(" or ")
-        ));
-        stores += n;
-    }
-    if stores < rule.min_copies {
-        let what = match rule.min_copies - stores {
-            1 => "another Store".to_owned(),
-            n => format!("{n} more Stores"),
-        };
-        out.push_str(&format!(
-            "The Rule still needs {what}: fri store add <folder>, {PROTON} or fri invite\n"
-        ));
+        out.push_str(&format!("The Rule still needs {what}: {how}\n"));
     }
     out
 }

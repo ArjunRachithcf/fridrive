@@ -9,7 +9,7 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Media, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
+    Client, ClientError, Media, Need, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
 };
 
 struct RunningAgent {
@@ -169,8 +169,27 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
             stores: 2,
             media: vec![Media::DeviceDisk, Media::ExternalDisk],
             offsite: 0,
+            // One offsite Store meets it all.
+            needs: vec![Need::Offsite(1)],
         })
     );
+
+    // Each need counted after the ones before it: two offsite Stores give
+    // the third kind and two of the four Stores.
+    client
+        .set_rule(Rule {
+            min_copies: 5,
+            media: 3,
+            offsite: 2,
+        })
+        .await
+        .unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(
+        status.unmeetable.map(|u| u.needs),
+        Some(vec![Need::Offsite(2), Need::Stores(1)])
+    );
+    client.set_rule(rule(1)).await.unwrap();
 
     // A Rule they can meet, with the disk unplugged: a File held only in
     // the Vault is short of a Copy and of a kind of media, and waits for

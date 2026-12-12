@@ -10,10 +10,10 @@ use std::sync::Arc;
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AnswerQuestion, Answered, Approve, Approved, DeviceEntry,
     DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health, Hello, Init, Invite, Join,
-    JoinCode, Line, Media, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice, Response,
-    Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitsFor,
-    home, method, read_line, socket_path,
+    JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
+    Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
+    ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf,
+    WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -1193,10 +1193,39 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
     let offsite = count(current.iter().filter(|s| s.kind.offsite()).count());
     let met =
         stores >= rule.min_copies && count(kinds.len()) >= rule.media && offsite >= rule.offsite;
-    (!met).then(|| Unmeetable {
+    if met {
+        return None;
+    }
+    let media: Vec<Media> = kinds.into_iter().map(media).collect();
+    // Each need counted after the ones before it: an offsite Store is
+    // also a Store, and a cloud one a kind of media.
+    let mut needs = Vec::new();
+    let (mut more_stores, mut more_kinds, mut cloud) =
+        (stores, count(media.len()), media.contains(&Media::Cloud));
+    if offsite < rule.offsite {
+        let more = rule.offsite - offsite;
+        needs.push(Need::Offsite(more));
+        more_stores += more;
+        more_kinds += u32::from(!cloud);
+        cloud = true;
+    }
+    if more_kinds < rule.media {
+        let more = rule.media - more_kinds;
+        let of = [Media::DeviceDisk, Media::ExternalDisk, Media::Cloud]
+            .into_iter()
+            .filter(|m| !media.contains(m) && (*m != Media::Cloud || !cloud))
+            .collect();
+        needs.push(Need::Media { more, of });
+        more_stores += more;
+    }
+    if more_stores < rule.min_copies {
+        needs.push(Need::Stores(rule.min_copies - more_stores));
+    }
+    Some(Unmeetable {
         stores,
-        media: kinds.into_iter().map(media).collect(),
+        media,
         offsite,
+        needs,
     })
 }
 

@@ -587,10 +587,12 @@ fn a_library_made_without_a_rule_keeps_none_and_status_suggests_the_default() {
     );
     drop(agent);
 
-    // As a Library made before a new one had a Rule.
-    let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
-    db.execute_batch("DELETE FROM rule;").unwrap();
-    drop(db);
+    // A Library `fri init` made before a new one started with a Rule: the
+    // fixture is one, made by FriDrive at 7194452 and left as it was.
+    let home = root.path().join("old");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/library-without-a-rule");
+    copy_dir(&fixture, &home);
     for _ in 0..2 {
         let _agent = start(&home);
         let suggested = "No Rule set; to keep every Version on 2 kinds of media, \
@@ -605,5 +607,22 @@ fn a_library_made_without_a_rule_keeps_none_and_status_suggests_the_default() {
             text(fri(&home, &["rules"]).stdout),
             format!("{suggested}\n")
         );
+    }
+}
+
+/// Copies the folder `from` to `to`, its keys readable only by the user,
+/// as the Agent writes them.
+fn copy_dir(from: &Path, to: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }
