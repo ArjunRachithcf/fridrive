@@ -730,6 +730,20 @@ pub struct ShortFile {
     /// or unreached: that Device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<WaitsFor>,
+    /// A Store whose Copy of it has waited over a day, untried, as on a
+    /// disk unplugged for good or full: the next Store takes the Copy
+    /// instead (ADR 0022, P4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_in: Option<WaitedIn>,
+}
+
+/// A Store a short File's Copy has waited in over a day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitedIn {
+    /// The Store, as `fri status` names it, such as `/media/b (local disk)`.
+    pub store: String,
+    /// The Device that reaches it, by its key.
+    pub device: String,
 }
 
 /// The Device a short File waits for.

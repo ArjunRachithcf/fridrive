@@ -13,7 +13,7 @@ use fridrive_protocol::{
     JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION, Recover, Recovered, RemoveDevice,
     Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
     ShortFile, Status, StoreEntry, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf,
-    WaitsFor, home, method, read_line, socket_path,
+    WaitedIn, WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,7 +39,7 @@ use folders::{Folders, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, Jobs, LastCopies,
     LibraryRule, Origin, Placements, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
-    Versions,
+    VersionId, Versions,
 };
 use library::Library;
 
@@ -132,12 +132,19 @@ impl Agent {
             let (last_sync_ms, failing) = health.device(device);
             failing.map(|_| last_sync_ms)
         };
+        let stuck: Vec<(VersionId, StoreId)> = (jobs.iter())
+            .filter(|j| health.stuck_in(j).is_zero())
+            .map(|j| match j.kind {
+                JobKind::Copy { version, store } => (version, store),
+            })
+            .collect();
         let (files_short, short) = short_files(
             &library.catalog,
             rule,
             &stores,
             library.device,
             &current,
+            &stuck,
             asleep,
         )
         .map_err(internal)?;
@@ -158,8 +165,7 @@ impl Agent {
                 let failing = library.health.alert(s.store)?;
                 let store = match &s.kind {
                     StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
-                    StoreKind::LocalDisk { path, .. } => format!("{} (local disk)", path.display()),
-                    StoreKind::Proton { folder, .. } => format!("{folder} (Proton Drive)"),
+                    kind => store_name(kind),
                 };
                 Some(Alert {
                     what: format!("Copies cannot be put in {store}"),
@@ -1102,13 +1108,15 @@ fn already_a_store(place: &str, device: DeviceId) -> String {
 /// offsite Copies any short Version has, and the Device it waits for when
 /// every short Version waits for one, while the Stores can meet the Rule.
 /// `current` are the Stores of every current Device, `here` this Device,
-/// and `asleep` says when a Device was last seen if it is unreached now.
+/// `stuck` the Copy Jobs that waited a day untried (`Snapshot::stuck`), and
+/// `asleep` says when a Device was last seen if it is unreached now.
 fn short_files(
     catalog: &Catalog,
     rule: Option<fridrive_catalog::Rule>,
     stores: &[StoreRecord],
     here: DeviceId,
     current: &[StoreRecord],
+    stuck: &[(VersionId, StoreId)],
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
 ) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
     let Some(rule) = rule else {
@@ -1161,6 +1169,14 @@ fn short_files(
                 }
             }
         }
+        // The first Store a short Version's Copy waited in a day.
+        let waited_in = (versions[file].iter())
+            .flat_map(|p| stuck.iter().filter(move |(v, _)| *v == p.version))
+            .find_map(|(_, id)| stores.iter().find(|s| s.store == *id))
+            .map(|s| WaitedIn {
+                store: store_name(&s.kind),
+                device: s.kind.device().to_string(),
+            });
         short.push(ShortFile {
             path,
             copies,
@@ -1170,9 +1186,19 @@ fn short_files(
                 device: device.to_string(),
                 last_seen_ms: asleep(device).flatten(),
             }),
+            waited_in,
         });
     }
     Ok((order.len() as u64, short))
+}
+
+/// A Store as `fri status` names it, such as `/media/b (local disk)`.
+fn store_name(kind: &StoreKind) -> String {
+    match kind {
+        StoreKind::Vault { .. } => "the Vault".to_owned(),
+        StoreKind::LocalDisk { path, .. } => format!("{} (local disk)", path.display()),
+        StoreKind::Proton { folder, .. } => format!("{folder} (Proton Drive)"),
+    }
 }
 
 /// The Device `placement`'s Version waits for, when it is short only

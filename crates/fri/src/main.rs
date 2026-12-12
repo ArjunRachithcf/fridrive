@@ -1031,6 +1031,13 @@ fn render_rule_status(out: &mut String, status: &Status) {
             };
             parts.push(format!("waits for Device {}, {seen}", short(&waits.device)));
         }
+        if let Some(waited) = &file.waited_in {
+            parts.push(format!(
+                "its Copy in {} on Device {} has waited over a day",
+                waited.store,
+                short(&waited.device)
+            ));
+        }
         out.push_str(&format!(
             "  {}: {}\n",
             file.path.display(),

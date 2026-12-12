@@ -44,7 +44,10 @@
 //!
 //! A Store that fails, such as a disk that is not connected or Proton Drive
 //! with no network or signed out, is left out of the plan for a while, so
-//! its Versions get Jobs in the next Store at once: for `RETRY` after it
+//! its Versions get Jobs in the next Store at once, while its own Jobs
+//! wait, unclaimed, where every Device sees them; one that waits a day is
+//! stuck, and a Store of another Device ranked next takes the Copy
+//! (`Snapshot::stuck`). It is left out for `RETRY` after it
 //! fails, then twice as long after each try that fails again, up to an
 //! hour (see `backoff`). It is shown failing in `fri status` (see
 //! `health`), with when it is tried next, until a put or a check reaches it
@@ -433,17 +436,14 @@ fn snapshot(
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     let stores = catalog.read(Stores)?;
-    let vault = |id: StoreId| {
-        (stores.iter()).any(|s| s.store == id && matches!(s.kind, StoreKind::Vault { .. }))
-    };
-    // No live lease: its Vault's Device does not try it, as with no room or
-    // gone for weeks, rather than trying while every holder sleeps.
+    // No live lease: its Store's Device does not try it, as with a disk
+    // unplugged for good or full, or gone for weeks, rather than trying
+    // while every holder sleeps.
     let stuck = (jobs.iter())
         .filter(|j| health.stuck_in(j).is_zero())
         .map(|j| match j.kind {
             JobKind::Copy { version, store } => (version, store),
         })
-        .filter(|&(_, store)| vault(store))
         .collect();
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
@@ -846,7 +846,7 @@ impl Mover {
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
                     .filter_map(|d| self.shared.health.passed_over_in(d))
                     .min();
-                // So may a Job into a Vault become stuck.
+                // So may a Job become stuck.
                 let sticking = (jobs.iter())
                     .map(|j| self.shared.health.stuck_in(j))
                     .filter(|left| !left.is_zero())

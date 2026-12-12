@@ -375,8 +375,8 @@ impl Job {
     /// A Device trying it, as while every Device holding its Version
     /// sleeps, renews its lease each time (`Catalog::claim`), so it never
     /// is; one that stopped trying, as with no room or gone for weeks, lets
-    /// it lapse. A last-resort Copy stuck in one Vault does not hold up the
-    /// next (ADR 0022, P4).
+    /// it lapse. A Copy stuck in one Store does not hold up the next
+    /// (ADR 0022, P4).
     pub fn stuck_at(&self, after_ms: u64) -> u64 {
         let lapses = self.claim.map_or(0, |(_, until)| until);
         self.wanted_ms.saturating_add(after_ms).max(lapses)
