@@ -23,14 +23,5 @@ jobs:
       # A test that hangs fails the step, which keeps its log: libtest
       # names each test running over a minute. The whole suite takes
       # about 7 minutes on either system.
-      # On macOS the runner is lost during this step in about half of runs
-      # unless local machine readings run beside it (#80), so they do.
-      - name: cargo test --workspace
+      - run: cargo test --workspace
         timeout-minutes: 25
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then .github/heartbeat.sh & hb=$!; fi
-          set +e
-          cargo test --workspace
-          status=$?
-          if [ -n "$hb" ]; then kill $hb; fi
-          exit $status

@@ -74,6 +74,17 @@ commands:
                  there, through the official Proton Drive CLI
                  (`proton-drive`). When it is signed out, its sign-in opens
                  in your browser; FriDrive never sees your password
+  store remove [--lost] <store>
+                 retire a Store gone for good, such as a lost or broken
+                 disk, named by its folder as `fri status` shows it or by
+                 its id: its Copies no longer count, and those the Rule
+                 needs are made again in other Stores, or kept in a
+                 Device's Vault as a last resort. Nothing in it is deleted.
+                 --lost retires it even when it holds the only Copy of a
+                 Version, which is then lost. A Store this Device has not
+                 reached for 90 days is retired on its own, after `fri
+                 status` warned of it for 30 days, unless it holds such a
+                 Copy
   rules          show the Rule every File follows
   rules --copies <n> [--media <m>] [--offsite [<k>]]
                  keep at least n Copies of every Version, on m kinds of
@@ -176,6 +187,12 @@ fn main() {
         }
         Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
             runtime.block_on(add_store(&args[3], true))
+        }
+        Some("store") if args.len() == 3 && args[1] == "remove" => {
+            runtime.block_on(remove_store(&args[2], false))
+        }
+        Some("store") if args.len() == 4 && args[1] == "remove" && args[2] == "--lost" => {
+            runtime.block_on(remove_store(&args[3], true))
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
@@ -607,6 +624,50 @@ async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::err
         path: folder.clone(),
     };
     added(&mut agent, &folder.display().to_string(), entry).await
+}
+
+/// Retires the Store `named` (ADR 0024).
+async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // A relative folder that is there is resolved here, as the Agent runs
+    // in another working directory. A whole path is sent as given, so the
+    // Agent compares it with disk folders and Proton folders alike, and
+    // says so when it fits both.
+    let resolved = (!named.starts_with('/'))
+        .then(|| std::fs::canonicalize(named).ok())
+        .flatten();
+    let named = resolved
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or(named);
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let removed = agent.remove_store(named, lost).await?;
+    let store = match &removed.store {
+        StoreEntry::LocalDisk { path } => path.display().to_string(),
+        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
+        StoreEntry::Vault => "Vault".to_owned(),
+    };
+    let mut out = format!(
+        "Retired the Store {store}: its {} Copies no longer count, and those the Rule \
+         needs are made again in other Stores, or kept in a Device's Vault as a last \
+         resort. Nothing in it was deleted.\n",
+        removed.copies_lost
+    );
+    if removed.versions_lost > 0 {
+        out.push_str(&format!(
+            "{} Versions had their only Copy there and are lost.\n",
+            removed.versions_lost
+        ));
+    }
+    out.push_str(
+        "Devices running an older FriDrive hold back this Device's changes from now on, \
+         until they are updated.\n",
+    );
+    let status = agent.status().await?;
+    if status.unmeetable.is_some() {
+        out.push_str(&render_needs(&status));
+    }
+    print!("{out}");
+    Ok(())
 }
 
 /// What `fri store add` says once a Store is added: the Store, its kind
@@ -1130,6 +1191,13 @@ fn render_rule_status(out: &mut String, status: &Status) {
                 None => "never seen".to_owned(),
             };
             parts.push(format!("waits for Device {}, {seen}", short(&waits.device)));
+        }
+        if let Some(waited) = &file.waited_in {
+            parts.push(format!(
+                "its Copy in {} on Device {} has waited over a day",
+                waited.store,
+                short(&waited.device)
+            ));
         }
         out.push_str(&format!(
             "  {}: {}\n",

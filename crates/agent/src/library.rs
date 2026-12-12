@@ -170,6 +170,7 @@ impl Library {
                 library: id.clone(),
                 library_key,
             },
+            folders.clone(),
             health.clone(),
             retries.clone(),
             woke.subscribe(),
@@ -512,16 +513,18 @@ impl Library {
     /// The takeover of a recovered Library still waiting for its code, if
     /// any (ADR 0023).
     /// One left with no Store waiting and no Device unconfirmed, as once
-    /// the last of them was removed, is over, and ends here.
+    /// the last of them was removed or retired, is over, and ends here.
     pub fn takeover(&self) -> Result<Option<Takeover>, String> {
         let Some(pending) = takeover::read(&self.home)? else {
             return Ok(None);
         };
-        if pending.stores.is_empty() && unconfirmed(&self.catalog, &pending)?.is_empty() {
+        // A Store retired since is left out of what waits (ADR 0024).
+        let waiting = waiting_in(&self.catalog, self.device, &pending)?;
+        if waiting.stores.is_empty() && waiting.devices.is_empty() {
             takeover::clear(&self.home)?;
             return Ok(None);
         }
-        Ok(Some(waiting_in(&self.catalog, self.device, &pending)?))
+        Ok(Some(waiting))
     }
 
     /// The takeover waiting, as kept, if any.

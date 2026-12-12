@@ -128,6 +128,7 @@ The user sets rules once; the agents move encrypted packs between devices and St
 - One place is one Store, reached by the Device that added it; a second Device adding it is refused, so no Copy counts twice.
 - When several Devices could place the same Copy, the one whose Store was added first acts; a Device not seen for a day is skipped.
 - A Rule the Stores cannot meet is set anyway, with one notice saying what to add.
+- A Store gone for good is retired, by the user or after 90 days unseen with an alert 30 days ahead; its Copies are made again elsewhere (ADR 0024).
 - In a shared space the stricter of the owner's and the space's rule applies; members' devices count, up to each member's limit.
 - Files are visible everywhere; contents download when opened; recent and pinned files stay local (smart pins); "Remove download" frees one device.
 - A file below its minimum copies triggers an immediate alert and gets top priority in the job queue.

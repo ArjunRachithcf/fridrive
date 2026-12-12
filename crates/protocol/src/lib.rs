@@ -150,6 +150,7 @@ pub mod method {
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
     pub const REMOVE_DEVICE: &str = "remove_device";
+    pub const REMOVE_STORE: &str = "remove_store";
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
 }
@@ -266,6 +267,35 @@ pub struct RemoveDevice {
 pub struct DeviceRemoved {
     /// The Device removed, by its whole key.
     pub device: String,
+}
+
+/// Parameters of the `remove_store` call: retire a Store that is gone for
+/// good, such as a disk lost or broken (ADR 0024). `store` names it as
+/// `status` shows it, a folder on a disk or a folder in Proton Drive, or by
+/// its id or the start of it. Its Copies no longer count: each is recorded
+/// lost, and the Copies the Rule still needs are made in other Stores, or
+/// kept in a Vault as a last resort. Nothing in it is deleted, and the
+/// place can be a Store again only as a new one. A Device's Vault is not a
+/// Store to retire: its Device is removed instead. When a Version has its
+/// only Copy there, it is refused unless `lost` says those Versions are
+/// lost with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveStore {
+    pub store: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lost: bool,
+}
+
+/// Result of the `remove_store` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRemoved {
+    /// The Store retired, as `status` shows it.
+    pub store: StoreEntry,
+    /// How many Copies were recorded in it, each now lost.
+    pub copies_lost: u64,
+    /// How many Versions had their only Copy there, now none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub versions_lost: u64,
 }
 
 /// Result of the `review` call: the Review queue, the questions FriDrive
@@ -780,6 +810,20 @@ pub struct ShortFile {
     /// or unreached: that Device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<WaitsFor>,
+    /// A Store whose Copy of it has waited over a day, untried, as on a
+    /// disk unplugged for good or full: the next Store takes the Copy
+    /// instead (ADR 0022, P4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_in: Option<WaitedIn>,
+}
+
+/// A Store a short File's Copy has waited in over a day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitedIn {
+    /// The Store, as `fri status` names it, such as `/media/b (local disk)`.
+    pub store: String,
+    /// The Device that reaches it, by its key.
+    pub device: String,
 }
 
 /// The Device a short File waits for.
@@ -1129,6 +1173,22 @@ impl Client {
         };
         self.call(
             method::REMOVE_DEVICE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn remove_store(
+        &mut self,
+        store: &str,
+        lost: bool,
+    ) -> Result<StoreRemoved, ClientError> {
+        let params = RemoveStore {
+            store: store.to_owned(),
+            lost,
+        };
+        self.call(
+            method::REMOVE_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

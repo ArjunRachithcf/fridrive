@@ -44,7 +44,11 @@
 //!
 //! A Store that fails, such as a disk that is not connected or Proton Drive
 //! with no network or signed out, is left out of the plan for a while, so
-//! its Versions get Jobs in the next Store at once: for `RETRY` after it
+//! its Versions get Jobs in the next Store at once; when only another
+//! Device's Store comes next, its Jobs wait where every Device sees them,
+//! and once one has waited a day with no Job ahead of it ended there for
+//! as long, the Store is stuck and the next one takes the Copy
+//! (`Snapshot::stuck`). It is left out for `RETRY` after it
 //! fails, then twice as long after each try that fails again, up to an
 //! hour (see `backoff`). It is shown failing in `fri status` (see
 //! `health`), with when it is tried next, until a put or a check reaches it
@@ -61,7 +65,8 @@
 //! wait, and its Copies keep counting meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is tried again, and every disk
-//! checked, at once.
+//! checked, at once. One not reached for long is warned of, then retired
+//! (see `retire`): its Copies count no more, and are made again elsewhere.
 //!
 //! A disk unplugged, full, or refusing writes (mounted read-only after a
 //! cable fault) while nothing is written to it is found without waiting
@@ -188,6 +193,15 @@
 //! one at a time, downloads each Version into the Vault as `fri get`
 //! does, and records the Copy there, ending its Job: the Version is kept
 //! and counted, and the File is no longer a Placeholder here.
+//!
+//! Such a Copy is released once the Rule is met without it (`released`),
+//! as a Remove download (ADR 0017): the planning side records it gone from
+//! this Vault, and the File is a Placeholder here again. Only a Copy its
+//! Job recorded is released, never one `fri get` brought, nor one of a
+//! File at home here, which a folder this Device watches held. The Vault
+//! keeps the Version's chunks until it can forget a Version, ADR 0017's
+//! own work (#155), so a worker still putting its packs, or a Device still
+//! downloading it, is not cut short.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -196,19 +210,22 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Job, JobId, JobKind, Jobs, LastHeard, Lease, LibraryRule, Origin,
-    Placement, Placements, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById,
-    VersionId, Versions,
+    Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
+    LastHeard, Lease, LibraryRule, Origin, Placement, Placements, Removed, StoreId, StoreKind,
+    StoreRecord, Stores, VersionById, VersionId, Versions,
 };
-use fridrive_planner::{Move, Snapshot, plan};
+use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
+use crate::folders::Folders;
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
+use crate::retire::{Due, Retiring, only_copies};
+use fridrive_protocol::shown_time;
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
@@ -230,14 +247,19 @@ const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
 /// within a minute.
 /// `FRIDRIVE_REACH_MS` overrides it.
 const REACH: Duration = Duration::from_secs(30);
+/// The most running time one look at the Stores to be retired counts
+/// toward their notice (see `retire`): well above `REACH`, so a busy
+/// Agent loses none, and well below the notice.
+const NOTICE_STEP: Duration = Duration::from_secs(10 * 60);
 /// How long a worker holds a Job before another Device may claim it.
 const LEASE: Duration = Duration::from_secs(40 * 60);
-/// How long this Device holds a Job to keep a Copy in its own Vault: no
-/// other Device does such a Job, so the lease only keeps it from counting
-/// as stuck while this Device tries it. Long, so a Job whose Version every
-/// holder of sleeps is claimed again about four times a day
-/// (`Catalog::claim` renews a lease only once half of it is gone), not at
-/// every try; a Device that stops trying lets it lapse within half a day.
+/// How long this Device holds a Job to keep a Copy in its own Vault. No
+/// other Device does such a Job, and a claim has no bearing on whether it
+/// counts as stuck (`Job::stuck_at`), so the lease only keeps the claims
+/// few: long, so a Job whose Version every holder of sleeps is claimed
+/// again about four times a day (`Catalog::claim` renews a lease only once
+/// half of it is gone), not at every try, and each claim is a change every
+/// Device syncs.
 const KEEP_LEASE: Duration = Duration::from_secs(12 * 60 * 60);
 /// A lease with less than this left is renewed before the next pack is
 /// put: longer than one pack's upload may take (`ProtonDrive`'s 30
@@ -278,10 +300,12 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 /// how each Store does, leaving out a Store that failed as `retries` says,
 /// and trying every Store again when `woke` says the Device woke from
 /// sleep. Keeps which pack each Store's checks read last
-/// in `home`.
+/// in `home`. `folders` says which Files are at home here, whose Copies in
+/// this Vault are never released.
 pub fn start(
     home: &Path,
     here: Here,
+    folders: Folders,
     health: Arc<Health>,
     retries: Arc<Retries>,
     mut woke: watch::Receiver<()>,
@@ -299,6 +323,7 @@ pub fn start(
         library: here.library.clone(),
         library_key: here.library_key,
         here,
+        folders,
         health,
         retry,
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
@@ -311,6 +336,7 @@ pub fn start(
         checks_path: home.join(CHECKED),
         damaged: Mutex::new(read_json(&home.join(DAMAGED))),
         damaged_path: home.join(DAMAGED),
+        home: home.to_owned(),
         replan: Notify::new(),
         reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
@@ -322,6 +348,9 @@ pub fn start(
             shared: shared.clone(),
             pack_wait,
             reach_every,
+            retiring: Retiring::from_env(),
+            noticed_at: None,
+            only_copy: HashSet::new(),
             reached_at: None,
             waiting: None,
             failed: Vec::new(),
@@ -429,47 +458,50 @@ pub fn start(
     });
 }
 
+/// What the Planner reads, as this Device sees it. A Copy in this Vault of
+/// a File in `at_home`, at home here, is no last resort (ADR 0017); when
+/// which are is not known, none in this Vault is.
 fn snapshot(
     catalog: &Catalog,
     health: &Health,
     device: DeviceId,
-    unreachable: Vec<StoreId>,
-    refused: Vec<(VersionId, StoreId)>,
-    jobs: &[Job],
+    (unreachable, refused): (Vec<StoreId>, Vec<(VersionId, StoreId)>),
+    stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
+    at_home: Option<&HashSet<FileId>>,
 ) -> fridrive_catalog::Result<Snapshot> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
     let stores = catalog.read(Stores)?;
-    let vault = |id: StoreId| {
-        (stores.iter()).any(|s| s.store == id && matches!(s.kind, StoreKind::Vault { .. }))
-    };
-    // No live lease: its Vault's Device does not try it, as with no room or
-    // gone for weeks, rather than trying while every holder sleeps.
-    let stuck = (jobs.iter())
-        .filter(|j| health.stuck_in(j).is_zero())
-        .map(|j| match j.kind {
-            JobKind::Copy { version, store } => (version, store),
-        })
-        .filter(|&(_, store)| vault(store))
-        .collect();
     let mut passed_over: Vec<DeviceId> = (stores.iter())
         .map(|s| s.kind.device())
         .filter(|&d| d != device && health.passed_over(d, heard.get(&d).copied()))
         .collect();
     passed_over.sort();
     passed_over.dedup();
+    let placements = catalog.read(Placements)?;
+    let mine = (stores.iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
+        .map(|s| s.store);
+    let home: HashSet<VersionId> = (placements.iter())
+        .filter(|p| at_home.is_none_or(|files| files.contains(&p.file)))
+        .map(|p| p.version)
+        .collect();
+    let kept = (catalog.read(KeptInVaults)?.into_iter())
+        .filter(|(version, store)| Some(*store) != mine || !home.contains(version))
+        .collect();
     Ok(Snapshot {
         device,
         rule: catalog.read(LibraryRule)?,
         stores,
-        placements: catalog.read(Placements)?,
+        placements,
         unreachable,
         refused,
         removed: catalog.read(Removed)?,
         passed_over,
         stuck,
+        kept,
     })
 }
 
@@ -485,6 +517,8 @@ struct Shared {
     library_key: [u8; 32],
     /// What downloading a Version into the Vault needs.
     here: Here,
+    /// Which Files are at home here.
+    folders: Folders,
     /// Where `fri status` learns how each Store does.
     health: Arc<Health>,
     /// How long each Store that failed is left out.
@@ -503,6 +537,9 @@ struct Shared {
     /// The names of the transit packs each Store holds damaged, by Store.
     damaged: Mutex<HashMap<String, HashSet<String>>>,
     damaged_path: PathBuf,
+    /// Where a recovered Library keeps its takeover while it waits for its
+    /// code (`takeover`).
+    home: PathBuf,
     /// Wakes the planning side when a worker found its Store failing, or
     /// refusing a Version.
     replan: Notify,
@@ -603,6 +640,8 @@ impl Shared {
     /// take up count: not those `passed_over`, nor those of a Version the
     /// Store holds a different pack for, which no put would clear.
     fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
+        // Listed, it is there, even while it takes no uploads.
+        self.health.store_seen(store);
         if self.health.put_failing(store) {
             let refused = self.refused_in(store);
             let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
@@ -800,6 +839,14 @@ struct Mover {
     shared: Arc<Shared>,
     pack_wait: Duration,
     reach_every: Duration,
+    /// When a Store not reached for long is retired (see `retire`).
+    retiring: Retiring,
+    /// When Stores to be retired were last looked at, for the running
+    /// time their warning counts.
+    noticed_at: Option<Instant>,
+    /// Stores due to be retired that are kept, as they hold the only Copy
+    /// of a Version, so that is said once.
+    only_copy: HashSet<StoreId>,
     /// When the disks were last asked whether they are usable; `None`
     /// until the first time.
     reached_at: Option<Instant>,
@@ -831,26 +878,45 @@ impl Mover {
         if self.reached_at.is_none() {
             self.reach();
         }
-        let (unreachable, refused) = self.shared.left_out();
+        let left_out = self.shared.left_out();
         // The Jobs are read before the snapshot: a Job a worker finished
         // between the two reads then shows as a Copy, never as a move that
         // has no Job.
+        // Not known, no Copy in this Vault is released this round.
+        let at_home = (self.shared.folders.at_home())
+            .inspect_err(|e| eprintln!("fridrive-agent: cannot tell which Files are at home: {e}"))
+            .ok();
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
             let heard = self.shared.catalog.read(LastHeard)?;
+            // Nothing recorded of its Store's Copies for a day while it
+            // waits there: a disk unplugged for good or full, a Proton
+            // account with no room, or a Device gone for weeks, not a
+            // Store working through a backlog.
+            let progress = self.shared.catalog.read(JobProgress)?;
+            let (stuck, sticking) = self.shared.health.stuck(&jobs, &progress);
             let snapshot = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
                 self.shared.device,
-                unreachable,
-                refused,
-                &jobs,
+                left_out,
+                stuck,
                 &heard,
+                at_home.as_ref(),
             )?;
-            Ok((jobs, snapshot, heard))
+            Ok((jobs, snapshot, heard, sticking))
         });
         let again = match read {
-            Ok((jobs, snapshot, heard)) => {
-                let again = self.want(&snapshot, &jobs, &plan(&snapshot));
+            Ok((jobs, snapshot, heard, sticking)) => {
+                // While a recovered Library's takeover waits for its code,
+                // the Rule still counts Copies in Vaults that may be gone
+                // and in Stores no running Device may reach: no Copy in
+                // this Vault is released on the strength of them (ADR
+                // 0023). Not known, none is either.
+                let releasing = match crate::takeover::read(&self.shared.home) {
+                    Ok(None) => released(&snapshot),
+                    _ => Vec::new(),
+                };
+                let again = self.want(&snapshot, &jobs, &plan(&snapshot), &releasing);
                 self.shared.wake_workers(&snapshot.stores);
                 // A Device not passed over yet may be by then, with nothing
                 // else changing: the plan is made again at that time.
@@ -859,11 +925,7 @@ impl Mover {
                     .filter(|d| *d != self.shared.device && !snapshot.passed_over.contains(d))
                     .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
-                // So may a Job into a Vault become stuck.
-                let sticking = (jobs.iter())
-                    .map(|j| self.shared.health.stuck_in(j))
-                    .filter(|left| !left.is_zero())
-                    .min();
+                // So may a Job become stuck (`sticking`).
                 [again, passing, sticking].into_iter().flatten().min()
             }
             Err(e) => {
@@ -878,11 +940,18 @@ impl Mover {
     }
 
     /// Records a Job for each of `moves` that has none, once the packs it
-    /// needs are closed, and ends each Job of this Device's Stores that no
+    /// needs are closed, ends each Job of this Device's Stores that no
     /// Version needs any more, and each of a Store whose Device was
-    /// removed. Returns when to look again, if before the next change:
-    /// when the pack a move waits for closes.
-    fn want(&mut self, snapshot: &Snapshot, jobs: &[Job], moves: &[Move]) -> Option<Duration> {
+    /// removed, and records the Copies of `released` gone from this Vault.
+    /// Returns when to look again, if before the next change: when the
+    /// pack a move waits for closes.
+    fn want(
+        &mut self,
+        snapshot: &Snapshot,
+        jobs: &[Job],
+        moves: &[Move],
+        released: &[VersionId],
+    ) -> Option<Duration> {
         let mut again: Option<Duration> = None;
         let mut failed = Vec::new();
         let removed = match self.shared.catalog.read(Removed) {
@@ -953,10 +1022,11 @@ impl Mover {
                 (Some(rule), Some(vault), Some(p)) => {
                     // A Version this Vault does not hold is downloaded
                     // first, for as long as the Planner says so. A Job is
-                    // needed while its Store lessens a short part, the
-                    // same test the Planner picks Stores by.
+                    // needed while its Store lessens a short part of the
+                    // Copies the Planner counts, the test it picks Stores
+                    // by.
                     (p.stores.contains(&vault.store) || fetching.contains(&(version, store)))
-                        && rule.helps(p, &snapshot.stores, store)
+                        && rule.helps(&counted(snapshot, p), &snapshot.stores, store)
                 }
                 _ => false,
             };
@@ -964,6 +1034,12 @@ impl Mover {
                 facts.push(Fact::JobEnded { job });
             }
         }
+        // Kept as a last resort and no longer needed: gone from this Vault,
+        // as a Remove download (ADR 0017).
+        facts.extend(released.iter().map(|&version| Fact::CopyLost {
+            version,
+            store: self.shared.here.vault_store,
+        }));
         if !facts.is_empty() {
             let recorded = tokio::runtime::Handle::current()
                 .block_on(self.shared.catalog.record(Origin::Automatic, facts));
@@ -1021,8 +1097,8 @@ impl Mover {
             .unusable
             .retain(|id| stores.iter().any(|s| s.store == *id));
         let mut changed = false;
-        for record in stores {
-            let Some(store) = Reached::of(&self.shared.library, &record, self.shared.device) else {
+        for record in &stores {
+            let Some(store) = Reached::of(&self.shared.library, record, self.shared.device) else {
                 continue;
             };
             let Some(usable) = store.usable() else {
@@ -1030,6 +1106,9 @@ impl Mover {
             };
             match usable {
                 Ok(()) => {
+                    // There, so no warning that it is to be retired stands,
+                    // even before a worker uses it.
+                    self.shared.health.store_seen(record.store);
                     let mut state = lock(&self.shared.state);
                     if state.unusable.remove(&record.store) {
                         state.check_now.insert(record.store);
@@ -1047,10 +1126,98 @@ impl Mover {
                     changed |= self.shared.retries.left(record.store).is_none();
                     drop(state);
                     self.shared.fails(record.store, &e.to_string());
+                    // Full or taking no writes, it is there all the same.
+                    if store.reach().is_ok() {
+                        self.shared.health.store_seen(record.store);
+                    }
                 }
             }
         }
-        changed
+        let ids: Vec<StoreId> = stores.iter().map(|s| s.store).collect();
+        self.shared.health.keep_stores(&ids);
+        changed | self.retire_unseen(&stores)
+    }
+
+    /// Warns of, then retires, each Store this Device reaches that it has
+    /// not for long, as `retire` says, unless it holds the only Copy of a
+    /// Version. Returns whether one was retired.
+    fn retire_unseen(&mut self, stores: &[StoreRecord]) -> bool {
+        let shared = self.shared.clone();
+        let health = &shared.health;
+        // The running time since the last look, which a warning counts:
+        // an `Instant`, which stops while the Device sleeps, and never
+        // more than `NOTICE_STEP`, so time the Agent was not running
+        // never counts as notice given.
+        let ran = (self.noticed_at.replace(Instant::now()))
+            .map_or(Duration::ZERO, |at| at.elapsed().min(NOTICE_STEP));
+        let mut retired = false;
+        for record in stores {
+            let Some(store) = Reached::of(&shared.library, record, shared.device) else {
+                continue;
+            };
+            let id = record.store;
+            let unseen = health.unseen_since(id);
+            if self.retiring.due(unseen, None, now_ms()).is_none() {
+                self.only_copy.remove(&id);
+                continue;
+            }
+            let Some((noticed, news)) = health.notice(id, ran) else {
+                continue;
+            };
+            let since = shown_time(unseen.unwrap_or_else(now_ms));
+            match self.retiring.due(unseen, Some(noticed), now_ms()) {
+                None => continue,
+                Some(Due::Warn { retire_ms }) => {
+                    if news {
+                        eprintln!(
+                            "fridrive-agent: alert: Store {id} has not been reached since \
+                             {since}; it is retired on {} unless it is reached before",
+                            shown_time(retire_ms)
+                        );
+                    }
+                    continue;
+                }
+                Some(Due::Retire) => {}
+            }
+            let only = match shared.catalog.read(Placements) {
+                Ok(placements) => only_copies(&placements, id),
+                Err(e) => {
+                    eprintln!("fridrive-agent: cannot read the Copies: {e}");
+                    continue;
+                }
+            };
+            if only > 0 {
+                if self.only_copy.insert(id) {
+                    eprintln!(
+                        "fridrive-agent: alert: Store {id} is not retired on its own, as it \
+                         holds the only Copy of {only} Versions"
+                    );
+                }
+                continue;
+            }
+            // Looked at once more, as a disk plugged in while the Agent
+            // was stopped is not known to be back until it is. After the
+            // only-Copy check, so a Store kept for that is not asked again
+            // at every look, which for Proton is a call over the network.
+            if store.reach().is_ok() {
+                health.store_seen(id);
+                continue;
+            }
+            let recorded = tokio::runtime::Handle::current().block_on(
+                (shared.catalog).record(Origin::Automatic, vec![Fact::StoreRetired { store: id }]),
+            );
+            match recorded {
+                Ok(_) => {
+                    eprintln!(
+                        "fridrive-agent: retired Store {id}, not reached since {since}; its \
+                         Copies are made again elsewhere"
+                    );
+                    retired = true;
+                }
+                Err(e) => eprintln!("fridrive-agent: cannot retire Store {id}: {e}"),
+            }
+        }
+        retired
     }
 }
 
@@ -1073,9 +1240,9 @@ enum Next {
 /// Either is passed over for `RETRY` while the Jobs after it are tried, so
 /// one Version that cannot be kept now holds up none of the others. No
 /// room shows the Vault failing in `fri status`, an Alert after a day,
-/// when the Job counts as stuck and the next Vault keeps a Copy too (see
-/// `Snapshot::stuck`). Runs until the Agent stops; `woken` says there may
-/// be Jobs.
+/// when the Job, with none ahead of it kept for a day, counts as stuck and the
+/// next Vault keeps a Copy too (see `Snapshot::stuck`). Runs until the
+/// Agent stops; `woken` says there may be Jobs.
 async fn keep(
     shared: Arc<Shared>,
     mut woken: watch::Receiver<()>,
@@ -1148,12 +1315,12 @@ enum Kept {
 }
 
 /// Carries out the next Copy Job of this Vault not passed over, if there
-/// is one. Its room is found before the Job is claimed, so with no room
-/// its lease lapses, and once open a day it counts as stuck on every
-/// Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while every
-/// Device holding the Version sleeps is claimed for `KEEP_LEASE` and so
-/// never is, its lease renewed only once half of it is gone. The Vault is failing no more once each Job it had no room
-/// for has room or ended, as once another Vault kept the Copy.
+/// is one. Its room is found before the Job is claimed. A Job that waited
+/// a day with no Job ahead of it kept in this Vault for as long, whatever held it up,
+/// counts as stuck on every Device (`Job::stuck_at`, `Snapshot::stuck`);
+/// one keeping a backlog records a Copy at each Version and never is. The
+/// Vault is failing no more once each Job it had no room for has room or
+/// ended, as once another Vault kept the Copy.
 async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String> {
     let vault = shared.here.vault_store;
     let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;

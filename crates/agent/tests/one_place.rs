@@ -438,6 +438,35 @@ async fn a_place_a_removed_device_added_is_taken_up() {
     );
 }
 
+/// A Store whose Device was removed after its record reached the others is
+/// taken over by the Device that adds its place, Copies and all, rather
+/// than refused for good naming a Device that is gone (#127).
+#[tokio::test]
+async fn a_store_whose_device_was_removed_is_taken_over() {
+    let dirs = dirs(2);
+    let mut agents = devices(&dirs).await;
+    let (a_home, b_home) = (&dirs.homes[0], &dirs.homes[1]);
+    let mut a = agents[0].client().await;
+    a.add_store(&dirs.shared, true).await.unwrap();
+    a.add_proton_store(FOLDER).await.unwrap();
+    let before = knows_stores(b_home, 2).await;
+    drop(a);
+    drop(agents.remove(0));
+
+    let mut b = agents[0].client().await;
+    b.remove_device(&device_of(a_home)).await.unwrap();
+    b.add_store(&dirs.shared, true).await.unwrap();
+    b.add_proton_store(FOLDER).await.unwrap();
+    let after = stores_beyond_vaults(b_home);
+    assert_eq!(
+        (after.iter()).map(|s| s.store).collect::<Vec<_>>(),
+        (before.iter()).map(|s| s.store).collect::<Vec<_>>()
+    );
+    for store in &after {
+        assert_eq!(store.kind.device().to_string(), device_of(b_home));
+    }
+}
+
 /// A Device takes up a marker it minted itself and never recorded (it
 /// stopped in between), and one minted by a Device it never heard of.
 #[tokio::test]

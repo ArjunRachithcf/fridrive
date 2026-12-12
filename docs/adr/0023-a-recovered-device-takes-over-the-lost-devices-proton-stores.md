@@ -27,7 +27,11 @@ Two questions:
 - **Typing the code back is the person's word, not a challenge another Device answers.** If a Device does in fact still run, both reach its Store, and it never takes in the `ProtonReached` or the `CopyLost`s for its Vault, since it never approved the recovered Device. Until the code is typed back, a running Device can still approve the recovered one, even once no Store waits; after that, nothing is left to ask with, and #153 tracks that.
 - **An older Device** that approves the recovered Device holds back its changes from the first `ProtonReached` on, until it is updated. The recovery's changes before that op are taken in; that op and every later one are held back. Each change stands on its own, so that is safe. A catalog test checks that a change of an unknown kind is held back with the ones after it. An older Device asked with `rcvr` refuses the request as not one to join, so the code must then be typed back, or that Device updated.
 - **No new op kind.** The code and the waiting Stores are local to the recovered Device; nothing about them is in the Catalog, so no other Device needs to read anything new.
-- **#127 and #140** (taking over a gone Device's Store when adding one normally) are not settled here; this covers the recover path only.
+- **With ADR 0024 (#140, #127).**
+  - A waiting Store retired meanwhile, by any Device, is never taken over. It leaves the list of Stores waiting, and the code then takes over only what is left.
+  - Adding a waiting Store's place (`fri store add --proton`) while its Device is current is refused, as for any current Device's Store (ADR 0022 P3), so it cannot get round the code.
+  - Once that Device is removed (`fri devices remove`), adding the place takes the Store over at once (#127). The code is not needed then. A removal is a signed statement that the Device is gone for good: its Vault is counted lost and it stops once it sees the removal. That answers the question the code asks, for that Device.
+- **With releases (ADR 0022, #139).** While a takeover waits, the recovered Device releases no Copy kept in its Vault. The Rule there still counts Copies in Vaults that may be gone and in Stores no running Device may reach, and a release must not lean on them. If the takeover file cannot be read, nothing is released either. Releases resume once the takeover ends.
 
 ## Considered Options
 

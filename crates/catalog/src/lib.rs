@@ -328,6 +328,16 @@ pub enum Fact {
         device: DeviceId,
         folder: String,
     },
+    /// A Store is gone for good, such as a disk lost or broken, and is
+    /// retired: it is no Store any more, nothing is put in it, and every
+    /// Copy recorded in it is lost, so the Planner makes the Copies the Rule
+    /// still needs elsewhere (#140, ADR 0024). A Copy recorded there
+    /// afterwards, in any order, changes nothing. The place may be added
+    /// again only as a new Store. Any Device may record it. A Vault, a
+    /// Store retired already or one the Catalog does not know is an error.
+    /// A kind of op of its own, so a FriDrive from before it holds it back
+    /// as unreadable instead of applying half of it.
+    StoreRetired { store: StoreId },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
@@ -383,15 +393,22 @@ pub struct Job {
 
 impl Job {
     /// When, in milliseconds since the Unix epoch, this Job counts as
-    /// stuck: once it has been open `after_ms`, and no lease on it is live.
-    /// A Device trying it, as while every Device holding its Version
-    /// sleeps, renews its lease each time (`Catalog::claim`), so it never
-    /// is; one that stopped trying, as with no room or gone for weeks, lets
-    /// it lapse. A last-resort Copy stuck in one Vault does not hold up the
-    /// next (ADR 0022, P4).
-    pub fn stuck_at(&self, after_ms: u64) -> u64 {
-        let lapses = self.claim.map_or(0, |(_, until)| until);
-        self.wanted_ms.saturating_add(after_ms).max(lapses)
+    /// stuck: once it has been open `after_ms`, and its Store has made no
+    /// progress on the Jobs ahead of it for as long (`progress_ms`, from
+    /// `JobProgress`). Every Device reads the same from its Catalog. A
+    /// Store working through a backlog, however slow, ends the Jobs ahead
+    /// with their Copies as it goes, so the Jobs behind are not stuck; one
+    /// unplugged for good, full or refusing ends none, whether or not its
+    /// Device still claims the Job to try it, and whatever else it takes:
+    /// a Vault keeping the Versions saved on its own Device, or a Store
+    /// that takes later, smaller Versions but not this one. A single
+    /// Version that takes over a day to put counts as stuck too, and gets
+    /// one Copy more elsewhere. A Copy stuck in one Store does not hold up
+    /// the next (ADR 0022, P4).
+    pub fn stuck_at(&self, progress_ms: Option<u64>, after_ms: u64) -> u64 {
+        (self.wanted_ms)
+            .max(progress_ms.unwrap_or(0))
+            .saturating_add(after_ms)
     }
 }
 
@@ -764,7 +781,7 @@ impl sealed::Run for ReviewQueue {
     }
 }
 
-/// Every Store, in the order they were added.
+/// Every Store, in the order they were added; a retired one is left out.
 pub struct Stores;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,8 +796,10 @@ impl Query for Stores {}
 impl sealed::Run for Stores {
     type Output = Vec<StoreRecord>;
     fn run(&self, db: &Connection) -> Result<Vec<StoreRecord>> {
-        let mut stmt =
-            db.prepare("SELECT id, kind, device, path, vault FROM stores ORDER BY rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT id, kind, device, path, vault FROM stores
+                 WHERE retired_ms IS NULL ORDER BY rowid",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -809,6 +828,22 @@ impl sealed::Run for Stores {
                 Ok(StoreRecord { store, kind })
             })
             .collect()
+    }
+}
+
+/// Every Store retired (`Fact::StoreRetired`), in the order they were
+/// added.
+pub struct RetiredStores;
+
+impl Query for RetiredStores {}
+
+impl sealed::Run for RetiredStores {
+    type Output = Vec<StoreId>;
+    fn run(&self, db: &Connection) -> Result<Vec<StoreId>> {
+        let mut stmt =
+            db.prepare("SELECT id FROM stores WHERE retired_ms IS NOT NULL ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0).map(StoreId))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -1002,7 +1037,8 @@ impl sealed::Run for Placements {
     }
 }
 
-/// Every Job not ended yet, in the order they were wanted.
+/// Every Job not ended yet, in the order they were wanted; one of a
+/// retired Store is no longer wanted.
 pub struct Jobs;
 
 impl Query for Jobs {}
@@ -1012,7 +1048,9 @@ impl sealed::Run for Jobs {
     fn run(&self, db: &Connection) -> Result<Vec<Job>> {
         let mut stmt = db.prepare(
             "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
-             WHERE ended = 0 ORDER BY rowid",
+             WHERE ended = 0
+               AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
+             ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |r| {
             let claim = match (
@@ -1036,6 +1074,29 @@ impl sealed::Run for Jobs {
     }
 }
 
+/// Every Copy a Vault holds as a last resort (ADR 0022), by Version and
+/// Vault, in the order recorded: one recorded while a Copy Job into that
+/// Vault was open, as the Job that keeps it records it. A Copy recorded
+/// otherwise, as by `fri get` or a watched folder, is not one, even after
+/// a Job into that Vault ended unneeded; it is released once the Rule is
+/// met without it.
+pub struct KeptInVaults;
+
+impl Query for KeptInVaults {}
+
+impl sealed::Run for KeptInVaults {
+    type Output = Vec<(VersionId, StoreId)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+        let mut stmt = db.prepare(
+            "SELECT copies.version, copies.store FROM copies
+             JOIN stores ON stores.id = copies.store AND stores.kind = ?1
+             WHERE copies.held = 1 AND copies.kept = 1 ORDER BY copies.rowid",
+        )?;
+        let rows = stmt.query_map([VAULT], |r| Ok((VersionId(r.get(0)?), StoreId(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
 /// epoch. A Store holding no Copy is left out.
@@ -1050,6 +1111,53 @@ impl sealed::Run for LastCopies {
             db.prepare("SELECT store, max(recorded_ms) FROM copies WHERE held = 1 GROUP BY store")?;
         let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// For each open Job, when its Store last made progress on the Jobs ahead
+/// of it, in milliseconds since the Unix epoch: the newest Copy held there
+/// whose own Job, wanted no later than this one, has ended (`Job::stuck_at`).
+/// A Copy recorded with no Job, as each Version saved into its own
+/// Device's Vault, a Copy recorded lost, and a Job wanted after this one
+/// are no progress on it. Jobs with none are left out.
+pub struct JobProgress;
+
+impl Query for JobProgress {}
+
+impl sealed::Run for JobProgress {
+    type Output = HashMap<JobId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<JobId, u64>> {
+        // Each Store's ended Jobs with a Copy held, in the order wanted, with
+        // the newest such Copy so far; then a binary search per open Job.
+        // Joining every open Job with every ended one took 46 s at 10,000 of
+        // each, in release (#131).
+        let mut ahead: HashMap<StoreId, Vec<(u64, u64)>> = HashMap::new();
+        let mut stmt = db.prepare(
+            "SELECT k.store, k.wanted_ms, c.recorded_ms FROM jobs k
+             JOIN copies c ON c.version = k.version AND c.store = k.store AND c.held = 1
+             WHERE k.ended = 1 ORDER BY k.store, k.wanted_ms",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (wanted, recorded) = (r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64);
+            let store = ahead.entry(StoreId(r.get(0)?)).or_default();
+            let newest = store.last().map_or(recorded, |&(_, n)| n.max(recorded));
+            store.push((wanted, newest));
+        }
+        let mut stmt = db.prepare("SELECT id, store, wanted_ms FROM jobs WHERE ended = 0")?;
+        let mut rows = stmt.query([])?;
+        let mut progress = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let Some(store) = ahead.get(&StoreId(r.get(1)?)) else {
+                continue;
+            };
+            let wanted = r.get::<_, i64>(2)? as u64;
+            let before = store.partition_point(|&(w, _)| w <= wanted);
+            if let Some(&(_, newest)) = before.checked_sub(1).and_then(|i| store.get(i)) {
+                progress.insert(JobId(r.get(0)?), newest);
+            }
+        }
+        Ok(progress)
     }
 }
 
@@ -1291,7 +1399,8 @@ impl Catalog {
                  device BLOB NOT NULL,   -- the Device that reaches it
                  path BLOB,              -- a local disk's or Proton folder
                  vault BLOB,             -- a Vault's own id
-                 added_at_ms INTEGER NOT NULL
+                 added_at_ms INTEGER NOT NULL,
+                 retired_ms INTEGER      -- when it was retired, if it was
              );
              CREATE TABLE IF NOT EXISTS rule (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -1315,6 +1424,9 @@ impl Catalog {
                  store BLOB NOT NULL REFERENCES stores (id),
                  recorded_ms INTEGER NOT NULL, -- when `held` last changed
                  held INTEGER NOT NULL DEFAULT 1,
+                 -- 1 when recorded held while a Copy Job into its Store
+                 -- was open: a Copy a Vault keeps as a last resort.
+                 kept INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (version, store)
              );
              CREATE TABLE IF NOT EXISTS library (
@@ -1443,6 +1555,42 @@ impl Catalog {
                 [],
             )?;
         }
+        // A Catalog made before a Store could be retired.
+        let has_retired: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('stores') WHERE name = 'retired_ms'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_retired {
+            conn.execute("ALTER TABLE stores ADD COLUMN retired_ms INTEGER", [])?;
+        }
+        // A Catalog made before a Vault's kept Copies were told apart: the
+        // tables are built again from the log below, which marks them.
+        let has_kept: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'kept'",
+            [],
+            |r| r.get(0),
+        )?;
+        // One transaction, so the column is never added without the
+        // rebuild being asked for.
+        if !has_kept {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // For `KeptInVaults`, which every planning round reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_kept ON copies (store) WHERE kept = 1",
+            [],
+        )?;
+        // For `JobProgress`, which the Mover reads every round.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS jobs_by_store ON jobs (store, ended, wanted_ms)",
+            [],
+        )?;
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",

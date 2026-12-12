@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, LibraryId, LibraryRule,
-    Origin, Placements, Rule, StoreId, StoreKind, Stores, VersionId,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs,
+    KeptInVaults, LibraryId, LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores,
+    VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -394,31 +395,221 @@ async fn a_job_needs_a_known_version_store_and_id() {
 }
 
 #[tokio::test]
-async fn a_job_is_stuck_once_open_long_enough_with_no_live_lease() {
+async fn a_job_is_stuck_once_it_and_its_stores_progress_on_the_jobs_ahead_are_a_day_old() {
     const DAY: u64 = 86_400_000;
     let a = device(1);
     a.record(vec![Fact::DeviceApproved { device: id(1) }])
         .await
         .unwrap();
-    copy_job(&a).await;
-    let job = |a: &Device| a.catalog.read(Jobs).unwrap()[0];
+    let (_, proton, first) = copy_job(&a).await;
+    let file = a.catalog.read(Placements).unwrap()[0].file;
+    let stuck_at = |a: &Device, job: JobId| {
+        let jobs = a.catalog.read(Jobs).unwrap();
+        let job = jobs.iter().find(|j| j.job == job).unwrap();
+        let progress = a.catalog.read(JobProgress).unwrap().get(&job.job).copied();
+        job.stuck_at(progress, DAY)
+    };
+    // A new Version of the File, and a Job to put it in Proton if asked.
+    let version = async |a: &Device, n: u8, job: Option<JobId>| {
+        let version = VersionId::new();
+        let mut facts = vec![Fact::VersionAdded {
+            file,
+            version,
+            path: "/home/me/tax.pdf".into(),
+            content: vec![n],
+            size: 1,
+            modified_ms: u64::from(n),
+        }];
+        if let Some(job) = job {
+            facts.push(Fact::JobWanted {
+                job,
+                kind: JobKind::Copy {
+                    version,
+                    store: proton,
+                },
+            });
+        }
+        a.record(facts).await.unwrap();
+        version
+    };
 
     // Never claimed: stuck a day after it was wanted.
-    assert_eq!(job(&a).stuck_at(DAY), 1_000 + DAY);
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
+    // Claimed and tried again, as on a full Store its Device keeps trying:
+    // claims are not progress.
+    a.at(DAY / 4);
+    a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
+    // Nor is a Copy recorded there with no Job, as each Version saved into
+    // a Device's own Vault.
+    let saved = version(&a, 2, None).await;
+    a.record(vec![Fact::CopyAdded {
+        version: saved,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
 
-    // Claimed and tried again, as while every Device holding its Version
-    // sleeps: each try renews the lease, so it is never stuck.
-    let mut at = 1_000;
-    while at < 2 * DAY {
-        a.at(at);
-        a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
-        assert!(job(&a).stuck_at(DAY) > at, "stuck at {at} while tried");
-        at += LEASE.as_millis() as u64 / 3;
-    }
+    // A Job wanted later waits a day itself, however old the first, and
+    // the Store taking it, but not the first, is no progress on the first:
+    // a Store with room for small Versions but not a large one.
+    a.at(DAY / 2);
+    let (second, third) = (JobId::new(), JobId::new());
+    let small = version(&a, 3, Some(second)).await;
+    a.at(DAY / 2 + 1);
+    version(&a, 4, Some(third)).await;
+    assert_eq!(stuck_at(&a, third), DAY / 2 + 1 + DAY);
+    a.at(DAY - 10);
+    let lease = a
+        .catalog
+        .claim(|j| j.job == second, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    let copy = Fact::CopyAdded {
+        version: small,
+        store: proton,
+    };
+    a.catalog.finish(lease, vec![copy]).await.unwrap();
+    assert_eq!(stuck_at(&a, first), 1_000 + DAY);
+    // A Store working through a backlog: each Job ended with its Copy puts
+    // off the Jobs behind it, however old.
+    assert_eq!(stuck_at(&a, third), 2 * DAY - 10);
 
-    // No longer tried, as with no room or the Device gone for weeks: stuck
-    // once its lease lapses, though it was claimed.
-    let until = job(&a).claim.unwrap().1;
-    assert!(until > 2 * DAY - LEASE.as_millis() as u64);
-    assert_eq!(job(&a).stuck_at(DAY), until);
+    // A Copy lost is no progress, as on a failing disk.
+    a.at(DAY);
+    a.record(vec![Fact::CopyLost {
+        version: small,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert!(stuck_at(&a, third) <= 2 * DAY - 10);
+}
+
+#[tokio::test]
+async fn a_copy_is_kept_in_a_vault_only_when_recorded_while_a_copy_job_into_it_was_open() {
+    let (a, b) = two().await;
+    let (version, proton, _) = copy_job(&a).await;
+    let vault = StoreId::new();
+    a.record(vec![Fact::StoreAdded {
+        store: vault,
+        kind: StoreKind::Vault {
+            device: id(1),
+            vault: [1; 16],
+        },
+    }])
+    .await
+    .unwrap();
+    let kept = |d: &Device| d.catalog.read(KeptInVaults).unwrap();
+    let job_into = |store| Fact::JobWanted {
+        job: JobId::new(),
+        kind: JobKind::Copy { version, store },
+    };
+    let copy = |store| Fact::CopyAdded { version, store };
+    let lost = Fact::CopyLost {
+        version,
+        store: vault,
+    };
+    let finish = async |d: &Device, store: StoreId| {
+        let pick = |j: &Job| j.kind == JobKind::Copy { version, store };
+        let lease = d.catalog.claim(pick, LEASE).await.unwrap().unwrap();
+        d.catalog.finish(lease, vec![copy(store)]).await.unwrap();
+    };
+
+    // A Copy a Job put in another Store is no Vault's.
+    finish(&a, proton).await;
+    assert_eq!(kept(&a), vec![]);
+
+    // A Job into the Vault ended unneeded, as once a Store could take the
+    // Copy; the person then downloads the Version (`fri get`): not kept.
+    a.record(vec![job_into(vault)]).await.unwrap();
+    let open = a.catalog.read(Jobs).unwrap()[0].job;
+    a.record(vec![Fact::JobEnded { job: open }]).await.unwrap();
+    a.record(vec![copy(vault)]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+
+    // Got by the person while a Job into the Vault is open but held by no
+    // one: not kept.
+    a.record(vec![lost.clone(), job_into(vault)]).await.unwrap();
+    a.record(vec![copy(vault)]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+
+    // Gone, then kept by its Job: kept, on every Device.
+    a.record(vec![lost.clone()]).await.unwrap();
+    finish(&a, vault).await;
+    assert_eq!(kept(&a), vec![(version, vault)]);
+    send(&a, &b).await;
+    assert_eq!(kept(&b), vec![(version, vault)]);
+
+    // Released, then got again by the person: not kept.
+    a.record(vec![lost]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+    a.record(vec![copy(vault)]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+    send(&a, &b).await;
+    assert_eq!(kept(&b), vec![]);
+}
+
+#[tokio::test]
+async fn a_catalog_made_before_kept_copies_were_told_apart_finds_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        let catalog = Catalog::open(
+            Db::File(path.clone()),
+            LIBRARY,
+            DeviceKey::from_bytes(&[1; 32]),
+            clock.clone(),
+        )
+        .unwrap();
+        Device { catalog, clock }
+    };
+    let a = open();
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, _, _) = copy_job(&a).await;
+    let vault = StoreId::new();
+    let kind = JobKind::Copy {
+        version,
+        store: vault,
+    };
+    a.record(vec![
+        Fact::StoreAdded {
+            store: vault,
+            kind: StoreKind::Vault {
+                device: id(1),
+                vault: [1; 16],
+            },
+        },
+        Fact::JobWanted {
+            job: JobId::new(),
+            kind,
+        },
+    ])
+    .await
+    .unwrap();
+    let lease = (a.catalog.claim(|j| j.kind == kind, LEASE).await)
+        .unwrap()
+        .unwrap();
+    let copy = Fact::CopyAdded {
+        version,
+        store: vault,
+    };
+    a.catalog.finish(lease, vec![copy]).await.unwrap();
+    drop(a);
+    // As a Catalog made before kept Copies were told apart.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX copies_kept; ALTER TABLE copies DROP COLUMN kept")
+        .unwrap();
+    drop(db);
+
+    let again = open();
+    assert_eq!(
+        again.catalog.read(KeptInVaults).unwrap(),
+        vec![(version, vault)]
+    );
 }
