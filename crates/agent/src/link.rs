@@ -202,6 +202,10 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// What one round sent another Device, asking (`true`) or answering, and
+/// since when the sending to it has been noted.
+type Sent = ((DeviceId, bool), (Instant, LastSent));
+
 /// This Device joined through `by` at `since_ms`, and has not yet synced
 /// level with it.
 struct JoinMark {
@@ -218,7 +222,7 @@ const MAX_SMALL: usize = 1 << 20;
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// How long changes another Device took none of are left out of what is
 /// sent it, before they go again in case it takes them in by then.
-const LEAVE_OUT_FOR: Duration = Duration::from_secs(10 * 60);
+const LEAVE_OUT_FOR: Duration = SYNC_EVERY;
 /// How long reaching another Device may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// How long a sync or download may go without a byte moving, written or
@@ -1041,7 +1045,8 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let synced = async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| failed(&e))?;
-            let (here, moved, theirs) = self.exchange(&conn, true, &mut send, &mut recv).await?;
+            let (here, moved, theirs, sent) =
+                self.exchange(&conn, true, &mut send, &mut recv).await?;
             send.finish().map_err(|e| failed(&e))?;
             // Once the Device asked has taken in this one's changes.
             let mut added = [0; 8];
@@ -1049,6 +1054,7 @@ impl Links {
                 .await
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
+            self.note(sent);
             Ok((here, moved, u64::from_le_bytes(added), theirs))
         }
         .await;
@@ -1090,15 +1096,15 @@ impl Links {
     /// Both ends of a sync run this: send this Device's address and
     /// Frontier, hear the other's, then send the changes it lacks while
     /// taking in the ones it sends. Returns how many were new here,
-    /// whether either end sent any the other lacked, and what the other
-    /// said it holds.
+    /// whether either end sent any the other lacked, what the other said it
+    /// holds, and what was sent it, for `note` once the round went through.
     async fn exchange(
         &self,
         conn: &Connection,
         asking: bool,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<(usize, bool, Frontier), String> {
+    ) -> Result<(usize, bool, Frontier, Option<Sent>), String> {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
@@ -1130,10 +1136,15 @@ impl Links {
                 let batch = (self.catalog)
                     .next_batch(&theirs, self.batch_bytes, &mut last)
                     .map_err(|e| failed(&e))?;
-                noted = Some((since, last));
+                noted = Some((key, (since, last)));
                 batch
             }
-            false => OpBatch::default(),
+            false => {
+                let mut sent = self.shared.sent.lock().expect("never poisoned");
+                sent.remove(&(key.0, true));
+                sent.remove(&(key.0, false));
+                OpBatch::default()
+            }
         };
         let sent_new = theirs.lacks(&lacking) > 0;
         let lacking = lacking.to_bytes();
@@ -1142,9 +1153,6 @@ impl Links {
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
         let moved = sent_new || ours.lacks(&heard) > 0;
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
-        if let Some(noted) = noted {
-            (self.shared.sent.lock().expect("never poisoned")).insert(key, noted);
-        }
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
             .then(|| format!("{:?} {}", report.held_back, report.forged));
@@ -1159,7 +1167,15 @@ impl Links {
                 None => told.remove(&device),
             };
         }
-        Ok((report.added, moved, theirs))
+        Ok((report.added, moved, theirs, noted))
+    }
+
+    /// Keeps what a round sent, once it went through: on the asking side
+    /// once the answer came, so the Device asked took the batch in.
+    fn note(&self, sent: Option<Sent>) {
+        if let Some((key, sent)) = sent {
+            (self.shared.sent.lock().expect("never poisoned")).insert(key, sent);
+        }
     }
 
     /// Writes the contents of `version`, a Version of `file`, as `device`'s
@@ -1564,7 +1580,7 @@ impl Serving {
         }
         let syncing = Syncing(&self.shared, device, conn.stable_id());
         let (mut send, mut recv) = accept(conn).await?;
-        let (added, moved, theirs) = (self.links)
+        let (added, moved, theirs, sent) = (self.links)
             .exchange(conn, false, &mut send, &mut recv)
             .await?;
         if removed {
@@ -1575,6 +1591,10 @@ impl Serving {
         // answer, then never closes this one as one it gave up.
         drop(syncing);
         write_paced(&mut send, &(added as u64).to_le_bytes()).await?;
+        // Kept as sent once the round went through this far, all this end
+        // learns of it: a batch the asker still failed to take in is one
+        // lost, and `next_batch` leaves out only changes untaken twice.
+        self.links.note(sent);
         send.finish().map_err(|e| e.to_string())?;
         // It reached this Device, and holds at least what it said, at
         // every round, level or not: that keeps it from counting as

@@ -455,26 +455,36 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
 
 /// What one Catalog sent another, kept by the sender from one batch to
 /// the next: what the other held at the last, the Devices with ops it
-/// lacked there, and the Devices left out, with how many of their ops the
-/// other held when it took none of those sent.
+/// lacked there, those of them it took none of in the batch before, and
+/// the Devices left out, with how many of their ops the other held when it
+/// took none of those sent.
 #[derive(Debug, Default, Clone)]
 pub struct LastSent {
     theirs: Frontier,
     devices: BTreeSet<DeviceId>,
+    untaken_before: BTreeSet<DeviceId>,
     left_out: BTreeMap<DeviceId, u64>,
 }
 
 impl LastSent {
     /// The Devices to leave out of the batch for a Catalog holding
-    /// `theirs`: those whose ops sent last it took none of, and those left
-    /// out before for which it still holds no more.
+    /// `theirs`: those whose ops it took none of in the last two batches,
+    /// and those left out before for which it still holds no more. One
+    /// batch alone may simply have been lost on the way.
     pub(crate) fn untaken(&mut self, theirs: &Frontier) -> BTreeSet<DeviceId> {
         let at = |f: &Frontier, d: &DeviceId| f.0.get(d).copied().unwrap_or(0);
+        let mut untaken = BTreeSet::new();
         for device in &self.devices {
-            if at(theirs, device) == at(&self.theirs, device) {
+            if at(theirs, device) != at(&self.theirs, device) {
+                continue;
+            }
+            if self.untaken_before.contains(device) {
                 self.left_out.insert(*device, at(theirs, device));
+            } else {
+                untaken.insert(*device);
             }
         }
+        self.untaken_before = untaken;
         (self.left_out).retain(|device, held| at(theirs, device) == *held);
         self.left_out.keys().copied().collect()
     }

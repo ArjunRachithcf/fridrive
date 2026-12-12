@@ -1260,6 +1260,39 @@ async fn changes_held_back_filling_a_batch_keep_no_others_out() {
     assert!(theirs.lacks(&batch) > 0);
 }
 
+/// A batch B never took in, as when it restarted midway, is no change it
+/// holds back: the next goes all the same, and B is never level while it
+/// lacks one of A's changes (#108).
+#[tokio::test]
+async fn a_batch_lost_on_the_way_goes_again() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    send(b, a).await;
+    for n in 0..3 {
+        let fact = Fact::FileAdded {
+            file: FileId::new(),
+            path: format!("/l/{n}").into(),
+        };
+        a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+    }
+    let mut last = LastSent::default();
+    let theirs = b.catalog.frontier().unwrap();
+    let lost = a.catalog.next_batch(&theirs, 1 << 20, &mut last).unwrap();
+    assert!(theirs.lacks(&lost) > 0);
+    loop {
+        let theirs = b.catalog.frontier().unwrap();
+        let batch = a.catalog.next_batch(&theirs, 1 << 20, &mut last).unwrap();
+        if theirs.lacks(&batch) == 0 {
+            break;
+        }
+        b.catalog.merge(batch).await.unwrap();
+    }
+    assert!(
+        (b.catalog.frontier().unwrap()).includes(&a.catalog.frontier().unwrap()),
+        "B shown level without A's changes"
+    );
+}
+
 #[tokio::test]
 async fn batches_cut_to_a_size_converge_over_several_rounds() {
     let devices = library(2).await;

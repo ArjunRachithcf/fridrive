@@ -1603,8 +1603,9 @@ impl Catalog {
 
     /// `ops_after_within` for the next of a run of batches sent to one
     /// Catalog, `last` noting what went in those before. The changes of a
-    /// Device the other took none of are left out while it holds no more
-    /// of them: it may hold them back for good, and in clock order they
+    /// Device the other took none of in two batches running, so not just
+    /// one lost on the way, are left out while it holds no more of them:
+    /// it may hold them back for good, and in clock order they
     /// could then fill every batch, keeping later changes from ever being
     /// sent (#108). A new `LastSent` sends them again, in case the other
     /// takes them in by then. Left out, they are only delayed, so changes
