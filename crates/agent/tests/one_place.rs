@@ -346,15 +346,17 @@ fn busy<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
 /// Why `place`, added by the Device in `home`, is not taken yet.
 fn not_yet(place: &str, home: &Path) -> String {
     format!(
-        "{place} is already a Store of this Library, added by Device {}, whose \
+        "{place} is already a Store of this Library, added by Device {device}, whose \
          record of it has not reached this Device yet; its Copies count once. \
-         Try again once that Device has synced with this one",
-        device_of(home)
+         Try again once that Device has synced with this one; if it is gone for \
+         good, remove it with `fri devices remove {device}` and add the place again",
+        device = device_of(home)
     )
 }
 
 /// The marker that a Store id minted by the Device whose key is `device`
-/// gives a folder of the Library in `home`.
+/// gives a folder of the Library in `home`. It repeats how the Agent mints
+/// Store ids: that form is held in every marker, so it never changes.
 fn minted_marker(home: &Path, device: &[u8]) -> String {
     let hash = blake3::derive_key("fridrive 2026 store minted by", device);
     let mut id = StoreId::new().0;

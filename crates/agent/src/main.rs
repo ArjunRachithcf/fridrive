@@ -1143,7 +1143,9 @@ fn minted_by_another(
             format!(
                 "{place} is already a Store of this Library, added by Device {minter}, \
                  whose record of it has not reached this Device yet; its Copies count \
-                 once. Try again once that Device has synced with this one"
+                 once. Try again once that Device has synced with this one; if it is \
+                 gone for good, remove it with `fri devices remove {minter}` and add \
+                 the place again"
             ),
         )),
         _ => Ok(()),
