@@ -452,15 +452,23 @@ impl Library {
                 } => {
                     let (left_out, waiting) = take_in(&catalog, ops, this, stores).await?;
                     notes.left_out = left_out;
-                    if !waiting.is_empty() {
-                        let pending = Pending::new(&waiting)?;
-                        takeover::write(home, &pending)?;
-                        notes.takeover = Some(waiting_in(&catalog, this, &pending)?);
-                    }
                     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
                     if let Some(old) = replaces.filter(|old| current.contains(old)) {
                         let facts = removal(&catalog, old)?;
                         (catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
+                    }
+                    if !waiting.is_empty() {
+                        // Every other Device in the Library now is taken
+                        // as lost, until it approves this one or the code
+                        // is typed back; none that joins later is.
+                        let lost: Vec<DeviceId> = (catalog.read(Devices))
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .filter(|device| *device != this)
+                            .collect();
+                        let pending = Pending::new(&waiting, &lost)?;
+                        takeover::write(home, &pending)?;
+                        notes.takeover = Some(waiting_in(&catalog, this, &pending)?);
                     }
                 }
             }
@@ -503,11 +511,17 @@ impl Library {
 
     /// The takeover of a recovered Library still waiting for its code, if
     /// any (ADR 0023).
+    /// One left with no Store waiting and no Device unconfirmed, as once
+    /// the last of them was removed, is over, and ends here.
     pub fn takeover(&self) -> Result<Option<Takeover>, String> {
-        match takeover::read(&self.home)? {
-            Some(pending) => Ok(Some(waiting_in(&self.catalog, self.device, &pending)?)),
-            None => Ok(None),
+        let Some(pending) = takeover::read(&self.home)? else {
+            return Ok(None);
+        };
+        if pending.stores.is_empty() && unconfirmed(&self.catalog, &pending)?.is_empty() {
+            takeover::clear(&self.home)?;
+            return Ok(None);
         }
+        Ok(Some(waiting_in(&self.catalog, self.device, &pending)?))
     }
 
     /// The takeover waiting, as kept, if any.
@@ -577,8 +591,8 @@ impl Library {
             .collect();
         match confirm {
             Confirm::Typed(_) => {
-                let spared = pending.approved();
-                facts.extend(lost_vaults(&self.catalog, self.device, &spared)?);
+                let lost = unconfirmed(&self.catalog, &pending)?;
+                facts.extend(lost_vaults(&self.catalog, &lost)?);
             }
             Confirm::ApprovedBy(by) => {
                 if !pending.approved.contains(&by.to_string()) {
@@ -600,7 +614,7 @@ impl Library {
         // Kept after an approval, even with no Store left, until typed
         // back: only then are the other Vaults counted lost. Done once no
         // Store waits and every other Device approved.
-        let unconfirmed = unconfirmed(&self.catalog, self.device, &pending)?;
+        let unconfirmed = unconfirmed(&self.catalog, &pending)?;
         match confirm {
             Confirm::ApprovedBy(_) if !pending.stores.is_empty() || !unconfirmed.is_empty() => {
                 takeover::write(&self.home, &pending)?
@@ -620,20 +634,13 @@ pub enum Confirm<'a> {
     ApprovedBy(DeviceId),
 }
 
-/// The Facts counting the Copies in every other Device's Vault lost, but
-/// for `this` and the Devices `spared`: those Vaults went with their
-/// Devices, so a Version kept only there shows as short.
-fn lost_vaults(
-    catalog: &Catalog,
-    this: DeviceId,
-    spared: &[DeviceId],
-) -> Result<Vec<Fact>, String> {
+/// The Facts counting the Copies in the Vaults of the Devices `lost` lost:
+/// those Vaults went with their Devices, so a Version kept only there
+/// shows as short.
+fn lost_vaults(catalog: &Catalog, lost: &[DeviceId]) -> Result<Vec<Fact>, String> {
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
     let vaults: Vec<StoreId> = (known.iter())
-        .filter(|s| {
-            matches!(s.kind, StoreKind::Vault { device, .. }
-                if device != this && !spared.contains(&device))
-        })
+        .filter(|s| matches!(s.kind, StoreKind::Vault { device, .. } if lost.contains(&device)))
         .map(|s| s.store)
         .collect();
     let mut facts = Vec::new();
@@ -911,7 +918,13 @@ async fn take_in(
     // once it approves this Device: so they are counted lost only when the
     // code is typed back (`Library::take_over`).
     if taken_over.is_empty() {
-        reached.extend(lost_vaults(catalog, this, &[])?);
+        let others: Vec<DeviceId> = (known.iter())
+            .filter_map(|s| match s.kind {
+                StoreKind::Vault { device, .. } if device != this => Some(device),
+                _ => None,
+            })
+            .collect();
+        reached.extend(lost_vaults(catalog, &others)?);
     }
     catalog
         .record(Origin::User, reached)
@@ -947,7 +960,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
             }
         })
         .collect();
-    let devices = (unconfirmed(catalog, this, pending)?.into_iter())
+    let devices = (unconfirmed(catalog, pending)?.into_iter())
         .map(|device| device.to_string()[..8].to_owned())
         .collect();
     Ok(Takeover {
@@ -957,27 +970,17 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
     })
 }
 
-/// The other Devices with a Vault that neither approved this one with the
-/// code of `pending` nor were confirmed lost: their Vaults' Copies still
-/// count toward the Rule until the code is typed back.
-fn unconfirmed(
-    catalog: &Catalog,
-    this: DeviceId,
-    pending: &Pending,
-) -> Result<Vec<DeviceId>, String> {
+/// The Devices recovery took as lost (`Pending::lost`) that are still in
+/// the Library and have not approved this one with the code of `pending`:
+/// their Vaults' Copies still count toward the Rule until the code is
+/// typed back. A Device removed since had its Vault counted lost then; one
+/// that joined since is not among them.
+fn unconfirmed(catalog: &Catalog, pending: &Pending) -> Result<Vec<DeviceId>, String> {
     let approved = pending.approved();
-    let known = catalog.read(Stores).map_err(|e| e.to_string())?;
-    let mut devices = Vec::new();
-    for s in known {
-        if let StoreKind::Vault { device, .. } = s.kind
-            && device != this
-            && !approved.contains(&device)
-            && !devices.contains(&device)
-        {
-            devices.push(device);
-        }
-    }
-    Ok(devices)
+    let current = catalog.read(Devices).map_err(|e| e.to_string())?;
+    Ok((pending.lost().into_iter())
+        .filter(|device| current.contains(device) && !approved.contains(device))
+        .collect())
 }
 
 /// The Store that is `device`'s Vault, whose id is `vault`.

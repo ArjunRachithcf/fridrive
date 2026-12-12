@@ -2333,3 +2333,60 @@ async fn a_lost_devices_vault_counts_until_the_code_is_typed_even_once_every_sto
     assert_eq!(r_client.status().await.unwrap().takeover, None);
     assert_eq!(holders(&r_home)[0].len(), 1);
 }
+
+#[tokio::test]
+async fn a_device_joined_since_recovery_is_never_taken_as_lost_and_one_removed_ends_the_wait() {
+    let dirs = dirs();
+    // A runs with its Proton Store; C is lost.
+    let (a_home, a, c) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    let c_id = this_device(&mut c.client().await).await;
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // C's File passes into A's Store, so A's Catalog Copy there holds C.
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 6)).unwrap();
+    c.client().await.add(&dirs.watched).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [2] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(c);
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r = start(&dirs.home.with_file_name("recovered"), &dirs.cli).await;
+    let mut r_client = r.client().await;
+    let takeover = (r_client.recover_from(&phrase, &[], &[FOLDER.to_owned()]))
+        .await
+        .unwrap()
+        .takeover
+        .expect("a takeover waiting");
+
+    // D joins through A after the recovery, and A approves R.
+    let d = start(&dirs.home.with_file_name("d"), &dirs.cli).await;
+    let mut d_client = d.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = d_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    d_client.join_finish().await.unwrap();
+    let ticket = a_client.invite().await.unwrap().ticket;
+    r_client.join(&ticket).await.unwrap();
+    a_client.approve(&takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+
+    // R learns of D, yet takes only C as lost: D joined since.
+    let status = status_until(&mut r_client, |s| s.devices == 4).await;
+    let waiting = status.takeover.expect("C still unconfirmed");
+    assert_eq!(waiting.devices, [c_id[..8].to_owned()]);
+
+    // C removed, its Vault is counted lost by the removal: nothing is left
+    // waiting, so the takeover ends without the code.
+    r_client.remove_device(&c_id).await.unwrap();
+    assert_eq!(r_client.status().await.unwrap().takeover, None);
+}

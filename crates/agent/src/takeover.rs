@@ -26,11 +26,18 @@ pub struct Pending {
     /// their Vaults are never counted lost.
     #[serde(default)]
     pub approved: Vec<String>,
+    /// The other Devices in the Library when it was recovered, all taken
+    /// as lost: each one's Vault is counted lost when the code is typed
+    /// back, unless it approved this one or was removed since. A Device
+    /// that joins later is never among them.
+    #[serde(default)]
+    pub lost: Vec<String>,
 }
 
 impl Pending {
-    /// A new code for `stores`.
-    pub fn new(stores: &[(StoreId, String)]) -> Result<Pending, String> {
+    /// A new code for `stores`, recovered while the Devices `lost` were in
+    /// the Library besides this one.
+    pub fn new(stores: &[(StoreId, String)], lost: &[DeviceId]) -> Result<Pending, String> {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
         Ok(Pending {
@@ -39,7 +46,13 @@ impl Pending {
                 .map(|(store, folder)| (store.to_string(), folder.clone()))
                 .collect(),
             approved: Vec::new(),
+            lost: lost.iter().map(DeviceId::to_string).collect(),
         })
+    }
+
+    /// The Devices taken as lost at recovery.
+    pub fn lost(&self) -> Vec<DeviceId> {
+        devices(&self.lost)
     }
 
     /// The code as shown, `123-456`.
@@ -55,12 +68,7 @@ impl Pending {
 
     /// The Devices that approved this one with the code.
     pub fn approved(&self) -> Vec<DeviceId> {
-        (self.approved.iter())
-            .filter_map(|hex| {
-                let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).ok()?;
-                Some(DeviceId(bytes.try_into().ok()?))
-            })
-            .collect()
+        devices(&self.approved)
     }
 
     /// Each Store by id, with its folder.
@@ -69,6 +77,16 @@ impl Pending {
             .filter_map(|(store, folder)| Some((store.parse().ok()?, folder.clone())))
             .collect()
     }
+}
+
+/// Devices kept by their keys in hex.
+fn devices(keys: &[String]) -> Vec<DeviceId> {
+    (keys.iter())
+        .filter_map(|hex| {
+            let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).ok()?;
+            Some(DeviceId(bytes.try_into().ok()?))
+        })
+        .collect()
 }
 
 pub(crate) const FILE: &str = "takeover";
