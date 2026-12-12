@@ -1383,6 +1383,54 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
 }
 
 #[tokio::test]
+async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_of_reach() {
+    let dirs = dirs();
+    // B's Vault is recorded first; C joins through B and A through C, so
+    // with direct Links alone B never reaches A.
+    let b = start(&dirs.home, &dirs.cli).await;
+    let mut b_client = b.client().await;
+    b_client.init().await.unwrap();
+    b_client.confirm_phrase().await.unwrap();
+    let (a_home, c_home) = (dirs.home.with_file_name("a"), dirs.home.with_file_name("c"));
+    let c = join(&dirs, &b, &c_home, 2).await;
+    let a = join(&dirs, &c, &a_home, 3).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+
+    // B's Vault is to keep A's File first, which it cannot download.
+    a_holds_one_file(&dirs, &a, rule).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while catalog(&dirs.home).read(Jobs).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "B never learnt of its Job");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Then C's File, which it can: that Copy is kept all the same.
+    let c_watched = dirs.watched.with_file_name("c-watched");
+    std::fs::create_dir(&c_watched).unwrap();
+    std::fs::write(c_watched.join("photo.jpg"), noise(50_000, 9)).unwrap();
+    c.client().await.add(&c_watched).await.unwrap();
+    let b_vault = (catalog(&dirs.home).read(Stores).unwrap().into_iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holders(&dirs.home).iter().any(|h| h.contains(&b_vault)) {
+        assert!(
+            Instant::now() < deadline,
+            "B's Vault kept nothing: {:?}",
+            holders(&dirs.home)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+}
+
+#[tokio::test]
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.

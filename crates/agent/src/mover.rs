@@ -1056,29 +1056,41 @@ enum Next {
 /// as a last resort (ADR 0022): claims each Copy Job of this Vault,
 /// downloads its Version into the Vault as `get` does, and records the
 /// Copy there, ending the Job, so the File is a Placeholder here no more.
-/// A download that fails, as while every Device holding it sleeps, or for
-/// want of room on the Vault's disk, leaves the Job claimed and is tried
-/// again after `RETRY`. No room shows the Vault failing in `fri status`,
-/// an Alert after a day, when the Job counts as stuck and the next Vault
-/// keeps a Copy too (see `Snapshot::stuck`). Runs until the Agent stops;
-/// `woken` says there may be Jobs.
+/// A Job whose download fails, as while every Device holding it sleeps,
+/// is left claimed; one the Vault's disk has no room for is not claimed.
+/// Either is passed over for `RETRY` while the Jobs after it are tried, so
+/// one Version that cannot be kept now holds up none of the others. No
+/// room shows the Vault failing in `fri status`, an Alert after a day,
+/// when the Job counts as stuck and the next Vault keeps a Copy too (see
+/// `Snapshot::stuck`). Runs until the Agent stops; `woken` says there may
+/// be Jobs.
 async fn keep(
     shared: Arc<Shared>,
     mut woken: watch::Receiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut said: Option<String> = None;
+    let mut keeping = Keeping::default();
     loop {
         if *stop.borrow() {
             return;
         }
         woken.borrow_and_update();
-        let wait = match keep_one(&shared).await {
-            Ok(true) => {
+        let wait = match keep_one(&shared, &mut keeping).await {
+            Ok(Kept::Done) => {
                 said = None;
                 continue;
             }
-            Ok(false) => None,
+            // The next Job is tried at once.
+            Ok(Kept::Failed(job, why)) => {
+                if keeping.said.get(&job) != Some(&why) {
+                    eprintln!("fridrive-agent: cannot keep a Version in the Vault: {why}");
+                    keeping.said.insert(job, why);
+                }
+                continue;
+            }
+            Ok(Kept::Nothing) => (keeping.skipped.values().min())
+                .map(|&until| until.saturating_duration_since(Instant::now())),
             Err(why) => {
                 if said.as_ref() != Some(&why) {
                     eprintln!("fridrive-agent: cannot keep a Version in the Vault: {why}");
@@ -1101,26 +1113,64 @@ async fn keep(
     }
 }
 
-/// Carries out the next Copy Job of this Vault, if there is one. Returns
-/// whether one was done. Its room is found before the Job is claimed, so
-/// with no room its lease lapses, and once open a day it counts as stuck
-/// on every Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while
-/// every Device holding the Version sleeps is claimed again at each try
-/// and never is. With no Job left, as once another Vault kept the Copy,
-/// the Vault is failing no more.
-async fn keep_one(shared: &Shared) -> Result<bool, String> {
+/// What `keep` knows of this Vault's Jobs between tries.
+#[derive(Default)]
+struct Keeping {
+    /// The Jobs that failed, each passed over until the time given.
+    skipped: HashMap<JobId, Instant>,
+    /// The Jobs the Vault's disk last had no room for: the Vault shows
+    /// failing while there is any.
+    no_room: HashSet<JobId>,
+    /// Why each Job last failed, as the log said.
+    said: HashMap<JobId, String>,
+}
+
+/// What came of a try to keep a Version in this Vault.
+enum Kept {
+    /// A Job was carried out.
+    Done,
+    /// No Job is to be tried now.
+    Nothing,
+    /// The Job failed, for the reason given; it is passed over for `RETRY`.
+    Failed(JobId, String),
+}
+
+/// Carries out the next Copy Job of this Vault not passed over, if there
+/// is one. Its room is found before the Job is claimed, so with no room
+/// its lease lapses, and once open a day it counts as stuck on every
+/// Device (`Job::stuck_at`, `Snapshot::stuck`); a Job tried while every
+/// Device holding the Version sleeps is claimed again at each try and
+/// never is. The Vault is failing no more once each Job it had no room
+/// for has room or ended, as once another Vault kept the Copy.
+async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String> {
     let vault = shared.here.vault_store;
     let jobs = shared.catalog.read(Jobs).map_err(|e| e.to_string())?;
-    let next =
-        (jobs.iter()).find(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == vault));
-    let Some(&Job {
+    let mine: Vec<&Job> = (jobs.iter())
+        .filter(|j| matches!(j.kind, JobKind::Copy { store, .. } if store == vault))
+        .collect();
+    let open = |job: &JobId| mine.iter().any(|j| j.job == *job);
+    let now = Instant::now();
+    keeping
+        .skipped
+        .retain(|job, until| open(job) && *until > now);
+    keeping.said.retain(|job, _| open(job));
+    let short = !keeping.no_room.is_empty();
+    keeping.no_room.retain(|job| open(job));
+    if mine.is_empty() || (short && keeping.no_room.is_empty()) {
+        room_again(shared);
+    }
+    let next = (mine.iter()).find(|j| !keeping.skipped.contains_key(&j.job));
+    let Some(&&Job {
         job,
         kind: JobKind::Copy { version, .. },
         ..
     }) = next
     else {
-        room_again(shared);
-        return Ok(false);
+        return Ok(Kept::Nothing);
+    };
+    let failed = |keeping: &mut Keeping, why: String| {
+        keeping.skipped.insert(job, Instant::now() + shared.retry);
+        Ok(Kept::Failed(job, why))
     };
     let held = (shared
         .catalog
@@ -1131,30 +1181,25 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
     // Kept aside while it downloads, as for a transit fetch, so the two
     // never count on the same room.
     let mut kept = 0;
+    let mut size = 0;
     if !held {
-        let size = (shared.catalog.read(VersionById(version)))
+        size = (shared.catalog.read(VersionById(version)))
             .map_err(|e| e.to_string())?
             .ok_or("the Catalog has no such Version")?
             .size;
         let mut reserved = lock(&shared.reserved);
         if let Err(why) = room_for(&shared.here, size, *reserved) {
-            // Shown failing in `fri status`, an Alert after a day; by then
-            // the next Vault keeps a Copy too (ADR 0022, P4).
             drop(reserved);
-            shared.health.store_failed(vault, &why);
-            if let Some(failing) = shared.health.alert(vault)
-                && lock(&shared.state).alerted.insert(vault)
-            {
-                eprintln!(
-                    "fridrive-agent: alert: the Vault has had no room since {}: {}",
-                    fridrive_protocol::shown_time(failing.since_ms),
-                    failing.why
-                );
-            }
-            return Err(why);
+            no_room(shared, keeping, job, &why);
+            return failed(keeping, why);
         }
         kept = size.saturating_mul(2);
         *reserved += kept;
+        drop(reserved);
+        // Room for this one: failing no more, unless another has none.
+        if keeping.no_room.remove(&job) && keeping.no_room.is_empty() {
+            room_again(shared);
+        }
     }
     let done = async {
         let claimed = shared.catalog.claim(|j| j.job == job, LEASE).await;
@@ -1171,15 +1216,52 @@ async fn keep_one(shared: &Shared) -> Result<bool, String> {
             });
         }
         (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
-        // Only a Copy kept shows the Vault has room again: a download that
-        // failed after the room check, as on a full disk, leaves it failing.
-        room_again(shared);
         Ok(true)
     }
     .await;
     let mut reserved = lock(&shared.reserved);
     *reserved = reserved.saturating_sub(kept);
-    done
+    let waiting = *reserved;
+    drop(reserved);
+    match done {
+        Ok(true) => {
+            if keeping.no_room.is_empty() {
+                room_again(shared);
+            }
+            Ok(Kept::Done)
+        }
+        // Not claimed: passed over a while, should it still be listed.
+        Ok(false) => {
+            keeping.skipped.insert(job, Instant::now() + shared.retry);
+            Ok(Kept::Done)
+        }
+        Err(why) => {
+            // A download that failed for want of room, as when the disk
+            // filled meanwhile, shows the Vault failing.
+            if !held && let Err(room) = room_for(&shared.here, size, waiting) {
+                no_room(shared, keeping, job, &room);
+            }
+            failed(keeping, why)
+        }
+    }
+}
+
+/// The Vault's disk has no room for Job `job`, for `why`: shown failing in
+/// `fri status`, an Alert after a day; by then the next Vault keeps a Copy
+/// too (ADR 0022, P4).
+fn no_room(shared: &Shared, keeping: &mut Keeping, job: JobId, why: &str) {
+    let vault = shared.here.vault_store;
+    keeping.no_room.insert(job);
+    shared.health.store_failed(vault, why);
+    if let Some(failing) = shared.health.alert(vault)
+        && lock(&shared.state).alerted.insert(vault)
+    {
+        eprintln!(
+            "fridrive-agent: alert: the Vault has had no room since {}: {}",
+            fridrive_protocol::shown_time(failing.since_ms),
+            failing.why
+        );
+    }
 }
 
 /// This Vault has room again, or nothing to keep: no longer shown failing.
