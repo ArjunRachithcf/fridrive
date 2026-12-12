@@ -2276,9 +2276,14 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
     let status = client.status().await.unwrap();
     assert_eq!(status.takeover, None);
     assert_eq!(proton_of(&status).device, None, "{status:#?}");
-    // Confirmed once, the code means nothing more.
+    // Confirmed once, the code takes nothing more, and says so.
     let error = rpc_error(client.approve(&takeover.code, None).await.unwrap_err());
-    assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
+    assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
+    assert!(
+        error.message.contains("already typed back"),
+        "{}",
+        error.message
+    );
 
     // This Device keeps its own Catalog Copy there from now on.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -2532,15 +2537,32 @@ async fn a_device_joined_since_recovery_is_never_taken_as_lost_and_one_removed_e
     assert_eq!(r_client.status().await.unwrap().takeover, None);
 }
 
-#[tokio::test]
-async fn a_running_device_approves_a_recovered_one_after_its_code_was_typed_and_no_vault_stays_lost()
- {
-    let dirs = dirs();
-    // B keeps a File in its Vault; A passes it into A's Proton Store. Both
-    // keep running.
-    let (a_home, a, b) = two_devices(&dirs, &[]).await;
-    let mut a_client = a.client().await;
-    a_client.add_proton_store(FOLDER).await.unwrap();
+/// A and B still run, B keeping a File in its Vault that A passed into
+/// A's Proton Store, when the Library is recovered on R and the code typed
+/// back there: R takes A's Store over and counts B's Vault lost.
+struct TypedBack {
+    a_home: PathBuf,
+    a: RunningAgent,
+    b: RunningAgent,
+    r_home: PathBuf,
+    r: RunningAgent,
+    takeover: Takeover,
+    r_id: String,
+    /// The Stores holding the Version before the recovery, sorted.
+    held: Vec<Vec<StoreId>>,
+}
+
+/// The Stores holding each Version, as the Catalog in `home` records
+/// them, each sorted.
+fn sorted_holders(home: &Path) -> Vec<Vec<StoreId>> {
+    let mut held = holders(home);
+    held.iter_mut().for_each(|stores| stores.sort());
+    held
+}
+
+async fn typed_back_while_two_run(dirs: &Dirs) -> TypedBack {
+    let (a_home, a, b) = two_devices(dirs, &[]).await;
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
     std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 8)).unwrap();
     b.client().await.add(&dirs.watched).await.unwrap();
     every_version_has(&dirs.home, 1, 2).await;
@@ -2553,21 +2575,13 @@ async fn a_running_device_approves_a_recovered_one_after_its_code_was_typed_and_
         assert!(Instant::now() < deadline, "A's Catalog Copy never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let sorted = |home: &Path| {
-        let mut held = holders(home);
-        held.iter_mut().for_each(|stores| stores.sort());
-        held
-    };
-    let held = sorted(&a_home);
+    let held = sorted_holders(&a_home);
     assert_eq!(held[0].len(), 2, "{held:?}");
     let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
         .unwrap()
         .words()
         .map(str::to_owned)
         .collect();
-
-    // The Library is recovered on R, and the code typed back there, though
-    // A and B still run: R takes A's Store over and counts B's Vault lost.
     let r_home = dirs.home.with_file_name("recovered");
     let r = start(&r_home, &dirs.cli).await;
     let mut r_client = r.client().await;
@@ -2581,55 +2595,191 @@ async fn a_running_device_approves_a_recovered_one_after_its_code_was_typed_and_
     assert!(typed.confirmed);
     assert_eq!(r_client.status().await.unwrap().takeover, None);
     assert_eq!(holders(&r_home)[0].len(), 1);
+    TypedBack {
+        a_home,
+        a,
+        b,
+        r_home,
+        r,
+        takeover,
+        r_id,
+        held,
+    }
+}
 
-    // A approves R all the same, with the same code and the same checks.
+/// A approves R with the code, a wrong one refused, and learns R reaches
+/// its Store.
+async fn a_approves_r(t: &TypedBack) {
+    let (mut a_client, mut r_client) = (t.a.client().await, t.r.client().await);
     let ticket = a_client.invite().await.unwrap().ticket;
     let asked = r_client.join(&ticket).await.unwrap();
     assert!(asked.recovered);
-    assert_eq!(asked.code, takeover.code);
-    let wrong = if takeover.code == "000-000" {
+    assert_eq!(asked.code, t.takeover.code);
+    let wrong = if t.takeover.code == "000-000" {
         "000-001"
     } else {
         "000-000"
     };
     let error = rpc_error(a_client.approve(wrong, None).await.unwrap_err());
     assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
-    let approved = a_client.approve(&takeover.code, None).await.unwrap();
-    assert_eq!(approved.device, r_id);
+    let approved = a_client.approve(&t.takeover.code, None).await.unwrap();
+    assert_eq!(approved.device, t.r_id);
     assert_eq!(approved.gives_up, ["/my-files/FriDrive in Proton Drive"]);
     r_client.join_finish().await.unwrap();
-
-    // A learns R reaches its Store, and stops reaching it.
     status_until(&mut a_client, |s| {
-        s.devices == 3 && proton_at(s, FOLDER).device.as_deref() == Some(r_id.as_str())
+        s.devices == 3 && proton_at(s, FOLDER).device.as_deref() == Some(t.r_id.as_str())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_running_device_approves_a_recovered_one_after_its_code_was_typed_and_no_vault_stays_lost()
+ {
+    let dirs = dirs();
+    let t = typed_back_while_two_run(&dirs).await;
+    let (mut a_client, mut r_client) = (t.a.client().await, t.r.client().await);
+    // Typed again, the code says so rather than look for a join.
+    let error = rpc_error(r_client.approve(&t.takeover.code, None).await.unwrap_err());
+    assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
+    assert!(
+        error.message.contains("already typed back"),
+        "{}",
+        error.message
+    );
+
+    // A approves R all the same, with the same code and the same checks.
+    a_approves_r(&t).await;
+
     // B, which takes in R's changes through A's approval, records its
     // Vault's Copy again: it counts on every Device.
+    let homes = [&t.a_home, &dirs.home, &t.r_home];
     let deadline = Instant::now() + Duration::from_secs(60);
-    while [&a_home, &dirs.home, &r_home]
-        .iter()
-        .any(|home| sorted(home) != held)
-    {
+    while homes.iter().any(|home| sorted_holders(home) != t.held) {
         assert!(
             Instant::now() < deadline,
             "B's Vault Copy still counted lost: {:?}",
-            sorted(&r_home)
+            sorted_holders(&t.r_home)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     // B approves R too; with every Device it took as lost approved, R has
     // nothing left to ask with.
-    let mut b_client = b.client().await;
+    let mut b_client = t.b.client().await;
     let ticket = b_client.invite().await.unwrap().ticket;
     assert!(r_client.join(&ticket).await.unwrap().recovered);
-    let approved = b_client.approve(&takeover.code, None).await.unwrap();
+    let approved = b_client.approve(&t.takeover.code, None).await.unwrap();
     assert!(approved.gives_up.is_empty(), "{:?}", approved.gives_up);
     r_client.join_finish().await.unwrap();
     let ticket = a_client.invite().await.unwrap().ticket;
     let error = rpc_error(r_client.join(&ticket).await.unwrap_err());
     assert_eq!(error.code, RpcError::LIBRARY_EXISTS, "{}", error.message);
+
+    // B removed later, its Vault is counted lost by the removal, and B,
+    // stopped or never told, records nothing back.
+    let b_id = this_device(&mut b_client).await;
+    r_client.remove_device(&b_id).await.unwrap();
+    assert_eq!(holders(&t.r_home)[0].len(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(holders(&t.r_home)[0].len(), 1);
+    assert_eq!(holders(&t.a_home)[0].len(), 1);
+}
+
+#[tokio::test]
+async fn a_vault_copy_counted_lost_is_not_recorded_again_once_its_packs_are_damaged() {
+    let dirs = dirs();
+    let t = typed_back_while_two_run(&dirs).await;
+    // B's packs are damaged; its Vault's index still lists every chunk.
+    for entry in std::fs::read_dir(dirs.home.join("vault/packs")).unwrap() {
+        let path = entry.unwrap().path();
+        let len = std::fs::metadata(&path).unwrap().len();
+        std::fs::write(&path, vec![0; len as usize]).unwrap();
+    }
+    a_approves_r(&t).await;
+    // B takes in R's changes, and leaves its Copy lost.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while holders(&dirs.home)[0].len() != 1 {
+        assert!(Instant::now() < deadline, "B never took in R's changes");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for home in [&t.a_home, &dirs.home, &t.r_home] {
+        assert_eq!(holders(home)[0].len(), 1, "{}", home.display());
+    }
+}
+
+#[tokio::test]
+async fn a_recovered_device_rolled_back_after_its_code_was_typed_joins_again_in_its_place() {
+    let dirs = dirs();
+    let t = typed_back_while_two_run(&dirs).await;
+    // A approves R; B never does, so R keeps its typed-back takeover.
+    a_approves_r(&t).await;
+    let TypedBack {
+        a,
+        a_home,
+        r,
+        r_home,
+        r_id,
+        ..
+    } = t;
+    let backup = r_home.with_file_name("backup");
+    drop(r);
+    copy(&r_home, &backup);
+
+    // R goes on after the backup, then its Catalog is restored from it.
+    let r = start(&r_home, &dirs.cli).await;
+    let rule = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 0,
+    };
+    r.client().await.set_rule(rule).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while catalog(&a_home)
+        .read(LibraryRule)
+        .unwrap()
+        .map(|r| r.min_copies)
+        != Some(3)
+    {
+        assert!(Instant::now() < deadline, "A never took R's Rule");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(r);
+    restore_catalog(&backup, &r_home);
+    let r = start(&r_home, &dirs.cli).await;
+    let mut r_client = r.client().await;
+    status_until(&mut r_client, |s| s.stopped.is_some()).await;
+
+    // It joins again in its own place, not with the takeover's code.
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+    let asked = r_client.join(&ticket).await.unwrap();
+    assert!(!asked.recovered);
+    assert_eq!(asked.replaces.as_deref(), Some(r_id.as_str()));
+}
+
+/// Copies the Agent's folder `from`, stopped, to `to`, as a backup would.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        let into = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy(&path, &into);
+        } else if kind.is_file() {
+            std::fs::copy(&path, &into).unwrap();
+        }
+    }
+}
+
+/// Puts back the Catalog of the backup `from` in the Agent's folder `home`.
+fn restore_catalog(from: &Path, home: &Path) {
+    for name in ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"] {
+        let _ = std::fs::remove_file(home.join(name));
+        if from.join(name).exists() {
+            std::fs::copy(from.join(name), home.join(name)).unwrap();
+        }
+    }
 }
 
 /// A, alone with its Proton Store, holding A's File under `rule`, is lost,

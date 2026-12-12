@@ -785,6 +785,79 @@ async fn a_vault_copy_another_device_recorded_lost_is_told_apart_until_recorded_
     assert!(lost_by_another(&catalog, own).is_empty());
 }
 
+#[tokio::test]
+async fn a_catalog_made_before_it_kept_who_recorded_a_copy_lost_finds_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let open = || {
+        Catalog::open(
+            Db::File(path.clone()),
+            LIBRARY,
+            DeviceKey::from_bytes(&[7; 32]),
+            Arc::new(FixedClock),
+        )
+        .unwrap()
+    };
+    let own = DeviceKey::from_bytes(&[7; 32]).device();
+    let them = DeviceKey::from_bytes(&[8; 32]).device();
+    let catalog = open();
+    let vault_store = StoreId::new();
+    record(
+        &catalog,
+        vec![Fact::StoreAdded {
+            store: vault_store,
+            kind: StoreKind::Vault {
+                device: own,
+                vault: [3; 16],
+            },
+        }],
+    )
+    .await
+    .unwrap();
+    let (_, version) = file_with_a_version(&catalog, "/home/me/a.txt").await;
+    let other = Catalog::open(
+        Db::Memory,
+        LIBRARY,
+        DeviceKey::from_bytes(&[8; 32]),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    record(&other, vec![Fact::DeviceApproved { device: own }])
+        .await
+        .unwrap();
+    (other.merge(catalog.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+    record(
+        &other,
+        vec![Fact::CopyLost {
+            version,
+            store: vault_store,
+        }],
+    )
+    .await
+    .unwrap();
+    record(&catalog, vec![Fact::DeviceApproved { device: them }])
+        .await
+        .unwrap();
+    (catalog.merge(other.ops_after(&Default::default()).unwrap()))
+        .await
+        .unwrap();
+    drop(catalog);
+    // As a Catalog made before it kept who last changed a Copy.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("ALTER TABLE copies DROP COLUMN recorded_by", [])
+        .unwrap();
+    drop(db);
+
+    let again = open();
+    let lost = again.read(LostByAnother {
+        store: vault_store,
+        device: own,
+    });
+    assert_eq!(lost.unwrap(), [version]);
+}
+
 struct ManualClock(AtomicU64);
 
 impl Clock for ManualClock {

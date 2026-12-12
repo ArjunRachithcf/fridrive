@@ -341,6 +341,7 @@ pub fn start(
         reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
+        not_whole: Mutex::new(HashSet::new()),
     });
     let fresh = {
         let shared = shared.clone();
@@ -549,6 +550,9 @@ struct Shared {
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
+    /// The Versions another Device recorded lost from this Vault that it
+    /// does not hold whole (`held_again`): read once, not every round.
+    not_whole: Mutex<HashSet<VersionId>>,
 }
 
 #[derive(Default)]
@@ -574,8 +578,14 @@ impl Shared {
     /// ran takes this Vault as lost (ADR 0023, #153); this Device takes
     /// that in once any Device approves it, and answers so. Recorded after
     /// the loss it answers, by the clock changes are ordered by, so it
-    /// wins on every Device. A Copy recorded again is not one kept as a
-    /// last resort, so it is not released.
+    /// wins on every Device.
+    ///
+    /// Whole means every chunk is read from its pack, decrypted and checked
+    /// against its id, as a download would be; one that is not is left
+    /// lost, and not read again until the Agent restarts. A Copy recorded
+    /// again ends, in the same change, any Copy Job into this Vault for
+    /// its Version, so it is never one kept as a last resort, and is not
+    /// released.
     fn held_again(&self) {
         if self.catalog.stopped().ok().flatten().is_some() {
             return;
@@ -585,39 +595,84 @@ impl Shared {
             store: vault_store,
             device: self.device,
         });
-        let lost = match lost {
-            Ok(lost) => lost,
+        let lost: Vec<VersionId> = match lost {
+            Ok(lost) => {
+                let not_whole = lock(&self.not_whole);
+                (lost.into_iter())
+                    .filter(|v| !not_whole.contains(v))
+                    .collect()
+            }
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read this Vault's Copies: {e}");
                 return;
             }
         };
-        let holds = |version: VersionId| {
-            let Ok(Some(recorded)) = self.catalog.read(VersionById(version)) else {
-                return false;
-            };
-            serde_json::from_slice::<fridrive_vault::Version>(&recorded.content)
-                .is_ok_and(|version| lock(&self.vault).packs(&version).is_ok())
+        if lost.is_empty() {
+            return;
+        }
+        let jobs = match self.catalog.read(Jobs) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read the Jobs: {e}");
+                return;
+            }
         };
-        let facts: Vec<Fact> = (lost.into_iter())
-            .filter(|&version| holds(version))
-            .map(|version| Fact::CopyAdded {
+        let mut facts = Vec::new();
+        for version in lost {
+            if !self.holds_whole(version) {
+                lock(&self.not_whole).insert(version);
+                continue;
+            }
+            facts.extend(
+                (jobs.iter())
+                    .filter(|j| {
+                        j.kind
+                            == JobKind::Copy {
+                                version,
+                                store: vault_store,
+                            }
+                    })
+                    .map(|j| Fact::JobEnded { job: j.job }),
+            );
+            facts.push(Fact::CopyAdded {
                 version,
                 store: vault_store,
-            })
-            .collect();
+            });
+        }
         if facts.is_empty() {
             return;
         }
         eprintln!(
-            "fridrive-agent: another Device recorded {} Copies in this Vault lost, \
-             which it holds; recording them again",
-            facts.len()
+            "fridrive-agent: another Device recorded Copies in this Vault lost, which it \
+             holds whole; recording them again"
         );
         let recorded = tokio::runtime::Handle::current()
             .block_on(self.catalog.record(Origin::Automatic, facts));
         if let Err(e) = recorded {
             eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+        }
+    }
+
+    /// Whether this Vault holds every chunk of `version`, each read,
+    /// decrypted and checked against its id, the chunk list against the
+    /// Version's tag. The Vault is let go between chunks, so saves go on.
+    fn holds_whole(&self, version: VersionId) -> bool {
+        let Ok(Some(recorded)) = self.catalog.read(VersionById(version)) else {
+            return false;
+        };
+        let Ok(version) = serde_json::from_slice::<fridrive_vault::Version>(&recorded.content)
+        else {
+            return false;
+        };
+        let Ok(mut chunks) = lock(&self.vault).chunks(&version) else {
+            return false;
+        };
+        loop {
+            match chunks.next(&lock(&self.vault)) {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
         }
     }
 

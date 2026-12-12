@@ -849,6 +849,13 @@ impl Agent {
             let Some(library) = library.as_ref() else {
                 return Ok(None);
             };
+            // A Device that stopped, or was never approved, joins again
+            // in its own place (ADR 0010), whatever its takeover kept.
+            if library.stopped().map_err(internal)?.is_some()
+                || library.never_approved().map_err(internal)?
+            {
+                return Ok(None);
+            }
             let Some(pending) = library.pending_takeover().map_err(internal)? else {
                 return Ok(None);
             };
@@ -933,6 +940,17 @@ impl Agent {
                         confirmed: true,
                         gives_up: Vec::new(),
                     }));
+                }
+                if let Some(pending) = library.pending_takeover().map_err(internal)?
+                    && pending.typed
+                    && pending.matches(&code)
+                {
+                    return Err(rpc_error(
+                        RpcError::JOIN_FAILED,
+                        "this code was already typed back here, so recovery is confirmed; \
+                         a Device of this Library still running approves this one with it \
+                         after `fri invite` there and `fri join <ticket>` here",
+                    ));
                 }
                 (
                     library.links.clone(),
