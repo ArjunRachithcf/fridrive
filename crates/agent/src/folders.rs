@@ -338,6 +338,26 @@ impl Folders {
         seen_at(&index, path)
     }
 
+    /// The Files at home on this Device: each a folder it watches ever
+    /// held, even one moved or gone since, so a File between two paths, as
+    /// while it is moved or looked at again, is never left out. Read from
+    /// `folders.sqlite` on its own connection, as `held_at` is.
+    pub fn at_home(&self) -> Result<HashSet<FileId>, String> {
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let index = Connection::open_with_flags(
+            self.index.as_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
+        let mut stmt = (index.prepare("SELECT file FROM seen")).map_err(fail)?;
+        let files = (stmt.query_map([], |r| r.get::<_, [u8; 16]>(0)))
+            .map_err(fail)?
+            .map(|file| file.map(FileId))
+            .collect::<rusqlite::Result<_>>();
+        files.map_err(fail)
+    }
+
     /// Stops the thread, once it is done with what it is doing.
     pub fn stop(&self) {
         let _ = self.tx.send(Msg::Stop);

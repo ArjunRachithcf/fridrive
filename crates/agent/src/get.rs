@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, Origin, Placement, Placements,
-    ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, Origin, Placement,
+    Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_protocol::{FileEntry, Got, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -131,14 +131,25 @@ pub async fn get(
         let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
         let _ = std::fs::remove_file(&download);
         let source = downloaded?;
+        // The person asked for it: a Job keeping it here as a last resort
+        // ends first, so the Copy is theirs and never released.
+        let jobs = here.catalog.read(Jobs).map_err(|e| failed(&e))?;
+        let mut facts: Vec<Fact> = (jobs.iter())
+            .filter(|j| {
+                j.kind
+                    == JobKind::Copy {
+                        version: newest.version,
+                        store: here.vault_store,
+                    }
+            })
+            .map(|j| Fact::JobEnded { job: j.job })
+            .collect();
+        facts.push(Fact::CopyAdded {
+            version: newest.version,
+            store: here.vault_store,
+        });
         here.catalog
-            .record(
-                Origin::User,
-                vec![Fact::CopyAdded {
-                    version: newest.version,
-                    store: here.vault_store,
-                }],
-            )
+            .record(Origin::User, facts)
             .await
             .map_err(|e| failed(&e))?;
         match source {

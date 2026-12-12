@@ -6,9 +6,81 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, JobId, JobKind, Jobs, LibraryId, MergeReport,
-    OpBatch, Origin, Placements, RetiredStores, StoreId, StoreKind, Stores, VersionId,
+    Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, KeptInVaults,
+    LibraryId, MergeReport, OpBatch, Origin, Placements, RetiredStores, StoreId, StoreKind, Stores,
+    VersionId,
 };
+
+/// A Copy kept in a Vault as a last resort is released once the Rule is
+/// met without it (`fridrive_planner::released`), counting the Copies in
+/// `Placements`. A retired Store's Copy is never among them, even one
+/// recorded after the retirement, so it never lets a kept Copy go; the
+/// kept Copy stays kept.
+#[tokio::test]
+async fn a_retired_stores_copy_never_counts_toward_releasing_a_kept_copy() {
+    let a = device(1);
+    let s = setup(&a).await;
+    // The Version's Copy in this Vault is lost, then kept again by a Copy
+    // Job into it, as a last resort.
+    record(
+        &a,
+        vec![
+            Fact::CopyLost {
+                version: s.version,
+                store: s.vault,
+            },
+            Fact::JobWanted {
+                job: JobId::new(),
+                kind: JobKind::Copy {
+                    version: s.version,
+                    store: s.vault,
+                },
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let into_vault = |j: &Job| {
+        j.kind
+            == JobKind::Copy {
+                version: s.version,
+                store: s.vault,
+            }
+    };
+    let lease = (a
+        .catalog
+        .claim(into_vault, std::time::Duration::from_secs(60)))
+    .await
+    .unwrap()
+    .unwrap();
+    let kept_copy = Fact::CopyAdded {
+        version: s.version,
+        store: s.vault,
+    };
+    a.catalog.finish(lease, vec![kept_copy]).await.unwrap();
+    let kept = vec![(s.version, s.vault)];
+    assert_eq!(a.catalog.read(KeptInVaults).unwrap(), kept);
+    assert_eq!(
+        a.catalog.read(Placements).unwrap()[0].stores,
+        vec![s.vault, s.disk]
+    );
+
+    // The disk is retired, and a Copy there arrives late.
+    record(&a, vec![Fact::StoreRetired { store: s.disk }])
+        .await
+        .unwrap();
+    let late = Fact::CopyAdded {
+        version: s.version,
+        store: s.disk,
+    };
+    record(&a, vec![late]).await.unwrap();
+    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![s.vault]);
+    assert_eq!(a.catalog.read(KeptInVaults).unwrap(), kept);
+    assert!(
+        (a.catalog.read(Stores).unwrap().iter()).all(|r| r.store != s.disk),
+        "a retired Store is no Store the Rule is counted against"
+    );
+}
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
 

@@ -1322,6 +1322,91 @@ async fn a_copy_no_store_can_take_is_kept_in_the_vault_of_the_other_device() {
     }
 }
 
+/// Two Copies and only Vaults: B's Vault keeps A's File as a last resort.
+/// Returns A's Vault and B's.
+async fn kept_in_b(dirs: &Dirs, a: &RunningAgent, b: &RunningAgent) -> (StoreId, StoreId) {
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(dirs, a, rule).await;
+    every_version_has(&dirs.home, 1, 2).await;
+    let [a_vault, b_vault] = holders(&dirs.home)[0][..] else {
+        panic!("two Copies")
+    };
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+    (a_vault, b_vault)
+}
+
+/// Waits until the Version in the Catalog in `home` is held by `stores`
+/// alone, in any order.
+async fn held_by(home: &Path, stores: &[StoreId]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut held = holders(home).concat();
+        held.sort();
+        let mut wanted = stores.to_vec();
+        wanted.sort();
+        if held == wanted {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "held by {held:?}, not {wanted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood_for() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, _) = kept_in_b(&dirs, &a, &b).await;
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "kept: {files:?}");
+
+    // A adds Proton Drive, which can take a Copy: it takes the one B's
+    // Vault stood for, and then B's Vault lets its Copy go.
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    let proton = store_of(&a_home, true);
+    for home in [&a_home, &dirs.home] {
+        held_by(home, &[a_vault, proton]).await;
+    }
+    assert!(!packs(&dirs.proton()).is_empty());
+    met_on(&[&a, &b]).await;
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(files[0].placeholder, "released: {files:?}");
+
+    // Nothing wants it back: no Job, and no Copy kept again.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for home in [&a_home, &dirs.home] {
+        assert!(catalog(home).read(Jobs).unwrap().is_empty());
+        held_by(home, &[a_vault, proton]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+    // B watches the same folder: the File is at home on B too (ADR 0011),
+    // so its Copy there is no last resort (ADR 0017).
+    b.client().await.add(&dirs.watched).await.unwrap();
+
+    // A still counts B's Copy as kept, so Proton takes a Copy as well; B's
+    // stays.
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    let proton = store_of(&a_home, true);
+    held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "at home: {files:?}");
+}
+
 #[tokio::test]
 async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_day() {
     let dirs = dirs();

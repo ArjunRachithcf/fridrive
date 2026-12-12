@@ -671,13 +671,24 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if held && retired(db, *store)? {
                 return Ok(false);
             }
+            // Kept when recorded by the Device holding an open Copy Job into
+            // the Store, as the Job keeping it in a Vault records it
+            // (`KeptInVaults`); `fri get` holds no Job.
             db.execute(
-                "INSERT INTO copies (version, store, recorded_ms, held)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO copies (version, store, recorded_ms, held, kept)
+                 VALUES (?1, ?2, ?3, ?4, ?4 AND EXISTS (SELECT 1 FROM jobs
+                     WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5))
                  ON CONFLICT (version, store) DO UPDATE
-                 SET held = excluded.held, recorded_ms = excluded.recorded_ms
+                 SET held = excluded.held, recorded_ms = excluded.recorded_ms,
+                     kept = excluded.kept
                  WHERE held != excluded.held",
-                params![version.0.as_slice(), store.0.as_slice(), at, held],
+                params![
+                    version.0.as_slice(),
+                    store.0.as_slice(),
+                    at,
+                    held,
+                    by.0.as_slice()
+                ],
             )?
         }
     };
