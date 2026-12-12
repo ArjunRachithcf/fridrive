@@ -81,7 +81,7 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     assert!(status.contains("Stores:   2"), "{status}");
     assert!(status.contains("this Device's Vault"), "{status}");
     assert!(
-        status.contains(&format!("{} (local disk)", disk.display())),
+        status.contains(&format!("{} (local disk, external disk)", disk.display())),
         "{status}"
     );
     assert!(
@@ -268,7 +268,7 @@ fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
     );
     let status = text(fri(&home, &["status"]).stdout);
     assert!(
-        status.contains("/my-files/FriDrive (Proton Drive, offsite)"),
+        status.contains("/my-files/FriDrive (Proton Drive, cloud, offsite)"),
         "{status}"
     );
     assert!(
@@ -328,7 +328,7 @@ fn fri_status_shows_when_a_failing_proton_store_is_tried_next_and_raises_an_aler
     loop {
         let status = text(fri(&home, &["status"]).stdout);
         let line = (status.lines())
-            .find(|l| l.starts_with("  /my-files/FriDrive (Proton Drive, offsite)"));
+            .find(|l| l.starts_with("  /my-files/FriDrive (Proton Drive, cloud, offsite)"));
         let alert = status.lines().find(|l| l.starts_with("Alert:"));
         if let (Some(line), Some(alert)) = (line, alert)
             && line.contains("; trying again 20")

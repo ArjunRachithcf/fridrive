@@ -44,12 +44,23 @@ impl Drop for RunningAgent {
 /// small Versions to a Store without waiting for their pack to fill, and
 /// checks its Stores often.
 fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[])
+}
+
+/// `start`, with more of the Agent's environment. It syncs with other
+/// Devices often.
+fn start_with(home: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
+            .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
+            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
             .env("FRIDRIVE_CHECK_MS", "100")
+            .env("FRIDRIVE_PROTON_CHECK_MS", "100")
+            .env("FRIDRIVE_RETRY_MS", "200")
+            .env("FRIDRIVE_SYNC_MS", "200")
             .spawn()
             .unwrap(),
     );
@@ -125,15 +136,15 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
             .success()
     );
 
-    // Only the Vault holds a Copy.
+    // Only the Vault holds a Copy, and the Library has no other Store: the
+    // Rule cannot be met, and no File is listed.
     assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
     let status = text(fri(&home, &["status"]).stdout);
-    assert!(status.contains("(short for 1 File)"), "{status}");
-    let tax = watched.join("tax.pdf");
     assert!(
-        status.contains(&format!("  {}: 1 of 2 Copies", tax.display())),
+        status.contains("at least 2 Copies (cannot be met)\n"),
         "{status}"
     );
+    assert!(!status.contains("tax.pdf"), "{status}");
 
     let out = fri(
         &home,
@@ -157,12 +168,16 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
     // When each Store last had a Copy put in it.
     let status = text(fri(&home, &["status"]).stdout);
     assert!(
-        status.contains("  this Device's Vault: last Copy 20"),
+        status.contains("  this Device's Vault (Device disk): last Copy 20"),
         "{status}"
     );
-    let disk_shown = format!("  {} (local disk)", disk.display());
+    // Added with --same-disk: still external disk, and this Device, which
+    // reaches it, says it is on its own disk.
+    let disk_shown = format!("  {} (local disk, external disk)", disk.display());
     assert!(
-        status.contains(&format!("{disk_shown}: last Copy 20")),
+        status.contains(&format!(
+            "{disk_shown}, on this Device's own disk: last Copy 20"
+        )),
         "{status}"
     );
     assert!(!status.contains("cannot be used"), "{status}");
@@ -186,4 +201,326 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Waits until `fri status` on `home` shows what `done` takes, and returns
+/// it.
+fn status_until(home: &Path, what: &str, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = text(fri(home, &["status"]).stdout);
+        if done(&status) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{what}: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A fake Proton Drive account, signed in, and a CLI that reaches it,
+/// standing in for `proton-drive`: no test reaches a real account.
+fn proton_account(root: &Path) -> (PathBuf, PathBuf) {
+    let account = root.join("account");
+    let cli = account.join("proton-drive");
+    std::fs::create_dir(&account).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/tests/fake-proton-drive");
+    std::os::unix::fs::symlink(fake, &cli).unwrap();
+    std::fs::write(account.join("signed-in"), b"").unwrap();
+    (account, cli)
+}
+
+/// `fri store add --proton` on `home`, through `cli`.
+fn add_proton(home: &Path, cli: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_PROTON_CLI", cli)
+        .args(["store", "add", "--proton"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(out.stderr));
+}
+
+/// `fri store add --same-disk <disk>` on `home`.
+fn add_disk(home: &Path, disk: &Path) {
+    let out = fri(
+        home,
+        &["store", "add", "--same-disk", disk.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+}
+
+/// Takes a disk Store's folder away, leaving its mountpoint empty, as
+/// unplugging its drive does.
+fn unplug(disk: &Path) {
+    std::fs::rename(disk, disk.with_file_name("unplugged")).unwrap();
+    std::fs::create_dir(disk).unwrap();
+}
+
+fn add(home: &Path, watched: &Path) {
+    let out = fri(home, &["add", watched.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+}
+
+fn rules(home: &Path, args: &[&str]) {
+    let out = fri(home, &[&["rules"], args].concat());
+    assert!(out.status.success(), "{}", text(out.stderr));
+}
+
+#[test]
+fn status_lists_each_short_part_of_a_file_and_each_stores_kind_of_media() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let (account, cli) = proton_account(&root);
+    let _agent = start_with(&home, &[("FRIDRIVE_PROTON_CLI", &cli)]);
+    assert!(fri(&home, &["init"]).status.success());
+    add_disk(&home, &disk);
+    add_proton(&home, &cli);
+
+    // Both Stores out of reach: the File stays in the Vault alone, though
+    // the Stores could meet the Rule.
+    unplug(&disk);
+    std::fs::write(account.join("offline"), b"").unwrap();
+    rules(&home, &["--copies", "3", "--media", "2", "--offsite", "1"]);
+    add(&home, &watched);
+    let status = status_until(&home, "the File is not listed", |s| s.contains("tax.pdf"));
+    assert!(
+        status.contains(
+            "Rule:     Every Version keeps at least 3 Copies, on 2 kinds of media, \
+             1 of them offsite (short for 1 File)\n"
+        ),
+        "{status}"
+    );
+    let tax = watched.join("tax.pdf");
+    assert!(
+        status.contains(&format!(
+            "  {}: 1 of 3 Copies; 1 of 2 kinds of media; 0 of 1 offsite\n",
+            tax.display()
+        )),
+        "{status}"
+    );
+
+    // Each Store line names its kind of media, and offsite when it is.
+    assert!(
+        status.contains("\n  this Device's Vault (Device disk): "),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!(
+            "\n  {} (local disk, external disk): ",
+            disk.display()
+        )),
+        "{status}"
+    );
+    assert!(
+        status.contains("\n  /my-files/FriDrive (Proton Drive, cloud, offsite): "),
+        "{status}"
+    );
+}
+
+#[test]
+fn with_only_a_vault_status_says_once_the_rule_cannot_be_met_and_what_to_add() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched) = (root.join("home"), root.join("watched"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    add(&home, &watched);
+    rules(&home, &["--copies", "2", "--media", "2"]);
+
+    let status = text(fri(&home, &["status"]).stdout);
+    assert_eq!(status.matches("cannot be met").count(), 1, "{status}");
+    assert!(
+        status.contains(
+            "Rule:     Every Version keeps at least 2 Copies, on 2 kinds of media \
+             (cannot be met)\n"
+        ),
+        "{status}"
+    );
+    assert!(
+        status.contains(
+            "  The Library's Stores are of 1 kind of media (Device disk); \
+             the Rule asks for 2.\n"
+        ),
+        "{status}"
+    );
+    assert!(
+        status.contains("an external disk: fri store add <folder>\n"),
+        "{status}"
+    );
+    assert!(
+        status.contains("an offsite Store: fri store add --proton\n"),
+        "{status}"
+    );
+    assert!(!status.contains("tax.pdf"), "no File is listed: {status}");
+}
+
+/// Joins the Device with home `b` to the Library of `a`, through `a`.
+fn join_through(a: &Path, b: &Path) {
+    use std::io::{BufRead, BufReader};
+    let after = |out: &str, command: &str| {
+        let at = out.find(command).unwrap_or_else(|| panic!("{out}")) + command.len();
+        out[at..].split_whitespace().next().unwrap().to_owned()
+    };
+    let invite = fri(a, &["invite"]);
+    assert!(invite.status.success());
+    let ticket = after(&text(invite.stdout), "fri join ");
+    let mut join = RunningAgent(
+        Command::new(env!("CARGO_BIN_EXE_fri"))
+            .env("FRIDRIVE_HOME", b)
+            .env("FRIDRIVE_LINKS", "direct")
+            .args(["join", &ticket])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut shown = String::new();
+    let mut lines = BufReader::new(join.0.stdout.take().unwrap()).lines();
+    while !shown.contains("Waiting") {
+        shown += &lines.next().expect("`fri join` ended early").unwrap();
+        shown.push('\n');
+    }
+    let code = after(&shown, "fri approve ");
+    let approve = fri(a, &["approve", &code]);
+    assert!(approve.status.success(), "{}", text(approve.stderr));
+    assert!(join.0.wait().unwrap().success());
+}
+
+/// The Device of `home` as `fri status` shows it: its key's first 8 digits.
+fn device_of(home: &Path) -> String {
+    let listed = text(fri(home, &["devices"]).stdout);
+    let this = (listed.lines())
+        .find(|l| l.ends_with(" (this Device)"))
+        .unwrap_or_else(|| panic!("{listed}"));
+    this[..8].to_owned()
+}
+
+#[test]
+fn three_devices_show_a_file_short_only_of_media_and_an_offsite_part_none_can_meet() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, c, watched, disk, into] =
+        ["a", "b", "c", "watched", "disk", "into"].map(|d| root.join(d));
+    for dir in [&watched, &disk, &into] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let tax = watched.join("tax.pdf");
+    std::fs::write(&tax, b"first").unwrap();
+    let (_account, cli) = proton_account(&root);
+    let _a_agent = start_with(&a, &[("FRIDRIVE_PROTON_CLI", &cli)]);
+    let (_b_agent, _c_agent) = (start(&b), start(&c));
+    assert!(fri(&a, &["init"]).status.success());
+    join_through(&a, &b);
+    join_through(&a, &c);
+    add(&a, &watched);
+
+    // Every Vault gets it: three Copies, all on Device disk.
+    for home in [&b, &c] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = Command::new(env!("CARGO_BIN_EXE_fri"))
+                .env("FRIDRIVE_HOME", home)
+                .args(["get", tax.to_str().unwrap()])
+                .current_dir(&into)
+                .output()
+                .unwrap();
+            if got.status.success() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}", text(got.stderr));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::remove_file(into.join("tax.pdf")).unwrap();
+    }
+    // B's disk, which would give a second kind of media, is unplugged.
+    add_disk(&b, &disk);
+    unplug(&disk);
+    status_until(&b, "B never sees its disk unplugged", |s| {
+        s.contains("is its disk connected?")
+    });
+    rules(&a, &["--copies", "3", "--media", "2"]);
+    let line = format!(
+        "\n  {}: 3 of 3 Copies; 1 of 2 kinds of media\n",
+        tax.display()
+    );
+    let status = status_until(&a, "A never shows the File short of media", |s| {
+        s.contains(&line) && s.contains("(local disk, external disk)")
+    });
+    assert!(status.contains("(short for 1 File)"), "{status}");
+    // Other Devices' Stores are listed under their Device.
+    let under_b = format!(
+        "\n  Device {}:\n    Vault (Device disk): last Copy 20",
+        device_of(&b)
+    );
+    assert!(status.contains(&under_b), "{status}");
+    assert!(
+        status.contains(&format!(
+            "\n    {} (local disk, external disk): ",
+            disk.display()
+        )),
+        "{status}"
+    );
+
+    // One offsite Store in the Library, and a Rule asking for two: every
+    // Device says the Rule cannot be met.
+    add_proton(&a, &cli);
+    rules(&a, &["--copies", "3", "--media", "2", "--offsite", "2"]);
+    for home in [&a, &b, &c] {
+        let status = status_until(home, "the Rule is not shown as unmeetable", |s| {
+            s.contains("2 of them offsite (cannot be met)\n")
+                && s.contains("(Proton Drive, cloud, offsite)")
+        });
+        assert!(
+            status.contains("  The Library has 1 offsite Store; the Rule asks for 2.\n"),
+            "{status}"
+        );
+        assert!(
+            status.contains(
+                "an offsite Store in another place or provider: fri store add --proton\n"
+            ),
+            "{status}"
+        );
+        assert!(!status.contains("tax.pdf"), "{status}");
+    }
+}
+
+#[test]
+fn a_file_waiting_for_an_asleep_device_names_it_and_when_it_was_last_seen() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, watched, disk] = ["a", "b", "watched", "disk"].map(|d| root.join(d));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let _a_agent = start(&a);
+    let b_agent = start(&b);
+    assert!(fri(&a, &["init"]).status.success());
+    join_through(&a, &b);
+    add_disk(&b, &disk);
+    rules(&a, &["--copies", "2", "--media", "2"]);
+    status_until(&a, "A never learns of B's disk", |s| {
+        s.contains("(local disk, external disk)") && s.contains(": last synced 20")
+    });
+
+    // B sleeps; a File saved on A meanwhile can get its second Copy, on a
+    // second kind of media, only through B's disk.
+    let b_key = device_of(&b);
+    drop(b_agent);
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    add(&a, &watched);
+    let line = format!(
+        "\n  {}: 1 of 2 Copies; 1 of 2 kinds of media; waits for Device {b_key}, last seen 20",
+        watched.join("tax.pdf").display(),
+    );
+    let status = status_until(&a, "the File never says it waits for B", |s| {
+        s.contains(&line)
+    });
+    // B's Store still counts for what the Rule can have.
+    assert!(!status.contains("cannot be met"), "{status}");
+    assert!(status.contains("(short for 1 File)"), "{status}");
 }
