@@ -211,8 +211,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
-    LastHeard, Lease, LibraryRule, Origin, Placement, Placements, Removed, StoreId, StoreKind,
-    StoreRecord, Stores, VersionById, VersionId, Versions,
+    LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, Removed, StoreId,
+    StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
@@ -239,6 +239,9 @@ const JOBS_AT_ONCE: usize = 32;
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
+/// How long one planning round reads this Vault's Copies another Device
+/// counted lost before recording what it found (`Shared::held_again`).
+const HELD_AGAIN_FOR: Duration = Duration::from_secs(1);
 /// How often each Proton Drive Store is checked for lost Copies.
 /// `FRIDRIVE_PROTON_CHECK_MS` overrides it.
 const PROTON_CHECK: Duration = Duration::from_secs(24 * 60 * 60);
@@ -341,6 +344,7 @@ pub fn start(
         reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
+        not_whole: Mutex::new(HashSet::new()),
     });
     let fresh = {
         let shared = shared.clone();
@@ -549,6 +553,9 @@ struct Shared {
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
+    /// The Versions another Device recorded lost from this Vault that it
+    /// does not hold whole (`held_again`): read once, not every round.
+    not_whole: Mutex<HashSet<VersionId>>,
 }
 
 #[derive(Default)]
@@ -568,6 +575,125 @@ struct State {
 }
 
 impl Shared {
+    /// Records again each Copy this Vault holds whole that another Device
+    /// recorded lost: only this Device can tell what its Vault holds. A
+    /// recovered Device whose code was typed back while this one still
+    /// ran takes this Vault as lost (ADR 0023, #153); this Device takes
+    /// that in once any Device approves it, and answers so. Recorded after
+    /// the loss it answers, by the clock changes are ordered by, so it
+    /// wins on every Device.
+    ///
+    /// Whole means every chunk is read from its pack, decrypted and checked
+    /// against its id, as a download would be; one that is not is left
+    /// lost, and not read again until the Agent restarts. A Copy recorded
+    /// again ends, in the same change, any Copy Job into this Vault for
+    /// its Version, so it is never one kept as a last resort, and is not
+    /// released.
+    ///
+    /// Reading is cut off after `HELD_AGAIN_FOR` and what was found
+    /// recorded then, so a large Vault never holds up the round's planning
+    /// for long, and a restart or failure loses at most that much. Returns
+    /// when to go on, if Versions are left: at once, on the next round.
+    fn held_again(&self) -> Option<Duration> {
+        if self.catalog.stopped().ok().flatten().is_some() {
+            return None;
+        }
+        let vault_store = self.here.vault_store;
+        let lost = self.catalog.read(LostByAnother {
+            store: vault_store,
+            device: self.device,
+        });
+        let lost: Vec<VersionId> = match lost {
+            Ok(lost) => {
+                let not_whole = lock(&self.not_whole);
+                (lost.into_iter())
+                    .filter(|v| !not_whole.contains(v))
+                    .collect()
+            }
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read this Vault's Copies: {e}");
+                return None;
+            }
+        };
+        if lost.is_empty() {
+            return None;
+        }
+        let jobs = match self.catalog.read(Jobs) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read the Jobs: {e}");
+                return Some(self.retry);
+            }
+        };
+        let mut facts = Vec::new();
+        let started = Instant::now();
+        let mut more = None;
+        for version in lost {
+            if started.elapsed() >= HELD_AGAIN_FOR {
+                more = Some(Duration::ZERO);
+                break;
+            }
+            if !self.holds_whole(version) {
+                lock(&self.not_whole).insert(version);
+                continue;
+            }
+            facts.extend(
+                (jobs.iter())
+                    .filter(|j| {
+                        j.kind
+                            == JobKind::Copy {
+                                version,
+                                store: vault_store,
+                            }
+                    })
+                    .map(|j| Fact::JobEnded { job: j.job }),
+            );
+            facts.push(Fact::CopyAdded {
+                version,
+                store: vault_store,
+            });
+        }
+        if facts.is_empty() {
+            return more;
+        }
+        eprintln!(
+            "fridrive-agent: another Device recorded Copies in this Vault lost, which it \
+             holds whole; recording them again"
+        );
+        let recorded = tokio::runtime::Handle::current()
+            .block_on(self.catalog.record(Origin::Automatic, facts));
+        match recorded {
+            Ok(_) => more,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+                Some(self.retry)
+            }
+        }
+    }
+
+    /// Whether this Vault holds every chunk of `version`, each read,
+    /// decrypted and checked against its id, the chunk list against the
+    /// Version's tag. The Vault is let go between chunks, so saves go on.
+    fn holds_whole(&self, version: VersionId) -> bool {
+        let Ok(Some(recorded)) = self.catalog.read(VersionById(version)) else {
+            return false;
+        };
+        let Ok(version) = serde_json::from_slice::<fridrive_vault::Version>(&recorded.content)
+        else {
+            return false;
+        };
+        let Ok(mut chunks) = lock(&self.vault).chunks(&version) else {
+            return false;
+        };
+        loop {
+            match chunks.next(&lock(&self.vault)) {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// The Stores left out of the plan for now, and those left out for
     /// one Version. A Store found unusable stays out until it is usable,
     /// however long that takes and whatever wakes the Mover.
@@ -878,6 +1004,7 @@ impl Mover {
         if self.reached_at.is_none() {
             self.reach();
         }
+        let held_again = self.shared.held_again();
         let left_out = self.shared.left_out();
         // The Jobs are read before the snapshot: a Job a worker finished
         // between the two reads then shows as a Copy, never as a move that
@@ -911,9 +1038,10 @@ impl Mover {
                 // the Rule still counts Copies in Vaults that may be gone
                 // and in Stores no running Device may reach: no Copy in
                 // this Vault is released on the strength of them (ADR
-                // 0023). Not known, none is either.
+                // 0023). Not known, none is either. Typed back, it waits
+                // no more.
                 let releasing = match crate::takeover::read(&self.shared.home) {
-                    Ok(None) => released(&snapshot),
+                    Ok(pending) if pending.as_ref().is_none_or(|p| p.typed) => released(&snapshot),
                     _ => Vec::new(),
                 };
                 let again = self.want(&snapshot, &jobs, &plan(&snapshot), &releasing);
@@ -933,7 +1061,7 @@ impl Mover {
                 Some(self.catalog_backoff())
             }
         };
-        [again, self.shared.back_in_reach()]
+        [again, self.shared.back_in_reach(), held_again]
             .into_iter()
             .flatten()
             .min()

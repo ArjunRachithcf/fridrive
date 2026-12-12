@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// Where the Catalog keeps its records.
 pub enum Db {
@@ -1097,6 +1097,33 @@ impl sealed::Run for KeptInVaults {
     }
 }
 
+/// The Versions whose Copy in `store` is lost by the word of a Device other
+/// than `device`, the last to say: for a Vault and its own Device, a loss
+/// it did not record, as a recovered Device that took it as lost does
+/// (ADR 0023). Only the Vault's own Device can tell what its Vault holds.
+pub struct LostByAnother {
+    pub store: StoreId,
+    pub device: DeviceId,
+}
+
+impl Query for LostByAnother {}
+
+impl sealed::Run for LostByAnother {
+    type Output = Vec<VersionId>;
+    fn run(&self, db: &Connection) -> Result<Vec<VersionId>> {
+        let mut stmt = db.prepare(
+            "SELECT version FROM copies
+             WHERE store = ?1 AND held = 0 AND recorded_by IS NOT NULL AND recorded_by != ?2
+             ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(
+            params![self.store.0.as_slice(), self.device.0.as_slice()],
+            |r| Ok(VersionId(r.get(0)?)),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
 /// epoch. A Store holding no Copy is left out.
@@ -1427,6 +1454,8 @@ impl Catalog {
                  -- 1 when recorded held while a Copy Job into its Store
                  -- was open: a Copy a Vault keeps as a last resort.
                  kept INTEGER NOT NULL DEFAULT 0,
+                 -- The Device whose change set `held` last.
+                 recorded_by BLOB,
                  PRIMARY KEY (version, store)
              );
              CREATE TABLE IF NOT EXISTS library (
@@ -1577,6 +1606,21 @@ impl Catalog {
             let tx = writing_unchecked(&conn)?;
             tx.execute_batch(
                 "ALTER TABLE copies ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // A Catalog made before it was kept which Device last changed a
+        // Copy: the tables are built again from the log, as above.
+        let has_recorded_by: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'recorded_by'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_recorded_by {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN recorded_by BLOB;
                  DELETE FROM rewind_upto;",
             )?;
             tx.commit()?;
