@@ -136,6 +136,16 @@ impl Health {
             .filter(|f| now_ms().saturating_sub(f.since_ms) >= after)
     }
 
+    /// Whether `device` is passed over when choosing which Device fetches a
+    /// Version (ADR 0022, P4): this Device last synced with it over
+    /// `ALERT_AFTER` ago, or never and cannot reach it since that long.
+    pub fn passed_over(&self, device: DeviceId) -> bool {
+        let after = self.0.alert_after.as_millis() as u64;
+        let (last_sync, failing) = self.device(device);
+        let since = last_sync.or(failing.map(|f| f.since_ms));
+        since.is_some_and(|ms| now_ms().saturating_sub(ms) >= after)
+    }
+
     /// A sync with `device` went through. Only one this Device asked for
     /// shows it can reach `device`, so only that clears a failure. Returns
     /// whether one was cleared.

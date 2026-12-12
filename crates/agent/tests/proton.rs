@@ -1197,3 +1197,107 @@ async fn a_version_only_another_device_holds_is_not_downloaded_onto_a_disk_short
     assert!(packs(&dirs.home.join("vault/transit")).is_empty());
     assert!(packs(&dirs.proton()).is_empty());
 }
+
+/// Joins a Device with its Agent in `home` to the Library through `a`,
+/// and waits until it lists `devices` Devices.
+async fn join(dirs: &Dirs, a: &RunningAgent, home: &Path, devices: u64) -> RunningAgent {
+    let joining = start(home, &dirs.cli).await;
+    let mut client = joining.client().await;
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap().code;
+    a.client().await.approve(&code, None).await.unwrap();
+    client.join_finish().await.unwrap();
+    status_until(&mut client, |s| s.devices == devices).await;
+    joining
+}
+
+/// Sets `rule` on `a` and has it hold one File in its Vault.
+async fn a_holds_one_file(dirs: &Dirs, a: &RunningAgent, rule: Rule) {
+    let mut a_client = a.client().await;
+    a_client.set_rule(rule).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(100_000, 7)).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+}
+
+/// The Proton Store, or else the local-disk Store, in the Catalog in
+/// `home`.
+fn store_of(home: &Path, proton: bool) -> StoreId {
+    let stores = catalog(home).read(Stores).unwrap();
+    (stores.iter())
+        .find(|s| match proton {
+            true => matches!(s.kind, StoreKind::Proton { .. }),
+            false => matches!(s.kind, StoreKind::LocalDisk { .. }),
+        })
+        .unwrap()
+        .store
+}
+
+/// Waits until every Agent of `agents` says the Rule is met with one
+/// Version recorded.
+async fn met_on(agents: &[&RunningAgent]) {
+    for agent in agents {
+        status_until(&mut agent.client().await, |s| {
+            s.versions == 1 && s.files_short == 0
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_kind_of_media_only_another_devices_disk_gives_is_fetched_onto_it() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    // B reaches an external disk; A has only its Vault.
+    b.client().await.add_store(&dirs.disk, true).await.unwrap();
+    let rule = Rule {
+        min_copies: 2,
+        media: 2,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    every_version_has(&dirs.home, 1, 2).await;
+    every_version_has(&a_home, 1, 2).await;
+    let disk = store_of(&dirs.home, false);
+    let [a_vault, held] = holders(&dirs.home)[0][..] else {
+        panic!("two Copies")
+    };
+    assert_eq!(held, disk);
+    assert_ne!(a_vault, disk);
+    assert!(!packs(&dirs.disk).is_empty());
+    emptied(&dirs.home.join("vault/transit")).await;
+    assert!(packs(&dirs.home.join("vault/packs")).is_empty());
+    met_on(&[&a, &b]).await;
+}
+
+#[tokio::test]
+async fn of_three_devices_each_store_takes_the_part_only_it_gives() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let c_home = dirs.home.with_file_name("c");
+    let c = join(&dirs, &a, &c_home, 3).await;
+    // B reaches Proton Drive, C an external disk, A only its Vault.
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    c.client().await.add_store(&dirs.disk, true).await.unwrap();
+    let rule = Rule {
+        min_copies: 3,
+        media: 2,
+        offsite: 1,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+
+    for home in [&a_home, &dirs.home, &c_home] {
+        every_version_has(home, 1, 3).await;
+    }
+    let held = &holders(&c_home)[0];
+    for store in [store_of(&c_home, true), store_of(&c_home, false)] {
+        assert!(held.contains(&store), "{held:?}");
+    }
+    assert!(!packs(&dirs.proton()).is_empty());
+    assert!(!packs(&dirs.disk).is_empty());
+    for home in [&dirs.home, &c_home] {
+        emptied(&home.join("vault/transit")).await;
+        assert!(packs(&home.join("vault/packs")).is_empty());
+    }
+    met_on(&[&a, &b, &c]).await;
+}

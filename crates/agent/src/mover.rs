@@ -152,8 +152,9 @@
 //!
 //! # Versions only another Device holds
 //!
-//! A Job the Planner marks `fetch`, the offsite Copy of a Version only
-//! another Device's Vault holds, is one Job from the download to the Copy
+//! A Job the Planner marks `fetch`, a Copy of a Version only other
+//! Devices' Vaults hold, for a part of the Rule only this Device's Store
+//! can give (ADR 0022), is one Job from the download to the Copy
 //! (ADR 0021). The Store's worker takes on a batch of such Jobs, up to
 //! `JOBS_AT_ONCE`, downloads their Versions over the Link (see `get`),
 //! writes them together into transit packs, so small Versions travel in few
@@ -395,6 +396,7 @@ pub fn start(
 
 fn snapshot(
     catalog: &Catalog,
+    health: &Health,
     device: DeviceId,
     unreachable: Vec<StoreId>,
     refused: Vec<(VersionId, StoreId)>,
@@ -402,14 +404,22 @@ fn snapshot(
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
+    let stores = catalog.read(Stores)?;
+    let mut passed_over: Vec<DeviceId> = (stores.iter())
+        .map(|s| s.kind.device())
+        .filter(|&d| d != device && health.passed_over(d))
+        .collect();
+    passed_over.sort();
+    passed_over.dedup();
     Ok(Snapshot {
         device,
         rule: catalog.read(LibraryRule)?,
-        stores: catalog.read(Stores)?,
+        stores,
         placements: catalog.read(Placements)?,
         unreachable,
         refused,
         removed: catalog.read(Removed)?,
+        passed_over,
     })
 }
 
@@ -744,6 +754,7 @@ impl Mover {
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
             let snapshot = snapshot(
                 &self.shared.catalog,
+                &self.shared.health,
                 self.shared.device,
                 unreachable,
                 refused,
@@ -1070,19 +1081,17 @@ impl Worker {
         }
         let refused = shared.refused_in(self.store);
         self.skipped.retain(|_, at| at.elapsed() < shared.retry);
-        // Only an offsite Store is given Versions this Vault does not hold.
-        let absent = match record.kind.offsite() {
-            true => match self.absent() {
-                Ok(absent) => absent,
-                Err(e) => {
-                    self.say(format!(
-                        "cannot read the Copies of Store {}: {e}",
-                        self.store
-                    ));
-                    return Next::After(self.catalog_wait());
-                }
-            },
-            false => HashSet::new(),
+        // Versions this Vault does not hold, fetched for any Store that
+        // can give a part of the Rule their holders cannot (ADR 0022).
+        let absent = match self.absent() {
+            Ok(absent) => absent,
+            Err(e) => {
+                self.say(format!(
+                    "cannot read the Copies of Store {}: {e}",
+                    self.store
+                ));
+                return Next::After(self.catalog_wait());
+            }
         };
         let fetch_now = self.fetch_after.is_none_or(|at| at <= Instant::now());
         let here = self.store;
