@@ -306,11 +306,13 @@ pub enum Fact {
     /// rules on `FileAt`. Another Store of the same Device at `path`, or a
     /// Store that is not a local disk, is an error.
     StoreMoved { store: StoreId, path: PathBuf },
-    /// A local-disk Store is now reached by `device`, at `path`, as when a
-    /// Library is recovered on a new Device; it keeps its Copies. `path`
-    /// follows the rules on `FileAt`. Only `device` itself records it: one
-    /// signed by another Device changes nothing. Another Store of `device`
-    /// at `path`, or a Store that is not a local disk, is an error.
+    /// A local-disk or Proton Store is now reached by `device`, at `path`
+    /// (for Proton, its folder there), as when a Library is recovered on a
+    /// new Device; it keeps its Copies. `path` follows the rules on
+    /// `FileAt`. Only `device` itself records it: one signed by another
+    /// Device changes nothing. Another Store of the same kind of `device`
+    /// at `path`, or a Vault, is an error. An Agent from before Proton
+    /// Stores were reached so leaves a Proton Store as it was.
     StoreReached {
         store: StoreId,
         device: DeviceId,
