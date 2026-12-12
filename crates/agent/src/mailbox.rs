@@ -15,7 +15,9 @@
 //! to each of them, since this Device cannot tell which ones the other
 //! Device reaches; one this Device's Mover leaves out for failing (see
 //! `backoff`) is left out here too. A disk is never a mailbox: only one
-//! Device reaches it.
+//! Device reaches it. Nor is a Store a recovered Device has yet to take
+//! over (see `takeover`): it writes nothing there until the code is
+//! confirmed.
 //!
 //! # Letters
 //!
@@ -119,6 +121,7 @@ pub fn start(
 ) {
     let every = ms_from_env("FRIDRIVE_MAIL_MS", MAIL_EVERY);
     let mut mailbox = Mailbox {
+        home: home.to_owned(),
         catalog,
         links,
         device,
@@ -161,6 +164,9 @@ pub fn start(
 }
 
 struct Mailbox {
+    /// Where a recovered Library keeps the Proton Stores it takes over
+    /// once their code is confirmed: never used before (`takeover`).
+    home: std::path::PathBuf,
     catalog: Arc<Catalog>,
     links: Links,
     device: DeviceId,
@@ -401,11 +407,21 @@ impl Mailbox {
         };
         let mut stores = Vec::new();
         let mut all = true;
+        // A recovered Device writes to no Store it has yet to take over.
+        let waiting = crate::takeover::waiting(&self.home);
         for record in records {
             let StoreKind::Proton { device, folder } = record.kind else {
                 continue;
             };
             let id = record.store;
+            // Not knowing which wait, none of another Device's is used.
+            let held = match &waiting {
+                Some(waiting) => waiting.contains(&id),
+                None => device != self.device,
+            };
+            if held {
+                continue;
+            }
             let store = Arc::new(ProtonDrive::open(
                 proton_cli(),
                 &folder,

@@ -336,6 +336,7 @@ pub fn start(
         checks_path: home.join(CHECKED),
         damaged: Mutex::new(read_json(&home.join(DAMAGED))),
         damaged_path: home.join(DAMAGED),
+        home: home.to_owned(),
         replan: Notify::new(),
         reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
@@ -536,6 +537,9 @@ struct Shared {
     /// The names of the transit packs each Store holds damaged, by Store.
     damaged: Mutex<HashMap<String, HashSet<String>>>,
     damaged_path: PathBuf,
+    /// Where a recovered Library keeps its takeover while it waits for its
+    /// code (`takeover`).
+    home: PathBuf,
     /// Wakes the planning side when a worker found its Store failing, or
     /// refusing a Version.
     replan: Notify,
@@ -903,7 +907,16 @@ impl Mover {
         });
         let again = match read {
             Ok((jobs, snapshot, heard, sticking)) => {
-                let again = self.want(&snapshot, &jobs, &plan(&snapshot), &released(&snapshot));
+                // While a recovered Library's takeover waits for its code,
+                // the Rule still counts Copies in Vaults that may be gone
+                // and in Stores no running Device may reach: no Copy in
+                // this Vault is released on the strength of them (ADR
+                // 0023). Not known, none is either.
+                let releasing = match crate::takeover::read(&self.shared.home) {
+                    Ok(None) => released(&snapshot),
+                    _ => Vec::new(),
+                };
+                let again = self.want(&snapshot, &jobs, &plan(&snapshot), &releasing);
                 self.shared.wake_workers(&snapshot.stores);
                 // A Device not passed over yet may be by then, with nothing
                 // else changing: the plan is made again at that time.
