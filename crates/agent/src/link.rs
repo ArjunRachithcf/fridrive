@@ -635,9 +635,15 @@ impl Addresses {
         let all: Vec<&EndpointAddr> = known.values().collect();
         let json = serde_json::to_vec(&all).expect("addresses serialise");
         let aside = self.path.with_extension("json.new");
+        // Synced before and after it is put in place, like the joining
+        // mark, so a power cut never leaves an empty book in its place.
         let written = std::fs::File::create(&aside)
-            .and_then(|mut f| f.write_all(&json))
-            .and_then(|()| std::fs::rename(&aside, &self.path));
+            .and_then(|mut f| f.write_all(&json).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&aside, &self.path))
+            .and_then(|()| match self.path.parent() {
+                Some(dir) => std::fs::File::open(dir).and_then(|d| d.sync_all()),
+                None => Ok(()),
+            });
         if let Err(e) = written {
             eprintln!(
                 "fridrive-agent: cannot keep Devices' addresses in {}: {e}",
@@ -888,11 +894,16 @@ impl Links {
         self.shared.joined.notify_one();
     }
 
+    /// Keeps `to` as where its Device is.
+    pub fn learn(&self, to: &EndpointAddr) {
+        self.addresses
+            .learn(DeviceId(*to.id.as_bytes()), to.clone());
+    }
+
     /// Keeps `to` as where its Device is, and syncs with it.
     pub async fn sync_with(&self, to: EndpointAddr) -> Result<(), String> {
-        let device = DeviceId(*to.id.as_bytes());
-        self.addresses.learn(device, to);
-        self.sync(device).await
+        self.learn(&to);
+        self.sync(DeviceId(*to.id.as_bytes())).await
     }
 
     /// Whether the Device at `to` approved this one, for a Device that

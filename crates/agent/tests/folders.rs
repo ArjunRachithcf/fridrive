@@ -425,6 +425,29 @@ async fn an_agent_the_system_gives_no_watcher_starts_and_watches_once_it_gets_on
 }
 
 #[tokio::test]
+async fn an_agent_with_no_folders_needs_no_watcher() {
+    let (root, home, folder) = dirs();
+    let no_watcher = root.path().join("no-watcher");
+    std::fs::write(&no_watcher, b"").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_NO_WATCHER_FILE", &no_watcher)]).await;
+    agent.client().await.init().await.unwrap();
+    // Past the first time it would ask for one again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(agent.status().await.health, Health::Ok);
+
+    // A folder needs one.
+    agent.client().await.add(&folder).await.unwrap();
+    agent
+        .wait_until(|s| {
+            s.health == Health::Incomplete
+                && s.problems
+                    .iter()
+                    .any(|p| p.contains("cannot watch folders"))
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_missing_folder_is_reported_and_watched_again_when_it_returns() {
     let (_root, home, folder) = dirs();
     let agent = started_with_library(&home).await;
@@ -510,8 +533,15 @@ async fn a_file_still_being_written_is_recorded_once_it_stops() {
     // Longer than the 3 seconds after which a burst is recorded anyway.
     let mut download = std::fs::File::create(&iso).unwrap();
     let until = Instant::now() + Duration::from_secs(4);
+    // A file left alone for the Agent's 300 ms of quiet counts as written,
+    // so a busy machine that holds this loop up that long rightly gets it
+    // read again (#135); only a download that never paused is read once.
+    let mut longest_pause = Duration::ZERO;
+    let mut last_write = Instant::now();
     while Instant::now() < until {
         download.write_all(&[7; 64 * 1024]).unwrap();
+        longest_pause = longest_pause.max(last_write.elapsed());
+        last_write = Instant::now();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(download);
@@ -520,7 +550,9 @@ async fn a_file_still_being_written_is_recorded_once_it_stops() {
     agent.wait_for(1, 1).await;
 
     // inotify reports opens: this test's own, and one read by the Agent.
-    if cfg!(target_os = "linux") {
+    if longest_pause >= Duration::from_millis(250) {
+        eprintln!("skipped counting reads: a write was held up {longest_pause:?}");
+    } else if cfg!(target_os = "linux") {
         let reads = opens.opened(None).iter().filter(|p| **p == iso).count();
         assert_eq!(reads, 2, "the Agent read it more than once while it grew");
     }
