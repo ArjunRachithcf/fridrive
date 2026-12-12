@@ -512,6 +512,23 @@ pub struct Unmeetable {
     pub media: Vec<Media>,
     /// How many of them are offsite.
     pub offsite: u32,
+    /// What the Library still needs for its Stores to meet the Rule, each
+    /// counted after the ones before it, so adding them all meets it.
+    #[serde(default)]
+    pub needs: Vec<Need>,
+}
+
+/// One thing a Library still needs for its Stores to meet the Rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Need {
+    /// This many more offsite Stores.
+    Offsite(u32),
+    /// This many more kinds of media, each one of `of`, the kinds the
+    /// Library's Stores lack.
+    Media { more: u32, of: Vec<Media> },
+    /// This many more Stores, of any kind.
+    Stores(u32),
 }
 
 fn is_false(b: &bool) -> bool {
@@ -554,7 +571,8 @@ pub struct Failing {
 
 /// Something the user is told at once, as data is at risk: for now, a
 /// Store this Device uses that has failed for over a day, so the Copies
-/// that should go there have not.
+/// that should go there have not, or a Rule the Library's Stores cannot
+/// meet, one Alert however many Files it leaves short (ADR 0022, P5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     /// What is wrong, such as `Copies cannot be put in /my-files/FriDrive

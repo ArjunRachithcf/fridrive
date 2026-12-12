@@ -138,13 +138,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let mut b_client = b.client().await;
     b_client
         .set_rule(Rule {
-            min_copies: 2,
+            min_copies: 5,
             media: 1,
             offsite: 0,
         })
         .await
         .unwrap();
-    wait_until("A holds B's Rule", async || rule(&a).await == Some(2)).await;
+    wait_until("A holds B's Rule", async || rule(&a).await == Some(5)).await;
     drop(b_client);
     drop(b);
     copy(&b_home, &backup);
@@ -293,14 +293,18 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     // Nothing B did after counts on A.
     a_client
         .set_rule(Rule {
-            min_copies: 2,
+            min_copies: 5,
             media: 1,
             offsite: 0,
         })
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rule(&b).await, None, "B is synced with no more");
+    assert_eq!(
+        rule(&b).await,
+        Some(2),
+        "B is synced with no more: it keeps the first Rule"
+    );
     assert!(status(&a).await.syncs.is_empty());
 }
 
@@ -348,7 +352,7 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     client.add_store(&disk, true).await.unwrap();
     client
         .set_rule(Rule {
-            min_copies: 2,
+            min_copies: 5,
             media: 1,
             offsite: 0,
         })
@@ -359,7 +363,7 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
         .try_into()
         .unwrap();
     wait_until("the Store holds the Rule", async || {
-        rule_in(&disk, &key).await == Some(2)
+        rule_in(&disk, &key).await == Some(5)
     })
     .await;
     drop(client);
