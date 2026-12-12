@@ -1304,10 +1304,14 @@ fn retiring_alerts(
         let alert = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
             None => continue,
             Some(retire::Due::Warn { retire_ms }) => Alert {
-                what: format!("{name} will be retired on {}", shown(retire_ms)),
+                what: format!(
+                    "{name} will be retired on {} at the earliest",
+                    shown(retire_ms)
+                ),
                 since_ms: since,
                 why: format!(
-                    "This Device has not reached it since {}. Once retired, its Copies no \
+                    "This Device has not reached it since {}. The notice counts only while \
+                     FriDrive runs, so it is later if this Device is off. Once retired, its Copies no \
                      longer count, and those the Rule needs are made again in other Stores. \
                      Connect it before then to keep it; if it is gone for good, retire it \
                      now with `fri store remove {name}`",

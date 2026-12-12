@@ -1123,12 +1123,6 @@ impl Mover {
                 }
                 Some(Due::Retire) => {}
             }
-            // Looked at once more, as a disk plugged in while the Agent
-            // was stopped is not known to be back until it is.
-            if store.reach().is_ok() {
-                health.store_seen(id);
-                continue;
-            }
             let only = match shared.catalog.read(Placements) {
                 Ok(placements) => only_copies(&placements, id),
                 Err(e) => {
@@ -1143,6 +1137,14 @@ impl Mover {
                          holds the only Copy of {only} Versions"
                     );
                 }
+                continue;
+            }
+            // Looked at once more, as a disk plugged in while the Agent
+            // was stopped is not known to be back until it is. After the
+            // only-Copy check, so a Store kept for that is not asked again
+            // at every look, which for Proton is a call over the network.
+            if store.reach().is_ok() {
+                health.store_seen(id);
                 continue;
             }
             let recorded = tokio::runtime::Handle::current().block_on(
