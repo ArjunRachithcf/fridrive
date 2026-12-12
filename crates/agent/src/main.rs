@@ -34,6 +34,7 @@ mod mover;
 mod reached;
 mod recover;
 mod retire;
+mod takeover;
 mod wake;
 
 use folders::{Folders, RestoreError};
@@ -43,7 +44,7 @@ use fridrive_catalog::{
     StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use fridrive_planner::holders_passed_over;
-use library::Library;
+use library::{Confirm, Library};
 
 struct Agent {
     home: PathBuf,
@@ -55,6 +56,14 @@ struct Agent {
     /// Since when, as far as this Agent has seen, the Library's Stores
     /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
     unmeetable_since: std::sync::Mutex<Option<u64>>,
+}
+
+/// A recovered Device's request to be approved, out (`Agent::ask_approval`).
+struct AskedApproval {
+    /// The code of its takeover, as shown.
+    code: String,
+    /// Ends once approved and the Stores are taken over.
+    waiting: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl Agent {
@@ -110,6 +119,7 @@ impl Agent {
                 questions: 0,
                 problems: Vec::new(),
                 stopped: None,
+                takeover: None,
             }));
         };
         let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
@@ -271,6 +281,7 @@ impl Agent {
             short,
             problems,
             stopped,
+            takeover: library.takeover().map_err(internal)?,
         }))
     }
 
@@ -663,6 +674,15 @@ impl Agent {
         if let Some(earlier) = joining.take() {
             earlier.abort();
         }
+        if let Some(asked) = self.ask_approval(&ticket).await? {
+            let code = asked.code.clone();
+            *joining = Some(asked.waiting);
+            return Ok(to_value(JoinCode {
+                code,
+                replaces: None,
+                recovered: true,
+            }));
+        }
         let device_key = library::random_key().map_err(internal)?;
         let new = DeviceKey::from_bytes(&device_key).device();
         // The Device replaced, its signature, and, when it stopped, how it
@@ -812,6 +832,76 @@ impl Agent {
         Ok(to_value(JoinCode {
             code,
             replaces: replaces.map(|d| d.to_string()),
+            recovered: false,
+        }))
+    }
+
+    /// When this Device holds a recovered Library whose takeover waits for
+    /// its code, or whose code was typed back while a Device it took as
+    /// lost may still run (#153): asks the Device that gave `ticket` to
+    /// approve this one with that code, as it approves a join, naming the
+    /// Stores waiting, or once typed back those taken over. Returns the code, with the task
+    /// that waits for the approval and then takes the Stores over (ADR
+    /// 0023). `None` on any other Device.
+    async fn ask_approval(&self, ticket: &str) -> Result<Option<AskedApproval>, RpcError> {
+        let (links, pending, library_key, device) = {
+            let library = self.library.lock().await;
+            let Some(library) = library.as_ref() else {
+                return Ok(None);
+            };
+            // A Device that stopped, or was never approved, joins again
+            // in its own place (ADR 0010), whatever its takeover kept.
+            if library.stopped().map_err(internal)?.is_some()
+                || library.never_approved().map_err(internal)?
+            {
+                return Ok(None);
+            }
+            let Some(pending) = library.pending_takeover().map_err(internal)? else {
+                return Ok(None);
+            };
+            let links = library.links.clone();
+            (links, pending, library.library_key, library.device)
+        };
+        let asked = links
+            .ask_approval(
+                ticket,
+                &pending.code,
+                &pending
+                    .stores()
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .collect::<Vec<_>>(),
+                &library_key,
+            )
+            .await
+            .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
+        let slot = self.library.clone();
+        let waiting = tokio::spawn(async move {
+            let to = asked.to.clone();
+            let by = DeviceId(*to.id.as_bytes());
+            // The word may be lost after the approval: a sync tells.
+            if let Err(why) = asked.approved().await
+                && links.approved_by(to.clone()).await != Ok(true)
+            {
+                return Err(why);
+            }
+            {
+                let slot = slot.lock().await;
+                let library = (slot.as_ref())
+                    .filter(|l| l.device == device)
+                    .ok_or("this Device's Library changed meanwhile")?;
+                library.take_over(Confirm::ApprovedBy(by)).await?;
+            }
+            tokio::spawn(async move {
+                if let Err(e) = links.sync_with(to).await {
+                    eprintln!("fridrive-agent: {e}");
+                }
+            });
+            Ok(())
+        });
+        Ok(Some(AskedApproval {
+            code: pending.shown(),
+            waiting,
         }))
     }
 
@@ -835,14 +925,69 @@ impl Agent {
         let Approve { code, replacing } = parse(params)?;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
-            Some(library) => library.links.clone(),
+            // The code of this recovered Device's own takeover, typed back
+            // here as no other Device runs to approve it (ADR 0023).
+            Some(library) if replacing.is_none() => {
+                if let Some(taken_over) = library
+                    .take_over(Confirm::Typed(&code))
+                    .await
+                    .map_err(internal)?
+                {
+                    return Ok(to_value(Approved {
+                        device: library.device.to_string(),
+                        replaced: None,
+                        taken_over,
+                        confirmed: true,
+                        gives_up: Vec::new(),
+                    }));
+                }
+                if let Some(pending) = library.pending_takeover().map_err(internal)?
+                    && pending.typed
+                    && pending.matches(&code)
+                {
+                    return Err(rpc_error(
+                        RpcError::JOIN_FAILED,
+                        "this code was already typed back here, so recovery is confirmed; \
+                         a Device of this Library still running approves this one with it \
+                         after `fri invite` there and `fri join <ticket>` here",
+                    ));
+                }
+                (
+                    library.links.clone(),
+                    library.catalog.clone(),
+                    library.device,
+                )
+            }
+            Some(library) => (
+                library.links.clone(),
+                library.catalog.clone(),
+                library.device,
+            ),
             None => return Err(no_library()),
         };
+        let (links, catalog, this) = links;
         match links.approve(&code, replacing.as_deref()).await {
-            Ok((device, replaced)) => Ok(to_value(Approved {
-                device: device.to_string(),
-                replaced: replaced.map(|d| d.to_string()),
-            })),
+            Ok(approved) => {
+                // A recovered Device takes over the Stores it waits for
+                // that this Device reaches: said, so the user sees it.
+                let stores = catalog.read(Stores).map_err(internal)?;
+                let gives_up = (stores.iter())
+                    .filter(|s| approved.stores.contains(&s.store))
+                    .filter_map(|s| match &s.kind {
+                        StoreKind::Proton { device, folder } if *device == this => {
+                            Some(format!("{folder} in Proton Drive"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(to_value(Approved {
+                    device: approved.device.to_string(),
+                    replaced: approved.replaced.map(|d| d.to_string()),
+                    taken_over: Vec::new(),
+                    confirmed: false,
+                    gives_up,
+                }))
+            }
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
                 format!("no Device is asking to join with the code {code}"),
@@ -962,7 +1107,7 @@ impl Agent {
             files: summary.files,
             versions: summary.versions,
             warnings: read.warnings.into_iter().chain(notes.left_out).collect(),
-            taken_over: notes.taken_over,
+            takeover: notes.takeover,
         }))
     }
 

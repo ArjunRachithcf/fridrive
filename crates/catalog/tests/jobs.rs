@@ -544,9 +544,28 @@ async fn a_copy_is_kept_in_a_vault_only_when_recorded_while_a_copy_job_into_it_w
     assert_eq!(kept(&b), vec![(version, vault)]);
 
     // Released, then got again by the person: not kept.
-    a.record(vec![lost]).await.unwrap();
+    a.record(vec![lost.clone()]).await.unwrap();
     assert_eq!(kept(&a), vec![]);
     a.record(vec![copy(vault)]).await.unwrap();
+    assert_eq!(kept(&a), vec![]);
+    send(&a, &b).await;
+    assert_eq!(kept(&b), vec![]);
+
+    // Counted lost, then recorded again by its Vault's Device while it
+    // holds a Job into it, which the same change ends first, as the Mover
+    // does: not kept.
+    a.record(vec![lost, job_into(vault)]).await.unwrap();
+    let pick = |j: &Job| {
+        j.kind
+            == JobKind::Copy {
+                version,
+                store: vault,
+            }
+    };
+    let lease = a.catalog.claim(pick, LEASE).await.unwrap().unwrap();
+    a.record(vec![Fact::JobEnded { job: lease.job.job }, copy(vault)])
+        .await
+        .unwrap();
     assert_eq!(kept(&a), vec![]);
     send(&a, &b).await;
     assert_eq!(kept(&b), vec![]);

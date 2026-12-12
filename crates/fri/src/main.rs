@@ -30,12 +30,17 @@ commands:
                  Device approves it. On a Device that stopped (see `fri
                  status`), it joins again as a new Device, and approving
                  it removes the old one; one that joined but never
-                 learned it was approved joins again in its place
+                 learned it was approved joins again in its place. On a
+                 recovered Device whose takeover waits for its code, or
+                 whose code was typed back while a Device taken as lost
+                 may still run, it asks that Device to approve it with
+                 that code instead
   approve <code> [--replacing <device>]
                  let the Device asking to join with this code into the
                  Library; one joining in place of a Device that stopped is
                  let in only with --replacing naming that Device, which is
-                 then removed
+                 then removed. On a recovered Device, its own takeover
+                 code confirms the takeover, when no other Device runs
   devices        list the Devices in the Library
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
@@ -49,7 +54,10 @@ commands:
                  on disks, and with --proton a folder in your Proton Drive
                  (by default /my-files/FriDrive), reached through the
                  Proton Drive CLI, signing in as `store add --proton`
-                 does. This Device keeps Copies in them from now on. Its
+                 does. This Device keeps Copies in them from now on,
+                 except that a Proton folder is only read until a code
+                 it shows is confirmed, as the Device that reached it
+                 may still run (`fri status` shows the code again). Its
                  Files are Placeholders here until `fri get` fetches them.
                  On a Device that stopped with no other Device to approve
                  it joining again, it replaces the old Device
@@ -297,6 +305,13 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     out.flush()?;
     drop(out);
     agent.join_finish().await?;
+    if asked.recovered {
+        println!(
+            "Approved. This Device keeps Copies in that Device's Stores it recovered \
+             from; `fri status` shows any other Store still waiting for the code."
+        );
+        return Ok(());
+    }
     println!(
         "Joined the Library. Its Files arrive as this Device syncs; `fri status` shows it \
          catching up with the other Device until they are level."
@@ -338,7 +353,26 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
 async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let approved = agent.approve(code, replacing).await?;
+    if approved.confirmed {
+        for store in &approved.taken_over {
+            println!("This Device keeps Copies in {store}.");
+        }
+        println!(
+            "Recovery is confirmed: the Copies in the Vaults of the Devices that did not \
+             approve this one are counted lost. If one of them does still run, run \
+             `fri invite` there, `fri join <ticket>` here, and approve it there with this \
+             same code: it then counts its own Copies again and stops keeping Copies in \
+             the Stores this Device took over."
+        );
+        return Ok(());
+    }
     println!("Device {} joined the Library.", approved.device);
+    for store in &approved.gives_up {
+        println!(
+            "It was recovered, and keeps Copies in {store} from now on; this Device stops \
+             keeping Copies there."
+        );
+    }
     if let Some(replaced) = approved.replaced {
         println!("It replaces Device {replaced}, which is removed from the Library.");
     }
@@ -545,15 +579,35 @@ fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
     for warning in &r.warnings {
         out.push_str(&format!("  left out: {warning}\n"));
     }
-    for store in &r.taken_over {
-        out.push_str(&format!("  this Device keeps Copies in {store}\n"));
+    if let Some(takeover) = &r.takeover {
+        out.push_str(&render_takeover(takeover));
     }
-    if !r.taken_over.is_empty() {
-        out.push_str(
-            "A Device still running elsewhere keeps its own Stores until it approves this \
-             one; recover only once every Device is lost, else use `fri join`.\n",
-        );
+    out
+}
+
+/// What a recovered Device's takeover waits for, and how to confirm it.
+fn render_takeover(t: &fridrive_protocol::Takeover) -> String {
+    let mut out = String::from("Recovery waits for its code, as other Devices may still run.\n");
+    if !t.stores.is_empty() {
+        out.push_str("  This Device reads these Stores but does not keep Copies in them yet:\n");
+        for store in &t.stores {
+            out.push_str(&format!("    {store}\n"));
+        }
     }
+    if !t.devices.is_empty() {
+        out.push_str(&format!(
+            "  The Rule still counts the Copies in the Vaults of Device {}, which may be \
+             gone, so Files may have fewer Copies than shown.\n",
+            t.devices.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "Confirm with the code {code}:\n\
+         - for each other Device of this Library still running, run `fri invite` there, \
+         then `fri join <ticket>` here, and approve it there with `fri approve {code}`;\n\
+         - once no other Device runs, run `fri approve {code}` here.\n",
+        code = t.code
+    ));
     out
 }
 
@@ -1019,6 +1073,9 @@ fn render(status: &Status) -> String {
     }
     if let Some(why) = &status.stopped {
         out.push_str(&format!("  {why}\n"));
+    }
+    if let Some(takeover) = &status.takeover {
+        out.push_str(&render_takeover(takeover));
     }
     for alert in &status.alerts {
         out.push_str(&format!(
