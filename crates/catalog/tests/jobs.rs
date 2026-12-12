@@ -743,14 +743,11 @@ async fn a_release_planned_before_the_person_got_the_copy_is_dropped() {
 
     // The Mover planned the release from a snapshot taken before `fri get`
     // recorded `CopyGot`, and records it after: nothing changes.
-    a.record(vec![Fact::CopyGot {
-        version,
-        store: vault,
-    }])
-    .await
-    .unwrap();
+    assert!(a.catalog.got(version, vault).await.unwrap());
     a.catalog.release(vault, &[version]).await.unwrap();
     assert_eq!(held(&a), vec![vault]);
+    // Got already: nothing more to get.
+    assert!(!a.catalog.got(version, vault).await.unwrap());
 
     // A Copy still kept is released.
     a.record(vec![Fact::CopyLost {
@@ -762,6 +759,29 @@ async fn a_release_planned_before_the_person_got_the_copy_is_dropped() {
     kept_by_job(&a, version, vault).await;
     a.catalog.release(vault, &[version]).await.unwrap();
     assert_eq!(held(&a), vec![]);
+}
+
+#[tokio::test]
+async fn the_person_gets_no_copy_released_first() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, _, _) = copy_job(&a).await;
+    let vault = kept_in_vault(&a, version).await;
+
+    // The Mover's release commits between `fri get` reading the Copy kept
+    // and recording `CopyGot`: nothing is got, and `fri get` says nothing
+    // of keeping it.
+    a.catalog.release(vault, &[version]).await.unwrap();
+    assert!(!a.catalog.got(version, vault).await.unwrap());
+    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![]);
+    let ops = a.catalog.ops_after(&Default::default()).unwrap().0.len();
+    assert!(!a.catalog.got(version, vault).await.unwrap());
+    assert_eq!(
+        a.catalog.ops_after(&Default::default()).unwrap().0.len(),
+        ops
+    );
 }
 
 #[tokio::test]

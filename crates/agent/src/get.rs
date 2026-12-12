@@ -26,9 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, KeptInVaults,
-    Origin, Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId,
-    Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, Origin, Placement,
+    Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_protocol::{FileEntry, Got, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -161,17 +160,12 @@ pub async fn get(
     };
     // Kept here as a last resort, as when this Vault already held it, or
     // its Job's worker recorded it while this downloaded: the person's now.
-    // Recorded before it is written out, so no release of it starts
-    // meanwhile; should the writing fail, it only stays.
-    let was_kept = (here.catalog.read(KeptInVaults).map_err(|e| failed(&e))?)
-        .contains(&(newest.version, here.vault_store));
-    if was_kept {
-        let got = Fact::CopyGot {
-            version: newest.version,
-            store: here.vault_store,
-        };
-        (here.catalog.record(Origin::User, vec![got]).await).map_err(|e| failed(&e))?;
-    }
+    // Checked in the same write, so a release recorded first leaves it
+    // released, and not `was_kept`. Recorded before it is written out, so
+    // no release of it starts meanwhile; should the writing fail, it only
+    // stays.
+    let was_kept =
+        (here.catalog.got(newest.version, here.vault_store).await).map_err(|e| failed(&e))?;
     let size = newest.size;
     // Made only now, so it lives only while the Vault fills it.
     let aside = aside(&to)?;

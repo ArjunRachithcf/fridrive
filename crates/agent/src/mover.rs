@@ -1037,7 +1037,9 @@ impl Mover {
             match recorded {
                 Ok(()) => self.catalog_waited = None,
                 Err(e) => {
-                    failed.push(format!("cannot record the Copy Jobs: {e}"));
+                    failed.push(format!(
+                        "cannot record the Copy Jobs or the Copies released: {e}"
+                    ));
                     again = Some(self.catalog_backoff());
                 }
             }
