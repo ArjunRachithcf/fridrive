@@ -61,7 +61,8 @@
 //! wait, and its Copies keep counting meanwhile; what it missed is put in once it is back, without anyone
 //! asking, unless the Rule was met elsewhere first. When the Device wakes
 //! from sleep (see `wake`), every Store is tried again, and every disk
-//! checked, at once.
+//! checked, at once. One not reached for long is warned of, then retired
+//! (see `retire`): its Copies count no more, and are made again elsewhere.
 //!
 //! A disk unplugged, full, or refusing writes (mounted read-only after a
 //! cable fault) while nothing is written to it is found without waiting
@@ -209,6 +210,7 @@ use crate::backoff::Retries;
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
 use crate::health::Health;
 use crate::reached::{Reached, marker};
+use crate::retire::{Due, Retiring, only_copies};
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
@@ -322,6 +324,8 @@ pub fn start(
             shared: shared.clone(),
             pack_wait,
             reach_every,
+            retiring: Retiring::from_env(),
+            only_copy: HashSet::new(),
             reached_at: None,
             waiting: None,
             failed: Vec::new(),
@@ -800,6 +804,11 @@ struct Mover {
     shared: Arc<Shared>,
     pack_wait: Duration,
     reach_every: Duration,
+    /// When a Store not reached for long is retired (see `retire`).
+    retiring: Retiring,
+    /// Stores due to be retired that are kept, as they hold the only Copy
+    /// of a Version, so that is said once.
+    only_copy: HashSet<StoreId>,
     /// When the disks were last asked whether they are usable; `None`
     /// until the first time.
     reached_at: Option<Instant>,
@@ -1021,8 +1030,8 @@ impl Mover {
             .unusable
             .retain(|id| stores.iter().any(|s| s.store == *id));
         let mut changed = false;
-        for record in stores {
-            let Some(store) = Reached::of(&self.shared.library, &record, self.shared.device) else {
+        for record in &stores {
+            let Some(store) = Reached::of(&self.shared.library, record, self.shared.device) else {
                 continue;
             };
             let Some(usable) = store.usable() else {
@@ -1047,10 +1056,83 @@ impl Mover {
                     changed |= self.shared.retries.left(record.store).is_none();
                     drop(state);
                     self.shared.fails(record.store, &e.to_string());
+                    // Full or taking no writes, it is there all the same.
+                    if store.reach().is_ok() {
+                        self.shared.health.store_seen(record.store);
+                    }
                 }
             }
         }
-        changed
+        changed | self.retire_unseen(&stores)
+    }
+
+    /// Warns of, then retires, each Store this Device reaches that it has
+    /// not for long, as `retire` says, unless it holds the only Copy of a
+    /// Version. Returns whether one was retired.
+    fn retire_unseen(&mut self, stores: &[StoreRecord]) -> bool {
+        let shared = self.shared.clone();
+        let health = &shared.health;
+        let mut retired = false;
+        for record in stores {
+            if Reached::of(&shared.library, record, shared.device).is_none() {
+                continue;
+            }
+            let id = record.store;
+            let unseen = health.unseen_since(id);
+            if self.retiring.due(unseen, None, now_ms()).is_none() {
+                self.only_copy.remove(&id);
+                continue;
+            }
+            let Some((warned, news)) = health.warn(id) else {
+                continue;
+            };
+            match self.retiring.due(unseen, Some(warned), now_ms()) {
+                None => continue,
+                Some(Due::Warn { retire_ms }) => {
+                    if news {
+                        eprintln!(
+                            "fridrive-agent: alert: Store {id} has not been reached since {}; \
+                             it is retired on {} unless it is reached before",
+                            fridrive_protocol::shown_time(unseen.unwrap_or(warned)),
+                            fridrive_protocol::shown_time(retire_ms)
+                        );
+                    }
+                    continue;
+                }
+                Some(Due::Retire) => {}
+            }
+            let only = match shared.catalog.read(Placements) {
+                Ok(placements) => only_copies(&placements, id),
+                Err(e) => {
+                    eprintln!("fridrive-agent: cannot read the Copies: {e}");
+                    continue;
+                }
+            };
+            if only > 0 {
+                if self.only_copy.insert(id) {
+                    eprintln!(
+                        "fridrive-agent: alert: Store {id} is not retired on its own, as it \
+                         holds the only Copy of {only} Versions"
+                    );
+                }
+                continue;
+            }
+            let recorded = tokio::runtime::Handle::current().block_on(
+                (shared.catalog).record(Origin::Automatic, vec![Fact::StoreRetired { store: id }]),
+            );
+            match recorded {
+                Ok(_) => {
+                    eprintln!(
+                        "fridrive-agent: retired Store {id}, not reached since {}; its Copies \
+                         are made again elsewhere",
+                        fridrive_protocol::shown_time(unseen.unwrap_or(warned))
+                    );
+                    retired = true;
+                }
+                Err(e) => eprintln!("fridrive-agent: cannot retire Store {id}: {e}"),
+            }
+        }
+        retired
     }
 }
 

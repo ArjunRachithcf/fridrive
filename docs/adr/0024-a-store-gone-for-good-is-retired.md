@@ -1,0 +1,55 @@
+# A Store gone for good is retired, by the user or after 90 days unseen
+
+Status: Accepted, 2026-12-12 (#140). Arjun decided on 2026-12-12 that a Store can be retired both by `fri store remove <store>`, its Copies recorded lost, and on its own once unseen for a number of days; the number, the warning before it and the guards below were chosen with that decision and are open to amendment. It amends ADR 0022 P5.
+
+## Context
+
+ADR 0022 P5 counts every current Device's Stores toward what the Rule can have, unplugged and asleep ones included, because a Store that is only away will come back. Nothing ever took a Store out of the Library, so a disk lost or broken kept counting for good (#140): the Rule looked meetable, its Copies looked held, and the Vault of last resort never kept the Copy instead, as a Store "could" take it. The only way out was removing the whole Device. And a Store whose Device was removed could never be added again by another Device (#127).
+
+This has to hold for every Library: a disk unplugged for a holiday or kept at a relative's and plugged in now and then, a Proton outage of a day or a week, a sign-in that lapsed, a Device that is off for months, and a disk that really is gone.
+
+## Decision
+
+### Retiring is one Catalog change
+
+**`StoreRetired { store }`, op kind 21.** Applied, the Store is retired (`stores.retired_ms`) and every Copy recorded in it is lost, in the one op, so it is never half-applied. A retired Store is left out of `Stores`, so the Planner, the Mover, `fri status` and P5's count no longer see it; its Jobs are no longer wanted. A `CopyAdded` for it, arriving after in any order, changes nothing, so every Device ends with the same Copies. Any Device may record it. A Vault is never retired (its Device is removed instead, ADR 0010), nor a Store retired already, and a retired Store is not moved or reached again.
+
+A FriDrive from before it cannot read op kind 21, so it holds back that op and every later op of the Device that made it until it is updated, as ADR 0022 asks of every new kind of change. Meanwhile it keeps counting the Store, as it did before; nothing is lost. `fri store remove` says so.
+
+Retiring deletes nothing: the packs stay in the place. The place can be a Store again only as a new Store; adding it while it holds the retired Store's marker is refused, saying to delete the marker file (`fridrive-store`) or choose another folder.
+
+### By the user: `fri store remove [--lost] <store>`
+
+The Store is named as `fri status` shows it (a folder on a disk, a Proton folder) or by its id; a name that fits several Stores (the same folder on two Devices) is refused, listing their ids. It is refused when a Version has its only Copy there, since retiring it then loses that Version for the Library; `--lost` retires it anyway, for a Store that really is gone. It answers how many Copies were lost, and what the Rule still needs if the Stores left cannot meet it (P5).
+
+### On its own: unseen for 90 days, after 30 days of Alert
+
+The Device that reaches a Store retires it when it has not reached it for **90 days** and `fri status` has warned of it, as an Alert, for at least **30 days** while that Agent ran. The Alert names the date it will be retired, says that its Copies then no longer count and are made again elsewhere, and how to retire it now. Reaching the Store at any point clears the Alert and the count.
+
+Why these numbers:
+
+- A holiday, a business trip or a disk at the office over the holidays is two to six weeks; a Proton outage is hours or days. None comes near 90 days, nor does a disk rotated offsite monthly. A quarterly rotation is warned of in its third month and kept by plugging it in.
+- Retiring too early costs space and uploads, not data: nothing is deleted, the Copies are made again elsewhere, and the user is told a month ahead. Retiring too late leaves the Rule looking met by a disk that is gone; P5 and the Vault of last resort can then not do their job. 90 days keeps that window to one season.
+- The 30 days of notice are counted while the Agent runs, so a Device off for months with its disk away does not retire it the moment it starts: it warns from then, and the disk has a month to come back.
+
+What counts as unseen: the Store failing and not found there. A disk that is full or takes no writes still has its marker read, so it is seen and never retired on its own; a Proton Store failing for any reason, a lapsed sign-in included, is unseen, as FriDrive cannot tell it from one gone. Only the Device that reaches a Store judges it: another Device cannot tell an unplugged disk from one gone, and a Store of a Device that is away waits for that Device (P4) or for the user.
+
+**A Store holding the only Copy of a Version is never retired on its own.** Its Alert says so and points to `fri store remove --lost`.
+
+### A Store whose Device was removed is taken over (#127)
+
+Adding a place whose marker names a Store of a removed Device takes that Store over, with `StoreReached` or `ProtonReached` (ADR 0023), keeping its Copies, instead of refusing it naming a Device that is gone. A Store of a current Device is still refused (ADR 0022 P3).
+
+## Effects
+
+- ADR 0022 P5 now reads: every current Device's Stores count, unplugged and asleep ones included, until retired.
+- An auto-retired disk that comes back needs its marker deleted to be added again, and its packs are put again as the new Store's. Taking a retired place back as the same Store would need another op; left out until it is asked for.
+- The Alert is in `fri status` and the Agent's log only; notifications come with the app.
+
+## Considered Options
+
+- **A new op kind** (chosen). **A `CopyLost` for each Copy, plus a mark older Devices ignore**: older Devices would apply the losses and still count the Store, half the change, which ADR 0022 rules out.
+- **Retire after 30 days unseen**: too close to a long holiday or a monthly rotation. **After a year**: the Rule looks met by a lost disk for a year. **Never on its own**: a user who never learns `fri store remove` keeps a lost disk counting forever, the case #140 is about.
+- **Retire on any failure, a full disk included**: its Copies are still there and readable; recording them lost would be false.
+- **Retire a Store holding the only Copy of a Version on its own**: the Library would record that Version with no Copy, from silence alone.
+- **Let any Device retire any Store on its own**: only the Device that reaches a Store can tell whether it is there.

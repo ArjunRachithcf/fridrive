@@ -150,6 +150,7 @@ pub mod method {
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
     pub const REMOVE_DEVICE: &str = "remove_device";
+    pub const REMOVE_STORE: &str = "remove_store";
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
 }
@@ -246,6 +247,35 @@ pub struct RemoveDevice {
 pub struct DeviceRemoved {
     /// The Device removed, by its whole key.
     pub device: String,
+}
+
+/// Parameters of the `remove_store` call: retire a Store that is gone for
+/// good, such as a disk lost or broken (ADR 0024). `store` names it as
+/// `status` shows it, a folder on a disk or a folder in Proton Drive, or by
+/// its id or the start of it. Its Copies no longer count: each is recorded
+/// lost, and the Copies the Rule still needs are made in other Stores, or
+/// kept in a Vault as a last resort. Nothing in it is deleted, and the
+/// place can be a Store again only as a new one. A Device's Vault is not a
+/// Store to retire: its Device is removed instead. When a Version has its
+/// only Copy there, it is refused unless `lost` says those Versions are
+/// lost with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveStore {
+    pub store: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lost: bool,
+}
+
+/// Result of the `remove_store` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRemoved {
+    /// The Store retired, as `status` shows it.
+    pub store: StoreEntry,
+    /// How many Copies were recorded in it, each now lost.
+    pub copies_lost: u64,
+    /// How many Versions had their only Copy there, now none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub versions_lost: u64,
 }
 
 /// Result of the `review` call: the Review queue, the questions FriDrive
@@ -1089,6 +1119,22 @@ impl Client {
         };
         self.call(
             method::REMOVE_DEVICE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn remove_store(
+        &mut self,
+        store: &str,
+        lost: bool,
+    ) -> Result<StoreRemoved, ClientError> {
+        let params = RemoveStore {
+            store: store.to_owned(),
+            lost,
+        };
+        self.call(
+            method::REMOVE_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

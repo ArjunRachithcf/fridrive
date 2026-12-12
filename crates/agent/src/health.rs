@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
 const SYNCS_KEPT_EVERY: Duration = Duration::from_secs(60);
+/// How often, at most, a failing Store found there all the same is kept
+/// as seen (`Health::store_seen`).
+const SEEN_KEPT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How long a Store fails before it is an Alert.
 /// `FRIDRIVE_ALERT_MS` overrides it.
 const ALERT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -77,6 +80,15 @@ struct Outage {
     /// `mover`). Kept, so a restart does not clear it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     put: bool,
+    /// When the Store was last found there all the same, its marker read,
+    /// as a disk that is full or takes no writes: it is not gone, only
+    /// failing (see `unseen_since`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_ms: Option<u64>,
+    /// Since when `fri status` warns that it is to be retired (see
+    /// `retire`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warned_ms: Option<u64>,
 }
 
 impl From<Outage> for Failing {
@@ -244,6 +256,49 @@ impl Health {
         })
     }
 
+    /// `store`, which is failing, was found there all the same, as a disk
+    /// that is full: it is not gone. Kept at most every `SEEN_KEPT_EVERY`,
+    /// so a disk asked every few seconds does not write the file each time.
+    pub fn store_seen(&self, store: StoreId) {
+        let now = now_ms();
+        let every = SEEN_KEPT_EVERY.as_millis() as u64;
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string())
+                && o.seen_ms
+                    .is_none_or(|seen| now.saturating_sub(seen) >= every)
+            {
+                o.seen_ms = Some(now);
+                o.warned_ms = None;
+            }
+        })
+    }
+
+    /// Since when this Device has not reached `store`, while it fails: since
+    /// it began failing, or since it was last found there all the same
+    /// (`store_seen`). `None` while it does not fail.
+    pub fn unseen_since(&self, store: StoreId) -> Option<u64> {
+        let kept = self.lock();
+        let o = kept.stores.get(&store.to_string())?;
+        Some(o.since_ms.max(o.seen_ms.unwrap_or(0)))
+    }
+
+    /// Since when `fri status` warns that `store` is to be retired, if it
+    /// does.
+    pub fn warned_since(&self, store: StoreId) -> Option<u64> {
+        self.lock().stores.get(&store.to_string())?.warned_ms
+    }
+
+    /// `fri status` warns, from now on unless it already did, that
+    /// `store`, which is failing, is to be retired. Returns since when it
+    /// warns, and whether that is news.
+    pub fn warn(&self, store: StoreId) -> Option<(u64, bool)> {
+        self.change(|kept| {
+            let o = kept.stores.get_mut(&store.to_string())?;
+            let news = o.warned_ms.is_none();
+            Some((*o.warned_ms.get_or_insert_with(now_ms), news))
+        })
+    }
+
     /// `store`, which is failing, is tried next at `retry_ms`, or at a time
     /// not known (`None`), as a disk is when it is usable again.
     pub fn store_retries(&self, store: StoreId, retry_ms: Option<u64>) {
@@ -331,6 +386,8 @@ fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
                 why: why.to_owned(),
                 retry_ms: None,
                 put: false,
+                seen_ms: None,
+                warned_ms: None,
             });
             true
         }
