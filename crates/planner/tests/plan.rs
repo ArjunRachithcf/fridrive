@@ -1204,73 +1204,113 @@ fn without_a_rule_nothing_is_released() {
     assert_eq!(released(&snapshot), vec![]);
 }
 
-/// Every Device plans and releases from the same Catalog, as when none
-/// has heard of the others' work yet, and all of it is recorded, until
-/// nothing changes. Panics if it never settles, or if a round leaves the
-/// Version short of any part of `rule` more than before it.
-fn settle(
-    rule: Rule,
-    stores: &[StoreRecord],
-    placement: &mut Placement,
-    kept: &mut HashSet<(VersionId, StoreId)>,
-) {
-    let vault_of = |device| {
-        (stores.iter())
+/// A Library of Devices A, B and C with one Version, as the simulation
+/// below records it.
+#[derive(Clone)]
+struct World {
+    stores: Vec<StoreRecord>,
+    placement: Placement,
+    /// The Copies kept in Vaults as a last resort.
+    kept: HashSet<(VersionId, StoreId)>,
+    removed: Vec<DeviceId>,
+}
+
+impl World {
+    fn vault_of(&self, device: DeviceId) -> StoreId {
+        (self.stores.iter())
             .find(|s| matches!(s.kind, StoreKind::Vault { .. }) && s.kind.device() == device)
             .unwrap()
             .store
-    };
-    for _ in 0..10 {
-        let seen = |device| Snapshot {
+    }
+
+    fn seen_by(&self, device: DeviceId, rule: Rule) -> Snapshot {
+        Snapshot {
             device,
             rule: Some(rule),
-            stores: stores.to_vec(),
-            placements: vec![placement.clone()],
+            stores: self.stores.clone(),
+            placements: vec![self.placement.clone()],
             unreachable: Vec::new(),
             refused: Vec::new(),
-            removed: Vec::new(),
+            removed: self.removed.clone(),
             passed_over: Vec::new(),
             stuck: Vec::new(),
-            kept: kept.clone(),
-        };
-        let moves: Vec<Move> = [A, B, C].into_iter().flat_map(|d| plan(&seen(d))).collect();
-        // The Mover keeps each Job by the same test.
-        let counted = counted(&seen(A), placement);
-        for m in &moves {
-            assert!(rule.helps(&counted, stores, m.to), "{rule:?} {m:?}");
+            kept: self.kept.clone(),
         }
-        let freed: Vec<StoreId> = ([A, B, C].into_iter())
-            .filter(|&d| !released(&seen(d)).is_empty())
-            .map(vault_of)
+    }
+
+    /// How far the Version is from `rule` by the Copies a current Device
+    /// can still reach.
+    fn short(&self, rule: Rule) -> fridrive_catalog::Short {
+        let mut reached = self.placement.clone();
+        reached.stores.retain(|s| {
+            (self.stores.iter()).any(|r| r.store == *s && !self.removed.contains(&r.kind.device()))
+        });
+        rule.short(&reached, &self.stores)
+    }
+}
+
+/// Every current Device plans and releases, and all of it is recorded,
+/// until nothing changes. With `stale`, B plans and releases from what the
+/// Library was a round before, as when it has not heard of the others'
+/// work yet. Panics if it never settles, or if the Copies released in a
+/// round, on their own, leave the Version short of any part of `rule` by
+/// the Copies that can still be reached more than before them.
+fn settle(rule: Rule, world: &mut World, stale: bool) {
+    let devices: Vec<DeviceId> = ([A, B, C].into_iter())
+        .filter(|d| !world.removed.contains(d))
+        .collect();
+    let mut before = world.clone();
+    for _ in 0..12 {
+        let level = !stale || (before.placement == world.placement && before.kept == world.kept);
+        let view = |d| match stale && d == B {
+            true => before.seen_by(d, rule),
+            false => world.seen_by(d, rule),
+        };
+        let moves: Vec<Move> = (devices.iter()).flat_map(|&d| plan(&view(d))).collect();
+        // The Mover keeps each Job by the same test.
+        let counted = counted(&world.seen_by(A, rule), &world.placement);
+        for m in moves.iter().filter(|_| !stale) {
+            assert!(rule.helps(&counted, &world.stores, m.to), "{rule:?} {m:?}");
+        }
+        let freed: Vec<StoreId> = (devices.iter())
+            .filter(|&&d| !released(&view(d)).is_empty())
+            .map(|&d| world.vault_of(d))
+            .filter(|v| world.placement.stores.contains(v))
             .collect();
-        if moves.is_empty() && freed.is_empty() {
+        if moves.is_empty() && freed.is_empty() && level {
             return;
         }
-        let before = rule.short(placement, stores);
+        let why = format!("{rule:?} {:?} {moves:?} freed {freed:?}", world.stores);
+        before = world.clone();
+        let was = world.short(rule);
+        world.placement.stores.retain(|s| !freed.contains(s));
+        let now = world.short(rule);
+        assert!(now.copies <= was.copies, "{why}");
+        assert!(now.media <= was.media, "{why}");
+        assert!(now.offsite <= was.offsite, "{why}");
+        let vaults: Vec<StoreId> = devices.iter().map(|&d| world.vault_of(d)).collect();
         for m in &moves {
-            if !placement.stores.contains(&m.to) {
-                placement.stores.push(m.to);
-            }
-            if [A, B, C].into_iter().any(|d| vault_of(d) == m.to) {
-                kept.insert((m.version, m.to));
+            if !world.placement.stores.contains(&m.to) {
+                world.placement.stores.push(m.to);
+                if vaults.contains(&m.to) {
+                    world.kept.insert((m.version, m.to));
+                }
             }
         }
-        placement.stores.retain(|s| !freed.contains(s));
-        let after = rule.short(placement, stores);
-        let why = format!("{rule:?} {stores:?} {moves:?} freed {freed:?}");
-        assert!(after.copies <= before.copies, "{why}");
-        assert!(after.media <= before.media, "{why}");
-        assert!(after.offsite <= before.offsite, "{why}");
     }
-    panic!("{rule:?} with {stores:?} never settled: {placement:?}");
+    panic!(
+        "{rule:?} with {:?} never settled: {:?}",
+        world.stores, world.placement
+    );
 }
 
 #[test]
 fn keeping_and_releasing_settle_and_never_leave_a_version_shorter() {
     // Three Devices with only their Vaults: A holds a Version, and the
     // others keep Copies of it as the Rule needs. Then Stores are added,
-    // then the Rule is lowered to one Copy, which A's Vault meets alone.
-    let vaults = [vault(A), vault(B), vault(C)];
+    // some before C's Vault; then B is removed; then the Rule is lowered
+    // to one Copy, which A's Vault meets alone.
+    let (a_vault, b_vault, c_vault) = (vault(A), vault(B), vault(C));
     let pool = [disk(A, "/a"), proton(A), disk(B, "/b"), proton(C)];
     let one = Rule {
         min_copies: 1,
@@ -1285,33 +1325,80 @@ fn keeping_and_releasing_settle_and_never_leave_a_version_shorter() {
                     media: m,
                     offsite: k,
                 };
-                for others in subsets(&pool) {
-                    let mut placement = held_by(&[&vaults[0]]);
-                    let mut kept = HashSet::new();
-                    settle(rule, &vaults, &mut placement, &mut kept);
-                    assert_eq!(placement.stores.len(), n as usize, "{rule:?}");
+                for (others, stale, c_last) in subsets(&pool)
+                    .into_iter()
+                    .flat_map(|o| [false, true].map(|s| (o.clone(), s)))
+                    .flat_map(|(o, s)| [false, true].map(|c| (o.clone(), s, c)))
+                {
+                    let why = format!("{rule:?} {others:?} stale {stale} C last {c_last}");
+                    let mut world = World {
+                        stores: vec![a_vault.clone(), b_vault.clone(), c_vault.clone()],
+                        placement: held_by(&[&a_vault]),
+                        kept: HashSet::new(),
+                        removed: Vec::new(),
+                    };
+                    settle(rule, &mut world, stale);
+                    assert_eq!(world.placement.stores.len(), n as usize, "{why}");
 
-                    let stores: Vec<StoreRecord> =
-                        vaults.iter().chain(others.iter()).cloned().collect();
-                    settle(rule, &stores, &mut placement, &mut kept);
-                    assert_eq!(rule.short(&placement, &stores).copies, 0);
+                    // Added Stores; C's Vault after them, as when C joined
+                    // later.
+                    world.stores = vec![a_vault.clone(), b_vault.clone()];
+                    if c_last {
+                        world.stores.extend(others.iter().cloned());
+                        world.stores.push(c_vault.clone());
+                    } else {
+                        world.stores.push(c_vault.clone());
+                        world.stores.extend(others.iter().cloned());
+                    }
+                    settle(rule, &mut world, stale);
+                    assert_eq!(world.short(rule).copies, 0, "{why}");
                     // A kept Copy stays only for Copies no Store can give.
-                    let kept_now = (placement.stores.iter())
-                        .filter(|&&s| kept.contains(&(placement.version, s)))
-                        .count();
-                    let why = format!("{rule:?} {others:?}: {placement:?}");
-                    if kept_now > 0 {
-                        assert_eq!(placement.stores.len(), n as usize, "{why}");
+                    let kept_now = |w: &World| {
+                        (w.placement.stores.iter())
+                            .filter(|&&s| w.kept.contains(&(w.placement.version, s)))
+                            .count()
+                    };
+                    if kept_now(&world) > 0 {
+                        assert_eq!(world.placement.stores.len(), n as usize, "{why}");
                     }
 
-                    settle(one, &stores, &mut placement, &mut kept);
-                    assert_eq!(placement.stores[0], vaults[0].store, "{why}");
-                    let kept_now = (placement.stores.iter())
-                        .filter(|&&s| kept.contains(&(placement.version, s)))
-                        .count();
-                    assert_eq!(kept_now, 0, "{why}");
+                    // B removed: its Vault's Copies are lost, and its
+                    // Stores no Device reaches.
+                    let mut gone = world.clone();
+                    let b = gone.vault_of(B);
+                    gone.placement.stores.retain(|&s| s != b);
+                    gone.removed = vec![B];
+                    settle(rule, &mut gone, stale);
+                    // A Rule lowered since: no Copy is released for one
+                    // only B's Stores hold.
+                    let lower = Rule {
+                        min_copies: (n - 1).max(1),
+                        media: m.min((n - 1).max(1)),
+                        offsite: k.min(n - 1),
+                    };
+                    settle(lower, &mut gone, stale);
+
+                    settle(one, &mut world, stale);
+                    assert_eq!(world.placement.stores[0], a_vault.store, "{why}");
+                    assert_eq!(kept_now(&world), 0, "{why}");
                 }
             }
         }
     }
+}
+
+#[test]
+fn a_copy_only_a_removed_device_reaches_frees_no_kept_copy() {
+    // B was removed with its disk; the Rule, lowered to two Copies, is met
+    // only with the disk's Copy, which no Device can reach.
+    let (a_vault, b_vault, c_vault, b_disk) = (vault(A), vault(B), vault(C), disk(B, "/b"));
+    let stores = [&a_vault, &b_vault, &c_vault, &b_disk];
+    let held = held_by(&[&a_vault, &b_disk, &c_vault]);
+    let mut snapshot = kept(
+        seen_from(C, ruled(2, 1, 0, &stores, &held)),
+        &[(&held, &c_vault)],
+    );
+    assert_eq!(released(&snapshot), vec![held.version]);
+    snapshot.removed = vec![B];
+    assert_eq!(released(&snapshot), vec![]);
 }

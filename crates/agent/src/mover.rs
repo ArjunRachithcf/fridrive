@@ -191,11 +191,12 @@
 //!
 //! Such a Copy is released once the Rule is met without it (`released`),
 //! as a Remove download (ADR 0017): the planning side records it gone from
-//! this Vault, and the File is a Placeholder here again. Only a Copy a Job
-//! kept is released, never one of a File at home here, in a folder this
-//! Device watches. The Vault keeps the Version's chunks until it can
-//! forget a Version, ADR 0017's own work, so a worker still putting its
-//! packs, or a Device still downloading it, is not cut short.
+//! this Vault, and the File is a Placeholder here again. Only a Copy its
+//! Job recorded is released, never one `fri get` brought, nor one of a
+//! File at home here, which a folder this Device watches held. The Vault
+//! keeps the Version's chunks until it can forget a Version, ADR 0017's
+//! own work (#155), so a worker still putting its packs, or a Device still
+//! downloading it, is not cut short.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;

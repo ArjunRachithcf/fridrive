@@ -66,9 +66,9 @@ pub struct Snapshot {
     /// not hold up the next one keeping a last-resort Copy (ADR 0022, P4).
     pub stuck: Vec<(VersionId, StoreId)>,
     /// Copies kept in Vaults as a last resort, by Version and Vault: those
-    /// a Copy Job into that Vault was wanted for (`KeptInVaults`), held
-    /// now or not. A Copy in this Device's Vault of a File at home here (in
-    /// a folder it watches) is left out: it is no last resort (ADR 0017).
+    /// recorded while a Copy Job into that Vault was open (`KeptInVaults`).
+    /// A Copy in this Device's Vault of a File at home here (one a folder
+    /// it watches ever held) is left out: it is no last resort (ADR 0017).
     pub kept: HashSet<(VersionId, StoreId)>,
 }
 
@@ -157,8 +157,10 @@ pub fn counted(snapshot: &Snapshot, placement: &Placement) -> Placement {
 /// may let theirs go at the same time, before either hears of the other,
 /// so the Copies kept in Vaults added after this one count as gone too:
 /// the Vault added last lets go first, and whatever all of them release
-/// together, the Rule stays met. A Copy no Job kept, as one `fri get`
-/// downloaded, is never released.
+/// together, the Rule stays met. Only Copies a current Device reaches
+/// count: one in a Store of a removed Device may be out of every Device's
+/// reach. A Copy no Job kept, as one `fri get` downloaded, is never
+/// released.
 pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
@@ -174,12 +176,18 @@ pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
         .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .map(|s| s.store)
         .collect();
+    let unreached: Vec<StoreId> = (snapshot.stores.iter())
+        .filter(|s| snapshot.removed.contains(&s.kind.device()))
+        .map(|s| s.store)
+        .collect();
     (snapshot.placements.iter())
         .filter(|p| p.stores.contains(&vault) && snapshot.kept.contains(&(p.version, vault)))
         .filter(|p| {
             let mut without = (*p).clone();
-            (without.stores)
-                .retain(|&s| !(later.contains(&s) && snapshot.kept.contains(&(p.version, s))));
+            (without.stores).retain(|&s| {
+                !unreached.contains(&s)
+                    && !(later.contains(&s) && snapshot.kept.contains(&(p.version, s)))
+            });
             !rule.helps(&without, &snapshot.stores, vault)
         })
         .map(|p| p.version)

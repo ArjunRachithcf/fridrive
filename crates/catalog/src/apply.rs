@@ -635,11 +635,15 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 return Ok(false);
             }
             let held = matches!(fact, Fact::CopyAdded { .. });
+            // Kept when recorded while a Copy Job into the Store is open,
+            // as the Job keeping it in a Vault records it (`KeptInVaults`).
             db.execute(
-                "INSERT INTO copies (version, store, recorded_ms, held)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO copies (version, store, recorded_ms, held, kept)
+                 VALUES (?1, ?2, ?3, ?4, ?4 AND EXISTS (SELECT 1 FROM jobs
+                     WHERE version = ?1 AND store = ?2 AND ended = 0))
                  ON CONFLICT (version, store) DO UPDATE
-                 SET held = excluded.held, recorded_ms = excluded.recorded_ms
+                 SET held = excluded.held, recorded_ms = excluded.recorded_ms,
+                     kept = excluded.kept
                  WHERE held != excluded.held",
                 params![version.0.as_slice(), store.0.as_slice(), at, held],
             )?
