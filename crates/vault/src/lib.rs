@@ -1024,8 +1024,9 @@ impl Vault {
     /// Gives back the space of the chunks of `let_go`, the Versions this
     /// Device itself let go of here, that no Version of `keep` or `busy`
     /// needs (ADR 0025): `keep`, every other Version that may share their
-    /// chunks; `busy`, those a worker may be putting into a Store now,
-    /// whose packs are therefore never rewritten. Only a chunk of `let_go`
+    /// chunks, which is any written with the same File key, of any File;
+    /// `busy`, those a worker may be putting into a Store now, whose packs
+    /// are therefore never rewritten. Only a chunk of `let_go`
     /// is ever dropped; the chunks of a write not settled yet, and of a
     /// Version being read with `chunks`, are kept too.
     ///

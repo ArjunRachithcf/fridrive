@@ -1389,12 +1389,146 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
     }
 }
 
+/// Every Version recorded in the Catalog in `home` that its Vault reads
+/// whole, by id; the Agent there is stopped.
+fn readable(home: &Path) -> Vec<fridrive_catalog::VersionId> {
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let vault = fridrive_vault::Vault::open(&home.join("vault"), &key).unwrap();
+    let catalog = catalog(home);
+    let mut whole = Vec::new();
+    for p in catalog.read(Placements).unwrap() {
+        let recorded = catalog.read(VersionById(p.version)).unwrap().unwrap();
+        let version: fridrive_vault::Version = serde_json::from_slice(&recorded.content).unwrap();
+        if vault.read(&version, std::io::sink()).is_ok() {
+            whole.push(p.version);
+        }
+    }
+    whole
+}
+
+fn rusqlite_seen(home: &Path) -> Vec<Vec<u8>> {
+    let db = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    let mut stmt = db.prepare("SELECT file FROM seen").unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn releasing_a_copy_keeps_the_chunks_a_file_added_beside_it_shares() {
+    let dirs = dirs();
+    let (_a_home, a, b) = two_devices(&dirs, &[]).await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    let path = dirs.watched.join("tax.pdf");
+    // Over a pack, so its packs close of themselves.
+    let first = noise(17 * 1024 * 1024, 40);
+    let mut a_client = a.client().await;
+    a_client.set_rule(rule).await.unwrap();
+    std::fs::write(&path, &first).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+
+    // While A is away, the file changes, and B finds it at the same path:
+    // a File of its own beside A's, under A's File's key (ADR 0011), so the
+    // two share chunks.
+    drop(a);
+    let mut second = first.clone();
+    let end = second.len();
+    second[end - 1000..].copy_from_slice(&[0xAA; 1000]);
+    std::fs::write(&path, &second).unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while catalog(&dirs.home).read(Placements).unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "B never recorded its File");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let beside = catalog(&dirs.home).read(Placements).unwrap()[1].version;
+
+    // One Copy is enough now: A's Vault holds A's File, so B releases the
+    // Copy its Vault kept, with no Job of B's open and nothing reading.
+    b.client()
+        .await
+        .set_rule(Rule {
+            min_copies: 1,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    let b_vault = {
+        let key = std::fs::read(dirs.home.join("keys/device.key")).unwrap();
+        let b_device = DeviceKey::from_bytes(&key.try_into().unwrap()).device();
+        (catalog(&dirs.home).read(Stores).unwrap().into_iter())
+            .find(|s| matches!(s.kind, StoreKind::Vault { device, .. } if device == b_device))
+            .unwrap()
+            .store
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let placements = catalog(&dirs.home).read(Placements).unwrap();
+        let released = (placements.iter())
+            .filter(|p| p.version != beside)
+            .all(|p| !p.stores.contains(&b_vault));
+        if released && placements.len() >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let seen: Vec<Vec<u8>> = rusqlite_seen(&dirs.home);
+            panic!(
+                "B never released A's File: {placements:?} vault {b_vault:?} seen {seen:?} jobs {:?}",
+                catalog(&dirs.home).read(Jobs).unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drop(b);
+    assert!(
+        readable(&dirs.home).contains(&beside),
+        "B's own File no longer reads back"
+    );
+}
+
 #[tokio::test]
 async fn a_copy_another_device_records_lost_in_a_vault_is_never_forgotten_there() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;
-    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+    // One Copy is enough, A's; B downloads the File too, a Copy of its own
+    // that nothing releases.
+    let rule = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+    every_version_has(&dirs.home, 1, 1).await;
+    let got = dirs.home.with_file_name("got.pdf");
+    b.client()
+        .await
+        .get(&dirs.watched.join("tax.pdf"), &got)
+        .await
+        .unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let [a_vault, b_vault] = holders(&dirs.home)[0][..] else {
+        panic!("two Copies")
+    };
     let b_packs = dirs.home.join("vault/packs");
+    // B's Copy is damaged in place, so B cannot record it again
+    // (`held_again` asks it whole): its bytes must still stay, as nothing
+    // but B's own release may forget them.
+    for (name, mut bytes) in packs(&b_packs) {
+        *bytes.last_mut().unwrap() ^= 0xff;
+        std::fs::write(b_packs.join(name), bytes).unwrap();
+    }
     let before = packs(&b_packs);
     assert!(!before.is_empty());
     let version = catalog(&dirs.home).read(Placements).unwrap()[0].version;
