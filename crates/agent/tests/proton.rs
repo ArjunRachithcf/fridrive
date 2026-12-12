@@ -1390,6 +1390,71 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
 }
 
 #[tokio::test]
+async fn a_copy_another_device_records_lost_in_a_vault_is_never_forgotten_there() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+    let b_packs = dirs.home.join("vault/packs");
+    let before = packs(&b_packs);
+    assert!(!before.is_empty());
+    let version = catalog(&dirs.home).read(Placements).unwrap()[0].version;
+
+    // A records B's Copy lost, as a recovery taking over B's Stores records
+    // every Copy in another Device's Vault lost.
+    drop(a);
+    {
+        let key = std::fs::read(a_home.join("keys/device.key")).unwrap();
+        let a_catalog = Catalog::open(
+            Db::File(a_home.join("library.sqlite")),
+            library_id(&a_home),
+            DeviceKey::from_bytes(&key.try_into().unwrap()),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        (a_catalog.record(
+            Origin::User,
+            vec![Fact::CopyLost {
+                version,
+                store: b_vault,
+            }],
+        ))
+        .await
+        .unwrap();
+    }
+    // What A holds now, B is to take in.
+    let sent = a_home.with_file_name("a-sent");
+    std::fs::create_dir(&sent).unwrap();
+    std::fs::copy(a_home.join("library.sqlite"), sent.join("library.sqlite")).unwrap();
+    std::fs::create_dir(sent.join("keys")).unwrap();
+    std::fs::copy(
+        a_home.join("keys/library.key"),
+        sent.join("keys/library.key"),
+    )
+    .unwrap();
+    let sent = catalog(&sent).ops_after(&Default::default()).unwrap().0;
+    let _a = start(&a_home, &dirs.cli).await;
+
+    // B takes it in (and keeps the Copy again, as the Rule is short), and
+    // its Vault keeps every byte: only what B itself lets go of is ever
+    // forgotten.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let b_has = catalog(&dirs.home)
+            .ops_after(&Default::default())
+            .unwrap()
+            .0;
+        if sent.iter().all(|op| b_has.contains(op)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "B never took in the loss");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(packs(&b_packs), before);
+    assert!(holders(&dirs.home)[0].contains(&a_vault));
+}
+
+#[tokio::test]
 async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;

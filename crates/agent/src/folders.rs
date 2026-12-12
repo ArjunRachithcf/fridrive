@@ -1313,7 +1313,7 @@ impl Source {
         };
         // The Vault keeps its chunks until this look ends, its Version
         // recorded or not; those of a read that turns out to be stale, or
-        // that a crash leaves unrecorded, it forgets later (ADR 0025).
+        // that a crash leaves unrecorded, stay unreferenced.
         let stored = lock(&self.vault)
             .write(&key, content)
             .map_err(|e| e.to_string())?;

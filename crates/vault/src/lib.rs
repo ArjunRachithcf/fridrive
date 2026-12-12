@@ -15,11 +15,11 @@
 //! `drop_transit` deletes one's file once it is put; its place stays in the
 //! map and the index, as a Store still holds it.
 //!
-//! `forget` gives back the space of Versions this Device no longer holds
-//! (ADR 0017, ADR 0025): a pack no chunk in it is needed from is deleted,
-//! and a closed pack at least half unused has the chunks still needed
-//! copied, as they are, into new packs under the next numbers, then is
-//! deleted. A forgotten pack keeps its place in the map and the index, as
+//! `forget` gives back the space of Versions this Device let go of here
+//! (ADR 0017, ADR 0025), keeping every chunk another Version still needs:
+//! a pack all of whose chunks go is deleted, and a closed pack at least
+//! half of which goes has the other chunks copied, as they are, into new
+//! packs under the next numbers, then is deleted. A forgotten pack keeps its place in the map and the index, as
 //! a Store may hold it, so the map still only grows. The chunks of a
 //! Version written are kept until `settle` says the Catalog has it, and
 //! those being read with `chunks` until the read ends.
@@ -1021,30 +1021,40 @@ impl Vault {
         self.crash = Some(at);
     }
 
-    /// Gives back the space of the chunks in this Vault's own packs that
-    /// no Version of `keep` or `busy` needs (ADR 0025): `keep`, the
-    /// Versions this Device holds a Copy of here; `busy`, those a worker
-    /// may be putting into a Store now, whose packs are therefore never
-    /// rewritten. The chunks of a write not settled yet, and of a Version
-    /// being read with `chunks`, are kept too.
+    /// Gives back the space of the chunks of `let_go`, the Versions this
+    /// Device itself let go of here, that no Version of `keep` or `busy`
+    /// needs (ADR 0025): `keep`, every other Version that may share their
+    /// chunks; `busy`, those a worker may be putting into a Store now,
+    /// whose packs are therefore never rewritten. Only a chunk of `let_go`
+    /// is ever dropped; the chunks of a write not settled yet, and of a
+    /// Version being read with `chunks`, are kept too.
     ///
-    /// A pack none of whose chunks is kept is deleted, the pack being
-    /// filled too. A closed pack at least half of whose bytes are not kept
-    /// has the chunks that are copied, as they are, into new packs under
-    /// the Vault's next numbers, closed at once, and is deleted. A pack
-    /// less unused is left whole, its chunks still read. A deleted pack's
+    /// A pack all of whose chunks are dropped is deleted, the pack being
+    /// filled too. A closed pack at least half of whose bytes are dropped
+    /// has the others copied, as they are, into new packs under the
+    /// Vault's next numbers, closed at once, and is deleted. A pack less
+    /// unused is left whole, its chunks still read. A deleted pack's
     /// entries stay in the map, as a Store may hold it, and the new packs'
     /// are added at its end, so a map given out before is still where the
-    /// next one starts. Every Version of `keep` reads the same before,
+    /// next one starts. Every Version not let go reads the same before,
     /// during, after, and after a crash at any point.
     ///
-    /// Refused, changing nothing, when a Version of `keep` or `busy` has
-    /// been altered.
-    pub fn forget(&mut self, keep: &[Version], busy: &[Version]) -> Result<Forgot> {
+    /// Refused, changing nothing, when a Version given has been altered.
+    pub fn forget(
+        &mut self,
+        let_go: &[Version],
+        keep: &[Version],
+        busy: &[Version],
+    ) -> Result<Forgot> {
         let mut needed: HashSet<[u8; 32]> = HashSet::new();
         for version in keep.iter().chain(busy) {
             self.checked_keys(version)?;
             needed.extend(version.chunks.iter().copied());
+        }
+        let mut dropped: HashSet<[u8; 32]> = HashSet::new();
+        for version in let_go {
+            self.checked_keys(version)?;
+            dropped.extend(version.chunks.iter().copied());
         }
         let busy: HashSet<[u8; 32]> = (busy.iter())
             .flat_map(|v| v.chunks.iter().copied())
@@ -1073,7 +1083,10 @@ impl Vault {
                 let (id, _, _, size) = row;
                 total += size;
                 holds_busy |= busy.contains(&id);
-                if needed.contains(&id) || self.unsettled.contains_key(&id) {
+                if !dropped.contains(&id)
+                    || needed.contains(&id)
+                    || self.unsettled.contains_key(&id)
+                {
                     kept.push(row);
                 } else if reading.contains(&id) {
                     waiting = true;
@@ -1133,6 +1146,13 @@ impl Vault {
             tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
         }
         mark_closed(&tx, &made)?;
+        // A pack that becomes the tail only as the one after it went was
+        // closed before; said so, so it is never appended to.
+        if let (Some((n, _)), _) = find_tail(&tx)?
+            && self.tail.is_some_and(|(old, _)| old != n)
+        {
+            tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
+        }
         tx.execute("DELETE FROM rewriting", [])?;
         tx.commit()?;
         if self.crash == Some(ForgetCrash::AfterCommit) {

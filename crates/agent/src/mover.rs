@@ -204,11 +204,14 @@
 //!
 //! # Giving the Vault's space back
 //!
-//! Once a Version this Vault held a Copy of is let go, as by a release, a
-//! Remove download, or its Job ending, the planning side has the Vault
-//! forget every Version but those it still holds a Copy of and those a
-//! Job of this Device's Stores may be putting (`forget`, ADR 0025), and so
-//! it does once when the Agent starts. The Vault itself keeps what a write
+//! The Vault forgets only the Versions this Device itself let go of in it,
+//! as by a release (later a Remove download), kept in `let-go.json` from
+//! before the Copy is recorded gone until the Vault has forgotten them
+//! (`forget`, ADR 0025). A Copy here another Device records lost, as a
+//! recovery taking over does, is never forgotten: this Device still holds
+//! it. A Version let go is forgotten once the Catalog no longer records it
+//! here and no Job of this Device's Stores may be putting it; the other
+//! Versions of its File are kept, and the Vault itself keeps what a write
 //! not recorded yet stored, and what is being read, as by another Device
 //! downloading over the Link; when a read held something back, it forgets
 //! again after `RETRY`. A pack it forgot stays where Stores hold it, and
@@ -292,6 +295,10 @@ const CHECKED: &str = "checked-stores.json";
 /// kept there, as this Device has no whole copy to put back, and never
 /// again taken as holding a Version.
 const DAMAGED: &str = "damaged-packs.json";
+/// Where the Versions this Device let go of in its Vault, and the Vault
+/// has not forgotten yet, are kept, in the home (ADR 0025). Lost, it costs
+/// space, never data.
+const LET_GO: &str = "let-go.json";
 
 /// How long a Store that failed is first left out, as the environment sets
 /// it.
@@ -348,6 +355,8 @@ pub fn start(
         checks_path: home.join(CHECKED),
         damaged: Mutex::new(read_json(&home.join(DAMAGED))),
         damaged_path: home.join(DAMAGED),
+        let_go: Mutex::new(read_json(&home.join(LET_GO))),
+        let_go_path: home.join(LET_GO),
         replan: Notify::new(),
         reserved: Mutex::new(0),
         workers: Mutex::new(HashMap::new()),
@@ -366,7 +375,6 @@ pub fn start(
             waiting: None,
             failed: Vec::new(),
             catalog_waited: None,
-            held_before: None,
             forget_at: None,
         }
     };
@@ -550,6 +558,10 @@ struct Shared {
     /// The names of the transit packs each Store holds damaged, by Store.
     damaged: Mutex<HashMap<String, HashSet<String>>>,
     damaged_path: PathBuf,
+    /// The Versions this Device let go of in its Vault that the Vault has
+    /// not forgotten yet, by id.
+    let_go: Mutex<HashSet<[u8; 16]>>,
+    let_go_path: PathBuf,
     /// Wakes the planning side when a worker found its Store failing, or
     /// refusing a Version.
     replan: Notify,
@@ -803,6 +815,21 @@ impl Shared {
         }
     }
 
+    /// Keeps that this Device let go of `versions` in its Vault, before it
+    /// records them gone from it.
+    fn let_go(&self, versions: &[VersionId]) {
+        let mut let_go = lock(&self.let_go);
+        let_go.extend(versions.iter().map(|v| v.0));
+        write_json(&self.let_go_path, &*let_go);
+    }
+
+    /// The Vault forgot `versions`, or they are held here again.
+    fn forgotten(&self, versions: &HashSet<[u8; 16]>) {
+        let mut let_go = lock(&self.let_go);
+        let_go.retain(|v| !versions.contains(v));
+        write_json(&self.let_go_path, &*let_go);
+    }
+
     /// The names of the transit packs `store` holds damaged.
     fn damaged_in(&self, store: StoreId) -> HashSet<String> {
         (lock(&self.damaged).get(&store.to_string()).cloned()).unwrap_or_default()
@@ -869,9 +896,6 @@ struct Mover {
     /// How long the last round waited after the Catalog failed, while it
     /// keeps failing.
     catalog_waited: Option<Duration>,
-    /// The Versions the Vault was to keep at the last round (see
-    /// `forget`); `None` before the first.
-    held_before: Option<HashSet<VersionId>>,
     /// When the Vault forgets again, as a read held some chunks back or it
     /// failed.
     forget_at: Option<Instant>,
@@ -933,7 +957,7 @@ impl Mover {
                     .filter_map(|d| (self.shared.health).passed_over_in(d, heard.get(&d).copied()))
                     .min();
                 // So may a Job become stuck (`sticking`).
-                let forget = self.forget(&snapshot, &jobs);
+                let forget = self.forget();
                 [again, passing, sticking, forget]
                     .into_iter()
                     .flatten()
@@ -1046,7 +1070,12 @@ impl Mover {
             }
         }
         // Kept as a last resort and no longer needed: gone from this Vault,
-        // as a Remove download (ADR 0017).
+        // as a Remove download (ADR 0017). Kept as let go by this Device
+        // before it is recorded, so the Vault forgets it even after a crash
+        // between the two (ADR 0025).
+        if !released.is_empty() {
+            self.shared.let_go(released);
+        }
         facts.extend(released.iter().map(|&version| Fact::CopyLost {
             version,
             store: self.shared.here.vault_store,
@@ -1069,29 +1098,23 @@ impl Mover {
         again
     }
 
-    /// Has the Vault give back the space of what this Device no longer
-    /// holds (ADR 0025) when a Version it kept last time is let go, as by
-    /// a release, a Remove download, or its Job ending, and when the Agent
-    /// starts. It keeps every Version recorded in this Vault and every one
-    /// a Job of this Device's Stores may be putting; the Vault itself keeps
-    /// what a write not recorded yet stored, and what is being read, as by
-    /// another Device downloading it. Nothing is forgotten on a Device
-    /// removed from the Library. Returns when to look again, if before the
-    /// next change.
-    fn forget(&mut self, snapshot: &Snapshot, jobs: &[Job]) -> Option<Duration> {
+    /// Has the Vault give back the space of the Versions this Device
+    /// itself let go of here (ADR 0025): those it released (`want`), kept
+    /// in `let-go.json` so a restart still knows them. Never a Version
+    /// whose Copy here another Device recorded lost, as a recovery taking
+    /// over does: this Device still holds that Version, and may record its
+    /// Copy again. A Version let go is forgotten only while the Catalog no
+    /// longer records it here and no Job of this Device's Stores may be
+    /// putting it; every other Version of its File is kept, as it may
+    /// share chunks, and the Vault itself keeps what a write not recorded
+    /// yet stored and what is being read, as by another Device
+    /// downloading it. Nothing is forgotten on a Device that stopped or
+    /// was removed. Returns when to look again, if before the next change.
+    fn forget(&mut self) -> Option<Duration> {
         let shared = self.shared.clone();
-        if snapshot.removed.contains(&shared.device) {
-            return None;
-        }
-        let (held, busy) = held_here(&shared, &snapshot.placements, &snapshot.stores, jobs);
-        let now: HashSet<VersionId> = held.union(&busy).copied().collect();
-        let due = self.forget_at.is_some_and(|at| at <= Instant::now());
-        let let_go = (self.held_before.replace(now)).is_none_or(|before| {
-            before
-                .iter()
-                .any(|v| !held.contains(v) && !busy.contains(v))
-        });
-        if !due && !let_go {
+        let let_go = lock(&shared.let_go).clone();
+        let due = self.forget_at.is_none_or(|at| at <= Instant::now());
+        if let_go.is_empty() || !due {
             return (self.forget_at).map(|at| at.saturating_duration_since(Instant::now()));
         }
         // The Catalog is read again with the Vault held: the Vault keeps a
@@ -1101,37 +1124,52 @@ impl Mover {
         let forgot = (|| {
             let catalog = &shared.catalog;
             let fail = |e: fridrive_catalog::Error| e.to_string();
-            if catalog
-                .read(Removed)
-                .map_err(fail)?
-                .contains(&shared.device)
-            {
-                return Ok(fridrive_vault::Forgot::default());
+            let removed = catalog.read(Removed).map_err(fail)?;
+            if catalog.stopped().map_err(fail)?.is_some() || removed.contains(&shared.device) {
+                return Ok(None);
             }
             let placements = catalog.read(Placements).map_err(fail)?;
             let stores = catalog.read(Stores).map_err(fail)?;
             let jobs = catalog.read(Jobs).map_err(fail)?;
             let (held, busy) = held_here(&shared, &placements, &stores, &jobs);
-            let file_of: HashMap<VersionId, FileId> =
-                placements.iter().map(|p| (p.version, p.file)).collect();
-            let mut by_file: HashMap<FileId, Vec<fridrive_catalog::Version>> = HashMap::new();
-            let mut contents = |ids: &HashSet<VersionId>| -> Result<Vec<_>, String> {
-                let mut found = Vec::new();
-                for &id in ids {
-                    let file = *file_of.get(&id).ok_or("the Catalog has no such Version")?;
-                    if let std::collections::hash_map::Entry::Vacant(new) = by_file.entry(file) {
-                        new.insert(catalog.read(Versions(file)).map_err(fail)?);
+            // Held here again, as when `fri get` brought it back, it is no
+            // longer let go.
+            let gone: HashSet<VersionId> = (let_go.iter())
+                .map(|id| VersionId(*id))
+                .filter(|v| !held.contains(v) && !busy.contains(v))
+                .collect();
+            let files: HashSet<FileId> = (placements.iter())
+                .filter(|p| gone.contains(&p.version))
+                .map(|p| p.file)
+                .collect();
+            let (mut dropped, mut keep, mut busy_versions) = (Vec::new(), Vec::new(), Vec::new());
+            for file in &files {
+                for recorded in catalog.read(Versions(*file)).map_err(fail)? {
+                    let version: fridrive_vault::Version =
+                        serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())?;
+                    match gone.contains(&recorded.version) {
+                        true => dropped.push(version),
+                        false => keep.push(version),
                     }
-                    found.push(vault_version(&by_file[&file], id)?);
                 }
-                Ok(found)
-            };
-            let (keep, busy_versions) = (contents(&held)?, contents(&busy)?);
-            (vault.forget(&keep, &busy_versions)).map_err(|e| e.to_string())
+            }
+            for v in &busy {
+                let recorded = (catalog.read(VersionById(*v)).map_err(fail)?)
+                    .ok_or("the Catalog has no such Version")?;
+                busy_versions
+                    .push(serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())?);
+            }
+            let forgot =
+                (vault.forget(&dropped, &keep, &busy_versions)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(Some(forgot))
         })();
         drop(vault);
         match forgot {
-            Ok(forgot) => {
+            Ok(None) => {}
+            Ok(Some(forgot)) => {
+                if !forgot.waiting {
+                    shared.forgotten(&let_go);
+                }
                 self.forget_at = forgot.waiting.then(|| Instant::now() + shared.retry);
                 if forgot.freed > 0 {
                     eprintln!(

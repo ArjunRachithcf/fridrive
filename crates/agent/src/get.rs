@@ -387,8 +387,8 @@ async fn download_into_vault(
     })
     .await
     .map_err(|e| failed(&e))?;
-    // What the Vault wrote for other contents is recorded nowhere: the
-    // Vault forgets it (ADR 0025).
+    // What the Vault wrote for other contents is recorded nowhere, and
+    // stays unreferenced in the Vault, as for a read that turned out stale.
     if written.version != *stored {
         let from = match &source {
             Source::Device(device) => format!("Device {device}"),
