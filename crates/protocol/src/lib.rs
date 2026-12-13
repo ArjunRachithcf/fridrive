@@ -1133,6 +1133,8 @@ pub enum Next {
     /// Rebuild the Library here from its Stores with the Recovery phrase
     /// (`recover`).
     Recover,
+    /// `approve` the request with `code`, naming no Device it replaces.
+    Approve { code: String },
     /// `approve` the request with `code`, naming the Device it replaces,
     /// by its key, as `Approve::replacing`.
     ApproveReplacing { code: String, replacing: String },

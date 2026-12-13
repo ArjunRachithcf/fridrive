@@ -444,10 +444,14 @@ fn kind_of(why: &fridrive_store::Error) -> FailingKind {
 }
 
 /// Notes a failure of `kind`, for `why`, keeping since when it has been
-/// failing. Returns whether it is news.
+/// failing. Returns whether it is news: the kind alone is not, as for a
+/// failure kept from before kinds, which takes its kind here.
 fn failed(outage: &mut Option<Outage>, kind: FailingKind, why: &str) -> bool {
     match outage {
-        Some(o) if o.why == why => false,
+        Some(o) if o.why == why => {
+            o.kind = kind;
+            false
+        }
         Some(o) => {
             o.why = why.to_owned();
             o.kind = kind;
@@ -496,6 +500,34 @@ mod tests {
         assert!(health.store_cleared(store, "disk full"));
         assert_eq!(health.store(store), None);
         assert_eq!(Health::open(path).store(store), None);
+    }
+
+    #[test]
+    fn a_failure_kept_from_before_kinds_takes_its_kind_when_it_fails_again() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let store = StoreId::new();
+        let why = "the Store /media/b is not there; is its disk connected?";
+        std::fs::write(
+            &path,
+            serde_json::json!({"stores": {store.to_string(): {"since_ms": 1, "why": why}}})
+                .to_string(),
+        )
+        .unwrap();
+        let health = Health::open(path.clone());
+        assert_eq!(health.store(store).unwrap().kind, FailingKind::Other);
+
+        let again = fridrive_store::Error::Unusable(fridrive_store::Unusable::NotThere, why.into());
+        assert!(
+            !health.store_failed(store, &again),
+            "the same failure is no news"
+        );
+        let failing = health.store(store).unwrap();
+        assert_eq!((failing.kind, failing.since_ms), (FailingKind::NotThere, 1));
+        assert_eq!(
+            Health::open(path).store(store).unwrap().kind,
+            FailingKind::NotThere
+        );
     }
 
     #[test]

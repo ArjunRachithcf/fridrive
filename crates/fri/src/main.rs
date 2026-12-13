@@ -230,9 +230,11 @@ fn main() {
 /// An error from the Agent, with the step it names worded as the `fri`
 /// command that takes it, as the Agent names none (ADR 0026).
 fn render_error(e: &RpcError) -> String {
+    // An Agent from before ADR 0026 names the command itself.
+    let named = e.message.contains("`fri ");
     let step = match e.next_step() {
         Some(next) => step(next),
-        None if e.code == RpcError::NO_LIBRARY => "; run `fri init` first".into(),
+        None if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
         None => String::new(),
     };
     format!("{}{step} (code {})", e.message, e.code)
@@ -249,6 +251,7 @@ fn step(next: &Next) -> String {
         Next::Recover => {
             "; run `fri recover <store folder>...` here with the Recovery phrase".into()
         }
+        Next::Approve { code } => format!(": `fri approve {code}`"),
         Next::ApproveReplacing { code, replacing } => {
             format!(": `fri approve {code} --replacing {}`", short(replacing))
         }
@@ -739,7 +742,9 @@ async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error:
             )
             .into());
         }
-        Err(ClientError::Rpc(e)) if e.code == RpcError::NOT_FOUND => {
+        Err(ClientError::Rpc(e))
+            if e.code == RpcError::NOT_FOUND && !e.message.contains("`fri ") =>
+        {
             return Err(format!("{}; `fri status` lists them (code {})", e.message, e.code).into());
         }
         result => result?,

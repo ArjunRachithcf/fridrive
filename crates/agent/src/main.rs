@@ -1079,6 +1079,9 @@ impl Agent {
                 format!("no Device is asking to join with the code {code}"),
             )),
             Err(link::Refusal::Failed(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
+            Err(link::Refusal::ReplacesNone(why)) => {
+                Err(rpc_error(RpcError::JOIN_FAILED, why).next(Next::Approve { code }))
+            }
             Err(link::Refusal::Replacing { why, old }) => {
                 Err(
                     rpc_error(RpcError::JOIN_FAILED, why).next(Next::ApproveReplacing {

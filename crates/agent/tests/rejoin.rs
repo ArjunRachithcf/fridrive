@@ -120,6 +120,15 @@ async fn two_devices(a: &Path, b: &Path) -> (RunningAgent, RunningAgent) {
     let mut b_client = b_agent.client().await;
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
+    // B replaces none, so naming one is refused, with the step as data.
+    let ClientError::Rpc(refused) = a_client.approve(&code, Some("ab")).await.unwrap_err() else {
+        panic!("expected an RPC error");
+    };
+    assert_eq!(refused.code, RpcError::JOIN_FAILED);
+    assert_eq!(
+        refused.next_step(),
+        Some(&Next::Approve { code: code.clone() })
+    );
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
     // B takes A's records by syncing, once joined.

@@ -1346,7 +1346,7 @@ impl Links {
                             });
                         }
                         (None, Some(_)) => {
-                            return Err(Refusal::Failed(
+                            return Err(Refusal::ReplacesNone(
                                 "this Device replaces none; approve it naming no Device".into(),
                             ));
                         }
@@ -1487,6 +1487,8 @@ pub struct Approved {
 pub enum Refusal {
     NotFound,
     Failed(String),
+    /// The Device asking replaces none, so the approval must name none.
+    ReplacesNone(String),
     /// The Device asking replaces `old`, which the approval must name.
     Replacing {
         why: String,
