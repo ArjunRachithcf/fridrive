@@ -1,5 +1,7 @@
 //! `fri` against a real Agent, and without one.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
@@ -97,7 +99,7 @@ fn init_prints_the_phrase_once_with_a_warning() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());
 
-    let out = fri(home.path(), &["init"]);
+    let out = common::init(home.path());
     assert!(out.status.success(), "{}", text(out.stderr));
     let shown = text(out.stdout);
     assert!(shown.contains("24. "), "{shown}");
@@ -112,12 +114,89 @@ fn init_prints_the_phrase_once_with_a_warning() {
 fn a_second_init_refuses() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());
-    assert!(fri(home.path(), &["init"]).status.success());
+    assert!(common::init(home.path()).status.success());
 
     let again = fri(home.path(), &["init"]);
     assert!(!again.status.success());
     assert!(again.stdout.is_empty(), "no phrase may be shown again");
     assert!(text(again.stderr).contains("already has a Library"));
+}
+
+#[test]
+fn init_asks_again_for_a_word_typed_wrong() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    let mut asked = Vec::new();
+    let out = common::init_typing(home.path(), |phrase, check| {
+        asked = check.to_vec();
+        let word = |p: u32| phrase[p as usize - 1].clone();
+        // The second word wrong, then right when asked again.
+        format!(
+            "{}\nnot-a-word\n{}\n{}\n",
+            word(check[0]),
+            word(check[2]),
+            word(check[1])
+        )
+    });
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let shown = text(out.stdout);
+    assert_eq!(asked.len(), 3);
+    assert!(
+        shown.contains(&format!("Type word {} again.", asked[1])),
+        "{shown}"
+    );
+    assert!(!common::init(home.path()).status.success());
+}
+
+#[test]
+fn init_asks_for_new_words_when_another_init_came_meanwhile() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    let mut now_asked = Vec::new();
+    let out = common::init_typing(home.path(), |phrase, check| {
+        // Another `fri init`, stopped before typing, asks for others.
+        now_asked = loop {
+            let other = text(fri(home.path(), &["init"]).stdout);
+            let line = other.lines().find(|l| l.starts_with("To check")).unwrap();
+            let asked: Vec<u32> = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if !asked.iter().all(|p| check.contains(p)) {
+                break asked;
+            }
+        };
+        let word = |p: &u32| format!("{}\n", phrase[*p as usize - 1]);
+        let mut typed: String = check.iter().map(word).collect();
+        // Then the words it now asks for that were not typed already.
+        typed.extend(now_asked.iter().filter(|p| !check.contains(p)).map(word));
+        typed
+    });
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let shown = text(out.stdout);
+    assert!(shown.contains("\nNow type word"), "{shown}");
+    assert!(!shown.contains("again."), "{shown}");
+}
+
+#[test]
+fn init_stopped_before_the_words_are_typed_shows_the_phrase_again() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    let first = common::init_typing(home.path(), |_, _| String::new());
+    assert!(!first.status.success());
+    assert!(text(first.stderr.clone()).contains("not confirmed"));
+
+    let again = common::init(home.path());
+    assert!(again.status.success(), "{}", text(again.stderr));
+    let phrase = |out: &Output| -> Vec<String> {
+        text(out.stdout.clone())
+            .lines()
+            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(phrase(&first), phrase(&again));
+    assert_eq!(phrase(&first).len(), 4);
 }
 
 #[test]
@@ -129,7 +208,7 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
     std::fs::create_dir(&disk).unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     assert!(
         fri(&home, &["add", watched.to_str().unwrap()])
             .status
@@ -276,7 +355,7 @@ fn status_lists_each_short_part_of_a_file_and_each_stores_kind_of_media() {
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     let (account, cli) = proton_account(&root);
     let _agent = start_with(&home, &[("FRIDRIVE_PROTON_CLI", &cli)]);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     add_disk(&home, &disk);
     add_proton(&home, &cli);
 
@@ -329,7 +408,7 @@ fn with_only_a_vault_status_says_once_the_rule_cannot_be_met_and_what_to_add() {
     std::fs::create_dir(&watched).unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     add(&home, &watched);
     rules(&home, &["--copies", "2", "--media", "2"]);
 
@@ -416,7 +495,7 @@ fn three_devices_show_a_file_short_only_of_media_and_an_offsite_part_none_can_me
     let (_account, cli) = proton_account(&root);
     let _a_agent = start_with(&a, &[("FRIDRIVE_PROTON_CLI", &cli)]);
     let (_b_agent, _c_agent) = (start(&b), start(&c));
-    assert!(fri(&a, &["init"]).status.success());
+    assert!(common::init(&a).status.success());
     // Met by the Vault alone, so no Copy goes to B's disk before it is
     // unplugged.
     rules(&a, &["--copies", "1"]);
@@ -507,7 +586,7 @@ fn a_file_waiting_for_an_asleep_device_names_it_and_when_it_was_last_seen() {
     // C stays awake with only its Vault, a Store of last resort: it does
     // not act while B's disk could.
     let _c_agent = start(&c);
-    assert!(fri(&a, &["init"]).status.success());
+    assert!(common::init(&a).status.success());
     join_through(&a, &b);
     join_through(&a, &c);
     add_disk(&b, &disk);
@@ -547,7 +626,7 @@ fn a_file_whose_copy_waited_a_day_in_a_store_unplugged_for_good_says_where() {
     let _a_agent = start_with(&a, &day);
     let reach = [day[0], ("FRIDRIVE_REACH_MS", Path::new("100"))];
     let _b_agent = start_with(&b, &reach);
-    assert!(fri(&a, &["init"]).status.success());
+    assert!(common::init(&a).status.success());
     join_through(&a, &b);
     add_disk(&b, &disk);
     rules(&a, &["--copies", "2", "--media", "2"]);
@@ -583,7 +662,7 @@ fn an_offsite_store_added_on_a_third_device_lets_the_others_meet_the_default_rul
     let (_account, cli) = proton_account(&root);
     let (_a_agent, _b_agent) = (start(&a), start(&b));
     let _c_agent = start_with(&c, &[("FRIDRIVE_PROTON_CLI", &cli)]);
-    assert!(fri(&a, &["init"]).status.success());
+    assert!(common::init(&a).status.success());
     // `fri join` ends with the Library's Rule and what it still needs.
     let joined = join_through(&a, &b);
     assert!(
@@ -615,7 +694,7 @@ fn a_library_made_without_a_rule_keeps_none_and_status_suggests_the_default() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     assert!(fri(&home, &["rules", "--copies", "3"]).status.success());
     drop(agent);
 
@@ -677,7 +756,7 @@ fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
     let (home, watched) = (root.join("home"), root.join("watched"));
     std::fs::create_dir(&watched).unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     add(&home, &watched);
 
     std::fs::rename(&watched, root.join("away")).unwrap();

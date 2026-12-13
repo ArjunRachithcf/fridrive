@@ -1,5 +1,7 @@
 //! `fri store add` and `fri rules` against a real Agent.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
@@ -68,7 +70,7 @@ fn fri_add_says_how_many_files_the_folder_holds() {
     std::fs::write(two.join("a"), b"a").unwrap();
     std::fs::write(two.join("sub/b"), b"b").unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
 
     let out = fri(&home, &["add", one.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(out.stderr));
@@ -92,7 +94,7 @@ fn fri_store_add_on_the_same_disk_says_how_to_add_it_anyway() {
     let (home, disk) = (root.join("home"), root.join("external"));
     std::fs::create_dir(&disk).unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     let out = fri(&home, &["store", "add", disk.to_str().unwrap()]);
     assert!(!out.status.success());
     let said = text(out.stderr);
@@ -122,7 +124,7 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     let (home, disk) = (root.join("home"), root.join("external"));
     std::fs::create_dir(&disk).unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
 
     let shown = text(fri(&home, &["rules"]).stdout);
     assert!(shown.starts_with(DEFAULT_RULE), "{shown}");
@@ -157,7 +159,7 @@ fn fri_refuses_a_rule_of_no_copies() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     for bad in ["0", "-1", "two"] {
         let out = fri(&home, &["rules", "--copies", bad]);
         assert!(!out.status.success(), "{bad}");
@@ -170,7 +172,7 @@ fn fri_rules_as_before_shows_and_writes_the_rule_as_before() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     for (args, shown) in [
         (
             &["--copies", "2", "--offsite"][..],
@@ -216,7 +218,7 @@ fn fri_rules_sets_kinds_of_media_and_offsite_counts_and_says_older_devices_hold_
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     let out = fri(
         &home,
         &["rules", "--offsite", "2", "--media", "2", "--copies", "3"],
@@ -242,7 +244,7 @@ fn fri_rules_refuses_kinds_of_media_or_offsite_copies_a_rule_cannot_have() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
     for (args, why) in [
         (&["--copies", "2", "--media", "0"][..], "at least 1"),
@@ -300,7 +302,7 @@ fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
         assert!(Instant::now() < deadline, "the Agent never answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
 
     // Signed out: fri has the Agent run the CLI's sign-in, which is the
     // browser's job, shows the page in case no browser opened, then adds
@@ -381,7 +383,7 @@ fn fri_status_shows_when_a_failing_proton_store_is_tried_next_and_raises_an_aler
         assert!(Instant::now() < deadline, "the Agent never answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     let out = Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", &home)
         .env("FRIDRIVE_PROTON_CLI", &cli)
@@ -452,7 +454,7 @@ fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
         assert!(Instant::now() < deadline, "the Agent never answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     let out = fri(
         &home,
         &["store", "add", "--same-disk", disk.to_str().unwrap()],
@@ -540,7 +542,7 @@ fn fri_init_records_the_default_rule_and_says_what_it_needs() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let _agent = start(&home);
-    let out = fri(&home, &["init"]);
+    let out = common::init(&home);
     assert!(out.status.success(), "{}", text(out.stderr));
     let said = text(out.stdout);
     let rule = "\nRule: every Version keeps at least 2 Copies, on 2 kinds of media, \
@@ -566,7 +568,7 @@ fn fri_store_add_names_its_media_and_what_the_rule_still_needs() {
     let (account, cli) = proton_account(&root);
     std::fs::write(account.join("signed-in"), b"").unwrap();
     let _agent = start_with_proton(&home, &cli);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
 
     let out = fri(
         &home,
@@ -601,7 +603,7 @@ fn fri_rules_sets_a_rule_the_stores_cannot_meet_and_says_what_to_add() {
     let (account, cli) = proton_account(&root);
     std::fs::write(account.join("signed-in"), b"").unwrap();
     let _agent = start_with_proton(&home, &cli);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     add_proton(&home, &cli);
 
     let out = fri(
@@ -648,7 +650,7 @@ fn a_rule_that_cannot_be_met_is_one_alert_until_a_store_meets_it() {
         std::fs::write(watched.join(name), name).unwrap();
     }
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     assert!(fri(&home, &["rules", "--copies", "2"]).status.success());
     assert!(
         fri(&home, &["add", watched.to_str().unwrap()])
@@ -694,7 +696,7 @@ fn fri_store_remove_retires_a_store_and_says_what_follows() {
     let (home, disk) = (root.join("home"), root.join("external"));
     std::fs::create_dir(&disk).unwrap();
     let _agent = start(&home);
-    assert!(fri(&home, &["init"]).status.success());
+    assert!(common::init(&home).status.success());
     let disk = disk.to_str().unwrap();
     let out = fri(&home, &["store", "add", "--same-disk", disk]);
     assert!(out.status.success(), "{}", text(out.stderr));

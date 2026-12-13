@@ -1,5 +1,7 @@
 //! `fri recover`, with the Recovery phrase given as `fri init` showed it.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -83,7 +85,7 @@ fn the_phrase_as_init_showed_it_recovers_the_library_and_a_wrong_one_changes_not
     std::fs::create_dir(&disk).unwrap();
 
     let _a_agent = start(&a);
-    let shown = text(fri(&a, &["init"]).stdout);
+    let shown = text(common::init(&a).stdout);
     let phrase: String = shown
         .lines()
         .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
@@ -179,7 +181,7 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
     let folder = account.join("drive/my-files/Backup");
 
     let a_agent = start_proton(&a, &cli);
-    let shown = text(fri(&a, &["init"]).stdout);
+    let shown = text(common::init(&a).stdout);
     let phrase: String = shown
         .lines()
         .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))

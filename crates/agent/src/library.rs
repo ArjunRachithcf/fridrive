@@ -522,14 +522,18 @@ impl Library {
 
     /// The Recovery phrase, while the user has not yet confirmed seeing it.
     /// Once confirmed, it is never given out again.
-    pub fn unseen_phrase(&self) -> Result<Option<Vec<String>>, String> {
+    /// Wiped when dropped.
+    pub fn unseen_phrase(&self) -> Result<Option<zeroize::Zeroizing<Vec<String>>>, String> {
         let keys = keys_dir(&self.home);
         if keys.join(PHRASE_SHOWN).exists() {
             return Ok(None);
         }
-        let key = read_key(&keys.join("library.key"))?;
-        let phrase = bip39::Mnemonic::from_entropy(&key).map_err(|e| e.to_string())?;
-        Ok(Some(phrase.words().map(str::to_owned).collect()))
+        // The key and the Mnemonic are wiped when dropped too.
+        let key = zeroize::Zeroizing::new(read_key(&keys.join("library.key"))?);
+        let phrase = bip39::Mnemonic::from_entropy(&*key).map_err(|e| e.to_string())?;
+        Ok(Some(zeroize::Zeroizing::new(
+            phrase.words().map(str::to_owned).collect(),
+        )))
     }
 
     /// Records that the user has seen the Recovery phrase.
@@ -1202,8 +1206,54 @@ fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    bytes
+    let bytes = zeroize::Zeroizing::new(
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    );
+    bytes[..]
         .try_into()
         .map_err(|_| format!("{} is not a 32-byte key", path.display()))
+}
+
+/// The words of the Recovery phrase `confirm_phrase` asks back, so the
+/// user shows they wrote it down (ADR 0026, point 11).
+pub mod phrase_check {
+    use fridrive_protocol::PhraseWord;
+
+    /// How many words are asked back.
+    const ASKED: usize = 3;
+
+    /// `ASKED` positions of a phrase of `words` words, counted from 1, at
+    /// random and in order.
+    pub fn pick(words: usize) -> Result<Vec<u32>, String> {
+        let mut picked = Vec::with_capacity(ASKED);
+        while picked.len() < ASKED.min(words) {
+            let mut bytes = [0u8; 4];
+            getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
+            // Taking the remainder biases it too little to matter.
+            let position = u32::from_le_bytes(bytes) % words as u32 + 1;
+            if !picked.contains(&position) {
+                picked.push(position);
+            }
+        }
+        picked.sort_unstable();
+        Ok(picked)
+    }
+
+    /// The positions `asked` whose word in `given` is wrong or missing,
+    /// matched whatever its case and the spaces around it.
+    pub fn wrong(phrase: &[String], asked: &[u32], given: &[PhraseWord]) -> Vec<u32> {
+        asked
+            .iter()
+            .copied()
+            .filter(|&position| {
+                let right = (position as usize)
+                    .checked_sub(1)
+                    .and_then(|i| phrase.get(i));
+                !given.iter().any(|g| {
+                    g.position == position
+                        && right.is_some_and(|right| g.word.trim().eq_ignore_ascii_case(right))
+                })
+            })
+            .collect()
+    }
 }

@@ -1153,10 +1153,62 @@ pub struct StoreAdded {
 
 /// Result of the `init` call: the Recovery phrase. `init` keeps returning it
 /// until the client calls `confirm_phrase` after showing it; from then on
-/// `init` refuses with `LIBRARY_EXISTS`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `init` refuses with `LIBRARY_EXISTS` (ADR 0026, point 11).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Init {
     pub recovery_phrase: Vec<String>,
+    /// The positions, counted from 1 and in order, of the words
+    /// `confirm_phrase` asks back, so the user shows they wrote the phrase
+    /// down. Picked at random at each `init`, replacing those picked
+    /// before; empty from an Agent that asks for no words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check: Vec<u32>,
+}
+
+impl std::fmt::Debug for Init {
+    /// Leaves the phrase out, so no log or failed test names it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Init")
+            .field("check", &self.check)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters of `confirm_phrase`: the words of the Recovery phrase at the
+/// positions the last `init` asked for (`Init::check`), every one of them.
+/// A word is matched whatever its case and the spaces around it. A word
+/// wrong or missing fails with `INVALID_PARAMS`, reason `wrong_words`,
+/// naming in `positions` those to ask again, and leaves the phrase
+/// unconfirmed, so `init` still gives it out; the client sends every word
+/// again, the right ones too. With no words, as from a client before the
+/// check, the phrase is confirmed on the client's word.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmPhrase {
+    #[serde(default)]
+    pub words: Vec<PhraseWord>,
+}
+
+/// One word of the Recovery phrase, typed back. Wiped when dropped, and
+/// left out of `Debug`, so no log names it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhraseWord {
+    /// Counted from 1, as `Init::check` says it.
+    pub position: u32,
+    pub word: String,
+}
+
+impl Drop for PhraseWord {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.word);
+    }
+}
+
+impl std::fmt::Debug for PhraseWord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhraseWord")
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result of the `hello` call, made once per connection.
@@ -1618,6 +1670,10 @@ pub struct ErrorData {
     /// How many Versions it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<u64>,
+    /// The positions of words of the Recovery phrase it is about, counted
+    /// from 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<u32>,
 }
 
 /// Which case an error is, of the many its code covers: stable, so a
@@ -1773,6 +1829,10 @@ pub enum Reason {
     JoinLapsed,
     /// Not a Recovery phrase (`RECOVER_FAILED`).
     NotAPhrase,
+    /// Words typed back to `confirm_phrase` are wrong or missing: those at
+    /// `positions`, to ask again; the phrase stays unconfirmed
+    /// (`INVALID_PARAMS`).
+    WrongWords,
     /// The recovery did not go through, as said in words
     /// (`RECOVER_FAILED`).
     RecoverFailed,
@@ -1868,6 +1928,17 @@ impl RpcError {
     pub fn versions(mut self, versions: u64) -> RpcError {
         self.data_mut().versions = Some(versions);
         self
+    }
+
+    /// This error, about the words of the Recovery phrase at `positions`.
+    pub fn positions(mut self, positions: Vec<u32>) -> RpcError {
+        self.data_mut().positions = positions;
+        self
+    }
+
+    /// The positions of words of the Recovery phrase the error is about.
+    pub fn phrase_positions(&self) -> &[u32] {
+        self.data.as_ref().map_or(&[], |d| &d.positions)
     }
 
     /// Which case the error is; `Reason::Other` if it names none.
@@ -2569,8 +2640,22 @@ impl Client {
         self.operation(method::RECOVER, value).await
     }
 
+    /// Confirms the Recovery phrase on the client's word, checking no
+    /// words, as clients did before `Init::check`.
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {
         self.call::<Value>(method::CONFIRM_PHRASE, Value::Null)
+            .await
+            .map(drop)
+    }
+
+    /// Confirms the Recovery phrase with the words at the positions
+    /// `Init::check` asked for. What is sent is wiped once sent.
+    pub async fn confirm_phrase_with(&mut self, words: &[PhraseWord]) -> Result<(), ClientError> {
+        let params = ConfirmPhrase {
+            words: words.to_vec(),
+        };
+        let value = serde_json::to_value(&params).expect("serialises");
+        self.call::<Value>(method::CONFIRM_PHRASE, value)
             .await
             .map(drop)
     }
