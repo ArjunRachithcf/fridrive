@@ -11,9 +11,10 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind, Reason,
-    Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreAdded,
-    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, shown_time, socket_path,
+    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem,
+    ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind,
+    StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, shown_time,
+    socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -44,6 +45,9 @@ commands:
                  let in only with --replacing naming that Device, which is
                  then removed. On a recovered Device, its own takeover
                  code confirms the takeover, when no other Device runs
+  refuse <device>
+                 turn away the Device asking to join, named by its key or
+                 the start of it, as `fri status` lists it
   devices        list the Devices in the Library
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
@@ -161,6 +165,7 @@ fn main() {
         Some("approve") if args.len() == 4 && args[2] == "--replacing" => {
             runtime.block_on(approve(&args[1], Some(&args[3])))
         }
+        Some("refuse") if args.len() == 2 => runtime.block_on(refuse(&args[1])),
         Some("devices") if args.len() == 1 => runtime.block_on(devices()),
         Some("devices") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_device(&args[2]))
@@ -462,6 +467,26 @@ async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+async fn refuse(device: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let asking = agent.status().await?.joins_asked;
+    let named = device.trim().to_lowercase();
+    let fits: Vec<&str> = (asking.iter())
+        .map(|a| a.device.as_str())
+        .filter(|d| !named.is_empty() && d.starts_with(&named))
+        .collect();
+    let device = match fits[..] {
+        [device] => device,
+        [] => return Err(format!("no Device {device} is asking to join").into()),
+        _ => {
+            return Err(format!("more than one Device asking to join starts with {device}").into());
+        }
+    };
+    agent.refuse(device).await?;
+    println!("Turned away Device {device}.");
+    Ok(())
+}
+
 async fn devices() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     for entry in agent.devices().await?.devices {
@@ -675,6 +700,58 @@ fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
     }
     if let Some(takeover) = &r.takeover {
         out.push_str(&render_takeover(takeover));
+    }
+    out
+}
+
+/// The Devices asking to join this one, and the requests this one made
+/// that wait or did not go through. The code of a Device asking is left
+/// out: the user reads it on that Device and types it here.
+fn render_joins(status: &Status) -> String {
+    let mut out = String::new();
+    for asking in &status.joins_asked {
+        let device = short(&asking.device);
+        let what = match (&asking.replaces, asking.recovered) {
+            (_, true) => "asks to be approved, as it was recovered".to_owned(),
+            (Some(old), false) => format!("asks to join in place of Device {}", short(old)),
+            (None, false) => "asks to join".to_owned(),
+        };
+        let approve = match &asking.replaces {
+            Some(old) => format!("`fri approve <code> --replacing {}`", short(old)),
+            None => "`fri approve <code>`".to_owned(),
+        };
+        out.push_str(&format!(
+            "Joining:  Device {device} {what}; {approve} with the code it shows lets it in, \
+             `fri refuse {device}` turns it away\n"
+        ));
+        for store in &asking.gives_up {
+            out.push_str(&format!(
+                "  approving it hands over {} in Proton Drive\n",
+                store.folder
+            ));
+        }
+    }
+    for join in &status.joins_out {
+        let device = short(&join.device);
+        let approve = match &join.replaces {
+            Some(old) => format!("`fri approve {} --replacing {}`", join.code, short(old)),
+            None => format!("`fri approve {}`", join.code),
+        };
+        match join.state {
+            JoinState::Asked => {
+                out.push_str(&format!("Joining:  asking Device {device}\n"));
+            }
+            JoinState::Waiting | JoinState::TakeoverWaiting => out.push_str(&format!(
+                "Joining:  waiting for Device {device} to approve this one: {approve} there\n"
+            )),
+            JoinState::Refused => {
+                let why = join.error.as_ref().map_or("", |e| e.message.as_str());
+                out.push_str(&format!(
+                    "Joining:  the request to Device {device} did not go through: {why}\n"
+                ));
+            }
+            JoinState::Approved | JoinState::Other => {}
+        }
     }
     out
 }
@@ -1288,6 +1365,7 @@ fn render(status: &Status) -> String {
             "Review:   {n} questions waiting; `fri review` shows them\n"
         )),
     }
+    out.push_str(&render_joins(status));
     if status.health == Health::NoLibrary {
         return out;
     }

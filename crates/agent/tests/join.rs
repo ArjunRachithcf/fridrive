@@ -6,7 +6,9 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, Event, Health, RpcError, Rule, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Event, Health, JoinState, Reason, RpcError, Rule, socket_path,
+};
 use iroh::endpoint::{ConnectionError, ReadToEndError, presets::Empty};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -68,6 +70,13 @@ async fn first_device(home: &Path) -> RunningAgent {
     client.confirm_phrase().await.unwrap();
     client.set_rule(ONE_COPY).await.unwrap();
     agent
+}
+
+fn rpc_error(err: ClientError) -> RpcError {
+    match err {
+        ClientError::Rpc(error) => error,
+        other => panic!("expected an RPC error, got {other}"),
+    }
 }
 
 fn rpc_code(err: ClientError) -> (i64, String) {
@@ -254,11 +263,11 @@ async fn a_client_subscribing_while_a_device_asks_finds_it_and_hears_it_end() {
     assert!(events.status().await.unwrap().joins_asked.is_empty());
 }
 
-/// A client that subscribed hears a Device ask to join, without its code,
-/// so the user still compares it on that Device, and hears it stop asking
-/// once approved (ADR 0026).
+/// A client that subscribed hears a Device ask to join, with the code to
+/// compare with the one that Device shows, and hears it stop asking once
+/// approved (ADR 0026).
 #[tokio::test]
-async fn a_device_asking_to_join_is_heard_without_its_code() {
+async fn a_device_asking_to_join_is_heard_with_the_code_to_compare() {
     let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = first_device(a_home.path()).await;
     let b = start(b_home.path()).await;
@@ -269,36 +278,130 @@ async fn a_device_asking_to_join_is_heard_without_its_code() {
 
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
-    let next = async |events: &mut Client| {
-        tokio::time::timeout(Duration::from_secs(30), events.next_event())
-            .await
-            .expect("the event never came")
-            .unwrap()
-    };
     let asking = loop {
-        if let event @ Event::JoinAsked { .. } = next(&mut events).await {
-            break event;
+        if let Event::JoinAsked { asking } = next(&mut events).await {
+            break asking;
         }
     };
-    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
-    let said = serde_json::to_string(&asking).unwrap();
-    assert!(!said.contains(&digits), "{said}");
-    let Event::JoinAsked { device, replaces } = asking else {
-        unreachable!()
-    };
-    assert_eq!(replaces, None);
+    assert_eq!(asking.code, code);
+    assert_eq!(asking.replaces, None);
+    assert!(!asking.recovered && asking.gives_up.is_empty());
+    assert!(
+        asking.asked_ms > 0 && asking.until_ms > asking.asked_ms,
+        "{asking:?}"
+    );
+    assert_eq!(
+        a_client.status().await.unwrap().joins_asked,
+        std::slice::from_ref(&asking)
+    );
 
-    let approved = a_client.approve(&code, None).await.unwrap();
-    assert_eq!(device, approved.device);
+    let approved = a_client.approve(&asking.code, None).await.unwrap();
+    assert_eq!(asking.device, approved.device);
     b_client.join_finish().await.unwrap();
     loop {
         if let Event::JoinAskEnded { device: ended } = next(&mut events).await {
-            assert_eq!(ended, device);
+            assert_eq!(ended, asking.device);
             break;
         }
     }
 }
 
+async fn next(events: &mut Client) -> Event {
+    tokio::time::timeout(Duration::from_secs(30), events.next_event())
+        .await
+        .expect("the event never came")
+        .unwrap()
+}
+
+/// The next `JoinChanged` told, skipping other events.
+async fn next_join(events: &mut Client) -> fridrive_protocol::JoinOut {
+    loop {
+        if let Event::JoinChanged { join } = next(events).await {
+            return join;
+        }
+    }
+}
+
+/// The Device asked turns a request away; the Device asking hears it was
+/// refused, and says so in `status` and to `join_finish` (#164).
+#[tokio::test]
+async fn a_device_refused_hears_so_and_status_keeps_why() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_events = b.client().await;
+    b_events.subscribe().await.unwrap();
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b.client().await.join(&ticket).await.unwrap().code;
+    let asked = a_client.status().await.unwrap().joins_asked;
+    let [asking] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+
+    // Turning away a Device not asking says so.
+    let error = rpc_error(a_client.refuse(&"0".repeat(64)).await.unwrap_err());
+    assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
+    assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+
+    a_client.refuse(&asking.device).await.unwrap();
+    let refused = loop {
+        let join = next_join(&mut b_events).await;
+        if join.state == JoinState::Refused {
+            break join;
+        }
+    };
+    assert_eq!(refused.code, code);
+    let error = refused.error.clone().expect("why it was refused");
+    assert_eq!(error.reason(), Reason::JoinRefused, "{}", error.message);
+    assert!(a_client.status().await.unwrap().joins_asked.is_empty());
+
+    // A client that comes later reads it in `status`, and `join_finish`
+    // says how it ended instead of that no request is out.
+    let mut b_client = b.client().await;
+    let status = b_client.status().await.unwrap();
+    assert_eq!(status.health, Health::NoLibrary);
+    assert_eq!(status.joins_out, [refused]);
+    let error = rpc_error(b_client.join_finish().await.unwrap_err());
+    assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
+    assert_eq!(error.reason(), Reason::JoinRefused);
+    assert!(!b_home.path().join("keys/library.key").exists());
+}
+
+/// A join goes on when the client that asked goes away; one that comes
+/// later finds it waiting in `status`, follows it by events, and
+/// `join_finish` then says it was approved (#164).
+#[tokio::test]
+async fn a_join_outlives_the_client_that_asked_and_a_later_one_follows_it() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = {
+        let mut gone = b.client().await;
+        gone.join(&ticket).await.unwrap()
+    };
+
+    let mut b_client = b.client().await;
+    b_client.subscribe().await.unwrap();
+    let status = b_client.status().await.unwrap();
+    let [waiting] = &status.joins_out[..] else {
+        panic!("{:?}", status.joins_out)
+    };
+    assert_eq!(waiting.state, JoinState::Waiting);
+    assert_eq!(waiting.code, asked.code);
+    assert!(!waiting.recovered && waiting.error.is_none());
+    let a_device = device_of(a_home.path());
+    assert_eq!(waiting.device, a_device);
+
+    a_client.approve(&asked.code, None).await.unwrap();
+    let approved = next_join(&mut b_client).await;
+    assert_eq!(approved.id, waiting.id);
+    assert_eq!(approved.state, JoinState::Approved);
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+    b_client.join_finish().await.unwrap();
+}
 #[tokio::test]
 async fn a_request_never_approved_leaves_the_device_without_a_library() {
     let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -544,6 +647,73 @@ async fn first_device_with_files(home: &Path, watched: &Path) -> RunningAgent {
     a
 }
 
+/// Two clients may wait on one join, but either one cancelling drops the
+/// request for both, as there is one request (ADR 0026, point 10).
+#[tokio::test]
+async fn one_of_two_clients_waiting_on_a_join_cancelling_drops_it_for_both() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b.client().await.join(&ticket).await.unwrap().code;
+
+    let (mut first, mut second) = (b.client().await, b.client().await);
+    let join_finish = fridrive_protocol::method::JOIN_FINISH;
+    let one = first
+        .start(join_finish, serde_json::Value::Null)
+        .await
+        .unwrap();
+    let two = second
+        .start(join_finish, serde_json::Value::Null)
+        .await
+        .unwrap();
+    assert!(first.cancel(&one).await.unwrap());
+    for (client, operation) in [(&mut first, &one), (&mut second, &two)] {
+        let ended = client.wait::<serde_json::Value>(operation, |_, _, _| {});
+        let error = rpc_error(ended.await.unwrap_err());
+        assert_eq!(error.reason(), Reason::Cancelled, "{}", error.message);
+    }
+    // Approving it now lets no one in.
+    assert!(a_client.approve(&code, None).await.is_err());
+    assert_eq!(a_client.status().await.unwrap().devices, 1);
+    assert_eq!(
+        b.client().await.status().await.unwrap().health,
+        Health::NoLibrary
+    );
+}
+
+/// A `join` refused before it asks anything leaves the outcome of the
+/// request before it listed, and `join_finish` still says how it ended.
+#[tokio::test]
+async fn a_join_refused_before_asking_keeps_the_last_outcome() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    b_client.join(&ticket).await.unwrap();
+    let asking = a_client.status().await.unwrap().joins_asked;
+    a_client.refuse(&asking[0].device).await.unwrap();
+    wait_until("B hears it was refused", async || {
+        let status = b_client.status().await.unwrap();
+        status
+            .joins_out
+            .iter()
+            .any(|j| j.state == JoinState::Refused)
+    })
+    .await;
+
+    // A ticket that cannot be read is refused before anything is asked.
+    assert!(b_client.join("not a ticket").await.is_err());
+    let status = b_client.status().await.unwrap();
+    assert_eq!(status.joins_out.len(), 1, "{:?}", status.joins_out);
+    assert_eq!(status.joins_out[0].state, JoinState::Refused);
+    let error = rpc_error(b_client.join_finish().await.unwrap_err());
+    assert_eq!(error.reason(), Reason::JoinRefused, "{}", error.message);
+}
+
 #[tokio::test]
 async fn a_join_cancelled_while_it_waits_for_approval_drops_the_request_and_makes_nothing() {
     let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -571,15 +741,37 @@ async fn a_join_cancelled_while_it_waits_for_approval_drops_the_request_and_make
     );
     assert_eq!(err, RpcError::CANCELLED);
 
-    // Nothing is made on B, and no request of B's is out.
-    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    // Nothing is made on B, its request ended as cancelled, and A soon
+    // no longer lists it.
+    let status = b_client.status().await.unwrap();
+    assert_eq!(status.health, Health::NoLibrary);
+    let [cancelled] = &status.joins_out[..] else {
+        panic!("{:?}", status.joins_out)
+    };
+    assert_eq!(cancelled.state, JoinState::Refused);
+    let error = cancelled.error.clone().unwrap();
+    assert_eq!(error.reason(), Reason::Cancelled, "{}", error.message);
     assert_eq!(a_client.status().await.unwrap().devices, 1);
-    let (err, _) = rpc_code(b_client.join_finish().await.unwrap_err());
-    assert_eq!(err, RpcError::JOIN_FAILED);
+    let error = rpc_error(b_client.join_finish().await.unwrap_err());
+    assert_eq!(error.reason(), Reason::Cancelled, "{}", error.message);
+    wait_within(
+        Duration::from_secs(10),
+        "A no longer lists B's request",
+        async || a_client.status().await.unwrap().joins_asked.is_empty(),
+    )
+    .await;
 
-    // Asked again, it joins.
+    // Asked again, it joins; only the new request is listed.
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
+    let status = b_client.status().await.unwrap();
+    let [asked] = &status.joins_out[..] else {
+        panic!("{:?}", status.joins_out)
+    };
+    assert_eq!(
+        (asked.state, asked.code.as_str()),
+        (JoinState::Waiting, code.as_str())
+    );
     a_client.approve(&code, None).await.unwrap();
     b_client.join_finish().await.unwrap();
     assert_eq!(b_client.status().await.unwrap().health, Health::Ok);

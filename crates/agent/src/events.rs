@@ -2,15 +2,17 @@
 //! that called `subscribe`, so none has to poll `status`.
 //!
 //! One task, `publish`, wakes when the Catalog, the health of Stores and
-//! Devices, or the requests to join change, and at least every
+//! Devices, or the requests to join, asked of this Device or made by it,
+//! change, and at least every
 //! `LOOK_EVERY` for what changes with time alone, such as a Store failing
 //! for over a day becoming an Alert; never more than once every
 //! `LOOK_GAP`, so a busy Library costs one look a second at most. It works
 //! out the Alerts, Stores, syncs, Review queue and requests to join as
 //! `status` would, and sends what differs from what it last told, each
 //! event numbered, all with the Library held: a `status` read after says
-//! which events it already shows (`Status::events_seq`). While no client
-//! listens it does nothing. Each connection that subscribed has its own
+//! which events it already shows (`Status::events_seq`). On a Device with
+//! no Library yet it tells only the requests to join it made. While no
+//! client listens it does nothing. Each connection that subscribed has its own
 //! `forward` task, which writes the events to it as JSON-RPC
 //! notifications.
 
@@ -20,7 +22,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores};
-use fridrive_protocol::{Alert, AlertKind, Event, Notification, Pushed, StoreStatus, SyncStatus};
+use fridrive_protocol::{
+    Alert, AlertKind, Event, JoinAsking, JoinOut, Notification, Pushed, StoreStatus, SyncStatus,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 
@@ -48,8 +52,10 @@ struct Told {
     stores: BTreeMap<String, StoreStatus>,
     syncs: BTreeMap<String, SyncStatus>,
     questions: u64,
-    /// The Devices asking to join, with the Device each replaces.
-    asking: BTreeMap<String, Option<String>>,
+    /// The Devices asking to join, by their keys.
+    asking: BTreeMap<String, JoinAsking>,
+    /// The requests to join this Device made, by their ids.
+    joins_out: BTreeMap<String, JoinOut>,
 }
 
 /// Whether each Store is on this Device's own disk, found when it was
@@ -85,6 +91,7 @@ pub async fn publish(agent: Arc<Agent>) {
     // What wakes it, kept from one round to the next so no change is lost
     // between them, and taken again for each new Library.
     let mut watching: Option<(usize, Watching)> = None;
+    let mut joins = agent.joins.changes();
     loop {
         let mut new_library = false;
         if let Some(library) = agent.library.lock().await.as_ref() {
@@ -104,13 +111,14 @@ pub async fn publish(agent: Arc<Agent>) {
         let catalog_changed = match &mut watching {
             // What changed before it was watched is told at once.
             Some(_) if new_library => true,
-            Some((_, w)) => w.woken(&agent).await,
+            Some((_, w)) => w.woken(&agent, &mut joins).await,
             None => {
                 tokio::select! {
                     () = agent.library_set.notified() => {}
+                    Ok(()) = joins.changed() => {}
                     () = tokio::time::sleep(LOOK_EVERY) => {}
                 }
-                continue;
+                false
             }
         };
         if agent.events.receiver_count() > 0 {
@@ -131,13 +139,14 @@ impl Watching {
     /// Waits for a change, or for a new Library or `LOOK_EVERY`; says
     /// whether the Catalog changed. Checked first, so it is never left for
     /// a later round when another change comes with it.
-    async fn woken(&mut self, agent: &Agent) -> bool {
+    async fn woken(&mut self, agent: &Agent, joins: &mut watch::Receiver<()>) -> bool {
         tokio::select! {
             biased;
             // A Catalog gone waits for the next Library.
             true = self.catalog.next() => true,
             Ok(()) = self.health.changed() => false,
             Ok(()) = self.links.changed() => false,
+            Ok(()) = joins.changed() => false,
             () = agent.library_set.notified() => false,
             () = tokio::time::sleep(LOOK_EVERY) => false,
         }
@@ -154,18 +163,17 @@ pub async fn round(agent: &Agent, catalog_changed: bool) {
     let mut state = agent.publishing.lock().await;
     let State { told, own_disks } = &mut *state;
     let library = agent.library.lock().await;
-    let Some(library) = library.as_ref() else {
-        return;
-    };
-    let now = match look(agent, library, own_disks) {
-        Ok(now) => now,
-        Err(e) => return eprintln!("fridrive-agent: cannot work out the events: {e}"),
-    };
     let send = |event| {
         let seq = agent.events_seq.fetch_add(1, Ordering::SeqCst) + 1;
         drop(agent.events.send(Pushed { seq, event }));
     };
-    tell(send, told, now, catalog_changed);
+    if let Some(library) = library.as_ref() {
+        match look(agent, library, own_disks) {
+            Ok(now) => tell(&send, told, now, catalog_changed),
+            Err(e) => eprintln!("fridrive-agent: cannot work out the events: {e}"),
+        }
+    }
+    tell_joins_out(&send, told, agent.joins.list());
 }
 
 /// The state the events are about, now.
@@ -174,7 +182,7 @@ struct Now {
     stores: Vec<StoreStatus>,
     syncs: Vec<SyncStatus>,
     questions: u64,
-    asking: BTreeMap<String, Option<String>>,
+    asking: BTreeMap<String, JoinAsking>,
 }
 
 /// What `status` would say of it now.
@@ -191,8 +199,8 @@ fn look(
     let now_ms = now_ms();
     let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
     let alerts = agent.alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)?;
-    let asking = (joins_asked(library).into_iter())
-        .map(|j| (j.device, j.replaces))
+    let asking = (joins_asked(library)?.into_iter())
+        .map(|j| (j.device.clone(), j))
         .collect();
     // Found again only once the Store starts or stops failing; a Store
     // gone is forgotten.
@@ -236,7 +244,7 @@ fn same(told: &Alert, now: &Alert) -> bool {
 
 /// Sends what differs in `now` from what was `told`, and keeps `now` as
 /// told.
-fn tell(send: impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool) {
+fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool) {
     if catalog_changed {
         send(Event::CatalogChanged);
     }
@@ -280,11 +288,10 @@ fn tell(send: impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool) 
             questions: now.questions,
         });
     }
-    for (device, replaces) in &now.asking {
-        if !told.asking.contains_key(device) {
+    for (device, asking) in &now.asking {
+        if told.asking.get(device) != Some(asking) {
             send(Event::JoinAsked {
-                device: device.clone(),
-                replaces: replaces.clone(),
+                asking: asking.clone(),
             });
         }
     }
@@ -293,13 +300,26 @@ fn tell(send: impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool) 
             device: device.clone(),
         });
     }
-    *told = Told {
-        alerts,
-        stores,
-        syncs,
-        questions: now.questions,
-        asking: now.asking,
-    };
+    told.alerts = alerts;
+    told.stores = stores;
+    told.syncs = syncs;
+    told.questions = now.questions;
+    told.asking = now.asking;
+}
+
+/// Sends what differs in the requests to join this Device made, `now`,
+/// from what was `told`, and keeps them as told.
+fn tell_joins_out(send: &impl Fn(Event), told: &mut Told, now: Vec<JoinOut>) {
+    let now: BTreeMap<_, _> = now.into_iter().map(|j| (j.id.clone(), j)).collect();
+    for (id, join) in &now {
+        if told.joins_out.get(id) != Some(join) {
+            send(Event::JoinChanged { join: join.clone() });
+        }
+    }
+    for id in told.joins_out.keys().filter(|id| !now.contains_key(*id)) {
+        send(Event::JoinCleared { id: id.clone() });
+    }
+    told.joins_out = now;
 }
 
 /// Writes the events `heard` to one client's connection, through `out`,

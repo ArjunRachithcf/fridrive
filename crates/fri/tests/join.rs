@@ -224,6 +224,54 @@ fn a_rule_of_kinds_of_media_and_offsite_counts_reaches_a_third_device_through_th
     shows_rule(c.path(), rule);
 }
 
+/// `fri status` on the Device asked lists who asks to join, without the
+/// code, which the user reads on the Device joining; `fri refuse` turns
+/// it away, and `fri join` there says so (#164).
+#[test]
+fn a_device_asking_to_join_is_listed_and_can_be_refused() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
+    assert!(fri(a.path(), &["init"]).status.success());
+    let invite = fri(a.path(), &["invite"]);
+    let ticket = after(&text(invite.stdout), "fri join ");
+    let mut join = Running(
+        fri_command(b.path(), &["join", &ticket])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut shown = String::new();
+    let mut lines = BufReader::new(join.0.stdout.take().unwrap()).lines();
+    while !shown.contains("Waiting") {
+        shown += &lines.next().expect("`fri join` ended early").unwrap();
+        shown.push('\n');
+    }
+    let code = after(&shown, "fri approve ");
+
+    let status = text(fri(a.path(), &["status"]).stdout);
+    let asking = (status.lines())
+        .find(|l| l.starts_with("Joining:  Device "))
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!(asking.contains("asks to join"), "{status}");
+    assert!(!status.contains(&code), "{status}");
+    let device = after(asking, "Joining:  Device ");
+    // B shows where its request stands.
+    let b_status = text(fri(b.path(), &["status"]).stdout);
+    assert!(b_status.contains(&format!("approve {code}")), "{b_status}");
+
+    let refused = fri(a.path(), &["refuse", &device]);
+    assert!(refused.status.success(), "{}", text(refused.stderr));
+    assert!(text(refused.stdout).contains("Turned away"));
+    let ended = join.0.wait().unwrap();
+    assert!(!ended.success());
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut join.0.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("refused"), "{err}");
+    let b_status = text(fri(b.path(), &["status"]).stdout);
+    assert!(b_status.contains("did not go through"), "{b_status}");
+}
+
 #[test]
 fn approving_a_code_nobody_asked_with_says_so() {
     let a = tempfile::tempdir().unwrap();
