@@ -338,7 +338,7 @@ async fn restoring_into_a_missing_watched_folder_is_refused_and_trashes_nothing(
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::BUSY);
-    assert_eq!(e.reason(), Reason::FolderMissing);
+    assert_eq!(e.reason(), Reason::WatchedFolderMissing);
     assert_eq!(e.data.as_ref().unwrap().path, Some(folder.clone()));
     assert!(e.message.contains("is missing"), "{}", e.message);
     assert!(!folder.exists(), "the watched folder was recreated");
@@ -440,7 +440,7 @@ async fn a_folder_on_another_volume_is_missing_until_added_again() {
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::BUSY);
-    assert_eq!(e.reason(), Reason::FolderMissing);
+    assert_eq!(e.reason(), Reason::WatchedFolderMissing);
     std::fs::remove_file(folder.join("a.txt")).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);

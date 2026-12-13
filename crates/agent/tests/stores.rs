@@ -125,8 +125,10 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
         (status.rule, &status.unmeetable)
     );
     // Adding it again changes nothing, and says what it is.
+    assert!(!added.already_there);
     let again = client.add_store(&disk, true).await.unwrap().unwrap();
     assert_eq!(again.store.id, added.store.id);
+    assert!(again.already_there);
     client
         .set_rule(Rule {
             min_copies: 2,
@@ -254,13 +256,13 @@ async fn a_store_never_overlaps_a_watched_folder_or_fridrives_own_storage() {
     std::fs::create_dir(&inside).unwrap();
     let why = invalid(
         client.add_store(&inside, true).await,
-        Reason::OverlapsWatched,
+        Reason::OverlapsWatchedFolder,
     );
     assert!(why.contains("watched folder"), "{why}");
     // Each case names its reason and the place it clashes with.
     let error = refused(client.add_store(&watched, true).await);
     assert_eq!(error.code, RpcError::INVALID_PARAMS);
-    assert_eq!(error.reason(), Reason::OverlapsWatched);
+    assert_eq!(error.reason(), Reason::OverlapsWatchedFolder);
     assert_eq!(error.data.unwrap().path, Some(photos.clone()));
     let reason = refused_by(client.add_store(&home.join("vault"), true).await);
     assert_eq!(reason, Reason::OwnStorage);
@@ -277,6 +279,23 @@ async fn a_store_never_overlaps_a_watched_folder_or_fridrives_own_storage() {
         (Some(store.id), Some(disk.clone()))
     );
     assert_eq!(client.status().await.unwrap().stores.len(), 2);
+}
+
+/// A folder this user may not write in is refused as taking no writes,
+/// as the Store would be shown failing (`FailingKind::TakesNoWrites`).
+#[tokio::test]
+async fn a_store_folder_that_takes_no_writes_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = client_refusal(&agent, &disk).await;
+    std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(refused, Reason::TakesNoWrites);
+}
+
+async fn client_refusal(agent: &RunningAgent, disk: &Path) -> Reason {
+    refused_by(agent.client().await.add_store(disk, true).await)
 }
 
 /// A folder watched comes back with how many Files the Library holds in
@@ -329,7 +348,7 @@ async fn a_folder_already_another_store_is_refused() {
     let agent = started_with_library(&home).await;
     let why = invalid(
         agent.client().await.add_store(&disk, true).await,
-        Reason::AnotherStore,
+        Reason::OtherLibraryStore,
     );
     assert!(why.contains("another Store"), "{why}");
 }

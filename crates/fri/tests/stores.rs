@@ -101,6 +101,18 @@ fn fri_store_add_on_the_same_disk_says_how_to_add_it_anyway() {
         disk.display()
     );
     assert!(said.ends_with(&step), "{said}");
+
+    // Added, then added again: said to be already there.
+    let add = ["store", "add", "--same-disk", disk.to_str().unwrap()];
+    assert!(fri(&home, &add).status.success());
+    let out = fri(&home, &add);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    let already = format!(
+        "Already keeping Copies in {} (external disk, not offsite).\n",
+        disk.display()
+    );
+    assert!(said.starts_with(&already), "{said}");
 }
 
 #[test]

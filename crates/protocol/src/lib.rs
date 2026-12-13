@@ -976,6 +976,11 @@ pub struct StoreAdded {
     pub rule: Option<Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeetable: Option<Unmeetable>,
+    /// Whether this Device already reached it there, so nothing changed;
+    /// it may be failing or being retired all the same, as `store` says.
+    /// A Store moved to this place, or taken over, is not already there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_there: bool,
 }
 
 /// Result of the `init` call: the Recovery phrase. `init` keeps returning it
@@ -1398,7 +1403,7 @@ pub enum Reason {
     /// `path`.
     OverlapsStore,
     /// It overlaps a watched folder, as `path`.
-    OverlapsWatched,
+    OverlapsWatchedFolder,
     /// On the same disk as this Device's Vault, its system or another of
     /// its Stores; asking for a Store on the same disk adds it anyway.
     SameDisk,
@@ -1410,10 +1415,18 @@ pub enum Reason {
     /// It is a Store of this Library that another Device added, whose
     /// record has not reached this Device yet (`BUSY`): `store`, `device`.
     StoreNotHereYet,
-    /// It holds another Store's marker, as of another Library.
-    AnotherStore,
-    /// It cannot be used as a Store: its marker cannot be read or written,
-    /// or Proton Drive refused it.
+    /// It holds the marker of another Library's Store.
+    OtherLibraryStore,
+    /// It is not there, or its marker cannot be read, as on a disk not
+    /// connected (as `FailingKind::NotThere`).
+    StoreNotThere,
+    /// Its disk takes no writes: mounted read-only, or this user may not
+    /// write there (as `FailingKind::TakesNoWrites`).
+    TakesNoWrites,
+    /// Its disk has no room left (as `FailingKind::Full`).
+    StoreFull,
+    /// It cannot be used as a Store for another reason, said in words, as
+    /// when the Proton Drive CLI refused it (as `FailingKind::Other`).
     StoreUnusable,
     /// The Proton Drive CLI has no session (`SIGNED_OUT`).
     SignedOut,
@@ -1453,7 +1466,7 @@ pub enum Reason {
     /// (`NOT_FOUND`).
     NoSuchVersion,
     /// `path` is in no watched folder (`NOT_FOUND`).
-    NotWatched,
+    NotInWatchedFolder,
     /// The file at `path` here is not the File FriDrive lists there,
     /// which is at the path as said in words, if any (`NOT_FOUND`).
     NotTheListedFile,
@@ -1463,22 +1476,23 @@ pub enum Reason {
     /// (`BUSY`).
     BeingWritten,
     /// The watched folder `path` is missing (`BUSY`).
-    FolderMissing,
+    WatchedFolderMissing,
     /// The disk the file at `path` was on is not connected (`BUSY`).
     DiskMissing,
     /// The file at `path` changed while it was being written to; try again
     /// (`BUSY`).
     ChangedMeanwhile,
-    /// `path` is no longer a file.
+    /// `path` is no longer a file, as when a folder took its place
+    /// (`INVALID_PARAMS`).
     NotAFile,
     /// No Device or Store holding it could be reached (`UNREACHABLE`).
     Unreachable,
 
     // Joining and recovering.
     /// No Device is asking to join with the code given (`NOT_FOUND`).
-    NoSuchRequest,
-    /// No request to join is out (`JOIN_FAILED`).
-    NoJoinOut,
+    NoSuchJoinRequest,
+    /// No join request of this Device is out (`JOIN_FAILED`).
+    NoJoinRequestOut,
     /// The code was already typed back here (`JOIN_FAILED`).
     AlreadyTypedBack,
     /// The request replaces no Device, though one was named

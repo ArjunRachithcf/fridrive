@@ -1756,7 +1756,7 @@ impl Source {
         let on_disk = match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
                 return Err(refused(
-                    RpcError::INTERNAL,
+                    RpcError::INVALID_PARAMS,
                     Reason::NotAFile,
                     &path,
                     format!(
@@ -1916,7 +1916,7 @@ impl Source {
             .ok_or_else(|| {
                 refused(
                     RpcError::NOT_FOUND,
-                    Reason::NotWatched,
+                    Reason::NotInWatchedFolder,
                     path,
                     format!("{} is not in a watched folder", path.display()),
                 )
@@ -1924,7 +1924,7 @@ impl Source {
         if !self.present(&root) {
             return Err(refused(
                 RpcError::BUSY,
-                Reason::FolderMissing,
+                Reason::WatchedFolderMissing,
                 &root,
                 format!("{} is missing; reconnect it and try again", root.display()),
             ));

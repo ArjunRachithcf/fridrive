@@ -470,7 +470,7 @@ impl Agent {
             .find(|watched| overlap(&folder, watched))
         {
             return Err(invalid(
-                Reason::OverlapsWatched,
+                Reason::OverlapsWatchedFolder,
                 format!(
                     "{} overlaps the watched folder {}; a Store's packs are not Files",
                     folder.display(),
@@ -485,7 +485,7 @@ impl Agent {
         };
         let stores = library.catalog.read(Stores).map_err(internal)?;
         if let Some(there) = stores.iter().find(|s| s.kind == kind) {
-            return self.store_added(library, there.store);
+            return self.store_added(library, there.store, true);
         }
         // The Store this Library already knows in this folder, when its
         // drive is now mounted somewhere else.
@@ -592,12 +592,18 @@ impl Agent {
             .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
-        self.store_added(library, store)
+        self.store_added(library, store, false)
     }
 
     /// What `add_store` and `add_proton_store` return: the Store `store`
-    /// as `status` lists it, and the Rule with what it still needs.
-    fn store_added(&self, library: &Library, store: StoreId) -> Result<Value, RpcError> {
+    /// as `status` lists it, whether it was `already_there`, and the Rule
+    /// with what it still needs.
+    fn store_added(
+        &self,
+        library: &Library,
+        store: StoreId,
+        already_there: bool,
+    ) -> Result<Value, RpcError> {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
@@ -620,6 +626,7 @@ impl Agent {
                 offsite: r.offsite,
             }),
             unmeetable,
+            already_there,
         }))
     }
 
@@ -643,7 +650,7 @@ impl Agent {
         if let Some(there) = stores.iter().find(|s| s.kind == kind) {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
-            return self.store_added(library, there.store);
+            return self.store_added(library, there.store, true);
         }
         let cli = fridrive_protocol::proton_cli();
         let (library_id, recorded) = (id.clone(), stores.clone());
@@ -708,7 +715,7 @@ impl Agent {
             .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
-        self.store_added(library, store)
+        self.store_added(library, store, false)
     }
 
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
@@ -1007,7 +1014,7 @@ impl Agent {
         let Some(joining) = self.joining.lock().await.take() else {
             return Err(rpc_error(
                 RpcError::JOIN_FAILED,
-                Reason::NoJoinOut,
+                Reason::NoJoinRequestOut,
                 "no request to join is out",
             )
             .next(Next::Join {
@@ -1104,7 +1111,7 @@ impl Agent {
             }
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
-                Reason::NoSuchRequest,
+                Reason::NoSuchJoinRequest,
                 format!("no Device is asking to join with the code {code}"),
             )),
             Err(link::Refusal::Failed(why)) => Err(join_failed(why)),
@@ -1502,13 +1509,7 @@ impl Agent {
 
     async fn confirm_phrase(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(|| {
-            rpc_error(
-                RpcError::INTERNAL,
-                Reason::NoLibrary,
-                "there is no Library on this Device",
-            )
-        })?;
+        let library = library.as_ref().ok_or_else(no_library)?;
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
     }
@@ -2054,8 +2055,11 @@ fn store_error(e: fridrive_store::Error) -> RpcError {
         Error::SignedOut => {
             return rpc_error(RpcError::SIGNED_OUT, Reason::SignedOut, e.to_string());
         }
-        Error::Unusable(Unusable::AnotherStore, _) => Reason::AnotherStore,
-        _ => Reason::StoreUnusable,
+        Error::Unusable(Unusable::AnotherStore, _) => Reason::OtherLibraryStore,
+        Error::Unusable(Unusable::NotThere, _) => Reason::StoreNotThere,
+        Error::Unusable(Unusable::TakesNoWrites, _) => Reason::TakesNoWrites,
+        Error::Unusable(Unusable::Full, _) => Reason::StoreFull,
+        Error::Differs(_) | Error::Failed(_) => Reason::StoreUnusable,
     };
     invalid(reason, e.to_string())
 }

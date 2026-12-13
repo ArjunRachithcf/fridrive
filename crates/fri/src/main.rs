@@ -812,6 +812,7 @@ async fn added(
                 store,
                 rule: status.rule,
                 unmeetable: status.unmeetable,
+                already_there: false,
             }
         }
     };
@@ -821,7 +822,12 @@ async fn added(
         "not offsite"
     };
     let media = media_name(added.store.media);
-    println!("Keeping Copies in {what} ({media}, {offsite}).");
+    let keeping = match added.already_there {
+        true => "Already keeping",
+        false => "Keeping",
+    };
+    let failing = failing("cannot be used", added.store.failing.as_ref());
+    println!("{keeping} Copies in {what} ({media}, {offsite}){failing}.");
     print!("{}", render_needs(added.rule, added.unmeetable.as_ref()));
     Ok(())
 }
