@@ -124,10 +124,16 @@ impl Told {
         }
     }
 
+    /// Asks `device` again at its next sync, as after it was too busy to
+    /// answer, which says nothing of what FriDrive it runs.
+    pub fn ask_soon(&self, device: DeviceId) {
+        self.asked.lock().expect("never poisoned").remove(&device);
+    }
+
     /// Keeps what `device` told, written to disk when it changed, and
-    /// forgets every Device not in `current`, such as one removed.
+    /// forgets every Device in `removed`, which never comes back.
     /// Returns whether what is kept changed.
-    pub fn learn(&self, device: DeviceId, about: About, current: &[DeviceId]) -> bool {
+    pub fn learn(&self, device: DeviceId, about: About, removed: &[DeviceId]) -> bool {
         self.asked
             .lock()
             .expect("never poisoned")
@@ -135,11 +141,11 @@ impl Told {
         let about = about.checked();
         let mut known = self.known.lock().expect("never poisoned");
         let before = known.len();
-        known.retain(|d, _| current.contains(d));
+        known.retain(|d, _| !removed.contains(d));
         if known.len() == before && known.get(&device) == Some(&about) {
             return false;
         }
-        if current.contains(&device) {
+        if !removed.contains(&device) {
             known.insert(device, about);
         }
         let all: Vec<(String, &About)> = (known.iter())
@@ -176,13 +182,13 @@ mod tests {
         let path = home.path().join("told.json");
         let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
         let told = Told::open(path.clone());
-        assert!(told.learn(a, about("studio", "macos"), &[a, b]));
-        assert!(told.learn(b, about("desk", "linux"), &[a, b]));
-        assert!(!told.learn(b, about("desk", "linux"), &[a, b]));
+        assert!(told.learn(a, about("studio", "macos"), &[]));
+        assert!(told.learn(b, about("desk", "linux"), &[]));
+        assert!(!told.learn(b, about("desk", "linux"), &[]));
         let told = Told::open(path.clone());
         assert_eq!(told.of(a), Some(about("studio", "macos")));
         // A removed: forgotten once B tells again.
-        assert!(told.learn(b, about("desk", "linux"), &[b]));
+        assert!(told.learn(b, about("desk", "linux"), &[a]));
         assert_eq!(Told::open(path).of(a), None);
     }
 
@@ -216,8 +222,11 @@ mod tests {
         let told = Told::open(home.path().join("told.json"));
         let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
         assert!(told.to_ask(a) && told.to_ask(b));
-        told.learn(a, about("studio", "macos"), &[a, b]);
-        // B gave no answer: not asked at every sync.
+        told.learn(a, about("studio", "macos"), &[]);
+        // B gave no answer: not asked at every sync, unless it was only
+        // too busy.
         assert!(!told.to_ask(a) && !told.to_ask(b));
+        told.ask_soon(b);
+        assert!(told.to_ask(b));
     }
 }

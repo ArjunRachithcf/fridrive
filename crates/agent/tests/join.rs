@@ -312,6 +312,13 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
     );
     assert_eq!(err.code, RpcError::NOT_FOUND);
     assert_eq!(err.reason(), Reason::NoSuchDevice);
+
+    // A removing B is pushed to A's clients as B gone.
+    a_client.remove_device(&b_id).await.unwrap();
+    let gone = |e: &Event| matches!(e, Event::DeviceGone { device } if *device == b_id);
+    while !gone(&next(&mut a_events).await) {}
+    let devices = a_client.devices().await.unwrap().devices;
+    assert!(devices.iter().all(|d| d.device != b_id), "{devices:?}");
 }
 
 /// A client that subscribes while a Device already asks to join finds it

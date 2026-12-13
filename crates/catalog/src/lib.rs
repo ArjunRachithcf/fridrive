@@ -632,15 +632,20 @@ pub fn device_name(name: &str) -> std::result::Result<(), String> {
     }
 }
 
-/// Whether `c` is an invisible formatting character (Unicode's format
-/// characters, `Cf`, as they occur in names): soft hyphen, zero-width
-/// spaces and joiners, direction marks, embeddings, overrides and
-/// isolates, and the byte-order mark.
+/// Whether `c` is an invisible formatting character that can reorder or
+/// hide the text around it: the direction embeddings, overrides and
+/// isolates, the zero-width space, word joiner and other invisible
+/// operators, the byte-order mark, the soft hyphen and interlinear
+/// annotations. Allowed, as real names need them: the zero-width joiner
+/// and non-joiner (emoji sequences such as "👩‍💻", Persian, Indic
+/// conjuncts), the direction marks (a Hebrew or Arabic name beside
+/// digits), and tag characters (subdivision flags such as Scotland's),
+/// which show nothing apart from such a flag.
 fn invisible(c: char) -> bool {
     matches!(c,
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}')
 }
 
 /// When this Catalog last heard of each Device in the Library, by any path:

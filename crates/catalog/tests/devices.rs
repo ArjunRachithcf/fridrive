@@ -318,6 +318,29 @@ async fn a_name_that_is_blank_padded_too_long_or_holds_a_control_or_invisible_ch
     assert_eq!(name_of(&a, a_id), Some("n".repeat(64)));
 }
 
+/// What real names need is allowed: zero-width joiners in emoji sequences
+/// and non-joiners in Persian, direction marks beside digits, and the tag
+/// characters of a subdivision flag.
+#[tokio::test]
+async fn names_that_need_joiners_marks_or_tags_are_taken() {
+    let (a, a_id, _) = open_at(1, 1_000);
+    a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
+        .await
+        .unwrap();
+    for name in [
+        "👨\u{200d}💻 Work",
+        "👩\u{200d}👩\u{200d}👧 Family iPad",
+        "لپ\u{200c}تاپ",
+        "מחשב\u{200f} 2",
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f} Laptop",
+    ] {
+        a.record(Origin::User, vec![named(a_id, name)])
+            .await
+            .unwrap_or_else(|e| panic!("{name:?}: {e:?}"));
+        assert_eq!(name_of(&a, a_id).as_deref(), Some(name));
+    }
+}
+
 #[tokio::test]
 async fn a_removed_device_is_named_no_more_and_keeps_the_name_it_had() {
     let (a, a_id, _) = open_at(1, 1_000);

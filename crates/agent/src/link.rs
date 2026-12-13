@@ -1058,8 +1058,9 @@ impl Links {
         self.shared.changed.send_replace(());
     }
 
-    /// Wakes after a Device starts or stops asking to join, or joining
-    /// through another ends (`joining`), coalesced.
+    /// Wakes after a Device starts or stops asking to join, joining
+    /// through another ends (`joining`), or a Device told something new of
+    /// itself (`told`), coalesced.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.shared.changed.subscribe()
     }
@@ -1233,11 +1234,13 @@ impl Links {
         self.told.of(device)
     }
 
-    /// Asks `device` what it is, and keeps what it says. A failure is
-    /// asked again after the next sync.
+    /// Asks `device` what it is, and keeps what it says. One that gives no
+    /// answer is asked again an hour later (`Told::to_ask`), or at the
+    /// next sync if it was only too busy.
     async fn ask_about(self, device: DeviceId) {
         let asked = async {
-            let conn = connect(&self.endpoint, self.addresses.of(device)?, ABOUT_ALPN).await?;
+            let to = self.addresses.of(device).map_err(|e| (e, false))?;
+            let conn = (connect(&self.endpoint, to, ABOUT_ALPN).await).map_err(|e| (e, false))?;
             let told = async {
                 let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
                 write_paced(&mut send, &[0]).await?;
@@ -1246,17 +1249,28 @@ impl Links {
                 serde_json::from_slice::<About>(&bytes).map_err(|e| e.to_string())
             }
             .await;
+            let busy = matches!(conn.close_reason(),
+                Some(ConnectionError::ApplicationClosed(close))
+                    if close.error_code == TOO_MANY_REQUESTS.into());
             conn.close(0u32.into(), b"done");
-            told
+            told.map_err(|e| (e, busy))
         }
         .await;
-        // No answer, as from an Agent before `About` that refuses the
-        // Link: `Told::to_ask` leaves it a while before asking again.
-        let Ok(about) = asked else { return };
-        let Ok(current) = self.catalog.read(Devices) else {
+        let about = match asked {
+            Ok(about) => about,
+            Err((_, true)) => return self.told.ask_soon(device),
+            // As from an Agent before `About`, which refuses the Link.
+            Err((e, false)) => {
+                eprintln!("fridrive-agent: Device {device} did not say what it is: {e}");
+                return;
+            }
+        };
+        // Only removed Devices are forgotten: one approved meanwhile is
+        // never dropped for not being read yet.
+        let Ok(removed) = self.catalog.read(Removed) else {
             return;
         };
-        if self.told.learn(device, about, &current) {
+        if self.told.learn(device, about, &removed) {
             // For the events, which tell the Device as `devices` lists it.
             self.shared.changed.send_replace(());
         }
