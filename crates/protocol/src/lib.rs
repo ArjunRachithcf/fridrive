@@ -956,6 +956,28 @@ pub struct Add {
     pub folder: PathBuf,
 }
 
+/// Result of the `add` call: the folder now watched, as the Agent resolved
+/// it, and how many Files in it the Library holds once it is scanned; a
+/// file still being written is counted once it is recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watched {
+    pub folder: PathBuf,
+    pub files: u64,
+}
+
+/// Result of the `add_store` and `add_proton_store` calls: the Store, as
+/// `status` lists it, with its id, media and whether it is offsite, and
+/// the Rule with what the Library's Stores still lack to meet it, as
+/// `status` gives them, now that it is added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreAdded {
+    pub store: StoreStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeetable: Option<Unmeetable>,
+}
+
 /// Result of the `init` call: the Recovery phrase. `init` keeps returning it
 /// until the client calls `confirm_phrase` after showing it; from then on
 /// `init` refuses with `LIBRARY_EXISTS`.
@@ -1305,15 +1327,192 @@ pub struct RpcError {
     /// In English; it names no `fri` command (ADR 0026).
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<ErrorData>,
+    pub data: Option<Box<ErrorData>>,
 }
 
-/// What an error carries besides its code and message.
+/// What an error carries besides its code and message: which case it is,
+/// what it is about, and the step to take, if any (ADR 0026). Each field
+/// beside `reason` is there only where the reason's docs name it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorData {
+    /// Which case it is, of the many one code covers. Every error the
+    /// Agent sends names one.
+    #[serde(default, skip_serializing_if = "Reason::is_other")]
+    pub reason: Reason,
     /// What the user can do about it, when there is a step to take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Next>,
+    /// The path it is about, as its reason says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The Store it is about, by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// The Device it is about, by its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// What a name or the start of an id given fits, more than one, by
+    /// their ids or keys, for the user to pick from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+    /// How many Versions it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<u64>,
+}
+
+/// Which case an error is, of the many its code covers: stable, so a
+/// client can point at the field at fault or offer the fix, and word it in
+/// its own language (ADR 0026). What each comes with in `ErrorData` is
+/// said beside it; `path` is the path given unless said otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    // The request itself.
+    /// The line is not JSON (`PARSE_ERROR`).
+    NotJson,
+    /// The line is JSON but not a JSON-RPC 2.0 request (`INVALID_REQUEST`).
+    NotJsonRpc,
+    /// The line is over the length the Agent reads (`INVALID_REQUEST`).
+    TooLong,
+    /// No such method (`METHOD_NOT_FOUND`).
+    UnknownMethod,
+    /// The parameters do not fit the method (`INVALID_PARAMS`).
+    BadParams,
+
+    // The Library.
+    /// There is no Library on this Device yet (`NO_LIBRARY`).
+    NoLibrary,
+    /// This Device already has a Library (`LIBRARY_EXISTS`).
+    LibraryExists,
+
+    // A folder or place given.
+    /// Not an absolute path.
+    NotAbsolute,
+    /// It cannot be opened, as when it is not there.
+    CannotOpen,
+    /// Not a folder; `path` is the folder that should be one.
+    NotAFolder,
+    /// In or around FriDrive's own storage.
+    OwnStorage,
+    /// It overlaps a Store of this Device: `store`, and its folder as
+    /// `path`.
+    OverlapsStore,
+    /// It overlaps a watched folder, as `path`.
+    OverlapsWatched,
+    /// On the same disk as this Device's Vault, its system or another of
+    /// its Stores; asking for a Store on the same disk adds it anyway.
+    SameDisk,
+    /// It was a Store of this Library, retired since: `store`.
+    RetiredStore,
+    /// It is already a Store of this Library, which another Device
+    /// reaches: `store`, `device`.
+    StoreOfAnotherDevice,
+    /// It is a Store of this Library that another Device added, whose
+    /// record has not reached this Device yet (`BUSY`): `store`, `device`.
+    StoreNotHereYet,
+    /// It holds another Store's marker, as of another Library.
+    AnotherStore,
+    /// It cannot be used as a Store: its marker cannot be read or written,
+    /// or Proton Drive refused it.
+    StoreUnusable,
+    /// The Proton Drive CLI has no session (`SIGNED_OUT`).
+    SignedOut,
+    /// Something is already there.
+    AlreadyExists,
+    /// It names no file, such as `/`.
+    NamesNoFile,
+    /// It cannot be written.
+    CannotWrite,
+
+    // The Rule.
+    /// The Rule asked for cannot hold, such as 0 Copies.
+    BadRule,
+
+    // Devices, Stores and questions named.
+    /// No Device of the Library fits what was given (`NOT_FOUND`).
+    NoSuchDevice,
+    /// The Device asked cannot remove itself: `device`.
+    RemovesItself,
+    /// What was given fits more than one: `candidates`.
+    Ambiguous,
+    /// No Store of the Library fits what was given (`NOT_FOUND`).
+    NoSuchStore,
+    /// A Vault is not retired; its Device is removed instead: `store`,
+    /// `device`.
+    VaultNotRetired,
+    /// The Store holds the only Copy of some Versions, lost if it is
+    /// retired: `store`, `versions`.
+    OnlyCopies,
+    /// No question in the Review queue fits what was given (`NOT_FOUND`).
+    NoSuchQuestion,
+
+    // Files and Versions.
+    /// FriDrive has no File at `path` (`NOT_FOUND`).
+    NoSuchFile,
+    /// FriDrive has no Version of the File at `path` at the time asked
+    /// (`NOT_FOUND`).
+    NoSuchVersion,
+    /// `path` is in no watched folder (`NOT_FOUND`).
+    NotWatched,
+    /// The file at `path` here is not the File FriDrive lists there,
+    /// which is at the path as said in words, if any (`NOT_FOUND`).
+    NotTheListedFile,
+    /// The Version asked for is not on this Device (`NOT_FOUND`).
+    NotOnDevice,
+    /// The file at `path` is being written; try again once it stops
+    /// (`BUSY`).
+    BeingWritten,
+    /// The watched folder `path` is missing (`BUSY`).
+    FolderMissing,
+    /// The disk the file at `path` was on is not connected (`BUSY`).
+    DiskMissing,
+    /// The file at `path` changed while it was being written to; try again
+    /// (`BUSY`).
+    ChangedMeanwhile,
+    /// `path` is no longer a file.
+    NotAFile,
+    /// No Device or Store holding it could be reached (`UNREACHABLE`).
+    Unreachable,
+
+    // Joining and recovering.
+    /// No Device is asking to join with the code given (`NOT_FOUND`).
+    NoSuchRequest,
+    /// No request to join is out (`JOIN_FAILED`).
+    NoJoinOut,
+    /// The code was already typed back here (`JOIN_FAILED`).
+    AlreadyTypedBack,
+    /// The request replaces no Device, though one was named
+    /// (`JOIN_FAILED`).
+    ReplacesNone,
+    /// The request replaces a Device, `device`, which was not named or
+    /// not named rightly (`JOIN_FAILED`).
+    ReplacesDevice,
+    /// The join did not go through, as said in words (`JOIN_FAILED`).
+    JoinFailed,
+    /// Not a Recovery phrase (`RECOVER_FAILED`).
+    NotAPhrase,
+    /// The recovery did not go through, as said in words
+    /// (`RECOVER_FAILED`).
+    RecoverFailed,
+
+    // The Agent itself.
+    /// Watching folders has stopped (`INTERNAL`).
+    WatcherStopped,
+    /// The Library changed while the call ran (`INTERNAL`).
+    LibraryChanged,
+    /// Something failed inside the Agent, as said in words (`INTERNAL`).
+    Internal,
+
+    /// A reason this client does not know, from a newer Agent, or none.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl Reason {
+    fn is_other(&self) -> bool {
+        *self == Reason::Other
+    }
 }
 
 impl RpcError {
@@ -1325,10 +1524,55 @@ impl RpcError {
         }
     }
 
+    fn data_mut(&mut self) -> &mut ErrorData {
+        self.data.get_or_insert_with(Box::default)
+    }
+
+    /// This error, as the case `reason`.
+    pub fn because(mut self, reason: Reason) -> RpcError {
+        self.data_mut().reason = reason;
+        self
+    }
+
     /// This error, with `next` as the step the user can take.
     pub fn next(mut self, next: Next) -> RpcError {
-        self.data.get_or_insert_with(ErrorData::default).next = Some(next);
+        self.data_mut().next = Some(next);
         self
+    }
+
+    /// This error, about the path `path`.
+    pub fn path(mut self, path: impl Into<PathBuf>) -> RpcError {
+        self.data_mut().path = Some(path.into());
+        self
+    }
+
+    /// This error, about the Store `store`, by its id.
+    pub fn store(mut self, store: impl ToString) -> RpcError {
+        self.data_mut().store = Some(store.to_string());
+        self
+    }
+
+    /// This error, about the Device `device`, by its key.
+    pub fn device(mut self, device: impl ToString) -> RpcError {
+        self.data_mut().device = Some(device.to_string());
+        self
+    }
+
+    /// This error, with what a name given fits.
+    pub fn candidates(mut self, candidates: Vec<String>) -> RpcError {
+        self.data_mut().candidates = candidates;
+        self
+    }
+
+    /// This error, about `versions` Versions.
+    pub fn versions(mut self, versions: u64) -> RpcError {
+        self.data_mut().versions = Some(versions);
+        self
+    }
+
+    /// Which case the error is; `Reason::Other` if it names none.
+    pub fn reason(&self) -> Reason {
+        self.data.as_ref().map_or(Reason::Other, |d| d.reason)
     }
 
     /// The step the user can take, if the error names one.
@@ -1569,16 +1813,17 @@ impl Client {
         self.call(method::INIT, Value::Null).await
     }
 
-    pub async fn add(&mut self, folder: &Path) -> Result<(), ClientError> {
+    /// The folder watched; `None` from an Agent that returns nothing, as
+    /// before ADR 0026's errors slice.
+    pub async fn add(&mut self, folder: &Path) -> Result<Option<Watched>, ClientError> {
         let params = Add {
             folder: folder.to_owned(),
         };
-        self.call::<Value>(
+        self.call(
             method::ADD,
             serde_json::to_value(params).expect("serialises"),
         )
         .await
-        .map(drop)
     }
 
     pub async fn versions(&mut self, file: &Path) -> Result<FileVersions, ClientError> {
@@ -1604,29 +1849,38 @@ impl Client {
         .await
     }
 
-    pub async fn add_store(&mut self, folder: &Path, same_disk: bool) -> Result<(), ClientError> {
+    /// The Store added; `None` from an Agent that returns nothing, as
+    /// before ADR 0026's errors slice.
+    pub async fn add_store(
+        &mut self,
+        folder: &Path,
+        same_disk: bool,
+    ) -> Result<Option<StoreAdded>, ClientError> {
         let params = AddStore {
             folder: folder.to_owned(),
             same_disk,
         };
-        self.call::<Value>(
+        self.call(
             method::ADD_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await
-        .map(drop)
     }
 
-    pub async fn add_proton_store(&mut self, folder: &str) -> Result<(), ClientError> {
+    /// The Store added; `None` from an Agent that returns nothing, as
+    /// before ADR 0026's errors slice.
+    pub async fn add_proton_store(
+        &mut self,
+        folder: &str,
+    ) -> Result<Option<StoreAdded>, ClientError> {
         let params = AddProtonStore {
             folder: folder.to_owned(),
         };
-        self.call::<Value>(
+        self.call(
             method::ADD_PROTON_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await
-        .map(drop)
     }
 
     pub async fn set_rule(&mut self, rule: Rule) -> Result<RuleSet, ClientError> {

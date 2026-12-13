@@ -84,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fridrive_catalog::{
     Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
 };
-use fridrive_protocol::{Next, ProblemKind, Restored, shown_time};
+use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, shown_time};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -211,12 +211,16 @@ enum Msg {
 /// Why a restore did not happen.
 #[derive(Debug)]
 pub enum RestoreError {
-    /// No File at that path, or no Version of it at that time, and what
-    /// the user can do instead, if anything.
-    NotFound(String, Option<Next>),
-    /// The File is being written, or its watched folder is missing.
-    Busy(String),
+    /// Refused, as the client is told: no File at that path, or no
+    /// Version of it at that time (`NOT_FOUND`), or the File is being
+    /// written, or its watched folder is missing (`BUSY`), with its reason.
+    Refused(RpcError),
     Failed(String),
+}
+
+/// A restore refused with `code` for `reason`, about the path `path`.
+fn refused(code: i64, reason: Reason, path: &Path, why: String) -> RestoreError {
+    RestoreError::Refused(RpcError::new(code, why).because(reason).path(path))
 }
 
 impl From<String> for RestoreError {
@@ -317,7 +321,12 @@ impl Folders {
     /// Brings back the Version the File at `path` (absolute) had at `at_ms`:
     /// the newest one recorded at or before then. See the module docs.
     pub async fn restore(&self, path: PathBuf, at_ms: u64) -> Result<Restored, RestoreError> {
-        let stopped = || RestoreError::Failed("the folder watcher has stopped".into());
+        let stopped = || {
+            RestoreError::Refused(
+                RpcError::new(RpcError::INTERNAL, "the folder watcher has stopped")
+                    .because(Reason::WatcherStopped),
+            )
+        };
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Msg::Restore { path, at_ms, reply })
@@ -1694,7 +1703,12 @@ impl Source {
         self.look_at_changes(&mut BTreeSet::from([path.clone()]));
         let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
         let file = self.file_at(&path)?.ok_or_else(|| {
-            RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()), None)
+            refused(
+                RpcError::NOT_FOUND,
+                Reason::NoSuchFile,
+                &path,
+                format!("FriDrive has no File at {}", path.display()),
+            )
         })?;
         // `fri versions` and `fri get` name Files as the Library lists
         // them; restore only where that is the File on this disk, so the
@@ -1713,13 +1727,15 @@ impl Source {
                 Some(named) => format!("FriDrive lists it as {}", named.display()),
                 None => "FriDrive lists it at no path".into(),
             };
-            return Err(RestoreError::NotFound(
+            return Err(refused(
+                RpcError::NOT_FOUND,
+                Reason::NotTheListedFile,
+                &path,
                 format!(
                     "{} on this Device is not the File FriDrive lists at that path \
                      ({named}); rename it to that name here to restore it",
                     path.display()
                 ),
-                None,
             ));
         }
         let disk_missing = self
@@ -1727,18 +1743,27 @@ impl Source {
             .and_then(|seen| seen.volume)
             .is_some_and(|volume| volume_of_nearest(&path) != Some(volume));
         if disk_missing {
-            return Err(RestoreError::Busy(format!(
-                "the disk {} was on is not connected; connect it and try again",
-                path.display()
-            )));
+            return Err(refused(
+                RpcError::BUSY,
+                Reason::DiskMissing,
+                &path,
+                format!(
+                    "the disk {} was on is not connected; connect it and try again",
+                    path.display()
+                ),
+            ));
         }
         let on_disk = match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
-                return Err(format!(
-                    "{} is no longer a file; nothing was restored",
-                    path.display()
-                )
-                .into());
+                return Err(refused(
+                    RpcError::INTERNAL,
+                    Reason::NotAFile,
+                    &path,
+                    format!(
+                        "{} is no longer a file; nothing was restored",
+                        path.display()
+                    ),
+                ));
             }
             Ok(meta) => Some(Stat::of(&meta)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1758,10 +1783,15 @@ impl Source {
                     && seen.changed_ns == stat.changed_ns
             });
             if !recorded {
-                return Err(RestoreError::Busy(format!(
-                    "{} is being written; try again once it stops",
-                    path.display()
-                )));
+                return Err(refused(
+                    RpcError::BUSY,
+                    Reason::BeingWritten,
+                    &path,
+                    format!(
+                        "{} is being written; try again once it stops",
+                        path.display()
+                    ),
+                ));
             }
         }
         let trashed = self
@@ -1773,13 +1803,16 @@ impl Source {
         let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
         let Some(chosen) = versions.iter().rev().find(|v| v.recorded_ms <= at_ms) else {
             let first = versions.first().map_or(0, |v| v.recorded_ms);
-            return Err(RestoreError::NotFound(
-                format!(
-                    "FriDrive has no Version of {} from before {}, when it first recorded it",
-                    path.display(),
-                    shown_time(first)
-                ),
-                Some(Next::Versions { file: path }),
+            let why = format!(
+                "FriDrive has no Version of {} from before {}, when it first recorded it",
+                path.display(),
+                shown_time(first)
+            );
+            return Err(RestoreError::Refused(
+                RpcError::new(RpcError::NOT_FOUND, why)
+                    .because(Reason::NoSuchVersion)
+                    .path(&path)
+                    .next(Next::Versions { file: path }),
             ));
         };
         let newest = versions.last().expect("holds the chosen one");
@@ -1814,14 +1847,18 @@ impl Source {
                     None,
                 ),
             };
-            return Err(RestoreError::NotFound(
-                format!(
-                    "the Version of {} from {} is not on this Device{how}",
-                    path.display(),
-                    shown_time(chosen.recorded_ms)
-                ),
-                next,
-            ));
+            let why = format!(
+                "the Version of {} from {} is not on this Device{how}",
+                path.display(),
+                shown_time(chosen.recorded_ms)
+            );
+            let error = RpcError::new(RpcError::NOT_FOUND, why)
+                .because(Reason::NotOnDevice)
+                .path(&path);
+            return Err(RestoreError::Refused(match next {
+                Some(next) => error.next(next),
+                None => error,
+            }));
         }
 
         let stat = self.write_back(&path, &chosen.content, &root, on_disk)?;
@@ -1877,16 +1914,20 @@ impl Source {
             .max_by_key(|f| f.as_os_str().len())
             .cloned()
             .ok_or_else(|| {
-                RestoreError::NotFound(
+                refused(
+                    RpcError::NOT_FOUND,
+                    Reason::NotWatched,
+                    path,
                     format!("{} is not in a watched folder", path.display()),
-                    None,
                 )
             })?;
         if !self.present(&root) {
-            return Err(RestoreError::Busy(format!(
-                "{} is missing; reconnect it and try again",
-                root.display()
-            )));
+            return Err(refused(
+                RpcError::BUSY,
+                Reason::FolderMissing,
+                &root,
+                format!("{} is missing; reconnect it and try again", root.display()),
+            ));
         }
         Ok(root)
     }
@@ -1910,10 +1951,15 @@ impl Source {
             return Err(format!("{} is not a file's path", path.display()).into());
         };
         let changed = || {
-            RestoreError::Busy(format!(
-                "{} changed while it was being restored; nothing was replaced, try again",
-                path.display()
-            ))
+            refused(
+                RpcError::BUSY,
+                Reason::ChangedMeanwhile,
+                path,
+                format!(
+                    "{} changed while it was being restored; nothing was replaced, try again",
+                    path.display()
+                ),
+            )
         };
         // Folders below the watched folder may be recreated, never the
         // watched folder itself.

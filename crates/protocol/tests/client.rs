@@ -92,3 +92,17 @@ async fn too_many_events_waiting_make_way_for_missed() {
     client.status().await.unwrap();
     assert_eq!(client.next_event().await.unwrap(), Event::Missed);
 }
+
+/// An Agent from before `add`, `add_store` and `add_proton_store` returned
+/// what they made answers with nothing; the client says so, and does not
+/// fail.
+#[tokio::test]
+async fn an_agent_returning_nothing_for_what_it_added_reads_as_none() {
+    let (_dir, socket) = agent(Vec::new(), 0, Vec::new()).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    assert_eq!(client.add(std::path::Path::new("/w")).await.unwrap(), None);
+    let store = client.add_store(std::path::Path::new("/d"), false).await;
+    assert_eq!(store.unwrap(), None);
+    let proton = client.add_proton_store("/my-files/FriDrive").await;
+    assert_eq!(proton.unwrap(), None);
+}

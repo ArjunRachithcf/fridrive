@@ -9,7 +9,8 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Media, Need, RpcError, Rule, Status, StoreEntry, Unmeetable, socket_path,
+    Client, ClientError, Media, Need, Reason, RpcError, Rule, Status, StoreEntry, Unmeetable,
+    socket_path,
 };
 
 struct RunningAgent {
@@ -72,15 +73,26 @@ fn kinds(status: Status) -> Vec<StoreEntry> {
     status.stores.into_iter().map(|s| s.kind).collect()
 }
 
-fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
+/// The message of an `INVALID_PARAMS` refusal, which must be for `reason`.
+fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>, reason: Reason) -> String {
     match result {
-        Err(ClientError::Rpc(RpcError {
-            code: RpcError::INVALID_PARAMS,
-            message,
-            ..
-        })) => message,
+        Err(ClientError::Rpc(e)) if e.code == RpcError::INVALID_PARAMS => {
+            assert_eq!(e.reason(), reason, "{}", e.message);
+            e.message
+        }
         other => panic!("expected INVALID_PARAMS, got {other:?}"),
     }
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, ClientError>) -> RpcError {
+    match result {
+        Err(ClientError::Rpc(e)) => e,
+        other => panic!("expected an error from the Agent, got {other:?}"),
+    }
+}
+
+fn refused_by<T: std::fmt::Debug>(result: Result<T, ClientError>) -> Reason {
+    refused(result).reason()
 }
 
 #[tokio::test]
@@ -94,8 +106,27 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     // A new Library starts with the default Rule (ADR 0022, P1).
     assert_eq!(status.rule, Some(DEFAULT_RULE));
 
-    client.add_store(&disk, true).await.unwrap();
-    client.add_store(&disk, true).await.unwrap();
+    // The Store added comes back as `status` lists it, with what the Rule
+    // still needs, so a client need not read `status` to show it.
+    let added = client.add_store(&disk, true).await.unwrap().unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(Some(&added.store), status.stores.last());
+    assert_eq!(
+        added.store.kind,
+        StoreEntry::LocalDisk { path: disk.clone() }
+    );
+    assert_eq!(
+        (added.store.media, added.store.offsite),
+        (Media::ExternalDisk, false)
+    );
+    assert!(!added.store.id.is_empty());
+    assert_eq!(
+        (added.rule, &added.unmeetable),
+        (status.rule, &status.unmeetable)
+    );
+    // Adding it again changes nothing, and says what it is.
+    let again = client.add_store(&disk, true).await.unwrap().unwrap();
+    assert_eq!(again.store.id, added.store.id);
     client
         .set_rule(Rule {
             min_copies: 2,
@@ -221,20 +252,48 @@ async fn a_store_never_overlaps_a_watched_folder_or_fridrives_own_storage() {
 
     let inside = photos.join("backup");
     std::fs::create_dir(&inside).unwrap();
-    let why = invalid(client.add_store(&inside, true).await);
+    let why = invalid(
+        client.add_store(&inside, true).await,
+        Reason::OverlapsWatched,
+    );
     assert!(why.contains("watched folder"), "{why}");
-    let why = invalid(client.add_store(&watched, true).await);
-    assert!(why.contains("watched folder"), "{why}");
-    let why = invalid(client.add_store(&home.join("vault"), true).await);
-    assert!(why.contains("own storage"), "{why}");
+    // Each case names its reason and the place it clashes with.
+    let error = refused(client.add_store(&watched, true).await);
+    assert_eq!(error.code, RpcError::INVALID_PARAMS);
+    assert_eq!(error.reason(), Reason::OverlapsWatched);
+    assert_eq!(error.data.unwrap().path, Some(photos.clone()));
+    let reason = refused_by(client.add_store(&home.join("vault"), true).await);
+    assert_eq!(reason, Reason::OwnStorage);
 
     // Nor is a folder holding a Store watched.
-    client.add_store(&disk, true).await.unwrap();
-    let why = invalid(client.add(&disk).await);
+    let store = client.add_store(&disk, true).await.unwrap().unwrap().store;
+    let why = invalid(client.add(&disk).await, Reason::OverlapsStore);
     assert!(why.contains("Store"), "{why}");
-    let why = invalid(client.add(&disk.join("..")).await);
-    assert!(why.contains("Store"), "{why}");
+    let refused = refused(client.add(&disk.join("..")).await);
+    assert_eq!(refused.reason(), Reason::OverlapsStore);
+    let data = refused.data.unwrap();
+    assert_eq!(
+        (data.store, data.path),
+        (Some(store.id), Some(disk.clone()))
+    );
     assert_eq!(client.status().await.unwrap().stores.len(), 2);
+}
+
+/// A folder watched comes back with how many Files the Library holds in
+/// it once scanned.
+#[tokio::test]
+async fn a_folder_added_comes_back_with_its_file_count() {
+    let (_root, home, watched, _) = dirs();
+    std::fs::create_dir(watched.join("sub")).unwrap();
+    std::fs::write(watched.join("a"), b"a").unwrap();
+    std::fs::write(watched.join("sub/b"), b"b").unwrap();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let added = client.add(&watched).await.unwrap().unwrap();
+    assert_eq!((added.folder, added.files), (watched.clone(), 2));
+    // Resolved as the Agent watches it.
+    let added = client.add(&watched.join("sub/..")).await.unwrap().unwrap();
+    assert_eq!((added.folder, added.files), (watched.clone(), 2));
 }
 
 /// The tests' folders all sit on one disk, as a folder beside FriDrive's
@@ -245,7 +304,7 @@ async fn a_store_on_the_vaults_disk_is_added_only_when_asked() {
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
 
-    let why = invalid(client.add_store(&disk, false).await);
+    let why = invalid(client.add_store(&disk, false).await, Reason::SameDisk);
     assert!(why.contains("same disk"), "{why}");
     assert_eq!(
         kinds(client.status().await.unwrap()),
@@ -268,7 +327,10 @@ async fn a_folder_already_another_store_is_refused() {
     let (_root, home, _, disk) = dirs();
     std::fs::write(disk.join("fridrive-store"), b"another Library's Store").unwrap();
     let agent = started_with_library(&home).await;
-    let why = invalid(agent.client().await.add_store(&disk, true).await);
+    let why = invalid(
+        agent.client().await.add_store(&disk, true).await,
+        Reason::AnotherStore,
+    );
     assert!(why.contains("another Store"), "{why}");
 }
 
@@ -278,9 +340,15 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
 
-    let why = invalid(client.add_store(&disk.join("unplugged"), true).await);
+    let why = invalid(
+        client.add_store(&disk.join("unplugged"), true).await,
+        Reason::CannotOpen,
+    );
     assert!(why.contains("unplugged"), "{why}");
-    let why = invalid(client.add_store(Path::new("relative"), true).await);
+    let why = invalid(
+        client.add_store(Path::new("relative"), true).await,
+        Reason::NotAbsolute,
+    );
     assert!(why.contains("absolute"), "{why}");
     let why = invalid(
         client
@@ -290,6 +358,7 @@ async fn a_store_folder_must_be_there_and_a_rule_needs_a_copy() {
                 offsite: 0,
             })
             .await,
+        Reason::BadRule,
     );
     assert!(why.contains("at least 1"), "{why}");
 
@@ -310,7 +379,7 @@ async fn stores_and_rules_need_a_library() {
     let agent = start(&home).await;
     let mut client = agent.client().await;
     for result in [
-        client.add_store(&disk, true).await,
+        client.add_store(&disk, true).await.map(drop),
         client
             .set_rule(Rule {
                 min_copies: 2,
@@ -463,10 +532,13 @@ async fn stores_never_overlap_and_two_on_one_disk_need_asking() {
     client.add_store(&a, true).await.unwrap();
 
     for overlapping in [a.join("inner"), disk.clone()] {
-        let why = invalid(client.add_store(&overlapping, true).await);
+        let why = invalid(
+            client.add_store(&overlapping, true).await,
+            Reason::OverlapsStore,
+        );
         assert!(why.contains("overlaps the Store"), "{why}");
     }
-    let why = invalid(client.add_store(&b, false).await);
+    let why = invalid(client.add_store(&b, false).await, Reason::SameDisk);
     assert!(why.contains("another Store"), "{why}");
     client.add_store(&b, true).await.unwrap();
     assert_eq!(client.status().await.unwrap().stores.len(), 3);
