@@ -631,5 +631,22 @@ async fn restoring_picks_a_version_by_its_id() {
         );
         assert_eq!(e.next_step(), Some(&Next::Versions { file: file.clone() }));
     }
+    // Both ways at once, or neither, is no one Version.
+    let first_id = first.id.clone();
+    for params in [
+        serde_json::json!({"file": file, "at_ms": first.recorded_ms, "version": first_id}),
+        serde_json::json!({"file": file}),
+    ] {
+        let refused = (agent.client().await)
+            .call::<serde_json::Value>("restore", params)
+            .await;
+        let Err(ClientError::Rpc(e)) = refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert_eq!(
+            (e.code, e.reason()),
+            (RpcError::INVALID_PARAMS, Reason::BadParams)
+        );
+    }
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 }
