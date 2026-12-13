@@ -1,5 +1,7 @@
 //! `fri versions` and `fri restore` against a real Agent.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
@@ -60,7 +62,7 @@ fn watching(home: &Path, folder: &Path) -> RunningAgent {
         assert!(Instant::now() < deadline, "the Agent never answered");
         std::thread::sleep(Duration::from_millis(20));
     }
-    ok(fri(home, &["init"]));
+    ok(common::init(home));
     ok(fri(home, &["add", folder.to_str().unwrap()]));
     agent
 }

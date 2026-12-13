@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, Health, PROTOCOL_VERSION, RpcError, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Health, PROTOCOL_VERSION, PhraseWord, Reason, RpcError, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -169,7 +171,7 @@ async fn the_phrase_is_given_again_until_confirmed() {
 
     // The client died before showing it: the same Library, the same phrase.
     let again = client.init().await.unwrap();
-    assert_eq!(again, first);
+    assert_eq!(again.recovery_phrase, first.recovery_phrase);
     assert_eq!(
         std::fs::read(home.path().join("keys/library.key")).unwrap(),
         key
@@ -202,12 +204,131 @@ async fn the_library_is_there_after_a_restart() {
     let mut client = Client::connect(&agent.socket).await.unwrap();
     assert_eq!(client.status().await.unwrap().health, Health::Ok);
     // Not confirmed before the restart, so it is still given out.
-    assert_eq!(client.init().await.unwrap(), phrase);
+    assert_eq!(
+        client.init().await.unwrap().recovery_phrase,
+        phrase.recovery_phrase
+    );
     client.confirm_phrase().await.unwrap();
     drop(agent);
 
     let agent = start(home.path()).await;
     let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert!(client.init().await.is_err());
+}
+
+/// The words of `phrase` at `positions`, as a user types them back.
+fn typed(phrase: &[String], positions: &[u32]) -> Vec<PhraseWord> {
+    positions
+        .iter()
+        .map(|&position| PhraseWord {
+            position,
+            word: phrase[position as usize - 1].clone(),
+        })
+        .collect()
+}
+
+/// The refusal `confirm_phrase_with` ended with.
+fn refusal(result: Result<(), ClientError>) -> RpcError {
+    match result {
+        Err(ClientError::Rpc(err)) => err,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_agent_checks_words_of_the_phrase_back_before_it_stops_giving_it_out() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let init = client.init().await.unwrap();
+    let phrase = &init.recovery_phrase;
+    assert_eq!(init.check.len(), 3);
+    assert!(
+        init.check.windows(2).all(|w| w[0] < w[1]),
+        "{:?}",
+        init.check
+    );
+    assert!(
+        init.check
+            .iter()
+            .all(|&p| (1..=phrase.len() as u32).contains(&p))
+    );
+
+    // One word wrong: named, and the phrase still unconfirmed.
+    let mut words = typed(phrase, &init.check);
+    words[1].word = "not-a-word".into();
+    let err = refusal(client.confirm_phrase_with(&words).await);
+    assert_eq!(err.code, RpcError::INVALID_PARAMS);
+    assert_eq!(err.reason(), Reason::WrongWords);
+    assert_eq!(err.phrase_positions(), &[init.check[1]]);
+    assert!(!err.message.contains(&words[1].word));
+
+    // One left out: named as well.
+    let err = refusal(
+        client
+            .confirm_phrase_with(&typed(phrase, &init.check[..2]))
+            .await,
+    );
+    assert_eq!(err.reason(), Reason::WrongWords);
+    assert_eq!(err.phrase_positions(), &[init.check[2]]);
+    let again = client.init().await.unwrap();
+    assert_eq!(&again.recovery_phrase, phrase);
+
+    // The words the last `init` asked for, typed loosely, confirm it.
+    let mut words = typed(phrase, &again.check);
+    words[0].word = format!("  {} ", words[0].word.to_uppercase());
+    client.confirm_phrase_with(&words).await.unwrap();
+    let err = client.init().await.unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Rpc(RpcError {
+            code: RpcError::LIBRARY_EXISTS,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn each_init_asks_for_other_words() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let first = client.init().await.unwrap().check;
+    let mut differs = false;
+    for _ in 0..20 {
+        differs |= client.init().await.unwrap().check != first;
+    }
+    assert!(differs, "every init asked for {first:?}");
+}
+
+#[tokio::test]
+async fn after_a_restart_the_agent_says_which_words_it_asks_for() {
+    let home = tempfile::tempdir().unwrap();
+    let phrase = {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        client.init().await.unwrap()
+    };
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    // Asked for nothing in this run yet, so it asks now, whatever is given.
+    let words: Vec<PhraseWord> = phrase
+        .check
+        .iter()
+        .map(|&position| PhraseWord {
+            position,
+            word: "not-a-word".into(),
+        })
+        .collect();
+    let err = refusal(client.confirm_phrase_with(&words).await);
+    assert_eq!(err.reason(), Reason::WrongWords);
+    let asked = err.phrase_positions().to_vec();
+    assert_eq!(asked.len(), 3);
+
+    client
+        .confirm_phrase_with(&typed(&phrase.recovery_phrase, &asked))
+        .await
+        .unwrap();
     assert!(client.init().await.is_err());
 }
 

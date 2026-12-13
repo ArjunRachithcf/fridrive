@@ -1,6 +1,8 @@
 //! `fri invite`, `fri join` and `fri approve` between two real Agents on
 //! this machine.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -96,7 +98,7 @@ fn a_file_saved_on_one_device_is_a_placeholder_on_the_other_until_got() {
     let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
     // One Copy: the default Rule would have B's Vault keep A's File as a
     // last resort (ADR 0022), so it would be a Placeholder only briefly.
-    assert!(fri(a.path(), &["init"]).status.success());
+    assert!(common::init(a.path()).status.success());
     assert!(fri(a.path(), &["rules", "--copies", "1"]).status.success());
     join_through(a.path(), b.path());
     let folder = tempfile::tempdir().unwrap();
@@ -139,7 +141,7 @@ fn a_file_saved_on_one_device_is_a_placeholder_on_the_other_until_got() {
 
 /// Joins the Device with home `b` to a new Library made on `a`.
 fn join(a: &Path, b: &Path) {
-    assert!(fri(a, &["init"]).status.success());
+    assert!(common::init(a).status.success());
     join_through(a, b);
 }
 
@@ -231,7 +233,7 @@ fn a_rule_of_kinds_of_media_and_offsite_counts_reaches_a_third_device_through_th
 fn a_device_asking_to_join_is_listed_and_can_be_refused() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_a_agent, _b_agent) = (start(a.path()), start(b.path()));
-    assert!(fri(a.path(), &["init"]).status.success());
+    assert!(common::init(a.path()).status.success());
     let invite = fri(a.path(), &["invite"]);
     let ticket = after(&text(invite.stdout), "fri join ");
     let mut join = Running(
@@ -276,7 +278,7 @@ fn a_device_asking_to_join_is_listed_and_can_be_refused() {
 fn approving_a_code_nobody_asked_with_says_so() {
     let a = tempfile::tempdir().unwrap();
     let _agent = start(a.path());
-    assert!(fri(a.path(), &["init"]).status.success());
+    assert!(common::init(a.path()).status.success());
     let out = fri(a.path(), &["approve", "123-456"]);
     assert!(!out.status.success());
     let err = text(out.stderr);

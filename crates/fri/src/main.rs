@@ -11,10 +11,10 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem,
-    ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind,
-    StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, shown_time,
-    socket_path,
+    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, PhraseWord,
+    Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop,
+    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
+    shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -292,8 +292,54 @@ async fn init() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     out.write_all(render_phrase(&init.recovery_phrase).as_bytes())?;
     out.flush()?;
-    // Only now that the phrase is on screen may the Agent stop giving it out.
-    agent.confirm_phrase().await?;
+    if init.check.is_empty() {
+        // An Agent from before the check: only now that the phrase is on
+        // screen may it stop giving it out.
+        agent.confirm_phrase().await?;
+    } else {
+        writeln!(
+            out,
+            "\nTo check you wrote it down, type words {} of it.",
+            numbers(&init.check)
+        )?;
+        // Asks again for the words the Agent finds wrong, until right.
+        let mut asked = init.check.clone();
+        let mut words: Vec<PhraseWord> = Vec::new();
+        loop {
+            for &position in &asked {
+                write!(out, "Word {position}: ")?;
+                out.flush()?;
+                let mut line = Zeroizing::new(String::new());
+                if std::io::stdin().read_line(&mut line)? == 0 {
+                    return Err(
+                        "the Recovery phrase is not confirmed, so this Device still \
+                                gives it out: run `fri init` again to see it"
+                            .into(),
+                    );
+                }
+                words.retain(|w| w.position != position);
+                words.push(PhraseWord {
+                    position,
+                    word: line.trim().to_owned(),
+                });
+            }
+            match agent.confirm_phrase_with(&words).await {
+                Ok(()) => break,
+                Err(ClientError::Rpc(err))
+                    if err.reason() == Reason::WrongWords && !err.phrase_positions().is_empty() =>
+                {
+                    asked = err.phrase_positions().to_vec();
+                    writeln!(
+                        out,
+                        "\nNot what your Recovery phrase has there. Type word{} {} again.",
+                        if asked.len() == 1 { "" } else { "s" },
+                        numbers(&asked)
+                    )?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
     // The Rule a new Library starts with, and the Store it needs (ADR 0022).
     let rule = agent.status().await?.rule;
     writeln!(
@@ -305,6 +351,18 @@ async fn init() -> Result<(), Box<dyn std::error::Error>> {
         rule_sentence(rule)
     )?;
     Ok(())
+}
+
+/// `3, 9 and 17`.
+fn numbers(positions: &[u32]) -> String {
+    match positions {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => {
+            let rest: Vec<String> = rest.iter().map(u32::to_string).collect();
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
 }
 
 /// The Rule as the middle of a sentence: `every Version keeps ...`.

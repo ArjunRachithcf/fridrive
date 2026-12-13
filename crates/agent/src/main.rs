@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
-    Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
-    Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, Next,
-    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, Refuse,
+    Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions,
+    GetFile, Health, Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest,
+    Next, PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, Refuse,
     RemoveDevice, RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED,
     SamePath, SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved,
     StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
@@ -52,7 +52,7 @@ use fridrive_catalog::{
     StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use fridrive_planner::holders_passed_over;
-use library::{Confirm, Library};
+use library::{Confirm, Library, phrase_check};
 use operations::{Calls, Op};
 
 struct Agent {
@@ -82,6 +82,9 @@ struct Agent {
     /// The requests to join this Device made, and how they ended
     /// (`Status::joins_out`).
     joins: Arc<joins::Joins>,
+    /// The positions of the Recovery phrase's words the last `init` asked
+    /// back (`Init::check`); changed only with `library` held.
+    phrase_check: std::sync::Mutex<Vec<u32>>,
 }
 
 /// Keeps `1` in the set `0` while held.
@@ -124,7 +127,7 @@ impl Agent {
             })),
             method::STATUS => self.status().await,
             method::INIT => self.init().await,
-            method::CONFIRM_PHRASE => self.confirm_phrase().await,
+            method::CONFIRM_PHRASE => self.confirm_phrase(params).await,
             method::ADD => self.add(params, op).await,
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
@@ -392,10 +395,18 @@ impl Agent {
             self.library_set.notify_one();
         }
         let library = library.as_ref().expect("set above");
-        match library.unseen_phrase().map_err(internal)? {
-            Some(recovery_phrase) => Ok(to_value(Init { recovery_phrase })),
-            None => Err(library_exists()),
-        }
+        let Some(phrase) = library.unseen_phrase().map_err(internal)? else {
+            return Err(library_exists());
+        };
+        let check = phrase_check::pick(phrase.len()).map_err(internal)?;
+        *self.phrase_check.lock().unwrap_or_else(|e| e.into_inner()) = check.clone();
+        let mut init = Init {
+            recovery_phrase: phrase.to_vec(),
+            check,
+        };
+        let reply = to_value(&init);
+        zeroize::Zeroize::zeroize(&mut init.recovery_phrase);
+        Ok(reply)
     }
 
     /// Watches a folder and records its Files. It never stops on a cancel
@@ -1807,9 +1818,44 @@ impl Agent {
         }
     }
 
-    async fn confirm_phrase(&self) -> Result<Value, RpcError> {
+    /// Confirms the Recovery phrase once the words typed back are those at
+    /// the positions the last `init` asked for (ADR 0026, point 11).
+    async fn confirm_phrase(&self, params: Value) -> Result<Value, RpcError> {
+        // Wiped: the parameters hold words of the Recovery phrase.
+        let mut params = params;
+        let parsed = match params {
+            Value::Null => Ok(ConfirmPhrase::default()),
+            _ => ConfirmPhrase::deserialize(&params),
+        };
+        fridrive_protocol::wipe(&mut params);
+        let given = parsed.map_err(|_| {
+            invalid(
+                Reason::BadParams,
+                "confirm_phrase takes the words asked back as a list of positions and words",
+            )
+        })?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
+        if !given.words.is_empty() {
+            // Once confirmed, the phrase is never read again.
+            if let Some(phrase) = library.unseen_phrase().map_err(internal)? {
+                let mut asked = self.phrase_check.lock().unwrap_or_else(|e| e.into_inner());
+                // None asked in this run, as when the Agent restarted
+                // since `init`: these are asked now, as `wrong_words`.
+                if asked.is_empty() {
+                    *asked = phrase_check::pick(phrase.len()).map_err(internal)?;
+                }
+                let wrong = phrase_check::wrong(&phrase, &asked, &given.words);
+                if !wrong.is_empty() {
+                    return Err(invalid(
+                        Reason::WrongWords,
+                        "the words typed back are not those of the Recovery phrase \
+                         at the positions asked; it is not confirmed",
+                    )
+                    .positions(wrong));
+                }
+            }
+        }
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
     }
@@ -2486,6 +2532,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         library_set: Arc::new(tokio::sync::Notify::new()),
         asked: Arc::default(),
         joins: Arc::new(joins::Joins::new()),
+        phrase_check: std::sync::Mutex::new(Vec::new()),
     });
     tokio::spawn(events::publish(agent.clone()));
     let shutdown = async {
