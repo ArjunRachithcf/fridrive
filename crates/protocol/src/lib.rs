@@ -158,6 +158,11 @@ pub mod method {
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
     pub const SUBSCRIBE: &str = "subscribe";
+    /// Runs a long call as an operation: replies at once with its id, then
+    /// tells its progress and its end as events (ADR 0026).
+    pub const START: &str = "start";
+    /// Asks an operation this connection started to stop.
+    pub const CANCEL: &str = "cancel";
     /// Not a call: the method of the notifications the Agent pushes to a
     /// client that subscribed, whose `params` are an `Event`.
     pub const EVENT: &str = "event";
@@ -202,9 +207,93 @@ pub enum Event {
     /// This client fell behind and events were dropped: read the state
     /// again.
     Missed,
+    /// How far an operation this connection started has got. Sent to that
+    /// connection alone, subscribed or not, with `seq` 0, and only now and
+    /// then: one may be dropped, never the operation's end.
+    OperationProgress {
+        operation: String,
+        step: Step,
+        /// How much of the step is done, in its unit: bytes when writing,
+        /// Stores when reading them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done: Option<u64>,
+        /// How much the step has to do, in the same unit, where known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+    },
+    /// An operation this connection started is over: its `result` is what
+    /// the call would have replied, or its `error`, which for one stopped
+    /// by `cancel` is `RpcError::CANCELLED`. Sent to that connection
+    /// alone, with `seq` 0, and never dropped while it is open.
+    OperationEnded {
+        operation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<RpcError>,
+    },
     /// An event this client does not know, from a newer Agent.
     #[serde(other)]
     Unknown,
+}
+
+/// Parameters of `start`: a long call, by its method and parameters as
+/// it would be made itself. Only `add`, `get`, `recover`,
+/// `add_proton_store` and `join_finish` are started this way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Start {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub params: Value,
+}
+
+/// Result of `start`: the operation's id, which its events and `cancel`
+/// name. Ids belong to the connection that started it, which alone hears
+/// its events; closing that connection cancels it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub operation: String,
+}
+
+/// Parameters of `cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOperation {
+    pub operation: String,
+}
+
+/// Result of `cancel`. `stopping` when the operation will end as
+/// `RpcError::CANCELLED` having changed nothing; otherwise it is past the
+/// point where it can stop, or cannot stop at all (`add`: the folder is
+/// watched from the moment it is asked), and ends with its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancelled {
+    pub stopping: bool,
+}
+
+/// What an operation is doing (`Event::OperationProgress`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// `add`: the folder's Files are being recorded.
+    Scanning,
+    /// `get`: the Version is being fetched from a Store or another Device.
+    Downloading,
+    /// `get`: the File is being written out, `done` of `total` bytes.
+    Writing,
+    /// `recover`: the Stores named are being read, `done` of `total`.
+    ReadingStores,
+    /// `recover`: the Library is being written; it can no longer stop.
+    MakingLibrary,
+    /// `add_proton_store`: the folder in Proton Drive is being looked at.
+    ReachingStore,
+    /// `add_proton_store`: the folder and its marker are being made; it
+    /// can no longer stop.
+    CreatingStore,
+    /// `join_finish`: the Device asked has yet to approve this one.
+    WaitingForApproval,
+    /// A step this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 /// Result of the `invite` call: how another Device reaches this one to ask
@@ -1326,7 +1415,7 @@ impl Response {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
     /// In English; it names no `fri` command (ADR 0026).
@@ -1509,6 +1598,20 @@ pub enum Reason {
     /// (`RECOVER_FAILED`).
     RecoverFailed,
 
+    // Operations.
+    /// The operation was stopped by `cancel`, or by its connection
+    /// closing, having changed nothing (`CANCELLED`).
+    Cancelled,
+    /// `start` was given a method that is not a long call
+    /// (`INVALID_PARAMS`).
+    NotAnOperation,
+    /// No operation this connection started and still running has the id
+    /// given (`NOT_FOUND`).
+    NoSuchOperation,
+    /// The connection already runs as many calls as it may; try again
+    /// once one ends (`BUSY`).
+    TooManyCalls,
+
     // The Agent itself.
     /// Watching folders has stopped (`INTERNAL`).
     WatcherStopped,
@@ -1621,6 +1724,8 @@ impl RpcError {
     /// The Proton Drive CLI has no session; the user signs in with
     /// `proton-drive auth login`, in the browser, and tries again.
     pub const SIGNED_OUT: i64 = -32008;
+    /// The operation was cancelled and changed nothing.
+    pub const CANCELLED: i64 = -32009;
 }
 
 #[derive(Debug)]
@@ -1674,6 +1779,11 @@ pub struct Client {
     /// `Status::events_seq` of the last `status` read: events up to it
     /// are already shown by it.
     read_at: u64,
+    /// How the operations that ended while nothing waited for them ended,
+    /// by id, until `wait` takes them.
+    ended: std::collections::HashMap<String, Result<Value, RpcError>>,
+    /// Whether the Agent runs operations, once asked (`knows_operations`).
+    operations: Option<bool>,
 }
 
 /// The most events a `Client` keeps while calls wait; past it the oldest
@@ -1704,6 +1814,8 @@ impl Client {
             next_id: 1,
             events: std::collections::VecDeque::new(),
             read_at: 0,
+            ended: std::collections::HashMap::new(),
+            operations: None,
         };
         let hello: Hello = client.call(method::HELLO, Value::Null).await?;
         if hello.protocol != PROTOCOL_VERSION {
@@ -1748,6 +1860,15 @@ impl Client {
                 Incoming::Event(pushed) => self.keep(pushed),
             }
         };
+        // Replies may come out of order (ADR 0026); this client waits for
+        // each, so another's is a fault. One with no id refuses a line the
+        // Agent could not read, which can only be this one.
+        if response.id != id && !response.id.is_null() {
+            return Err(ClientError::BadReply(format!(
+                "a reply to call {} came while call {id} waited",
+                response.id
+            )));
+        }
         if let Some(error) = response.error {
             return Err(ClientError::Rpc(error));
         }
@@ -1786,8 +1907,26 @@ impl Client {
             .map(drop)
     }
 
-    /// Keeps an event that came while a call waited.
+    /// Keeps an event that came while a call waited. An operation's end
+    /// is kept for `wait`; its progress, which nothing watches meanwhile,
+    /// is dropped.
     fn keep(&mut self, pushed: Pushed) {
+        match pushed.event {
+            Event::OperationEnded {
+                operation,
+                result,
+                error,
+            } => {
+                let ended = match error {
+                    Some(error) => Err(error),
+                    None => Ok(result.unwrap_or(Value::Null)),
+                };
+                self.ended.insert(operation, ended);
+                return;
+            }
+            Event::OperationProgress { .. } => return,
+            _ => {}
+        }
         if self.events.len() >= QUEUED_EVENTS {
             self.events.clear();
             self.events.push_back(Pushed {
@@ -1799,13 +1938,20 @@ impl Client {
     }
 
     /// The next event, waiting for one; only after `subscribe`. Events
-    /// the last `status` read already shows are skipped.
+    /// the last `status` read already shows are skipped; an operation's
+    /// end is kept for `wait`, and its progress dropped.
     pub async fn next_event(&mut self) -> Result<Event, ClientError> {
         loop {
             let pushed = match self.events.pop_front() {
                 Some(pushed) => pushed,
                 None => match self.incoming().await? {
-                    Incoming::Event(pushed) => pushed,
+                    Incoming::Event(pushed) => match pushed.event {
+                        Event::OperationEnded { .. } | Event::OperationProgress { .. } => {
+                            self.keep(pushed);
+                            continue;
+                        }
+                        _ => pushed,
+                    },
                     Incoming::Reply(_) => {
                         return Err(ClientError::BadReply("a reply came to no call".into()));
                     }
@@ -1815,6 +1961,107 @@ impl Client {
                 return Ok(pushed.event);
             }
         }
+    }
+
+    /// Starts `method` as an operation (ADR 0026): returns its id at once;
+    /// `wait` follows it and `cancel` stops it.
+    pub async fn start(&mut self, method: &str, params: Value) -> Result<String, ClientError> {
+        let start = Start {
+            method: method.into(),
+            params,
+        };
+        let value = serde_json::to_value(&start).expect("serialises");
+        // `start`'s parameters can carry the Recovery phrase; `call` wipes
+        // what it sends.
+        let mut start = start;
+        wipe(&mut start.params);
+        let started: Started = self.call(method::START, value).await?;
+        Ok(started.operation)
+    }
+
+    /// Asks the operation `operation` to stop; whether it will, having
+    /// changed nothing (`Cancelled::stopping`).
+    pub async fn cancel(&mut self, operation: &str) -> Result<bool, ClientError> {
+        let params = CancelOperation {
+            operation: operation.into(),
+        };
+        let cancelled: Cancelled = self
+            .call(
+                method::CANCEL,
+                serde_json::to_value(params).expect("serialises"),
+            )
+            .await?;
+        Ok(cancelled.stopping)
+    }
+
+    /// Waits for the operation `operation` to end, telling `progress` how
+    /// far it got along the way; returns what it ended with. Events of
+    /// another kind wait for `next_event`.
+    pub async fn wait<T: DeserializeOwned>(
+        &mut self,
+        operation: &str,
+        mut progress: impl FnMut(Step, Option<u64>, Option<u64>),
+    ) -> Result<T, ClientError> {
+        let ended = loop {
+            if let Some(ended) = self.ended.remove(operation) {
+                break ended;
+            }
+            let pushed = match self.incoming().await? {
+                Incoming::Event(pushed) => pushed,
+                Incoming::Reply(_) => {
+                    return Err(ClientError::BadReply("a reply came to no call".into()));
+                }
+            };
+            match pushed.event {
+                Event::OperationProgress {
+                    operation: of,
+                    step,
+                    done,
+                    total,
+                } if of == operation => progress(step, done, total),
+                _ => self.keep(pushed),
+            }
+        };
+        let result = ended.map_err(ClientError::Rpc)?;
+        serde_json::from_value(result).map_err(|e| ClientError::BadReply(e.to_string()))
+    }
+
+    /// `method` as an operation, waited for; made as a plain call to an
+    /// Agent from before operations, which knows no `start`. Which it is
+    /// is asked first, so `recover`'s Recovery phrase never goes to an
+    /// Agent that would drop it unwiped.
+    async fn operation<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        mut params: Value,
+    ) -> Result<T, ClientError> {
+        let knows = match self.knows_operations().await {
+            Ok(knows) => knows,
+            Err(e) => {
+                wipe(&mut params);
+                return Err(e);
+            }
+        };
+        if !knows {
+            return self.call(method, params).await;
+        }
+        let operation = self.start(method, params).await?;
+        self.wait(&operation, |_, _, _| {}).await
+    }
+
+    /// Whether the Agent runs operations: one from before knows no
+    /// `cancel`. Asked once per connection, by cancelling none.
+    async fn knows_operations(&mut self) -> Result<bool, ClientError> {
+        if let Some(knows) = self.operations {
+            return Ok(knows);
+        }
+        let knows = match self.cancel("").await {
+            Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => false,
+            Ok(_) | Err(ClientError::Rpc(_)) => true,
+            Err(e) => return Err(e),
+        };
+        self.operations = Some(knows);
+        Ok(knows)
     }
 
     pub async fn status(&mut self) -> Result<Status, ClientError> {
@@ -1833,7 +2080,7 @@ impl Client {
         let params = Add {
             folder: folder.to_owned(),
         };
-        self.call(
+        self.operation(
             method::ADD,
             serde_json::to_value(params).expect("serialises"),
         )
@@ -1890,7 +2137,7 @@ impl Client {
         let params = AddProtonStore {
             folder: folder.to_owned(),
         };
-        self.call(
+        self.operation(
             method::ADD_PROTON_STORE,
             serde_json::to_value(params).expect("serialises"),
         )
@@ -1923,7 +2170,7 @@ impl Client {
     /// Waits until the join `join` started is approved and this Device
     /// holds the Library, or fails.
     pub async fn join_finish(&mut self) -> Result<(), ClientError> {
-        self.call::<Value>(method::JOIN_FINISH, Value::Null)
+        self.operation::<Value>(method::JOIN_FINISH, Value::Null)
             .await
             .map(drop)
     }
@@ -2004,7 +2251,7 @@ impl Client {
             file: file.to_owned(),
             to: to.to_owned(),
         };
-        self.call(
+        self.operation(
             method::GET,
             serde_json::to_value(params).expect("serialises"),
         )
@@ -2034,7 +2281,7 @@ impl Client {
         };
         let value = serde_json::to_value(&params).expect("serialises");
         zeroize::Zeroize::zeroize(&mut params.phrase);
-        self.call(method::RECOVER, value).await
+        self.operation(method::RECOVER, value).await
     }
 
     pub async fn confirm_phrase(&mut self) -> Result<(), ClientError> {

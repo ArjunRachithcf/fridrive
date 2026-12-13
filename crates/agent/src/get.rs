@@ -18,6 +18,11 @@
 //! there when the Agent stopped is removed when it starts. Only contents
 //! the Vault gives back, so checked, reach `to`: through a file beside it,
 //! renamed into place once whole, and never over anything already at `to`.
+//!
+//! A cancel (`operations`) stops `get` until the file is renamed into
+//! place: nothing is ever at `to` but the whole File. A Version already
+//! downloaded into the Vault by then stays there as its Copy, recorded,
+//! as for a `get` that failed to write it out.
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -29,16 +34,18 @@ use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, Origin, Placement,
     Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
-use fridrive_protocol::{FileEntry, Got, Reason, RpcError, proton_cli};
+use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
 use fridrive_vault::Vault;
 
 use crate::folders::GET_SUFFIX;
 use crate::link::Links;
 use crate::mover::local_disk;
+use crate::operations::{Op, Stopped};
 use crate::reached::{Reached, marker};
 
 /// What `files` and `get` need from the Library.
+#[derive(Clone)]
 pub struct Here {
     pub catalog: Arc<Catalog>,
     pub links: Links,
@@ -66,6 +73,14 @@ pub enum GetError {
     Refused(RpcError),
     Unreachable(String),
     Failed(String),
+    /// Cancelled, with nothing at `to`.
+    Stopped,
+}
+
+impl From<Stopped> for GetError {
+    fn from(_: Stopped) -> GetError {
+        GetError::Stopped
+    }
 }
 
 impl GetError {
@@ -115,12 +130,14 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
 }
 
 /// Writes the newest Version of the File at `path` to `to`. `held` is the
-/// File this Device last saw at `path`, if any (see `at`).
+/// File this Device last saw at `path`, if any (see `at`). Stops on
+/// `op`'s cancel until `to` is there (see the module docs).
 pub async fn get(
     here: Here,
     path: PathBuf,
     to: PathBuf,
     held: Option<FileId>,
+    op: &Op,
 ) -> Result<Got, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let file = find(&here.catalog, &path, held)
@@ -154,14 +171,16 @@ pub async fn get(
         .into_iter()
         .find(|p| p.version == newest.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
-    wait_for_test(&to).await;
+    op.gate.until(wait_for_test(&to)).await?;
     let (from, store) = if placement.stores.contains(&here.vault_store) {
         (None, None)
     } else {
         let download = here
             .downloads
             .join(hex(&random::<8>().map_err(|e| failed(&e))?));
-        let downloaded = download_into_vault(&here, &placement, file, &stored, &download).await;
+        op.tell(Step::Downloading, None, None);
+        let downloaded =
+            download_into_vault(&here, &placement, file, &stored, &download, Some(op)).await;
         let _ = std::fs::remove_file(&download);
         // Its chunks are kept until the Copy is recorded (or not).
         let (source, _written) = downloaded?;
@@ -205,24 +224,34 @@ pub async fn get(
     let got = async {
         // The Vault is locked for one chunk at a time, never while a slow
         // disk takes it.
-        let (vault, aside_now) = (here.vault.clone(), aside.clone());
-        blocking(move || {
+        let (vault, aside_now, op_now) = (here.vault.clone(), aside.clone(), op.clone());
+        op.tell(Step::Writing, Some(0), Some(size));
+        let wrote = blocking(move || {
             let mut out = std::fs::OpenOptions::new().write(true).open(&aside_now)?;
             let mut chunks = lock(&vault).chunks(&stored).map_err(other)?;
             let mut written = 0u64;
             loop {
+                if op_now.gate.is_cancelled() {
+                    return Err(other("cancelled"));
+                }
                 let chunk = chunks.next(&lock(&vault)).map_err(other)?;
                 let Some(chunk) = chunk else { break };
                 std::io::Write::write_all(&mut out, &chunk)?;
                 written += chunk.len() as u64;
+                op_now.tell(Step::Writing, Some(written), Some(size));
             }
             if written != size {
                 return Err(other("the Vault holds this Version at another size"));
             }
             out.sync_all()
         })
-        .await
-        .map_err(|e| failed(&e))?;
+        .await;
+        if op.gate.is_cancelled() {
+            return Err(GetError::Stopped);
+        }
+        wrote.map_err(|e| failed(&e))?;
+        // There whole from here on, whatever comes after.
+        op.gate.commit()?;
         crate::folders::move_without_replacing(&aside, &to).map_err(|e| {
             GetError::invalid(
                 Reason::CannotWrite,
@@ -348,6 +377,7 @@ pub(crate) async fn fetch_for_transit(
         Ok(_) => Ok(stored),
         Err(GetError::Refused(e)) => Err(e.message),
         Err(GetError::Unreachable(e) | GetError::Failed(e)) => Err(e),
+        Err(GetError::Stopped) => Err("cancelled".into()),
     }
 }
 
@@ -372,12 +402,13 @@ pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<Wri
     .ok_or("the Catalog has no Placement for this Version")?;
     let download = download_path(here)?;
     let downloaded =
-        download_into_vault(here, &placement, placement.file, &stored, &download).await;
+        download_into_vault(here, &placement, placement.file, &stored, &download, None).await;
     let _ = std::fs::remove_file(&download);
     match downloaded {
         Ok((_, written)) => Ok(written),
         Err(GetError::Refused(e)) => Err(e.message),
         Err(GetError::Unreachable(e) | GetError::Failed(e)) => Err(e),
+        Err(GetError::Stopped) => Err("cancelled".into()),
     }
 }
 
@@ -432,9 +463,15 @@ async fn download_into_vault(
     file: FileId,
     stored: &fridrive_vault::Version,
     download: &Path,
+    op: Option<&Op>,
 ) -> Result<(Source, Written), GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    let source = download_from(here, placement, file, stored, download).await?;
+    let source = match op {
+        Some(op) => {
+            downloaded_unless_cancelled(here, placement, file, stored, download, op).await?
+        }
+        None => download_from(here, placement, file, stored, download).await?,
+    };
     let (vault, download, key) = (
         here.vault.clone(),
         download.to_owned(),
@@ -515,6 +552,40 @@ impl Drop for Written {
         if let Some(version) = &self.version {
             lock(&self.vault).settle(version);
         }
+    }
+}
+
+/// `download_from`, unless `op` is cancelled first. The download goes on,
+/// on a task of its own, until whatever it runs ends (a read from a Store
+/// runs on a thread nothing can stop), and only then is `download`, the
+/// Agent's own, removed, so no read made after the cancel leaves it there.
+async fn downloaded_unless_cancelled(
+    here: &Here,
+    placement: &Placement,
+    file: FileId,
+    stored: &fridrive_vault::Version,
+    download: &Path,
+    op: &Op,
+) -> Result<Source, GetError> {
+    let (here, placement, stored, path) = (
+        here.clone(),
+        placement.clone(),
+        stored.clone(),
+        download.to_owned(),
+    );
+    let mut downloading =
+        tokio::spawn(async move { download_from(&here, &placement, file, &stored, &path).await });
+    tokio::select! {
+        biased;
+        () = op.gate.cancelled() => {
+            let download = download.to_owned();
+            tokio::spawn(async move {
+                let _ = downloading.await;
+                let _ = std::fs::remove_file(&download);
+            });
+            Err(GetError::Stopped)
+        }
+        done = &mut downloading => done.map_err(|e| GetError::Failed(e.to_string()))?,
     }
 }
 

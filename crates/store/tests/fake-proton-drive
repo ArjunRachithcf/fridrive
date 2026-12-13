@@ -17,6 +17,7 @@
 #              stop FriDrive between a put and what it records after
 #   hang       listings wait while it is there, as on a network that
 #              stalls
+#   hang-download  downloads wait while it is there, likewise
 #   draft      files show no finished upload (no active revision)
 #   odd        an upload exits 0 with a report FriDrive cannot read, as
 #              a later CLI might give
@@ -200,6 +201,7 @@ case "$1 $2" in
   "filesystem download")
     # download -f remove <path> <local folder>; what is not there is said
     # after a report that nothing moved, as the real CLI does.
+    wait_while "$root/hang-download"
     f=$(resolve "$5") || { transfer 0 0; exit 1; }
     cp "$f" "$6/"
     transfer 1 0

@@ -545,6 +545,47 @@ async fn first_device_with_files(home: &Path, watched: &Path) -> RunningAgent {
 }
 
 #[tokio::test]
+async fn a_join_cancelled_while_it_waits_for_approval_drops_the_request_and_makes_nothing() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    b_client.join(&ticket).await.unwrap();
+
+    // B waits for A's approval as an operation, and cancels it.
+    let operation = b_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    assert!(b_client.cancel(&operation).await.unwrap());
+    let (err, _) = rpc_code(
+        b_client
+            .wait::<serde_json::Value>(&operation, |_, _, _| {})
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err, RpcError::CANCELLED);
+
+    // Nothing is made on B, and no request of B's is out.
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    assert_eq!(a_client.status().await.unwrap().devices, 1);
+    let (err, _) = rpc_code(b_client.join_finish().await.unwrap_err());
+    assert_eq!(err, RpcError::JOIN_FAILED);
+
+    // Asked again, it joins.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    assert_eq!(b_client.status().await.unwrap().health, Health::Ok);
+}
+
+#[tokio::test]
 async fn a_join_cut_short_leaves_no_device_approved_and_can_be_tried_again() {
     let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_root, watched) = many_files(3);
