@@ -63,6 +63,8 @@ pub enum Refused {
     /// The Proton Drive CLI has no session.
     SignedOut(String),
     Failed(String),
+    /// `keep_going` said to stop.
+    Stopped,
 }
 
 impl From<String> for Refused {
@@ -82,8 +84,15 @@ pub fn key_of(words: &[String]) -> Result<[u8; 32], String> {
 }
 
 /// Reads the Catalog Copies in `places`, each a Store of the Library
-/// `library` (its id) whose root key is `library_key`.
-pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<Read, Refused> {
+/// `library` (its id) whose root key is `library_key`. Before each place,
+/// and once all are read, tells `keep_going` how many are read; it stops
+/// at the first `false`.
+pub fn read(
+    library: &str,
+    library_key: &[u8; 32],
+    places: &[Place],
+    keep_going: &dyn Fn(u64) -> bool,
+) -> Result<Read, Refused> {
     if places.is_empty() {
         return Err(Refused::Failed(
             "name at least one Store to recover from".into(),
@@ -94,7 +103,10 @@ pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<R
         stores: Vec::new(),
         warnings: Vec::new(),
     };
-    for place in places {
+    for (done, place) in places.iter().enumerate() {
+        if !keep_going(done as u64) {
+            return Err(Refused::Stopped);
+        }
         let not_ours = || {
             format!(
                 "{place} is not a Store of the Library this Recovery phrase belongs to: \
@@ -149,6 +161,9 @@ pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<R
             what: format!("{place}: {why}"),
         }));
         read.stores.push((store, place.clone()));
+    }
+    if !keep_going(places.len() as u64) {
+        return Err(Refused::Stopped);
     }
     if read.ops.is_empty() {
         return Err(Refused::Failed(

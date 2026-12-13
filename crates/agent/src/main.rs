@@ -14,7 +14,7 @@ use fridrive_protocol::{
     Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, Next,
     PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, RemoveDevice,
     RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
-    SamePathAnswer, ShortFile, Status, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
+    SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
     SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
     home, method, read_line, socket_path,
 };
@@ -36,6 +36,7 @@ mod library;
 mod link;
 mod mailbox;
 mod mover;
+mod operations;
 mod reached;
 mod recover;
 mod retire;
@@ -50,6 +51,7 @@ use fridrive_catalog::{
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library};
+use operations::{Calls, Op};
 
 struct Agent {
     home: PathBuf,
@@ -57,7 +59,7 @@ struct Agent {
     /// clients cannot create one at the same time.
     library: Arc<tokio::sync::Mutex<Option<Library>>>,
     /// The request to join another Device's Library, while one is out.
-    joining: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
+    joining: tokio::sync::Mutex<Option<Joining>>,
     /// Since when, as far as this Agent has seen, the Library's Stores
     /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
     unmeetable_since: std::sync::Mutex<Option<u64>>,
@@ -74,16 +76,27 @@ struct Agent {
     library_set: Arc<tokio::sync::Notify>,
 }
 
+/// A request to join, or a recovered Device's to be approved, out.
+struct Joining {
+    /// Ends once approved and the Library is here, or the Stores taken
+    /// over.
+    waiting: tokio::task::JoinHandle<Result<(), String>>,
+    /// Committed once the Device asked handed this one what it waited
+    /// for: from then on `join_finish` no longer stops.
+    gate: Arc<operations::Gate>,
+}
+
 /// A recovered Device's request to be approved, out (`Agent::ask_approval`).
 struct AskedApproval {
     /// The code of its takeover, as shown.
     code: String,
-    /// Ends once approved and the Stores are taken over.
-    waiting: tokio::task::JoinHandle<Result<(), String>>,
+    waiting: Joining,
 }
 
 impl Agent {
-    async fn handle(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    /// Answers one call; `op` is how a long one stops and tells its
+    /// progress (`operations`).
+    async fn handle(&self, method: &str, params: Value, op: &Op) -> Result<Value, RpcError> {
         match method {
             method::HELLO => Ok(to_value(Hello {
                 protocol: PROTOCOL_VERSION,
@@ -91,26 +104,26 @@ impl Agent {
             method::STATUS => self.status().await,
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase().await,
-            method::ADD => self.add(params).await,
+            method::ADD => self.add(params, op).await,
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
             method::ADD_STORE => self.add_store(params).await,
-            method::ADD_PROTON_STORE => self.add_proton_store(params).await,
+            method::ADD_PROTON_STORE => self.add_proton_store(params, op).await,
             method::SET_RULE => self.set_rule(params).await,
             method::INVITE => self.invite().await,
             method::JOIN => self.join(params).await,
-            method::JOIN_FINISH => self.join_finish().await,
+            method::JOIN_FINISH => self.join_finish(op).await,
             method::APPROVE => self.approve(params).await,
             method::FILES => self.files().await,
-            method::GET => self.get(params).await,
-            method::RECOVER => self.recover(params).await,
+            method::GET => self.get(params, op).await,
+            method::RECOVER => self.recover(params, op).await,
             method::DEVICES => self.devices().await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
             method::REMOVE_STORE => self.remove_store(params).await,
             method::REVIEW => self.review().await,
             method::ANSWER => self.answer(params).await,
-            // `serve` starts sending this client the events.
-            method::SUBSCRIBE => Ok(Value::Null),
+            // `serve` answers these itself.
+            method::SUBSCRIBE | method::START | method::CANCEL => Ok(Value::Null),
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
                 Reason::UnknownMethod,
@@ -360,7 +373,9 @@ impl Agent {
         }
     }
 
-    async fn add(&self, params: Value) -> Result<Value, RpcError> {
+    /// Watches a folder and records its Files. It never stops on a cancel
+    /// (`operation`): the folder is watched from the moment it is asked.
+    async fn add(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
         let Add { folder } = parse(params)?;
         let folder = a_folder(&folder)?;
         let home = std::fs::canonicalize(&self.home).map_err(internal)?;
@@ -395,6 +410,7 @@ impl Agent {
             library.folders.add(folder.clone())
         };
         // Not held while the folder is scanned, so other calls are answered.
+        op.tell(Step::Scanning, None, None);
         adding.await.map_err(internal)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
@@ -633,7 +649,10 @@ impl Agent {
     /// Adds a folder in Proton Drive as a Store this Device reaches. The
     /// Proton Drive CLI is run without the Library held: each call takes
     /// seconds.
-    async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
+    /// Adds a folder in Proton Drive as a Store. A cancel stops it until
+    /// it starts making the folder and its marker, or takes over a
+    /// Store; nothing is made or recorded before then.
+    async fn add_proton_store(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
         let AddProtonStore { folder } = parse(params)?;
         let (id, device, stores, devices, retired) = {
             let library = self.library.lock().await;
@@ -654,7 +673,9 @@ impl Agent {
         }
         let cli = fridrive_protocol::proton_cli();
         let (library_id, recorded) = (id.clone(), stores.clone());
-        let (store, taken) = tokio::task::spawn_blocking(move || {
+        op.tell(Step::ReachingStore, None, None);
+        let op_now = op.clone();
+        let added = tokio::task::spawn_blocking(move || {
             // A marker this Library wrote for a Store it never recorded
             // (the Agent stopped in between) is taken up again.
             let marked =
@@ -672,7 +693,13 @@ impl Agent {
                 (Some(other), _) if devices.contains(&other) => {
                     return Ok(Err(already_a_store(&place, marked, other)));
                 }
-                (Some(_), Some(taken)) => return Ok(Ok((taken, true))),
+                (Some(_), Some(taken)) => {
+                    // Recorded once this returns, whatever comes after.
+                    if let Err(stopped) = op_now.gate.commit() {
+                        return Ok(Err(stopped.into()));
+                    }
+                    return Ok(Ok((taken, true)));
+                }
                 _ => {}
             }
             let unrecorded =
@@ -683,16 +710,26 @@ impl Agent {
                 return Ok(Err(e));
             }
             let store = unrecorded.unwrap_or_else(|| mint_store(device));
+            // Made and recorded from here on, whatever comes after.
+            if let Err(stopped) = op_now.gate.commit() {
+                return Ok(Err(stopped.into()));
+            }
+            op_now.tell(Step::CreatingStore, None, None);
             fridrive_store::ProtonDrive::create(
                 cli,
                 &folder,
                 &reached::marker(&library_id, store),
             )?;
             Ok(Ok((store, false)))
-        })
-        .await
-        .map_err(internal)?
-        .map_err(store_error)??;
+        });
+        // Looking at the folder leaves nothing behind: it is let go on a
+        // cancel, and stops before making anything.
+        let (store, taken) = op
+            .gate
+            .until(added)
+            .await?
+            .map_err(internal)?
+            .map_err(store_error)??;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
@@ -770,7 +807,7 @@ impl Agent {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
         if let Some(earlier) = joining.take() {
-            earlier.abort();
+            earlier.waiting.abort();
         }
         if let Some(asked) = self.ask_approval(&ticket).await? {
             let code = asked.code.clone();
@@ -826,10 +863,17 @@ impl Agent {
         let (home, slot) = (self.home.clone(), self.library.clone());
         let library_set = self.library_set.clone();
         let (home_again, slot_again) = (home.clone(), slot.clone());
-        *joining = Some(tokio::spawn(async move {
+        let gate = operations::Gate::new();
+        let handed_over = gate.clone();
+        let waiting = tokio::spawn(async move {
             let to = asked.to.clone();
             let ((links, aside), heard) = asked
                 .finish(async |handed: link::Handed| {
+                    // The Library is made from here on, whatever comes
+                    // after; a cancel before drops the request instead.
+                    handed_over
+                        .commit()
+                        .map_err(|_| "cancelled; nothing was changed".to_string())?;
                     // Its own task, so a new `join` aborting this one never
                     // stops it between making the Library and filling `slot`.
                     let found = tokio::spawn(async move {
@@ -931,7 +975,8 @@ impl Agent {
                 }
             });
             Ok(())
-        }));
+        });
+        *joining = Some(Joining { waiting, gate });
         Ok(to_value(JoinCode {
             code,
             replaces: replaces.map(|d| d.to_string()),
@@ -979,6 +1024,8 @@ impl Agent {
             .await
             .map_err(join_failed)?;
         let slot = self.library.clone();
+        let gate = operations::Gate::new();
+        let approved = gate.clone();
         let waiting = tokio::spawn(async move {
             let to = asked.to.clone();
             let by = DeviceId(*to.id.as_bytes());
@@ -988,6 +1035,10 @@ impl Agent {
             {
                 return Err(why);
             }
+            // The Stores are taken over from here on, whatever comes after.
+            approved
+                .commit()
+                .map_err(|_| "cancelled; nothing was changed".to_string())?;
             {
                 let slot = slot.lock().await;
                 let library = (slot.as_ref())
@@ -1004,13 +1055,17 @@ impl Agent {
         });
         Ok(Some(AskedApproval {
             code: pending.shown(),
-            waiting,
+            waiting: Joining { waiting, gate },
         }))
     }
 
     /// Waits for the request `join` made to be approved and the Library to
     /// be on this Device.
-    async fn join_finish(&self) -> Result<Value, RpcError> {
+    /// A cancel stops it while the Device asked has yet to hand this one
+    /// the Library: the request to join is dropped, as when `join` asks
+    /// again, and nothing is made. Once the Library is being made here it
+    /// goes on.
+    async fn join_finish(&self, op: &Op) -> Result<Value, RpcError> {
         let Some(joining) = self.joining.lock().await.take() else {
             return Err(rpc_error(
                 RpcError::JOIN_FAILED,
@@ -1021,8 +1076,19 @@ impl Agent {
                 through: Vec::new(),
             }));
         };
-        match joining.await {
+        let Joining { mut waiting, gate } = joining;
+        op.gate.hand_to(gate.clone());
+        op.tell(Step::WaitingForApproval, None, None);
+        let ended = tokio::select! {
+            ended = &mut waiting => ended,
+            () = gate.cancelled() => {
+                waiting.abort();
+                return Err(operations::cancelled());
+            }
+        };
+        match ended {
             Ok(Ok(())) => Ok(Value::Null),
+            _ if gate.is_cancelled() => Err(operations::cancelled()),
             Ok(Err(why)) => Err(join_failed(why)),
             Err(e) => Err(join_failed(e.to_string())),
         }
@@ -1139,7 +1205,7 @@ impl Agent {
         }))
     }
 
-    async fn get(&self, params: Value) -> Result<Value, RpcError> {
+    async fn get(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
         let GetFile { file, to } = parse(params)?;
         // Not holding the Library while downloading, so other calls are
         // answered.
@@ -1148,9 +1214,10 @@ impl Agent {
             Ok(path) => self.folders().await?.held_at(&path).map_err(internal)?,
             Err(_) => None,
         };
-        match get::get(here, file, to, held).await {
+        match get::get(here, file, to, held, op).await {
             Ok(got) => Ok(to_value(got)),
             Err(get::GetError::Refused(error)) => Err(error),
+            Err(get::GetError::Stopped) => Err(operations::cancelled()),
             Err(get::GetError::Unreachable(why)) => {
                 Err(rpc_error(RpcError::UNREACHABLE, Reason::Unreachable, why))
             }
@@ -1160,8 +1227,10 @@ impl Agent {
 
     /// Rebuilds the Library from its Recovery phrase and its Stores, on a
     /// Device without one. Everything is read and checked before anything
-    /// is written, so a wrong phrase changes nothing.
-    async fn recover(&self, params: Value) -> Result<Value, RpcError> {
+    /// is written, so a wrong phrase changes nothing, and nor does a
+    /// cancel while the Stores are read; once the Library is being
+    /// written it no longer stops.
+    async fn recover(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
         // Never echoed back, and wiped: the parameters hold the Recovery
         // phrase.
         let mut params = params;
@@ -1215,15 +1284,30 @@ impl Agent {
         }
         folders.extend(proton.into_iter().map(recover::Place::Proton));
         let id = library::library_id(&library_key).to_string();
-        let read = tokio::task::spawn_blocking(move || recover::read(&id, &library_key, &folders))
-            .await
-            .map_err(internal)?
-            .map_err(|refused| match refused {
-                recover::Refused::SignedOut(why) => {
-                    rpc_error(RpcError::SIGNED_OUT, Reason::SignedOut, why)
-                }
-                recover::Refused::Failed(why) => failed(why),
-            })?;
+        let total = folders.len() as u64;
+        op.tell(Step::ReadingStores, Some(0), Some(total));
+        let op_now = op.clone();
+        let reading = tokio::task::spawn_blocking(move || {
+            recover::read(&id, &library_key, &folders, &|read| {
+                op_now.tell(Step::ReadingStores, Some(read), Some(total));
+                !op_now.gate.is_cancelled()
+            })
+        });
+        // Reading changes nothing: it is let go on a cancel.
+        let read =
+            op.gate
+                .until(reading)
+                .await?
+                .map_err(internal)?
+                .map_err(|refused| match refused {
+                    recover::Refused::Stopped => operations::cancelled(),
+                    recover::Refused::SignedOut(why) => {
+                        rpc_error(RpcError::SIGNED_OUT, Reason::SignedOut, why)
+                    }
+                    recover::Refused::Failed(why) => failed(why),
+                })?;
+        op.gate.commit()?;
+        op.tell(Step::MakingLibrary, None, None);
         let aside = match replaces {
             Some(_) => Some(set_aside(&self.home, &mut library).await.map_err(failed)?),
             None => None,
@@ -2219,6 +2303,22 @@ fn bind(socket: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
+/// The most calls one connection runs at once; past it, the next waits
+/// to be read.
+const CALLS_AT_ONCE: usize = 64;
+
+/// The calls `start` runs as operations (ADR 0026), and whether each can
+/// stop: a folder added is watched from the moment it is asked.
+fn operation(method: &str) -> Option<bool> {
+    match method {
+        method::GET | method::RECOVER | method::ADD_PROTON_STORE | method::JOIN_FINISH => {
+            Some(true)
+        }
+        method::ADD => Some(false),
+        _ => None,
+    }
+}
+
 async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
@@ -2232,20 +2332,54 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             }
         }
     });
+    // Each call runs on its own task, so a slow one holds up no other.
+    let calls = Arc::new(Calls::default());
+    let room = Arc::new(tokio::sync::Semaphore::new(CALLS_AT_ONCE));
     let mut forwarding = None;
     loop {
         let (reply, close) = match read_line(&mut reader).await {
             Ok(Line::Text(mut line)) => {
-                let (reply, subscribes) = answer(&agent, &line).await;
+                let request = request(&line);
                 // A request can carry the Recovery phrase.
                 zeroize::Zeroize::zeroize(&mut line);
-                // Heard from before the reply goes, so nothing after it is
-                // missed.
-                if subscribes && forwarding.is_none() {
-                    let heard = agent.events.subscribe();
-                    forwarding = Some(tokio::spawn(events::forward(heard, out.clone())));
-                    events::round(&agent, false).await;
-                }
+                let reply = match request {
+                    Err(reply) => Some(reply),
+                    Ok((id, method, params)) => match method.as_str() {
+                        // Heard from before the reply goes, so nothing
+                        // after it is missed.
+                        method::SUBSCRIBE => {
+                            if forwarding.is_none() {
+                                let heard = agent.events.subscribe();
+                                forwarding =
+                                    Some(tokio::spawn(events::forward(heard, out.clone())));
+                                events::round(&agent, false).await;
+                            }
+                            id.map(|id| Response::ok(id, Value::Null))
+                        }
+                        method::START => {
+                            let permit = room.clone().acquire_owned().await.expect("never closed");
+                            start(&agent, &calls, &out, id, params, permit).await
+                        }
+                        method::CANCEL => id.map(|id| match cancel(&calls, params) {
+                            Ok(value) => Response::ok(id, value),
+                            Err(error) => Response::err(id, error),
+                        }),
+                        _ => {
+                            let permit = room.clone().acquire_owned().await.expect("never closed");
+                            let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
+                            tokio::spawn(async move {
+                                let (key, op) = calls.plain();
+                                let result = agent.handle(&method, params, &op).await;
+                                calls.end(key);
+                                drop(permit);
+                                if let Some(id) = id {
+                                    let _ = out.send(reply_line(&response(id, result))).await;
+                                }
+                            });
+                            None
+                        }
+                    },
+                };
                 (reply, false)
             }
             Ok(Line::TooLong) => (
@@ -2261,35 +2395,126 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             ),
             Ok(Line::Closed) | Err(_) => break,
         };
-        if let Some(reply) = reply {
-            let mut line = serde_json::to_vec(&reply).expect("a response always serialises");
-            line.push(b'\n');
-            if out.send(line).await.is_err() {
-                break;
-            }
+        if let Some(reply) = reply
+            && out.send(reply_line(&reply)).await.is_err()
+        {
+            break;
         }
         if close {
             break;
         }
     }
+    // Nobody is left to hear how the calls end: they stop, where they can.
+    calls.cancel_all();
     if let Some(forwarding) = forwarding {
         forwarding.abort();
     }
-    // What was queued is written before the connection closes.
+    // What was queued is written before the connection closes; calls
+    // still running write nothing more once it is.
     drop(out);
     let _ = writer.await;
 }
 
-/// Answers one JSON-RPC 2.0 message; notifications (no `id`) get no reply.
-/// Also says whether it is a `subscribe` call, which `serve` acts on.
-async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
-    let mut message: Value = match serde_json::from_slice(line) {
-        Ok(message) => message,
-        Err(e) => {
-            let error = rpc_error(RpcError::PARSE_ERROR, Reason::NotJson, e.to_string());
-            return (Some(Response::err(Value::Null, error)), false);
-        }
+fn reply_line(reply: &Response) -> Vec<u8> {
+    let mut line = serde_json::to_vec(reply).expect("a response always serialises");
+    line.push(b'\n');
+    line
+}
+
+fn response(id: Value, result: Result<Value, RpcError>) -> Response {
+    match result {
+        Ok(value) => Response::ok(id, value),
+        Err(error) => Response::err(id, error),
+    }
+}
+
+/// Starts the call `params` names as an operation: the reply, with its
+/// id, goes before any of its events.
+async fn start(
+    agent: &Arc<Agent>,
+    calls: &Arc<Calls>,
+    out: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    id: Option<Value>,
+    mut params: Value,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Option<Response> {
+    // Taken out, never parsed into a copy: `recover`'s hold the Recovery
+    // phrase.
+    let inner = params.get_mut("params").map(Value::take);
+    let method = params
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    fridrive_protocol::wipe(&mut params);
+    let refused = |error| id.clone().map(|id| Response::err(id, error));
+    let Some(method) = method else {
+        return refused(rpc_error(
+            RpcError::INVALID_PARAMS,
+            Reason::BadParams,
+            "start takes the method to run and its parameters",
+        ));
     };
+    let Some(stoppable) = operation(&method) else {
+        return refused(rpc_error(
+            RpcError::INVALID_PARAMS,
+            Reason::NotAnOperation,
+            format!("`{method}` is not a long call that can be started"),
+        ));
+    };
+    let (key, operation, op) = calls.start(out.clone(), stoppable);
+    if let Some(id) = id {
+        let started = to_value(fridrive_protocol::Started {
+            operation: operation.clone(),
+        });
+        if out
+            .send(reply_line(&Response::ok(id, started)))
+            .await
+            .is_err()
+        {
+            calls.end(key);
+            return None;
+        }
+    }
+    let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
+    tokio::spawn(async move {
+        let result = agent
+            .handle(&method, inner.unwrap_or(Value::Null), &op)
+            .await;
+        calls.end(key);
+        drop(permit);
+        let (result, error) = match result {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error)),
+        };
+        let ended = fridrive_protocol::Event::OperationEnded {
+            operation,
+            result,
+            error,
+        };
+        let _ = out.send(operations::line(ended)).await;
+    });
+    None
+}
+
+fn cancel(calls: &Calls, params: Value) -> Result<Value, RpcError> {
+    let fridrive_protocol::CancelOperation { operation } = parse(params)?;
+    match calls.cancel(&operation) {
+        Some(stopping) => Ok(to_value(fridrive_protocol::Cancelled { stopping })),
+        None => Err(rpc_error(
+            RpcError::NOT_FOUND,
+            Reason::NoSuchOperation,
+            format!("no operation {operation} of this connection is running"),
+        )),
+    }
+}
+
+/// One JSON-RPC 2.0 request: its id (none for a notification, which gets
+/// no reply), method and parameters; or the reply refusing it.
+fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Response> {
+    let mut message: Value = serde_json::from_slice(line).map_err(|e| {
+        let error = rpc_error(RpcError::PARSE_ERROR, Reason::NotJson, e.to_string());
+        Response::err(Value::Null, error)
+    })?;
     // Taken out, so the message keeps no copy of what `handle` wipes.
     let params = message.get_mut("params").map(Value::take);
     let id = message.get("id").cloned();
@@ -2305,16 +2530,9 @@ async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
             Reason::NotJsonRpc,
             "not a JSON-RPC 2.0 request",
         );
-        return (Some(Response::err(id.unwrap_or(Value::Null), error)), false);
+        return Err(Response::err(id.unwrap_or(Value::Null), error));
     };
-    let subscribes = method == method::SUBSCRIBE;
-    let params = params.unwrap_or(Value::Null);
-    let result = agent.handle(method, params).await;
-    let reply = id.map(|id| match result {
-        Ok(value) => Response::ok(id, value),
-        Err(error) => Response::err(id, error),
-    });
-    (reply, subscribes)
+    Ok((id, method.to_owned(), params.unwrap_or(Value::Null)))
 }
 
 /// Every error the Agent sends names its reason (ADR 0026).

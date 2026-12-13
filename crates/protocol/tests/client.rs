@@ -1,9 +1,9 @@
 //! The `Client`'s side of events (ADR 0026), against a stand-in Agent on a
 //! temporary socket: what it writes is exactly what the test says.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use fridrive_protocol::{Client, Event, PROTOCOL_VERSION};
+use fridrive_protocol::{Client, ClientError, Event, PROTOCOL_VERSION, Reason, RpcError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -33,6 +33,16 @@ async fn agent(before: Vec<String>, seq: u64, after: Vec<String>) -> (tempfile::
             let request: Value = serde_json::from_str(&line).unwrap();
             let id = request["id"].clone();
             let mut out = String::new();
+            // An Agent from before operations knows no `start`.
+            if request["method"] == "start" {
+                let error = json!({"code": -32601, "message": "unknown method `start`"});
+                let reply = json!({"jsonrpc": "2.0", "id": id, "error": error});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                continue;
+            }
             let result = match request["method"].as_str().unwrap() {
                 "hello" => json!({"protocol": PROTOCOL_VERSION}),
                 "status" => {
@@ -95,7 +105,7 @@ async fn too_many_events_waiting_make_way_for_missed() {
 
 /// An Agent from before `add`, `add_store` and `add_proton_store` returned
 /// what they made answers with nothing; the client says so, and does not
-/// fail.
+/// fail. Nor does it know `start`: the long calls are made plainly.
 #[tokio::test]
 async fn an_agent_returning_nothing_for_what_it_added_reads_as_none() {
     let (_dir, socket) = agent(Vec::new(), 0, Vec::new()).await;
@@ -105,4 +115,80 @@ async fn an_agent_returning_nothing_for_what_it_added_reads_as_none() {
     assert_eq!(store.unwrap(), None);
     let proton = client.add_proton_store("/my-files/FriDrive").await;
     assert_eq!(proton.unwrap(), None);
+}
+
+/// A stand-in Agent that starts every long call as operation `7` and
+/// writes `lines` after the reply.
+async fn operating(lines: Vec<Value>) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines_in = BufReader::new(read).lines();
+        while let Some(line) = lines_in.next_line().await.unwrap() {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let id = request["id"].clone();
+            let result = match request["method"].as_str().unwrap() {
+                "hello" => json!({"protocol": PROTOCOL_VERSION}),
+                "start" => json!({"operation": "7"}),
+                other => panic!("the client called {other}"),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            let mut out = format!("{reply}\n");
+            if request["method"] == "start" {
+                lines.iter().for_each(|l| out.push_str(&format!("{l}\n")));
+            }
+            write.write_all(out.as_bytes()).await.unwrap();
+        }
+    });
+    (dir, socket)
+}
+
+fn pushed(event: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "event", "params": event})
+}
+
+/// A long call waits for its operation's end, past its progress, even a
+/// step it does not know, and keeps other events for `next_event`.
+#[tokio::test]
+async fn a_long_call_waits_for_its_operations_end() {
+    let got = json!({"to": "/out/tax.pdf", "size": 3, "was_kept": false});
+    let (_dir, socket) = operating(vec![
+        pushed(
+            json!({"seq": 0, "event": "operation_progress", "operation": "7",
+            "step": "writing", "done": 1, "total": 3}),
+        ),
+        pushed(json!({"seq": 5, "event": "review_changed", "questions": 2})),
+        pushed(
+            json!({"seq": 0, "event": "operation_progress", "operation": "7",
+            "step": "something_new"}),
+        ),
+        pushed(json!({"seq": 0, "event": "operation_ended", "operation": "7", "result": got})),
+    ])
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    let (file, to) = (Path::new("/w/tax.pdf"), Path::new("/out/tax.pdf"));
+    assert_eq!(client.get(file, to).await.unwrap().size, 3);
+    assert_eq!(questions(client.next_event().await.unwrap()), 2);
+}
+
+/// One whose operation was cancelled fails with that.
+#[tokio::test]
+async fn a_long_call_whose_operation_was_cancelled_fails_with_it() {
+    let error = json!({"code": -32009, "message": "cancelled; nothing was changed",
+        "data": {"reason": "cancelled"}});
+    let (_dir, socket) = operating(vec![pushed(json!({
+        "seq": 0, "event": "operation_ended", "operation": "7", "error": error,
+    }))])
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    match client.join_finish().await.unwrap_err() {
+        ClientError::Rpc(e) => {
+            assert_eq!(e.code, RpcError::CANCELLED);
+            assert_eq!(e.reason(), Reason::Cancelled);
+        }
+        other => panic!("{other}"),
+    }
 }

@@ -3301,3 +3301,91 @@ async fn a_recovered_device_releases_no_kept_copy_while_its_takeover_waits() {
         .unwrap();
     held_by(&r_home, &[proton]).await;
 }
+
+/// Waits until the fake CLI has been asked to download a file.
+async fn downloading(dirs: &Dirs) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap_or_default();
+        if calls.lines().any(|l| l.starts_with("filesystem download")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nothing was ever downloaded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_proton_store_cancelled_while_its_folder_is_looked_at_is_neither_made_nor_recorded() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    let before = client.status().await.unwrap().stores.len();
+
+    // The folder is looked at, on a network that stalls.
+    std::fs::write(dirs.account.join("hang-download"), b"").unwrap();
+    let operation = client
+        .start(
+            fridrive_protocol::method::ADD_PROTON_STORE,
+            serde_json::json!({"folder": FOLDER}),
+        )
+        .await
+        .unwrap();
+    downloading(&dirs).await;
+    assert!(client.cancel(&operation).await.unwrap());
+    let error = rpc_error(
+        client
+            .wait::<serde_json::Value>(&operation, |_, _, _| {})
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(error.code, RpcError::CANCELLED, "{}", error.message);
+
+    // Once the network answers, nothing is made, nor recorded.
+    std::fs::remove_file(dirs.account.join("hang-download")).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dirs.proton().exists());
+    assert_eq!(client.status().await.unwrap().stores.len(), before);
+
+    // Added again, it is made as ever.
+    let added = client.add_proton_store(FOLDER).await.unwrap().unwrap();
+    assert!(!added.already_there);
+    assert!(dirs.proton().exists());
+}
+
+#[tokio::test]
+async fn a_recovery_cancelled_while_the_stores_are_read_changes_nothing() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&[9; 32])
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+
+    std::fs::write(dirs.account.join("hang-download"), b"").unwrap();
+    let params = serde_json::json!({"phrase": phrase, "stores": [], "proton": [FOLDER]});
+    let operation = client
+        .start(fridrive_protocol::method::RECOVER, params)
+        .await
+        .unwrap();
+    downloading(&dirs).await;
+    assert!(client.cancel(&operation).await.unwrap());
+    let error = rpc_error(
+        client
+            .wait::<serde_json::Value>(&operation, |_, _, _| {})
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(error.code, RpcError::CANCELLED, "{}", error.message);
+
+    std::fs::remove_file(dirs.account.join("hang-download")).unwrap();
+    assert!(!dirs.home.join("keys").exists());
+    assert!(!dirs.home.join("library.sqlite").exists());
+    assert_eq!(
+        client.status().await.unwrap().health,
+        fridrive_protocol::Health::NoLibrary
+    );
+}
