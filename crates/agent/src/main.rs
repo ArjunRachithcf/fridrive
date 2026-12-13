@@ -1961,7 +1961,7 @@ fn retiring_alerts(
 ) -> Result<Vec<Alert>, fridrive_catalog::Error> {
     let retiring = retire::Retiring::from_env();
     let health = &library.health;
-    let shown = fridrive_protocol::shown_time;
+    let shown = shown_time;
     let mut alerts = Vec::new();
     let mut placements = None;
     for s in stores.iter().filter(|s| s.kind.device() == library.device) {
@@ -2169,6 +2169,20 @@ fn run_id() -> Result<String, String> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(|e| format!("no randomness available: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A time in milliseconds since the Unix epoch as the Agent words it in
+/// messages and alerts: local, to the millisecond, in the form
+/// `fri restore --at` reads.
+fn shown_time(ms: u64) -> String {
+    use jiff::{Timestamp, tz::TimeZone};
+    match Timestamp::from_millisecond(ms as i64) {
+        Ok(t) => t
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+        Err(_) => format!("{ms} ms after 1970"),
+    }
 }
 
 fn now_ms() -> u64 {

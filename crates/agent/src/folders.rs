@@ -84,12 +84,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fridrive_catalog::{
     Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
 };
-use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, shown_time};
+use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::oneshot;
+
+use crate::shown_time;
 
 /// Folders never looked into, wherever they are below a watched folder:
 /// caches, temporary folders, and package and build folders. FriDrive's own

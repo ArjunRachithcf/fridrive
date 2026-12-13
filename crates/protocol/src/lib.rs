@@ -73,19 +73,6 @@ pub fn check_socket_path(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A time in milliseconds since the Unix epoch as FriDrive shows it: local,
-/// to the millisecond, in the form `fri restore --at` reads.
-pub fn shown_time(ms: u64) -> String {
-    use jiff::{Timestamp, tz::TimeZone};
-    match Timestamp::from_millisecond(ms as i64) {
-        Ok(t) => t
-            .to_zoned(TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string(),
-        Err(_) => format!("{ms} ms after 1970"),
-    }
-}
-
 /// Overwrites every string in `value` with zeros, as for parameters that
 /// held the Recovery phrase. Best effort: copies made while parsing or
 /// buffering are not reached.
@@ -836,9 +823,6 @@ pub struct AddStore {
 pub struct AddProtonStore {
     pub folder: String,
 }
-
-/// The Proton Drive folder `fri store add proton` uses when none is given.
-pub const PROTON_FOLDER: &str = "/my-files/FriDrive";
 
 /// Parameters of the `set_rule` call, and the Rule `status` reports: every
 /// Version should have at least `min_copies` Copies, counting only Copies

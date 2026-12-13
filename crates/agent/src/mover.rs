@@ -242,7 +242,7 @@ use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for
 use crate::health::Health;
 use crate::reached::{Reached, marker};
 use crate::retire::{Due, Retiring, only_copies};
-use fridrive_protocol::shown_time;
+use crate::shown_time;
 
 /// The schedule the pack being filled is closed on.
 /// `FRIDRIVE_PACK_WAIT_MS` overrides it; 0 closes it as soon as needed.
@@ -849,7 +849,7 @@ impl Shared {
         {
             eprintln!(
                 "fridrive-agent: alert: Store {store} has failed since {}: {}",
-                fridrive_protocol::shown_time(failing.since_ms),
+                shown_time(failing.since_ms),
                 failing.why
             );
         }
@@ -1717,7 +1717,7 @@ fn no_room(shared: &Shared, keeping: &mut Keeping, job: JobId, why: &str) {
     {
         eprintln!(
             "fridrive-agent: alert: the Vault has had no room since {}: {}",
-            fridrive_protocol::shown_time(failing.since_ms),
+            shown_time(failing.since_ms),
             failing.why
         );
     }
