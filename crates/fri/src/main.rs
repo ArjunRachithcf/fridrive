@@ -11,10 +11,9 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, PhraseWord,
-    Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop,
-    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
-    shown_time, socket_path,
+    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Problem, ProblemKind,
+    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreAdded,
+    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -22,6 +21,9 @@ use jiff::tz::TimeZone;
 use zeroize::{Zeroize, Zeroizing};
 
 mod service;
+
+/// The Proton Drive folder `fri store add proton` uses when none is given.
+const PROTON_FOLDER: &str = "/my-files/FriDrive";
 
 const USAGE: &str = "usage: fri <command>
 
@@ -1392,6 +1394,18 @@ fn render_restored(r: &Restored) -> String {
 fn resolve(file: &str) -> Result<PathBuf, String> {
     let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
     fridrive_protocol::resolve(&path)
+}
+
+/// A time in milliseconds since the Unix epoch as `fri` shows it: local,
+/// to the millisecond, in the form `parse_time` reads.
+fn shown_time(ms: u64) -> String {
+    match Timestamp::from_millisecond(ms as i64) {
+        Ok(t) => t
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string(),
+        Err(_) => format!("{ms} ms after 1970"),
+    }
 }
 
 /// Milliseconds since the Unix epoch for a time given on the command line,

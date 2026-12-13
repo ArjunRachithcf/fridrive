@@ -4,6 +4,10 @@
 //! `fri` (ADR 0026). A client that calls `subscribe` is also sent events
 //! as JSON-RPC notifications (`method::EVENT`); one that never does gets
 //! only replies.
+//!
+//! It also holds the plumbing `fri` and the Agent share to find and trust
+//! each other: the socket path, `resolve`, `wipe`, `proton_cli` and the
+//! Agent's exit status when one already runs.
 
 use std::path::{Path, PathBuf};
 
@@ -71,19 +75,6 @@ pub fn check_socket_path(socket: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// A time in milliseconds since the Unix epoch as FriDrive shows it: local,
-/// to the millisecond, in the form `fri restore --at` reads.
-pub fn shown_time(ms: u64) -> String {
-    use jiff::{Timestamp, tz::TimeZone};
-    match Timestamp::from_millisecond(ms as i64) {
-        Ok(t) => t
-            .to_zoned(TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string(),
-        Err(_) => format!("{ms} ms after 1970"),
-    }
 }
 
 /// Overwrites every string in `value` with zeros, as for parameters that
@@ -836,9 +827,6 @@ pub struct AddStore {
 pub struct AddProtonStore {
     pub folder: String,
 }
-
-/// The Proton Drive folder `fri store add proton` uses when none is given.
-pub const PROTON_FOLDER: &str = "/my-files/FriDrive";
 
 /// Parameters of the `set_rule` call, and the Rule `status` reports: every
 /// Version should have at least `min_copies` Copies, counting only Copies
@@ -1687,7 +1675,9 @@ pub struct WaitedIn {
     /// The Store's id (`StoreStatus::id`); empty from an Agent before ids.
     #[serde(default)]
     pub id: String,
-    /// The Store, as `fri status` names it, such as `/media/b (local disk)`.
+    /// The Store's place and kind in English: its path or Proton Drive
+    /// folder followed by `(local disk)` or `(Proton Drive)`, such as
+    /// `/media/b (local disk)`, or `the Vault`.
     pub store: String,
     /// The Device that reaches it, by its key.
     pub device: String,
@@ -1711,7 +1701,7 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Health {
-    /// No Library on this Device yet; `fri init` creates one.
+    /// No Library on this Device yet; the `init` call creates one.
     NoLibrary,
     Ok,
     /// Something added is not fully watched; see `Status::problems`.
