@@ -1584,6 +1584,9 @@ pub enum Reason {
     NoJoinRequestOut,
     /// The code was already typed back here (`JOIN_FAILED`).
     AlreadyTypedBack,
+    /// This recovered Device's request to the Device named is still
+    /// waiting there, to be approved with its code (`JOIN_FAILED`).
+    AlreadyAsked,
     /// The request replaces no Device, though one was named
     /// (`JOIN_FAILED`).
     ReplacesNone,

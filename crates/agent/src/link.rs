@@ -1461,7 +1461,14 @@ impl Approval {
     pub async fn approved(mut self) -> Result<(), String> {
         let mut said = [0; 2];
         let heard = self.recv.read_exact(&mut said).await;
+        // Only in debug builds, which tests use: drops the word that it
+        // was approved (`lose_in`), as `Joining::finish` does.
+        #[cfg(debug_assertions)]
+        let lost = std::env::var("FRIDRIVE_TEST_JOIN_CUT").is_ok_and(|cut| cut == "lose_in");
+        #[cfg(not(debug_assertions))]
+        let lost = false;
         let result = match heard {
+            Ok(()) if lost => Err("the word that it approved this one was lost".to_owned()),
             Ok(()) if said == *b"in" => Ok(()),
             Ok(()) => Err("the other Device answered otherwise".to_owned()),
             Err(e) => Err(match self.conn.close_reason() {

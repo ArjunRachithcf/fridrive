@@ -1,7 +1,7 @@
 //! The FriDrive Agent: the one program on a Device that owns all state.
 //! Every client talks to it over the local socket (ADR 0002).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,18 @@ struct Agent {
     publishing: tokio::sync::Mutex<events::State>,
     /// Told when a Library is put in `library`, so `events` follows it.
     library_set: Arc<tokio::sync::Notify>,
+    /// The Devices this recovered one waits on to approve its takeover,
+    /// waited for or not (`Agent::ask_approval`).
+    asked: Arc<std::sync::Mutex<HashSet<DeviceId>>>,
+}
+
+/// Keeps `1` in the set `0` while held.
+struct Asked(Arc<std::sync::Mutex<HashSet<DeviceId>>>, DeviceId);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        (self.0.lock().unwrap_or_else(|e| e.into_inner())).remove(&self.1);
+    }
 }
 
 /// A request to join, or a recovered Device's to be approved, out.
@@ -84,6 +96,8 @@ struct Joining {
     /// Committed once the Device asked handed this one what it waited
     /// for: from then on `join_finish` no longer stops.
     gate: Arc<operations::Gate>,
+    /// A recovered Device's wait to be approved, which nothing stops.
+    takeover: bool,
 }
 
 /// A recovered Device's request to be approved, out (`Agent::ask_approval`).
@@ -798,18 +812,33 @@ impl Agent {
 
     /// Asks another Device to let this one join its Library; replies with
     /// the code once that Device holds the request. A request already out
-    /// is dropped. A Library that stopped joins again as a new Device, in
-    /// place of the old one (ADR 0010). So does one that joined but never
-    /// learned whether it was approved: the Device asked removes it, even
-    /// one that holds no approval of it yet, so none that arrives later
-    /// lets it in.
+    /// is dropped, but for a recovered Device's wait to be approved (ADR
+    /// 0023): the Device asked may have approved it already, giving up its
+    /// Stores, so that wait runs on, no longer waited for, and takes them
+    /// over once it learns of the approval (#175). A Library that stopped
+    /// joins again as a new Device, in place of the old one (ADR 0010). So
+    /// does one that joined but never learned whether it was approved: the
+    /// Device asked removes it, even one that holds no approval of it yet,
+    /// so none that arrives later lets it in.
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
-        if let Some(earlier) = joining.take() {
-            earlier.waiting.abort();
-        }
-        if let Some(asked) = self.ask_approval(&ticket).await? {
+        let earlier = match joining.take() {
+            Some(earlier) if !earlier.takeover => {
+                earlier.waiting.abort();
+                None
+            }
+            takeover => takeover,
+        };
+        let asked = match self.ask_approval(&ticket).await {
+            Ok(asked) => asked,
+            // Still the request out, so `join_finish` waits on it.
+            Err(e) => {
+                *joining = earlier;
+                return Err(e);
+            }
+        };
+        if let Some(asked) = asked {
             let code = asked.code.clone();
             *joining = Some(asked.waiting);
             return Ok(to_value(JoinCode {
@@ -955,7 +984,11 @@ impl Agent {
                     if slot.as_ref().is_some_and(|l| l.device == new) {
                         set_aside(&home_again, &mut slot).await?;
                     }
-                    if let Some(aside) = aside {
+                    // Not over a Library a later join made meanwhile: the
+                    // one replaced then stays put aside.
+                    if let Some(aside) = aside
+                        && slot.is_none()
+                    {
                         *slot = bring_back(&home_again, &aside).await;
                     }
                     Ok::<(), String>(())
@@ -980,7 +1013,11 @@ impl Agent {
             });
             Ok(())
         });
-        *joining = Some(Joining { waiting, gate });
+        *joining = Some(Joining {
+            waiting,
+            gate,
+            takeover: false,
+        });
         Ok(to_value(JoinCode {
             code,
             replaces: replaces.map(|d| d.to_string()),
@@ -1014,6 +1051,23 @@ impl Agent {
             let links = library.links.clone();
             (links, pending, library.library_key, library.device)
         };
+        // A wait for that Device's approval still runs, its request held
+        // there: approving that one takes the Stores over.
+        if let Ok(to) = link::ticket_addr(ticket) {
+            let to = DeviceId(*to.id.as_bytes());
+            if (self.asked.lock().unwrap_or_else(|e| e.into_inner())).contains(&to) {
+                return Err(rpc_error(
+                    RpcError::JOIN_FAILED,
+                    Reason::AlreadyAsked,
+                    "this Device already asked that one to approve it, and the request \
+                     still waits there, or was just approved; approve it there",
+                )
+                .device(to)
+                .next(Next::Approve {
+                    code: pending.shown(),
+                }));
+            }
+        }
         let asked = links
             .ask_approval(
                 ticket,
@@ -1033,21 +1087,31 @@ impl Agent {
         // cancel here could not say nothing was changed.
         let gate = operations::Gate::new();
         let _ = gate.commit();
+        let by = DeviceId(*asked.to.id.as_bytes());
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(by);
+        let held = Asked(self.asked.clone(), by);
         let waiting = tokio::spawn(async move {
+            let _held = held;
             let to = asked.to.clone();
-            let by = DeviceId(*to.id.as_bytes());
-            // The word may be lost after the approval: a sync tells.
+            // The word may be lost after the approval: a sync tells. Said
+            // here too, as no client may be waiting any more.
             if let Err(why) = asked.approved().await
                 && links.approved_by(to.clone()).await != Ok(true)
             {
+                eprintln!("fridrive-agent: not approved by Device {by} for the takeover: {why}");
                 return Err(why);
             }
             {
                 let slot = slot.lock().await;
                 let library = (slot.as_ref())
                     .filter(|l| l.device == device)
-                    .ok_or("this Device's Library changed meanwhile")?;
-                library.take_over(Confirm::ApprovedBy(by)).await?;
+                    .ok_or("this Device's Library changed meanwhile")
+                    .inspect_err(|e| eprintln!("fridrive-agent: takeover not done: {e}"))?;
+                (library.take_over(Confirm::ApprovedBy(by)).await)
+                    .inspect_err(|e| eprintln!("fridrive-agent: takeover not done: {e}"))?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -1058,7 +1122,11 @@ impl Agent {
         });
         Ok(Some(AskedApproval {
             code: pending.shown(),
-            waiting: Joining { waiting, gate },
+            waiting: Joining {
+                waiting,
+                gate,
+                takeover: true,
+            },
         }))
     }
 
@@ -1079,7 +1147,9 @@ impl Agent {
                 through: Vec::new(),
             }));
         };
-        let Joining { mut waiting, gate } = joining;
+        let Joining {
+            mut waiting, gate, ..
+        } = joining;
         op.gate.hand_to(gate.clone());
         op.tell(Step::WaitingForApproval, None, None);
         let ended = tokio::select! {
@@ -2233,6 +2303,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         events_run: run_id()?,
         publishing,
         library_set: Arc::new(tokio::sync::Notify::new()),
+        asked: Arc::default(),
     });
     tokio::spawn(events::publish(agent.clone()));
     let shutdown = async {
