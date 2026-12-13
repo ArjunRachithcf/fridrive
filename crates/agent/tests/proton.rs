@@ -12,8 +12,8 @@ use fridrive_catalog::{
     Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    Client, ClientError, FailingKind, LeftOutKind, RpcError, Rule, Status, StoreEntry, StoreStatus,
-    Takeover, socket_path,
+    Client, ClientError, FailingKind, LeftOutKind, Next, Reason, RpcError, Rule, Status,
+    StoreEntry, StoreStatus, Takeover, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -2871,10 +2871,18 @@ async fn a_second_join_never_drops_a_takeover_the_device_asked_approved_already(
     // A approves R and gives up its Store before R has heard of it.
     let approved = a_client.approve(&takeover.code, None).await.unwrap();
     assert_eq!(approved.gives_up_stores.len(), 1);
-    // R asks again meanwhile, and cannot reach A this time.
+    // R asks again meanwhile. Asked again, A would refuse a second
+    // request while the first still waits there, so R says so itself.
     let ticket = a_client.invite().await.unwrap().ticket;
     let error = rpc_error(r_client.join(&ticket).await.unwrap_err());
     assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
+    assert_eq!(error.reason(), Reason::AlreadyAsked, "{}", error.message);
+    assert_eq!(
+        error.next_step(),
+        Some(&Next::Approve {
+            code: takeover.code.clone()
+        })
+    );
 
     // The first wait ran on: once a sync tells R it was approved, R takes
     // A's Store over, so some Device still reaches it.
