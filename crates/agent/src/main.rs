@@ -774,7 +774,16 @@ impl Agent {
     /// Signs the Proton Drive CLI in (`sign_in`); needs no Library, as a
     /// Device recovered from Proton Drive signs in before it has one. A
     /// Store left out while signed out is tried again at once.
+    /// Refused as a plain call, which could not tell the page to sign in
+    /// at, so a client would wait on a browser that never opened.
     async fn proton_sign_in(&self, op: &Op) -> Result<Value, RpcError> {
+        if !op.is_started() {
+            return Err(rpc_error(
+                RpcError::INVALID_PARAMS,
+                Reason::StartOnly,
+                "proton_sign_in runs only as an operation, by `start`, which tells the page to sign in at",
+            ));
+        }
         sign_in::sign_in(&fridrive_protocol::proton_cli(), op).await?;
         if let Some(library) = self.library.lock().await.as_ref() {
             library.try_stores_now();

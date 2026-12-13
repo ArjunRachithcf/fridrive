@@ -167,6 +167,12 @@ impl Op {
         }
     }
 
+    /// Whether this call was started as an operation, so its progress
+    /// reaches a client.
+    pub fn is_started(&self) -> bool {
+        self.told.is_some()
+    }
+
     /// Tells the connection that started this operation how far it got:
     /// at once for a new step or one done, otherwise now and then. Dropped
     /// if the connection is behind, never waited for.

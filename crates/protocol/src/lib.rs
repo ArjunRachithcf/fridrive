@@ -159,8 +159,9 @@ pub mod method {
     pub const ANSWER: &str = "answer";
     /// Signs the Proton Drive CLI in: the Agent runs its `auth login`,
     /// which opens the browser, and ends once the user signed in there.
-    /// Started as an operation, it tells the page to sign in at
-    /// (`Step::SigningIn`, `url`). FriDrive never sees the password.
+    /// Runs only as an operation (`start`), which tells the page to sign
+    /// in at (`Step::SigningIn`, `url`); a plain call is refused
+    /// (`Reason::StartOnly`). FriDrive never sees the password.
     pub const PROTON_SIGN_IN: &str = "proton_sign_in";
     pub const SUBSCRIBE: &str = "subscribe";
     /// Runs a long call as an operation: replies at once with its id, then
@@ -229,7 +230,8 @@ pub enum Event {
         /// open when no browser opened, as when the Agent runs as a
         /// service; it may be opened on another device. It holds a
         /// one-time request for this sign-in: show it to the user only,
-        /// never log it. Never dropped, unlike other progress.
+        /// never log it. Never dropped, unlike other progress; one told
+        /// later takes the place of the one before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
@@ -1630,6 +1632,10 @@ pub enum Reason {
     /// `start` was given a method that is not a long call
     /// (`INVALID_PARAMS`).
     NotAnOperation,
+    /// The call runs only as an operation, by `start`, as a plain call
+    /// could not tell what it needs to, such as the page to sign in at
+    /// (`INVALID_PARAMS`).
+    StartOnly,
     /// No operation this connection started and still running has the id
     /// given (`NOT_FOUND`).
     NoSuchOperation,
@@ -2185,10 +2191,11 @@ impl Client {
 
     /// Signs the Proton Drive CLI in through the Agent, which runs its
     /// `auth login`; ends once the user signed in, in the browser. `shown`
-    /// is told the page to sign in at, for when no browser opened. An
-    /// Agent from before operations makes it a plain call and names no
-    /// page; one from before this call refuses it, with
-    /// `METHOD_NOT_FOUND` or, started, `Reason::NotAnOperation`.
+    /// is told the page to sign in at, for when no browser opened; a page
+    /// told later takes the place of the one before. An
+    /// Agent from before this call refuses it, with `METHOD_NOT_FOUND`
+    /// (one from before operations, asked plainly) or, started,
+    /// `Reason::NotAnOperation`.
     pub async fn proton_sign_in(&mut self, mut shown: impl FnMut(&str)) -> Result<(), ClientError> {
         if !self.knows_operations().await? {
             return self

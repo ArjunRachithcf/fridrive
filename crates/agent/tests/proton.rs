@@ -342,10 +342,32 @@ async fn a_cancelled_sign_in_ends_the_cli_and_leaves_it_signed_out() {
     };
     assert_eq!(e.code, RpcError::CANCELLED);
 
-    // The CLI was ended: let go now, it signs nothing in.
+    // The CLI was asked to end, and had, before the call ended: let go
+    // now, it signs nothing in.
+    let ended = std::fs::read_to_string(dirs.account.join("ended")).unwrap();
+    assert_eq!(ended.trim(), "auth login");
     std::fs::remove_file(&waits).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!dirs.account.join("signed-in").exists());
+}
+
+#[tokio::test]
+async fn a_plain_sign_in_is_refused_as_it_could_tell_no_page() {
+    let dirs = dirs();
+    std::fs::remove_file(dirs.account.join("signed-in")).unwrap();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+
+    let refused = client
+        .call::<serde_json::Value>(method::PROTON_SIGN_IN, serde_json::Value::Null)
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(e) = refused else {
+        panic!("{refused}")
+    };
+    assert_eq!(e.code, RpcError::INVALID_PARAMS);
+    assert_eq!(e.reason(), Reason::StartOnly);
+    assert!(!dirs.account.join("calls").exists(), "the CLI was run");
 }
 
 #[tokio::test]

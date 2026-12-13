@@ -29,7 +29,8 @@
 #              account has no room left
 #   nearly-full  an upload fails each file it would add but a Catalog
 #              Copy's (catalog-*), as when the account has a few MB left
-# Each command run is added to calls there. A wait above ends when the
+# Each command run is added to calls there, and an `auth login` asked
+# to end (SIGTERM) adds itself to ended. A wait above ends when the
 # program that ran this one is gone, so none outlives its test.
 
 set -u
@@ -77,6 +78,7 @@ if [ "$*" = "auth login" ]; then
   echo "Sign in in your browser. Keep the terminal open. Waiting for authentication to complete..."
   echo "Open following URL manually (can be on another device) if browser did not open automatically:"
   echo "https://account.proton.me/fake-sign-in?request=$$"
+  trap 'echo "auth login" >> "$root/ended"; exit 143' TERM
   wait_while "$root/sign-in-waits"
   if [ -e "$root/sign-in-refused" ]; then
     echo "Error: Authentication failed" >&2
