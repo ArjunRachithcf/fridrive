@@ -119,6 +119,7 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
             .last()
             .map_or(0, |v| v.size);
         entries.push(FileEntry {
+            id: listed.file.to_string(),
             path: listed.path,
             size,
             placeholder: newest
@@ -129,26 +130,56 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-/// Writes the newest Version of the File at `path` to `to`. `held` is the
-/// File this Device last saw at `path`, if any (see `at`). Stops on
+/// Which File `get` writes out.
+pub enum Which {
+    /// The File at `path`, as `files` lists it; `held` is the File this
+    /// Device last saw there, if any (see `at`).
+    Path { path: PathBuf, held: Option<FileId> },
+    /// The File with this id, as the client gave it.
+    Id(String),
+}
+
+/// Writes the newest Version of the File `which` names to `to`. Stops on
 /// `op`'s cancel until `to` is there (see the module docs).
-pub async fn get(
-    here: Here,
-    path: PathBuf,
-    to: PathBuf,
-    held: Option<FileId>,
-    op: &Op,
-) -> Result<Got, GetError> {
+pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    let file = find(&here.catalog, &path, held)
-        .map_err(|e| failed(&e))?
-        .ok_or_else(|| {
-            GetError::not_found(
-                Reason::NoSuchFile,
-                &path,
-                format!("FriDrive has no File at {}", path.display()),
-            )
-        })?;
+    let (file, path) = match which {
+        Which::Path { path, held } => {
+            let file = find(&here.catalog, &path, held)
+                .map_err(|e| failed(&e))?
+                .ok_or_else(|| {
+                    GetError::not_found(
+                        Reason::NoSuchFile,
+                        &path,
+                        format!("FriDrive has no File at {}", path.display()),
+                    )
+                })?;
+            (file, path)
+        }
+        Which::Id(id) => {
+            let no_file = || {
+                GetError::Refused(
+                    RpcError::new(RpcError::NOT_FOUND, "FriDrive has no File with that id")
+                        .because(Reason::NoSuchFile),
+                )
+            };
+            let file = id.parse::<FileId>().map_err(|_| no_file())?;
+            let record = (here.catalog.read(Get(file)))
+                .map_err(|e| failed(&e))?
+                .ok_or_else(no_file)?;
+            // Named in words by where it is, or else where its newest
+            // Version was made.
+            let path = match record.path {
+                Some(path) => path,
+                None => (here.catalog.read(Versions(file)))
+                    .map_err(|e| failed(&e))?
+                    .pop()
+                    .map(|v| v.path)
+                    .unwrap_or_default(),
+            };
+            (file, path)
+        }
+    };
     let newest = here
         .catalog
         .read(Versions(file))

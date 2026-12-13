@@ -200,12 +200,22 @@ enum Msg {
     Add(PathBuf, oneshot::Sender<Result<(), String>>),
     Restore {
         path: PathBuf,
-        at_ms: u64,
+        pick: Pick,
         reply: oneshot::Sender<Result<Restored, RestoreError>>,
     },
     /// The Library is closing: stop watching, letting go of the Catalog
     /// and the Vault.
     Stop,
+}
+
+/// Which Version of a File a restore brings back.
+#[derive(Debug)]
+pub enum Pick {
+    /// The newest one recorded at or before this time, in milliseconds
+    /// since the Unix epoch.
+    At(u64),
+    /// The one with this id, as the client gave it.
+    Version(String),
 }
 
 /// Why a restore did not happen.
@@ -318,9 +328,9 @@ impl Folders {
         }
     }
 
-    /// Brings back the Version the File at `path` (absolute) had at `at_ms`:
-    /// the newest one recorded at or before then. See the module docs.
-    pub async fn restore(&self, path: PathBuf, at_ms: u64) -> Result<Restored, RestoreError> {
+    /// Brings back the Version of the File at `path` (absolute) that `pick`
+    /// names. See the module docs.
+    pub async fn restore(&self, path: PathBuf, pick: Pick) -> Result<Restored, RestoreError> {
         let stopped = || {
             RestoreError::Refused(
                 RpcError::new(RpcError::INTERNAL, "the folder watcher has stopped")
@@ -329,7 +339,7 @@ impl Folders {
         };
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Msg::Restore { path, at_ms, reply })
+            .send(Msg::Restore { path, pick, reply })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
@@ -842,9 +852,9 @@ impl Source {
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.add(folder));
                 }
-                Ok(Msg::Restore { path, at_ms, reply }) => {
+                Ok(Msg::Restore { path, pick, reply }) => {
                     self.look_at_changes(&mut changed);
-                    let _ = reply.send(self.restore(path, at_ms));
+                    let _ = reply.send(self.restore(path, pick));
                 }
                 Ok(Msg::Stop) => return,
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
@@ -1694,7 +1704,7 @@ impl Source {
     }
 
     /// See `Folders::restore`.
-    fn restore(&mut self, path: PathBuf, at_ms: u64) -> Result<Restored, RestoreError> {
+    fn restore(&mut self, path: PathBuf, pick: Pick) -> Result<Restored, RestoreError> {
         // Never into a missing watched folder: it may be a disk that was
         // unplugged, and writing would recreate it on this one.
         let root = self.root_of(&path)?;
@@ -1801,13 +1811,22 @@ impl Source {
             .is_some_and(|record| record.trashed_ms.is_some());
 
         let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
-        let Some(chosen) = versions.iter().rev().find(|v| v.recorded_ms <= at_ms) else {
-            let first = versions.first().map_or(0, |v| v.recorded_ms);
-            let why = format!(
-                "FriDrive has no Version of {} from before {}, when it first recorded it",
-                path.display(),
-                shown_time(first)
-            );
+        let chosen = match &pick {
+            Pick::At(at_ms) => versions.iter().rev().find(|v| v.recorded_ms <= *at_ms),
+            Pick::Version(id) => {
+                let id = id.parse::<VersionId>().ok();
+                versions.iter().find(|v| Some(v.version) == id)
+            }
+        };
+        let Some(chosen) = chosen else {
+            let why = match pick {
+                Pick::At(_) => format!(
+                    "FriDrive has no Version of {} from before {}, when it first recorded it",
+                    path.display(),
+                    shown_time(versions.first().map_or(0, |v| v.recorded_ms))
+                ),
+                Pick::Version(id) => format!("FriDrive has no Version {id} of {}", path.display()),
+            };
             return Err(RestoreError::Refused(
                 RpcError::new(RpcError::NOT_FOUND, why)
                     .because(Reason::NoSuchVersion)
@@ -1819,6 +1838,7 @@ impl Source {
         let already_newest = chosen.content == newest.content;
         let restored = Restored {
             path: path.clone(),
+            version: chosen.version.to_string(),
             from_ms: chosen.recorded_ms,
             put_back: trashed,
             already_newest,

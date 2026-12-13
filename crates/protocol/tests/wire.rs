@@ -3,8 +3,8 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    Failing, FailingKind, LeftOutKind, Next, ProblemKind, Reason, Recovered, RpcError, Status,
-    StopKind,
+    Failing, FailingKind, FileList, FileVersions, LeftOutKind, Next, ProblemKind, Reason,
+    Recovered, Restore, Restored, RpcError, ShortFile, Status, StopKind, VersionsOf,
 };
 use serde_json::json;
 
@@ -104,4 +104,68 @@ fn an_error_names_its_reason_and_what_it_is_about() {
         Some(std::path::Path::new("/media/disk"))
     );
     assert_eq!(data.store.as_deref(), Some("ab"));
+}
+
+/// Files, Versions and short Files from an Agent before ids read with an
+/// empty id, and a `restore` by time is sent as such an Agent reads it.
+#[test]
+fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
+    let files: FileList = serde_json::from_value(json!({
+        "files": [{"path": "/a", "size": 1, "placeholder": false}],
+    }))
+    .unwrap();
+    assert_eq!(files.files[0].id, "");
+    let versions: FileVersions = serde_json::from_value(json!({
+        "path": "/a", "versions": [{"recorded_ms": 1, "size": 1, "path": "/a"}],
+    }))
+    .unwrap();
+    assert_eq!(
+        (versions.id.as_str(), versions.versions[0].id.as_str()),
+        ("", "")
+    );
+    let short: ShortFile =
+        serde_json::from_value(json!({"path": "/a", "copies": 1, "media": 1, "offsite": 0}))
+            .unwrap();
+    assert_eq!(short.id, "");
+    let restored: Restored = serde_json::from_value(json!({
+        "path": "/a", "from_ms": 1, "put_back": false, "already_newest": true,
+    }))
+    .unwrap();
+    assert_eq!(restored.version, "");
+
+    let by_time = Restore {
+        file: "/a".into(),
+        at_ms: Some(5),
+        version: None,
+    };
+    assert_eq!(
+        serde_json::to_value(by_time).unwrap(),
+        json!({"file": "/a", "at_ms": 5})
+    );
+    let by_path = VersionsOf {
+        file: "/a".into(),
+        id: None,
+    };
+    assert_eq!(
+        serde_json::to_value(by_path).unwrap(),
+        json!({"file": "/a"})
+    );
+    let get_by_path = fridrive_protocol::GetFile {
+        file: "/a".into(),
+        id: None,
+        to: "/b".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(get_by_path).unwrap(),
+        json!({"file": "/a", "to": "/b"})
+    );
+    let answered: fridrive_protocol::Answered =
+        serde_json::from_value(json!({"path": "/a"})).unwrap();
+    assert_eq!(answered.file, "");
+    let asked: fridrive_protocol::SamePath = serde_json::from_value(json!({
+        "id": "x", "path": "/a", "device": "d", "asked_ms": 1,
+        "found": {"size": 1, "modified_ms": 1}, "there_first": {"size": 1, "modified_ms": 1},
+    }))
+    .unwrap();
+    assert_eq!(asked.there_first_file, "");
 }

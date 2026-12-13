@@ -491,8 +491,8 @@ pub struct Review {
 /// (ADR 0011): are they one File? Both are kept until it is answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamePath {
-    /// The question, named by the File found second; `answer` takes it or
-    /// the start of it.
+    /// The question, named by the id of the File found second
+    /// (`FileEntry::id`); `answer` takes it or the start of it.
     pub id: String,
     pub path: PathBuf,
     /// The Device the File found second was found on, by its key.
@@ -503,6 +503,10 @@ pub struct SamePath {
     pub found: Newest,
     /// The newest Version of the File that was there first.
     pub there_first: Newest,
+    /// The File that was there first, by its id (`FileEntry::id`); empty
+    /// from an Agent before ids.
+    #[serde(default)]
+    pub there_first_file: String,
 }
 
 /// A File's newest Version, as `review` shows it.
@@ -541,6 +545,11 @@ pub struct Answered {
     /// Where the File found second is now: its new name, or, joined, the
     /// path of the one File.
     pub path: PathBuf,
+    /// That File by its id (`FileEntry::id`): the File found second, or,
+    /// joined, the one File, which is the File that was there first. Empty
+    /// from an Agent before ids.
+    #[serde(default)]
+    pub file: String,
 }
 
 /// Result of the `files` call: every File at a path and not in the Trash,
@@ -552,6 +561,12 @@ pub struct FileList {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
+    /// The File's id, the same on every Device and through renames and
+    /// moves: `versions` takes it, and `ShortFile::id` and
+    /// `FileVersions::id` name the File by it. Empty from an Agent before
+    /// ids.
+    #[serde(default)]
+    pub id: String,
     pub path: PathBuf,
     /// Its newest Version's size, in bytes.
     pub size: u64,
@@ -561,13 +576,17 @@ pub struct FileEntry {
 }
 
 /// Parameters of the `get` call: write the newest Version of the File at
-/// `file`, a path as `files` lists it, to `to`, an absolute path where
-/// nothing is yet. A Placeholder is downloaded first, from a Device whose
+/// `file`, a path as `files` lists it, or, given `id`, of the File with
+/// that id (`FileEntry::id`), and `file` is left out, to `to`, an absolute
+/// path where nothing is yet. An Agent before ids reads only `file`. A Placeholder is downloaded first, from a Device whose
 /// Vault holds it, into this Device's Vault, so it is a Placeholder no
 /// more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetFile {
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub to: PathBuf,
 }
 
@@ -1000,15 +1019,27 @@ impl AlertData {
 }
 
 /// Parameters of the `versions` call: the File now (or, if it is in the
-/// Trash, last) at this absolute path.
+/// Trash, last) at this absolute path, or, given `id`, the File with that
+/// id (`FileEntry::id`) wherever it is, and `file` is left out. An Agent
+/// before ids reads only `file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsOf {
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+fn is_empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
 }
 
 /// Result of the `versions` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileVersions {
+    /// The File's id (`FileEntry::id`); empty from an Agent before ids.
+    #[serde(default)]
+    pub id: String,
     pub path: PathBuf,
     /// When the File went to the Trash, if it is there; milliseconds since
     /// the Unix epoch.
@@ -1021,19 +1052,25 @@ pub struct FileVersions {
 /// One Version in the `versions` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionEntry {
+    /// The Version's id, the same on every Device: `restore` picks it by
+    /// this exactly. Empty from an Agent before ids.
+    #[serde(default)]
+    pub id: String,
     /// When it was recorded, in milliseconds since the Unix epoch. `restore`
-    /// picks Versions by this time.
+    /// can pick Versions by this time too.
     pub recorded_ms: u64,
     pub size: u64,
     /// Where the File was when this Version was made.
     pub path: PathBuf,
 }
 
-/// Parameters of the `restore` call: bring back the Version the File at this
-/// absolute path had at `at_ms` (milliseconds since the Unix epoch), that is
+/// Parameters of the `restore` call: bring back a Version of the File at
+/// this absolute path, picked by exactly one of `version`, its id
+/// (`VersionEntry::id`), or `at_ms` (milliseconds since the Unix epoch),
 /// the newest one recorded at or before then. Versions are timed by when the
 /// Agent recorded them, not by the file's modified time, so changes made
-/// while the Agent was stopped carry the time it started again. The current
+/// while the Agent was stopped carry the time it started again. An Agent
+/// before ids reads only `at_ms`. The current
 /// contents are kept as a Version first; the restored contents become the
 /// newest Version. A File in the Trash is put back first. The restored file
 /// keeps the permissions of the one it replaces, not its owner, extended
@@ -1041,13 +1078,21 @@ pub struct VersionEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     pub file: PathBuf,
-    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Result of the `restore` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restored {
     pub path: PathBuf,
+    /// The Version that was brought back, by its id; empty from an Agent
+    /// before ids. The restored contents are a new Version, with an id of
+    /// its own, unless `already_newest`.
+    #[serde(default)]
+    pub version: String,
     /// When the Version that was brought back was recorded.
     pub from_ms: u64,
     /// Whether the File was in the Trash and was put back.
@@ -1304,6 +1349,10 @@ pub const SHORT_LISTED: usize = 5;
 /// fewest any of its short Versions has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortFile {
+    /// The File's id (`FileEntry::id`), which `versions` takes; empty from
+    /// an Agent before ids.
+    #[serde(default)]
+    pub id: String,
     /// Where it is, or, once no longer at any path, where its newest
     /// Version was made.
     pub path: PathBuf,
@@ -1327,6 +1376,9 @@ pub struct ShortFile {
 /// A Store a short File's Copy has waited in over a day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitedIn {
+    /// The Store's id (`StoreStatus::id`); empty from an Agent before ids.
+    #[serde(default)]
+    pub id: String,
     /// The Store, as `fri status` names it, such as `/media/b (local disk)`.
     pub store: String,
     /// The Device that reaches it, by its key.
@@ -2135,6 +2187,7 @@ impl Client {
     pub async fn versions(&mut self, file: &Path) -> Result<FileVersions, ClientError> {
         let params = VersionsOf {
             file: file.to_owned(),
+            id: None,
         };
         self.call(
             method::VERSIONS,
@@ -2143,10 +2196,44 @@ impl Client {
         .await
     }
 
+    /// The Versions of the File with this id (`FileEntry::id`).
+    pub async fn versions_by_id(&mut self, id: &str) -> Result<FileVersions, ClientError> {
+        let params = VersionsOf {
+            file: PathBuf::new(),
+            id: Some(id.to_owned()),
+        };
+        self.call(
+            method::VERSIONS,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    /// Restores the newest Version of `file` recorded at or before `at_ms`.
     pub async fn restore(&mut self, file: &Path, at_ms: u64) -> Result<Restored, ClientError> {
+        self.restore_picked(file, Some(at_ms), None).await
+    }
+
+    /// Restores the Version of `file` with this id (`VersionEntry::id`).
+    pub async fn restore_version(
+        &mut self,
+        file: &Path,
+        version: &str,
+    ) -> Result<Restored, ClientError> {
+        self.restore_picked(file, None, Some(version.to_owned()))
+            .await
+    }
+
+    async fn restore_picked(
+        &mut self,
+        file: &Path,
+        at_ms: Option<u64>,
+        version: Option<String>,
+    ) -> Result<Restored, ClientError> {
         let params = Restore {
             file: file.to_owned(),
             at_ms,
+            version,
         };
         self.call(
             method::RESTORE,
@@ -2318,6 +2405,22 @@ impl Client {
     pub async fn get(&mut self, file: &Path, to: &Path) -> Result<Got, ClientError> {
         let params = GetFile {
             file: file.to_owned(),
+            id: None,
+            to: to.to_owned(),
+        };
+        self.operation(
+            method::GET,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    /// Writes the newest Version of the File with this id
+    /// (`FileEntry::id`) to `to`.
+    pub async fn get_by_id(&mut self, id: &str, to: &Path) -> Result<Got, ClientError> {
+        let params = GetFile {
+            file: PathBuf::new(),
+            id: Some(id.to_owned()),
             to: to.to_owned(),
         };
         self.operation(
