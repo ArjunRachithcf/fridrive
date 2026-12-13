@@ -1,9 +1,13 @@
-//! The `Client`'s side of events (ADR 0026), against a stand-in Agent on a
-//! temporary socket: what it writes is exactly what the test says.
+//! The `Client`'s side of events and of `hello` (ADR 0026), against a
+//! stand-in Agent on a temporary socket: what it writes is exactly what the
+//! test says.
 
 use std::path::{Path, PathBuf};
 
-use fridrive_protocol::{Client, ClientError, Event, PROTOCOL_VERSION, Reason, RpcError};
+use fridrive_protocol::{
+    Client, ClientError, Event, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolRange, Reason, RpcError,
+    Update,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -212,4 +216,116 @@ async fn an_operations_end_read_by_next_event_is_kept_for_wait() {
     assert_eq!(questions(client.next_event().await.unwrap()), 2);
     let got: fridrive_protocol::Got = client.wait(&operation, |_, _, _| {}).await.unwrap();
     assert_eq!(got.size, 3);
+}
+
+/// A stand-in Agent that answers `hello` alone, with `reply` as its
+/// `result` or, if it has a `code`, its `error`; what the client sent as
+/// `hello`'s params comes out of the receiver.
+async fn greeting(reply: Value) -> (tempfile::TempDir, PathBuf, std::sync::mpsc::Receiver<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (sent, params) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "hello");
+        let _ = sent.send(request["params"].clone());
+        let key = if reply.get("code").is_some() {
+            "error"
+        } else {
+            "result"
+        };
+        let line = json!({"jsonrpc": "2.0", "id": request["id"], key: reply});
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        // Held open until the client goes.
+        let _ = lines.next_line().await;
+    });
+    (dir, socket, params)
+}
+
+/// A client tells the Agent the versions it speaks, and talks to an Agent
+/// from before ranges, which ignores them and names its one version, when
+/// that version is one of the client's.
+#[tokio::test]
+async fn a_client_talks_to_an_agent_from_before_ranges_in_its_version() {
+    let (_dir, socket, params) = greeting(json!({"protocol": PROTOCOL_VERSION})).await;
+    let client = Client::connect(&socket).await.unwrap();
+    assert_eq!(client.protocol(), PROTOCOL_VERSION);
+    assert_eq!(
+        params.recv().unwrap(),
+        json!({"protocols": {"min": OLDEST_PROTOCOL, "max": PROTOCOL_VERSION}})
+    );
+}
+
+/// An Agent older than every version the client speaks is refused, naming
+/// the Agent as the side to update.
+#[tokio::test]
+async fn an_agent_older_than_the_client_is_refused_naming_the_agent() {
+    let old = OLDEST_PROTOCOL - 1;
+    let (_dir, socket, _) = greeting(json!({"protocol": old})).await;
+    match Client::connect(&socket).await.err().unwrap() {
+        ClientError::WrongProtocol { agent, update } => {
+            assert_eq!(agent, ProtocolRange::only(old));
+            assert_eq!(update, Update::Agent);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// A newer Agent's refusal comes out as the same error, with the side to
+/// update it names.
+#[tokio::test]
+async fn an_agents_refusal_names_the_side_to_update() {
+    let theirs = ProtocolRange {
+        min: PROTOCOL_VERSION + 1,
+        max: PROTOCOL_VERSION + 2,
+    };
+    let refusal = RpcError::wrong_protocol(theirs, ProtocolRange::OURS, Update::Client);
+    let (_dir, socket, _) = greeting(serde_json::to_value(refusal).unwrap()).await;
+    let err = Client::connect(&socket).await.err().unwrap();
+    match &err {
+        ClientError::WrongProtocol { agent, update } => {
+            assert_eq!(*agent, theirs);
+            assert_eq!(*update, Update::Client);
+        }
+        other => panic!("{other}"),
+    }
+    assert!(err.to_string().ends_with("update this client"), "{err}");
+}
+
+/// An Agent from before ranges newer than every version the client speaks
+/// is refused, naming the client as the side to update.
+#[tokio::test]
+async fn an_agent_from_before_ranges_newer_than_the_client_names_the_client() {
+    let new = PROTOCOL_VERSION + 1;
+    let (_dir, socket, _) = greeting(json!({"protocol": new})).await;
+    match Client::connect(&socket).await.err().unwrap() {
+        ClientError::WrongProtocol { agent, update } => {
+            assert_eq!(agent, ProtocolRange::only(new));
+            assert_eq!(update, Update::Client);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// A refusal that names no range or side is not made up into one: it
+/// stays the error the Agent sent.
+#[tokio::test]
+async fn a_refusal_without_its_data_stays_as_sent() {
+    let refusal = json!({
+        "code": RpcError::WRONG_PROTOCOL, "message": "no",
+        "data": {"reason": "wrong_protocol"},
+    });
+    let (_dir, socket, _) = greeting(refusal).await;
+    match Client::connect(&socket).await.err().unwrap() {
+        ClientError::Rpc(e) => assert_eq!(e.reason(), Reason::WrongProtocol),
+        other => panic!("{other}"),
+    }
 }
