@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, EXIT_ALREADY_RUNNING, home, socket_path};
+use fridrive_protocol::{Client, ClientError, EXIT_ALREADY_RUNNING, home, socket_path};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -23,9 +23,14 @@ pub async fn install() -> Result<()> {
     let home = home()?;
     let file = job_file()?;
     // An Agent started some other way holds the lock, so the service's own
-    // could never start. Once installed, the Agent answering is the
-    // service's, which a reinstall replaces.
-    if !file.exists() && Client::connect(&socket_path(&home)).await.is_ok() {
+    // could never start, even one that speaks another protocol. Once
+    // installed, the Agent answering is the service's, which a reinstall
+    // replaces.
+    let answers = matches!(
+        Client::connect(&socket_path(&home)).await,
+        Ok(_) | Err(ClientError::WrongProtocol { .. })
+    );
+    if !file.exists() && answers {
         return Err(format!(
             "an Agent is already running for {}; stop it, then run `fri service install` again",
             home.display()

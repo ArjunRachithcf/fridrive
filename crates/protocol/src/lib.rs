@@ -1287,10 +1287,12 @@ pub enum Update {
 }
 
 /// Parameters of the `hello` call: the versions the client speaks. A
-/// `hello` without them speaks only `HELLO_WITHOUT_RANGE`.
+/// `hello` without them, with no params or `{}`, speaks only
+/// `HELLO_WITHOUT_RANGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloParams {
-    pub protocols: ProtocolRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<ProtocolRange>,
 }
 
 /// Result of the `hello` call, made once per connection, first.
@@ -1308,6 +1310,8 @@ pub struct Hello {
 /// Result of the `status` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
+    /// The newest version of the protocol the Agent speaks, which is not
+    /// always the one the connection speaks (`Client::protocol`).
     pub protocol: u32,
     pub devices: u64,
     pub files: u64,
@@ -2045,7 +2049,8 @@ impl RpcError {
                 "the Agent speaks {agent} but this client speaks {client}; update {}",
                 match update {
                     Update::Agent => "the Agent",
-                    Update::Client | Update::Other => "this client",
+                    Update::Client => "this client",
+                    Update::Other => "one of them",
                 }
             ),
         )
@@ -2199,17 +2204,18 @@ impl Client {
             protocol: 0,
         };
         let params = serde_json::to_value(HelloParams {
-            protocols: ProtocolRange::OURS,
+            protocols: Some(ProtocolRange::OURS),
         })
         .expect("serialises");
         let hello: Hello = match client.call(method::HELLO, params).await {
+            // A refusal that says too little to name a side stays as sent.
             Err(ClientError::Rpc(e)) if e.reason() == Reason::WrongProtocol => {
                 let data = e.data.as_deref();
-                return Err(ClientError::WrongProtocol {
-                    agent: data
-                        .and_then(|d| d.protocols)
-                        .unwrap_or(ProtocolRange::only(0)),
-                    update: data.and_then(|d| d.update).unwrap_or(Update::Other),
+                return Err(match data.map(|d| (d.protocols, d.update)) {
+                    Some((Some(agent), Some(update))) => {
+                        ClientError::WrongProtocol { agent, update }
+                    }
+                    _ => ClientError::Rpc(e),
                 });
             }
             reply => reply?,

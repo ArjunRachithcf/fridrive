@@ -203,3 +203,41 @@ fn install_refuses_while_an_agent_started_by_hand_runs() {
     assert!(!machine.job_file().exists());
     assert_eq!(machine.calls(), "");
 }
+
+/// An Agent that answers but shares no protocol version with this `fri`
+/// still holds the lock, so install refuses as for any running Agent.
+#[test]
+fn install_refuses_while_an_agent_of_another_protocol_runs() {
+    use std::io::{BufRead, BufReader, Write};
+    let machine = Machine::new(0);
+    let home = machine.home().join("fridrive");
+    std::fs::create_dir_all(&home).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(home.join("agent.sock")).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let refusal = serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"],
+                "error": {
+                    "code": -32010, "message": "the Agent speaks protocol 99",
+                    "data": {
+                        "reason": "wrong_protocol",
+                        "protocols": {"min": 99, "max": 99}, "update": "client",
+                    },
+                },
+            });
+            let _ = writeln!(out, "{refusal}");
+        }
+    });
+
+    let out = machine.fri(&["service", "install"]);
+    assert!(!out.status.success());
+    let err = text(out.stderr);
+    assert!(err.contains("already running"), "{err}");
+    assert!(!machine.job_file().exists());
+    assert_eq!(machine.calls(), "");
+}

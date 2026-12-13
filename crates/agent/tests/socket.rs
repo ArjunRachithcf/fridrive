@@ -93,6 +93,8 @@ async fn hello_picks_the_newest_shared_version_or_says_which_side_to_update() {
     let hello: Hello = client.call("hello", Value::Null).await.unwrap();
     assert_eq!(hello.protocol, HELLO_WITHOUT_RANGE);
     assert_eq!(hello.protocols, Some(ours));
+    let hello: Hello = client.call("hello", json!({})).await.unwrap();
+    assert_eq!(hello.protocol, HELLO_WITHOUT_RANGE);
 
     let wide = json!({"protocols": {"min": 1, "max": PROTOCOL_VERSION + 5}});
     let hello: Hello = client.call("hello", wide).await.unwrap();

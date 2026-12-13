@@ -2371,11 +2371,12 @@ fn own_disk(library: &Library, store: &StoreRecord, vault_disk: Option<&str>) ->
 /// which of them to update (ADR 0026). A client that names no versions,
 /// as every one before ranges, speaks only `HELLO_WITHOUT_RANGE`.
 fn hello(params: Value) -> Result<Value, RpcError> {
-    let client = if params.is_null() {
-        ProtocolRange::only(HELLO_WITHOUT_RANGE)
+    let named = if params.is_null() {
+        None
     } else {
         parse::<HelloParams>(params)?.protocols
     };
+    let client = named.unwrap_or(ProtocolRange::only(HELLO_WITHOUT_RANGE));
     if client.min > client.max {
         return Err(invalid(
             Reason::BadParams,

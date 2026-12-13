@@ -299,3 +299,33 @@ async fn an_agents_refusal_names_the_side_to_update() {
     }
     assert!(err.to_string().ends_with("update this client"), "{err}");
 }
+
+/// An Agent from before ranges newer than every version the client speaks
+/// is refused, naming the client as the side to update.
+#[tokio::test]
+async fn an_agent_from_before_ranges_newer_than_the_client_names_the_client() {
+    let new = PROTOCOL_VERSION + 1;
+    let (_dir, socket, _) = greeting(json!({"protocol": new})).await;
+    match Client::connect(&socket).await.err().unwrap() {
+        ClientError::WrongProtocol { agent, update } => {
+            assert_eq!(agent, ProtocolRange::only(new));
+            assert_eq!(update, Update::Client);
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// A refusal that names no range or side is not made up into one: it
+/// stays the error the Agent sent.
+#[tokio::test]
+async fn a_refusal_without_its_data_stays_as_sent() {
+    let refusal = json!({
+        "code": RpcError::WRONG_PROTOCOL, "message": "no",
+        "data": {"reason": "wrong_protocol"},
+    });
+    let (_dir, socket, _) = greeting(refusal).await;
+    match Client::connect(&socket).await.err().unwrap() {
+        ClientError::Rpc(e) => assert_eq!(e.reason(), Reason::WrongProtocol),
+        other => panic!("{other}"),
+    }
+}
