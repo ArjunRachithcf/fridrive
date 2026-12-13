@@ -878,7 +878,11 @@ fn a_write_never_recorded_keeps_nothing_once_discarded() {
     vault.discard(&torn).unwrap();
 
     let forgot = forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
-    assert!(forgot.freed >= content.len() as u64, "freed {}", forgot.freed);
+    assert!(
+        forgot.freed >= content.len() as u64,
+        "freed {}",
+        forgot.freed
+    );
 }
 
 #[test]

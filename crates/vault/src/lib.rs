@@ -24,10 +24,12 @@
 //! Version written are kept until `settle` says the Catalog has it, and
 //! those being read with `chunks` until the read ends. Whatever the
 //! Catalog says, a chunk is dropped only when every put of it, by a write
-//! or `hold`, is matched by a Version let go with the same contents: the
-//! Vault counts the puts of each chunk by Version tag, and the Versions
-//! let go of each, in its own index, so a Catalog rolled back cannot make
-//! it drop a chunk another Version needs (#163, #167).
+//! or `hold`, is answered by a Version let go with the same contents that
+//! made that put itself: the Vault counts, in its own index, the puts of
+//! each chunk by Version tag, the Versions `recorded` since their put,
+//! and the Versions let go, so a Catalog rolled back cannot make it drop
+//! a chunk another Version needs (#163, #167). Chunks held before it
+//! counted are never dropped.
 //!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
@@ -766,8 +768,13 @@ impl Vault {
                 let filling = (!packed.own).then_some(packed.tail).flatten();
                 let gained = !packed.added.is_empty();
                 let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
-                self.commit(&packed.added, (&chunks, &tag), closes, filling.map(|(n, _)| n))
-                    .map(|()| (chunks, len, tag, packed.tail, packed.own, gained))
+                self.commit(
+                    &packed.added,
+                    (&chunks, &tag),
+                    closes,
+                    filling.map(|(n, _)| n),
+                )
+                .map(|()| (chunks, len, tag, packed.tail, packed.own, gained))
             }
             Err(e) => Err(e),
         };
@@ -1261,10 +1268,9 @@ impl Vault {
     /// key, of any File, is then given to [`Forgetting::keep`], which
     /// needs no Vault: the Catalog is read while the Vault is free.
     ///
-    /// Each Version let go comes with an id of the caller's that tells it
-    /// from any other, the same at every try: two Versions with the same
-    /// contents are two Versions, and one let go again after a crash is
-    /// the same one.
+    /// Each Version let go comes with its id, as given to `recorded`,
+    /// `hold` or `held_again`: two Versions with the same contents are two
+    /// Versions, and one let go again after a crash is the same one.
     ///
     /// Refused when a Version given has been altered.
     pub fn forgetting(&self, let_go: &[([u8; 16], Version)]) -> Result<Forgetting> {
@@ -1287,15 +1293,15 @@ impl Vault {
     /// that no Version it keeps, nor one of `busy`, needs: `busy`, those a
     /// worker may be putting into a Store now, whose packs are therefore
     /// never rewritten. Only a chunk of a Version let go is ever dropped,
-    /// and only one each of whose puts, by a write or `hold`, a Version
-    /// let go with the same contents answers for, now or at an earlier
+    /// and only one each of whose puts, by a write or `hold`, is answered
+    /// for by the Version let go that made it, now or at an earlier
     /// forget; the chunks of a write not settled yet, and of a Version
     /// being read with `chunks`, are kept too. A Version written and
     /// settled after `plan` was made is kept only once given to `plan`.
     ///
-    /// Each Version let go is recorded as such in the index before
-    /// anything is dropped, once whatever the tries: a Version forgotten
-    /// again, after a crash, never answers for a put twice.
+    /// Each Version let go is recorded as answering for its puts before
+    /// anything is dropped, and counted no more, in one transaction: so a
+    /// Version forgotten again, after a crash, never answers twice.
     ///
     /// A pack all of whose chunks are dropped is deleted, the pack being
     /// filled too. A closed pack at least half of whose bytes are dropped
