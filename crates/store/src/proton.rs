@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::{Error, Listed, PACK_LIMIT, Pack, PackName, Result, Store, different};
+use crate::{Error, Listed, PACK_LIMIT, Pack, PackName, Result, Store, Unusable, different};
 
 const MARKER: &str = "fridrive-store";
 const PACK_EXT: &str = ".pack";
@@ -111,7 +111,11 @@ impl ProtonDrive {
         match store.marker() {
             Ok(found) => Ok(found),
             // The folder itself is not there.
-            Err(Error::Failed(_)) if store.info(folder)?.is_none() => Ok(None),
+            Err(Error::Failed(_) | Error::Unusable(Unusable::NotThere, _))
+                if store.info(folder)?.is_none() =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -303,17 +307,23 @@ impl ProtonDrive {
     }
 
     fn missing(&self) -> Error {
-        Error::Failed(format!(
-            "the Store {} is not in Proton Drive; was its folder moved or removed?",
-            self.folder
-        ))
+        Error::Unusable(
+            Unusable::NotThere,
+            format!(
+                "the Store {} is not in Proton Drive; was its folder moved or removed?",
+                self.folder
+            ),
+        )
     }
 
     fn another(&self) -> Error {
-        Error::Failed(format!(
-            "{} in Proton Drive holds another Store, of this or another Library",
-            self.folder
-        ))
+        Error::Unusable(
+            Unusable::AnotherStore,
+            format!(
+                "{} in Proton Drive holds another Store, of this or another Library",
+                self.folder
+            ),
+        )
     }
 
     fn io(&self, e: std::io::Error) -> Error {

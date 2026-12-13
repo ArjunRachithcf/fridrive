@@ -278,6 +278,9 @@ pub struct Approved {
     /// reaches from now on, each said in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken_over: Vec<String>,
+    /// `taken_over` as data, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over_stores: Vec<TakenStore>,
     /// Set when the code was this Device's own `Takeover`'s, typed back:
     /// the takeover is over, and the other Devices' Vaults, but those that
     /// approved this one, are counted lost. One of them still running may
@@ -290,6 +293,22 @@ pub struct Approved {
     /// reaching them once it syncs with it (ADR 0023).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gives_up: Vec<String>,
+    /// `gives_up` as data, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_up_stores: Vec<TakenStore>,
+}
+
+/// A Proton Store a recovered Device takes over (ADR 0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenStore {
+    /// The Store, by its id (`StoreStatus::id`).
+    pub store: String,
+    /// Its folder in Proton Drive.
+    pub folder: String,
+    /// The Device that reached it before, by its key, when that is not the
+    /// Device asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Result of the `devices` call: every Device in the Library, in the order
@@ -493,10 +512,62 @@ pub struct Recovered {
     /// What was left out, such as a Catalog Copy a Store holds damaged,
     /// each said in words.
     pub warnings: Vec<String>,
+    /// `warnings` as data, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
     /// The Proton Stores another Device reached that this one takes over
     /// once their code is confirmed (ADR 0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Takeover>,
+}
+
+/// Something a recovery left out, as `Recovered::warnings` says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    #[serde(default)]
+    pub kind: LeftOutKind,
+    /// The place given that it is about: a folder on a disk or in Proton
+    /// Drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<StoreEntry>,
+    /// The Store that place holds, by the id its marker names, whether
+    /// or not the recovered Catalog knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// `SameStore`: the place this Device reaches that Store at instead.
+    /// `OtherKind`: what the recovered Catalog records the Store as, such
+    /// as a folder in Proton Drive, which a recovery naming that folder
+    /// reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<StoreEntry>,
+    /// In English, as `Recovered::warnings` says it.
+    pub what: String,
+}
+
+/// What a recovery left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutKind {
+    /// A Catalog Copy in `LeftOut::place` could not be read whole, so an
+    /// older one was read, or none of its Vault's was.
+    CatalogCopyPassedOver,
+    /// A Catalog Copy in `LeftOut::place` was read without some changes
+    /// added to it: what it gives is right, but older.
+    ChangesLeftOut,
+    /// The recovered Catalog does not know the Store in `LeftOut::place`,
+    /// so its Copies are not used.
+    UnknownStore,
+    /// `LeftOut::place` holds the same Store as `LeftOut::instead`, which
+    /// this Device reaches it at; its Catalog Copies were read too.
+    SameStore,
+    /// `LeftOut::place` holds a Store the recovered Catalog records as
+    /// `LeftOut::instead`, so this Device does not reach it there; its
+    /// Catalog Copies were read.
+    OtherKind,
+    /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// Proton Stores a recovered Device reads but does not reach or write to
@@ -510,6 +581,9 @@ pub struct Takeover {
     /// Each Store still waiting, with the Device that reaches it now, in
     /// words; none once every one was taken over by approvals.
     pub stores: Vec<String>,
+    /// `stores` as data, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<TakenStore>,
     /// The other Devices, by the start of their key, that have not
     /// approved this one: until the code is typed back, the Copies in
     /// their Vaults still count toward the Rule, though they may be gone.
@@ -702,12 +776,42 @@ pub struct SyncStatus {
 pub struct Failing {
     /// Milliseconds since the Unix epoch.
     pub since_ms: u64,
+    /// What fails, for a client to show; `why` says it in English, as the
+    /// Store or the connection answered.
+    #[serde(default)]
+    pub kind: FailingKind,
     pub why: String,
     /// When the Agent tries it next, in milliseconds since the Unix epoch,
     /// if that is known. A Store that failed is tried again after a minute,
     /// then twice as long after each try that fails, up to an hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_ms: Option<u64>,
+}
+
+/// Why a Store or another Device cannot be used. The Store or Device is
+/// the one whose status holds the `Failing`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailingKind {
+    /// The Store is not there: its folder is missing or holds no marker of
+    /// it, as when its disk is not connected.
+    NotThere,
+    /// The Store's folder holds another Store, of this or another Library.
+    AnotherStore,
+    /// The Store's disk takes no writes: mounted read-only, or this user
+    /// may not write there.
+    TakesNoWrites,
+    /// The Store's disk, or the Vault's, has no room left.
+    Full,
+    /// The Proton Drive CLI has no session; the user signs in again.
+    SignedOut,
+    /// Another Device cannot be reached, as when it is asleep or off the
+    /// network.
+    Unreachable,
+    /// Anything else, or a kind this client does not know.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// Something the user is told at once, as data is at risk: for now, a
@@ -905,13 +1009,20 @@ pub struct Status {
     /// How many questions wait in the Review queue; `review` lists them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub questions: u64,
-    /// With `Health::Incomplete`, what is wrong, one line each.
+    /// With `Health::Incomplete`, what is wrong, one line each, in
+    /// English, for a client that does not know `why_incomplete`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
+    /// `problems` as data, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why_incomplete: Vec<Problem>,
     /// With `Health::Stopped`, why this Device stopped writing and what to
-    /// do.
+    /// do, in English, for a client that does not know `why_stopped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
+    /// `stopped` as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_stopped: Option<Stop>,
     /// A recovered Device's takeover still waiting for its code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Takeover>,
@@ -931,6 +1042,114 @@ pub struct Status {
     /// differs.
     #[serde(default)]
     pub events_run: String,
+}
+
+/// Something added that is not fully watched, as `status` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    #[serde(default)]
+    pub kind: ProblemKind,
+    /// The watched folder, or the folder or File in one, it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The Device it is about, by its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// In English, as `Status::problems` says it.
+    pub what: String,
+}
+
+/// What is not fully watched. The next step follows from the kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemKind {
+    /// The folder watcher has stopped; nothing is recorded until the Agent
+    /// starts again.
+    WatcherStopped,
+    /// `Problem::path` cannot be watched, or, without a path, no folder
+    /// can; the Agent tries again.
+    CannotWatch,
+    /// The watched folder `Problem::path` is missing, or another disk is
+    /// there; once the right one is, `add` it again.
+    FolderMissing,
+    /// The folder `Problem::path` cannot be listed.
+    CannotList,
+    /// The File `Problem::path` cannot be recorded.
+    CannotRecord,
+    /// The File `Problem::path` keeps changing; it is recorded once it
+    /// stops long enough to be read whole.
+    KeepsChanging,
+    /// `Problem::device` says this Device was removed from the Library; if
+    /// so, it stops once it sees the removal, and can then join again as a
+    /// new Device.
+    RemovedBy,
+    /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Why this Device stopped writing, and what the user can do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    #[serde(default)]
+    pub kind: StopKind,
+    /// What the user can do: join again through another Device, or, with
+    /// none left, recover from the Stores.
+    pub next: Next,
+}
+
+/// Why this Device stopped writing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    /// Its Catalog was rolled back, as when restored from a backup, so it
+    /// stopped rather than reuse its change numbers.
+    RolledBack,
+    /// Another Device removed it from the Library.
+    Removed,
+    /// The Device that let it in was removed before it did, so no
+    /// approval of it counts.
+    NotApproved,
+    /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// A step the user can take next, as data, for each client to word and
+/// offer in its own way: no Agent reply names a `fri` command (ADR 0026).
+/// Each names the call that takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum Next {
+    /// Ask to join the Library: an `invite` on one of `through`, by their
+    /// keys (any Device of the Library when empty), `join` here with its
+    /// ticket, then `approve` there.
+    Join {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        through: Vec<String>,
+    },
+    /// Rebuild the Library here from its Stores with the Recovery phrase
+    /// (`recover`).
+    Recover,
+    /// `approve` the request with `code`, naming no Device it replaces.
+    Approve { code: String },
+    /// `approve` the request with `code`, naming the Device it replaces,
+    /// by its key, as `Approve::replacing`.
+    ApproveReplacing { code: String, replacing: String },
+    /// Remove this Device from the Library, by its key (`remove_device`).
+    RemoveDevice { device: String },
+    /// Retire this Store, by its id, losing the Versions only it holds
+    /// (`remove_store` with `lost`).
+    RemoveStoreLost { store: String },
+    /// Download the File at this path (`get`), then try again.
+    Get { file: PathBuf },
+    /// List the Versions of the File at this path (`versions`).
+    Versions { file: PathBuf },
+    /// A step this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 /// A Device asking to join this Library, as `status` lists it.
@@ -1083,10 +1302,40 @@ impl Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
+    /// In English; it names no `fri` command (ADR 0026).
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<ErrorData>,
+}
+
+/// What an error carries besides its code and message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorData {
+    /// What the user can do about it, when there is a step to take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Next>,
 }
 
 impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// This error, with `next` as the step the user can take.
+    pub fn next(mut self, next: Next) -> RpcError {
+        self.data.get_or_insert_with(ErrorData::default).next = Some(next);
+        self
+    }
+
+    /// The step the user can take, if the error names one.
+    pub fn next_step(&self) -> Option<&Next> {
+        self.data.as_ref()?.next.as_ref()
+    }
+
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;

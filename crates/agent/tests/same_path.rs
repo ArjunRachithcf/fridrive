@@ -7,7 +7,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, Restored, RpcError, Rule, SamePathAnswer, Status, socket_path,
+    Client, ClientError, FileEntry, Next, Restored, RpcError, Rule, SamePathAnswer, Status,
+    socket_path,
 };
 
 struct RunningAgent {
@@ -270,7 +271,7 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
     // history `fri versions` shows: restoring it is refused, never done
     // from another history than the one shown.
     match restore(&b, &notes(&dirs)).await {
-        Err(ClientError::Rpc(RpcError { code, message })) => {
+        Err(ClientError::Rpc(RpcError { code, message, .. })) => {
             assert_eq!(code, RpcError::NOT_FOUND);
             assert!(message.contains("rename it"), "{message}");
         }
@@ -373,9 +374,10 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     // Restoring the newest is not reported done while B's disk still
     // holds its older contents; it says what to do instead.
     match restore(&b, &notes(&dirs)).await {
-        Err(ClientError::Rpc(RpcError { code, message })) => {
-            assert_eq!(code, RpcError::NOT_FOUND);
-            assert!(message.contains("`fri get"), "{message}");
+        Err(ClientError::Rpc(e)) => {
+            assert_eq!(e.code, RpcError::NOT_FOUND);
+            assert!(!e.message.contains("fri "), "{}", e.message);
+            assert_eq!(e.next_step(), Some(&Next::Get { file: notes(&dirs) }));
         }
         other => panic!("{other:?}"),
     }

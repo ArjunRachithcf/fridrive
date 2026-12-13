@@ -9,8 +9,9 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    Media, Need, PROTOCOL_VERSION, PROTON_FOLDER, Restored, Review, RpcError, Rule, SamePathAnswer,
-    Status, StoreEntry, StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
+    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind,
+    Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreEntry,
+    StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -218,8 +219,59 @@ fn main() {
         }
     };
     if let Err(e) = result {
-        eprintln!("fri: {e}");
+        match e.downcast_ref::<ClientError>() {
+            Some(ClientError::Rpc(e)) => eprintln!("fri: {}", render_error(e)),
+            _ => eprintln!("fri: {e}"),
+        }
         std::process::exit(1);
+    }
+}
+
+/// An error from the Agent, with the step it names worded as the `fri`
+/// command that takes it, as the Agent names none (ADR 0026).
+fn render_error(e: &RpcError) -> String {
+    // An Agent from before ADR 0026 names the command itself.
+    let named = e.message.contains("`fri ");
+    let step = match e.next_step() {
+        Some(next) => step(next),
+        None if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
+        None => String::new(),
+    };
+    format!("{}{step} (code {})", e.message, e.code)
+}
+
+/// The `fri` command that takes `next`, to end the sentence that asks for
+/// it.
+fn step(next: &Next) -> String {
+    match next {
+        Next::Join { through } => format!(
+            "; run `fri invite` on {}, then `fri join <ticket>` here",
+            devices_named(through)
+        ),
+        Next::Recover => {
+            "; run `fri recover <store folder>...` here with the Recovery phrase".into()
+        }
+        Next::Approve { code } => format!(": `fri approve {code}`"),
+        Next::ApproveReplacing { code, replacing } => {
+            format!(": `fri approve {code} --replacing {}`", short(replacing))
+        }
+        Next::RemoveDevice { device } => format!(": `fri devices remove {}`", short(device)),
+        Next::RemoveStoreLost { store } => format!(": `fri store remove --lost {}`", short(store)),
+        Next::Get { file } => format!(": `fri get {} <to>`", file.display()),
+        Next::Versions { file } => format!("; `fri versions {}` lists them", file.display()),
+        Next::Other => String::new(),
+    }
+}
+
+/// `another Device (ab12cd34, ...)` for these Devices, or any Device of
+/// the Library when none is named.
+fn devices_named(devices: &[String]) -> String {
+    match devices {
+        [] => "a Device of this Library".into(),
+        devices => {
+            let named: Vec<&str> = devices.iter().map(|d| short(d)).collect();
+            format!("another Device ({})", named.join(", "))
+        }
     }
 }
 
@@ -601,8 +653,19 @@ fn render_recovered(r: &fridrive_protocol::Recovered) -> String {
          Its Files are Placeholders on this Device; `fri get` fetches each from a Store.\n",
         r.files, r.versions
     );
-    for warning in &r.warnings {
-        out.push_str(&format!("  left out: {warning}\n"));
+    if r.left_out.is_empty() {
+        for warning in &r.warnings {
+            out.push_str(&format!("  left out: {warning}\n"));
+        }
+    }
+    for left_out in &r.left_out {
+        out.push_str(&format!("  left out: {}", left_out.what));
+        if let (LeftOutKind::OtherKind, Some(StoreEntry::Proton { folder })) =
+            (left_out.kind, &left_out.instead)
+        {
+            out.push_str(&format!("; `fri recover --proton {folder}` reaches it"));
+        }
+        out.push('\n');
     }
     if let Some(takeover) = &r.takeover {
         out.push_str(&render_takeover(takeover));
@@ -670,7 +733,22 @@ async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error:
         .and_then(|p| p.to_str())
         .unwrap_or(named);
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let removed = agent.remove_store(named, lost).await?;
+    let removed = match agent.remove_store(named, lost).await {
+        // Worded with the name the user gave.
+        Err(ClientError::Rpc(e)) if matches!(e.next_step(), Some(Next::RemoveStoreLost { .. })) => {
+            return Err(format!(
+                "{}: `fri store remove --lost {named}` (code {})",
+                e.message, e.code
+            )
+            .into());
+        }
+        Err(ClientError::Rpc(e))
+            if e.code == RpcError::NOT_FOUND && !e.message.contains("`fri ") =>
+        {
+            return Err(format!("{}; `fri status` lists them (code {})", e.message, e.code).into());
+        }
+        result => result?,
+    };
     let store = match &removed.store {
         StoreEntry::LocalDisk { path } => path.display().to_string(),
         StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
@@ -1120,14 +1198,20 @@ fn render(status: &Status) -> String {
         status.files, status.versions
     ));
     const SHOWN: usize = 5;
-    for problem in status.problems.iter().take(SHOWN) {
+    let problems: Vec<String> = match status.why_incomplete.is_empty() {
+        true => status.problems.clone(),
+        false => status.why_incomplete.iter().map(render_problem).collect(),
+    };
+    for problem in problems.iter().take(SHOWN) {
         out.push_str(&format!("  {problem}\n"));
     }
-    if status.problems.len() > SHOWN {
-        out.push_str(&format!("  and {} more\n", status.problems.len() - SHOWN));
+    if problems.len() > SHOWN {
+        out.push_str(&format!("  and {} more\n", problems.len() - SHOWN));
     }
-    if let Some(why) = &status.stopped {
-        out.push_str(&format!("  {why}\n"));
+    match (&status.why_stopped, &status.stopped) {
+        (Some(stop), Some(said)) => out.push_str(&format!("  {}\n", render_stop(stop, said))),
+        (None, Some(said)) => out.push_str(&format!("  {said}\n")),
+        (_, None) => {}
     }
     if let Some(takeover) = &status.takeover {
         out.push_str(&render_takeover(takeover));
@@ -1174,6 +1258,53 @@ fn render(status: &Status) -> String {
     }
     render_rule_status(&mut out, status);
     out
+}
+
+/// A problem as `fri status` says it, with the command that deals with
+/// it.
+fn render_problem(problem: &Problem) -> String {
+    match (problem.kind, &problem.path, &problem.device) {
+        (ProblemKind::FolderMissing, Some(folder), _) => format!(
+            "{0} is missing, or another disk is there; if it is the right one, run \
+             `fri add {0}` again",
+            folder.display()
+        ),
+        (ProblemKind::RemovedBy, _, Some(by)) => format!(
+            "Device {} says this Device was removed from the Library; if so, it stops once \
+             it sees the removal, and joins again with `fri join`",
+            short(by)
+        ),
+        _ => problem.what.clone(),
+    }
+}
+
+/// Why this Device stopped, and the commands that let it go on; the
+/// Agent's words, `said`, for a kind or step this `fri` does not know.
+fn render_stop(stop: &Stop, said: &str) -> String {
+    let why = match stop.kind {
+        StopKind::RolledBack => {
+            "this Device's Catalog was rolled back, as when restored from a backup, so it \
+             stopped writing rather than reuse its change numbers"
+        }
+        StopKind::Removed => "another Device removed this one from the Library",
+        StopKind::NotApproved => {
+            "the Device that let this one into the Library was removed before it did, so \
+             no approval of this Device counts and it stopped writing"
+        }
+        StopKind::Other => return said.to_owned(),
+    };
+    match &stop.next {
+        Next::Join { through } => format!(
+            "{why}. Join the Library again as a new Device: run `fri invite` on {} and \
+             `fri join <ticket>` here; approving it there removes this Device's old key",
+            devices_named(through)
+        ),
+        Next::Recover => format!(
+            "{why}, and no other Device is left to let it join again. Run \
+             `fri recover <store folder>...` here with the Recovery phrase"
+        ),
+        _ => said.to_owned(),
+    }
 }
 
 /// A Store's line in `fri status`, after its indent: what it is, its kind

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_protocol::{Client, Status, StoreEntry, StoreStatus, SyncStatus, socket_path};
+use fridrive_protocol::{
+    Client, FailingKind, Status, StoreEntry, StoreStatus, SyncStatus, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -520,6 +522,11 @@ async fn shown_unplugged(agent: &RunningAgent, d: &Dirs) {
         .unwrap()
         .why;
     assert!(why.contains("is its disk connected"), "{why}");
+    let kind = store_in(&agent.status().await, &d.disk)
+        .failing
+        .unwrap()
+        .kind;
+    assert_eq!(kind, FailingKind::NotThere);
     wait_until("health.json says so", async || {
         let kept = std::fs::read_to_string(d.home.join("health.json")).unwrap_or_default();
         kept.contains("is its disk connected")
@@ -723,6 +730,7 @@ async fn a_disk_that_refuses_every_write_is_shown_failing_until_it_takes_writes(
     .await;
     let failing = store_in(&agent.status().await, &d.disk).failing.unwrap();
     assert!(failing.why.contains("takes no writes"), "{}", failing.why);
+    assert_eq!(failing.kind, FailingKind::TakesNoWrites);
 
     // Still failing, for the same reason and since the same moment, while
     // the Agent runs and after it restarts.

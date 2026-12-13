@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use fridrive_catalog::{OpBatch, StoreId};
-use fridrive_protocol::proton_cli;
+use fridrive_protocol::{LeftOut, LeftOutKind, StoreEntry, proton_cli};
 use fridrive_store::{LocalDisk, ProtonDrive, Store, catalog_copies};
 
 /// A place the user names a Store by.
@@ -36,6 +36,17 @@ impl std::fmt::Display for Place {
     }
 }
 
+impl From<&Place> for StoreEntry {
+    fn from(place: &Place) -> StoreEntry {
+        match place {
+            Place::Disk(path) => StoreEntry::LocalDisk { path: path.clone() },
+            Place::Proton(folder) => StoreEntry::Proton {
+                folder: folder.clone(),
+            },
+        }
+    }
+}
+
 /// What the Stores hold of the Library.
 pub struct Read {
     /// The changes of every Catalog Copy found.
@@ -43,8 +54,8 @@ pub struct Read {
     /// Each place read, with the Store it holds: one Store may be at
     /// several, as a folder and a copy of it.
     pub stores: Vec<(StoreId, Place)>,
-    /// Catalog Copies passed over, in words.
-    pub warnings: Vec<String>,
+    /// Catalog Copies passed over, or read without some of their changes.
+    pub warnings: Vec<LeftOut>,
 }
 
 /// Why `read` failed, changing nothing.
@@ -127,10 +138,16 @@ pub fn read(library: &str, library_key: &[u8; 32], places: &[Place]) -> Result<R
             })?;
             read.ops.push(ops);
         }
-        read.warnings.extend(
-            (found.passed_over.into_iter().chain(found.left_out))
-                .map(|why| format!("{place}: {why}")),
-        );
+        let passed_over = (found.passed_over.into_iter())
+            .map(|why| (LeftOutKind::CatalogCopyPassedOver, why))
+            .chain((found.left_out.into_iter()).map(|why| (LeftOutKind::ChangesLeftOut, why)));
+        read.warnings.extend(passed_over.map(|(kind, why)| LeftOut {
+            kind,
+            place: Some(place.into()),
+            store: Some(store.to_string()),
+            instead: None,
+            what: format!("{place}: {why}"),
+        }));
         read.stores.push((store, place.clone()));
     }
     if read.ops.is_empty() {
