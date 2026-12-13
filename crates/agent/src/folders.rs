@@ -1317,11 +1317,13 @@ impl Source {
         let stored = lock(&self.vault)
             .write(&key, content)
             .map_err(|e| e.to_string())?;
-        let _written = crate::get::Written::new(self.vault.clone(), stored.clone());
+        let written = crate::get::Written::new(self.vault.clone(), stored.clone());
         let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
         if after.ok() != Some(stat) {
             // Changed while it was read, so the read may be torn; the next
-            // look records it whole.
+            // look records it whole. This read is never recorded, so it
+            // keeps nothing from being forgotten (ADR 0025).
+            written.discard();
             if file.is_none() {
                 self.new_keys.insert(path.to_owned(), key);
             }
@@ -1348,7 +1350,7 @@ impl Source {
         let file = match file {
             Some(beside) if elsewhere => {
                 if last.as_ref() == Some(&stored) {
-                    return self.join(beside, path, stat, facts);
+                    return self.join(beside, path, stat, facts, &written);
                 }
                 let file = FileId::new();
                 facts.push(Fact::FileAddedBeside {
@@ -1369,14 +1371,20 @@ impl Source {
             }
         };
         if last.as_ref() != Some(&stored) {
+            let version = VersionId::new();
+            written.recorded(version);
             facts.push(Fact::VersionAdded {
                 file,
-                version: VersionId::new(),
+                version,
                 path: path.to_owned(),
                 content: serde_json::to_vec(&stored).expect("a Version always serialises"),
                 size: stat.size,
                 modified_ms: stat.modified_ms,
             });
+        } else {
+            // Read again unchanged: the File's newest Version, recorded by
+            // the write that first stored it, so this one keeps nothing.
+            written.discard();
         }
         self.record(facts)?;
         self.remember(file, path, stat)?;
@@ -1392,10 +1400,12 @@ impl Source {
         path: &Path,
         stat: Stat,
         mut facts: Vec<Fact>,
+        written: &crate::get::Written,
     ) -> Result<Settled, String> {
         let fail = |e: fridrive_catalog::Error| e.to_string();
         let newest = self.catalog.read(Versions(file)).map_err(fail)?;
         let newest = newest.last().ok_or("a File joined has no Version")?;
+        written.recorded(newest.version);
         facts.push(Fact::CopyAdded {
             version: newest.version,
             store: self.vault_store,
@@ -1794,14 +1804,15 @@ impl Source {
             // nothing new goes into the Vault, but they are now held for
             // two Versions, which forgetting the chosen one must never
             // drop, whatever a Catalog rolled back says (ADR 0025).
-            let version: fridrive_vault::Version = serde_json::from_slice(&chosen.content)
+            let stored: fridrive_vault::Version = serde_json::from_slice(&chosen.content)
                 .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
+            let version = VersionId::new();
             lock(&self.vault)
-                .hold(&version)
+                .hold(version.0, &stored)
                 .map_err(|e| RestoreError::from(e.to_string()))?;
             facts.push(Fact::VersionAdded {
                 file,
-                version: VersionId::new(),
+                version,
                 path: path.clone(),
                 content: chosen.content.clone(),
                 size: chosen.size,
@@ -1815,14 +1826,14 @@ impl Source {
 
     /// Whether the file at `path` holds the Version stored as `content`.
     /// Read under that Version's key, so the same contents make the same
-    /// Version (and the chunks are in the Vault already).
+    /// Version; nothing is stored, so nothing is kept from being forgotten.
     fn holds(&self, path: &Path, content: &[u8]) -> Result<bool, RestoreError> {
         let version: fridrive_vault::Version = serde_json::from_slice(content)
             .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
         let file = std::fs::File::open(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let read = lock(&self.vault)
-            .write(version.key(), file)
+            .version_of(version.key(), file)
             .map_err(|e| RestoreError::from(e.to_string()))?;
         Ok(read == version)
     }

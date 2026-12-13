@@ -676,3 +676,77 @@ async fn add_needs_a_library_and_a_real_folder() {
         );
     }
 }
+
+/// Forgets every Version recorded in the Catalog in `home`, as if this
+/// Device let them all go, with the Agent there stopped: how many bytes
+/// the Vault gives back, and how many the Versions hold.
+fn forget_every_version(home: &Path) -> (u64, u64) {
+    use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, Placements, SystemClock};
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let derived = blake3::derive_key("fridrive 2026 library id", &key);
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        LibraryId(derived[..16].try_into().unwrap()),
+        DeviceKey::from_bytes(&[0; 32]),
+        std::sync::Arc::new(SystemClock),
+    )
+    .unwrap();
+    let mut vault = fridrive_vault::Vault::open(&home.join("vault"), &key).unwrap();
+    let mut let_go = Vec::new();
+    let mut held = 0;
+    for p in catalog.read(Placements).unwrap() {
+        let recorded = (catalog.read(fridrive_catalog::VersionById(p.version)))
+            .unwrap()
+            .unwrap();
+        held += recorded.size;
+        let version: fridrive_vault::Version = serde_json::from_slice(&recorded.content).unwrap();
+        let_go.push((p.version.0, version));
+    }
+    vault.close().unwrap();
+    let plan = vault.forgetting(&let_go).unwrap();
+    (vault.forget(plan, &[]).unwrap().freed, held)
+}
+
+#[tokio::test]
+async fn reads_torn_or_unchanged_leave_nothing_in_the_vault_once_their_version_is_let_go() {
+    use std::io::Write;
+    let (_root, home, folder) = dirs();
+    {
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        // Written for longer than the 3 seconds after which a burst is
+        // read anyway, so reads of it are found torn.
+        let path = folder.join("download.iso");
+        let mut download = std::fs::File::create(&path).unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        while Instant::now() < until {
+            let block: Vec<u8> = (0..256 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            download.write_all(&block).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(download);
+        agent.wait_for(1, 1).await;
+        // Touched, its contents unchanged: read again, recording nothing.
+        let modified = std::time::SystemTime::now() + Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        agent.wait_for(1, 1).await;
+    }
+
+    // Let go, the Version gives back its space: no read of it kept its
+    // chunks, nor did the Version itself.
+    let (freed, held) = forget_every_version(&home);
+    assert!(freed >= held, "freed {freed} of {held}");
+}

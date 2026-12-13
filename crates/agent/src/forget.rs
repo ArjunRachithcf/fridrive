@@ -50,10 +50,8 @@ pub(crate) struct Forgotten {
 pub(crate) struct Read {
     /// Versions let go, held here again.
     again: HashSet<VersionId>,
-    /// Versions let go to forget, as far as was read; those the Catalog
-    /// knows, with what the Vault needs to read them.
+    /// Versions let go to forget, as far as was read.
     gone: HashSet<VersionId>,
-    known: HashMap<VersionId, Version>,
     plan: Forgetting,
     /// The id of every Version read.
     seen: HashSet<VersionId>,
@@ -113,7 +111,11 @@ pub(crate) fn read(here: &ThisDevice, let_go: &HashSet<VersionId>) -> Result<Wai
             known.insert(*v, parsed(*v, &recorded.content)?);
         }
     }
-    let dropped: Vec<Version> = known.values().cloned().collect();
+    // Each by its id: two Versions with the same contents are two, and one
+    // let go again after a crash is the same one (ADR 0025).
+    let dropped: Vec<([u8; 16], Version)> = (known.iter())
+        .map(|(v, version)| (v.0, version.clone()))
+        .collect();
     let mut plan = (lock(here.vault).forgetting(&dropped)).map_err(|e| e.to_string())?;
     // Every other Version the Catalog knows is kept, whatever its File: a
     // Version held here, lost by another Device's word, or nowhere at all
@@ -137,7 +139,6 @@ pub(crate) fn read(here: &ThisDevice, let_go: &HashSet<VersionId>) -> Result<Wai
     Ok(Waiting::Read(Box::new(Read {
         again,
         gone,
-        known,
         plan,
         seen,
     })))
@@ -149,7 +150,6 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
     let Read {
         mut again,
         gone,
-        known,
         mut plan,
         seen,
     } = read;
@@ -171,9 +171,10 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
     for v in gone {
         if !held.contains(&v) && !busy.contains(&v) && !lost.contains(&v) {
             still.insert(v);
-        } else if let Some(version) = known.get(&v) {
-            // Held again, being put, or lost by another's word since: kept.
-            plan.keep(version).map_err(|e| e.to_string())?;
+        } else {
+            // Held again, being put, or lost by another's word since: kept,
+            // and not let go.
+            plan.spare(v.0);
         }
     }
     // Recorded since, by this Device or another.
@@ -373,7 +374,10 @@ mod tests {
                 },
             ]))
             .await;
-            lock(&self.vault).settle(&written);
+            let mut vault = lock(&self.vault);
+            vault.recorded(version.0, &written).unwrap();
+            vault.settle(&written);
+            drop(vault);
             (version, written)
         }
 
@@ -439,7 +443,7 @@ mod tests {
             for recorded in catalog.read(Versions(*file)).map_err(fail)? {
                 let version = parsed(recorded.version, &recorded.content)?;
                 match gone.contains(&recorded.version) {
-                    true => dropped.push(version),
+                    true => dropped.push((recorded.version.0, version)),
                     false => keep.push(version),
                 }
             }

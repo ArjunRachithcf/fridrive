@@ -420,7 +420,8 @@ async fn download_into_vault(
     .map_err(|e| failed(&e))?;
     // What the Vault wrote for other contents is recorded nowhere, and
     // stays unreferenced in the Vault, as for a read that turned out stale.
-    if written.version != *stored {
+    if written.version.as_ref() != Some(stored) {
+        written.discard();
         let from = match &source {
             Source::Device(device) => format!("Device {device}"),
             Source::Store(folder) => format!("The Store {}", folder.display()),
@@ -429,26 +430,62 @@ async fn download_into_vault(
             "{from} gave other contents than the Version recorded; nothing was written"
         )));
     }
+    // Recorded by the caller as this Version's Copy, or not at all.
+    written.recorded(placement.version);
     Ok((source, written))
 }
 
 /// A Version just written into the Vault, whose chunks the Vault keeps
 /// until this is dropped (`Vault::settle`): drop it once the Catalog has
-/// recorded the Version or its Copy, or never will.
+/// recorded the Version or its Copy, or may have. Say first under which
+/// Version id it is recorded (`recorded`), so the Vault can free its
+/// chunks once it is let go; one the Catalog will surely never record is
+/// `discard`ed.
 pub(crate) struct Written {
     vault: Arc<Mutex<Vault>>,
-    version: fridrive_vault::Version,
+    version: Option<fridrive_vault::Version>,
 }
 
 impl Written {
     pub(crate) fn new(vault: Arc<Mutex<Vault>>, version: fridrive_vault::Version) -> Written {
-        Written { vault, version }
+        Written {
+            vault,
+            version: Some(version),
+        }
+    }
+
+    /// Says this write is recorded, or about to be, as Version `id` or its
+    /// Copy held here (`Vault::recorded`). One that cannot be said keeps
+    /// its chunks for good, costing space, never data.
+    pub(crate) fn recorded(&self, id: VersionId) {
+        let Some(version) = &self.version else {
+            return;
+        };
+        if let Err(e) = lock(&self.vault).recorded(id.0, version) {
+            eprintln!("fridrive-agent: Version {id} keeps its chunks in the Vault for good: {e}");
+        }
+    }
+
+    /// Says nothing records this write as a Version or Copy held here, so
+    /// it never keeps its chunks from being forgotten (`Vault::discard`).
+    /// One that cannot be said keeps them, costing space, never data.
+    pub(crate) fn discard(mut self) {
+        let Some(version) = self.version.take() else {
+            return;
+        };
+        let mut vault = lock(&self.vault);
+        if let Err(e) = vault.discard(&version) {
+            vault.settle(&version);
+            eprintln!("fridrive-agent: a read not recorded keeps its chunks in the Vault: {e}");
+        }
     }
 }
 
 impl Drop for Written {
     fn drop(&mut self) {
-        lock(&self.vault).settle(&self.version);
+        if let Some(version) = &self.version {
+            lock(&self.vault).settle(version);
+        }
     }
 }
 
