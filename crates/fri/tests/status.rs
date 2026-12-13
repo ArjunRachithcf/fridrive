@@ -111,6 +111,30 @@ fn init_prints_the_phrase_once_with_a_warning() {
 }
 
 #[test]
+fn fri_devices_shows_each_device_by_name_and_renames_it() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    assert!(common::init(home.path()).status.success());
+    let key = device_of(home.path());
+
+    let renamed = fri(home.path(), &["devices", "rename", &key, "Spare", "laptop"]);
+    assert!(renamed.status.success(), "{}", text(renamed.stderr));
+    assert!(text(renamed.stdout).contains("is named Spare laptop"));
+    let listed = text(fri(home.path(), &["devices"]).stdout);
+    assert!(
+        listed.starts_with("Spare laptop (this Device)\n  key:    "),
+        "{listed}"
+    );
+    assert!(listed.contains("  runs:   "), "{listed}");
+    assert!(listed.contains("  Stores: 1\n"), "{listed}");
+
+    let blank = fri(home.path(), &["devices", "rename", &key, " "]);
+    assert!(!blank.status.success());
+    let said = text(blank.stderr);
+    assert!(said.contains("cannot be empty"), "{said}");
+}
+
+#[test]
 fn a_second_init_refuses() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());
@@ -475,10 +499,17 @@ fn join_through(a: &Path, b: &Path) -> String {
 /// The Device of `home` as `fri status` shows it: its key's first 8 digits.
 fn device_of(home: &Path) -> String {
     let listed = text(fri(home, &["devices"]).stdout);
-    let this = (listed.lines())
+    let mut lines = listed.lines();
+    lines
         .find(|l| l.ends_with(" (this Device)"))
         .unwrap_or_else(|| panic!("{listed}"));
-    this[..8].to_owned()
+    let key = lines
+        .next()
+        .unwrap()
+        .trim_start()
+        .strip_prefix("key:")
+        .unwrap();
+    key.trim()[..8].to_owned()
 }
 
 #[test]

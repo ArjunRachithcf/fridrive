@@ -17,8 +17,8 @@ A person with a role in a **Space**.
 _Avoid_: collaborator, user
 
 **Device**:
-A computer, phone or server that has been approved into a **Library**.
-_Avoid_: node, peer, machine, client
+A computer, phone or server that has been approved into a **Library**. Its _name_ is what the person calls it, shown on every **Device**: its host name until renamed. Every call names it by its key.
+_Avoid_: node, peer, machine, client; hostname or label for its name
 
 **Agent**:
 The one FriDrive program running on a **Device**; the app, the command line and the **Drive** all go through it.

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileId, Frontier, LastHeard, LibraryId, Origin, Summary,
-    SummaryOutput,
+    Catalog, Clock, Db, DeviceDetail, DeviceDetails, DeviceId, DeviceKey, Fact, FileId, Frontier,
+    LastHeard, LibraryId, Origin, Summary, SummaryOutput,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -192,4 +192,184 @@ async fn a_device_is_last_heard_of_at_its_newest_change_by_any_path() {
         .await
         .unwrap();
     assert!(!c.read(LastHeard).unwrap().contains_key(&b_id));
+}
+
+fn open_at(n: u8, ms: u64) -> (Catalog, DeviceId, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock(AtomicU64::new(ms)));
+    let key = DeviceKey::from_bytes(&[n; 32]);
+    let catalog = Catalog::open(Db::Memory, LIBRARY, key, clock.clone()).unwrap();
+    (catalog, DeviceKey::from_bytes(&[n; 32]).device(), clock)
+}
+
+fn named(catalog: &Catalog, device: DeviceId) -> (Option<String>, Option<String>) {
+    let details = catalog.read(DeviceDetails).unwrap();
+    let detail = details.into_iter().find(|d| d.device == device).unwrap();
+    (detail.name, detail.platform)
+}
+
+async fn level(a: &Catalog, b: &Catalog) {
+    a.merge(b.ops_after(&a.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+    b.merge(a.ops_after(&b.frontier().unwrap()).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_device_joining_names_itself_and_any_device_renames_it_the_newer_name_kept() {
+    let (a, a_id, a_clock) = open_at(1, 1_000);
+    let (b, b_id, b_clock) = open_at(2, 1_000);
+    a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
+        .await
+        .unwrap();
+    a.record(Origin::User, vec![Fact::DeviceApproved { device: b_id }])
+        .await
+        .unwrap();
+    // B names itself before it learns it was approved, as a Device
+    // joining does.
+    b_clock.0.store(2_000, Ordering::SeqCst);
+    b.record(
+        Origin::User,
+        vec![
+            Fact::DeviceApproved { device: a_id },
+            Fact::DeviceNamed {
+                device: b_id,
+                name: "Desk computer".into(),
+            },
+            Fact::DeviceRuns {
+                device: b_id,
+                platform: "linux".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    level(&a, &b).await;
+    for catalog in [&a, &b] {
+        assert_eq!(
+            catalog.read(DeviceDetails).unwrap(),
+            vec![
+                DeviceDetail {
+                    device: a_id,
+                    name: None,
+                    platform: None,
+                },
+                DeviceDetail {
+                    device: b_id,
+                    name: Some("Desk computer".into()),
+                    platform: Some("linux".into()),
+                },
+            ]
+        );
+    }
+
+    // Both rename B unaware of each other: the newer by clock is kept on
+    // both, whichever arrives first.
+    a_clock.0.store(5_000, Ordering::SeqCst);
+    a.record(
+        Origin::User,
+        vec![Fact::DeviceNamed {
+            device: b_id,
+            name: "Study".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    b_clock.0.store(4_000, Ordering::SeqCst);
+    b.record(
+        Origin::User,
+        vec![Fact::DeviceNamed {
+            device: b_id,
+            name: "Office".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    level(&b, &a).await;
+    for catalog in [&a, &b] {
+        assert_eq!(
+            named(catalog, b_id),
+            (Some("Study".into()), Some("linux".into()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_device_itself_records_its_platform() {
+    let (a, a_id, _) = open_at(1, 1_000);
+    let b_id = DeviceKey::from_bytes(&[2; 32]).device();
+    a.record(
+        Origin::User,
+        vec![
+            Fact::DeviceApproved { device: a_id },
+            Fact::DeviceApproved { device: b_id },
+        ],
+    )
+    .await
+    .unwrap();
+    let theirs = Fact::DeviceRuns {
+        device: b_id,
+        platform: "macos".into(),
+    };
+    assert!(a.record(Origin::User, vec![theirs]).await.is_err());
+    for platform in ["", "Mac OS", "linux\n", &"x".repeat(33)] {
+        let fact = Fact::DeviceRuns {
+            device: a_id,
+            platform: platform.into(),
+        };
+        assert!(
+            a.record(Origin::User, vec![fact]).await.is_err(),
+            "{platform:?}"
+        );
+    }
+    assert_eq!(named(&a, b_id), (None, None));
+}
+
+#[tokio::test]
+async fn a_name_that_is_blank_padded_too_long_or_holds_a_line_break_is_refused() {
+    let (a, a_id, _) = open_at(1, 1_000);
+    a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
+        .await
+        .unwrap();
+    let long = "n".repeat(65);
+    for name in ["", "   ", " Laptop", "Lap\ntop", long.as_str()] {
+        let fact = Fact::DeviceNamed {
+            device: a_id,
+            name: name.into(),
+        };
+        assert!(
+            a.record(Origin::User, vec![fact]).await.is_err(),
+            "{name:?}"
+        );
+    }
+    let fact = Fact::DeviceNamed {
+        device: a_id,
+        name: "n".repeat(64),
+    };
+    a.record(Origin::User, vec![fact]).await.unwrap();
+    assert_eq!(named(&a, a_id).0, Some("n".repeat(64)));
+}
+
+#[tokio::test]
+async fn a_removed_device_is_named_no_more() {
+    let (a, a_id, _) = open_at(1, 1_000);
+    let b_id = DeviceKey::from_bytes(&[2; 32]).device();
+    a.record(
+        Origin::User,
+        vec![
+            Fact::DeviceApproved { device: a_id },
+            Fact::DeviceApproved { device: b_id },
+        ],
+    )
+    .await
+    .unwrap();
+    a.record(Origin::User, vec![Fact::DeviceRemoved { device: b_id }])
+        .await
+        .unwrap();
+    let fact = Fact::DeviceNamed {
+        device: b_id,
+        name: "Old laptop".into(),
+    };
+    assert!(a.record(Origin::User, vec![fact]).await.is_err());
 }

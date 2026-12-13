@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin, Placements,
-    Reason, Removed, Stopped, StoreId, StoreKind, Stores,
+    Catalog, Db, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin,
+    Placements, Reason, Removed, Stopped, StoreId, StoreKind, Stores,
 };
 use fridrive_store::catalog_copies;
 use tokio::sync::watch;
@@ -138,6 +138,9 @@ impl Library {
         take_in_stores(&catalog, device, &library_key).await;
         if catalog.stopped().map_err(|e| e.to_string())?.is_none() {
             vault_store(&catalog, device, vault.id()).await?;
+            if let Err(e) = describe(&catalog, device).await {
+                eprintln!("fridrive-agent: cannot record this Device's name: {e}");
+            }
         }
         let vault_store = (catalog.read(Stores).map_err(|e| e.to_string())?)
             .into_iter()
@@ -1057,7 +1060,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
         })
         .collect();
     let devices = (unconfirmed(catalog, pending)?.into_iter())
-        .map(|device| device.to_string()[..8].to_owned())
+        .map(|device| device.to_string())
         .collect();
     Ok(Takeover {
         code: pending.shown(),
@@ -1129,6 +1132,55 @@ async fn vault_store(
         .await
         .map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+/// Names this Device after its host name, unless it has a name in the
+/// Catalog already, and records the platform it runs on, unless recorded.
+/// A Device joining is not listed until it learns it was approved, so it
+/// names itself again at each start until then, with the same name.
+async fn describe(catalog: &Catalog, device: DeviceId) -> Result<(), String> {
+    let details = catalog.read(DeviceDetails).map_err(|e| e.to_string())?;
+    let here = details.into_iter().find(|d| d.device == device);
+    let (name, platform) = here.map_or((None, None), |d| (d.name, d.platform));
+    let mut facts = Vec::new();
+    if name.is_none()
+        && let Some(name) = host_name()
+    {
+        facts.push(Fact::DeviceNamed { device, name });
+    }
+    if platform.as_deref() != Some(std::env::consts::OS) {
+        facts.push(Fact::DeviceRuns {
+            device,
+            platform: std::env::consts::OS.to_owned(),
+        });
+    }
+    if facts.is_empty() {
+        return Ok(());
+    }
+    (catalog.record(Origin::User, facts).await)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// This computer's host name, up to its first dot (`studio.local` is
+/// `studio`), cut to the longest name a Device has; `None` if it has none
+/// a Device can be named.
+fn host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is writable for its whole length, as passed.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let host = String::from_utf8_lossy(&buf[..end]);
+    let first = host.split('.').next().unwrap_or_default().trim();
+    let name: String = first
+        .chars()
+        .take(fridrive_catalog::DEVICE_NAME_MAX)
+        .collect();
+    let name = name.trim().to_owned();
+    fridrive_catalog::device_name(&name).ok().map(|_| name)
 }
 
 /// Present while a Library is being made, from before its first key is

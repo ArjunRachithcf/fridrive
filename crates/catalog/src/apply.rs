@@ -47,6 +47,25 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("Device {device} was removed already")));
             }
         }
+        Fact::DeviceNamed { device, name } => {
+            crate::device_name(name).map_err(Error)?;
+            if exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)? {
+                return Err(Error(format!(
+                    "Device {device} was removed from the Library"
+                )));
+            }
+        }
+        Fact::DeviceRuns { device, platform } => {
+            if *device != by {
+                return Err(Error(
+                    "only a Device itself records the platform it runs on".into(),
+                ));
+            }
+            let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+            if platform.is_empty() || platform.len() > 32 || !platform.chars().all(fits) {
+                return Err(Error(format!("{platform:?} is no platform")));
+            }
+        }
         Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {
             known(db, *file)?
         }
@@ -403,6 +422,20 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         Fact::DeviceRemoved { device } => db.execute(
             "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
             params![device.0.as_slice(), at],
+        )?,
+        Fact::DeviceNamed { device, name } => db.execute(
+            "INSERT INTO named (device, name) VALUES (?1, ?2)
+             ON CONFLICT (device) DO UPDATE SET name = excluded.name
+             WHERE name IS NOT excluded.name",
+            params![device.0.as_slice(), name],
+        )?,
+        // Only the Device itself knows what it runs on.
+        Fact::DeviceRuns { device, .. } if *device != by => 0,
+        Fact::DeviceRuns { device, platform } => db.execute(
+            "INSERT INTO named (device, platform) VALUES (?1, ?2)
+             ON CONFLICT (device) DO UPDATE SET platform = excluded.platform
+             WHERE platform IS NOT excluded.platform",
+            params![device.0.as_slice(), platform],
         )?,
         Fact::FileAdded { file, path } => {
             let path = bytes(path);

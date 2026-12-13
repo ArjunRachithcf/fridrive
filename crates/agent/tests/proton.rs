@@ -3131,7 +3131,7 @@ async fn a_lost_devices_vault_counts_until_the_code_is_typed_even_once_every_sto
     let status = r_client.status().await.unwrap();
     let waiting = status.takeover.expect("C's Vault still waits for the code");
     assert!(waiting.stores.is_empty(), "{:?}", waiting.stores);
-    assert_eq!(waiting.devices, [c_id[..8].to_owned()]);
+    assert_eq!(waiting.devices, [c_id.clone()]);
     assert_eq!(holders(&r_home)[0].len(), 2);
 
     // Typed back, C's Vault Copy is counted lost; A's Store's stays.
@@ -3191,7 +3191,7 @@ async fn a_device_joined_since_recovery_is_never_taken_as_lost_and_one_removed_e
     // R learns of D, yet takes only C as lost: D joined since.
     let status = status_until(&mut r_client, |s| s.devices == 4).await;
     let waiting = status.takeover.expect("C still unconfirmed");
-    assert_eq!(waiting.devices, [c_id[..8].to_owned()]);
+    assert_eq!(waiting.devices, [c_id.clone()]);
 
     // C removed, its Vault is counted lost by the removal: nothing is left
     // waiting, so the takeover ends without the code.

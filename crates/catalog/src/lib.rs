@@ -289,6 +289,21 @@ pub enum Fact {
     /// error. Other Devices take in a removal on its signer's word alone,
     /// as any approved Device may remove any other.
     DeviceRemoved { device: DeviceId },
+    /// The name the person knows `device` by, such as the host name it had
+    /// when its Library was made, until it is renamed. Any Device may name
+    /// any Device not removed, itself included, and one not approved here
+    /// yet, as a Device joining names itself before it learns it was
+    /// approved; of two names, the newer by clock is kept. A name
+    /// `device_name` refuses is an error. A kind of op of its own, so a
+    /// FriDrive from before it holds it back as unreadable, with every
+    /// later change of the Device that recorded it.
+    DeviceNamed { device: DeviceId, name: String },
+    /// The platform `device` runs on, as Rust names it (`macos`, `linux`).
+    /// Only `device` itself records it: one signed by another Device
+    /// changes nothing. An empty platform, or one of more than 32
+    /// characters or not lower-case letters, digits and `_`, is an error.
+    /// A kind of op of its own, as `DeviceNamed` is.
+    DeviceRuns { device: DeviceId, platform: String },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
     /// path again changes nothing; the same `file` at a different path, or a
@@ -543,6 +558,62 @@ impl sealed::Run for Devices {
         Ok(stmt
             .query_map([], |r| r.get(0).map(DeviceId))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Every Device in the Library, as `Devices` lists them, with its name and
+/// platform (`Fact::DeviceNamed`, `Fact::DeviceRuns`), if recorded.
+pub struct DeviceDetails;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceDetail {
+    pub device: DeviceId,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+}
+
+impl Query for DeviceDetails {}
+
+impl sealed::Run for DeviceDetails {
+    type Output = Vec<DeviceDetail>;
+    fn run(&self, db: &Connection) -> Result<Vec<DeviceDetail>> {
+        let mut stmt = db.prepare(
+            "SELECT devices.id, named.name, named.platform
+             FROM devices LEFT JOIN named ON named.device = devices.id
+             WHERE devices.id NOT IN (SELECT device FROM removed)
+             ORDER BY devices.rowid",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(DeviceDetail {
+                    device: DeviceId(r.get(0)?),
+                    name: r.get(1)?,
+                    platform: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The most characters a Device's name has (`Fact::DeviceNamed`).
+pub const DEVICE_NAME_MAX: usize = 64;
+
+/// Refuses a name a Device cannot have, saying why: empty, with spaces
+/// around it, longer than `DEVICE_NAME_MAX` characters, or holding a
+/// control character such as a line break.
+pub fn device_name(name: &str) -> std::result::Result<(), String> {
+    if name.trim().is_empty() {
+        Err("a Device's name cannot be empty".into())
+    } else if name.trim() != name {
+        Err("a Device's name cannot start or end with spaces".into())
+    } else if name.chars().count() > DEVICE_NAME_MAX {
+        Err(format!(
+            "a Device's name has at most {DEVICE_NAME_MAX} characters"
+        ))
+    } else if name.chars().any(char::is_control) {
+        Err("a Device's name cannot hold a line break or other control character".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -1590,6 +1661,13 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS library (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id BLOB NOT NULL
+             );
+             -- What `DeviceNamed` and `DeviceRuns` say of a Device,
+             -- approved or not.
+             CREATE TABLE IF NOT EXISTS named (
+                 device BLOB PRIMARY KEY,
+                 name TEXT,
+                 platform TEXT
              );
              CREATE TABLE IF NOT EXISTS removed (
                  device BLOB PRIMARY KEY,

@@ -166,6 +166,8 @@ pub mod method {
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
     pub const REMOVE_DEVICE: &str = "remove_device";
+    /// Gives a Device a new name (`RenameDevice`).
+    pub const RENAME_DEVICE: &str = "rename_device";
     pub const REMOVE_STORE: &str = "remove_store";
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
@@ -381,7 +383,8 @@ pub struct JoinCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approve {
     pub code: String,
-    /// The Device the one joining replaces, by its key or the start of it:
+    /// The Device the one joining replaces, by its whole key, or the start
+    /// of it for a person typing:
     /// needed, and must match, when it replaces one, which approving
     /// removes; refused otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,7 +447,10 @@ pub struct TakenStore {
 }
 
 /// Result of the `devices` call: every Device in the Library, in the order
-/// they were approved.
+/// they were approved, each with all a client shows of it. It changes
+/// with the Catalog (`Event::CatalogChanged`: a name, a Store, a Device
+/// approved or removed) and with syncing (`Event::SyncChanged`); a client
+/// that shows it reads it again on either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceList {
     pub devices: Vec<DeviceEntry>,
@@ -452,21 +458,65 @@ pub struct DeviceList {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceEntry {
-    /// The Device, by its key.
+    /// The Device, by its whole key: what every call naming a Device
+    /// takes.
     pub device: String,
     /// Whether it is the Device asked.
     pub this: bool,
+    /// The name the person knows it by: the host name it had when its
+    /// Library was made, until renamed (`rename_device`), on any Device.
+    /// `None` from an Agent before names, or for a Device whose name has
+    /// not reached this one yet, such as one running a FriDrive from
+    /// before names; a client then shows the start of its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The platform it runs on, as Rust names it: `macos` or `linux` for
+    /// now, more later; a client shows one it does not know as it is.
+    /// `None` as for `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// When this Device last heard of it, by any path, directly or through
+    /// another Device or a Store: the clock time of its newest change held
+    /// here, or when it was approved, if later; milliseconds since the
+    /// Unix epoch. `None` for the Device asked, and from an Agent before
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard_ms: Option<u64>,
+    /// The Stores it reaches, by id (`StoreStatus::id`), its Vault first,
+    /// then in the order they were added; retired ones left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<String>,
+    /// How syncing with it goes, as `Status::syncs` says it; `None` for
+    /// the Device asked, and from an Agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncStatus>,
 }
 
 /// Parameters of the `remove_device` call: remove a Device from the
-/// Library for good, named by its key or the start of it, as `devices`
-/// lists it. Its changes made before still count; none made after does,
-/// on any Device, and its Vault's Copies no longer count toward the Rule.
-/// It cannot sync with the other Devices again; it can come back only by
-/// joining as a new Device. This Device cannot remove itself.
+/// Library for good, named by its whole key, as `devices` lists it, or
+/// for a person typing, the start of it, refused as `Reason::Ambiguous`
+/// when it fits more than one; a whole key always names one. Its changes
+/// made before still count; none made after does, on any Device, and its
+/// Vault's Copies no longer count toward the Rule. It cannot sync with
+/// the other Devices again; it can come back only by joining as a new
+/// Device. This Device cannot remove itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveDevice {
     pub device: String,
+}
+
+/// Parameters of the `rename_device` call: give the Device named as
+/// `remove_device` takes it, this one or another, a new name, which
+/// reaches every Device as it syncs; of two names given at once on two
+/// Devices, the newer is kept. Spaces around it are dropped; one empty,
+/// over 64 characters or with a line break is refused
+/// (`INVALID_PARAMS`, `Reason::BadName`). Replies with the Device's
+/// `DeviceEntry`. A Device running a FriDrive from before names holds
+/// back the changes of the Device renaming from then on, until updated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameDevice {
+    pub device: String,
+    pub name: String,
 }
 
 /// Result of the `remove_device` call.
@@ -735,7 +785,7 @@ pub struct Takeover {
     /// `stores` as data, in the same order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<TakenStore>,
-    /// The other Devices, by the start of their key, that have not
+    /// The other Devices, by their whole key, that have not
     /// approved this one: until the code is typed back, the Copies in
     /// their Vaults still count toward the Rule, though they may be gone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1860,6 +1910,9 @@ pub enum Reason {
     NoSuchDevice,
     /// The Device asked cannot remove itself: `device`.
     RemovesItself,
+    /// A Device's name cannot be that: empty, over 64 characters, or with
+    /// a line break (`rename_device`).
+    BadName,
     /// What was given fits more than one: `candidates`.
     Ambiguous,
     /// No Store of the Library fits what was given (`NOT_FOUND`).
@@ -2705,6 +2758,22 @@ impl Client {
         };
         self.call(
             method::REMOVE_DEVICE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn rename_device(
+        &mut self,
+        device: &str,
+        name: &str,
+    ) -> Result<DeviceEntry, ClientError> {
+        let params = RenameDevice {
+            device: device.to_owned(),
+            name: name.to_owned(),
+        };
+        self.call(
+            method::RENAME_DEVICE,
             serde_json::to_value(params).expect("serialises"),
         )
         .await

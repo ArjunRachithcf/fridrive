@@ -229,6 +229,80 @@ async fn a_device_joins_only_once_approved_with_its_code() {
     .await;
 }
 
+/// `devices` lists each Device with its name, platform, Stores and sync,
+/// named after its host name until renamed, on any Device, by whole key
+/// (ADR 0026).
+#[tokio::test]
+async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_device() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let b_id = a_client.approve(&code, None).await.unwrap().device;
+    b_client.join_finish().await.unwrap();
+
+    // B named itself, and its name, platform and Vault reach A.
+    wait_until("A holds B's name and Vault", async || {
+        let devices = a_client.devices().await.unwrap().devices;
+        devices.len() == 2 && devices[1].name.is_some() && devices[1].stores.len() == 1
+    })
+    .await;
+    let status = a_client.status().await.unwrap();
+    let [here, there] = <[_; 2]>::try_from(a_client.devices().await.unwrap().devices).unwrap();
+    assert!(here.this && !there.this);
+    assert_eq!(there.device, b_id);
+    // Both run on this machine, so both are named after its host name.
+    assert!(here.name.is_some());
+    assert_eq!(here.name, there.name);
+    for device in [&here, &there] {
+        assert_eq!(device.platform.as_deref(), Some(std::env::consts::OS));
+    }
+    // Each lists the Stores it reaches, by the ids `status` gives them.
+    let vault_of = |device: &str| {
+        (status.stores.iter())
+            .find(|s| s.device.as_deref() == (device == b_id).then_some(device))
+            .map(|s| s.id.clone())
+            .unwrap()
+    };
+    assert_eq!(here.stores, vec![vault_of(&here.device)]);
+    assert_eq!(there.stores, vec![vault_of(&b_id)]);
+    // The Device asked has no sync of its own; the other has `syncs`'.
+    assert_eq!((here.sync.as_ref(), here.last_heard_ms), (None, None));
+    let sync = there.sync.as_ref().unwrap();
+    assert_eq!(sync.device, b_id);
+    assert!(there.last_heard_ms.is_some());
+
+    // A renames B by its whole key; spaces around the name are dropped.
+    let renamed = a_client
+        .rename_device(&b_id, "  Desk computer ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.device, b_id);
+    assert_eq!(renamed.name.as_deref(), Some("Desk computer"));
+    wait_until("B holds its new name", async || {
+        let devices = b_client.devices().await.unwrap().devices;
+        let b = devices.iter().find(|d| d.this).unwrap();
+        b.name.as_deref() == Some("Desk computer")
+    })
+    .await;
+
+    // A name it cannot have, or a Device not in the Library, is refused.
+    let err = rpc_error(a_client.rename_device(&b_id, " ").await.unwrap_err());
+    assert_eq!(err.code, RpcError::INVALID_PARAMS);
+    assert_eq!(err.reason(), Reason::BadName);
+    let err = rpc_error(
+        a_client
+            .rename_device(&"0".repeat(64), "Spare")
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, RpcError::NOT_FOUND);
+    assert_eq!(err.reason(), Reason::NoSuchDevice);
+}
+
 /// A client that subscribes while a Device already asks to join finds it
 /// in `status`, and hears it end once approved (ADR 0026).
 #[tokio::test]

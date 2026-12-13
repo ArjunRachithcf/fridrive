@@ -23,8 +23,9 @@ use crate::{DeviceId, Result};
 
 /// The tables ops change. Every write to them goes through `apply` with an
 /// op `during`, or the rewind log no longer reverses them.
-pub(crate) const TABLES: [&str; 10] = [
-    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies", "asked", "jobs",
+pub(crate) const TABLES: [&str; 11] = [
+    "devices", "named", "removed", "files", "versions", "trash", "stores", "rule", "copies",
+    "asked", "jobs",
 ];
 
 pub(crate) const SCHEMA: &str = "
