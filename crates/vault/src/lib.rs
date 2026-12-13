@@ -992,6 +992,7 @@ impl Vault {
     fn freeable(&self, id: &[u8; 32]) -> Result<bool> {
         let mut stmt = (self.index).prepare_cached(
             "SELECT NOT EXISTS (SELECT 1 FROM pinned WHERE id = ?1)
+                AND EXISTS (SELECT 1 FROM puts WHERE id = ?1 AND n > 0)
                 AND NOT EXISTS (
                     SELECT 1 FROM puts WHERE id = ?1
                         AND n > (SELECT COUNT(*) FROM let_go
@@ -2165,10 +2166,15 @@ impl<'a> Packer<'a> {
 /// put once may have been put by a Version since forgotten and stored
 /// again by another, which nothing can tell apart.
 ///
-/// An Agent from before this one, run on the Vault meanwhile, makes its
-/// list again and writes without counting: every chunk on its list, which
-/// holds every chunk held when it started, and every chunk with no put
-/// counted, are pinned too.
+/// An Agent from before this one, run on the Vault meanwhile, writes
+/// without counting. One from #163 also makes its list again, holding
+/// every chunk held when it started: every chunk on it is pinned. One
+/// from before #163 makes no list. So at every opening, every chunk with
+/// no put counted, which only another Agent's write, or a write later
+/// discarded, leaves, is pinned too; and `freeable` never takes a chunk
+/// with no put counted. A chunk such an Agent's write found held already
+/// gets no put that can be told, as under #163: running an Agent from
+/// before #163 on the Vault is not safe.
 fn count_puts(index: &mut Connection) -> Result<()> {
     let has = |index: &Connection, table: &str| -> Result<bool> {
         Ok(index.query_row(
@@ -2179,6 +2185,10 @@ fn count_puts(index: &mut Connection) -> Result<()> {
     };
     let (counted, listed) = (has(index, "puts")?, has(index, "held_twice")?);
     if counted && !listed {
+        index.execute_batch(
+            "INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
+                 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);",
+        )?;
         return Ok(());
     }
     let tx = index.transaction()?;

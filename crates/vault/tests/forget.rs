@@ -1071,3 +1071,36 @@ fn chunks_an_older_agent_put_meanwhile_are_never_forgotten() {
     assert_eq!(read(&vault, &x), content);
     assert_eq!(read(&vault, &v), noise(3 * MIB, 64));
 }
+
+#[test]
+fn chunks_an_agent_from_before_163_stored_meanwhile_are_never_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = noise(3 * MIB, 66);
+    let (key, x) = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        let v = vault.write(&key, noise(3 * MIB, 68).as_slice()).unwrap();
+        settled_as(&mut vault, [1; 16], &v);
+        vault.close().unwrap();
+        let x = vault.write(&key, content.as_slice()).unwrap();
+        vault.settle(&x);
+        vault.close().unwrap();
+        (key, x)
+    };
+    // An Agent from before #163 ran on the Vault meanwhile: it makes no
+    // list, and wrote the second counting nothing.
+    alter_index(
+        dir.path(),
+        "DELETE FROM puts
+             WHERE tag != (SELECT tag FROM counted WHERE version = x'01010101010101010101010101010101');",
+    );
+
+    // The second's contents saved again, as a new Version, then let go.
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let y = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [3; 16], &y);
+    vault.close().unwrap();
+    let forgot = forget_as(&mut vault, &[([3; 16], y)], &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(read(&vault, &x), content);
+}
