@@ -29,7 +29,7 @@ use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, Origin, Placement,
     Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
 };
-use fridrive_protocol::{FileEntry, Got, proton_cli};
+use fridrive_protocol::{FileEntry, Got, Reason, RpcError, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
 use fridrive_vault::Vault;
 
@@ -60,10 +60,30 @@ enum Source {
 }
 
 pub enum GetError {
-    NotFound(String),
-    Invalid(String),
+    /// Refused, as the client is told: no such File or Version
+    /// (`NOT_FOUND`), or a `to` that cannot be written (`INVALID_PARAMS`),
+    /// with its reason.
+    Refused(RpcError),
     Unreachable(String),
     Failed(String),
+}
+
+impl GetError {
+    fn not_found(reason: Reason, path: &Path, why: String) -> GetError {
+        GetError::Refused(
+            RpcError::new(RpcError::NOT_FOUND, why)
+                .because(reason)
+                .path(path),
+        )
+    }
+
+    fn invalid(reason: Reason, path: &Path, why: String) -> GetError {
+        GetError::Refused(
+            RpcError::new(RpcError::INVALID_PARAMS, why)
+                .because(reason)
+                .path(path),
+        )
+    }
 }
 
 /// Every File at a path and out of the Trash, by path.
@@ -105,13 +125,25 @@ pub async fn get(
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let file = find(&here.catalog, &path, held)
         .map_err(|e| failed(&e))?
-        .ok_or_else(|| GetError::NotFound(format!("FriDrive has no File at {}", path.display())))?;
+        .ok_or_else(|| {
+            GetError::not_found(
+                Reason::NoSuchFile,
+                &path,
+                format!("FriDrive has no File at {}", path.display()),
+            )
+        })?;
     let newest = here
         .catalog
         .read(Versions(file))
         .map_err(|e| failed(&e))?
         .pop()
-        .ok_or_else(|| GetError::NotFound(format!("{} has no Version", path.display())))?;
+        .ok_or_else(|| {
+            GetError::not_found(
+                Reason::NoSuchVersion,
+                &path,
+                format!("{} has no Version", path.display()),
+            )
+        })?;
     let stored: fridrive_vault::Version =
         serde_json::from_slice(&newest.content).map_err(|e| failed(&e))?;
     free(&to)?;
@@ -191,8 +223,13 @@ pub async fn get(
         })
         .await
         .map_err(|e| failed(&e))?;
-        crate::folders::move_without_replacing(&aside, &to)
-            .map_err(|e| GetError::Invalid(format!("cannot write {}: {e}", to.display())))?;
+        crate::folders::move_without_replacing(&aside, &to).map_err(|e| {
+            GetError::invalid(
+                Reason::CannotWrite,
+                &to,
+                format!("cannot write {}: {e}", to.display()),
+            )
+        })?;
         Ok(Got {
             to: to.clone(),
             size: newest.size,
@@ -309,12 +346,8 @@ pub(crate) async fn fetch_for_transit(
     }
     match download_from(here, &placement, placement.file, &stored, download).await {
         Ok(_) => Ok(stored),
-        Err(
-            GetError::NotFound(e)
-            | GetError::Invalid(e)
-            | GetError::Unreachable(e)
-            | GetError::Failed(e),
-        ) => Err(e),
+        Err(GetError::Refused(e)) => Err(e.message),
+        Err(GetError::Unreachable(e) | GetError::Failed(e)) => Err(e),
     }
 }
 
@@ -343,12 +376,8 @@ pub(crate) async fn keep_in_vault(here: &Here, version: VersionId) -> Result<Wri
     let _ = std::fs::remove_file(&download);
     match downloaded {
         Ok((_, written)) => Ok(written),
-        Err(
-            GetError::NotFound(e)
-            | GetError::Invalid(e)
-            | GetError::Unreachable(e)
-            | GetError::Failed(e),
-        ) => Err(e),
+        Err(GetError::Refused(e)) => Err(e.message),
+        Err(GetError::Unreachable(e) | GetError::Failed(e)) => Err(e),
     }
 }
 
@@ -636,20 +665,31 @@ async fn fetch(
 /// Refuses a `to` that is not an absolute path naming nothing yet in a
 /// folder that exists.
 fn free(to: &Path) -> Result<(), GetError> {
-    let invalid = |why: String| GetError::Invalid(why);
+    let invalid = |reason, why: String| GetError::invalid(reason, to, why);
     if !to.is_absolute() {
-        return Err(invalid(format!("{} is not an absolute path", to.display())));
+        let why = format!("{} is not an absolute path", to.display());
+        return Err(invalid(Reason::NotAbsolute, why));
     }
     match std::fs::symlink_metadata(to) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(invalid(format!("{} already exists", to.display()))),
-        Err(e) => return Err(invalid(format!("cannot look at {}: {e}", to.display()))),
+        Ok(_) => {
+            let why = format!("{} already exists", to.display());
+            return Err(invalid(Reason::AlreadyExists, why));
+        }
+        Err(e) => {
+            let why = format!("cannot look at {}: {e}", to.display());
+            return Err(invalid(Reason::CannotOpen, why));
+        }
     }
     let (Some(folder), Some(_)) = (to.parent(), to.file_name()) else {
-        return Err(invalid(format!("{} names no file", to.display())));
+        return Err(invalid(
+            Reason::NamesNoFile,
+            format!("{} names no file", to.display()),
+        ));
     };
     if !folder.is_dir() {
-        return Err(invalid(format!("{} is not a folder", folder.display())));
+        let why = format!("{} is not a folder", folder.display());
+        return Err(GetError::invalid(Reason::NotAFolder, folder, why));
     }
     Ok(())
 }
@@ -658,10 +698,10 @@ fn free(to: &Path) -> Result<(), GetError> {
 /// `GET_SUFFIX`, so a watched folder never records it and removes one an
 /// Agent stopped midway left behind.
 fn aside(to: &Path) -> Result<PathBuf, GetError> {
-    let invalid = |why: String| GetError::Invalid(why);
     free(to)?;
     let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
-        return Err(invalid(format!("{} names no file", to.display())));
+        let why = format!("{} names no file", to.display());
+        return Err(GetError::invalid(Reason::NamesNoFile, to, why));
     };
     let random = random::<8>().map_err(GetError::Failed)?;
     let mut aside = b".".to_vec();
@@ -672,7 +712,10 @@ fn aside(to: &Path) -> Result<PathBuf, GetError> {
         .write(true)
         .create_new(true)
         .open(&aside)
-        .map_err(|e| invalid(format!("cannot write in {}: {e}", folder.display())))?;
+        .map_err(|e| {
+            let why = format!("cannot write in {}: {e}", folder.display());
+            GetError::invalid(Reason::CannotWrite, folder, why)
+        })?;
     Ok(aside)
 }
 

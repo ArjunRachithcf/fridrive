@@ -55,6 +55,66 @@ fn start(home: &Path) -> RunningAgent {
     agent
 }
 
+/// `fri add` says how many Files the folder holds, as the Agent counts
+/// them once it is scanned.
+#[test]
+fn fri_add_says_how_many_files_the_folder_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, one, two) = (root.join("home"), root.join("one"), root.join("two"));
+    std::fs::create_dir(&one).unwrap();
+    std::fs::create_dir_all(two.join("sub")).unwrap();
+    std::fs::write(one.join("a"), b"a").unwrap();
+    std::fs::write(two.join("a"), b"a").unwrap();
+    std::fs::write(two.join("sub/b"), b"b").unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+
+    let out = fri(&home, &["add", one.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert_eq!(
+        text(out.stdout),
+        format!("Watching {}: 1 File.\n", one.display())
+    );
+    let out = fri(&home, &["add", two.to_str().unwrap()]);
+    assert_eq!(
+        text(out.stdout),
+        format!("Watching {}: 2 Files.\n", two.display())
+    );
+}
+
+/// A Store refused as on the same disk is worded with the command that
+/// adds it anyway, from the error's reason (ADR 0026).
+#[test]
+fn fri_store_add_on_the_same_disk_says_how_to_add_it_anyway() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (root.join("home"), root.join("external"));
+    std::fs::create_dir(&disk).unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(&home, &["store", "add", disk.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let said = text(out.stderr);
+    let step = format!(
+        ": `fri store add --same-disk {}` (code -32602)\n",
+        disk.display()
+    );
+    assert!(said.ends_with(&step), "{said}");
+
+    // Added, then added again: said to be already there.
+    let add = ["store", "add", "--same-disk", disk.to_str().unwrap()];
+    assert!(fri(&home, &add).status.success());
+    let out = fri(&home, &add);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    let already = format!(
+        "Already keeping Copies in {} (external disk, not offsite).\n",
+        disk.display()
+    );
+    assert!(said.starts_with(&already), "{said}");
+}
+
 #[test]
 fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     let root = tempfile::tempdir().unwrap();

@@ -66,13 +66,11 @@ async fn unknown_method_is_an_error() {
         .call::<serde_json::Value>("nope", serde_json::Value::Null)
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        ClientError::Rpc(RpcError {
-            code: RpcError::METHOD_NOT_FOUND,
-            ..
-        })
-    ));
+    let ClientError::Rpc(err) = err else {
+        panic!("expected a refusal, got {err:?}");
+    };
+    assert_eq!(err.code, RpcError::METHOD_NOT_FOUND);
+    assert_eq!(err.reason(), fridrive_protocol::Reason::UnknownMethod);
     // The connection stays usable after an error.
     client.status().await.unwrap();
 }
@@ -128,7 +126,9 @@ async fn json_rpc_errors_follow_the_spec() {
     )
     .await;
     assert_eq!(replies[0]["error"]["code"], RpcError::PARSE_ERROR);
+    assert_eq!(replies[0]["error"]["data"]["reason"], "not_json");
     assert_eq!(replies[1]["error"]["code"], RpcError::INVALID_REQUEST);
+    assert_eq!(replies[1]["error"]["data"]["reason"], "not_json_rpc");
     // The notification got no reply, so the next reply is for id 2.
     assert_eq!(replies[2]["id"], 2);
     assert!(replies[2]["result"].is_object());
@@ -142,6 +142,7 @@ async fn an_overlong_request_is_refused() {
     huge.push(b'\n');
     let replies = raw(&agent.socket, &huge, 1).await;
     assert_eq!(replies[0]["error"]["code"], RpcError::INVALID_REQUEST);
+    assert_eq!(replies[0]["error"]["data"]["reason"], "too_long");
 }
 
 #[tokio::test]

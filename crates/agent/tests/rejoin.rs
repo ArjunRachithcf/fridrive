@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
 use fridrive_protocol::{
-    Client, ClientError, Health, Next, ProblemKind, RpcError, Rule, Status, StopKind, socket_path,
+    Client, ClientError, Health, Next, ProblemKind, Reason, RpcError, Rule, Status, StopKind,
+    socket_path,
 };
 use fridrive_store::{LocalDisk, catalog_copies};
 
@@ -316,6 +317,12 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     assert_eq!(mine, RpcError::INVALID_PARAMS);
     let unknown = rpc_code(a_client.remove_device("zz").await.unwrap_err());
     assert_eq!(unknown, RpcError::NOT_FOUND);
+    let error = a_client.remove_device(&a_id[..8]).await.unwrap_err();
+    let ClientError::Rpc(error) = error else {
+        panic!("expected a refusal, got {error:?}");
+    };
+    assert_eq!(error.reason(), Reason::RemovesItself);
+    assert_eq!(error.data.unwrap().device, Some(a_id.clone()));
     let removed = a_client.remove_device(&b_id[..8]).await.unwrap();
     assert_eq!(removed.device, b_id);
     assert_eq!(status(&a).await.devices, 1);

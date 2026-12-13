@@ -209,8 +209,24 @@ impl LocalDisk {
             file.sync_all()?;
             File::open(&store.root)?.sync_all()
         };
-        write().map_err(|e| store.io(e))?;
+        write().map_err(|e| store.write_refused(e))?;
         Ok(store)
+    }
+
+    /// A write the disk refused, as unusable when it says why.
+    fn write_refused(&self, e: std::io::Error) -> Error {
+        use std::io::ErrorKind;
+        let root = self.root.display();
+        match e.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Error::Unusable(
+                Unusable::TakesNoWrites,
+                format!("the Store {root} takes no writes: {e}"),
+            ),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                Error::Unusable(Unusable::Full, format!("the Store {root} is full: {e}"))
+            }
+            _ => self.io(e),
+        }
     }
 
     /// The Store `id` in `root`, as `create` made it. Nothing is checked

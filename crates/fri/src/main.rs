@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind,
-    Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreEntry,
-    StoreStatus, Unmeetable, home, proton_cli, shown_time, socket_path,
+    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind, Reason,
+    Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreAdded,
+    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, shown_time, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -232,10 +232,14 @@ fn main() {
 fn render_error(e: &RpcError) -> String {
     // An Agent from before ADR 0026 names the command itself.
     let named = e.message.contains("`fri ");
-    let step = match e.next_step() {
-        Some(next) => step(next),
-        None if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
-        None => String::new(),
+    let path = e.data.as_ref().and_then(|d| d.path.as_ref());
+    let step = match (e.next_step(), e.reason(), path) {
+        (Some(next), _, _) => step(next),
+        (None, Reason::SameDisk, Some(path)) => {
+            format!(": `fri store add --same-disk {}`", path.display())
+        }
+        (None, _, _) if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
+        (None, _, _) => String::new(),
     };
     format!("{}{step} (code {})", e.message, e.code)
 }
@@ -421,7 +425,7 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
         Some(_) => print!(
             "Rule: {}.\n{}",
             rule_sentence(status.rule),
-            render_needs(&status)
+            render_needs(status.rule, status.unmeetable.as_ref())
         ),
     }
     Ok(())
@@ -703,8 +707,14 @@ async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    agent.add(&folder).await?;
-    println!("Watching {}", folder.display());
+    match agent.add(&folder).await? {
+        Some(Watched { folder, files: 1 }) => println!("Watching {}: 1 File.", folder.display()),
+        Some(Watched { folder, files }) => {
+            println!("Watching {}: {files} Files.", folder.display())
+        }
+        // An Agent from before it said what it watches.
+        None => println!("Watching {}", folder.display()),
+    }
     Ok(())
 }
 
@@ -712,11 +722,11 @@ async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::err
     // Resolved here: the Agent runs in another working directory.
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    agent.add_store(&folder, same_disk).await?;
+    let store = agent.add_store(&folder, same_disk).await?;
     let entry = StoreEntry::LocalDisk {
         path: folder.clone(),
     };
-    added(&mut agent, &folder.display().to_string(), entry).await
+    added(&mut agent, &folder.display().to_string(), store, entry).await
 }
 
 /// Retires the Store `named` (ADR 0024).
@@ -772,46 +782,65 @@ async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error:
     );
     let status = agent.status().await?;
     if status.unmeetable.is_some() {
-        out.push_str(&render_needs(&status));
+        out.push_str(&render_needs(status.rule, status.unmeetable.as_ref()));
     }
     print!("{out}");
     Ok(())
 }
 
 /// What `fri store add` says once a Store is added: the Store, its kind
-/// of media and whether it is offsite, then what the Rule still needs.
+/// of media and whether it is offsite, then what the Rule still needs, as
+/// the Agent returned them in `added`. An Agent from before it returned
+/// them says them in `status`, where the Store is found as `entry`.
 async fn added(
     agent: &mut Client,
     what: &str,
+    added: Option<StoreAdded>,
     entry: StoreEntry,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let status = agent.status().await?;
-    let store = (status.stores.iter()).find(|s| s.kind == entry && s.device.is_none());
-    match store {
-        Some(store) => {
-            let offsite = if store.offsite {
-                "offsite"
-            } else {
-                "not offsite"
+    let added = match added {
+        Some(added) => added,
+        None => {
+            let status = agent.status().await?;
+            let store = (status.stores.into_iter()).find(|s| s.kind == entry && s.device.is_none());
+            let Some(store) = store else {
+                println!("Keeping Copies in {what}.");
+                print!("{}", render_needs(status.rule, status.unmeetable.as_ref()));
+                return Ok(());
             };
-            let media = media_name(store.media);
-            println!("Keeping Copies in {what} ({media}, {offsite}).");
+            StoreAdded {
+                store,
+                rule: status.rule,
+                unmeetable: status.unmeetable,
+                already_there: false,
+            }
         }
-        None => println!("Keeping Copies in {what}."),
-    }
-    print!("{}", render_needs(&status));
+    };
+    let offsite = if added.store.offsite {
+        "offsite"
+    } else {
+        "not offsite"
+    };
+    let media = media_name(added.store.media);
+    let keeping = match added.already_there {
+        true => "Already keeping",
+        false => "Keeping",
+    };
+    let failing = failing("cannot be used", added.store.failing.as_ref());
+    println!("{keeping} Copies in {what} ({media}, {offsite}){failing}.");
+    print!("{}", render_needs(added.rule, added.unmeetable.as_ref()));
     Ok(())
 }
 
 /// What the Library still needs for its Stores to meet the Rule, as the
 /// Agent counts it, by the command that adds it, or that they now can
 /// (ADR 0022, P5).
-fn render_needs(status: &Status) -> String {
+fn render_needs(rule: Option<Rule>, unmeetable: Option<&Unmeetable>) -> String {
     const PROTON: &str = "fri store add --proton";
-    if status.rule.is_none() {
+    if rule.is_none() {
         return format!("{}\n", render_rule(None));
     }
-    let Some(have) = &status.unmeetable else {
+    let Some(have) = unmeetable else {
         return "The Library's Stores can now meet the Rule.\n".into();
     };
     let mut out = String::new();
@@ -851,17 +880,23 @@ fn render_needs(status: &Status) -> String {
 /// then tries once more.
 async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    match agent.add_proton_store(folder).await {
+    let store = match agent.add_proton_store(folder).await {
         Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
             sign_in()?;
-            agent.add_proton_store(folder).await?;
+            agent.add_proton_store(folder).await?
         }
         result => result?,
-    }
+    };
     let entry = StoreEntry::Proton {
         folder: folder.to_owned(),
     };
-    added(&mut agent, &format!("{folder} in Proton Drive"), entry).await
+    added(
+        &mut agent,
+        &format!("{folder} in Proton Drive"),
+        store,
+        entry,
+    )
+    .await
 }
 
 /// Runs the Proton Drive CLI's `auth login` here, which signs in in the

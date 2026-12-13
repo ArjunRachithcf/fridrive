@@ -12,10 +12,11 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
     Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
     Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, Next,
-    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Recover, Recovered, RemoveDevice, RemoveStore,
-    Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
-    ShortFile, Status, StoreEntry, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Unmeetable,
-    VersionEntry, VersionsOf, WaitedIn, WaitsFor, home, method, read_line, socket_path,
+    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, RemoveDevice,
+    RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
+    SamePathAnswer, ShortFile, Status, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
+    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
+    home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -112,6 +113,7 @@ impl Agent {
             method::SUBSCRIBE => Ok(Value::Null),
             other => Err(rpc_error(
                 RpcError::METHOD_NOT_FOUND,
+                Reason::UnknownMethod,
                 format!("unknown method `{other}`"),
             )),
         }
@@ -359,48 +361,49 @@ impl Agent {
     }
 
     async fn add(&self, params: Value) -> Result<Value, RpcError> {
-        let Add { folder } = serde_json::from_value(params)
-            .map_err(|e| rpc_error(RpcError::INVALID_PARAMS, e.to_string()))?;
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
-        if !folder.is_absolute() {
-            return Err(invalid(format!(
-                "{} is not an absolute path",
-                folder.display()
-            )));
-        }
-        let folder = std::fs::canonicalize(&folder)
-            .map_err(|e| invalid(format!("cannot open {}: {e}", folder.display())))?;
-        if !folder.is_dir() {
-            return Err(invalid(format!("{} is not a folder", folder.display())));
-        }
+        let Add { folder } = parse(params)?;
+        let folder = a_folder(&folder)?;
         let home = std::fs::canonicalize(&self.home).map_err(internal)?;
         if folder.starts_with(&home) {
-            return Err(invalid(format!(
-                "{} is FriDrive's own storage",
-                folder.display()
-            )));
+            return Err(invalid(
+                Reason::OwnStorage,
+                format!("{} is FriDrive's own storage", folder.display()),
+            )
+            .path(&folder));
         }
         let adding = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
             let stores = library.catalog.read(Stores).map_err(internal)?;
             for store in stores {
-                if let StoreKind::LocalDisk { path, .. } = store.kind
-                    && overlap(&folder, &path)
+                if let StoreKind::LocalDisk { path, .. } = &store.kind
+                    && overlap(&folder, path)
                 {
-                    return Err(invalid(format!(
-                        "{} overlaps the Store {}; a Store's packs are not Files",
-                        folder.display(),
-                        path.display()
-                    )));
+                    return Err(invalid(
+                        Reason::OverlapsStore,
+                        format!(
+                            "{} overlaps the Store {}; a Store's packs are not Files",
+                            folder.display(),
+                            path.display()
+                        ),
+                    )
+                    .store(store.store)
+                    .path(path));
                 }
             }
             // Under the lock, so `add_store` sees this folder from now on.
-            library.folders.add(folder)
+            library.folders.add(folder.clone())
         };
         // Not held while the folder is scanned, so other calls are answered.
         adding.await.map_err(internal)?;
-        Ok(Value::Null)
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let files = (library.catalog.read(fridrive_catalog::Files))
+            .map_err(internal)?
+            .iter()
+            .filter(|f| f.path.starts_with(&folder))
+            .count() as u64;
+        Ok(to_value(Watched { folder, files }))
     }
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
@@ -412,8 +415,10 @@ impl Agent {
         let not_found = || {
             rpc_error(
                 RpcError::NOT_FOUND,
+                Reason::NoSuchFile,
                 format!("FriDrive has no File at {}", path.display()),
             )
+            .path(&path)
         };
         let file = get::at(catalog, &path, held)
             .map_err(internal)?
@@ -444,39 +449,17 @@ impl Agent {
         let folders = self.folders().await?;
         match folders.restore(file, at_ms).await {
             Ok(restored) => Ok(to_value(restored)),
-            Err(RestoreError::NotFound(why, next)) => {
-                let error = rpc_error(RpcError::NOT_FOUND, why);
-                Err(match next {
-                    Some(next) => error.next(next),
-                    None => error,
-                })
-            }
-            Err(RestoreError::Busy(why)) => Err(rpc_error(RpcError::BUSY, why)),
+            Err(RestoreError::Refused(error)) => Err(error),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
         }
     }
 
     async fn add_store(&self, params: Value) -> Result<Value, RpcError> {
         let AddStore { folder, same_disk } = parse(params)?;
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
-        if !folder.is_absolute() {
-            return Err(invalid(format!(
-                "{} is not an absolute path",
-                folder.display()
-            )));
-        }
-        let folder = std::fs::canonicalize(&folder)
-            .map_err(|e| invalid(format!("cannot open {}: {e}", folder.display())))?;
-        if !folder.is_dir() {
-            return Err(invalid(format!("{} is not a folder", folder.display())));
-        }
+        let folder = a_folder(&folder)?;
         let home = std::fs::canonicalize(&self.home).map_err(internal)?;
         if overlap(&folder, &home) {
-            return Err(invalid(format!(
-                "{} overlaps FriDrive's own storage {}",
-                folder.display(),
-                home.display()
-            )));
+            return Err(own_storage(&folder, &home));
         }
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
@@ -486,39 +469,43 @@ impl Agent {
             .into_iter()
             .find(|watched| overlap(&folder, watched))
         {
-            return Err(invalid(format!(
-                "{} overlaps the watched folder {}; a Store's packs are not Files",
-                folder.display(),
-                watched.display()
-            )));
+            return Err(invalid(
+                Reason::OverlapsWatchedFolder,
+                format!(
+                    "{} overlaps the watched folder {}; a Store's packs are not Files",
+                    folder.display(),
+                    watched.display()
+                ),
+            )
+            .path(watched));
         }
         let kind = StoreKind::LocalDisk {
             device: library.device,
             path: folder.clone(),
         };
         let stores = library.catalog.read(Stores).map_err(internal)?;
-        if stores.iter().any(|s| s.kind == kind) {
-            return Ok(Value::Null);
+        if let Some(there) = stores.iter().find(|s| s.kind == kind) {
+            return self.store_added(library, there.store, true);
         }
         // The Store this Library already knows in this folder, when its
         // drive is now mounted somewhere else.
         let marked: Option<StoreId> = fridrive_store::LocalDisk::id_in(&folder)
-            .map_err(|e| invalid(e.to_string()))?
+            .map_err(store_error)?
             .and_then(|marker| {
                 let (library_id, store) = marker.split_once(' ')?;
                 (library_id == library.id).then_some(store.parse().ok()?)
             });
         let place = folder.display().to_string();
         let retired = library.catalog.read(RetiredStores).map_err(internal)?;
-        if marked.is_some_and(|m| retired.contains(&m)) {
-            return Err(invalid(retired_place(&place)));
+        if let Some(m) = marked.filter(|m| retired.contains(m)) {
+            return Err(retired_place(&place, m));
         }
         let devices = library.catalog.read(Devices).map_err(internal)?;
         // A Store whose Device was removed is taken over, Copies and all
         // (#127); a current Device's is its own (ADR 0022 P3).
         let taken = match reached_elsewhere(&stores, marked, library.device) {
             Some(device) if devices.contains(&device) => {
-                return Err(invalid(already_a_store(&place, device)));
+                return Err(already_a_store(&place, marked, device));
             }
             Some(_) => marked,
             None => None,
@@ -530,22 +517,27 @@ impl Agent {
             })
         });
         // This Device's other local-disk Stores.
-        let others: Vec<&Path> = stores
+        let others: Vec<(StoreId, &Path)> = stores
             .iter()
             .filter(|s| Some(s.store) != moved)
             .filter_map(|s| match &s.kind {
                 StoreKind::LocalDisk { device, path } if *device == library.device => {
-                    Some(path.as_path())
+                    Some((s.store, path.as_path()))
                 }
                 _ => None,
             })
             .collect();
-        if let Some(other) = others.iter().find(|other| overlap(&folder, other)) {
-            return Err(invalid(format!(
-                "{} overlaps the Store {}",
-                folder.display(),
-                other.display()
-            )));
+        if let Some((store, other)) = others.iter().find(|(_, other)| overlap(&folder, other)) {
+            return Err(invalid(
+                Reason::OverlapsStore,
+                format!(
+                    "{} overlaps the Store {}",
+                    folder.display(),
+                    other.display()
+                ),
+            )
+            .store(store)
+            .path(other));
         }
         // The system disk counts too: an external drive's mountpoint left
         // empty when it is unplugged is a folder there. A Store that is not
@@ -553,25 +545,35 @@ impl Agent {
         let disk = disk::of(&folder).map_err(internal)?;
         let mut shared = vec![disk::of(&home).map_err(internal)?];
         shared.push(disk::of(Path::new("/")).map_err(internal)?);
-        shared.extend(others.iter().filter_map(|other| disk::of(other).ok()));
+        shared.extend(others.iter().filter_map(|(_, other)| disk::of(other).ok()));
         if !same_disk && shared.contains(&disk) {
-            return Err(invalid(format!(
-                "{} is on the same disk as this Device's Vault, its system or \
-                 another Store, so its Copies would not survive that disk \
-                 failing; to add it anyway, ask for a Store on the same disk",
-                folder.display()
-            )));
+            return Err(invalid(
+                Reason::SameDisk,
+                format!(
+                    "{} is on the same disk as this Device's Vault, its system or \
+                     another Store, so its Copies would not survive that disk \
+                     failing; to add it anyway, ask for a Store on the same disk",
+                    folder.display()
+                ),
+            )
+            .path(&folder));
         }
-        let fact = match (moved, taken) {
-            (Some(store), _) => Fact::StoreMoved {
+        let (store, fact) = match (moved, taken) {
+            (Some(store), _) => (
                 store,
-                path: folder,
-            },
-            (None, Some(store)) => Fact::StoreReached {
+                Fact::StoreMoved {
+                    store,
+                    path: folder,
+                },
+            ),
+            (None, Some(store)) => (
                 store,
-                device: library.device,
-                path: folder,
-            },
+                Fact::StoreReached {
+                    store,
+                    device: library.device,
+                    path: folder,
+                },
+            ),
             (None, None) => {
                 // A marker this Library wrote for a Store it never recorded
                 // (the Agent stopped in between) is taken up again.
@@ -581,9 +583,8 @@ impl Agent {
                 }
                 let store = unrecorded.unwrap_or_else(|| mint_store(library.device));
                 let marker = format!("{} {store}", library.id);
-                fridrive_store::LocalDisk::create(folder, &marker)
-                    .map_err(|e| invalid(e.to_string()))?;
-                Fact::StoreAdded { store, kind }
+                fridrive_store::LocalDisk::create(folder, &marker).map_err(store_error)?;
+                (store, Fact::StoreAdded { store, kind })
             }
         };
         library
@@ -591,7 +592,42 @@ impl Agent {
             .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
-        Ok(Value::Null)
+        self.store_added(library, store, false)
+    }
+
+    /// What `add_store` and `add_proton_store` return: the Store `store`
+    /// as `status` lists it, whether it was `already_there`, and the Rule
+    /// with what it still needs.
+    fn store_added(
+        &self,
+        library: &Library,
+        store: StoreId,
+        already_there: bool,
+    ) -> Result<Value, RpcError> {
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        let rule = library.catalog.read(LibraryRule).map_err(internal)?;
+        let jobs = library.catalog.read(Jobs).map_err(internal)?;
+        let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
+        let vault_disk = disk::of(&self.home).ok();
+        let added = stores.into_iter().filter(|s| s.store == store).collect();
+        let store = self
+            .store_statuses(library, added, &jobs, now_ms(), |s| {
+                own_disk(library, s, vault_disk.as_deref())
+            })
+            .map_err(internal)?
+            .pop()
+            .ok_or_else(|| internal("the Store added is not recorded"))?;
+        Ok(to_value(StoreAdded {
+            store,
+            rule: rule.map(|r| Rule {
+                min_copies: r.min_copies,
+                media: r.media,
+                offsite: r.offsite,
+            }),
+            unmeetable,
+            already_there,
+        }))
     }
 
     /// Adds a folder in Proton Drive as a Store this Device reaches. The
@@ -599,7 +635,6 @@ impl Agent {
     /// seconds.
     async fn add_proton_store(&self, params: Value) -> Result<Value, RpcError> {
         let AddProtonStore { folder } = parse(params)?;
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         let (id, device, stores, devices, retired) = {
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
@@ -612,13 +647,11 @@ impl Agent {
             device,
             folder: folder.clone(),
         };
-        if stores.iter().any(|s| s.kind == kind) {
-            return Ok(Value::Null);
+        if let Some(there) = stores.iter().find(|s| s.kind == kind) {
+            let library = self.library.lock().await;
+            let library = library.as_ref().ok_or_else(no_library)?;
+            return self.store_added(library, there.store, true);
         }
-        let failed = |e: fridrive_store::Error| match e {
-            fridrive_store::Error::SignedOut => rpc_error(RpcError::SIGNED_OUT, e.to_string()),
-            e => invalid(e.to_string()),
-        };
         let cli = fridrive_protocol::proton_cli();
         let (library_id, recorded) = (id.clone(), stores.clone());
         let (store, taken) = tokio::task::spawn_blocking(move || {
@@ -630,20 +663,14 @@ impl Agent {
                     (of == library_id).then(|| store.parse::<StoreId>().ok())?
                 });
             let place = format!("{folder} in Proton Drive");
-            if marked.is_some_and(|m| retired.contains(&m)) {
-                return Ok(Err(rpc_error(
-                    RpcError::INVALID_PARAMS,
-                    retired_place(&place),
-                )));
+            if let Some(m) = marked.filter(|m| retired.contains(m)) {
+                return Ok(Err(retired_place(&place, m)));
             }
             // A Store whose Device was removed is taken over, Copies and
             // all (#127); a current Device's is its own (ADR 0022 P3).
             match (reached_elsewhere(&recorded, marked, device), marked) {
                 (Some(other), _) if devices.contains(&other) => {
-                    return Ok(Err(rpc_error(
-                        RpcError::INVALID_PARAMS,
-                        already_a_store(&place, other),
-                    )));
+                    return Ok(Err(already_a_store(&place, marked, other)));
                 }
                 (Some(_), Some(taken)) => return Ok(Ok((taken, true))),
                 _ => {}
@@ -665,11 +692,15 @@ impl Agent {
         })
         .await
         .map_err(internal)?
-        .map_err(failed)??;
+        .map_err(store_error)??;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         if library.id != id {
-            return Err(internal("the Library changed while the Store was added"));
+            return Err(rpc_error(
+                RpcError::INTERNAL,
+                Reason::LibraryChanged,
+                "the Library changed while the Store was added",
+            ));
         }
         let fact = match (taken, kind) {
             (true, StoreKind::Proton { device, folder }) => Fact::ProtonReached {
@@ -684,7 +715,7 @@ impl Agent {
             .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
-        Ok(Value::Null)
+        self.store_added(library, store, false)
     }
 
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
@@ -699,7 +730,7 @@ impl Agent {
             offsite,
         };
         if let Err(e) = rule.check() {
-            return Err(rpc_error(RpcError::INVALID_PARAMS, e));
+            return Err(invalid(Reason::BadRule, e));
         }
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
@@ -789,7 +820,7 @@ impl Agent {
         let old = replacing.map(|(old, _)| old);
         let asked = link::Joining::ask(&device_key, &ticket, replacing)
             .await
-            .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
+            .map_err(join_failed)?;
         let code = asked.code.clone();
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
@@ -946,7 +977,7 @@ impl Agent {
                 &library_key,
             )
             .await
-            .map_err(|why| rpc_error(RpcError::JOIN_FAILED, why))?;
+            .map_err(join_failed)?;
         let slot = self.library.clone();
         let waiting = tokio::spawn(async move {
             let to = asked.to.clone();
@@ -981,16 +1012,19 @@ impl Agent {
     /// be on this Device.
     async fn join_finish(&self) -> Result<Value, RpcError> {
         let Some(joining) = self.joining.lock().await.take() else {
-            return Err(
-                rpc_error(RpcError::JOIN_FAILED, "no request to join is out").next(Next::Join {
-                    through: Vec::new(),
-                }),
-            );
+            return Err(rpc_error(
+                RpcError::JOIN_FAILED,
+                Reason::NoJoinRequestOut,
+                "no request to join is out",
+            )
+            .next(Next::Join {
+                through: Vec::new(),
+            }));
         };
         match joining.await {
             Ok(Ok(())) => Ok(Value::Null),
-            Ok(Err(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
-            Err(e) => Err(rpc_error(RpcError::JOIN_FAILED, e.to_string())),
+            Ok(Err(why)) => Err(join_failed(why)),
+            Err(e) => Err(join_failed(e.to_string())),
         }
     }
 
@@ -1022,6 +1056,7 @@ impl Agent {
                 {
                     return Err(rpc_error(
                         RpcError::JOIN_FAILED,
+                        Reason::AlreadyTypedBack,
                         "this code was already typed back here, so recovery is confirmed; \
                          a Device of this Library still running approves this one with it \
                          when this one asks it to join",
@@ -1076,18 +1111,22 @@ impl Agent {
             }
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
+                Reason::NoSuchJoinRequest,
                 format!("no Device is asking to join with the code {code}"),
             )),
-            Err(link::Refusal::Failed(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
+            Err(link::Refusal::Failed(why)) => Err(join_failed(why)),
             Err(link::Refusal::ReplacesNone(why)) => {
-                Err(rpc_error(RpcError::JOIN_FAILED, why).next(Next::Approve { code }))
+                Err(rpc_error(RpcError::JOIN_FAILED, Reason::ReplacesNone, why)
+                    .next(Next::Approve { code }))
             }
             Err(link::Refusal::Replacing { why, old }) => {
                 Err(
-                    rpc_error(RpcError::JOIN_FAILED, why).next(Next::ApproveReplacing {
-                        code,
-                        replacing: old.to_string(),
-                    }),
+                    rpc_error(RpcError::JOIN_FAILED, Reason::ReplacesDevice, why)
+                        .device(old)
+                        .next(Next::ApproveReplacing {
+                            code,
+                            replacing: old.to_string(),
+                        }),
                 )
             }
         }
@@ -1111,9 +1150,10 @@ impl Agent {
         };
         match get::get(here, file, to, held).await {
             Ok(got) => Ok(to_value(got)),
-            Err(get::GetError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
-            Err(get::GetError::Invalid(why)) => Err(rpc_error(RpcError::INVALID_PARAMS, why)),
-            Err(get::GetError::Unreachable(why)) => Err(rpc_error(RpcError::UNREACHABLE, why)),
+            Err(get::GetError::Refused(error)) => Err(error),
+            Err(get::GetError::Unreachable(why)) => {
+                Err(rpc_error(RpcError::UNREACHABLE, Reason::Unreachable, why))
+            }
             Err(get::GetError::Failed(why)) => Err(internal(why)),
         }
     }
@@ -1134,12 +1174,12 @@ impl Agent {
         } = parsed.map_err(|_| {
             rpc_error(
                 RpcError::INVALID_PARAMS,
+                Reason::BadParams,
                 "recover takes the phrase as a list of words and the Stores as a list of paths",
             )
         })?;
         let phrase = zeroize::Zeroizing::new(phrase);
-        let failed = |why: String| rpc_error(RpcError::RECOVER_FAILED, why);
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
+        let failed = |why: String| rpc_error(RpcError::RECOVER_FAILED, Reason::RecoverFailed, why);
         // Held throughout, so no other Library is made meanwhile.
         let mut library = self.library.lock().await;
         // A Library that stopped with no other Device to let it join again
@@ -1152,24 +1192,24 @@ impl Agent {
             Some(old) if old.stopped().map_err(internal)?.is_some() => Some(old.device),
             Some(_) => return Err(library_exists()),
         };
-        let library_key = recover::key_of(&phrase).map_err(failed)?;
+        let library_key = recover::key_of(&phrase)
+            .map_err(|why| rpc_error(RpcError::RECOVER_FAILED, Reason::NotAPhrase, why))?;
         let home = std::fs::canonicalize(&self.home).map_err(internal)?;
         let mut folders = Vec::new();
         for folder in stores {
             if !folder.is_absolute() {
-                return Err(invalid(format!(
-                    "{} is not an absolute path",
-                    folder.display()
-                )));
+                return Err(not_absolute(&folder));
             }
-            let folder = std::fs::canonicalize(&folder)
-                .map_err(|e| failed(format!("cannot open {}: {e}", folder.display())))?;
+            let folder = std::fs::canonicalize(&folder).map_err(|e| {
+                rpc_error(
+                    RpcError::RECOVER_FAILED,
+                    Reason::CannotOpen,
+                    format!("cannot open {}: {e}", folder.display()),
+                )
+                .path(&folder)
+            })?;
             if overlap(&folder, &home) {
-                return Err(invalid(format!(
-                    "{} overlaps FriDrive's own storage {}",
-                    folder.display(),
-                    home.display()
-                )));
+                return Err(own_storage(&folder, &home));
             }
             folders.push(recover::Place::Disk(folder));
         }
@@ -1179,7 +1219,9 @@ impl Agent {
             .await
             .map_err(internal)?
             .map_err(|refused| match refused {
-                recover::Refused::SignedOut(why) => rpc_error(RpcError::SIGNED_OUT, why),
+                recover::Refused::SignedOut(why) => {
+                    rpc_error(RpcError::SIGNED_OUT, Reason::SignedOut, why)
+                }
                 recover::Refused::Failed(why) => failed(why),
             })?;
         let aside = match replaces {
@@ -1229,7 +1271,6 @@ impl Agent {
     /// Removes the Device whose key starts with the digits given.
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveDevice { device } = parse(params)?;
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let start = device.trim().to_lowercase();
@@ -1241,19 +1282,24 @@ impl Agent {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
+                    Reason::NoSuchDevice,
                     format!("no Device in the Library starts with {device:?}"),
                 ));
             }
             [one] if one == library.device => {
                 return Err(invalid(
-                    "this is the Device asked; remove it from another Device".into(),
-                ));
+                    Reason::RemovesItself,
+                    "this is the Device asked; remove it from another Device",
+                )
+                .device(one));
             }
             [one] => one,
             _ => {
-                return Err(invalid(format!(
-                    "more than one Device starts with {device:?}; give more of its key"
-                )));
+                return Err(invalid(
+                    Reason::Ambiguous,
+                    format!("more than one Device starts with {device:?}; give more of its key"),
+                )
+                .candidates(matching.iter().map(DeviceId::to_string).collect()));
             }
         };
         let facts = library::removal(&library.catalog, removed).map_err(internal)?;
@@ -1271,7 +1317,6 @@ impl Agent {
     /// its id (ADR 0024).
     async fn remove_store(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveStore { store: named, lost } = parse(params)?;
-        let invalid = |why: String| rpc_error(RpcError::INVALID_PARAMS, why);
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
@@ -1293,6 +1338,7 @@ impl Agent {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
+                    Reason::NoSuchStore,
                     format!("no Store of this Library is {named:?}"),
                 ));
             }
@@ -1301,18 +1347,25 @@ impl Agent {
                 let each: Vec<String> = (matching.iter())
                     .map(|s| format!("{} (Device {})", s.store, &s.kind.device().to_string()[..8]))
                     .collect();
-                return Err(invalid(format!(
-                    "{named:?} names {} Stores: {}; give the id of the one to retire",
-                    matching.len(),
-                    each.join(", ")
-                )));
+                return Err(invalid(
+                    Reason::Ambiguous,
+                    format!(
+                        "{named:?} names {} Stores: {}; give the id of the one to retire",
+                        matching.len(),
+                        each.join(", ")
+                    ),
+                )
+                .candidates(matching.iter().map(|s| s.store.to_string()).collect()));
             }
         };
         let store = match &record.kind {
             StoreKind::Vault { device, .. } => {
                 return Err(invalid(
-                    "a Device's Vault is not retired; remove its Device instead".into(),
+                    Reason::VaultNotRetired,
+                    "a Device's Vault is not retired; remove its Device instead",
                 )
+                .store(record.store)
+                .device(device)
                 .next(Next::RemoveDevice {
                     device: device.to_string(),
                 }));
@@ -1325,11 +1378,16 @@ impl Agent {
         let placements = library.catalog.read(Placements).map_err(internal)?;
         let versions_lost = retire::only_copies(&placements, record.store);
         if versions_lost > 0 && !lost {
-            return Err(invalid(format!(
-                "{versions_lost} Versions have their only Copy in {named}; retiring it loses \
-                 them. Connect it to keep them, or if it is gone for good, retire it anyway, \
-                 losing them"
-            ))
+            return Err(invalid(
+                Reason::OnlyCopies,
+                format!(
+                    "{versions_lost} Versions have their only Copy in {named}; retiring it \
+                     loses them. Connect it to keep them, or if it is gone for good, retire \
+                     it anyway, losing them"
+                ),
+            )
+            .store(record.store)
+            .versions(versions_lost)
             .next(Next::RemoveStoreLost {
                 store: record.store.to_string(),
             }));
@@ -1398,15 +1456,17 @@ impl Agent {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
+                    Reason::NoSuchQuestion,
                     format!("no question waiting in the Review queue starts with {id:?}"),
                 ));
             }
             [one] => one.file,
             _ => {
-                return Err(rpc_error(
-                    RpcError::INVALID_PARAMS,
+                return Err(invalid(
+                    Reason::Ambiguous,
                     format!("more than one question starts with {id:?}; give more of it"),
-                ));
+                )
+                .candidates(matching.iter().map(|q| q.file.to_string()).collect()));
             }
         };
         let answer = match answer {
@@ -1449,9 +1509,7 @@ impl Agent {
 
     async fn confirm_phrase(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
-        let library = library
-            .as_ref()
-            .ok_or_else(|| internal("there is no Library on this Device"))?;
+        let library = library.as_ref().ok_or_else(no_library)?;
         library.confirm_phrase().map_err(internal)?;
         Ok(Value::Null)
     }
@@ -1534,6 +1592,7 @@ fn minted_by_another(
     match minter {
         Some(minter) if *minter != device => Err(rpc_error(
             RpcError::BUSY,
+            Reason::StoreNotHereYet,
             format!(
                 "{place} is already a Store of this Library, added by Device {minter}, \
                  whose record of it has not reached this Device yet; its Copies count \
@@ -1541,6 +1600,8 @@ fn minted_by_another(
                  gone for good, remove that Device and add the place again"
             ),
         )
+        .store(store)
+        .device(minter)
         .next(Next::RemoveDevice {
             device: minter.to_string(),
         })),
@@ -1629,19 +1690,32 @@ fn retiring_alerts(
 
 /// Why `place`, which held a Store this Library retired, is not a Store
 /// again as it is (ADR 0024).
-fn retired_place(place: &str) -> String {
-    format!(
-        "{place} was a Store of this Library, retired since, so its Copies no longer \
-         count. To keep Copies there again, delete the file fridrive-store in it and add \
-         it again, or choose another folder"
+fn retired_place(place: &str, store: StoreId) -> RpcError {
+    invalid(
+        Reason::RetiredStore,
+        format!(
+            "{place} was a Store of this Library, retired since, so its Copies no longer \
+             count. To keep Copies there again, delete the file fridrive-store in it and add \
+             it again, or choose another folder"
+        ),
     )
+    .store(store)
 }
 
-fn already_a_store(place: &str, device: DeviceId) -> String {
-    format!(
-        "{place} is already a Store of this Library, reached by Device {device}; \
-         its Copies count once"
+/// The Store `store` at `place` is another current Device's, `device`.
+fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> RpcError {
+    let error = invalid(
+        Reason::StoreOfAnotherDevice,
+        format!(
+            "{place} is already a Store of this Library, reached by Device {device}; \
+             its Copies count once"
+        ),
     )
+    .device(device);
+    match store {
+        Some(store) => error.store(store),
+        None => error,
+    }
 }
 
 /// How many Files have a Version short of `rule`, and the first
@@ -1920,13 +1994,82 @@ fn own_disk(library: &Library, store: &StoreRecord, vault_disk: Option<&str>) ->
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
-    serde_json::from_value(params).map_err(|e| rpc_error(RpcError::INVALID_PARAMS, e.to_string()))
+    serde_json::from_value(params).map_err(|e| invalid(Reason::BadParams, e.to_string()))
 }
 
 /// A path a client gave, resolved the way watched folders are, so a path
 /// through a symbolic link finds the same Files.
 fn resolved(path: &Path) -> Result<PathBuf, RpcError> {
-    fridrive_protocol::resolve(path).map_err(|why| rpc_error(RpcError::INVALID_PARAMS, why))
+    if !path.is_absolute() {
+        return Err(not_absolute(path));
+    }
+    fridrive_protocol::resolve(path).map_err(|why| invalid(Reason::CannotOpen, why).path(path))
+}
+
+/// The folder a client gave, absolute, resolved and there.
+fn a_folder(folder: &Path) -> Result<PathBuf, RpcError> {
+    if !folder.is_absolute() {
+        return Err(not_absolute(folder));
+    }
+    let resolved = std::fs::canonicalize(folder).map_err(|e| {
+        invalid(
+            Reason::CannotOpen,
+            format!("cannot open {}: {e}", folder.display()),
+        )
+        .path(folder)
+    })?;
+    if !resolved.is_dir() {
+        return Err(invalid(
+            Reason::NotAFolder,
+            format!("{} is not a folder", resolved.display()),
+        )
+        .path(resolved));
+    }
+    Ok(resolved)
+}
+
+fn not_absolute(path: &Path) -> RpcError {
+    invalid(
+        Reason::NotAbsolute,
+        format!("{} is not an absolute path", path.display()),
+    )
+    .path(path)
+}
+
+fn own_storage(folder: &Path, home: &Path) -> RpcError {
+    invalid(
+        Reason::OwnStorage,
+        format!(
+            "{} overlaps FriDrive's own storage {}",
+            folder.display(),
+            home.display()
+        ),
+    )
+    .path(folder)
+}
+
+/// A Store's refusal, as the error a client is given.
+fn store_error(e: fridrive_store::Error) -> RpcError {
+    use fridrive_store::{Error, Unusable};
+    let reason = match &e {
+        Error::SignedOut => {
+            return rpc_error(RpcError::SIGNED_OUT, Reason::SignedOut, e.to_string());
+        }
+        Error::Unusable(Unusable::AnotherStore, _) => Reason::OtherLibraryStore,
+        Error::Unusable(Unusable::NotThere, _) => Reason::StoreNotThere,
+        Error::Unusable(Unusable::TakesNoWrites, _) => Reason::TakesNoWrites,
+        Error::Unusable(Unusable::Full, _) => Reason::StoreFull,
+        Error::Differs(_) | Error::Failed(_) => Reason::StoreUnusable,
+    };
+    invalid(reason, e.to_string())
+}
+
+fn invalid(reason: Reason, message: impl Into<String>) -> RpcError {
+    rpc_error(RpcError::INVALID_PARAMS, reason, message)
+}
+
+fn join_failed(why: String) -> RpcError {
+    rpc_error(RpcError::JOIN_FAILED, Reason::JoinFailed, why)
 }
 
 /// Whether one folder is inside the other, or they are the same.
@@ -1937,6 +2080,7 @@ fn overlap(a: &Path, b: &Path) -> bool {
 fn library_exists() -> RpcError {
     rpc_error(
         RpcError::LIBRARY_EXISTS,
+        Reason::LibraryExists,
         "this Device already has a Library; nothing was changed",
     )
 }
@@ -1944,12 +2088,13 @@ fn library_exists() -> RpcError {
 fn no_library() -> RpcError {
     rpc_error(
         RpcError::NO_LIBRARY,
+        Reason::NoLibrary,
         "there is no Library on this Device yet",
     )
 }
 
 fn internal(why: impl std::fmt::Display) -> RpcError {
-    rpc_error(RpcError::INTERNAL, why.to_string())
+    rpc_error(RpcError::INTERNAL, Reason::Internal, why.to_string())
 }
 
 fn to_value(value: impl serde::Serialize) -> Value {
@@ -2106,7 +2251,11 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             Ok(Line::TooLong) => (
                 Some(Response::err(
                     Value::Null,
-                    rpc_error(RpcError::INVALID_REQUEST, "request is too long"),
+                    rpc_error(
+                        RpcError::INVALID_REQUEST,
+                        Reason::TooLong,
+                        "request is too long",
+                    ),
                 )),
                 true,
             ),
@@ -2137,7 +2286,7 @@ async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
     let mut message: Value = match serde_json::from_slice(line) {
         Ok(message) => message,
         Err(e) => {
-            let error = rpc_error(RpcError::PARSE_ERROR, e.to_string());
+            let error = rpc_error(RpcError::PARSE_ERROR, Reason::NotJson, e.to_string());
             return (Some(Response::err(Value::Null, error)), false);
         }
     };
@@ -2151,7 +2300,11 @@ async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
     let is_v2 = message.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let method = message.get("method").and_then(Value::as_str);
     let (Some(method), true, true) = (method, valid_id, is_v2) else {
-        let error = rpc_error(RpcError::INVALID_REQUEST, "not a JSON-RPC 2.0 request");
+        let error = rpc_error(
+            RpcError::INVALID_REQUEST,
+            Reason::NotJsonRpc,
+            "not a JSON-RPC 2.0 request",
+        );
         return (Some(Response::err(id.unwrap_or(Value::Null), error)), false);
     };
     let subscribes = method == method::SUBSCRIBE;
@@ -2164,6 +2317,7 @@ async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
     (reply, subscribes)
 }
 
-fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
-    RpcError::new(code, message)
+/// Every error the Agent sends names its reason (ADR 0026).
+fn rpc_error(code: i64, reason: Reason, message: impl Into<String>) -> RpcError {
+    RpcError::new(code, message).because(reason)
 }

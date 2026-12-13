@@ -5,7 +5,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileVersions, Health, Next, ProblemKind, RpcError, socket_path,
+    Client, ClientError, FileVersions, Health, Next, ProblemKind, Reason, RpcError, socket_path,
 };
 
 struct RunningAgent {
@@ -291,6 +291,7 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::NOT_FOUND);
+    assert_eq!(e.reason(), Reason::NoSuchVersion);
     assert!(
         e.message.contains("has no Version of") && e.message.contains("from before"),
         "{}",
@@ -310,6 +311,7 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
         panic!("expected a refusal, got {unknown:?}");
     };
     assert_eq!(e.code, RpcError::NOT_FOUND);
+    assert_eq!(e.reason(), Reason::NoSuchFile);
     assert!(e.message.contains("no File at"), "{}", e.message);
 }
 
@@ -336,6 +338,8 @@ async fn restoring_into_a_missing_watched_folder_is_refused_and_trashes_nothing(
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::BUSY);
+    assert_eq!(e.reason(), Reason::WatchedFolderMissing);
+    assert_eq!(e.data.as_ref().unwrap().path, Some(folder.clone()));
     assert!(e.message.contains("is missing"), "{}", e.message);
     assert!(!folder.exists(), "the watched folder was recreated");
     // `status` says it as data: the folder missing, to add again.
@@ -436,6 +440,7 @@ async fn a_folder_on_another_volume_is_missing_until_added_again() {
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::BUSY);
+    assert_eq!(e.reason(), Reason::WatchedFolderMissing);
     std::fs::remove_file(folder.join("a.txt")).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
@@ -486,6 +491,7 @@ async fn a_file_seen_on_another_volume_is_neither_trashed_nor_restored_here() {
         panic!("expected a refusal, got {refused:?}");
     };
     assert_eq!(e.code, RpcError::BUSY);
+    assert_eq!(e.reason(), Reason::DiskMissing);
     assert!(e.message.contains("not connected"), "{}", e.message);
     assert!(!folder.join("a.txt").exists());
 }
