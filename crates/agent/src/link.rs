@@ -122,11 +122,17 @@ use rustls::NamedGroup;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
+use crate::about::{About, Told};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
 const GET_ALPN: &[u8] = b"fridrive/get/1";
+/// Asks an approved Device what it is (`About`); an Agent from before it
+/// refuses the connection, and the Device is shown without.
+const ABOUT_ALPN: &[u8] = b"fridrive/about/1";
+/// How many Devices may ask this one what it is at once.
+const MAX_ABOUTS: usize = 4;
 
 /// Why a connection was closed, as its close code.
 const NOT_POST_QUANTUM: u32 = 1;
@@ -549,8 +555,11 @@ struct Shared {
     joining: Mutex<Option<JoinMark>>,
     /// Told once joining is over, so every other Device is synced with.
     joined: tokio::sync::Notify,
-    /// Woken when `waiting` or `joining` changes (`Links::changes`).
+    /// Woken when `waiting` or `joining` changes, or what a Device told
+    /// (`Links::changes`).
     changed: watch::Sender<()>,
+    /// Asked of this Device by others (`ABOUT_ALPN`).
+    abouts: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Shared {
@@ -574,6 +583,7 @@ impl Default for Shared {
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
             changed: watch::Sender::new(()),
+            abouts: Arc::new(tokio::sync::Semaphore::new(MAX_ABOUTS)),
         }
     }
 }
@@ -805,6 +815,8 @@ pub struct Links {
     shared: Arc<Shared>,
     catalog: Arc<Catalog>,
     addresses: Arc<Addresses>,
+    /// What each other Device told of itself.
+    told: Arc<Told>,
     /// Where `fri status` learns how syncing with each Device goes.
     health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
@@ -829,7 +841,12 @@ impl Links {
         woke: watch::Receiver<()>,
         stop: watch::Receiver<bool>,
     ) -> Result<Links, String> {
-        let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
+        let alpns = vec![
+            JOIN_ALPN.to_vec(),
+            SYNC_ALPN.to_vec(),
+            GET_ALPN.to_vec(),
+            ABOUT_ALPN.to_vec(),
+        ];
         let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
@@ -838,6 +855,7 @@ impl Links {
             shared: shared.clone(),
             catalog: catalog.clone(),
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            told: Arc::new(Told::open(home.join("told.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
             batch_bytes: for_tests("FRIDRIVE_SYNC_BATCH_BYTES")
@@ -1040,8 +1058,9 @@ impl Links {
         self.shared.changed.send_replace(());
     }
 
-    /// Wakes after a Device starts or stops asking to join, or joining
-    /// through another ends (`joining`), coalesced.
+    /// Wakes after a Device starts or stops asking to join, joining
+    /// through another ends (`joining`), or a Device told something new of
+    /// itself (`told`), coalesced.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.shared.changed.subscribe()
     }
@@ -1194,6 +1213,9 @@ impl Links {
                 }
                 self.health.synced(device, true);
                 self.went_through(device, level.clone());
+                if self.told.to_ask(device) {
+                    tokio::spawn(self.clone().ask_about(device));
+                }
             }
             Ok(None) => {}
             // A Device never heard from, such as one that just joined, or
@@ -1205,6 +1227,53 @@ impl Links {
             Err(_) => {}
         }
         synced.map(|_| ())
+    }
+
+    /// What `device` told of itself, now or at an earlier run.
+    pub fn told(&self, device: DeviceId) -> Option<About> {
+        self.told.of(device)
+    }
+
+    /// Asks `device` what it is, and keeps what it says. One that gives no
+    /// answer is asked again an hour later (`Told::to_ask`), or at the
+    /// next sync if it was only too busy.
+    async fn ask_about(self, device: DeviceId) {
+        let asked = async {
+            let to = self.addresses.of(device).map_err(|e| (e, false))?;
+            let conn = (connect(&self.endpoint, to, ABOUT_ALPN).await).map_err(|e| (e, false))?;
+            let told = async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+                write_paced(&mut send, &[0]).await?;
+                send.finish().map_err(|e| e.to_string())?;
+                let bytes = read_blob(&mut recv, 4096).await?;
+                serde_json::from_slice::<About>(&bytes).map_err(|e| e.to_string())
+            }
+            .await;
+            let busy = matches!(conn.close_reason(),
+                Some(ConnectionError::ApplicationClosed(close))
+                    if close.error_code == TOO_MANY_REQUESTS.into());
+            conn.close(0u32.into(), b"done");
+            told.map_err(|e| (e, busy))
+        }
+        .await;
+        let about = match asked {
+            Ok(about) => about,
+            Err((_, true)) => return self.told.ask_soon(device),
+            // As from an Agent before `About`, which refuses the Link.
+            Err((e, false)) => {
+                eprintln!("fridrive-agent: Device {device} did not say what it is: {e}");
+                return;
+            }
+        };
+        // Only removed Devices are forgotten: one approved meanwhile is
+        // never dropped for not being read yet.
+        let Ok(removed) = self.catalog.read(Removed) else {
+            return;
+        };
+        if self.told.learn(device, about, &removed) {
+            // For the events, which tell the Device as `devices` lists it.
+            self.shared.changed.send_replace(());
+        }
     }
 
     /// One round of `sync`: how many changes were new here, whether either
@@ -1658,6 +1727,13 @@ impl Serving {
                             Ok(())
                         }
                     },
+                    ABOUT_ALPN => match serving.shared.abouts.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.about(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
+                        }
+                    },
                     GET_ALPN => match serving.shared.downloads.clone().try_acquire_owned() {
                         Ok(_serving_one) => serving.get(&conn).await,
                         Err(_) => {
@@ -1905,6 +1981,7 @@ impl Serving {
         let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
         if let Some(old) = replaces.filter(|old| !removed.contains(old)) {
             facts.extend(crate::library::removal(&self.catalog, old)?);
+            facts.extend(crate::library::name_carried(&self.catalog, old, device)?);
         }
         self.catalog
             .record(Origin::User, facts)
@@ -1986,8 +2063,26 @@ impl Serving {
         // round in which neither end sent a change the other lacked.
         if !moved {
             self.links.health.synced(device, false);
+            // Asked from this side too, as the other may be reached only
+            // when it calls.
+            if self.links.told.to_ask(device) {
+                tokio::spawn(self.links.clone().ask_about(device));
+            }
         }
         // Until the asker has read the answer and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+        Ok(())
+    }
+
+    /// Tells an approved Device what this one is.
+    async fn about(&self, conn: &Connection) -> Result<(), String> {
+        if !self.approved(conn)? {
+            return Ok(());
+        }
+        let (mut send, _recv) = accept(conn).await?;
+        let about = serde_json::to_vec(&About::here()).expect("serialises");
+        write_blob(&mut send, &about).await?;
+        send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())
     }

@@ -48,7 +48,12 @@ commands:
   refuse <device>
                  turn away the Device asking to join, named by its key or
                  the start of it, as `fri status` lists it
-  devices        list the Devices in the Library
+  devices        list the Devices in the Library: each one's name, key,
+                 platform, Stores and how syncing with it goes
+  devices rename <device> <name>
+                 give a Device, named by its key or the start of it, a new
+                 name, shown on every Device; until then it goes by its
+                 host name
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
                  the Library for good, as when it was lost or its key was
@@ -169,6 +174,9 @@ fn main() {
         Some("devices") if args.len() == 1 => runtime.block_on(devices()),
         Some("devices") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_device(&args[2]))
+        }
+        Some("devices") if args.len() >= 4 && args[1] == "rename" => {
+            runtime.block_on(rename_device(&args[2], &args[3..].join(" ")))
         }
         Some("recover") if args.len() >= 2 => {
             // Folders on disks, then --proton with at most one folder.
@@ -582,11 +590,62 @@ async fn refuse(device: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn devices() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    for entry in agent.devices().await?.devices {
-        let this = if entry.this { " (this Device)" } else { "" };
-        println!("{}{this}", entry.device);
-    }
+    print!("{}", render_devices(&agent.devices().await?.devices));
     Ok(())
+}
+
+async fn rename_device(device: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let renamed = agent.rename_device(device, name).await?;
+    println!(
+        "Device {} is named {} from now on, on every Device as they sync. Devices \
+         running a FriDrive from before names hold back this Device's changes from \
+         now on, until they are updated.",
+        short(&renamed.device),
+        renamed.name.as_deref().unwrap_or(name)
+    );
+    Ok(())
+}
+
+/// Each Device, as `fri devices` lists it.
+fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
+    let mut out = String::new();
+    for d in devices {
+        let platform = d.platform.as_deref().map(|p| match p {
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        });
+        let name = (d.name.clone())
+            .unwrap_or_else(|| format!("{} {}", platform.unwrap_or("Device"), short(&d.device)));
+        let this = if d.this { " (this Device)" } else { "" };
+        out.push_str(&format!("{name}{this}\n  key:    {}\n", d.device));
+        if let Some(platform) = platform {
+            out.push_str(&format!("  runs:   {platform}\n"));
+        }
+        out.push_str(&format!("  Stores: {}\n", d.stores.len()));
+        if let Some(sync) = &d.sync {
+            out.push_str(&format!("  sync:   {}", synced(sync)));
+            out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
+            out.push('\n');
+        }
+        if let Some(ms) = d.last_heard_ms {
+            out.push_str(&format!("  heard:  last heard of {}\n", shown_time(ms)));
+        }
+    }
+    out
+}
+
+/// How syncing with another Device goes, as `fri status` and `fri devices`
+/// say it.
+fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
+    match sync.last_sync_ms {
+        _ if sync.catching_up => "catching up with it; until then what this shows \
+                                  may be out of date, such as a Device removed since"
+            .into(),
+        Some(ms) => format!("last synced {}", shown_time(ms)),
+        None => "not synced yet".into(),
+    }
 }
 
 async fn remove_device(device: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -862,7 +921,9 @@ fn render_takeover(t: &fridrive_protocol::Takeover) -> String {
         out.push_str(&format!(
             "  The Rule still counts the Copies in the Vaults of Device {}, which may be \
              gone, so Files may have fewer Copies than shown.\n",
-            t.devices.join(", ")
+            (t.devices.iter().map(|d| short(d)))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     out.push_str(&format!(
@@ -1408,13 +1469,7 @@ fn render(status: &Status) -> String {
     };
     let mut out = format!("Devices:  {}\n", status.devices);
     for sync in &status.syncs {
-        let synced = match sync.last_sync_ms {
-            _ if sync.catching_up => "catching up with it; until then what this shows \
-                                      may be out of date, such as a Device removed since"
-                .into(),
-            Some(ms) => format!("last synced {}", shown_time(ms)),
-            None => "not synced yet".into(),
-        };
+        let synced = synced(sync);
         out.push_str(&format!("  Device {}: {synced}", short(&sync.device)));
         out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
         out.push('\n');

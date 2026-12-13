@@ -206,8 +206,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     assert_eq!(rpc_code(refused), RpcError::INTERNAL);
     assert_eq!(rule(&b).await, Some(3));
 
-    // It joins again, approved on A, which removes its old key.
+    // It joins again, approved on A, which removes its old key. The name
+    // the person gave the old key goes to the new one.
     let mut a_client = a.client().await;
+    a_client
+        .rename_device(&old_b, "Desk computer")
+        .await
+        .unwrap();
     let ticket = a_client.invite().await.unwrap().ticket;
     let asked = b_client.join(&ticket).await.unwrap();
     assert_eq!(asked.replaces.as_deref(), Some(old_b.as_str()));
@@ -253,7 +258,13 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .into_iter()
         .map(|d| d.device)
         .collect();
-    assert_eq!(listed, [device_of(&a_home), new_b]);
+    assert_eq!(listed, [device_of(&a_home), new_b.clone()]);
+    let listed = a_client.devices().await.unwrap().devices;
+    let b_entry = listed.iter().find(|d| d.device == new_b).unwrap();
+    assert_eq!(
+        (b_entry.name.as_deref(), b_entry.name_given),
+        (Some("Desk computer"), true)
+    );
     // The old Catalog and keys are kept, never deleted.
     let replaced: Vec<PathBuf> = std::fs::read_dir(b_home.join("replaced"))
         .unwrap()
@@ -417,6 +428,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
 
     let agent = start(&home).await;
     let mut client = agent.client().await;
+    // Named before the newer Rule, so the Store's Catalog Copy holds it.
+    client.rename_device(&old, "Desk computer").await.unwrap();
     client
         .set_rule(Rule {
             min_copies: 3,
@@ -462,6 +475,11 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].this);
     assert_ne!(listed[0].device, old);
+    // The new key takes the name the old one was given.
+    assert_eq!(
+        (listed[0].name.as_deref(), listed[0].name_given),
+        (Some("Desk computer"), true)
+    );
     assert!(home.join("replaced").read_dir().unwrap().next().is_some());
 }
 

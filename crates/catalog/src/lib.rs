@@ -289,6 +289,14 @@ pub enum Fact {
     /// error. Other Devices take in a removal on its signer's word alone,
     /// as any approved Device may remove any other.
     DeviceRemoved { device: DeviceId },
+    /// The person named `device` so. Any Device may name any Device not
+    /// removed, itself included, and one not approved here yet; of two
+    /// names, the newer by clock is kept. A name `device_name` refuses is
+    /// an error. Recorded only when the person names a Device, never on
+    /// its own: a kind of op of its own, so a FriDrive from before it
+    /// holds it back as unreadable, with every later change of the Device
+    /// that recorded it.
+    DeviceNamed { device: DeviceId, name: String },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
     /// path again changes nothing; the same `file` at a different path, or a
@@ -544,6 +552,100 @@ impl sealed::Run for Devices {
             .query_map([], |r| r.get(0).map(DeviceId))?
             .collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// Every Device in the Library, as `Devices` lists them, with the name
+/// the person gave it (`Fact::DeviceNamed`), if any.
+pub struct DeviceDetails;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceDetail {
+    pub device: DeviceId,
+    pub name: Option<String>,
+}
+
+impl Query for DeviceDetails {}
+
+impl sealed::Run for DeviceDetails {
+    type Output = Vec<DeviceDetail>;
+    fn run(&self, db: &Connection) -> Result<Vec<DeviceDetail>> {
+        let mut stmt = db.prepare(
+            "SELECT devices.id, named.name
+             FROM devices LEFT JOIN named ON named.device = devices.id
+             WHERE devices.id NOT IN (SELECT device FROM removed)
+             ORDER BY devices.rowid",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(DeviceDetail {
+                    device: DeviceId(r.get(0)?),
+                    name: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The name the person gave a Device (`Fact::DeviceNamed`), if any, removed
+/// or not.
+pub struct DeviceName(pub DeviceId);
+
+impl Query for DeviceName {}
+
+impl sealed::Run for DeviceName {
+    type Output = Option<String>;
+    fn run(&self, db: &Connection) -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT name FROM named WHERE device = ?1",
+                [self.0.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+}
+
+/// The most characters a Device's name has (`Fact::DeviceNamed`).
+pub const DEVICE_NAME_MAX: usize = 64;
+
+/// Refuses a name a Device cannot have, saying why: empty, with spaces
+/// around it, longer than `DEVICE_NAME_MAX` characters, or holding a
+/// control character such as a line break, or an invisible one that
+/// changes how the text around it shows, such as a zero-width space or a
+/// right-to-left override, so no name can pass for another.
+pub fn device_name(name: &str) -> std::result::Result<(), String> {
+    if name.trim().is_empty() {
+        Err("a Device's name cannot be empty".into())
+    } else if name.trim() != name {
+        Err("a Device's name cannot start or end with spaces".into())
+    } else if name.chars().count() > DEVICE_NAME_MAX {
+        Err(format!(
+            "a Device's name has at most {DEVICE_NAME_MAX} characters"
+        ))
+    } else if name.chars().any(char::is_control) {
+        Err("a Device's name cannot hold a line break or other control character".into())
+    } else if name.chars().any(invisible) {
+        Err("a Device's name cannot hold an invisible character".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `c` is an invisible formatting character that can reorder or
+/// hide the text around it: the direction embeddings, overrides and
+/// isolates, the zero-width space, word joiner and other invisible
+/// operators, the byte-order mark, the soft hyphen and interlinear
+/// annotations. Allowed, as real names need them: the zero-width joiner
+/// and non-joiner (emoji sequences such as "👩‍💻", Persian, Indic
+/// conjuncts), the direction marks (a Hebrew or Arabic name beside
+/// digits), and tag characters (subdivision flags such as Scotland's),
+/// which show nothing apart from such a flag.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}')
 }
 
 /// When this Catalog last heard of each Device in the Library, by any path:
@@ -1590,6 +1692,12 @@ impl Catalog {
              CREATE TABLE IF NOT EXISTS library (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id BLOB NOT NULL
+             );
+             -- The name the person gave a Device (`DeviceNamed`),
+             -- approved or not.
+             CREATE TABLE IF NOT EXISTS named (
+                 device BLOB PRIMARY KEY,
+                 name TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS removed (
                  device BLOB PRIMARY KEY,

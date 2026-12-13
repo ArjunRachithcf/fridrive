@@ -22,9 +22,11 @@ use crate::standing::{self, Standing};
 use crate::{DeviceId, Result};
 
 /// The tables ops change. Every write to them goes through `apply` with an
-/// op `during`, or the rewind log no longer reverses them.
-pub(crate) const TABLES: [&str; 10] = [
-    "devices", "removed", "files", "versions", "trash", "stores", "rule", "copies", "asked", "jobs",
+/// op `during`, or the rewind log no longer reverses them. A table comes
+/// after those it refers to: `replay` empties them in reverse.
+pub(crate) const TABLES: [&str; 11] = [
+    "devices", "named", "removed", "files", "versions", "trash", "stores", "rule", "copies",
+    "asked", "jobs",
 ];
 
 pub(crate) const SCHEMA: &str = "
@@ -220,10 +222,8 @@ fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
 /// `me`, and the rewind log with them.
 pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     during(db, None)?;
-    for table in [
-        "jobs", "asked", "copies", "trash", "versions", "files", "stores", "rule", "removed",
-        "devices", "rewind",
-    ] {
+    // Every table ops change, those referring to others first.
+    for table in TABLES.iter().rev().chain(&["rewind"]) {
         // In parts: SQLite keeps every row a statement changes in memory
         // until it ends (`temp_store`).
         let delete =

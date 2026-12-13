@@ -23,13 +23,16 @@ use std::time::Duration;
 
 use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores};
 use fridrive_protocol::{
-    Alert, AlertKind, Event, JoinAsking, JoinOut, Notification, Pushed, StoreStatus, SyncStatus,
+    Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, Notification, Pushed, StoreStatus,
+    SyncStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
-use crate::{Agent, current_stores, disk, joins_asked, now_ms, own_disk, syncs, unmeetable};
+use crate::{
+    Agent, current_stores, device_entries, disk, joins_asked, now_ms, own_disk, syncs, unmeetable,
+};
 
 /// How many events wait for the slowest client; one further behind is
 /// sent `Event::Missed` and reads the state again.
@@ -51,6 +54,8 @@ struct Told {
     alerts: BTreeMap<String, Alert>,
     stores: BTreeMap<String, StoreStatus>,
     syncs: BTreeMap<String, SyncStatus>,
+    /// The Devices of the Library, by their keys, as `devices` lists them.
+    devices: BTreeMap<String, DeviceEntry>,
     questions: u64,
     /// The Devices asking to join, by their keys.
     asking: BTreeMap<String, JoinAsking>,
@@ -181,6 +186,7 @@ struct Now {
     alerts: Vec<Alert>,
     stores: Vec<StoreStatus>,
     syncs: Vec<SyncStatus>,
+    devices: Vec<DeviceEntry>,
     questions: u64,
     asking: BTreeMap<String, JoinAsking>,
 }
@@ -222,6 +228,7 @@ fn look(
         alerts,
         stores: agent.store_statuses(library, stores, &jobs, now_ms, own_disk)?,
         syncs: syncs(library, devices),
+        devices: device_entries(library)?,
         questions,
         asking,
     })
@@ -283,6 +290,21 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
             send(Event::SyncChanged { sync: sync.clone() });
         }
     }
+    let devices: BTreeMap<_, _> = (now.devices.into_iter())
+        .map(|d| (d.device.clone(), d))
+        .collect();
+    for (key, device) in &devices {
+        if told.devices.get(key) != Some(device) {
+            send(Event::DeviceChanged {
+                device: device.clone(),
+            });
+        }
+    }
+    for key in told.devices.keys().filter(|k| !devices.contains_key(*k)) {
+        send(Event::DeviceGone {
+            device: key.clone(),
+        });
+    }
     if now.questions != told.questions {
         send(Event::ReviewChanged {
             questions: now.questions,
@@ -303,6 +325,7 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
     told.alerts = alerts;
     told.stores = stores;
     told.syncs = syncs;
+    told.devices = devices;
     told.questions = now.questions;
     told.asking = now.asking;
 }

@@ -47,6 +47,14 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 return Err(Error(format!("Device {device} was removed already")));
             }
         }
+        Fact::DeviceNamed { device, name } => {
+            crate::device_name(name).map_err(Error)?;
+            if exists(db, "SELECT 1 FROM removed WHERE device = ?1", &device.0)? {
+                return Err(Error(format!(
+                    "Device {device} was removed from the Library"
+                )));
+            }
+        }
         Fact::FileMoved { file, .. } | Fact::FileTrashed { file } | Fact::FilePutBack { file } => {
             known(db, *file)?
         }
@@ -403,6 +411,12 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         Fact::DeviceRemoved { device } => db.execute(
             "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
             params![device.0.as_slice(), at],
+        )?,
+        Fact::DeviceNamed { device, name } => db.execute(
+            "INSERT INTO named (device, name) VALUES (?1, ?2)
+             ON CONFLICT (device) DO UPDATE SET name = excluded.name
+             WHERE name != excluded.name",
+            params![device.0.as_slice(), name],
         )?,
         Fact::FileAdded { file, path } => {
             let path = bytes(path);

@@ -229,6 +229,98 @@ async fn a_device_joins_only_once_approved_with_its_code() {
     .await;
 }
 
+/// `devices` lists each Device with its name, platform, Stores and sync,
+/// named after its host name until renamed, on any Device, by whole key
+/// (ADR 0026).
+#[tokio::test]
+async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_device() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let b_id = a_client.approve(&code, None).await.unwrap().device;
+    let mut a_events = a.client().await;
+    a_events.subscribe().await.unwrap();
+    b_client.join_finish().await.unwrap();
+
+    // B tells A what it is, over the Link, and A pushes it as soon as it
+    // hears; its Vault reaches A too.
+    let told = |e: &Event| matches!(e, Event::DeviceChanged { device } if device.device == b_id && device.platform.is_some());
+    while !told(&next(&mut a_events).await) {}
+    wait_until("A holds B's Vault", async || {
+        let devices = a_client.devices().await.unwrap().devices;
+        devices.len() == 2 && devices[1].stores.len() == 1
+    })
+    .await;
+    let status = a_client.status().await.unwrap();
+    let [here, there] = <[_; 2]>::try_from(a_client.devices().await.unwrap().devices).unwrap();
+    assert!(here.this && !there.this);
+    assert_eq!(there.device, b_id);
+    // Both run on this machine, so both go by its host name, which no
+    // one gave them.
+    assert_eq!(here.name, there.name);
+    for device in [&here, &there] {
+        assert_eq!(device.platform.as_deref(), Some(std::env::consts::OS));
+        assert!(!device.name_given);
+    }
+    // Each lists the Stores it reaches, by the ids `status` gives them.
+    let vault_of = |device: &str| {
+        (status.stores.iter())
+            .find(|s| s.device.as_deref() == (device == b_id).then_some(device))
+            .map(|s| s.id.clone())
+            .unwrap()
+    };
+    assert_eq!(here.stores, vec![vault_of(&here.device)]);
+    assert_eq!(there.stores, vec![vault_of(&b_id)]);
+    // The Device asked has no sync of its own; the other has `syncs`'.
+    assert_eq!((here.sync.as_ref(), here.last_heard_ms), (None, None));
+    let sync = there.sync.as_ref().unwrap();
+    assert_eq!(sync.device, b_id);
+    assert!(there.last_heard_ms.is_some());
+
+    // A renames B by its whole key; spaces around the name are dropped.
+    let mut b_events = b.client().await;
+    b_events.subscribe().await.unwrap();
+    let renamed = a_client
+        .rename_device(&b_id, "  Desk computer ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.device, b_id);
+    assert_eq!(renamed.name.as_deref(), Some("Desk computer"));
+    wait_until("B holds its new name", async || {
+        let devices = b_client.devices().await.unwrap().devices;
+        let b = devices.iter().find(|d| d.this).unwrap();
+        b.name.as_deref() == Some("Desk computer") && b.name_given
+    })
+    .await;
+    // And B pushes it to its clients.
+    let renamed = |e: &Event| matches!(e, Event::DeviceChanged { device } if device.this && device.name.as_deref() == Some("Desk computer"));
+    while !renamed(&next(&mut b_events).await) {}
+
+    // A name it cannot have, or a Device not in the Library, is refused.
+    let err = rpc_error(a_client.rename_device(&b_id, " ").await.unwrap_err());
+    assert_eq!(err.code, RpcError::INVALID_PARAMS);
+    assert_eq!(err.reason(), Reason::BadName);
+    let err = rpc_error(
+        a_client
+            .rename_device(&"0".repeat(64), "Spare")
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, RpcError::NOT_FOUND);
+    assert_eq!(err.reason(), Reason::NoSuchDevice);
+
+    // A removing B is pushed to A's clients as B gone.
+    a_client.remove_device(&b_id).await.unwrap();
+    let gone = |e: &Event| matches!(e, Event::DeviceGone { device } if *device == b_id);
+    while !gone(&next(&mut a_events).await) {}
+    let devices = a_client.devices().await.unwrap().devices;
+    assert!(devices.iter().all(|d| d.device != b_id), "{devices:?}");
+}
+
 /// A client that subscribes while a Device already asks to join finds it
 /// in `status`, and hears it end once approved (ADR 0026).
 #[tokio::test]
@@ -430,8 +522,10 @@ async fn a_device_not_approved_can_neither_sync_nor_download() {
     let stranger = endpoint(post_quantum(), Vec::new()).await;
     let answer = send(&stranger, to.clone(), b"fridrive/sync/1", b"anything").await;
     assert_eq!(answer, Err(2), "refused as not approved");
-    // Nor can it download anything.
-    let answer = send(&stranger, to, b"fridrive/get/1", &[0; 32]).await;
+    // Nor can it download anything, nor learn what this Device is.
+    let answer = send(&stranger, to.clone(), b"fridrive/get/1", &[0; 32]).await;
+    assert_eq!(answer, Err(2), "refused as not approved");
+    let answer = send(&stranger, to, b"fridrive/about/1", &[0]).await;
     assert_eq!(answer, Err(2), "refused as not approved");
     assert_eq!(client.status().await.unwrap(), before);
 }
@@ -986,6 +1080,9 @@ async fn a_device_whose_approval_was_never_recorded_can_join_again() {
     // which it never knew, so no approval of it arriving later lets it in.
     let (_b, replaced) = join_again(&mut a_client, None, b_home.path(), &old).await;
     assert_eq!(replaced, Some(old));
+    // The old Device had no name given, so the new one is given none.
+    let devices = a_client.devices().await.unwrap().devices;
+    assert!(devices.iter().all(|d| !d.name_given), "{devices:?}");
 }
 
 #[tokio::test]

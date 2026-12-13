@@ -17,6 +17,8 @@
 //!                           `takeover`)
 //! <home>/folders.sqlite     the watched folders (see `folders`)
 //! <home>/addresses.json     where other Devices were last heard (see `link`)
+//! <home>/told.json          the host name and platform each other Device
+//!                           told this one (see `about`)
 //! <home>/port               the ports this Device listened on last, IPv4
 //!                           then IPv6 (see `link`)
 //! <home>/joining            present while a Device that joined takes the
@@ -43,8 +45,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Devices, Fact, LibraryId, OpBatch, Origin, Placements,
-    Reason, Removed, Stopped, StoreId, StoreKind, Stores,
+    Catalog, Db, DeviceId, DeviceKey, DeviceName, Devices, Fact, LibraryId, OpBatch, Origin,
+    Placements, Reason, Removed, Stopped, StoreId, StoreKind, Stores,
 };
 use fridrive_store::catalog_copies;
 use tokio::sync::watch;
@@ -483,7 +485,8 @@ impl Library {
                     notes.left_out = left_out;
                     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
                     if let Some(old) = replaces.filter(|old| current.contains(old)) {
-                        let facts = removal(&catalog, old)?;
+                        let mut facts = removal(&catalog, old)?;
+                        facts.extend(name_carried(&catalog, old, this)?);
                         (catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
                     }
                     if !waiting.is_empty() {
@@ -738,6 +741,25 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// is replaced by can show it.
 pub(crate) fn replacement(library: LibraryId, new: DeviceId) -> Vec<u8> {
     [b"fridrive replace".as_slice(), &library.0, &new.0].concat()
+}
+
+/// The name the person gave `old`, given to `new`, which takes its place,
+/// unless `new` has one already. Nothing when `old` had none, so no op a
+/// FriDrive from before names holds back is written unasked; nor when its
+/// name is one this FriDrive would refuse, as merged from another Device,
+/// so the removal it goes with is never refused for it.
+pub(crate) fn name_carried(
+    catalog: &Catalog,
+    old: DeviceId,
+    new: DeviceId,
+) -> Result<Option<Fact>, String> {
+    let name_of = |d| catalog.read(DeviceName(d)).map_err(|e| e.to_string());
+    Ok(match (name_of(old)?, name_of(new)?) {
+        (Some(name), None) if fridrive_catalog::device_name(&name).is_ok() => {
+            Some(Fact::DeviceNamed { device: new, name })
+        }
+        _ => None,
+    })
 }
 
 /// The Facts that remove `device` from the Library: its removal, and the
@@ -1057,7 +1079,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
         })
         .collect();
     let devices = (unconfirmed(catalog, pending)?.into_iter())
-        .map(|device| device.to_string()[..8].to_owned())
+        .map(|device| device.to_string())
         .collect();
     Ok(Takeover {
         code: pending.shown(),
@@ -1255,5 +1277,46 @@ pub mod phrase_check {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name merged from another Device that this FriDrive would refuse,
+    /// as one from a newer FriDrive allowing longer names, is not carried:
+    /// carrying it would refuse the removal it goes with.
+    #[tokio::test]
+    async fn a_name_this_fridrive_would_refuse_is_not_carried() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("library.sqlite");
+        let catalog = open_catalog(path.clone(), LibraryId([3; 16]), &[1; 32]).unwrap();
+        let (this, old, new) = (
+            DeviceKey::from_bytes(&[1; 32]).device(),
+            DeviceId([2; 32]),
+            DeviceId([4; 32]),
+        );
+        let approved = [this, old, new].map(|device| Fact::DeviceApproved { device });
+        (catalog.record(Origin::User, approved.to_vec()).await).unwrap();
+        let good = Fact::DeviceNamed {
+            device: old,
+            name: "Desk computer".into(),
+        };
+        catalog.record(Origin::User, vec![good]).await.unwrap();
+        assert!(name_carried(&catalog, old, new).unwrap().is_some());
+
+        // As merged: `apply` takes any name.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE named SET name = ?2 WHERE device = ?1",
+            rusqlite::params![old.0.as_slice(), "n".repeat(200)],
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(name_carried(&catalog, old, new).unwrap(), None);
+        let mut facts = removal(&catalog, old).unwrap();
+        facts.extend(name_carried(&catalog, old, new).unwrap());
+        catalog.record(Origin::User, facts).await.unwrap();
     }
 }

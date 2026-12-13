@@ -3,9 +3,9 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    Event, Failing, FailingKind, FileList, FileVersions, JoinAsking, JoinState, LeftOutKind, Next,
-    ProblemKind, Reason, Recovered, Restore, Restored, RpcError, ShortFile, Status, StopKind,
-    VersionsOf,
+    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, JoinAsking, JoinState,
+    LeftOutKind, Next, ProblemKind, Reason, Recovered, Restore, Restored, RpcError, ShortFile,
+    Status, StopKind, VersionsOf,
 };
 use serde_json::json;
 
@@ -229,4 +229,21 @@ fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
     }))
     .unwrap();
     assert!(status.joins_out.is_empty());
+}
+
+#[test]
+fn devices_from_an_agent_before_names_read_with_none_and_details_are_left_out_when_empty() {
+    let key = "ab".repeat(32);
+    let older: DeviceList =
+        serde_json::from_value(json!({"devices": [{"device": key, "this": true}]})).unwrap();
+    let device = &older.devices[0];
+    assert_eq!((&device.name, &device.platform), (&None, &None));
+    assert!(device.stores.is_empty() && device.sync.is_none() && device.last_heard_ms.is_none());
+    assert!(!device.name_given);
+    assert_eq!((older.events_seq, older.events_run.as_str()), (0, ""));
+    // Sent back, the empty details are left out.
+    assert_eq!(
+        serde_json::to_value(&older.devices[0]).unwrap(),
+        json!({"device": key, "this": true})
+    );
 }

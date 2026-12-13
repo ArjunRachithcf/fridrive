@@ -13,17 +13,18 @@ use fridrive_protocol::{
     Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions,
     GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join, JoinAsking,
     JoinCode, Line, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem, ProblemKind,
-    ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, Response,
-    Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
-    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line,
-    socket_path,
+    ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore,
+    RenameDevice, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
+    SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
+    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
+    home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod about;
 mod backoff;
 mod catalog_copies;
 mod disk;
@@ -48,9 +49,9 @@ mod wake;
 
 use folders::{Folders, Pick, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, JobProgress, Jobs,
-    Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements, RetiredStores, ReviewQueue,
-    StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
+    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
+    JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
+    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -143,6 +144,7 @@ impl Agent {
             method::RECOVER => self.recover(params, op).await,
             method::DEVICES => self.devices().await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
+            method::RENAME_DEVICE => self.rename_device(params).await,
             method::REMOVE_STORE => self.remove_store(params).await,
             method::REVIEW => self.review().await,
             method::ANSWER => self.answer(params).await,
@@ -1565,51 +1567,27 @@ impl Agent {
     async fn devices(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let devices = library.catalog.read(Devices).map_err(internal)?;
         Ok(to_value(DeviceList {
-            devices: (devices.into_iter())
-                .map(|device| DeviceEntry {
-                    device: device.to_string(),
-                    this: device == library.device,
-                })
-                .collect(),
+            devices: device_entries(library).map_err(internal)?,
+            // Taken with the Library held, as `status` takes it.
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
         }))
     }
 
-    /// Removes the Device whose key starts with the digits given.
+    /// Removes the Device named by its key or the start of it.
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveDevice { device } = parse(params)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let start = device.trim().to_lowercase();
-        let devices = library.catalog.read(Devices).map_err(internal)?;
-        let matching: Vec<_> = (devices.into_iter())
-            .filter(|d| !start.is_empty() && d.to_string().starts_with(&start))
-            .collect();
-        let removed = match matching[..] {
-            [] => {
-                return Err(rpc_error(
-                    RpcError::NOT_FOUND,
-                    Reason::NoSuchDevice,
-                    format!("no Device in the Library starts with {device:?}"),
-                ));
-            }
-            [one] if one == library.device => {
-                return Err(invalid(
-                    Reason::RemovesItself,
-                    "this is the Device asked; remove it from another Device",
-                )
-                .device(one));
-            }
-            [one] => one,
-            _ => {
-                return Err(invalid(
-                    Reason::Ambiguous,
-                    format!("more than one Device starts with {device:?}; give more of its key"),
-                )
-                .candidates(matching.iter().map(DeviceId::to_string).collect()));
-            }
-        };
+        let removed = named_device(library, &device)?;
+        if removed == library.device {
+            return Err(invalid(
+                Reason::RemovesItself,
+                "this is the Device asked; remove it from another Device",
+            )
+            .device(removed));
+        }
         let facts = library::removal(&library.catalog, removed).map_err(internal)?;
         library
             .catalog
@@ -1619,6 +1597,25 @@ impl Agent {
         Ok(to_value(DeviceRemoved {
             device: removed.to_string(),
         }))
+    }
+
+    /// Names the Device named by its key or the start of it anew.
+    async fn rename_device(&self, params: Value) -> Result<Value, RpcError> {
+        let RenameDevice { device, name } = parse(params)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let device = named_device(library, &device)?;
+        let name = name.trim().to_owned();
+        if let Err(why) = fridrive_catalog::device_name(&name) {
+            return Err(invalid(Reason::BadName, why));
+        }
+        let fact = Fact::DeviceNamed { device, name };
+        (library.catalog.record(Origin::User, vec![fact]).await).map_err(internal)?;
+        let entry = (device_entries(library).map_err(internal)?.into_iter())
+            .find(|e| e.device == device.to_string())
+            // Removed meanwhile by a sync: as if it was never there.
+            .ok_or_else(|| no_such_device(&device.to_string()))?;
+        Ok(to_value(entry))
     }
 
     /// Retires the Store named as `status` shows it, or by the start of
@@ -2218,6 +2215,73 @@ fn joins_asked(library: &Library) -> Result<Vec<JoinAsking>, fridrive_catalog::E
                 .collect(),
             asked_ms: a.asked_ms,
             until_ms: a.until_ms,
+        })
+        .collect())
+}
+
+/// The Device of the Library named by its whole key, or the start of it,
+/// as a person types it; a whole key never fits more than one.
+fn named_device(library: &Library, given: &str) -> Result<DeviceId, RpcError> {
+    let start = given.trim().to_lowercase();
+    let devices = library.catalog.read(Devices).map_err(internal)?;
+    let matching: Vec<_> = (devices.into_iter())
+        .filter(|d| !start.is_empty() && d.to_string().starts_with(&start))
+        .collect();
+    match matching[..] {
+        [] => Err(no_such_device(given)),
+        [one] => Ok(one),
+        _ => Err(invalid(
+            Reason::Ambiguous,
+            format!("more than one Device starts with {given:?}; give more of its key"),
+        )
+        .candidates(matching.iter().map(DeviceId::to_string).collect())),
+    }
+}
+
+fn no_such_device(given: &str) -> RpcError {
+    rpc_error(
+        RpcError::NOT_FOUND,
+        Reason::NoSuchDevice,
+        format!("no Device in the Library is or starts with {given:?}"),
+    )
+}
+
+/// Every Device of the Library, as `devices` lists them.
+pub(crate) fn device_entries(
+    library: &Library,
+) -> Result<Vec<DeviceEntry>, fridrive_catalog::Error> {
+    let details = library.catalog.read(DeviceDetails)?;
+    let stores = library.catalog.read(Stores)?;
+    let heard = library.catalog.read(LastHeard)?;
+    let mut syncs = syncs(library, details.iter().map(|d| d.device).collect());
+    Ok((details.into_iter())
+        .map(|d| {
+            let this = d.device == library.device;
+            let mut reached: Vec<&StoreRecord> = (stores.iter())
+                .filter(|s| s.kind.device() == d.device)
+                .collect();
+            // Its Vault first; the rest in the order they were added.
+            reached.sort_by_key(|s| !matches!(s.kind, StoreKind::Vault { .. }));
+            let device = d.device.to_string();
+            // What it told of itself, over a Link or, for this one, here.
+            let about = match this {
+                true => Some(about::About::here()),
+                false => library.links.told(d.device),
+            };
+            let about = about.unwrap_or_default();
+            // A name merged from another Device is shown only if this one
+            // would have taken it.
+            let given = (d.name).filter(|n| fridrive_catalog::device_name(n).is_ok());
+            DeviceEntry {
+                this,
+                name_given: given.is_some(),
+                name: given.or(about.host),
+                platform: about.platform,
+                last_heard_ms: (!this).then(|| heard.get(&d.device).copied()).flatten(),
+                stores: reached.iter().map(|s| s.store.to_string()).collect(),
+                sync: (syncs.iter().position(|s| s.device == device)).map(|i| syncs.remove(i)),
+                device,
+            }
         })
         .collect())
 }
