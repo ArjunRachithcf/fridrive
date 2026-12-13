@@ -1814,7 +1814,18 @@ impl Source {
 
         let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
         let chosen = match &pick {
-            Pick::At(at_ms) => versions.iter().rev().find(|v| v.recorded_ms <= *at_ms),
+            // Each Device times its Versions by its own clock, and a File
+            // that joined another takes the one modified last as newest, so
+            // a Version later in history may be timed earlier. At or after
+            // every time, nothing came since: the newest in history. Before
+            // that, the one timed latest at or before it; of two timed
+            // alike, the later in history (`max_by_key` keeps the last).
+            Pick::At(at_ms) => match versions.iter().all(|v| v.recorded_ms <= *at_ms) {
+                true => versions.last(),
+                false => (versions.iter())
+                    .filter(|v| v.recorded_ms <= *at_ms)
+                    .max_by_key(|v| v.recorded_ms),
+            },
             Pick::Version(id) => {
                 let id = id.parse::<VersionId>().ok();
                 versions.iter().find(|v| Some(v.version) == id)

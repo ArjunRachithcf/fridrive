@@ -29,10 +29,15 @@ async fn watching(home: &Path, folder: &Path) -> RunningAgent {
 }
 
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+async fn start_with(home: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -333,6 +338,53 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
     assert_eq!(e.code, RpcError::NOT_FOUND);
     assert_eq!(e.reason(), Reason::NoSuchFile);
     assert!(e.message.contains("no File at"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn restoring_a_time_picks_the_newest_recorded_by_then_not_the_last_applied() {
+    // A clock set back between edits stands in for Devices whose clocks
+    // disagree: each later Version is timed earlier than the one before.
+    let (_root, home, folder) = dirs();
+    let clock = home.with_file_name("clock");
+    std::fs::write(&clock, "200000").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_CLOCK_FILE", &clock)]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+    let file = folder.join("notes.txt");
+    for (n, (skew, text)) in [("200000", "one"), ("100000", "second"), ("0", "third!")]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&clock, skew).unwrap();
+        std::fs::write(&file, text).unwrap();
+        agent.wait_for(&file, |v| v.versions.len() == n + 1).await;
+    }
+    let versions = agent.versions(&file).await.versions;
+    let (one, second, third) = (&versions[0], &versions[1], &versions[2]);
+    assert!(third.recorded_ms < second.recorded_ms && second.recorded_ms < one.recorded_ms);
+
+    // At or after every time, nothing came since: the newest is the File
+    // as it was then, as it is now.
+    let restored = agent
+        .client()
+        .await
+        .restore(&file, one.recorded_ms)
+        .await
+        .unwrap();
+    assert!(restored.already_newest && restored.version == third.id);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "third!");
+
+    // Before then the third, applied last, is timed earlier too, yet the
+    // second is the one recorded latest at or before it.
+    let restored = agent
+        .client()
+        .await
+        .restore(&file, second.recorded_ms)
+        .await
+        .unwrap();
+    assert_eq!(restored.version, second.id);
+    assert_eq!(restored.from_ms, second.recorded_ms);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 }
 
 #[tokio::test]
