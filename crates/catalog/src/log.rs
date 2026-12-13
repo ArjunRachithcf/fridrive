@@ -981,11 +981,6 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&device.0);
             put_bytes(&mut w, name.as_bytes());
         }
-        Fact::DeviceRuns { device, platform } => {
-            w.push(24);
-            w.extend_from_slice(&device.0);
-            put_bytes(&mut w, platform.as_bytes());
-        }
         Fact::StoreRetired { store } => {
             w.push(21);
             w.extend_from_slice(&store.0);
@@ -1213,11 +1208,7 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             name: String::from_utf8(r.bytes()?)
                 .map_err(|_| Error("a Device's name in an op is not UTF-8".into()))?,
         },
-        24 => Fact::DeviceRuns {
-            device: DeviceId(r.array()?),
-            platform: String::from_utf8(r.bytes()?)
-                .map_err(|_| Error("a Device's platform in an op is not UTF-8".into()))?,
-        },
+
         15 => {
             let (file, beside) = (FileId(r.array()?), FileId(r.array()?));
             Fact::FileAddedBeside {

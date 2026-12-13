@@ -122,11 +122,15 @@ use rustls::NamedGroup;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
+use crate::about::{About, Told};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
 const SYNC_ALPN: &[u8] = b"fridrive/sync/1";
 const GET_ALPN: &[u8] = b"fridrive/get/1";
+/// Asks an approved Device what it is (`About`); an Agent from before it
+/// refuses the connection, and the Device is shown without.
+const ABOUT_ALPN: &[u8] = b"fridrive/about/1";
 
 /// Why a connection was closed, as its close code.
 const NOT_POST_QUANTUM: u32 = 1;
@@ -805,6 +809,8 @@ pub struct Links {
     shared: Arc<Shared>,
     catalog: Arc<Catalog>,
     addresses: Arc<Addresses>,
+    /// What each other Device told of itself.
+    told: Arc<Told>,
     /// Where `fri status` learns how syncing with each Device goes.
     health: Arc<Health>,
     /// The most bytes of changes one sync round sends.
@@ -829,7 +835,12 @@ impl Links {
         woke: watch::Receiver<()>,
         stop: watch::Receiver<bool>,
     ) -> Result<Links, String> {
-        let alpns = vec![JOIN_ALPN.to_vec(), SYNC_ALPN.to_vec(), GET_ALPN.to_vec()];
+        let alpns = vec![
+            JOIN_ALPN.to_vec(),
+            SYNC_ALPN.to_vec(),
+            GET_ALPN.to_vec(),
+            ABOUT_ALPN.to_vec(),
+        ];
         let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
@@ -838,6 +849,7 @@ impl Links {
             shared: shared.clone(),
             catalog: catalog.clone(),
             addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            told: Arc::new(Told::open(home.join("told.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
             batch_bytes: for_tests("FRIDRIVE_SYNC_BATCH_BYTES")
@@ -1194,6 +1206,9 @@ impl Links {
                 }
                 self.health.synced(device, true);
                 self.went_through(device, level.clone());
+                if self.told.to_ask(device) {
+                    tokio::spawn(self.clone().ask_about(device));
+                }
             }
             Ok(None) => {}
             // A Device never heard from, such as one that just joined, or
@@ -1205,6 +1220,34 @@ impl Links {
             Err(_) => {}
         }
         synced.map(|_| ())
+    }
+
+    /// What `device` told of itself, now or at an earlier run.
+    pub fn told(&self, device: DeviceId) -> Option<About> {
+        self.told.of(device)
+    }
+
+    /// Asks `device` what it is, and keeps what it says. A failure is
+    /// asked again after the next sync.
+    async fn ask_about(self, device: DeviceId) {
+        let asked = async {
+            let conn = connect(&self.endpoint, self.addresses.of(device)?, ABOUT_ALPN).await?;
+            let told = async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+                write_paced(&mut send, &[0]).await?;
+                send.finish().map_err(|e| e.to_string())?;
+                let bytes = read_blob(&mut recv, 4096).await?;
+                serde_json::from_slice::<About>(&bytes).map_err(|e| e.to_string())
+            }
+            .await;
+            conn.close(0u32.into(), b"done");
+            told
+        }
+        .await;
+        match asked {
+            Ok(about) => self.told.learn(device, about),
+            Err(_) => self.told.ask_again(device),
+        }
     }
 
     /// One round of `sync`: how many changes were new here, whether either
@@ -1658,6 +1701,7 @@ impl Serving {
                             Ok(())
                         }
                     },
+                    ABOUT_ALPN => serving.about(&conn).await,
                     GET_ALPN => match serving.shared.downloads.clone().try_acquire_owned() {
                         Ok(_serving_one) => serving.get(&conn).await,
                         Err(_) => {
@@ -1905,6 +1949,7 @@ impl Serving {
         let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
         if let Some(old) = replaces.filter(|old| !removed.contains(old)) {
             facts.extend(crate::library::removal(&self.catalog, old)?);
+            facts.extend(crate::library::name_carried(&self.catalog, old, device)?);
         }
         self.catalog
             .record(Origin::User, facts)
@@ -1988,6 +2033,19 @@ impl Serving {
             self.links.health.synced(device, false);
         }
         // Until the asker has read the answer and closes.
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+        Ok(())
+    }
+
+    /// Tells an approved Device what this one is.
+    async fn about(&self, conn: &Connection) -> Result<(), String> {
+        if !self.approved(conn)? {
+            return Ok(());
+        }
+        let (mut send, _recv) = accept(conn).await?;
+        let about = serde_json::to_vec(&About::here()).expect("serialises");
+        write_blob(&mut send, &about).await?;
+        send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
         Ok(())
     }

@@ -463,16 +463,21 @@ pub struct DeviceEntry {
     pub device: String,
     /// Whether it is the Device asked.
     pub this: bool,
-    /// The name the person knows it by: the host name it had when its
-    /// Library was made, until renamed (`rename_device`), on any Device.
-    /// `None` from an Agent before names, or for a Device whose name has
-    /// not reached this one yet, such as one running a FriDrive from
-    /// before names; a client then shows the start of its key.
+    /// The name the person knows it by: the one given it
+    /// (`rename_device`, on any Device), else its host name, as it told
+    /// this Device over a Link. `None` from an Agent before names, and for
+    /// a Device neither named nor heard from since this Agent learned to
+    /// ask, such as one running a FriDrive from before names or reached
+    /// only through a mailbox; a client then shows its platform and the
+    /// start of its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Whether `name` is one the person gave, not its host name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_given: bool,
     /// The platform it runs on, as Rust names it: `macos` or `linux` for
     /// now, more later; a client shows one it does not know as it is.
-    /// `None` as for `name`.
+    /// `None` until it told this Device over a Link, as for `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// When this Device last heard of it, by any path, directly or through
@@ -509,10 +514,11 @@ pub struct RemoveDevice {
 /// `remove_device` takes it, this one or another, a new name, which
 /// reaches every Device as it syncs; of two names given at once on two
 /// Devices, the newer is kept. Spaces around it are dropped; one empty,
-/// over 64 characters or with a line break is refused
-/// (`INVALID_PARAMS`, `Reason::BadName`). Replies with the Device's
-/// `DeviceEntry`. A Device running a FriDrive from before names holds
-/// back the changes of the Device renaming from then on, until updated.
+/// over 64 characters or with a control character such as a line break
+/// is refused (`INVALID_PARAMS`, `Reason::BadName`). Replies with the
+/// Device's `DeviceEntry`. A Device running a FriDrive from before names
+/// holds back the changes of the Device renaming from then on, until
+/// updated, so a client says so before the first rename.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameDevice {
     pub device: String,
@@ -1911,7 +1917,7 @@ pub enum Reason {
     /// The Device asked cannot remove itself: `device`.
     RemovesItself,
     /// A Device's name cannot be that: empty, over 64 characters, or with
-    /// a line break (`rename_device`).
+    /// a control character such as a line break (`rename_device`).
     BadName,
     /// What was given fits more than one: `candidates`.
     Ambiguous,

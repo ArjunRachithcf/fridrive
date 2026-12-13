@@ -52,8 +52,8 @@ commands:
                  platform, Stores and how syncing with it goes
   devices rename <device> <name>
                  give a Device, named by its key or the start of it, a new
-                 name, shown on every Device; a new Device is named after
-                 its host name
+                 name, shown on every Device; until then it goes by its
+                 host name
   devices remove <device>
                  remove a Device, named by its key or the start of it, from
                  the Library for good, as when it was lost or its key was
@@ -598,7 +598,9 @@ async fn rename_device(device: &str, name: &str) -> Result<(), Box<dyn std::erro
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let renamed = agent.rename_device(device, name).await?;
     println!(
-        "Device {} is named {} from now on, on every Device as they sync.",
+        "Device {} is named {} from now on, on every Device as they sync. Devices \
+         running a FriDrive from before names hold back this Device's changes from \
+         now on, until they are updated.",
         short(&renamed.device),
         renamed.name.as_deref().unwrap_or(name)
     );
@@ -609,16 +611,17 @@ async fn rename_device(device: &str, name: &str) -> Result<(), Box<dyn std::erro
 fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
     let mut out = String::new();
     for d in devices {
-        let name = (d.name.clone()).unwrap_or_else(|| format!("Device {}", short(&d.device)));
+        let platform = d.platform.as_deref().map(|p| match p {
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        });
+        let name = (d.name.clone())
+            .unwrap_or_else(|| format!("{} {}", platform.unwrap_or("Device"), short(&d.device)));
         let this = if d.this { " (this Device)" } else { "" };
         out.push_str(&format!("{name}{this}\n  key:    {}\n", d.device));
-        if let Some(platform) = &d.platform {
-            let shown = match platform.as_str() {
-                "macos" => "macOS",
-                "linux" => "Linux",
-                other => other,
-            };
-            out.push_str(&format!("  runs:   {shown}\n"));
+        if let Some(platform) = platform {
+            out.push_str(&format!("  runs:   {platform}\n"));
         }
         out.push_str(&format!("  Stores: {}\n", d.stores.len()));
         if let Some(sync) = &d.sync {

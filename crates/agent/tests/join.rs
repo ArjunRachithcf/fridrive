@@ -244,21 +244,22 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
     let b_id = a_client.approve(&code, None).await.unwrap().device;
     b_client.join_finish().await.unwrap();
 
-    // B named itself, and its name, platform and Vault reach A.
-    wait_until("A holds B's name and Vault", async || {
+    // B tells A what it is, over the Link, and its Vault reaches A.
+    wait_until("A holds what B told and B's Vault", async || {
         let devices = a_client.devices().await.unwrap().devices;
-        devices.len() == 2 && devices[1].name.is_some() && devices[1].stores.len() == 1
+        devices.len() == 2 && devices[1].platform.is_some() && devices[1].stores.len() == 1
     })
     .await;
     let status = a_client.status().await.unwrap();
     let [here, there] = <[_; 2]>::try_from(a_client.devices().await.unwrap().devices).unwrap();
     assert!(here.this && !there.this);
     assert_eq!(there.device, b_id);
-    // Both run on this machine, so both are named after its host name.
-    assert!(here.name.is_some());
+    // Both run on this machine, so both go by its host name, which no
+    // one gave them.
     assert_eq!(here.name, there.name);
     for device in [&here, &there] {
         assert_eq!(device.platform.as_deref(), Some(std::env::consts::OS));
+        assert!(!device.name_given);
     }
     // Each lists the Stores it reaches, by the ids `status` gives them.
     let vault_of = |device: &str| {
@@ -285,7 +286,7 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
     wait_until("B holds its new name", async || {
         let devices = b_client.devices().await.unwrap().devices;
         let b = devices.iter().find(|d| d.this).unwrap();
-        b.name.as_deref() == Some("Desk computer")
+        b.name.as_deref() == Some("Desk computer") && b.name_given
     })
     .await;
 

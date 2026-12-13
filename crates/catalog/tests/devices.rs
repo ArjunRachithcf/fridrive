@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceDetail, DeviceDetails, DeviceId, DeviceKey, Fact, FileId, Frontier,
-    LastHeard, LibraryId, Origin, Summary, SummaryOutput,
+    Catalog, Clock, Db, DeviceDetail, DeviceDetails, DeviceId, DeviceKey, DeviceName, Fact, FileId,
+    Frontier, LastHeard, LibraryId, Origin, Summary, SummaryOutput,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -201,51 +201,46 @@ fn open_at(n: u8, ms: u64) -> (Catalog, DeviceId, Arc<ManualClock>) {
     (catalog, DeviceKey::from_bytes(&[n; 32]).device(), clock)
 }
 
-fn named(catalog: &Catalog, device: DeviceId) -> (Option<String>, Option<String>) {
+fn name_of(catalog: &Catalog, device: DeviceId) -> Option<String> {
     let details = catalog.read(DeviceDetails).unwrap();
-    let detail = details.into_iter().find(|d| d.device == device).unwrap();
-    (detail.name, detail.platform)
+    details
+        .into_iter()
+        .find(|d| d.device == device)
+        .unwrap()
+        .name
 }
 
-async fn level(a: &Catalog, b: &Catalog) {
-    a.merge(b.ops_after(&a.frontier().unwrap()).unwrap())
+async fn send(from: &Catalog, to: &Catalog) {
+    to.merge(from.ops_after(&to.frontier().unwrap()).unwrap())
         .await
         .unwrap();
-    b.merge(a.ops_after(&b.frontier().unwrap()).unwrap())
-        .await
-        .unwrap();
+}
+
+fn named(device: DeviceId, name: &str) -> Fact {
+    Fact::DeviceNamed {
+        device,
+        name: name.into(),
+    }
 }
 
 #[tokio::test]
-async fn a_device_joining_names_itself_and_any_device_renames_it_the_newer_name_kept() {
+async fn a_device_named_before_its_approval_arrives_and_renamed_apart_keeps_the_newer_name() {
     let (a, a_id, a_clock) = open_at(1, 1_000);
     let (b, b_id, b_clock) = open_at(2, 1_000);
-    a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
+    let approve = |device| Fact::DeviceApproved { device };
+    a.record(Origin::User, vec![approve(a_id), approve(b_id)])
         .await
         .unwrap();
-    a.record(Origin::User, vec![Fact::DeviceApproved { device: b_id }])
-        .await
-        .unwrap();
-    // B names itself before it learns it was approved, as a Device
-    // joining does.
+    // B is named before it learns it was approved.
     b_clock.0.store(2_000, Ordering::SeqCst);
     b.record(
         Origin::User,
-        vec![
-            Fact::DeviceApproved { device: a_id },
-            Fact::DeviceNamed {
-                device: b_id,
-                name: "Desk computer".into(),
-            },
-            Fact::DeviceRuns {
-                device: b_id,
-                platform: "linux".into(),
-            },
-        ],
+        vec![approve(a_id), named(b_id, "Desk computer")],
     )
     .await
     .unwrap();
-    level(&a, &b).await;
+    send(&a, &b).await;
+    send(&b, &a).await;
     for catalog in [&a, &b] {
         assert_eq!(
             catalog.read(DeviceDetails).unwrap(),
@@ -253,12 +248,10 @@ async fn a_device_joining_names_itself_and_any_device_renames_it_the_newer_name_
                 DeviceDetail {
                     device: a_id,
                     name: None,
-                    platform: None,
                 },
                 DeviceDetail {
                     device: b_id,
                     name: Some("Desk computer".into()),
-                    platform: Some("linux".into()),
                 },
             ]
         );
@@ -267,92 +260,63 @@ async fn a_device_joining_names_itself_and_any_device_renames_it_the_newer_name_
     // Both rename B unaware of each other: the newer by clock is kept on
     // both, whichever arrives first.
     a_clock.0.store(5_000, Ordering::SeqCst);
-    a.record(
-        Origin::User,
-        vec![Fact::DeviceNamed {
-            device: b_id,
-            name: "Study".into(),
-        }],
-    )
-    .await
-    .unwrap();
+    a.record(Origin::User, vec![named(b_id, "Study")])
+        .await
+        .unwrap();
     b_clock.0.store(4_000, Ordering::SeqCst);
-    b.record(
-        Origin::User,
-        vec![Fact::DeviceNamed {
-            device: b_id,
-            name: "Office".into(),
-        }],
-    )
-    .await
-    .unwrap();
-    level(&b, &a).await;
+    b.record(Origin::User, vec![named(b_id, "Office")])
+        .await
+        .unwrap();
+    send(&b, &a).await;
+    send(&a, &b).await;
     for catalog in [&a, &b] {
-        assert_eq!(
-            named(catalog, b_id),
-            (Some("Study".into()), Some("linux".into()))
-        );
+        assert_eq!(name_of(catalog, b_id).as_deref(), Some("Study"));
     }
+
+    // At the same clock time, both still keep the same one.
+    a_clock.0.store(9_000, Ordering::SeqCst);
+    b_clock.0.store(9_000, Ordering::SeqCst);
+    a.record(Origin::User, vec![named(b_id, "Left")])
+        .await
+        .unwrap();
+    b.record(Origin::User, vec![named(b_id, "Right")])
+        .await
+        .unwrap();
+    send(&a, &b).await;
+    send(&b, &a).await;
+    assert_eq!(name_of(&a, b_id), name_of(&b, b_id));
+    assert!(matches!(
+        name_of(&a, b_id).as_deref(),
+        Some("Left" | "Right")
+    ));
 }
 
 #[tokio::test]
-async fn only_a_device_itself_records_its_platform() {
-    let (a, a_id, _) = open_at(1, 1_000);
-    let b_id = DeviceKey::from_bytes(&[2; 32]).device();
-    a.record(
-        Origin::User,
-        vec![
-            Fact::DeviceApproved { device: a_id },
-            Fact::DeviceApproved { device: b_id },
-        ],
-    )
-    .await
-    .unwrap();
-    let theirs = Fact::DeviceRuns {
-        device: b_id,
-        platform: "macos".into(),
-    };
-    assert!(a.record(Origin::User, vec![theirs]).await.is_err());
-    for platform in ["", "Mac OS", "linux\n", &"x".repeat(33)] {
-        let fact = Fact::DeviceRuns {
-            device: a_id,
-            platform: platform.into(),
-        };
-        assert!(
-            a.record(Origin::User, vec![fact]).await.is_err(),
-            "{platform:?}"
-        );
-    }
-    assert_eq!(named(&a, b_id), (None, None));
-}
-
-#[tokio::test]
-async fn a_name_that_is_blank_padded_too_long_or_holds_a_line_break_is_refused() {
+async fn a_name_that_is_blank_padded_too_long_or_holds_a_control_character_is_refused() {
     let (a, a_id, _) = open_at(1, 1_000);
     a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
         .await
         .unwrap();
     let long = "n".repeat(65);
-    for name in ["", "   ", " Laptop", "Lap\ntop", long.as_str()] {
-        let fact = Fact::DeviceNamed {
-            device: a_id,
-            name: name.into(),
-        };
-        assert!(
-            a.record(Origin::User, vec![fact]).await.is_err(),
-            "{name:?}"
-        );
+    for name in [
+        "",
+        "   ",
+        " Laptop",
+        "Lap\ntop",
+        "esc\u{1b}[2J",
+        long.as_str(),
+    ] {
+        let refused = a.record(Origin::User, vec![named(a_id, name)]).await;
+        assert!(refused.is_err(), "{name:?}");
     }
-    let fact = Fact::DeviceNamed {
-        device: a_id,
-        name: "n".repeat(64),
-    };
-    a.record(Origin::User, vec![fact]).await.unwrap();
-    assert_eq!(named(&a, a_id).0, Some("n".repeat(64)));
+    a.record(Origin::User, vec![named(a_id, &"n".repeat(64))])
+        .await
+        .unwrap();
+    assert_eq!(name_of(&a, a_id), Some("n".repeat(64)));
 }
 
 #[tokio::test]
-async fn a_removed_device_is_named_no_more() {
+async fn a_removed_device_is_named_no_more_and_keeps_the_name_it_had() {
     let (a, a_id, _) = open_at(1, 1_000);
     let b_id = DeviceKey::from_bytes(&[2; 32]).device();
     a.record(
@@ -360,6 +324,7 @@ async fn a_removed_device_is_named_no_more() {
         vec![
             Fact::DeviceApproved { device: a_id },
             Fact::DeviceApproved { device: b_id },
+            named(b_id, "Old laptop"),
         ],
     )
     .await
@@ -367,9 +332,70 @@ async fn a_removed_device_is_named_no_more() {
     a.record(Origin::User, vec![Fact::DeviceRemoved { device: b_id }])
         .await
         .unwrap();
-    let fact = Fact::DeviceNamed {
-        device: b_id,
-        name: "Old laptop".into(),
+    let again = a.record(Origin::User, vec![named(b_id, "Gone")]).await;
+    assert!(again.is_err());
+    assert_eq!(
+        a.read(DeviceName(b_id)).unwrap().as_deref(),
+        Some("Old laptop")
+    );
+}
+
+/// A Catalog whose tables are built again from its log, as after a
+/// migration or an older Agent's write, names its Devices as one that
+/// took the same changes one by one.
+#[tokio::test]
+async fn a_catalog_built_again_names_devices_as_one_built_change_by_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let a_clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let open_a = || {
+        let key = DeviceKey::from_bytes(&[1; 32]);
+        Catalog::open(Db::File(path.clone()), LIBRARY, key, a_clock.clone()).unwrap()
     };
-    assert!(a.record(Origin::User, vec![fact]).await.is_err());
+    let a = open_a();
+    let a_id = DeviceKey::from_bytes(&[1; 32]).device();
+    let (b, b_id, b_clock) = open_at(2, 1_000);
+    let (c, c_id, c_clock) = open_at(3, 1_000);
+    let approve = |device| Fact::DeviceApproved { device };
+    a.record(
+        Origin::User,
+        vec![approve(a_id), approve(b_id), approve(c_id)],
+    )
+    .await
+    .unwrap();
+    for joined in [&b, &c] {
+        joined
+            .record(Origin::User, vec![approve(a_id)])
+            .await
+            .unwrap();
+        send(&a, joined).await;
+    }
+    // B removes C; C, unaware, names A, and A takes that in first.
+    b_clock.0.store(2_000, Ordering::SeqCst);
+    b.record(Origin::User, vec![Fact::DeviceRemoved { device: c_id }])
+        .await
+        .unwrap();
+    c_clock.0.store(3_000, Ordering::SeqCst);
+    c.record(Origin::User, vec![named(a_id, "Taken over")])
+        .await
+        .unwrap();
+    send(&c, &a).await;
+    assert_eq!(name_of(&a, a_id).as_deref(), Some("Taken over"));
+
+    // A's tables are built again from its log, then it hears of the
+    // removal, which cuts C's naming off.
+    drop(a);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DELETE FROM rewind_upto;").unwrap();
+    drop(db);
+    let a = open_a();
+    send(&b, &a).await;
+    assert_eq!(name_of(&a, a_id), None);
+
+    let fresh = open_at(1, u64::MAX / 2).0;
+    send(&a, &fresh).await;
+    assert_eq!(
+        fresh.read(DeviceDetails).unwrap(),
+        a.read(DeviceDetails).unwrap()
+    );
 }

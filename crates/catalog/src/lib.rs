@@ -289,21 +289,14 @@ pub enum Fact {
     /// error. Other Devices take in a removal on its signer's word alone,
     /// as any approved Device may remove any other.
     DeviceRemoved { device: DeviceId },
-    /// The name the person knows `device` by, such as the host name it had
-    /// when its Library was made, until it is renamed. Any Device may name
-    /// any Device not removed, itself included, and one not approved here
-    /// yet, as a Device joining names itself before it learns it was
-    /// approved; of two names, the newer by clock is kept. A name
-    /// `device_name` refuses is an error. A kind of op of its own, so a
-    /// FriDrive from before it holds it back as unreadable, with every
-    /// later change of the Device that recorded it.
+    /// The person named `device` so. Any Device may name any Device not
+    /// removed, itself included, and one not approved here yet; of two
+    /// names, the newer by clock is kept. A name `device_name` refuses is
+    /// an error. Recorded only when the person names a Device, never on
+    /// its own: a kind of op of its own, so a FriDrive from before it
+    /// holds it back as unreadable, with every later change of the Device
+    /// that recorded it.
     DeviceNamed { device: DeviceId, name: String },
-    /// The platform `device` runs on, as Rust names it (`macos`, `linux`).
-    /// Only `device` itself records it: one signed by another Device
-    /// changes nothing. An empty platform, or one of more than 32
-    /// characters or not lower-case letters, digits and `_`, is an error.
-    /// A kind of op of its own, as `DeviceNamed` is.
-    DeviceRuns { device: DeviceId, platform: String },
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
     /// path again changes nothing; the same `file` at a different path, or a
@@ -561,15 +554,14 @@ impl sealed::Run for Devices {
     }
 }
 
-/// Every Device in the Library, as `Devices` lists them, with its name and
-/// platform (`Fact::DeviceNamed`, `Fact::DeviceRuns`), if recorded.
+/// Every Device in the Library, as `Devices` lists them, with the name
+/// the person gave it (`Fact::DeviceNamed`), if any.
 pub struct DeviceDetails;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceDetail {
     pub device: DeviceId,
     pub name: Option<String>,
-    pub platform: Option<String>,
 }
 
 impl Query for DeviceDetails {}
@@ -578,7 +570,7 @@ impl sealed::Run for DeviceDetails {
     type Output = Vec<DeviceDetail>;
     fn run(&self, db: &Connection) -> Result<Vec<DeviceDetail>> {
         let mut stmt = db.prepare(
-            "SELECT devices.id, named.name, named.platform
+            "SELECT devices.id, named.name
              FROM devices LEFT JOIN named ON named.device = devices.id
              WHERE devices.id NOT IN (SELECT device FROM removed)
              ORDER BY devices.rowid",
@@ -588,10 +580,29 @@ impl sealed::Run for DeviceDetails {
                 Ok(DeviceDetail {
                     device: DeviceId(r.get(0)?),
                     name: r.get(1)?,
-                    platform: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// The name the person gave a Device (`Fact::DeviceNamed`), if any, removed
+/// or not.
+pub struct DeviceName(pub DeviceId);
+
+impl Query for DeviceName {}
+
+impl sealed::Run for DeviceName {
+    type Output = Option<String>;
+    fn run(&self, db: &Connection) -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT name FROM named WHERE device = ?1",
+                [self.0.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 }
 
@@ -1662,12 +1673,11 @@ impl Catalog {
                  one INTEGER PRIMARY KEY CHECK (one = 1),
                  id BLOB NOT NULL
              );
-             -- What `DeviceNamed` and `DeviceRuns` say of a Device,
+             -- The name the person gave a Device (`DeviceNamed`),
              -- approved or not.
              CREATE TABLE IF NOT EXISTS named (
                  device BLOB PRIMARY KEY,
-                 name TEXT,
-                 platform TEXT
+                 name TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS removed (
                  device BLOB PRIMARY KEY,

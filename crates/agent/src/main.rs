@@ -24,6 +24,7 @@ use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+mod about;
 mod backoff;
 mod catalog_copies;
 mod disk;
@@ -2257,10 +2258,20 @@ fn device_entries(library: &Library) -> Result<Vec<DeviceEntry>, fridrive_catalo
             // Its Vault first; the rest in the order they were added.
             reached.sort_by_key(|s| !matches!(s.kind, StoreKind::Vault { .. }));
             let device = d.device.to_string();
+            // What it told of itself, over a Link or, for this one, here.
+            let about = match this {
+                true => Some(about::About::here()),
+                false => library.links.told(d.device),
+            };
+            let about = about.unwrap_or_default();
+            // A name merged from another Device is shown only if this one
+            // would have taken it.
+            let given = (d.name).filter(|n| fridrive_catalog::device_name(n).is_ok());
             DeviceEntry {
                 this,
-                name: d.name,
-                platform: d.platform,
+                name_given: given.is_some(),
+                name: given.or(about.host),
+                platform: about.platform,
                 last_heard_ms: (!this).then(|| heard.get(&d.device).copied()).flatten(),
                 stores: reached.iter().map(|s| s.store.to_string()).collect(),
                 sync: (syncs.iter().position(|s| s.device == device)).map(|i| syncs.remove(i)),
