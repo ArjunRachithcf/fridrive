@@ -77,6 +77,7 @@ fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
         Err(ClientError::Rpc(RpcError {
             code: RpcError::INVALID_PARAMS,
             message,
+            ..
         })) => message,
         other => panic!("expected INVALID_PARAMS, got {other:?}"),
     }

@@ -13,7 +13,7 @@ use fridrive_catalog::{
     SystemClock,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, Event, RpcError, Rule, Status, StoreEntry, socket_path,
+    AlertKind, Client, ClientError, Event, Next, RpcError, Rule, Status, StoreEntry, socket_path,
 };
 
 struct RunningAgent {
@@ -158,7 +158,9 @@ async fn status_until(client: &mut Client, done: impl Fn(&Status) -> bool) -> St
 
 fn error<T: std::fmt::Debug>(result: Result<T, ClientError>, code: i64) -> String {
     match result {
-        Err(ClientError::Rpc(RpcError { code: c, message })) if c == code => message,
+        Err(ClientError::Rpc(RpcError {
+            code: c, message, ..
+        })) if c == code => message,
         other => panic!("expected error {code}, got {other:?}"),
     }
 }
@@ -182,11 +184,21 @@ async fn a_store_removed_is_retired_and_its_copies_made_again_elsewhere() {
         .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .unwrap()
         .store;
-    let why = error(
-        client.remove_store(&vault.to_string()[..8], false).await,
-        RpcError::INVALID_PARAMS,
+    let Err(ClientError::Rpc(refused)) = client.remove_store(&vault.to_string()[..8], false).await
+    else {
+        panic!("the Vault was retired");
+    };
+    assert_eq!(refused.code, RpcError::INVALID_PARAMS);
+    assert!(refused.message.contains("Vault"), "{}", refused.message);
+    assert!(!refused.message.contains("fri "), "{}", refused.message);
+    let this = (client.devices().await.unwrap().devices.into_iter())
+        .find(|d| d.this)
+        .unwrap()
+        .device;
+    assert_eq!(
+        refused.next_step(),
+        Some(&Next::RemoveDevice { device: this })
     );
-    assert!(why.contains("Vault"), "{why}");
 
     // The disk is lost; the second disk is added in its place.
     client.add_store(&dirs.disks[1], true).await.unwrap();

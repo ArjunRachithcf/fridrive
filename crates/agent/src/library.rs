@@ -58,7 +58,9 @@ use crate::link::Links;
 use crate::recover::Place;
 use crate::takeover::{self, Pending};
 use crate::{catalog_copies, get, mailbox, mover, wake};
-use fridrive_protocol::Takeover;
+use fridrive_protocol::{
+    LeftOut, LeftOutKind, Next, Stop, StopKind, StoreEntry, TakenStore, Takeover,
+};
 
 pub struct Library {
     pub catalog: Arc<Catalog>,
@@ -232,38 +234,55 @@ impl Library {
         Ok(())
     }
 
-    /// Why this Device stopped writing, if it did, and what to do, in
-    /// words.
-    pub fn stopped(&self) -> Result<Option<String>, String> {
+    /// Why this Device stopped writing, if it did, and what to do: in
+    /// words, and as data.
+    pub fn stopped(&self) -> Result<Option<(String, Stop)>, String> {
         let Some(why) = self.catalog.stopped().map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let why = match why {
-            Stopped::RolledBack => {
+        let (kind, why) = match why {
+            Stopped::RolledBack => (
+                StopKind::RolledBack,
                 "this Device's Catalog was rolled back, as when restored from a backup, \
-                 so it stopped writing rather than reuse its change numbers"
-            }
-            Stopped::Removed => "another Device removed this one from the Library",
-            Stopped::NotApproved => {
+                 so it stopped writing rather than reuse its change numbers",
+            ),
+            Stopped::Removed => (
+                StopKind::Removed,
+                "another Device removed this one from the Library",
+            ),
+            Stopped::NotApproved => (
+                StopKind::NotApproved,
                 "the Device that let this one into the Library was removed before it \
-                 did, so no approval of this Device counts and it stopped writing"
-            }
+                 did, so no approval of this Device counts and it stopped writing",
+            ),
         };
         let others: Vec<String> = (self.catalog.read(Devices).map_err(|e| e.to_string())?)
             .into_iter()
             .filter(|d| *d != self.device)
-            .map(|d| d.to_string()[..8].to_owned())
+            .map(|d| d.to_string())
             .collect();
+        let short: Vec<&str> = others.iter().map(|d| &d[..8]).collect();
         Ok(Some(match others.is_empty() {
-            false => format!(
-                "{why}. Join the Library again as a new Device: run `fri invite` on \
-                 another Device ({}) and `fri join <ticket>` here; approving it there \
-                 removes this Device's old key",
-                others.join(", ")
+            false => (
+                format!(
+                    "{why}. Join the Library again as a new Device, through another \
+                     Device ({}); approving it there removes this Device's old key",
+                    short.join(", ")
+                ),
+                Stop {
+                    kind,
+                    next: Next::Join { through: others },
+                },
             ),
-            true => format!(
-                "{why}, and no other Device is left to let it join again. Run \
-                 `fri recover <store folder>...` here with the Recovery phrase"
+            true => (
+                format!(
+                    "{why}, and no other Device is left to let it join again. Recover \
+                     the Library here from its Stores with the Recovery phrase"
+                ),
+                Stop {
+                    kind,
+                    next: Next::Recover,
+                },
             ),
         }))
     }
@@ -556,7 +575,7 @@ impl Library {
     /// not taken.
     ///
     /// What one confirmation takes over is recorded in one change.
-    pub async fn take_over(&self, confirm: Confirm<'_>) -> Result<Option<Vec<String>>, String> {
+    pub async fn take_over(&self, confirm: Confirm<'_>) -> Result<Option<Takeover>, String> {
         let Some(mut pending) = takeover::read(&self.home)? else {
             return Ok(None);
         };
@@ -593,8 +612,7 @@ impl Library {
                     .collect(),
                 ..pending.clone()
             },
-        )?
-        .stores;
+        )?;
         let mut facts: Vec<Fact> = (taken.iter().cloned())
             .map(|(store, folder)| Fact::ProtonReached {
                 store,
@@ -821,18 +839,24 @@ const AWAY: [&str; 6] = [
 /// recovered on the Device `this`, which then reaches each of `stores` at
 /// its folder; the other Devices' Vaults, lost with them, hold no Copies
 /// from now on. A Proton Store is only read until a code is confirmed
-/// (ADR 0023). Returns what was left out, in words, and those Proton
-/// Stores, each with the folder it was named by.
+/// (ADR 0023). Returns what was left out, and those Proton Stores, each
+/// with the folder it was named by.
 async fn take_in(
     catalog: &Catalog,
     ops: Vec<OpBatch>,
     this: DeviceId,
     stores: Vec<(StoreId, Place)>,
-) -> Result<(Vec<String>, Vec<(StoreId, String)>), String> {
-    let mut warnings = Vec::new();
-    let mut warn = |why: String| {
-        if !warnings.contains(&why) {
-            warnings.push(why);
+) -> Result<(Vec<LeftOut>, Vec<(StoreId, String)>), String> {
+    let mut warnings: Vec<LeftOut> = Vec::new();
+    let mut warn = |kind, store: StoreId, place: &Place, instead, what: String| {
+        if !warnings.iter().any(|w| w.what == what) {
+            warnings.push(LeftOut {
+                kind,
+                place: Some(place.into()),
+                store: Some(store.to_string()),
+                instead,
+                what,
+            });
         }
     };
     // As one batch, so a Device approved in one Copy has its changes in
@@ -896,24 +920,51 @@ async fn take_in(
     for (store, place) in stores {
         let kind = known.iter().find(|s| s.store == store).map(|s| &s.kind);
         match (kind, at.iter().find(|(s, _)| *s == store)) {
-            (None, _) => warn(format!(
-                "the recovered Catalog does not know the Store in {place}, so its Copies \
-                 are not used"
-            )),
-            (Some(_), Some((_, reached_at))) if *reached_at != place => warn(format!(
-                "{place} is the same Store as {reached_at}, which this Device reaches it \
-                 at; its Catalog Copies were read too"
-            )),
-            (Some(kind), None) => warn(format!(
-                "{place} holds the Store the recovered Catalog records as {}, so this \
-                 Device does not reach it there; its Catalog Copies were read",
-                match kind {
-                    StoreKind::Vault { .. } => "a Device's Vault",
-                    StoreKind::LocalDisk { .. } => "a folder on a disk",
-                    StoreKind::Proton { .. } =>
-                        "a folder in Proton Drive (recover with --proton to reach it)",
-                }
-            )),
+            (None, _) => warn(
+                LeftOutKind::UnknownStore,
+                store,
+                &place,
+                None,
+                format!(
+                    "the recovered Catalog does not know the Store in {place}, so its \
+                     Copies are not used"
+                ),
+            ),
+            (Some(_), Some((_, reached_at))) if *reached_at != place => warn(
+                LeftOutKind::SameStore,
+                store,
+                &place,
+                Some(reached_at.into()),
+                format!(
+                    "{place} is the same Store as {reached_at}, which this Device reaches \
+                     it at; its Catalog Copies were read too"
+                ),
+            ),
+            (Some(kind), None) => {
+                let (instead, recorded) = match kind {
+                    StoreKind::Vault { .. } => (StoreEntry::Vault, "a Device's Vault".into()),
+                    StoreKind::LocalDisk { path, .. } => (
+                        StoreEntry::LocalDisk { path: path.clone() },
+                        "a folder on a disk".into(),
+                    ),
+                    StoreKind::Proton { folder, .. } => (
+                        StoreEntry::Proton {
+                            folder: folder.clone(),
+                        },
+                        format!("a folder in Proton Drive, {folder}"),
+                    ),
+                };
+                warn(
+                    LeftOutKind::OtherKind,
+                    store,
+                    &place,
+                    Some(instead),
+                    format!(
+                        "{place} holds the Store the recovered Catalog records as {recorded}, \
+                         so this Device does not reach it there; its Catalog Copies were read"
+                    ),
+                )
+            }
             (Some(StoreKind::LocalDisk { .. }), Some(_)) => {
                 let Place::Disk(path) = place else {
                     unreachable!("only a folder on a disk fits")
@@ -959,7 +1010,7 @@ async fn take_in(
 #[derive(Default)]
 pub struct Notes {
     /// What was left out, such as a Catalog Copy a Store holds damaged.
-    pub left_out: Vec<String>,
+    pub left_out: Vec<LeftOut>,
     /// Proton Stores another Device reached that this Device takes over
     /// once the code is confirmed.
     pub takeover: Option<Takeover>,
@@ -970,16 +1021,26 @@ pub struct Notes {
 /// out.
 fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Takeover, String> {
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
-    let stores = (pending.stores().into_iter())
+    let waiting: Vec<TakenStore> = (pending.stores().into_iter())
         .filter_map(|(store, folder)| {
             match known.iter().find(|s| s.store == store).map(|s| &s.kind) {
-                Some(StoreKind::Proton { device, .. }) if *device != this => Some(format!(
-                    "{}, which Device {} reached",
-                    Place::Proton(folder),
-                    &device.to_string()[..8]
-                )),
+                Some(StoreKind::Proton { device, .. }) if *device != this => Some(TakenStore {
+                    store: store.to_string(),
+                    folder,
+                    device: Some(device.to_string()),
+                }),
                 _ => None,
             }
+        })
+        .collect();
+    let stores = (waiting.iter())
+        .map(|w| {
+            let device = w.device.as_deref().unwrap_or_default();
+            format!(
+                "{}, which Device {} reached",
+                Place::Proton(w.folder.clone()),
+                &device[..8]
+            )
         })
         .collect();
     let devices = (unconfirmed(catalog, pending)?.into_iter())
@@ -988,6 +1049,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
     Ok(Takeover {
         code: pending.shown(),
         stores,
+        waiting,
         devices,
     })
 }

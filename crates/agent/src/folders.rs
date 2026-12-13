@@ -84,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fridrive_catalog::{
     Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
 };
-use fridrive_protocol::{Restored, shown_time};
+use fridrive_protocol::{Next, ProblemKind, Restored, shown_time};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -211,8 +211,9 @@ enum Msg {
 /// Why a restore did not happen.
 #[derive(Debug)]
 pub enum RestoreError {
-    /// No File at that path, or no Version of it at that time.
-    NotFound(String),
+    /// No File at that path, or no Version of it at that time, and what
+    /// the user can do instead, if anything.
+    NotFound(String, Option<Next>),
     /// The File is being written, or its watched folder is missing.
     Busy(String),
     Failed(String),
@@ -369,10 +370,28 @@ impl Folders {
     }
 
     /// What is not being watched or recorded, and why.
-    pub fn problems(&self) -> Vec<String> {
-        let mut problems: Vec<String> = lock(&self.problems).values().cloned().collect();
+    pub fn problems(&self) -> Vec<fridrive_protocol::Problem> {
+        let said = |kind, path: &Path, what: &str| fridrive_protocol::Problem {
+            kind,
+            path: (!path.as_os_str().is_empty()).then(|| path.to_owned()),
+            device: None,
+            what: what.to_owned(),
+        };
+        let mut problems: Vec<_> = (lock(&self.problems).iter())
+            .map(|((path, problem), what)| {
+                let kind = match problem {
+                    Problem::Missing => ProblemKind::FolderMissing,
+                    Problem::Watch => ProblemKind::CannotWatch,
+                    Problem::List => ProblemKind::CannotList,
+                    Problem::Record => ProblemKind::CannotRecord,
+                    Problem::KeepsChanging => ProblemKind::KeepsChanging,
+                };
+                said(kind, path, what)
+            })
+            .collect();
         if self.thread.is_finished() {
-            problems.insert(0, "the folder watcher has stopped".into());
+            let stopped = "the folder watcher has stopped";
+            problems.insert(0, said(ProblemKind::WatcherStopped, Path::new(""), stopped));
         }
         problems
     }
@@ -1001,7 +1020,7 @@ impl Source {
             (folder.to_owned(), Problem::Missing),
             format!(
                 "{0} is missing, or another disk is there; if it is the right one, \
-                 run `fri add {0}` again",
+                 add it again",
                 folder.display()
             ),
         );
@@ -1675,7 +1694,7 @@ impl Source {
         self.look_at_changes(&mut BTreeSet::from([path.clone()]));
         let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
         let file = self.file_at(&path)?.ok_or_else(|| {
-            RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()))
+            RestoreError::NotFound(format!("FriDrive has no File at {}", path.display()), None)
         })?;
         // `fri versions` and `fri get` name Files as the Library lists
         // them; restore only where that is the File on this disk, so the
@@ -1694,11 +1713,14 @@ impl Source {
                 Some(named) => format!("FriDrive lists it as {}", named.display()),
                 None => "FriDrive lists it at no path".into(),
             };
-            return Err(RestoreError::NotFound(format!(
-                "{} on this Device is not the File FriDrive lists at that path \
-                 ({named}); rename it to that name here to restore it",
-                path.display()
-            )));
+            return Err(RestoreError::NotFound(
+                format!(
+                    "{} on this Device is not the File FriDrive lists at that path \
+                     ({named}); rename it to that name here to restore it",
+                    path.display()
+                ),
+                None,
+            ));
         }
         let disk_missing = self
             .seen(file)?
@@ -1751,12 +1773,14 @@ impl Source {
         let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
         let Some(chosen) = versions.iter().rev().find(|v| v.recorded_ms <= at_ms) else {
             let first = versions.first().map_or(0, |v| v.recorded_ms);
-            return Err(RestoreError::NotFound(format!(
-                "FriDrive has no Version of {0} from before {1}, when it first recorded it; \
-                 `fri versions {0}` lists them",
-                path.display(),
-                shown_time(first)
-            )));
+            return Err(RestoreError::NotFound(
+                format!(
+                    "FriDrive has no Version of {} from before {}, when it first recorded it",
+                    path.display(),
+                    shown_time(first)
+                ),
+                Some(Next::Versions { file: path }),
+            ));
         };
         let newest = versions.last().expect("holds the chosen one");
         let already_newest = chosen.content == newest.content;
@@ -1780,18 +1804,24 @@ impl Source {
             .find(|p| p.version == chosen.version)
             .is_some_and(|p| p.stores.contains(&self.vault_store));
         if !here {
-            let how = match already_newest {
-                true => format!(
-                    "; `fri get {} <to>` downloads it, then restore again",
-                    path.display()
+            let (how, next) = match already_newest {
+                true => (
+                    "; download it, then restore again",
+                    Some(Next::Get { file: path.clone() }),
                 ),
-                false => ", and only its newest Version can be downloaded for now".into(),
+                false => (
+                    ", and only its newest Version can be downloaded for now",
+                    None,
+                ),
             };
-            return Err(RestoreError::NotFound(format!(
-                "the Version of {} from {} is not on this Device{how}",
-                path.display(),
-                shown_time(chosen.recorded_ms)
-            )));
+            return Err(RestoreError::NotFound(
+                format!(
+                    "the Version of {} from {} is not on this Device{how}",
+                    path.display(),
+                    shown_time(chosen.recorded_ms)
+                ),
+                next,
+            ));
         }
 
         let stat = self.write_back(&path, &chosen.content, &root, on_disk)?;
@@ -1847,7 +1877,10 @@ impl Source {
             .max_by_key(|f| f.as_os_str().len())
             .cloned()
             .ok_or_else(|| {
-                RestoreError::NotFound(format!("{} is not in a watched folder", path.display()))
+                RestoreError::NotFound(
+                    format!("{} is not in a watched folder", path.display()),
+                    None,
+                )
             })?;
         if !self.present(&root) {
             return Err(RestoreError::Busy(format!(

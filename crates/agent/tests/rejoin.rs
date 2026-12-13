@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
-use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, Status, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Health, Next, ProblemKind, RpcError, Rule, Status, StopKind, socket_path,
+};
 use fridrive_store::{LocalDisk, catalog_copies};
 
 struct RunningAgent {
@@ -168,9 +170,19 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         status(&b).await.health == Health::Stopped
     })
     .await;
-    let stopped = status(&b).await.stopped.unwrap();
+    let on_b = status(&b).await;
+    let stopped = on_b.stopped.unwrap();
     assert!(stopped.contains("rolled back"), "{stopped}");
-    assert!(stopped.contains("fri join"), "{stopped}");
+    assert!(!stopped.contains("fri "), "{stopped}");
+    // Said as data: why, and that it joins again through A (ADR 0026).
+    let why = on_b.why_stopped.unwrap();
+    assert_eq!(why.kind, StopKind::RolledBack);
+    assert_eq!(
+        why.next,
+        Next::Join {
+            through: vec![device_of(&a_home)]
+        }
+    );
     // It records nothing more, and took in what A showed it.
     let mut b_client = b.client().await;
     let refused = b_client
@@ -192,8 +204,18 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     let code = asked.code;
     // Only once the user names the Device it replaces.
     for wrong in [None, Some(&device_of(&a_home)[..8])] {
-        let refused = a_client.approve(&code, wrong).await.unwrap_err();
-        assert_eq!(rpc_code(refused), RpcError::JOIN_FAILED);
+        let ClientError::Rpc(refused) = a_client.approve(&code, wrong).await.unwrap_err() else {
+            panic!("expected an RPC error");
+        };
+        assert_eq!(refused.code, RpcError::JOIN_FAILED);
+        assert!(!refused.message.contains("fri "), "{}", refused.message);
+        assert_eq!(
+            refused.next_step(),
+            Some(&Next::ApproveReplacing {
+                code: code.clone(),
+                replacing: old_b.clone()
+            })
+        );
     }
     assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
     let approved = a_client.approve(&code, Some(&old_b[..8])).await.unwrap();
@@ -253,6 +275,12 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
             .any(|p| p.contains("says this Device was removed"))
     })
     .await;
+    let on_ghost = status(&ghost).await;
+    let told = (on_ghost.why_incomplete.iter())
+        .find(|p| p.kind == ProblemKind::RemovedBy)
+        .expect("said as data");
+    assert!(told.device.is_some(), "{told:?}");
+    assert!(!told.what.contains("fri "), "{told:?}");
     ghost
         .client()
         .await
@@ -394,7 +422,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     let mut client = agent.client().await;
     let stopped = client.status().await.unwrap();
     assert_eq!(stopped.health, Health::Stopped);
-    assert!(stopped.stopped.unwrap().contains("fri recover"));
+    assert!(!stopped.stopped.unwrap().contains("fri "));
+    assert_eq!(stopped.why_stopped.unwrap().next, Next::Recover);
     assert_eq!(
         rule_in(&disk, &key).await,
         Some(3),

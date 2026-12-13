@@ -480,7 +480,7 @@ fn ticket(addr: &EndpointAddr, invite: &[u8; 16]) -> String {
 }
 
 fn read_ticket(ticket: &str) -> Result<(EndpointAddr, [u8; 16]), String> {
-    let bad = || format!("{ticket:?} is not a ticket from `fri invite`");
+    let bad = || format!("{ticket:?} is not the ticket of an invite");
     let body = ticket.trim().strip_prefix("fri").ok_or_else(bad)?;
     let json = data_encoding::BASE32_NOPAD
         .decode(body.to_uppercase().as_bytes())
@@ -1336,16 +1336,18 @@ impl Links {
                                 true => "",
                                 false => " (not listed here)",
                             };
-                            return Err(Refusal::Failed(format!(
-                                "this Device joins in place of Device {old}{unlisted}, \
-                                 which approving it removes; to let it, run \
-                                 `fri approve {code} --replacing {}`",
-                                &old.to_string()[..8]
-                            )));
+                            return Err(Refusal::Replacing {
+                                why: format!(
+                                    "this Device joins in place of Device {old}{unlisted}, \
+                                     which approving it removes; to let it, approve it \
+                                     naming that Device"
+                                ),
+                                old,
+                            });
                         }
                         (None, Some(_)) => {
                             return Err(Refusal::Failed(
-                                "this Device replaces none; approve it without --replacing".into(),
+                                "this Device replaces none; approve it naming no Device".into(),
                             ));
                         }
                     }
@@ -1365,7 +1367,7 @@ impl Links {
         if !self.shared.use_invite(&request.invite) {
             return Err(Refusal::Failed(
                 "the invite this Device asked with has expired or was used; \
-                 run `fri invite` again"
+                 it asks again with a new invite"
                     .into(),
             ));
         }
@@ -1400,7 +1402,7 @@ impl Links {
         if by == self.device() || !self.current(by) {
             return Err(
                 "the Device that showed this ticket is not a Device of this Library; \
-                        run `fri invite` on one of its Devices"
+                 ask with an invite from one of its Devices"
                     .into(),
             );
         }
@@ -1485,6 +1487,11 @@ pub struct Approved {
 pub enum Refusal {
     NotFound,
     Failed(String),
+    /// The Device asking replaces `old`, which the approval must name.
+    Replacing {
+        why: String,
+        old: DeviceId,
+    },
 }
 
 /// Why a Device joining holds off the others.
@@ -1593,7 +1600,7 @@ impl Serving {
         if !self.shared.invited(&invite) {
             conn.close(
                 NO_INVITE.into(),
-                b"this invite is unknown or expired; run `fri invite` again",
+                b"this invite is unknown or expired; ask again with a new invite",
             );
             return Ok(());
         }

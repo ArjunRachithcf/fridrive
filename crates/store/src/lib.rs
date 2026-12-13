@@ -115,7 +115,23 @@ pub enum Error {
     /// The Proton Drive CLI has no session: the user signs in with
     /// `proton-drive auth login`, in the browser.
     SignedOut,
+    /// The Store cannot be used now, for a reason a client can tell the
+    /// user apart; said in words.
+    Unusable(Unusable, String),
     Failed(String),
+}
+
+/// Why a Store cannot be used now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unusable {
+    /// Its folder is not there or holds no marker, as a disk unplugged.
+    NotThere,
+    /// Its folder holds another Store's marker.
+    AnotherStore,
+    /// Its disk takes no writes.
+    TakesNoWrites,
+    /// Its disk has no room left.
+    Full,
 }
 
 impl std::fmt::Display for Error {
@@ -128,7 +144,7 @@ impl std::fmt::Display for Error {
             Error::SignedOut => {
                 f.write_str("Proton Drive is signed out; sign in with `proton-drive auth login`")
             }
-            Error::Failed(why) => f.write_str(why),
+            Error::Unusable(_, why) | Error::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -245,10 +261,13 @@ impl LocalDisk {
         let out_of_blocks = disk.f_blocks > 0 && disk.f_bavail == 0;
         let out_of_files = disk.f_files > 0 && disk.f_favail == 0;
         if out_of_blocks || out_of_files {
-            return Err(Error::Failed(format!(
-                "the Store {} is full: its disk has no room left",
-                self.root.display()
-            )));
+            return Err(Error::Unusable(
+                Unusable::Full,
+                format!(
+                    "the Store {} is full: its disk has no room left",
+                    self.root.display()
+                ),
+            ));
         }
         Ok(())
     }
@@ -266,11 +285,14 @@ impl LocalDisk {
             if e == rustix::io::Errno::NOENT {
                 return self.not_there();
             }
-            Error::Failed(format!(
-                "the Store {} takes no writes: {}",
-                self.root.display(),
-                std::io::Error::from(e)
-            ))
+            Error::Unusable(
+                Unusable::TakesNoWrites,
+                format!(
+                    "the Store {} takes no writes: {}",
+                    self.root.display(),
+                    std::io::Error::from(e)
+                ),
+            )
         })
     }
 
@@ -298,17 +320,23 @@ impl LocalDisk {
     }
 
     fn not_there(&self) -> Error {
-        Error::Failed(format!(
-            "the Store {} is not there; is its disk connected?",
-            self.root.display()
-        ))
+        Error::Unusable(
+            Unusable::NotThere,
+            format!(
+                "the Store {} is not there; is its disk connected?",
+                self.root.display()
+            ),
+        )
     }
 
     fn another(&self) -> Error {
-        Error::Failed(format!(
-            "{} holds another Store, of this or another Library",
-            self.root.display()
-        ))
+        Error::Unusable(
+            Unusable::AnotherStore,
+            format!(
+                "{} holds another Store, of this or another Library",
+                self.root.display()
+            ),
+        )
     }
 
     fn io(&self, e: std::io::Error) -> Error {

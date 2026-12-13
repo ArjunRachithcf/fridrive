@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
     Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
-    Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, PROTOCOL_VERSION,
-    Pushed, Recover, Recovered, RemoveDevice, RemoveStore, Response, Restore, Review, RpcError,
-    Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, Status, StoreEntry,
-    StoreRemoved, StoreStatus, SyncStatus, Unmeetable, VersionEntry, VersionsOf, WaitedIn,
-    WaitsFor, home, method, read_line, socket_path,
+    Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, Next,
+    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Recover, Recovered, RemoveDevice, RemoveStore,
+    Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
+    ShortFile, Status, StoreEntry, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Unmeetable,
+    VersionEntry, VersionsOf, WaitedIn, WaitsFor, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -135,7 +135,9 @@ impl Agent {
                 short: Vec::new(),
                 questions: 0,
                 problems: Vec::new(),
+                why_incomplete: Vec::new(),
                 stopped: None,
+                why_stopped: None,
                 takeover: None,
                 joins_asked: Vec::new(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
@@ -184,13 +186,18 @@ impl Agent {
         .map_err(internal)?;
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
-            problems.push(format!(
-                "Device {} says this Device was removed from the Library; if so, it \
-                 stops once it sees the removal, and joins again with `fri join`",
-                &by.to_string()[..8]
-            ));
+            problems.push(Problem {
+                kind: ProblemKind::RemovedBy,
+                path: None,
+                device: Some(by.to_string()),
+                what: format!(
+                    "Device {} says this Device was removed from the Library; if so, it \
+                     stops once it sees the removal, and can then join again as a new Device",
+                    &by.to_string()[..8]
+                ),
+            });
         }
-        let stopped = library.stopped().map_err(internal)?;
+        let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
         let vault_disk = disk::of(&self.home).ok();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
@@ -223,8 +230,10 @@ impl Agent {
             unmeetable,
             files_short,
             short,
-            problems,
+            problems: problems.iter().map(|p| p.what.clone()).collect(),
+            why_incomplete: problems,
             stopped,
+            why_stopped,
             takeover: library.takeover().map_err(internal)?,
             joins_asked: joins_asked(library),
             // Read with the Library held, as events are sent (`events`).
@@ -435,7 +444,13 @@ impl Agent {
         let folders = self.folders().await?;
         match folders.restore(file, at_ms).await {
             Ok(restored) => Ok(to_value(restored)),
-            Err(RestoreError::NotFound(why)) => Err(rpc_error(RpcError::NOT_FOUND, why)),
+            Err(RestoreError::NotFound(why, next)) => {
+                let error = rpc_error(RpcError::NOT_FOUND, why);
+                Err(match next {
+                    Some(next) => error.next(next),
+                    None => error,
+                })
+            }
             Err(RestoreError::Busy(why)) => Err(rpc_error(RpcError::BUSY, why)),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
         }
@@ -869,7 +884,7 @@ impl Agent {
                 undone.await.map_err(|e| e.to_string())??;
                 return Err(format!(
                     "{why}; the Library made for it was put aside. Join again with a new \
-                     invite (`fri invite` there)"
+                     invite from that Device"
                 ));
             }
             // This Device takes the Library's changes, over as many paced
@@ -966,10 +981,11 @@ impl Agent {
     /// be on this Device.
     async fn join_finish(&self) -> Result<Value, RpcError> {
         let Some(joining) = self.joining.lock().await.take() else {
-            return Err(rpc_error(
-                RpcError::JOIN_FAILED,
-                "no request to join is out; run `fri join <ticket>` first",
-            ));
+            return Err(
+                rpc_error(RpcError::JOIN_FAILED, "no request to join is out").next(Next::Join {
+                    through: Vec::new(),
+                }),
+            );
         };
         match joining.await {
             Ok(Ok(())) => Ok(Value::Null),
@@ -993,9 +1009,11 @@ impl Agent {
                     return Ok(to_value(Approved {
                         device: library.device.to_string(),
                         replaced: None,
-                        taken_over,
+                        taken_over: taken_over.stores,
+                        taken_over_stores: taken_over.waiting,
                         confirmed: true,
                         gives_up: Vec::new(),
+                        gives_up_stores: Vec::new(),
                     }));
                 }
                 if let Some(pending) = library.pending_takeover().map_err(internal)?
@@ -1006,8 +1024,11 @@ impl Agent {
                         RpcError::JOIN_FAILED,
                         "this code was already typed back here, so recovery is confirmed; \
                          a Device of this Library still running approves this one with it \
-                         after `fri invite` there and `fri join <ticket>` here",
-                    ));
+                         when this one asks it to join",
+                    )
+                    .next(Next::Join {
+                        through: Vec::new(),
+                    }));
                 }
                 (
                     library.links.clone(),
@@ -1028,11 +1049,15 @@ impl Agent {
                 // A recovered Device takes over the Stores it waits for
                 // that this Device reaches: said, so the user sees it.
                 let stores = catalog.read(Stores).map_err(internal)?;
-                let gives_up = (stores.iter())
+                let gives_up: Vec<TakenStore> = (stores.iter())
                     .filter(|s| approved.stores.contains(&s.store))
                     .filter_map(|s| match &s.kind {
                         StoreKind::Proton { device, folder } if *device == this => {
-                            Some(format!("{folder} in Proton Drive"))
+                            Some(TakenStore {
+                                store: s.store.to_string(),
+                                folder: folder.clone(),
+                                device: None,
+                            })
                         }
                         _ => None,
                     })
@@ -1041,8 +1066,12 @@ impl Agent {
                     device: approved.device.to_string(),
                     replaced: approved.replaced.map(|d| d.to_string()),
                     taken_over: Vec::new(),
+                    taken_over_stores: Vec::new(),
                     confirmed: false,
-                    gives_up,
+                    gives_up: (gives_up.iter())
+                        .map(|s| format!("{} in Proton Drive", s.folder))
+                        .collect(),
+                    gives_up_stores: gives_up,
                 }))
             }
             Err(link::Refusal::NotFound) => Err(rpc_error(
@@ -1050,6 +1079,14 @@ impl Agent {
                 format!("no Device is asking to join with the code {code}"),
             )),
             Err(link::Refusal::Failed(why)) => Err(rpc_error(RpcError::JOIN_FAILED, why)),
+            Err(link::Refusal::Replacing { why, old }) => {
+                Err(
+                    rpc_error(RpcError::JOIN_FAILED, why).next(Next::ApproveReplacing {
+                        code,
+                        replacing: old.to_string(),
+                    }),
+                )
+            }
         }
     }
 
@@ -1164,7 +1201,10 @@ impl Agent {
         Ok(to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
-            warnings: read.warnings.into_iter().chain(notes.left_out).collect(),
+            warnings: (read.warnings.iter().chain(&notes.left_out))
+                .map(|w| w.what.clone())
+                .collect(),
+            left_out: read.warnings.into_iter().chain(notes.left_out).collect(),
             takeover: notes.takeover,
         }))
     }
@@ -1250,7 +1290,7 @@ impl Agent {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
-                    format!("no Store of this Library is {named:?}; `fri status` lists them"),
+                    format!("no Store of this Library is {named:?}"),
                 ));
             }
             [one] => one,
@@ -1266,12 +1306,13 @@ impl Agent {
             }
         };
         let store = match &record.kind {
-            StoreKind::Vault { .. } => {
+            StoreKind::Vault { device, .. } => {
                 return Err(invalid(
-                    "a Device's Vault is not retired; remove its Device instead, with \
-                     `fri devices remove`"
-                        .into(),
-                ));
+                    "a Device's Vault is not retired; remove its Device instead".into(),
+                )
+                .next(Next::RemoveDevice {
+                    device: device.to_string(),
+                }));
             }
             StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path: path.clone() },
             StoreKind::Proton { folder, .. } => StoreEntry::Proton {
@@ -1283,9 +1324,12 @@ impl Agent {
         if versions_lost > 0 && !lost {
             return Err(invalid(format!(
                 "{versions_lost} Versions have their only Copy in {named}; retiring it loses \
-                 them. Connect it to keep them, or if it is gone for good, retire it anyway \
-                 with `fri store remove --lost {named}`"
-            )));
+                 them. Connect it to keep them, or if it is gone for good, retire it anyway, \
+                 losing them"
+            ))
+            .next(Next::RemoveStoreLost {
+                store: record.store.to_string(),
+            }));
         }
         let copies_lost = (placements.iter())
             .filter(|p| p.stores.contains(&record.store))
@@ -1491,10 +1535,12 @@ fn minted_by_another(
                 "{place} is already a Store of this Library, added by Device {minter}, \
                  whose record of it has not reached this Device yet; its Copies count \
                  once. Try again once that Device has synced with this one; if it is \
-                 gone for good, remove it with `fri devices remove {minter}` and add \
-                 the place again"
+                 gone for good, remove that Device and add the place again"
             ),
-        )),
+        )
+        .next(Next::RemoveDevice {
+            device: minter.to_string(),
+        })),
         _ => Ok(()),
     }
 }
@@ -1895,7 +1941,7 @@ fn library_exists() -> RpcError {
 fn no_library() -> RpcError {
     rpc_error(
         RpcError::NO_LIBRARY,
-        "there is no Library on this Device yet; run `fri init` first",
+        "there is no Library on this Device yet",
     )
 }
 
@@ -2116,8 +2162,5 @@ async fn answer(agent: &Agent, line: &[u8]) -> (Option<Response>, bool) {
 }
 
 fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
-    RpcError {
-        code,
-        message: message.into(),
-    }
+    RpcError::new(code, message)
 }

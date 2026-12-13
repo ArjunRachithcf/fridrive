@@ -819,7 +819,7 @@ impl Shared {
     /// change when they are next asked. Whether it is full is left to that
     /// question: a disk that just refused a large pack may not have given
     /// back its room yet, and would be shown full for a moment.
-    fn store_failed(&self, id: StoreId, store: &Reached, why: &str) {
+    fn store_failed(&self, id: StoreId, store: &Reached, why: &fridrive_store::Error) {
         let unusable = Some(store)
             .filter(|s| matches!(s, Reached::Disk(_)) && s.reach().is_ok())
             .and_then(|s| s.writable())
@@ -827,7 +827,7 @@ impl Shared {
         match unusable {
             Some(e) => {
                 lock(&self.state).unusable.insert(id);
-                self.fails(id, &e.to_string());
+                self.fails(id, &e);
             }
             None => self.fails(id, why),
         }
@@ -836,7 +836,7 @@ impl Shared {
     /// `store` is shown failing for `why`, and left out for a while: longer
     /// each time it fails again once tried. A disk found unusable is tried
     /// again when it is usable, not at a set time.
-    fn fails(&self, store: StoreId, why: &str) {
+    fn fails(&self, store: StoreId, why: &fridrive_store::Error) {
         let wait = self.retries.failed(store);
         let unusable = lock(&self.state).unusable.contains(&store);
         if self.health.store_failed(store, why) {
@@ -1401,7 +1401,7 @@ impl Mover {
                     state.unusable.insert(record.store);
                     changed |= self.shared.retries.left(record.store).is_none();
                     drop(state);
-                    self.shared.fails(record.store, &e.to_string());
+                    self.shared.fails(record.store, &e);
                     // Full or taking no writes, it is there all the same.
                     if store.reach().is_ok() {
                         self.shared.health.store_seen(record.store);
@@ -1710,7 +1710,8 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
 fn no_room(shared: &Shared, keeping: &mut Keeping, job: JobId, why: &str) {
     let vault = shared.here.vault_store;
     keeping.no_room.insert(job);
-    shared.health.store_failed(vault, why);
+    let full = fridrive_store::Error::Unusable(fridrive_store::Unusable::Full, why.to_owned());
+    shared.health.store_failed(vault, &full);
     if let Some(failing) = shared.health.alert(vault)
         && lock(&shared.state).alerted.insert(vault)
     {
@@ -1739,7 +1740,7 @@ enum Fetched {
 /// Why Jobs were not done.
 enum Failed {
     /// The Store failed; it is left out for a while.
-    Store(String),
+    Store(fridrive_store::Error),
     /// Another Device claimed the Jobs, or they ended.
     Lost,
     /// The Catalog could not be read or written; tried again soon.
@@ -2025,7 +2026,14 @@ impl Worker {
             for list in [&mut todo, &mut group, &mut fetched] {
                 match self.renew(list) {
                     Ok(()) | Err(Failed::Lost) => {}
-                    Err(Failed::Catalog(e) | Failed::Store(e) | Failed::Other(e)) => {
+                    Err(Failed::Catalog(e) | Failed::Other(e)) => {
+                        self.say(format!(
+                            "cannot copy a Version to Store {}: {e}",
+                            self.store
+                        ));
+                        return Next::After(self.catalog_wait());
+                    }
+                    Err(Failed::Store(e)) => {
                         self.say(format!(
                             "cannot copy a Version to Store {}: {e}",
                             self.store
@@ -2368,7 +2376,7 @@ impl Worker {
                 break;
             }
             let held: HashSet<PackName> = (store.list())
-                .map_err(|e| Failed::Store(e.to_string()))?
+                .map_err(Failed::Store)?
                 .into_iter()
                 .map(|l| l.name)
                 .collect();
@@ -2453,7 +2461,7 @@ impl Worker {
                     self.drop_needing(group, n, true, &e.to_string());
                 }
                 Err(e) => {
-                    failed.get_or_insert(e.to_string());
+                    failed.get_or_insert(e);
                 }
             }
         }
@@ -2572,7 +2580,7 @@ impl Worker {
         let held = match store.list() {
             Ok(held) => held,
             Err(e) => {
-                shared.store_failed(record.store, store, &e.to_string());
+                shared.store_failed(record.store, store, &e);
                 return Ok((lost, false));
             }
         };
@@ -2606,7 +2614,7 @@ impl Worker {
         let damaged = match self.damaged(store, &needed, &held) {
             Ok(damaged) => damaged,
             Err(e) => {
-                shared.store_failed(record.store, store, &e);
+                shared.store_failed(record.store, store, &fridrive_store::Error::Failed(e));
                 return Ok((lost, false));
             }
         };
@@ -2657,7 +2665,7 @@ impl Worker {
                     .map_err(|e| e.to_string())
                     .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
                 if let Err(e) = deleted {
-                    shared.store_failed(record.store, store, &e);
+                    shared.store_failed(record.store, store, &fridrive_store::Error::Failed(e));
                     // The rest of the Store is not checked now.
                     return Ok((lost, false));
                 }

@@ -13,7 +13,7 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, Placements, StoreId, StoreKind, StoreRecord, Stores,
     SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, RpcError, Rule, Status, socket_path};
+use fridrive_protocol::{Client, ClientError, Next, RpcError, Rule, Status, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -176,6 +176,7 @@ fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
         Err(ClientError::Rpc(RpcError {
             code: RpcError::INVALID_PARAMS,
             message,
+            ..
         })) => message,
         other => panic!("expected INVALID_PARAMS, got {other:?}"),
     }
@@ -333,12 +334,9 @@ async fn with_three_devices_a_copy_in_a_shared_store_counts_once_everywhere() {
     }
 }
 
-fn busy<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
+fn busy<T: std::fmt::Debug>(result: Result<T, ClientError>) -> RpcError {
     match result {
-        Err(ClientError::Rpc(RpcError {
-            code: RpcError::BUSY,
-            message,
-        })) => message,
+        Err(ClientError::Rpc(e)) if e.code == RpcError::BUSY => e,
         other => panic!("expected BUSY, got {other:?}"),
     }
 }
@@ -349,7 +347,7 @@ fn not_yet(place: &str, home: &Path) -> String {
         "{place} is already a Store of this Library, added by Device {device}, whose \
          record of it has not reached this Device yet; its Copies count once. \
          Try again once that Device has synced with this one; if it is gone for \
-         good, remove it with `fri devices remove {device}` and add the place again",
+         good, remove that Device and add the place again",
         device = device_of(home)
     )
 }
@@ -391,9 +389,21 @@ async fn a_place_another_device_added_waits_for_its_store_to_reach_this_one() {
     let (b, marker) = added_while_away(&dirs).await;
 
     let why = busy(b.client().await.add_store(&dirs.shared, true).await);
-    assert_eq!(why, not_yet(&dirs.shared.display().to_string(), a_home));
+    assert_eq!(
+        why.message,
+        not_yet(&dirs.shared.display().to_string(), a_home)
+    );
+    // The step for a Device gone for good is said as data (ADR 0026).
+    let remove_a = Next::RemoveDevice {
+        device: device_of(a_home),
+    };
+    assert_eq!(why.next_step(), Some(&remove_a));
     let why = busy(b.client().await.add_proton_store(FOLDER).await);
-    assert_eq!(why, not_yet(&format!("{FOLDER} in Proton Drive"), a_home));
+    assert_eq!(
+        why.message,
+        not_yet(&format!("{FOLDER} in Proton Drive"), a_home)
+    );
+    assert_eq!(why.next_step(), Some(&remove_a));
     assert_eq!(stores_beyond_vaults(b_home), vec![]);
     assert_eq!(
         std::fs::read_to_string(dirs.shared.join("fridrive-store")).unwrap(),

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, FileVersions, Health, RpcError, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, FileVersions, Health, Next, ProblemKind, RpcError, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -294,6 +296,8 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
         "{}",
         e.message
     );
+    assert!(!e.message.contains("fri "), "{}", e.message);
+    assert_eq!(e.next_step(), Some(&Next::Versions { file: file.clone() }));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
     assert_eq!(agent.versions(&file).await.versions.len(), 1);
 
@@ -334,6 +338,14 @@ async fn restoring_into_a_missing_watched_folder_is_refused_and_trashes_nothing(
     assert_eq!(e.code, RpcError::BUSY);
     assert!(e.message.contains("is missing"), "{}", e.message);
     assert!(!folder.exists(), "the watched folder was recreated");
+    // `status` says it as data: the folder missing, to add again.
+    let status = agent.client().await.status().await.unwrap();
+    let missing = (status.why_incomplete.iter())
+        .find(|p| p.kind == ProblemKind::FolderMissing)
+        .expect("said as data");
+    assert_eq!(missing.path.as_deref(), Some(folder.as_path()));
+    assert!(!missing.what.contains("fri "), "{missing:?}");
+    assert_eq!(status.problems, std::slice::from_ref(&missing.what));
 
     std::fs::rename(&away, &folder).unwrap();
     std::fs::write(folder.join("c.txt"), "settles the return").unwrap();

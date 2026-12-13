@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{DeviceId, StoreId};
-use fridrive_protocol::Failing;
+use fridrive_protocol::{Failing, FailingKind};
 use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
@@ -72,6 +72,9 @@ struct Link {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Outage {
     since_ms: u64,
+    /// What fails, as `why` says; `Other` in a file from before kinds.
+    #[serde(default)]
+    kind: FailingKind,
     why: String,
     /// When it is tried next, if that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +100,7 @@ impl From<Outage> for Failing {
     fn from(o: Outage) -> Failing {
         Failing {
             since_ms: o.since_ms,
+            kind: o.kind,
             why: o.why,
             retry_ms: o.retry_ms,
         }
@@ -226,7 +230,7 @@ impl Health {
     pub fn sync_failed(&self, device: DeviceId, why: &str) -> bool {
         self.change(|kept| {
             let link = kept.devices.entry(device.to_string()).or_default();
-            failed(&mut link.failing, why)
+            failed(&mut link.failing, FailingKind::Unreachable, why)
         })
     }
 
@@ -246,11 +250,13 @@ impl Health {
         })
     }
 
-    /// `store` cannot be used. Returns whether that is news.
-    pub fn store_failed(&self, store: StoreId, why: &str) -> bool {
+    /// `store` cannot be used, for `why`. Returns whether that is news.
+    pub fn store_failed(&self, store: StoreId, why: &fridrive_store::Error) -> bool {
+        let kind = kind_of(why);
+        let why = why.to_string();
         self.change(|kept| {
             let mut outage = kept.stores.remove(&store.to_string());
-            let news = failed(&mut outage, why);
+            let news = failed(&mut outage, kind, &why);
             kept.stores.insert(store.to_string(), outage.expect("set"));
             news
         })
@@ -424,18 +430,33 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Notes a failure for `why`, keeping since when it has been failing.
-/// Returns whether it is news.
-fn failed(outage: &mut Option<Outage>, why: &str) -> bool {
+/// What a Store failing for `why` is said to fail for.
+fn kind_of(why: &fridrive_store::Error) -> FailingKind {
+    use fridrive_store::{Error, Unusable};
+    match why {
+        Error::Unusable(Unusable::NotThere, _) => FailingKind::NotThere,
+        Error::Unusable(Unusable::AnotherStore, _) => FailingKind::AnotherStore,
+        Error::Unusable(Unusable::TakesNoWrites, _) => FailingKind::TakesNoWrites,
+        Error::Unusable(Unusable::Full, _) => FailingKind::Full,
+        Error::SignedOut => FailingKind::SignedOut,
+        Error::Differs(_) | Error::Failed(_) => FailingKind::Other,
+    }
+}
+
+/// Notes a failure of `kind`, for `why`, keeping since when it has been
+/// failing. Returns whether it is news.
+fn failed(outage: &mut Option<Outage>, kind: FailingKind, why: &str) -> bool {
     match outage {
         Some(o) if o.why == why => false,
         Some(o) => {
             o.why = why.to_owned();
+            o.kind = kind;
             true
         }
         None => {
             *outage = Some(Outage {
                 since_ms: now_ms(),
+                kind,
                 why: why.to_owned(),
                 retry_ms: None,
                 put: false,
@@ -466,8 +487,8 @@ mod tests {
 
         // The Catalog's Copy found the disk gone; the Mover then found it
         // too full for a pack. A Catalog Copy put since clears nothing.
-        assert!(health.store_failed(store, "not there"));
-        assert!(health.store_failed(store, "disk full"));
+        assert!(health.store_failed(store, &fridrive_store::Error::Failed("not there".into())));
+        assert!(health.store_failed(store, &fridrive_store::Error::Failed("disk full".into())));
         assert!(!health.store_cleared(store, "not there"));
         assert_eq!(health.store(store).unwrap().why, "disk full");
 
@@ -486,9 +507,9 @@ mod tests {
 
         // A put failed; the Catalog's Copy then found the Store gone. A
         // Catalog Copy put since clears neither, nor does a restart.
-        assert!(health.store_failed(store, "no room left"));
+        assert!(health.store_failed(store, &fridrive_store::Error::Failed("no room left".into())));
         health.store_put_failed(store);
-        assert!(health.store_failed(store, "not there"));
+        assert!(health.store_failed(store, &fridrive_store::Error::Failed("not there".into())));
         assert!(!health.store_cleared(store, "not there"));
         let health = Health::open(path.clone());
         assert!(health.put_failing(store));

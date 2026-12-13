@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_protocol::{Client, Rule, Status, SyncStatus, socket_path};
+use fridrive_protocol::{Client, FailingKind, Rule, Status, SyncStatus, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -263,6 +263,8 @@ impl Shared {
             other(&a.status().await).failing.is_some() && other(&b.status().await).failing.is_some()
         })
         .await;
+        let failing = other(&a.status().await).failing.unwrap();
+        assert_eq!(failing.kind, FailingKind::Unreachable);
     }
 }
 

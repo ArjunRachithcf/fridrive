@@ -12,7 +12,8 @@ use fridrive_catalog::{
     Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    Client, ClientError, RpcError, Rule, Status, StoreEntry, StoreStatus, Takeover, socket_path,
+    Client, ClientError, FailingKind, LeftOutKind, RpcError, Rule, Status, StoreEntry, StoreStatus,
+    Takeover, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -1786,6 +1787,7 @@ async fn a_vault_with_no_room_says_so_and_the_next_vault_keeps_the_copy_after_a_
         .unwrap();
     let why = &vault.failing.as_ref().unwrap().why;
     assert!(why.contains("free"), "{why}");
+    assert_eq!(vault.failing.as_ref().unwrap().kind, FailingKind::Full);
     // Once its Job has waited a day, C keeps the Copy instead.
     every_version_has(&c_home, 1, 2).await;
     assert!(!packs(&c_home.join("vault/packs")).is_empty());
@@ -2539,9 +2541,28 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
         panic!("{:?}", alone.warnings)
     };
     assert!(
-        warning.contains("records as a folder in Proton Drive (recover with --proton"),
+        warning.contains("records as a folder in Proton Drive"),
         "{warning}"
     );
+    assert!(!warning.contains("--proton"), "{warning}");
+    // Said as data: the place given, and what the Store is instead.
+    let [left_out] = &alone.left_out[..] else {
+        panic!("{:?}", alone.left_out)
+    };
+    assert_eq!(left_out.kind, LeftOutKind::OtherKind);
+    assert_eq!(
+        left_out.place,
+        Some(StoreEntry::LocalDisk {
+            path: downloaded.clone()
+        })
+    );
+    assert_eq!(
+        left_out.instead,
+        Some(StoreEntry::Proton {
+            folder: FOLDER.to_owned()
+        })
+    );
+    assert!(left_out.store.is_some(), "{left_out:?}");
     drop(other);
     let recovered = client
         .recover_from(
@@ -2563,6 +2584,16 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
             downloaded.display()
         )
     );
+    let [left_out] = &recovered.left_out[..] else {
+        panic!("{:?}", recovered.left_out)
+    };
+    assert_eq!(left_out.kind, LeftOutKind::SameStore);
+    assert_eq!(
+        left_out.instead,
+        Some(StoreEntry::Proton {
+            folder: FOLDER.to_owned()
+        })
+    );
     // The lost Device's Store is not taken over yet: it waits for a code.
     let takeover = recovered.takeover.clone().expect("a takeover waiting");
     assert_eq!(takeover.code.len(), 7, "{}", takeover.code);
@@ -2570,6 +2601,19 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
         panic!("{:?}", takeover.stores)
     };
     assert!(store.starts_with("/my-files/FriDrive in Proton Drive, which Device "));
+    // As data too: the Store, its folder and the Device that reached it.
+    let [waiting] = &takeover.waiting[..] else {
+        panic!("{:?}", takeover.waiting)
+    };
+    assert_eq!(waiting.folder, FOLDER);
+    assert_eq!(Some(&waiting.store), left_out.store.as_ref());
+    assert!(
+        waiting
+            .device
+            .as_ref()
+            .is_some_and(|d| store.contains(&d[..8])),
+        "{waiting:?}"
+    );
     let files = client.files().await.unwrap().files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, tax);
@@ -2607,6 +2651,7 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
         .await
         .unwrap();
     assert_eq!(approved.taken_over, takeover.stores);
+    assert_eq!(approved.taken_over_stores, takeover.waiting);
     let status = client.status().await.unwrap();
     assert_eq!(status.takeover, None);
     assert_eq!(proton_of(&status).device, None, "{status:#?}");
@@ -2722,6 +2767,13 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     let approved = a_client.approve(&takeover.code, None).await.unwrap();
     assert_eq!(approved.device, r_id);
     assert_eq!(approved.gives_up, ["/my-files/FriDrive in Proton Drive"]);
+    let [gives_up] = &approved.gives_up_stores[..] else {
+        panic!("{:?}", approved.gives_up_stores)
+    };
+    assert_eq!(
+        (gives_up.folder.as_str(), &gives_up.device),
+        (FOLDER, &None)
+    );
     r_client.join_finish().await.unwrap();
 
     // R reaches A's Store now, and A learns so and stops reaching it. B's

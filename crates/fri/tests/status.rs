@@ -667,3 +667,29 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
+
+/// A watched folder gone missing is said with the command that adds it
+/// again, though the Agent names none (ADR 0026).
+#[test]
+fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched) = (root.join("home"), root.join("watched"));
+    std::fs::create_dir(&watched).unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    add(&home, &watched);
+
+    std::fs::rename(&watched, root.join("away")).unwrap();
+    let shown = status_until(&home, "the folder is shown missing", |s| {
+        s.contains("is missing")
+    });
+    assert!(
+        shown.contains(&format!(
+            "  {0} is missing, or another disk is there; if it is the right one, run \
+             `fri add {0}` again\n",
+            watched.display()
+        )),
+        "{shown}"
+    );
+}

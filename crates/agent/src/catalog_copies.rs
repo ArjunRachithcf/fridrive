@@ -241,9 +241,8 @@ impl Keeper {
                 Err(Failed::Store(e)) => {
                     let why = e.to_string();
                     if let Err(gone) = store.reach() {
-                        let gone = gone.to_string();
                         self.health.store_failed(record.store, &gone);
-                        self.unreached.insert(record.store, gone);
+                        self.unreached.insert(record.store, gone.to_string());
                     }
                     if self.failed.get(&record.store) != Some(&why) {
                         eprintln!(

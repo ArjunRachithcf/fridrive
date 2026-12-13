@@ -72,7 +72,7 @@ async fn first_device(home: &Path) -> RunningAgent {
 
 fn rpc_code(err: ClientError) -> (i64, String) {
     match err {
-        ClientError::Rpc(RpcError { code, message }) => (code, message),
+        ClientError::Rpc(RpcError { code, message, .. }) => (code, message),
         other => panic!("expected an RPC error, got {other}"),
     }
 }
@@ -1180,7 +1180,7 @@ async fn a_device_rejoining_through_one_that_never_heard_of_its_approval_leaves_
     // C removes it, so the user must name it, though C never listed it.
     let (_, why) = rpc_code(c_client.approve(&asked.code, None).await.unwrap_err());
     assert!(
-        why.contains("not listed here") && why.contains("--replacing"),
+        why.contains("not listed here") && why.contains("naming that Device"),
         "{why}"
     );
     let approved = c_client
