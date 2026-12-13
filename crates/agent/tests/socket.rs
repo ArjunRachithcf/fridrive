@@ -302,6 +302,45 @@ async fn each_init_asks_for_other_words() {
 }
 
 #[tokio::test]
+async fn words_not_in_a_list_are_refused_without_being_echoed() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let init = client.init().await.unwrap();
+    let secret = init.recovery_phrase[0].clone();
+    let err = client
+        .call::<serde_json::Value>("confirm_phrase", serde_json::json!({ "words": secret }))
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(err) = err else {
+        panic!("expected a refusal, got {err:?}");
+    };
+    assert_eq!(err.code, RpcError::INVALID_PARAMS);
+    assert_eq!(err.reason(), Reason::BadParams);
+    assert!(!err.message.contains(&secret), "{}", err.message);
+    // Still unconfirmed.
+    assert!(client.init().await.is_ok());
+}
+
+#[tokio::test]
+async fn words_typed_back_once_confirmed_change_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    let init = client.init().await.unwrap();
+    client
+        .confirm_phrase_with(&typed(&init.recovery_phrase, &init.check))
+        .await
+        .unwrap();
+    let words = [PhraseWord {
+        position: 1,
+        word: "not-a-word".into(),
+    }];
+    client.confirm_phrase_with(&words).await.unwrap();
+    assert!(client.init().await.is_err());
+}
+
+#[tokio::test]
 async fn after_a_restart_the_agent_says_which_words_it_asks_for() {
     let home = tempfile::tempdir().unwrap();
     let phrase = {

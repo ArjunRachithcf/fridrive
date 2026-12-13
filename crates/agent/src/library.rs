@@ -528,8 +528,9 @@ impl Library {
         if keys.join(PHRASE_SHOWN).exists() {
             return Ok(None);
         }
-        let key = read_key(&keys.join("library.key"))?;
-        let phrase = bip39::Mnemonic::from_entropy(&key).map_err(|e| e.to_string())?;
+        // The key and the Mnemonic are wiped when dropped too.
+        let key = zeroize::Zeroizing::new(read_key(&keys.join("library.key"))?);
+        let phrase = bip39::Mnemonic::from_entropy(&*key).map_err(|e| e.to_string())?;
         Ok(Some(zeroize::Zeroizing::new(
             phrase.words().map(str::to_owned).collect(),
         )))
@@ -1205,8 +1206,10 @@ fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    bytes
+    let bytes = zeroize::Zeroizing::new(
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    );
+    bytes[..]
         .try_into()
         .map_err(|_| format!("{} is not a 32-byte key", path.display()))
 }

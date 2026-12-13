@@ -1154,7 +1154,7 @@ pub struct StoreAdded {
 /// Result of the `init` call: the Recovery phrase. `init` keeps returning it
 /// until the client calls `confirm_phrase` after showing it; from then on
 /// `init` refuses with `LIBRARY_EXISTS` (ADR 0026, point 11).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Init {
     pub recovery_phrase: Vec<String>,
     /// The positions, counted from 1 and in order, of the words
@@ -1163,6 +1163,15 @@ pub struct Init {
     /// before; empty from an Agent that asks for no words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check: Vec<u32>,
+}
+
+impl std::fmt::Debug for Init {
+    /// Leaves the phrase out, so no log or failed test names it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Init")
+            .field("check", &self.check)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parameters of `confirm_phrase`: the words of the Recovery phrase at the

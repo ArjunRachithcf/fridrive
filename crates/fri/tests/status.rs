@@ -149,6 +149,36 @@ fn init_asks_again_for_a_word_typed_wrong() {
 }
 
 #[test]
+fn init_asks_for_new_words_when_another_init_came_meanwhile() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    let mut now_asked = Vec::new();
+    let out = common::init_typing(home.path(), |phrase, check| {
+        // Another `fri init`, stopped before typing, asks for others.
+        now_asked = loop {
+            let other = text(fri(home.path(), &["init"]).stdout);
+            let line = other.lines().find(|l| l.starts_with("To check")).unwrap();
+            let asked: Vec<u32> = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if !asked.iter().all(|p| check.contains(p)) {
+                break asked;
+            }
+        };
+        let word = |p: &u32| format!("{}\n", phrase[*p as usize - 1]);
+        let mut typed: String = check.iter().map(word).collect();
+        // Then the words it now asks for that were not typed already.
+        typed.extend(now_asked.iter().filter(|p| !check.contains(p)).map(word));
+        typed
+    });
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let shown = text(out.stdout);
+    assert!(shown.contains("\nNow type word"), "{shown}");
+    assert!(!shown.contains("again."), "{shown}");
+}
+
+#[test]
 fn init_stopped_before_the_words_are_typed_shows_the_phrase_again() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());

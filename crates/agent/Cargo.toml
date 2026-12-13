@@ -12,7 +12,7 @@ name = "fridrive-agent"
 path = "src/main.rs"
 
 [dependencies]
-bip39 = "3.0.0"
+bip39 = { version = "3.0.0", features = ["zeroize"] }
 ed25519-dalek = "3.0.0"
 fridrive-catalog = { path = "../catalog" }
 fridrive-planner = { path = "../planner" }

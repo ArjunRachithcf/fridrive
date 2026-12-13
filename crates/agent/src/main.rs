@@ -2639,8 +2639,11 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     // stops reading holds back only its own events (`events::forward`).
     let (out, mut lines) = tokio::sync::mpsc::channel::<Vec<u8>>(events::QUEUED);
     let writer = tokio::spawn(async move {
-        while let Some(line) = lines.recv().await {
-            if write.write_all(&line).await.is_err() {
+        while let Some(mut line) = lines.recv().await {
+            let written = write.write_all(&line).await;
+            // A reply can hold the Recovery phrase (`init`).
+            zeroize::Zeroize::zeroize(&mut line);
+            if written.is_err() {
                 break;
             }
         }
@@ -2689,11 +2692,15 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
                             let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
                             tokio::spawn(async move {
                                 let (key, op) = calls.plain();
-                                let result = agent.handle(&method, params, &op).await;
+                                let mut result = agent.handle(&method, params, &op).await;
                                 calls.end(key);
                                 drop(permit);
-                                if let Some(id) = id {
-                                    let _ = out.send(reply_line(&response(id, result))).await;
+                                match (id, &mut result) {
+                                    (Some(id), _) => {
+                                        let _ = out.send(reply_line(response(id, result))).await;
+                                    }
+                                    (None, Ok(value)) => fridrive_protocol::wipe(value),
+                                    (None, Err(_)) => {}
                                 }
                             });
                             None
@@ -2716,7 +2723,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
             Ok(Line::Closed) | Err(_) => break,
         };
         if let Some(reply) = reply
-            && out.send(reply_line(&reply)).await.is_err()
+            && out.send(reply_line(reply)).await.is_err()
         {
             break;
         }
@@ -2735,8 +2742,13 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let _ = writer.await;
 }
 
-fn reply_line(reply: &Response) -> Vec<u8> {
-    let mut line = serde_json::to_vec(reply).expect("a response always serialises");
+/// The line for `reply`; what it held is wiped, as `init`'s holds the
+/// Recovery phrase. The writer wipes the line once written.
+fn reply_line(mut reply: Response) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&reply).expect("a response always serialises");
+    if let Some(result) = reply.result.as_mut() {
+        fridrive_protocol::wipe(result);
+    }
     line.push(b'\n');
     line
 }
@@ -2793,7 +2805,7 @@ async fn start(
             operation: operation.clone(),
         });
         if out
-            .send(reply_line(&Response::ok(id, started)))
+            .send(reply_line(Response::ok(id, started)))
             .await
             .is_err()
         {
