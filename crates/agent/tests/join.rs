@@ -292,7 +292,7 @@ async fn a_device_asking_to_join_is_heard_with_the_code_to_compare() {
     );
     assert_eq!(
         a_client.status().await.unwrap().joins_asked,
-        [asking.clone()]
+        std::slice::from_ref(&asking)
     );
 
     let approved = a_client.approve(&asking.code, None).await.unwrap();

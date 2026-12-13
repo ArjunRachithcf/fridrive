@@ -1923,57 +1923,61 @@ fn retiring_alerts(
         let Some(since) = health.unseen_since(s.store) else {
             continue;
         };
-        let alert = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
+        let retire_ms = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
             None => continue,
-            Some(retire::Due::Warn { retire_ms }) => Alert {
-                id: format!("store_retiring:{}", s.store),
-                kind: AlertKind::StoreRetiring,
-                what: format!(
-                    "{name} will be retired on {} at the earliest",
-                    shown(retire_ms)
-                ),
-                since_ms: since,
-                why: format!(
-                    "This Device has not reached it since {}. The notice counts only while \
-                     FriDrive runs, so it is later if this Device is off. Once retired, its Copies no \
-                     longer count, and those the Rule needs are made again in other Stores. \
-                     Connect it before then to keep it; if it is gone for good, it can be \
-                     retired now",
-                    shown(since)
-                ),
-                store: Some(s.store.to_string()),
-                data: AlertData {
-                    retire_ms: Some(retire_ms),
-                    ..AlertData::default()
-                },
-            },
+            Some(retire::Due::Warn { retire_ms }) => retire_ms,
             Some(retire::Due::Retire) => {
                 let placements = match &placements {
                     Some(p) => p,
                     None => placements.insert(library.catalog.read(Placements)?),
                 };
                 let only = retire::only_copies(placements, s.store);
+                // Retired at the Mover's next look: still warned of until
+                // then, so the Alert ends once it is retired, not before.
                 if only == 0 {
-                    // Retired at the Mover's next look.
+                    now_ms
+                } else {
+                    alerts.push(Alert {
+                        id: format!("store_unreached:{}", s.store),
+                        kind: AlertKind::StoreUnreached,
+                        what: format!("{name} has not been reached since {}", shown(since)),
+                        since_ms: since,
+                        why: format!(
+                            "It holds the only Copy of {only} Versions, so it is not \
+                                 retired on its own. Connect it to keep them; if it is gone \
+                                 for good, they are lost with it"
+                        ),
+                        store: Some(s.store.to_string()),
+                        data: AlertData {
+                            only_copies: Some(only),
+                            ..AlertData::default()
+                        },
+                    });
                     continue;
                 }
-                Alert {
-                    id: format!("store_unreached:{}", s.store),
-                    kind: AlertKind::StoreUnreached,
-                    what: format!("{name} has not been reached since {}", shown(since)),
-                    since_ms: since,
-                    why: format!(
-                        "It holds the only Copy of {only} Versions, so it is not retired on \
-                         its own. Connect it to keep them; if it is gone for good, they are \
-                         lost with it"
-                    ),
-                    store: Some(s.store.to_string()),
-                    data: AlertData {
-                        only_copies: Some(only),
-                        ..AlertData::default()
-                    },
-                }
             }
+        };
+        let alert = Alert {
+            id: format!("store_retiring:{}", s.store),
+            kind: AlertKind::StoreRetiring,
+            what: format!(
+                "{name} will be retired on {} at the earliest",
+                shown(retire_ms)
+            ),
+            since_ms: since,
+            why: format!(
+                "This Device has not reached it since {}. The notice counts only while \
+                 FriDrive runs, so it is later if this Device is off. Once retired, its \
+                 Copies no longer count, and those the Rule needs are made again in other \
+                 Stores. Connect it before then to keep it; if it is gone for good, it can \
+                 be retired now",
+                shown(since)
+            ),
+            store: Some(s.store.to_string()),
+            data: AlertData {
+                retire_ms: Some(retire_ms),
+                ..AlertData::default()
+            },
         };
         alerts.push(alert);
     }
