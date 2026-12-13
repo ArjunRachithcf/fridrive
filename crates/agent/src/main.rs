@@ -798,7 +798,10 @@ impl Agent {
 
     /// Asks another Device to let this one join its Library; replies with
     /// the code once that Device holds the request. A request already out
-    /// is dropped. A Library that stopped joins again as a new Device, in
+    /// is dropped, unless the Device asked may have acted on it already: a
+    /// recovered Device's wait to be approved (ADR 0023), or a join handed
+    /// the Library. That one runs on, no longer waited for, so a takeover
+    /// approved meanwhile is still taken (#175). A Library that stopped joins again as a new Device, in
     /// place of the old one (ADR 0010). So does one that joined but never
     /// learned whether it was approved: the Device asked removes it, even
     /// one that holds no approval of it yet, so none that arrives later
@@ -806,7 +809,9 @@ impl Agent {
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
-        if let Some(earlier) = joining.take() {
+        if let Some(earlier) = joining.take()
+            && earlier.gate.cancel()
+        {
             earlier.waiting.abort();
         }
         if let Some(asked) = self.ask_approval(&ticket).await? {

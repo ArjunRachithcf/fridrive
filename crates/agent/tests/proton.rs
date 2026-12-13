@@ -2821,6 +2821,70 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
 }
 
 #[tokio::test]
+async fn a_second_join_never_drops_a_takeover_the_device_asked_approved_already() {
+    let dirs = dirs();
+    // A runs with its Proton Store, into which it passes C's File; C is
+    // lost.
+    let (a_home, a, c) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 8)).unwrap();
+    c.client().await.add(&dirs.watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [2] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(c);
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    // R never hears A's word that it approved it, and its Links can be cut,
+    // so it learns of the approval only once a sync goes through.
+    let r_home = dirs.home.with_file_name("recovered");
+    let cut = dirs.home.with_file_name("r-links-cut");
+    let r = start_with(
+        &r_home,
+        &dirs.cli,
+        &[
+            ("FRIDRIVE_TEST_JOIN_CUT", "lose_in"),
+            ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap()),
+        ],
+    )
+    .await;
+    let mut r_client = r.client().await;
+    let takeover = (r_client.recover_from(&phrase, &[], &[FOLDER.to_owned()]))
+        .await
+        .unwrap()
+        .takeover
+        .expect("a takeover waiting");
+    let ticket = a_client.invite().await.unwrap().ticket;
+    assert!(r_client.join(&ticket).await.unwrap().recovered);
+    std::fs::write(&cut, b"").unwrap();
+
+    // A approves R and gives up its Store before R has heard of it.
+    let approved = a_client.approve(&takeover.code, None).await.unwrap();
+    assert_eq!(approved.gives_up_stores.len(), 1);
+    // R asks again meanwhile, and cannot reach A this time.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let error = rpc_error(r_client.join(&ticket).await.unwrap_err());
+    assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
+
+    // The first wait ran on: once a sync tells R it was approved, R takes
+    // A's Store over, so some Device still reaches it.
+    std::fs::remove_file(&cut).unwrap();
+    let status = status_until(&mut r_client, |s| proton_at(s, FOLDER).device.is_none()).await;
+    let waiting = status.takeover.expect("C still unconfirmed");
+    assert!(waiting.stores.is_empty(), "{:?}", waiting.stores);
+}
+
+#[tokio::test]
 async fn a_lost_devices_vault_counts_until_the_code_is_typed_even_once_every_store_was_approved() {
     let dirs = dirs();
     // C keeps a File in its Vault; A passes it into A's Proton Store.
