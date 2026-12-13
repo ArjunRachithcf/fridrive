@@ -22,9 +22,12 @@
 //! packs under the next numbers, then is deleted. A forgotten pack keeps its place in the map and the index, as
 //! a Store may hold it, so the map still only grows. The chunks of a
 //! Version written are kept until `settle` says the Catalog has it, and
-//! those being read with `chunks` until the read ends. A chunk more than
-//! one write or `hold` put in the Vault is never dropped: another Version
-//! may need it that a Catalog rolled back does not name (#163).
+//! those being read with `chunks` until the read ends. Whatever the
+//! Catalog says, a chunk is dropped only when every put of it, by a write
+//! or `hold`, is matched by a Version let go with the same contents: the
+//! Vault counts the puts of each chunk by Version tag, and the Versions
+//! let go of each, in its own index, so a Catalog rolled back cannot make
+//! it drop a chunk another Version needs (#163, #167).
 //!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
@@ -443,6 +446,9 @@ pub struct Vault {
     /// Chunks of Versions written and not settled yet, with how many such
     /// writes hold each: `forget` keeps them.
     unsettled: HashMap<[u8; 32], usize>,
+    /// Writes since the Vault opened not yet counted as a Version
+    /// (`recorded`) nor discarded, by the tag of what each wrote.
+    uncounted: HashMap<[u8; 32], usize>,
     /// Chunks of Versions being read with `chunks`, with how many reads
     /// hold each: `forget` keeps them.
     reading: Arc<Mutex<HashMap<[u8; 32], usize>>>,
@@ -478,6 +484,8 @@ pub struct Forgot {
 pub struct Forgetting {
     vault: [u8; 16],
     wrap: XChaCha20Poly1305,
+    /// The Versions let go, by the caller's id for each.
+    let_go: HashMap<[u8; 16], Version>,
     dropped: HashSet<[u8; 32]>,
     needed: HashSet<[u8; 32]>,
 }
@@ -499,6 +507,14 @@ impl Forgetting {
                 .copied(),
         );
         Ok(())
+    }
+
+    /// The Version let go as `id` is not forgotten after all, as one held
+    /// here again: its chunks are kept, and it is not counted let go.
+    pub fn spare(&mut self, id: [u8; 16]) {
+        if let Some(version) = self.let_go.remove(&id) {
+            (self.needed).extend(version.chunks.iter().copied());
+        }
     }
 
     fn checked(&self, version: &Version) -> Result<()> {
@@ -659,25 +675,7 @@ impl Vault {
              -- when the Vault opens are deleted.
              CREATE TABLE IF NOT EXISTS rewriting (pack INTEGER PRIMARY KEY);",
         )?;
-        let counted: bool = index.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'held_twice')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !counted {
-            // Chunks stored before the Vault counted may have been put by
-            // any number of writes: all of them are taken as held twice,
-            // in the same transaction as the table, so never forgotten.
-            let tx = index.transaction()?;
-            tx.execute_batch(
-                "-- Chunks more than one write or `hold` put in the Vault: a
-                 -- Version besides any let go may need them, whatever the
-                 -- Catalog says, so `forget` never drops them (ADR 0025).
-                 CREATE TABLE held_twice (id BLOB PRIMARY KEY) WITHOUT ROWID;
-                 INSERT INTO held_twice (id) SELECT id FROM chunks;",
-            )?;
-            tx.commit()?;
-        }
+        count_puts(&mut index)?;
         let mut id = [0; 16];
         random(&mut id)?;
         index.execute("INSERT OR IGNORE INTO vault (one, id) VALUES (1, ?1)", [id])?;
@@ -718,6 +716,7 @@ impl Vault {
             writes: 0,
             gained: 0,
             unsettled: HashMap::new(),
+            uncounted: HashMap::new(),
             reading: Arc::new(Mutex::new(HashMap::new())),
             crash: None,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
@@ -766,17 +765,13 @@ impl Vault {
                 let closes = packed.own.then_some(packed.tail).flatten();
                 let filling = (!packed.own).then_some(packed.tail).flatten();
                 let gained = !packed.added.is_empty();
-                self.commit(
-                    &packed.added,
-                    &packed.again,
-                    closes,
-                    filling.map(|(n, _)| n),
-                )
-                .map(|()| (chunks, len, packed.tail, packed.own, gained))
+                let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
+                self.commit(&packed.added, (&chunks, &tag), closes, filling.map(|(n, _)| n))
+                    .map(|()| (chunks, len, tag, packed.tail, packed.own, gained))
             }
             Err(e) => Err(e),
         };
-        let (chunks, len, tail, own, gained) = match stored {
+        let (chunks, len, tag, tail, own, gained) = match stored {
             Ok(stored) => stored,
             Err(e) => {
                 if self.cut_to_tail().is_ok() {
@@ -803,7 +798,7 @@ impl Vault {
         for id in distinct(&chunks) {
             *self.unsettled.entry(id).or_default() += 1;
         }
-        let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
+        *self.uncounted.entry(tag).or_default() += 1;
         Ok(Version {
             key: key.clone(),
             chunks,
@@ -827,32 +822,175 @@ impl Vault {
         }
     }
 
+    /// Says the Catalog records, or is about to record, what `write`
+    /// returned as `version` as Version `id` held here, or as its Copy
+    /// here. The Vault then counts that Version: once let go, and only
+    /// then, it answers for the puts of that write (ADR 0025). A write
+    /// never counted keeps its chunks for good, costing space, never data.
+    ///
+    /// Refused, changing nothing, when no write of `version` since the
+    /// Vault opened is left uncounted, or `id` was counted with other
+    /// contents.
+    pub fn recorded(&mut self, id: [u8; 16], version: &Version) -> Result<()> {
+        if !self.uncounted.contains_key(&version.tag) {
+            return Err(Error("no write of this Version is left to count".into()));
+        }
+        let tx = self.index.transaction()?;
+        count(&tx, &id, &version.tag)?;
+        tx.commit()?;
+        take_one(&mut self.uncounted, &version.tag);
+        Ok(())
+    }
+
+    /// Says the Catalog will never record what `write` returned as
+    /// `version` as a Version or Copy held here, as for a read found torn,
+    /// or one whose contents are the File's newest Version already: it is
+    /// settled, and its put taken back, so it never keeps its chunks from
+    /// being forgotten. In place of `settle`, once for each `write` never
+    /// `recorded`.
+    ///
+    /// Refused, changing nothing, when no write of `version` since the
+    /// Vault opened is left uncounted.
+    pub fn discard(&mut self, version: &Version) -> Result<()> {
+        if !self.uncounted.contains_key(&version.tag) {
+            return Err(Error("no write of this Version is left to discard".into()));
+        }
+        let tx = self.index.transaction()?;
+        for id in distinct(&version.chunks) {
+            tx.execute(
+                "UPDATE puts SET n = n - 1 WHERE id = ?1 AND tag = ?2",
+                params![id, version.tag],
+            )?;
+            tx.execute(
+                "DELETE FROM puts WHERE id = ?1 AND tag = ?2 AND n <= 0",
+                params![id, version.tag],
+            )?;
+        }
+        tx.commit()?;
+        take_one(&mut self.uncounted, &version.tag);
+        self.settle(version);
+        Ok(())
+    }
+
     /// Says `version`, whose chunks the Vault already holds, is about to be
-    /// recorded held here as a new Version without a write, as a restore
-    /// of an older Version's contents is: its chunks are then never
-    /// forgotten, like those of any second write (ADR 0025). Call it
-    /// before the Catalog records it.
+    /// recorded held here as the new Version `id` without a write, as a
+    /// restore of an older Version's contents is: it puts its chunks, as a
+    /// write would, and is counted, so they are forgotten only once it is
+    /// let go too (ADR 0025). Call it before the Catalog records it.
     ///
     /// Refused, changing nothing, when a chunk of it is not held, as when
     /// the Version was forgotten meanwhile: it cannot be recorded held.
-    pub fn hold(&mut self, version: &Version) -> Result<()> {
+    pub fn hold(&mut self, id: [u8; 16], version: &Version) -> Result<()> {
         let tx = self.index.transaction()?;
-        for id in distinct(&version.chunks) {
-            let held = tx.execute(
-                "INSERT OR IGNORE INTO held_twice (id) SELECT id FROM chunks WHERE id = ?1",
-                [id],
-            )? == 1
-                || tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
-                    [id],
-                    |r| r.get::<_, bool>(0),
-                )?;
-            if !held {
+        for chunk in distinct(&version.chunks) {
+            if !held(&tx, &chunk)? {
                 return Err(Error("a chunk of this Version is missing".into()));
+            }
+            put(&tx, &chunk, &version.tag)?;
+        }
+        count(&tx, &id, &version.tag)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Says the Version `id`, `version`, whose chunks this Vault holds
+    /// whole, is about to be recorded held here again without a write, as
+    /// a Copy another Device recorded lost is. One counted and not let go
+    /// since is as it was. Any other takes back each let go of its chunks
+    /// that is still answered for, and puts each other chunk again, so it
+    /// is counted afresh: a chunk forgotten and stored again since, by
+    /// another write, is never taken as its own. Call it before the
+    /// Catalog records it.
+    ///
+    /// Refused, changing nothing, when a chunk of it is not held.
+    pub fn held_again(&mut self, id: [u8; 16], version: &Version) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for chunk in distinct(&version.chunks) {
+            if !held(&tx, &chunk)? {
+                return Err(Error("a chunk of this Version is missing".into()));
+            }
+        }
+        let counted: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted WHERE version = ?1 AND tag = ?2)",
+            params![id, version.tag],
+            |r| r.get(0),
+        )?;
+        if !counted {
+            for chunk in distinct(&version.chunks) {
+                let taken_back = tx.execute(
+                    "DELETE FROM let_go WHERE id = ?1 AND version = ?2 AND tag = ?3",
+                    params![chunk, id, version.tag],
+                )?;
+                if taken_back == 0 {
+                    put(&tx, &chunk, &version.tag)?;
+                }
+            }
+            count(&tx, &id, &version.tag)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What `write` would return for `content` under `key`, storing
+    /// nothing, as to tell whether a file holds a Version.
+    pub fn version_of(&self, key: &FileKey, content: impl Read) -> Result<Version> {
+        let keys = self.file_keys(key)?;
+        let (chunks, len) = cut(&keys, content, |_, _| Ok(()))?;
+        let tag = *list_tag(&keys.list, &chunks, len).as_bytes();
+        Ok(Version {
+            key: key.clone(),
+            chunks,
+            len,
+            tag,
+        })
+    }
+
+    /// Records each Version of `let_go` that is counted as answering for
+    /// one put of each of its chunks the Vault holds and has not pinned,
+    /// and counts it no more, all in one transaction: so a Version let go
+    /// again, as after a crash, or after its chunks went and others stored
+    /// them again, never answers twice, nor for another's put. A Version
+    /// not counted, as one written before the Vault counted, answers for
+    /// nothing.
+    fn record_let_go(&mut self, let_go: &HashMap<[u8; 16], Version>) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for (id, version) in let_go {
+            let counted = tx.execute(
+                "DELETE FROM counted WHERE version = ?1 AND tag = ?2",
+                params![id, version.tag],
+            )?;
+            if counted == 0 {
+                continue;
+            }
+            for chunk in distinct(&version.chunks) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO let_go (id, version, tag)
+                         SELECT ?1, ?2, ?3
+                         WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM pinned WHERE id = ?1)",
+                    params![chunk, id, version.tag],
+                )?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Whether no Version but those let go can need chunk `id`: it is not
+    /// pinned, and for each Version tag, its puts with that tag are at
+    /// most the Versions let go with that tag that answer for one. Every
+    /// Version held here put each of its chunks with its own tag, by its
+    /// own write or `hold`, and a Version answers only for a put it made
+    /// itself, once; so then every Version that has this chunk is let go.
+    fn freeable(&self, id: &[u8; 32]) -> Result<bool> {
+        let mut stmt = (self.index).prepare_cached(
+            "SELECT NOT EXISTS (SELECT 1 FROM pinned WHERE id = ?1)
+                AND NOT EXISTS (
+                    SELECT 1 FROM puts WHERE id = ?1
+                        AND n > (SELECT COUNT(*) FROM let_go
+                                 WHERE let_go.id = ?1 AND let_go.tag = puts.tag))",
+        )?;
+        Ok(stmt.query_row([id], |r| r.get(0))?)
     }
 
     /// Writes the contents of `version` to `out`, exactly as written, one
@@ -1123,17 +1261,24 @@ impl Vault {
     /// key, of any File, is then given to [`Forgetting::keep`], which
     /// needs no Vault: the Catalog is read while the Vault is free.
     ///
+    /// Each Version let go comes with an id of the caller's that tells it
+    /// from any other, the same at every try: two Versions with the same
+    /// contents are two Versions, and one let go again after a crash is
+    /// the same one.
+    ///
     /// Refused when a Version given has been altered.
-    pub fn forgetting(&self, let_go: &[Version]) -> Result<Forgetting> {
+    pub fn forgetting(&self, let_go: &[([u8; 16], Version)]) -> Result<Forgetting> {
         let mut plan = Forgetting {
             vault: self.id,
             wrap: self.wrap.clone(),
+            let_go: HashMap::new(),
             dropped: HashSet::new(),
             needed: HashSet::new(),
         };
-        for version in let_go {
+        for (id, version) in let_go {
             plan.checked(version)?;
             plan.dropped.extend(version.chunks.iter().copied());
+            plan.let_go.insert(*id, version.clone());
         }
         Ok(plan)
     }
@@ -1142,10 +1287,15 @@ impl Vault {
     /// that no Version it keeps, nor one of `busy`, needs: `busy`, those a
     /// worker may be putting into a Store now, whose packs are therefore
     /// never rewritten. Only a chunk of a Version let go is ever dropped,
-    /// and only one a single write put in the Vault, with no `hold` since;
-    /// the chunks of a write not settled yet, and of a Version being read
-    /// with `chunks`, are kept too. A Version written and settled after
-    /// `plan` was made is kept only once given to `plan`.
+    /// and only one each of whose puts, by a write or `hold`, a Version
+    /// let go with the same contents answers for, now or at an earlier
+    /// forget; the chunks of a write not settled yet, and of a Version
+    /// being read with `chunks`, are kept too. A Version written and
+    /// settled after `plan` was made is kept only once given to `plan`.
+    ///
+    /// Each Version let go is recorded as such in the index before
+    /// anything is dropped, once whatever the tries: a Version forgotten
+    /// again, after a crash, never answers for a put twice.
     ///
     /// A pack all of whose chunks are dropped is deleted, the pack being
     /// filled too. A closed pack at least half of whose bytes are dropped
@@ -1167,9 +1317,7 @@ impl Vault {
             return Err(Error("this was made to forget in another Vault".into()));
         }
         let Forgetting {
-            dropped,
-            mut needed,
-            ..
+            let_go, mut needed, ..
         } = plan;
         let mut busy_chunks: HashSet<[u8; 32]> = HashSet::new();
         for version in busy {
@@ -1177,17 +1325,19 @@ impl Vault {
             busy_chunks.extend(version.chunks.iter().copied());
         }
         needed.extend(busy_chunks.iter().copied());
+        self.record_let_go(&let_go)?;
+        let dropped: HashSet<[u8; 32]> = (let_go.values())
+            .flat_map(|v| v.chunks.iter().copied())
+            .collect();
         // A pack holding no chunk that may go gives nothing back.
         let mut packs: BTreeSet<u32> = BTreeSet::new();
-        {
-            let mut stmt = (self.index).prepare_cached(
-                "SELECT pack FROM chunks WHERE id = ?1
-                     AND NOT EXISTS (SELECT 1 FROM held_twice WHERE id = ?1)",
-            )?;
-            for id in dropped.difference(&needed) {
-                if let Some(n) = stmt.query_row([id], |r| r.get(0)).optional()? {
-                    packs.insert(n);
-                }
+        for id in dropped.difference(&needed) {
+            if !self.freeable(id)? {
+                continue;
+            }
+            let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
+            if let Some(n) = stmt.query_row([id], |r| r.get(0)).optional()? {
+                packs.insert(n);
             }
         }
         let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
@@ -1216,15 +1366,16 @@ impl Vault {
         by_pack: BTreeMap<u32, Vec<Placed>>,
     ) -> Result<Forgot> {
         let reading: HashSet<[u8; 32]> = lock(&self.reading).keys().copied().collect();
-        let mut twice = (self.index)
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM held_twice WHERE id = ?1)")?;
         let filling = self.filling();
         let mut waiting = false;
         let mut whole = Vec::new();
         let mut rewrite: Vec<(u32, Vec<Placed>)> = Vec::new();
+        // The chunks that go, whose counts then go with them.
+        let mut going: Vec<[u8; 32]> = Vec::new();
         for (n, rows) in by_pack {
             let (mut total, mut unused, mut holds_busy) = (0i64, 0i64, false);
             let mut kept = Vec::new();
+            let mut unused_ids = Vec::new();
             for row in rows {
                 let (id, _, _, size) = row;
                 total += size;
@@ -1232,7 +1383,7 @@ impl Vault {
                 if !dropped.contains(&id)
                     || needed.contains(&id)
                     || self.unsettled.contains_key(&id)
-                    || twice.query_row([id], |r| r.get::<_, bool>(0))?
+                    || !self.freeable(&id)?
                 {
                     kept.push(row);
                 } else if reading.contains(&id) {
@@ -1240,6 +1391,7 @@ impl Vault {
                     kept.push(row);
                 } else {
                     unused += size;
+                    unused_ids.push(id);
                 }
             }
             if unused == 0 {
@@ -1247,11 +1399,12 @@ impl Vault {
             }
             if kept.is_empty() {
                 whole.push(n);
+                going.extend(unused_ids);
             } else if Some(n) != filling && !holds_busy && unused * 2 >= total {
                 rewrite.push((n, kept));
+                going.extend(unused_ids);
             }
         }
-        drop(twice);
         if whole.is_empty() && rewrite.is_empty() {
             return Ok(Forgot { freed: 0, waiting });
         }
@@ -1288,6 +1441,11 @@ impl Vault {
                 "INSERT INTO chunks (id, pack, offset, len) VALUES (?1, ?2, ?3, ?4)",
                 params![id, n, offset, size],
             )?;
+        }
+        // A chunk stored again later starts its counts afresh.
+        for id in &going {
+            tx.execute("DELETE FROM puts WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM let_go WHERE id = ?1", [id])?;
         }
         for n in &made {
             tx.execute("INSERT INTO rewritten (pack) VALUES (?1)", [n])?;
@@ -1597,48 +1755,26 @@ impl Vault {
             _ => PACK_LIMIT_I64,
         };
         let mut packer = Packer::new(self, self.tail);
-        let mut chunks = Vec::new();
-        let mut len = 0u64;
         let mut seen = HashSet::new();
         // New chunks wait here until it is clear whether the whole Version
         // fits in the current pack; once it cannot, they go to fresh packs.
         let mut waiting: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut waiting_size = 0i64;
         let mut own_packs = false;
-        // Chunks the Vault already held: this write puts them a second time.
-        let mut again = Vec::new();
 
-        let cuts = StreamCDC::with_level_and_seed(
-            content,
-            MIN_CHUNK,
-            AVG_CHUNK,
-            MAX_CHUNK,
-            Normalization::Level1,
-            keys.cut,
-        );
-        for chunk in cuts {
-            let data = chunk
-                .map_err(|e| Error(format!("cannot read the content: {e}")))?
-                .data;
-            len += data.len() as u64;
-            let id = *blake3::keyed_hash(&keys.id, &data).as_bytes();
-            chunks.push(id);
+        let (chunks, len) = cut(keys, content, |id, data| {
             if !seen.insert(id) {
-                continue;
+                return Ok(());
             }
             let size = (data.len() + NONCE_LEN + TAG_LEN) as i64;
             match self.stored_size(&id)? {
-                Some(stored) if stored == size => {
-                    again.push(id);
-                    continue;
-                }
+                Some(stored) if stored == size => return Ok(()),
                 Some(_) => return Err(corrupt("a stored chunk has the wrong length")),
                 None => {}
             }
-            let blob = seal(&keys.seal, &data, &id)?;
+            let blob = seal(&keys.seal, data, &id)?;
             if own_packs {
-                packer.put(id, &blob, true)?;
-                continue;
+                return packer.put(id, &blob, true);
             }
             waiting_size += size;
             waiting.push((id, blob));
@@ -1648,35 +1784,35 @@ impl Vault {
                     packer.put(id, &blob, true)?;
                 }
             }
-        }
+            Ok(())
+        })?;
         for (id, blob) in waiting {
             packer.put(id, &blob, false)?;
         }
-        let mut packed = packer.finish()?;
-        packed.again = again;
-        Ok((chunks, len, packed))
+        Ok((chunks, len, packer.finish()?))
     }
 
     /// Records new chunks in the index; their packs are already on disk.
-    /// `again` are the chunks held before, now held twice. `closes` is the
-    /// last pack of a Version with packs of its own; `filling` the pack
-    /// being filled after the write, if any.
+    /// `put` is the Version written, by its chunks and tag: each of its
+    /// chunks is put once more with that tag. `closes` is the last pack of
+    /// a Version with packs of its own; `filling` the pack being filled
+    /// after the write, if any.
     fn commit(
         &mut self,
         added: &[Placed],
-        again: &[[u8; 32]],
+        (chunks, tag): (&[[u8; 32]], &[u8; 32]),
         closes: Option<(u32, i64)>,
         filling: Option<u32>,
     ) -> Result<()> {
         let tx = self.index.transaction()?;
-        for id in again {
-            tx.execute("INSERT OR IGNORE INTO held_twice (id) VALUES (?1)", [id])?;
-        }
         for (id, n, offset, size) in added {
             tx.execute(
                 "INSERT INTO chunks (id, pack, offset, len) VALUES (?1, ?2, ?3, ?4)",
                 params![id, n, offset, size],
             )?;
+        }
+        for id in distinct(chunks) {
+            put(&tx, &id, tag)?;
         }
         if let Some((n, _)) = closes {
             tx.execute("INSERT OR IGNORE INTO closed (pack) VALUES (?1)", [n])?;
@@ -1922,8 +2058,6 @@ struct Packed {
     /// Whether the Version has packs of its own.
     own: bool,
     added: Vec<Placed>,
-    /// Chunks the Vault held before this write.
-    again: Vec<[u8; 32]>,
 }
 
 /// Appends one Version's new chunks to packs.
@@ -2014,9 +2148,76 @@ impl<'a> Packer<'a> {
             tail: self.tail,
             own: self.own_from.is_some(),
             added: self.added,
-            again: Vec::new(),
         })
     }
+}
+
+/// Makes the tables that count each chunk's puts, the Versions counted
+/// and those let go of each chunk (ADR 0025), once, in one transaction.
+/// Every chunk held then is pinned, never forgotten: one from before
+/// #163 may have been put by any number of writes, and one #163 listed as
+/// put once may have been put by a Version since forgotten and stored
+/// again by another, which nothing can tell apart.
+///
+/// An Agent from before this one, run on the Vault meanwhile, makes its
+/// list again and writes without counting: every chunk on its list, which
+/// holds every chunk held when it started, and every chunk with no put
+/// counted, are pinned too.
+fn count_puts(index: &mut Connection) -> Result<()> {
+    let has = |index: &Connection, table: &str| -> Result<bool> {
+        Ok(index.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get(0),
+        )?)
+    };
+    let (counted, listed) = (has(index, "puts")?, has(index, "held_twice")?);
+    if counted && !listed {
+        return Ok(());
+    }
+    let tx = index.transaction()?;
+    if counted {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO pinned (id) SELECT id FROM held_twice;
+             INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
+                 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);
+             DELETE FROM puts WHERE id NOT IN (SELECT id FROM chunks);
+             DELETE FROM let_go WHERE id NOT IN (SELECT id FROM chunks);
+             DROP TABLE held_twice;",
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
+    tx.execute_batch(
+        "-- Chunks whose puts cannot be told: never forgotten.
+         CREATE TABLE pinned (id BLOB PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO pinned (id) SELECT id FROM chunks;
+         -- How many times a write or `hold` of a Version tagged `tag` put
+         -- each chunk held.
+         CREATE TABLE puts (
+             id  BLOB NOT NULL,
+             tag BLOB NOT NULL,
+             n   INTEGER NOT NULL,
+             PRIMARY KEY (id, tag)
+         ) WITHOUT ROWID;
+         -- Versions, by the caller's id, that put every chunk of theirs
+         -- and answer for none of those puts yet.
+         CREATE TABLE counted (
+             version BLOB PRIMARY KEY,
+             tag     BLOB NOT NULL
+         ) WITHOUT ROWID;
+         -- The Versions let go that answer for one put each of a chunk
+         -- held: rows go with the chunk.
+         CREATE TABLE let_go (
+             id      BLOB NOT NULL,
+             version BLOB NOT NULL,
+             tag     BLOB NOT NULL,
+             PRIMARY KEY (id, version)
+         ) WITHOUT ROWID;
+         DROP TABLE IF EXISTS held_twice;",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Finishes what a `forget` a crash cut short left: deletes the packs it
@@ -2087,6 +2288,83 @@ fn find_tail(index: &Connection) -> Result<(Tail, bool)> {
 }
 
 /// The ids of `chunks`, each once.
+/// Cuts `content` into chunks under `keys`, giving each to `each` with
+/// its id. Returns the ids in order, and the length.
+fn cut(
+    keys: &FileKeys,
+    content: impl Read,
+    mut each: impl FnMut([u8; 32], &[u8]) -> Result<()>,
+) -> Result<(Vec<[u8; 32]>, u64)> {
+    let mut chunks = Vec::new();
+    let mut len = 0u64;
+    let cuts = StreamCDC::with_level_and_seed(
+        content,
+        MIN_CHUNK,
+        AVG_CHUNK,
+        MAX_CHUNK,
+        Normalization::Level1,
+        keys.cut,
+    );
+    for chunk in cuts {
+        let data = chunk
+            .map_err(|e| Error(format!("cannot read the content: {e}")))?
+            .data;
+        len += data.len() as u64;
+        let id = *blake3::keyed_hash(&keys.id, &data).as_bytes();
+        chunks.push(id);
+        each(id, &data)?;
+    }
+    Ok((chunks, len))
+}
+
+/// Whether the Vault holds chunk `id`.
+fn held(index: &Connection, id: &[u8; 32]) -> Result<bool> {
+    Ok(index.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Counts Version `id`, tagged `tag`: it has put every chunk of it, and
+/// answers for none of those puts yet. Refused when `id` was counted with
+/// other contents.
+fn count(index: &Connection, id: &[u8; 16], tag: &[u8; 32]) -> Result<()> {
+    index.execute(
+        "INSERT OR IGNORE INTO counted (version, tag) VALUES (?1, ?2)",
+        params![id, tag],
+    )?;
+    let same: bool = index.query_row(
+        "SELECT tag = ?2 FROM counted WHERE version = ?1",
+        params![id, tag],
+        |r| r.get(0),
+    )?;
+    if !same {
+        return Err(Error("this Version was counted with other contents".into()));
+    }
+    Ok(())
+}
+
+/// Takes one from `tag`'s count in `counts`.
+fn take_one(counts: &mut HashMap<[u8; 32], usize>, tag: &[u8; 32]) {
+    if let Some(n) = counts.get_mut(tag) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(tag);
+        }
+    }
+}
+
+/// Counts one more put of chunk `id` by a Version tagged `tag`.
+fn put(index: &Connection, id: &[u8; 32], tag: &[u8; 32]) -> Result<()> {
+    index.execute(
+        "INSERT INTO puts (id, tag, n) VALUES (?1, ?2, 1)
+             ON CONFLICT (id, tag) DO UPDATE SET n = n + 1",
+        params![id, tag],
+    )?;
+    Ok(())
+}
+
 fn distinct(chunks: &[[u8; 32]]) -> HashSet<[u8; 32]> {
     chunks.iter().copied().collect()
 }
@@ -2187,6 +2465,7 @@ mod tests {
             let busy: HashSet<[u8; 32]> = (busy.iter())
                 .flat_map(|v| v.chunks.iter().copied())
                 .collect();
+            self.record_let_go(&let_go.iter().map(|v| (id_of(v), v.clone())).collect())?;
             let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
             {
                 let mut stmt = self
@@ -2201,6 +2480,12 @@ mod tests {
             }
             self.drop_unused(&dropped, &needed, &busy, by_pack)
         }
+    }
+
+    /// The id the Catalog records `version` under: one for each contents,
+    /// as every Version written here has contents of its own.
+    fn id_of(version: &Version) -> [u8; 16] {
+        version.tag[..16].try_into().unwrap()
     }
 
     struct Rng(u64);
@@ -2272,6 +2557,7 @@ mod tests {
                 let len = 300_000 + rng.below(200_000) as usize;
                 let content = [first.clone(), rng.bytes(len)].concat();
                 let version = vault.write(&key, content.as_slice()).unwrap();
+                vault.recorded(id_of(&version), &version).unwrap();
                 vault.settle(&version);
                 versions.push((version, content.clone()));
                 if rng.below(2) == 0 {
@@ -2315,7 +2601,8 @@ mod tests {
                 forgot.push(match as_before {
                     true => vault.forget_as_before(&let_go, &keep, &busy).unwrap(),
                     false => {
-                        let mut plan = vault.forgetting(&let_go).unwrap();
+                        let ids: Vec<_> = let_go.iter().map(|v| (id_of(v), v.clone())).collect();
+                        let mut plan = vault.forgetting(&ids).unwrap();
                         // In another order, some twice.
                         for v in keep.iter().rev().chain(keep.iter().step_by(2)) {
                             plan.keep(v).unwrap();

@@ -3,10 +3,11 @@
 //! Stores already hold still read through the map.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fridrive_vault::{ForgetCrash, Forgot, PackMap, Vault, Version};
+use fridrive_vault::{FileKey, ForgetCrash, Forgot, PackMap, Vault, Version};
 
 const LIBRARY_KEY: [u8; 32] = [7; 32];
 const MIB: usize = 1024 * 1024;
@@ -78,14 +79,48 @@ fn is_prefix(first: &PackMap, later: &PackMap) -> bool {
 fn written(vault: &mut Vault, content: &[u8]) -> Version {
     let key = vault.new_file_key().unwrap();
     let version = vault.write(&key, content).unwrap();
-    vault.settle(&version);
+    settled(vault, &version);
     version
+}
+
+/// Settles `version`, just written, as once the Catalog recorded it as the
+/// Version `id_of(version)`.
+fn settled(vault: &mut Vault, version: &Version) {
+    settled_as(vault, id_of(version), version);
+}
+
+/// Settles `version`, just written, as once the Catalog recorded it as the
+/// Version `id`.
+fn settled_as(vault: &mut Vault, id: [u8; 16], version: &Version) {
+    vault.recorded(id, version).unwrap();
+    vault.settle(version);
+}
+
+/// An id for `version`, the same for the same contents: as many tests
+/// let go of each Version once.
+fn id_of(version: &Version) -> [u8; 16] {
+    let mut hasher = std::hash::DefaultHasher::new();
+    format!("{version:?}").hash(&mut hasher);
+    let h = hasher.finish().to_le_bytes();
+    [h, h].concat().try_into().unwrap()
 }
 
 /// Forgets `let_go`, keeping `keep` and `busy`.
 fn forget(
     vault: &mut Vault,
     let_go: &[Version],
+    keep: &[Version],
+    busy: &[Version],
+) -> fridrive_vault::Result<Forgot> {
+    let let_go: Vec<_> = let_go.iter().map(|v| (id_of(v), v.clone())).collect();
+    forget_as(vault, &let_go, keep, busy)
+}
+
+/// Forgets `let_go`, each Version with the id given, keeping `keep` and
+/// `busy`.
+fn forget_as(
+    vault: &mut Vault,
+    let_go: &[([u8; 16], Version)],
     keep: &[Version],
     busy: &[Version],
 ) -> fridrive_vault::Result<Forgot> {
@@ -280,7 +315,7 @@ fn a_version_written_but_not_settled_is_never_forgotten() {
     // Not recorded yet, as between a save and its Catalog write.
     forget(&mut vault, std::slice::from_ref(&v1), &[], &[]).unwrap();
     assert_eq!(read(&vault, &v1), first);
-    vault.settle(&v1);
+    settled(&mut vault, &v1);
 
     // A next Version of the same File shares its chunks; written while the
     // first is released, it keeps them.
@@ -289,7 +324,7 @@ fn a_version_written_but_not_settled_is_never_forgotten() {
     let v2 = vault.write(&key, second.as_slice()).unwrap();
     forget(&mut vault, std::slice::from_ref(&v1), &[], &[]).unwrap();
     assert_eq!(read(&vault, &v2), second);
-    vault.settle(&v2);
+    settled(&mut vault, &v2);
     forget(
         &mut vault,
         std::slice::from_ref(&v1),
@@ -299,13 +334,10 @@ fn a_version_written_but_not_settled_is_never_forgotten() {
     .unwrap();
     assert_eq!(read(&vault, &v2), second);
 
-    // Both let go: the chunks the second write put again stay, as only
-    // the Vault's own count can tell they are not needed (ADR 0025).
+    // Both let go: the chunks they shared go too.
     forget(&mut vault, &[v1, v2], &[], &[]).unwrap();
-    // Written again, the chunks they shared are not stored again.
-    let before = pack_bytes(dir.path());
+    assert!(packs(dir.path()).is_empty());
     let again = vault.write(&key, second.as_slice()).unwrap();
-    assert!(pack_bytes(dir.path()) - before < second.len() as u64 - MIB as u64 / 4);
     assert_eq!(read(&vault, &again), second);
 }
 
@@ -316,7 +348,7 @@ fn a_forgotten_version_written_again_reads_back() {
     let content = noise(5 * MIB, 13);
     let key = vault.new_file_key().unwrap();
     let v = vault.write(&key, content.as_slice()).unwrap();
-    vault.settle(&v);
+    settled(&mut vault, &v);
     vault.close().unwrap();
     let old = vault.packs(&v).unwrap();
     forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
@@ -614,11 +646,11 @@ fn a_later_version_the_catalog_does_not_name_keeps_the_chunks_it_shares() {
     let key = vault.new_file_key().unwrap();
     let first = noise(3 * MIB, 40);
     let v1 = vault.write(&key, first.as_slice()).unwrap();
-    vault.settle(&v1);
+    settled(&mut vault, &v1);
     let mut second = first.clone();
     second[..100].copy_from_slice(&[0; 100]);
     let v2 = vault.write(&key, second.as_slice()).unwrap();
-    vault.settle(&v2);
+    settled(&mut vault, &v2);
     vault.close().unwrap();
 
     // As from a Catalog rolled back to before the second Version: it is
@@ -627,20 +659,319 @@ fn a_later_version_the_catalog_does_not_name_keeps_the_chunks_it_shares() {
     assert_eq!(read(&vault, &v2), second);
 }
 
+/// A File's first Version and a next one sharing every chunk of it but
+/// the first, both settled, the pack closed: the File key, then each
+/// Version and its contents.
+fn two_versions(vault: &mut Vault, seed: u64) -> (FileKey, [(Version, Vec<u8>); 2]) {
+    let key = vault.new_file_key().unwrap();
+    let first = noise(3 * MIB, seed);
+    let v1 = vault.write(&key, first.as_slice()).unwrap();
+    settled(vault, &v1);
+    let mut second = first.clone();
+    second[..100].copy_from_slice(&[0; 100]);
+    let v2 = vault.write(&key, second.as_slice()).unwrap();
+    settled(vault, &v2);
+    vault.close().unwrap();
+    (key, [(v1, first), (v2, second)])
+}
+
+/// Runs `sql` on the index of the Vault in `dir`, which must be closed.
+fn alter_index(dir: &Path, sql: &str) {
+    let index = rusqlite::Connection::open(dir.join("index.sqlite")).unwrap();
+    index.execute_batch(sql).unwrap();
+}
+
 #[test]
-fn a_version_held_again_without_a_write_keeps_its_chunks() {
+fn a_version_let_go_before_another_sharing_its_chunks_frees_them_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    let content = noise(3 * MIB, 41);
-    let v = written(&mut vault, &content);
+    let key = vault.new_file_key().unwrap();
+    let first = noise(3 * MIB, 45);
+    let v1 = vault.write(&key, first.as_slice()).unwrap();
+    settled(&mut vault, &v1);
+    let mut second = first.clone();
+    second[..100].copy_from_slice(&[0; 100]);
+    let v2 = vault.write(&key, second.as_slice()).unwrap();
+    settled(&mut vault, &v2);
+    // Let go with the first, so their pack is rewritten without either.
+    let other = written(&mut vault, &noise(6 * MIB, 57));
     vault.close().unwrap();
-    // Restored as a new Version of the same contents: one write, held
-    // twice.
-    vault.hold(&v).unwrap();
 
-    let forgot = forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+    forget(&mut vault, &[v1, other], std::slice::from_ref(&v2), &[]).unwrap();
+    assert_eq!(read(&vault, &v2), second);
+
+    // The first is forgotten, and named no more: the second, let go,
+    // takes the chunks they shared with it.
+    forget(&mut vault, std::slice::from_ref(&v2), &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn two_versions_with_the_same_contents_keep_their_chunks_while_one_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 46);
+    let v1 = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [1; 16], &v1);
+    let v2 = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [2; 16], &v2);
+    vault.close().unwrap();
+    assert_eq!(v1, v2, "the same contents make the same Version");
+
+    // As from a Catalog rolled back to before the second: only the first
+    // is let go, and nothing is named to keep. Let go again, as after a
+    // crash before the list was written, it is still one Version.
+    for _ in 0..3 {
+        let forgot = forget_as(&mut vault, &[([1; 16], v1.clone())], &[], &[]).unwrap();
+        assert_eq!(forgot.freed, 0);
+        assert_eq!(read(&vault, &v2), content);
+    }
+
+    // The second let go too: both are, so the chunks go.
+    forget_as(&mut vault, &[([2; 16], v2)], &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_crash_while_forgetting_never_counts_a_version_let_go_twice() {
+    for at in [ForgetCrash::BeforeCommit, ForgetCrash::AfterCommit] {
+        let dir = tempfile::tempdir().unwrap();
+        let content = noise(3 * MIB, 47);
+        let (v, w) = {
+            let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+            let key = vault.new_file_key().unwrap();
+            let v = vault.write(&key, content.as_slice()).unwrap();
+            settled_as(&mut vault, [1; 16], &v);
+            let again = vault.write(&key, content.as_slice()).unwrap();
+            settled_as(&mut vault, [2; 16], &again);
+            vault.close().unwrap();
+            // Wholly unused, so there is a pack to drop.
+            let w = vault.write(&key, noise(17 * MIB, 48).as_slice()).unwrap();
+            settled_as(&mut vault, [3; 16], &w);
+            vault.crash_while_forgetting(at);
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let let_go = [([1; 16], v.clone()), ([3; 16], w.clone())];
+                let _ = forget_as(&mut vault, &let_go, &[], &[]);
+            }));
+            assert!(crashed.is_err(), "{at:?}");
+            (v, w)
+        };
+
+        // Forgotten again after the crash, and again: the first Version
+        // is one, and the second, with the same contents, keeps them.
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        for _ in 0..2 {
+            let let_go = [([1; 16], v.clone()), ([3; 16], w.clone())];
+            forget_as(&mut vault, &let_go, &[], &[]).unwrap();
+            assert_eq!(read(&vault, &v), content, "{at:?}");
+        }
+        forget_as(&mut vault, &[([2; 16], v)], &[], &[]).unwrap();
+        assert!(packs(dir.path()).is_empty(), "{at:?}");
+    }
+}
+
+#[test]
+fn a_version_let_go_again_once_its_chunks_went_never_answers_for_another_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 58);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [1; 16], &v);
+    vault.close().unwrap();
+    forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+
+    // Saved again with the same contents, as a new Version.
+    let w = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [2; 16], &w);
+    vault.close().unwrap();
+    // The first still on the list, as when a read held some back or a
+    // crash came before the list was written: it answers for nothing.
+    for _ in 0..2 {
+        let forgot = forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+        assert_eq!(forgot.freed, 0);
+        assert_eq!(read(&vault, &w), content);
+    }
+    forget_as(&mut vault, &[([2; 16], w)], &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_version_never_counted_answers_for_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 59);
+    // Recorded by the Catalog, but a crash came before the Vault counted
+    // it, or an older Agent wrote it.
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    vault.settle(&v);
+    vault.close().unwrap();
+
+    let forgot = forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
     assert_eq!(forgot.freed, 0);
     assert_eq!(read(&vault, &v), content);
+}
+
+#[test]
+fn only_a_write_left_uncounted_can_be_counted_or_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let v = vault.write(&key, noise(MIB, 60).as_slice()).unwrap();
+    vault.recorded([1; 16], &v).unwrap();
+    assert!(vault.recorded([2; 16], &v).is_err());
+    assert!(vault.discard(&v).is_err());
+    vault.settle(&v);
+
+    // Not after the Vault opens again, nor under an id counted with other
+    // contents.
+    let w = vault.write(&key, noise(MIB, 63).as_slice()).unwrap();
+    assert!(vault.recorded([1; 16], &w).is_err());
+    let mut vault = {
+        drop(vault);
+        Vault::open(dir.path(), &LIBRARY_KEY).unwrap()
+    };
+    assert!(vault.recorded([3; 16], &w).is_err());
+    assert!(vault.discard(&w).is_err());
+}
+
+#[test]
+fn a_restored_version_keeps_its_chunks_until_it_is_let_go_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 41);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [1; 16], &v);
+    vault.close().unwrap();
+    // Restored as a new Version of the same contents: held twice, one
+    // write.
+    vault.hold([2; 16], &v).unwrap();
+
+    let forgot = forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(read(&vault, &v), content);
+
+    forget_as(&mut vault, &[([2; 16], v)], &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_write_never_recorded_keeps_nothing_once_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(6 * MIB, 49);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled(&mut vault, &v);
+    vault.close().unwrap();
+    // Read again unchanged: the File's newest Version already.
+    let unchanged = vault.write(&key, content.as_slice()).unwrap();
+    vault.discard(&unchanged).unwrap();
+    // A torn read, sharing every chunk but the first.
+    let mut torn = content.clone();
+    torn[..100].copy_from_slice(&[1; 100]);
+    let torn = vault.write(&key, torn.as_slice()).unwrap();
+    vault.discard(&torn).unwrap();
+
+    let forgot = forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+    assert!(forgot.freed >= content.len() as u64, "freed {}", forgot.freed);
+}
+
+#[test]
+fn a_version_told_from_a_file_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 50);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled(&mut vault, &v);
+    vault.close().unwrap();
+    let before = pack_bytes(dir.path());
+
+    assert_eq!(vault.version_of(&key, content.as_slice()).unwrap(), v);
+    let other = vault.version_of(&key, noise(MIB, 51).as_slice()).unwrap();
+    assert_ne!(other, v);
+    assert_eq!(pack_bytes(dir.path()), before);
+    assert!(vault.read(&other, Vec::new()).is_err(), "nothing stored");
+
+    forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_version_forgotten_then_held_again_keeps_its_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 52);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [1; 16], &v);
+    let again = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [2; 16], &again);
+    vault.close().unwrap();
+    // The first forgotten, its chunks kept for the second.
+    forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+
+    // Recorded held here again, as a Copy another Device recorded lost.
+    vault.held_again([1; 16], &v).unwrap();
+    forget_as(&mut vault, &[([2; 16], v.clone())], &[], &[]).unwrap();
+    assert_eq!(read(&vault, &v), content);
+
+    // Both let go.
+    let both = [([1; 16], v.clone()), ([2; 16], v)];
+    forget_as(&mut vault, &both, &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_version_whose_chunks_another_stored_again_keeps_them_once_held_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(3 * MIB, 62);
+    let v = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [1; 16], &v);
+    vault.close().unwrap();
+    forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+    // The same contents saved as a new Version store the chunks again.
+    let w = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [2; 16], &w);
+    vault.close().unwrap();
+
+    // The first, whole again, is recorded held here again; the second is
+    // let go.
+    vault.held_again([1; 16], &v).unwrap();
+    let forgot = forget_as(&mut vault, &[([2; 16], w)], &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(read(&vault, &v), content);
+}
+
+#[test]
+fn a_version_held_again_but_never_forgotten_still_goes_once_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let v = written(&mut vault, &noise(3 * MIB, 53));
+    vault.close().unwrap();
+    vault.held_again(id_of(&v), &v).unwrap();
+
+    forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+    assert!(packs(dir.path()).is_empty());
+}
+
+#[test]
+fn a_version_forgotten_cannot_be_held_again_without_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let v = written(&mut vault, &noise(3 * MIB, 44));
+    vault.close().unwrap();
+    forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+
+    assert!(vault.hold([2; 16], &v).is_err());
+    assert!(vault.held_again(id_of(&v), &v).is_err());
 }
 
 #[test]
@@ -652,10 +983,11 @@ fn chunks_stored_before_the_vault_counted_its_writes_are_never_forgotten() {
         vault.close().unwrap();
         v
     };
-    // An index from before: no count of the writes.
-    let index = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
-    index.execute("DROP TABLE held_twice", []).unwrap();
-    drop(index);
+    // An index from before #163: no count of the writes.
+    alter_index(
+        dir.path(),
+        "DROP TABLE puts; DROP TABLE let_go; DROP TABLE counted; DROP TABLE pinned;",
+    );
 
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
     let forgot = forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
@@ -669,12 +1001,69 @@ fn chunks_stored_before_the_vault_counted_its_writes_are_never_forgotten() {
 }
 
 #[test]
-fn a_version_forgotten_cannot_be_held_again_without_a_write() {
+fn every_chunk_a_vault_from_163_held_is_never_forgotten() {
     let dir = tempfile::tempdir().unwrap();
-    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    let v = written(&mut vault, &noise(3 * MIB, 44));
-    vault.close().unwrap();
-    forget(&mut vault, std::slice::from_ref(&v), &[], &[]).unwrap();
+    let (a, [(v1, _), (v2, _)]) = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let a = written(&mut vault, &noise(3 * MIB, 54));
+        vault.close().unwrap();
+        let (_, versions) = two_versions(&mut vault, 55);
+        (a, versions)
+    };
+    // The index as #163 left it: a list of the chunks put twice. One it
+    // did not list may yet have been put by a Version since forgotten, and
+    // stored again by another.
+    alter_index(
+        dir.path(),
+        "CREATE TABLE held_twice (id BLOB PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO held_twice SELECT id FROM puts GROUP BY id HAVING SUM(n) > 1;
+         DROP TABLE puts; DROP TABLE let_go; DROP TABLE counted; DROP TABLE pinned;",
+    );
 
-    assert!(vault.hold(&v).is_err());
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let forgot = forget(&mut vault, &[a, v1, v2], &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    // Written from now on, a Version is forgotten.
+    let w = written(&mut vault, &noise(3 * MIB, 63));
+    vault.close().unwrap();
+    let forgot = forget(&mut vault, std::slice::from_ref(&w), &[], &[]).unwrap();
+    assert!(forgot.freed >= 3 * MIB as u64);
+}
+
+#[test]
+fn chunks_an_older_agent_put_meanwhile_are_never_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = noise(3 * MIB, 56);
+    let (key, v, x) = {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        let v = vault.write(&key, noise(3 * MIB, 64).as_slice()).unwrap();
+        settled_as(&mut vault, [1; 16], &v);
+        vault.close().unwrap();
+        let x = vault.write(&key, content.as_slice()).unwrap();
+        vault.settle(&x);
+        vault.close().unwrap();
+        (key, v, x)
+    };
+    // An Agent from #163 ran on the Vault meanwhile: it listed every chunk
+    // held when it started, the first Version's, and wrote the second
+    // counting nothing.
+    alter_index(
+        dir.path(),
+        "CREATE TABLE held_twice (id BLOB PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO held_twice SELECT id FROM puts
+             WHERE tag = (SELECT tag FROM counted WHERE version = x'01010101010101010101010101010101');
+         DELETE FROM puts WHERE id NOT IN (SELECT id FROM held_twice);",
+    );
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let forgot = forget_as(&mut vault, &[([1; 16], v.clone())], &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    // The second's contents saved again, as a new Version, then let go.
+    let y = vault.write(&key, content.as_slice()).unwrap();
+    settled_as(&mut vault, [3; 16], &y);
+    vault.close().unwrap();
+    forget_as(&mut vault, &[([3; 16], y)], &[], &[]).unwrap();
+    assert_eq!(read(&vault, &x), content);
+    assert_eq!(read(&vault, &v), noise(3 * MIB, 64));
 }
