@@ -167,6 +167,12 @@ impl Op {
         }
     }
 
+    /// Whether this call was started as an operation, so its progress
+    /// reaches a client.
+    pub fn is_started(&self) -> bool {
+        self.told.is_some()
+    }
+
     /// Tells the connection that started this operation how far it got:
     /// at once for a new step or one done, otherwise now and then. Dropped
     /// if the connection is behind, never waited for.
@@ -189,7 +195,25 @@ impl Op {
             step,
             done,
             total,
+            url: None,
         }));
+    }
+
+    /// Tells the connection that started this operation the page `url`
+    /// to go to in `step`: waited for, never dropped, as the client
+    /// cannot go on without it.
+    pub async fn tell_url(&self, step: Step, url: String) {
+        let Some(teller) = &self.told else { return };
+        *teller.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, Instant::now()));
+        let _ = (teller.out)
+            .send(line(Event::OperationProgress {
+                operation: teller.operation.clone(),
+                step,
+                done: None,
+                total: None,
+                url: Some(url),
+            }))
+            .await;
     }
 }
 

@@ -86,6 +86,8 @@ pub struct Library {
     device_key: [u8; 32],
     /// Tells the Library's tasks to stop, for `close`.
     stop: watch::Sender<bool>,
+    /// When each Store left out after failing is tried again.
+    retries: Arc<Retries>,
     home: PathBuf,
 }
 
@@ -196,7 +198,7 @@ impl Library {
             device_key,
             id.clone(),
             library_key,
-            retries,
+            retries.clone(),
             stop.subscribe(),
         );
         Ok(Some(Library {
@@ -212,8 +214,15 @@ impl Library {
             library_key,
             device_key,
             stop,
+            retries,
             home: home.to_owned(),
         }))
+    }
+
+    /// Tries every Store left out after failing again now, as once the
+    /// Proton Drive CLI was signed in.
+    pub fn try_stores_now(&self) {
+        self.retries.try_now();
     }
 
     /// Stops every task of this Library and closes its Catalog and Vault,

@@ -157,6 +157,12 @@ pub mod method {
     pub const REMOVE_STORE: &str = "remove_store";
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
+    /// Signs the Proton Drive CLI in: the Agent runs its `auth login`,
+    /// which opens the browser, and ends once the user signed in there.
+    /// Runs only as an operation (`start`), which tells the page to sign
+    /// in at (`Step::SigningIn`, `url`); a plain call is refused
+    /// (`Reason::StartOnly`). FriDrive never sees the password.
+    pub const PROTON_SIGN_IN: &str = "proton_sign_in";
     pub const SUBSCRIBE: &str = "subscribe";
     /// Runs a long call as an operation: replies at once with its id, then
     /// tells its progress and its end as events (ADR 0026).
@@ -220,6 +226,14 @@ pub enum Event {
         /// How much the step has to do, in the same unit, where known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<u64>,
+        /// `signing_in`: the page to sign in at, for the client to show or
+        /// open when no browser opened, as when the Agent runs as a
+        /// service; it may be opened on another device. It holds a
+        /// one-time request for this sign-in: show it to the user only,
+        /// never log it. Never dropped, unlike other progress; one told
+        /// later takes the place of the one before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
     },
     /// An operation this connection started is over: its `result` is what
     /// the call would have replied, or its `error`, which for one stopped
@@ -239,7 +253,8 @@ pub enum Event {
 
 /// Parameters of `start`: a long call, by its method and parameters as
 /// it would be made itself. Only `add`, `get`, `recover`,
-/// `add_proton_store` and `join_finish` are started this way.
+/// `add_proton_store`, `proton_sign_in` and `join_finish` are started this
+/// way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
     pub method: String,
@@ -291,6 +306,9 @@ pub enum Step {
     CreatingStore,
     /// `join_finish`: the Device asked has yet to approve this one.
     WaitingForApproval,
+    /// `proton_sign_in`: the Proton Drive CLI waits for the user to sign
+    /// in, in the browser; `url` says where, once the CLI said it.
+    SigningIn,
     /// A step this client does not know, from a newer Agent.
     #[serde(other)]
     Other,
@@ -892,7 +910,8 @@ pub enum FailingKind {
     TakesNoWrites,
     /// The Store's disk, or the Vault's, has no room left.
     Full,
-    /// The Proton Drive CLI has no session; the user signs in again.
+    /// The Proton Drive CLI has no session; the user signs in again
+    /// (`proton_sign_in`), and the Store is tried again at once.
     SignedOut,
     /// Another Device cannot be reached, as when it is asleep or off the
     /// network.
@@ -1517,8 +1536,13 @@ pub enum Reason {
     /// It cannot be used as a Store for another reason, said in words, as
     /// when the Proton Drive CLI refused it (as `FailingKind::Other`).
     StoreUnusable,
-    /// The Proton Drive CLI has no session (`SIGNED_OUT`).
+    /// The Proton Drive CLI has no session (`SIGNED_OUT`): sign it in
+    /// with `proton_sign_in`, then try again.
     SignedOut,
+    /// `proton_sign_in` did not sign the CLI in: the sign-in was not
+    /// finished in time, or the CLI failed or is not there, as said in
+    /// words (`SIGNED_OUT`).
+    SignInFailed,
     /// Something is already there.
     AlreadyExists,
     /// It names no file, such as `/`.
@@ -1608,6 +1632,10 @@ pub enum Reason {
     /// `start` was given a method that is not a long call
     /// (`INVALID_PARAMS`).
     NotAnOperation,
+    /// The call runs only as an operation, by `start`, as a plain call
+    /// could not tell what it needs to, such as the page to sign in at
+    /// (`INVALID_PARAMS`).
+    StartOnly,
     /// No operation this connection started and still running has the id
     /// given (`NOT_FOUND`).
     NoSuchOperation,
@@ -1724,8 +1752,8 @@ impl RpcError {
     /// A recovery that did not go through: the Recovery phrase is wrong, or
     /// a folder given is not one of its Library's Stores. Nothing changed.
     pub const RECOVER_FAILED: i64 = -32007;
-    /// The Proton Drive CLI has no session; the user signs in with
-    /// `proton-drive auth login`, in the browser, and tries again.
+    /// The Proton Drive CLI has no session; the user signs in, in the
+    /// browser, through `proton_sign_in`, and tries again.
     pub const SIGNED_OUT: i64 = -32008;
     /// The operation was cancelled and changed nothing.
     pub const CANCELLED: i64 = -32009;
@@ -2005,6 +2033,19 @@ impl Client {
         operation: &str,
         mut progress: impl FnMut(Step, Option<u64>, Option<u64>),
     ) -> Result<T, ClientError> {
+        self.follow(operation, |step, done, total, _| {
+            progress(step, done, total)
+        })
+        .await
+    }
+
+    /// `wait`, telling `progress` also the page an operation names
+    /// (`Event::OperationProgress::url`).
+    async fn follow<T: DeserializeOwned>(
+        &mut self,
+        operation: &str,
+        mut progress: impl FnMut(Step, Option<u64>, Option<u64>, Option<&str>),
+    ) -> Result<T, ClientError> {
         let ended = loop {
             if let Some(ended) = self.ended.remove(operation) {
                 break ended;
@@ -2021,7 +2062,8 @@ impl Client {
                     step,
                     done,
                     total,
-                } if of == operation => progress(step, done, total),
+                    url,
+                } if of == operation => progress(step, done, total, url.as_deref()),
                 _ => self.keep(pushed),
             }
         };
@@ -2145,6 +2187,30 @@ impl Client {
             serde_json::to_value(params).expect("serialises"),
         )
         .await
+    }
+
+    /// Signs the Proton Drive CLI in through the Agent, which runs its
+    /// `auth login`; ends once the user signed in, in the browser. `shown`
+    /// is told the page to sign in at, for when no browser opened; a page
+    /// told later takes the place of the one before. An
+    /// Agent from before this call refuses it, with `METHOD_NOT_FOUND`
+    /// (one from before operations, asked plainly) or, started,
+    /// `Reason::NotAnOperation`.
+    pub async fn proton_sign_in(&mut self, mut shown: impl FnMut(&str)) -> Result<(), ClientError> {
+        if !self.knows_operations().await? {
+            return self
+                .call::<Value>(method::PROTON_SIGN_IN, Value::Null)
+                .await
+                .map(drop);
+        }
+        let operation = self.start(method::PROTON_SIGN_IN, Value::Null).await?;
+        self.follow::<Value>(&operation, |_, _, _, url| {
+            if let Some(url) = url {
+                shown(url);
+            }
+        })
+        .await
+        .map(drop)
     }
 
     pub async fn set_rule(&mut self, rule: Rule) -> Result<RuleSet, ClientError> {

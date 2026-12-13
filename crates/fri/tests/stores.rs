@@ -302,18 +302,25 @@ fn fri_signs_in_to_proton_through_its_cli_and_adds_it_as_an_offsite_store() {
     }
     assert!(fri(&home, &["init"]).status.success());
 
-    // Signed out: fri runs the CLI's sign-in, which is the browser's job,
-    // then adds the Store.
+    // Signed out: fri has the Agent run the CLI's sign-in, which is the
+    // browser's job, shows the page in case no browser opened, then adds
+    // the Store. fri reaches no CLI itself.
     let out = Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", &home)
-        .env("FRIDRIVE_PROTON_CLI", &cli)
+        .env("FRIDRIVE_PROTON_CLI", root.join("no-cli-here"))
         .args(["store", "add", "--proton"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(out.stderr));
     let said = text(out.stderr);
     assert!(
-        said.contains("signing in through the Proton Drive CLI"),
+        said.contains("Proton Drive is signed out; signing in, in your browser"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "sign in at this page, on any device:\n  https://account.proton.me/fake-sign-in"
+        ),
         "{said}"
     );
     assert!(

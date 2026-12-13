@@ -10,6 +10,10 @@
 # fail to run it ("Text file busy"). Files in the account steer it:
 #   signed-in  present once `auth login` ran (the browser sign-in);
 #              without it every other command says to log in first
+#   sign-in-waits  `auth login` waits, after saying the page to sign in
+#              at, while it is there, as while the user signs in
+#   sign-in-refused  `auth login` fails, as when the sign-in did not
+#              finish
 #   offline    every command fails, as without a network
 #   hold       uploads wait while it is there, as a slow upload does
 #   hold-after uploads of packs, not Catalog Copies' (catalog-*), wait while
@@ -25,7 +29,8 @@
 #              account has no room left
 #   nearly-full  an upload fails each file it would add but a Catalog
 #              Copy's (catalog-*), as when the account has a few MB left
-# Each command run is added to calls there. A wait above ends when the
+# Each command run is added to calls there, and an `auth login` asked
+# to end (SIGTERM) adds itself to ended. A wait above ends when the
 # program that ran this one is gone, so none outlives its test.
 
 set -u
@@ -39,14 +44,6 @@ for a in "$@"; do
 done
 set -- "${args[@]}"
 echo "$*" >> "$root/calls"
-
-if [ "$*" = "auth login" ]; then
-  touch "$root/signed-in"
-  echo "Signed in"
-  exit 0
-fi
-[ -e "$root/signed-in" ] || { echo "You need to login first" >&2; exit 1; }
-[ -e "$root/offline" ] && { echo "Error: fetch failed (offline)" >&2; exit 1; }
 
 # The local path of the remote path $1, or `Node not found` naming its
 # first part that is not there.
@@ -74,6 +71,25 @@ wait_while() {
   # in place before the wait (hold-after).
   kill -0 "$PPID" 2> /dev/null || exit 1
 }
+
+if [ "$*" = "auth login" ]; then
+  # What cli-drive 0.9.0 says, the page on a line of its own; its input
+  # is never read, so it needs no terminal.
+  echo "Sign in in your browser. Keep the terminal open. Waiting for authentication to complete..."
+  echo "Open following URL manually (can be on another device) if browser did not open automatically:"
+  echo "https://account.proton.me/fake-sign-in?request=$$"
+  trap 'echo "auth login" >> "$root/ended"; exit 143' TERM
+  wait_while "$root/sign-in-waits"
+  if [ -e "$root/sign-in-refused" ]; then
+    echo "Error: Authentication failed" >&2
+    exit 1
+  fi
+  touch "$root/signed-in"
+  echo "Signed in"
+  exit 0
+fi
+[ -e "$root/signed-in" ] || { echo "You need to login first" >&2; exit 1; }
+[ -e "$root/offline" ] && { echo "Error: fetch failed (offline)" >&2; exit 1; }
 
 # The SHA-1 of each file named, one a line, in one run for them all.
 sha1() {
