@@ -1397,8 +1397,7 @@ fn resolve(file: &str) -> Result<PathBuf, String> {
 }
 
 /// A time in milliseconds since the Unix epoch as `fri` shows it: local,
-/// to the millisecond, in the form `parse_time` reads. The Agent words
-/// times in its messages the same way.
+/// to the millisecond, in the form `parse_time` reads.
 fn shown_time(ms: u64) -> String {
     match Timestamp::from_millisecond(ms as i64) {
         Ok(t) => t

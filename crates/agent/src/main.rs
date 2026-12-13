@@ -2172,8 +2172,9 @@ fn run_id() -> Result<String, String> {
 }
 
 /// A time in milliseconds since the Unix epoch as the Agent words it in
-/// messages and alerts: local, to the millisecond, in the form
-/// `fri restore --at` reads.
+/// its own English messages, alerts and log lines: local, to the
+/// millisecond. It implies nothing for clients, which format times
+/// themselves from the milliseconds the protocol carries.
 fn shown_time(ms: u64) -> String {
     use jiff::{Timestamp, tz::TimeZone};
     match Timestamp::from_millisecond(ms as i64) {
