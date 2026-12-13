@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, Next, Restored, RpcError, Rule, SamePathAnswer, Status,
+    Client, ClientError, FileEntry, Next, Reason, Restored, RpcError, Rule, SamePathAnswer, Status,
     socket_path,
 };
 
@@ -400,12 +400,19 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     assert!(on_b[0].placeholder, "A's newest is not on B yet: {on_b:?}");
 
     // Restoring the newest is not reported done while B's disk still
-    // holds its older contents; it says what to do instead.
+    // holds its older contents; it says what to do instead, and names the
+    // Version by its id and time, so no client reads them from the words.
+    let history = b.client().await.versions(&notes(&dirs)).await.unwrap();
+    let newest = history.versions.last().unwrap();
     match restore(&b, &notes(&dirs)).await {
         Err(ClientError::Rpc(e)) => {
             assert_eq!(e.code, RpcError::NOT_FOUND);
+            assert_eq!(e.reason(), Reason::NotOnDevice);
             assert!(!e.message.contains("fri "), "{}", e.message);
             assert_eq!(e.next_step(), Some(&Next::Get { file: notes(&dirs) }));
+            let data = e.data.as_deref().unwrap();
+            assert_eq!(data.version.as_deref(), Some(newest.id.as_str()));
+            assert_eq!(data.recorded_ms, Some(newest.recorded_ms));
         }
         other => panic!("{other:?}"),
     }

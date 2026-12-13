@@ -1821,20 +1821,25 @@ impl Source {
             }
         };
         let Some(chosen) = chosen else {
-            let why = match pick {
+            // The earliest recorded, not the first applied: each Device
+            // times its Versions by its own clock, so the words hold true.
+            let first = versions.iter().min_by_key(|v| v.recorded_ms);
+            let why = match &pick {
                 Pick::At(_) => format!(
                     "FriDrive has no Version of {} from before {}, when it first recorded it",
                     path.display(),
-                    shown_time(versions.first().map_or(0, |v| v.recorded_ms))
+                    shown_time(first.map_or(0, |v| v.recorded_ms))
                 ),
                 Pick::Version(id) => format!("FriDrive has no Version {id} of {}", path.display()),
             };
-            return Err(RestoreError::Refused(
-                RpcError::new(RpcError::NOT_FOUND, why)
-                    .because(Reason::NoSuchVersion)
-                    .path(&path)
-                    .next(Next::Versions { file: path }),
-            ));
+            let error = RpcError::new(RpcError::NOT_FOUND, why)
+                .because(Reason::NoSuchVersion)
+                .path(&path)
+                .next(Next::Versions { file: path });
+            return Err(RestoreError::Refused(match (pick, first) {
+                (Pick::At(_), Some(first)) => error.version(first.version, first.recorded_ms),
+                _ => error,
+            }));
         };
         let newest = versions.last().expect("holds the chosen one");
         let already_newest = chosen.content == newest.content;
@@ -1876,7 +1881,8 @@ impl Source {
             );
             let error = RpcError::new(RpcError::NOT_FOUND, why)
                 .because(Reason::NotOnDevice)
-                .path(&path);
+                .path(&path)
+                .version(chosen.version, chosen.recorded_ms);
             return Err(RestoreError::Refused(match next {
                 Some(next) => error.next(next),
                 None => error,

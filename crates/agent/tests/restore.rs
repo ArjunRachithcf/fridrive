@@ -299,8 +299,28 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
     );
     assert!(!e.message.contains("fri "), "{}", e.message);
     assert_eq!(e.next_step(), Some(&Next::Versions { file: file.clone() }));
+    // The first Version, by its id and time, so no client reads the time
+    // from the words.
+    let first = &agent.versions(&file).await.versions[0];
+    let data = e.data.as_deref().unwrap();
+    assert_eq!(data.version.as_deref(), Some(first.id.as_str()));
+    assert_eq!(data.recorded_ms, Some(first_ms));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
     assert_eq!(agent.versions(&file).await.versions.len(), 1);
+
+    // With a later Version too, it is still the first that is named.
+    std::fs::write(&file, "second").unwrap();
+    let edited = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+    let refused = agent.client().await.restore(&file, first_ms - 1).await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    let data = e.data.as_deref().unwrap();
+    assert_eq!(
+        data.version.as_deref(),
+        Some(edited.versions[0].id.as_str())
+    );
+    assert_eq!(data.recorded_ms, Some(first_ms));
 
     let unknown = agent
         .client()
@@ -660,6 +680,8 @@ async fn restoring_picks_a_version_by_its_id() {
             (RpcError::NOT_FOUND, Reason::NoSuchVersion)
         );
         assert_eq!(e.next_step(), Some(&Next::Versions { file: file.clone() }));
+        let data = e.data.as_deref().unwrap();
+        assert_eq!((&data.version, data.recorded_ms), (&None, None));
     }
     // Both ways at once, or neither, is no one Version.
     let first_id = first.id.clone();

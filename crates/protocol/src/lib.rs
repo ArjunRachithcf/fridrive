@@ -1821,6 +1821,13 @@ pub struct ErrorData {
     /// How many Versions it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<u64>,
+    /// The Version it is about, by its id (`VersionEntry::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// When the Version it is about was recorded, in milliseconds since
+    /// the Unix epoch (`VersionEntry::recorded_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_ms: Option<u64>,
     /// The positions of words of the Recovery phrase it is about, counted
     /// from 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1939,14 +1946,16 @@ pub enum Reason {
     /// FriDrive has no File at `path` (`NOT_FOUND`).
     NoSuchFile,
     /// FriDrive has no Version of the File at `path` at the time asked
-    /// (`NOT_FOUND`).
+    /// (`NOT_FOUND`). Asked by time, of a File with Versions, its earliest
+    /// Version comes with it, as `version` and `recorded_ms`.
     NoSuchVersion,
     /// `path` is in no watched folder (`NOT_FOUND`).
     NotInWatchedFolder,
     /// The file at `path` here is not the File FriDrive lists there,
     /// which is at the path as said in words, if any (`NOT_FOUND`).
     NotTheListedFile,
-    /// The Version asked for is not on this Device (`NOT_FOUND`).
+    /// The Version asked for is not on this Device (`NOT_FOUND`):
+    /// `version` and `recorded_ms`.
     NotOnDevice,
     /// The file at `path` is being written; try again once it stops
     /// (`BUSY`).
@@ -2093,6 +2102,15 @@ impl RpcError {
     /// This error, about `versions` Versions.
     pub fn versions(mut self, versions: u64) -> RpcError {
         self.data_mut().versions = Some(versions);
+        self
+    }
+
+    /// This error, about the Version with this id, recorded at
+    /// `recorded_ms`.
+    pub fn version(mut self, version: impl ToString, recorded_ms: u64) -> RpcError {
+        let data = self.data_mut();
+        data.version = Some(version.to_string());
+        data.recorded_ms = Some(recorded_ms);
         self
     }
 
