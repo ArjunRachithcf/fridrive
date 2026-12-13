@@ -131,6 +131,8 @@ const GET_ALPN: &[u8] = b"fridrive/get/1";
 /// Asks an approved Device what it is (`About`); an Agent from before it
 /// refuses the connection, and the Device is shown without.
 const ABOUT_ALPN: &[u8] = b"fridrive/about/1";
+/// How many Devices may ask this one what it is at once.
+const MAX_ABOUTS: usize = 4;
 
 /// Why a connection was closed, as its close code.
 const NOT_POST_QUANTUM: u32 = 1;
@@ -553,8 +555,11 @@ struct Shared {
     joining: Mutex<Option<JoinMark>>,
     /// Told once joining is over, so every other Device is synced with.
     joined: tokio::sync::Notify,
-    /// Woken when `waiting` or `joining` changes (`Links::changes`).
+    /// Woken when `waiting` or `joining` changes, or what a Device told
+    /// (`Links::changes`).
     changed: watch::Sender<()>,
+    /// Asked of this Device by others (`ABOUT_ALPN`).
+    abouts: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Shared {
@@ -578,6 +583,7 @@ impl Default for Shared {
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
             changed: watch::Sender::new(()),
+            abouts: Arc::new(tokio::sync::Semaphore::new(MAX_ABOUTS)),
         }
     }
 }
@@ -1244,9 +1250,15 @@ impl Links {
             told
         }
         .await;
-        match asked {
-            Ok(about) => self.told.learn(device, about),
-            Err(_) => self.told.ask_again(device),
+        // No answer, as from an Agent before `About` that refuses the
+        // Link: `Told::to_ask` leaves it a while before asking again.
+        let Ok(about) = asked else { return };
+        let Ok(current) = self.catalog.read(Devices) else {
+            return;
+        };
+        if self.told.learn(device, about, &current) {
+            // For the events, which tell the Device as `devices` lists it.
+            self.shared.changed.send_replace(());
         }
     }
 
@@ -1701,7 +1713,13 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    ABOUT_ALPN => serving.about(&conn).await,
+                    ABOUT_ALPN => match serving.shared.abouts.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.about(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
+                        }
+                    },
                     GET_ALPN => match serving.shared.downloads.clone().try_acquire_owned() {
                         Ok(_serving_one) => serving.get(&conn).await,
                         Err(_) => {
@@ -2031,6 +2049,11 @@ impl Serving {
         // round in which neither end sent a change the other lacked.
         if !moved {
             self.links.health.synced(device, false);
+            // Asked from this side too, as the other may be reached only
+            // when it calls.
+            if self.links.told.to_ask(device) {
+                tokio::spawn(self.links.clone().ask_about(device));
+            }
         }
         // Until the asker has read the answer and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;

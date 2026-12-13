@@ -3,9 +3,10 @@
 //! `told.json`, and never written to the Catalog, so it needs no op that
 //! a FriDrive from before names would hold back (ADR 0026, point 13).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use fridrive_catalog::DeviceId;
 use serde::{Deserialize, Serialize};
@@ -68,9 +69,15 @@ fn host_name() -> Option<String> {
 pub struct Told {
     path: PathBuf,
     known: Mutex<HashMap<DeviceId, About>>,
-    /// The Devices asked since this Agent started.
-    asked: Mutex<HashSet<DeviceId>>,
+    /// Each Device asked since this Agent started: `None` once it told,
+    /// else when it may be asked again.
+    asked: Mutex<HashMap<DeviceId, Option<Instant>>>,
 }
+
+/// How long a Device that did not tell, such as one running a FriDrive
+/// from before `About`, which refuses the Link, is left before it is asked
+/// again.
+const ASK_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 impl Told {
     /// What `path` keeps; a missing or unreadable file is a clean slate,
@@ -102,24 +109,39 @@ impl Told {
     }
 
     /// Whether to ask `device` now: once each time this Agent starts, as
-    /// a host name may change meanwhile. Asked again if it failed
-    /// (`ask_again`).
+    /// a host name may change meanwhile, and again `ASK_AGAIN` after a try
+    /// that got no answer.
     pub fn to_ask(&self, device: DeviceId) -> bool {
-        self.asked.lock().expect("never poisoned").insert(device)
+        let mut asked = self.asked.lock().expect("never poisoned");
+        let now = Instant::now();
+        match asked.get(&device) {
+            Some(None) => false,
+            Some(Some(again)) if *again > now => false,
+            _ => {
+                asked.insert(device, Some(now + ASK_AGAIN));
+                true
+            }
+        }
     }
 
-    pub fn ask_again(&self, device: DeviceId) {
-        self.asked.lock().expect("never poisoned").remove(&device);
-    }
-
-    /// Keeps what `device` told, written to disk when it changed.
-    pub fn learn(&self, device: DeviceId, about: About) {
+    /// Keeps what `device` told, written to disk when it changed, and
+    /// forgets every Device not in `current`, such as one removed.
+    /// Returns whether what is kept changed.
+    pub fn learn(&self, device: DeviceId, about: About, current: &[DeviceId]) -> bool {
+        self.asked
+            .lock()
+            .expect("never poisoned")
+            .insert(device, None);
         let about = about.checked();
         let mut known = self.known.lock().expect("never poisoned");
-        if known.get(&device) == Some(&about) {
-            return;
+        let before = known.len();
+        known.retain(|d, _| current.contains(d));
+        if known.len() == before && known.get(&device) == Some(&about) {
+            return false;
         }
-        known.insert(device, about);
+        if current.contains(&device) {
+            known.insert(device, about);
+        }
         let all: Vec<(String, &About)> = (known.iter())
             .map(|(device, about)| (device.to_string(), about))
             .collect();
@@ -133,5 +155,69 @@ impl Told {
                 self.path.display()
             );
         }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn about(host: &str, platform: &str) -> About {
+        About {
+            host: Some(host.into()),
+            platform: Some(platform.into()),
+        }
+    }
+
+    #[test]
+    fn what_a_device_told_survives_a_restart_and_a_removed_one_is_forgotten() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("told.json");
+        let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let told = Told::open(path.clone());
+        assert!(told.learn(a, about("studio", "macos"), &[a, b]));
+        assert!(told.learn(b, about("desk", "linux"), &[a, b]));
+        assert!(!told.learn(b, about("desk", "linux"), &[a, b]));
+        let told = Told::open(path.clone());
+        assert_eq!(told.of(a), Some(about("studio", "macos")));
+        // A removed: forgotten once B tells again.
+        assert!(told.learn(b, about("desk", "linux"), &[b]));
+        assert_eq!(Told::open(path).of(a), None);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_a_clean_slate() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("told.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let told = Told::open(path);
+        assert_eq!(told.of(DeviceId([1; 32])), None);
+    }
+
+    #[test]
+    fn what_no_device_could_say_is_dropped() {
+        let told = About {
+            host: Some("look\u{202e}alike".into()),
+            platform: Some("Mac OS".into()),
+        };
+        assert_eq!(told.checked(), About::default());
+        let long = About {
+            host: Some("n".repeat(65)),
+            platform: Some("x".repeat(33)),
+        };
+        assert_eq!(long.checked(), About::default());
+        assert_eq!(about("desk", "linux").checked(), about("desk", "linux"));
+    }
+
+    #[test]
+    fn a_device_that_told_is_not_asked_again_and_one_that_did_not_waits() {
+        let home = tempfile::tempdir().unwrap();
+        let told = Told::open(home.path().join("told.json"));
+        let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        assert!(told.to_ask(a) && told.to_ask(b));
+        told.learn(a, about("studio", "macos"), &[a, b]);
+        // B gave no answer: not asked at every sync.
+        assert!(!told.to_ask(a) && !told.to_ask(b));
     }
 }

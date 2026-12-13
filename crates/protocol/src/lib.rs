@@ -210,6 +210,13 @@ pub enum Event {
     StoreChanged { store: StoreStatus },
     /// Syncing with another Device changed, as when it stops catching up.
     SyncChanged { sync: SyncStatus },
+    /// A Device of the Library, as `devices` lists it, is new or changed:
+    /// its name, what it told of itself, its Stores, its sync, or when it
+    /// was last heard of. One already shown with the same `device` takes
+    /// its place.
+    DeviceChanged { device: DeviceEntry },
+    /// The Device with this key is no longer in the Library: removed.
+    DeviceGone { device: String },
     /// How many questions wait in the Review queue changed.
     ReviewChanged { questions: u64 },
     /// A Device asks to join this Library, or what it asks changed: one
@@ -447,13 +454,19 @@ pub struct TakenStore {
 }
 
 /// Result of the `devices` call: every Device in the Library, in the order
-/// they were approved, each with all a client shows of it. It changes
-/// with the Catalog (`Event::CatalogChanged`: a name, a Store, a Device
-/// approved or removed) and with syncing (`Event::SyncChanged`); a client
-/// that shows it reads it again on either.
+/// they were approved, each with all a client shows of it. Each change to
+/// one is pushed as `Event::DeviceChanged`, and a removal as
+/// `Event::DeviceGone`; `events_seq` and `events_run` say which events it
+/// already shows, as `Status`'s do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceList {
     pub devices: Vec<DeviceEntry>,
+    /// As `Status::events_seq`; 0 from an Agent before it.
+    #[serde(default)]
+    pub events_seq: u64,
+    /// As `Status::events_run`; empty from an Agent before it.
+    #[serde(default)]
+    pub events_run: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

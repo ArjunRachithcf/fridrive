@@ -292,7 +292,8 @@ async fn a_device_named_before_its_approval_arrives_and_renamed_apart_keeps_the_
 }
 
 #[tokio::test]
-async fn a_name_that_is_blank_padded_too_long_or_holds_a_control_character_is_refused() {
+async fn a_name_that_is_blank_padded_too_long_or_holds_a_control_or_invisible_character_is_refused()
+{
     let (a, a_id, _) = open_at(1, 1_000);
     a.record(Origin::User, vec![Fact::DeviceApproved { device: a_id }])
         .await
@@ -304,6 +305,8 @@ async fn a_name_that_is_blank_padded_too_long_or_holds_a_control_character_is_re
         " Laptop",
         "Lap\ntop",
         "esc\u{1b}[2J",
+        "look\u{202e}alike",
+        "zero\u{200b}width",
         long.as_str(),
     ] {
         let refused = a.record(Origin::User, vec![named(a_id, name)]).await;

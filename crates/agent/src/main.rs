@@ -1569,6 +1569,9 @@ impl Agent {
         let library = library.as_ref().ok_or_else(no_library)?;
         Ok(to_value(DeviceList {
             devices: device_entries(library).map_err(internal)?,
+            // Taken with the Library held, as `status` takes it.
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
         }))
     }
 
@@ -2239,12 +2242,14 @@ fn no_such_device(given: &str) -> RpcError {
     rpc_error(
         RpcError::NOT_FOUND,
         Reason::NoSuchDevice,
-        format!("no Device in the Library starts with {given:?}"),
+        format!("no Device in the Library is or starts with {given:?}"),
     )
 }
 
 /// Every Device of the Library, as `devices` lists them.
-fn device_entries(library: &Library) -> Result<Vec<DeviceEntry>, fridrive_catalog::Error> {
+pub(crate) fn device_entries(
+    library: &Library,
+) -> Result<Vec<DeviceEntry>, fridrive_catalog::Error> {
     let details = library.catalog.read(DeviceDetails)?;
     let stores = library.catalog.read(Stores)?;
     let heard = library.catalog.read(LastHeard)?;

@@ -428,6 +428,8 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
 
     let agent = start(&home).await;
     let mut client = agent.client().await;
+    // Named before the newer Rule, so the Store's Catalog Copy holds it.
+    client.rename_device(&old, "Desk computer").await.unwrap();
     client
         .set_rule(Rule {
             min_copies: 3,
@@ -473,6 +475,11 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].this);
     assert_ne!(listed[0].device, old);
+    // The new key takes the name the old one was given.
+    assert_eq!(
+        (listed[0].name.as_deref(), listed[0].name_given),
+        (Some("Desk computer"), true)
+    );
     assert!(home.join("replaced").read_dir().unwrap().next().is_some());
 }
 

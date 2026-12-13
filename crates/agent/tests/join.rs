@@ -242,12 +242,17 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = b_client.join(&ticket).await.unwrap().code;
     let b_id = a_client.approve(&code, None).await.unwrap().device;
+    let mut a_events = a.client().await;
+    a_events.subscribe().await.unwrap();
     b_client.join_finish().await.unwrap();
 
-    // B tells A what it is, over the Link, and its Vault reaches A.
-    wait_until("A holds what B told and B's Vault", async || {
+    // B tells A what it is, over the Link, and A pushes it as soon as it
+    // hears; its Vault reaches A too.
+    let told = |e: &Event| matches!(e, Event::DeviceChanged { device } if device.device == b_id && device.platform.is_some());
+    while !told(&next(&mut a_events).await) {}
+    wait_until("A holds B's Vault", async || {
         let devices = a_client.devices().await.unwrap().devices;
-        devices.len() == 2 && devices[1].platform.is_some() && devices[1].stores.len() == 1
+        devices.len() == 2 && devices[1].stores.len() == 1
     })
     .await;
     let status = a_client.status().await.unwrap();
@@ -277,6 +282,8 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
     assert!(there.last_heard_ms.is_some());
 
     // A renames B by its whole key; spaces around the name are dropped.
+    let mut b_events = b.client().await;
+    b_events.subscribe().await.unwrap();
     let renamed = a_client
         .rename_device(&b_id, "  Desk computer ")
         .await
@@ -289,6 +296,9 @@ async fn devices_are_listed_named_with_their_details_and_a_rename_reaches_every_
         b.name.as_deref() == Some("Desk computer") && b.name_given
     })
     .await;
+    // And B pushes it to its clients.
+    let renamed = |e: &Event| matches!(e, Event::DeviceChanged { device } if device.this && device.name.as_deref() == Some("Desk computer"));
+    while !renamed(&next(&mut b_events).await) {}
 
     // A name it cannot have, or a Device not in the Library, is refused.
     let err = rpc_error(a_client.rename_device(&b_id, " ").await.unwrap_err());
@@ -505,8 +515,10 @@ async fn a_device_not_approved_can_neither_sync_nor_download() {
     let stranger = endpoint(post_quantum(), Vec::new()).await;
     let answer = send(&stranger, to.clone(), b"fridrive/sync/1", b"anything").await;
     assert_eq!(answer, Err(2), "refused as not approved");
-    // Nor can it download anything.
-    let answer = send(&stranger, to, b"fridrive/get/1", &[0; 32]).await;
+    // Nor can it download anything, nor learn what this Device is.
+    let answer = send(&stranger, to.clone(), b"fridrive/get/1", &[0; 32]).await;
+    assert_eq!(answer, Err(2), "refused as not approved");
+    let answer = send(&stranger, to, b"fridrive/about/1", &[0]).await;
     assert_eq!(answer, Err(2), "refused as not approved");
     assert_eq!(client.status().await.unwrap(), before);
 }
@@ -1061,6 +1073,9 @@ async fn a_device_whose_approval_was_never_recorded_can_join_again() {
     // which it never knew, so no approval of it arriving later lets it in.
     let (_b, replaced) = join_again(&mut a_client, None, b_home.path(), &old).await;
     assert_eq!(replaced, Some(old));
+    // The old Device had no name given, so the new one is given none.
+    let devices = a_client.devices().await.unwrap().devices;
+    assert!(devices.iter().all(|d| !d.name_given), "{devices:?}");
 }
 
 #[tokio::test]

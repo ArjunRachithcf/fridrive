@@ -611,7 +611,9 @@ pub const DEVICE_NAME_MAX: usize = 64;
 
 /// Refuses a name a Device cannot have, saying why: empty, with spaces
 /// around it, longer than `DEVICE_NAME_MAX` characters, or holding a
-/// control character such as a line break.
+/// control character such as a line break, or an invisible one that
+/// changes how the text around it shows, such as a zero-width space or a
+/// right-to-left override, so no name can pass for another.
 pub fn device_name(name: &str) -> std::result::Result<(), String> {
     if name.trim().is_empty() {
         Err("a Device's name cannot be empty".into())
@@ -623,9 +625,22 @@ pub fn device_name(name: &str) -> std::result::Result<(), String> {
         ))
     } else if name.chars().any(char::is_control) {
         Err("a Device's name cannot hold a line break or other control character".into())
+    } else if name.chars().any(invisible) {
+        Err("a Device's name cannot hold an invisible character".into())
     } else {
         Ok(())
     }
+}
+
+/// Whether `c` is an invisible formatting character (Unicode's format
+/// characters, `Cf`, as they occur in names): soft hyphen, zero-width
+/// spaces and joiners, direction marks, embeddings, overrides and
+/// isolates, and the byte-order mark.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
 }
 
 /// When this Catalog last heard of each Device in the Library, by any path:
