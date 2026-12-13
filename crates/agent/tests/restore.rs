@@ -520,3 +520,116 @@ async fn a_file_whose_volume_is_unknown_is_never_trashed() {
         .await;
     assert_eq!(agent.versions(&folder.join("a.txt")).await.trashed_ms, None);
 }
+
+/// A File, its Versions and a short File name the same ids, which a
+/// client links them by and keeps across a rename (ADR 0026).
+#[tokio::test]
+async fn files_versions_and_short_files_carry_their_ids_across_a_rename() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("tax.pdf");
+    std::fs::write(&file, "first").unwrap();
+    let agent = watching(&home, &folder).await;
+    std::fs::write(&file, "second").unwrap();
+    let before = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+
+    let listed = agent.client().await.files().await.unwrap().files;
+    assert_eq!(listed.len(), 1);
+    let id = listed[0].id.clone();
+    assert!(!id.is_empty());
+    assert_eq!(before.id, id);
+    let version_ids: Vec<&str> = before.versions.iter().map(|v| v.id.as_str()).collect();
+    assert!(version_ids.iter().all(|v| !v.is_empty()) && version_ids[0] != version_ids[1]);
+
+    // Only the Vault holds Copies, so a Rule of two Copies leaves it short.
+    let mut client = agent.client().await;
+    client
+        .set_rule(fridrive_protocol::Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(status.short[0].id, id, "{status:?}");
+
+    let renamed = folder.join("tax-2026.pdf");
+    std::fs::rename(&file, &renamed).unwrap();
+    let after = agent.wait_for(&renamed, |v| v.path == renamed).await;
+    assert_eq!(after.id, id);
+    let listed = agent.client().await.files().await.unwrap().files;
+    assert_eq!(
+        (listed[0].id.as_str(), &listed[0].path),
+        (id.as_str(), &renamed)
+    );
+    // The history by the File's id, wherever it is now.
+    let by_id = agent.client().await.versions_by_id(&id).await.unwrap();
+    assert_eq!(by_id, after);
+    let ids_after: Vec<&str> = by_id.versions.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids_after, version_ids);
+
+    let unknown = agent
+        .client()
+        .await
+        .versions_by_id("00000000-0000-0000-0000-000000000000")
+        .await;
+    let Err(ClientError::Rpc(e)) = unknown else {
+        panic!("expected a refusal, got {unknown:?}");
+    };
+    assert_eq!(
+        (e.code, e.reason()),
+        (RpcError::NOT_FOUND, Reason::NoSuchFile)
+    );
+}
+
+/// `restore` picks a Version by its id, exactly, as a client that listed
+/// the Versions holds it; by time stays for one that types a time.
+#[tokio::test]
+async fn restoring_picks_a_version_by_its_id() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("notes.txt");
+    std::fs::write(&file, "first").unwrap();
+    std::fs::write(folder.join("other.txt"), "other").unwrap();
+    let agent = watching(&home, &folder).await;
+    std::fs::write(&file, "second").unwrap();
+    let edited = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+    let first = &edited.versions[0];
+
+    let restored = agent
+        .client()
+        .await
+        .restore_version(&file, &first.id)
+        .await
+        .unwrap();
+    assert_eq!(restored.version, first.id);
+    assert_eq!(restored.from_ms, first.recorded_ms);
+    assert!(!restored.already_newest && !restored.put_back);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    let after = agent.versions(&file).await;
+    assert_eq!(after.versions.len(), 3);
+    assert_ne!(after.versions[2].id, first.id, "a restore adds a Version");
+
+    // By time, the reply names the Version brought back too.
+    let by_time = agent
+        .client()
+        .await
+        .restore(&file, edited.versions[1].recorded_ms)
+        .await
+        .unwrap();
+    assert_eq!(by_time.version, edited.versions[1].id);
+
+    // A Version of another File, or none, is no Version of this one.
+    let other = agent.versions(&folder.join("other.txt")).await;
+    for id in [other.versions[0].id.as_str(), "not an id"] {
+        let refused = agent.client().await.restore_version(&file, id).await;
+        let Err(ClientError::Rpc(e)) = refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert_eq!(
+            (e.code, e.reason()),
+            (RpcError::NOT_FOUND, Reason::NoSuchVersion)
+        );
+        assert_eq!(e.next_step(), Some(&Next::Versions { file: file.clone() }));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+}

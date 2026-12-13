@@ -44,11 +44,11 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use folders::{Folders, RestoreError};
+use folders::{Folders, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind, JobProgress, Jobs,
-    LastCopies, LastHeard, LibraryRule, Origin, Placements, RetiredStores, ReviewQueue, StoreId,
-    StoreKind, StoreRecord, Stores, Summary, Versions,
+    Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements, RetiredStores, ReviewQueue,
+    StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library};
@@ -439,33 +439,58 @@ impl Agent {
     }
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
-        let VersionsOf { file: path } = parse(params)?;
-        let path = resolved(&path)?;
-        let held = self.folders().await?.held_at(&path).map_err(internal)?;
+        let VersionsOf { file: path, id } = parse(params)?;
+        let by_path = match id {
+            None => Some(resolved(&path)?),
+            Some(_) if !path.as_os_str().is_empty() => {
+                return Err(invalid(
+                    Reason::BadParams,
+                    "give the File's path or its id, not both",
+                ));
+            }
+            Some(_) => None,
+        };
+        let held = match &by_path {
+            Some(path) => self.folders().await?.held_at(path).map_err(internal)?,
+            None => None,
+        };
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
-        let not_found = || {
-            rpc_error(
+        let file = match &by_path {
+            Some(path) => get::at(catalog, path, held).map_err(internal)?,
+            None => id.and_then(|id| id.trim().parse::<FileId>().ok()),
+        };
+        let not_found = || match &by_path {
+            Some(path) => rpc_error(
                 RpcError::NOT_FOUND,
                 Reason::NoSuchFile,
                 format!("FriDrive has no File at {}", path.display()),
             )
-            .path(&path)
+            .path(path),
+            None => rpc_error(
+                RpcError::NOT_FOUND,
+                Reason::NoSuchFile,
+                "FriDrive has no File with that id",
+            ),
         };
-        let file = get::at(catalog, &path, held)
-            .map_err(internal)?
-            .ok_or_else(not_found)?;
+        let file = file.ok_or_else(not_found)?;
         let record = catalog
             .read(Get(file))
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let versions = catalog.read(Versions(file)).map_err(internal)?;
+        // Once at no path, it is where its newest Version was made.
+        let path = (record.path.or(by_path))
+            .or_else(|| versions.last().map(|v| v.path.clone()))
+            .unwrap_or_default();
         Ok(to_value(FileVersions {
-            path: record.path.unwrap_or(path),
+            id: catalog.read(Joined(file)).map_err(internal)?.to_string(),
+            path,
             trashed_ms: record.trashed_ms,
             versions: versions
                 .into_iter()
                 .map(|v| VersionEntry {
+                    id: v.version.to_string(),
                     recorded_ms: v.recorded_ms,
                     size: v.size,
                     path: v.path,
@@ -475,11 +500,25 @@ impl Agent {
     }
 
     async fn restore(&self, params: Value) -> Result<Value, RpcError> {
-        let Restore { file, at_ms } = parse(params)?;
+        let Restore {
+            file,
+            at_ms,
+            version,
+        } = parse(params)?;
+        let pick = match (at_ms, version) {
+            (Some(at_ms), None) => Pick::At(at_ms),
+            (None, Some(version)) => Pick::Version(version),
+            _ => {
+                return Err(invalid(
+                    Reason::BadParams,
+                    "give the Version's id or a time, one of them",
+                ));
+            }
+        };
         let file = resolved(&file)?;
         // Not held while restoring, so other calls are answered.
         let folders = self.folders().await?;
-        match folders.restore(file, at_ms).await {
+        match folders.restore(file, pick).await {
             Ok(restored) => Ok(to_value(restored)),
             Err(RestoreError::Refused(error)) => Err(error),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
@@ -1968,10 +2007,12 @@ fn short_files(
             .filter_map(&waited)
             .find_map(|id| stores.iter().find(|s| s.store == id))
             .map(|s| WaitedIn {
+                id: s.store.to_string(),
                 store: store_name(&s.kind),
                 device: s.kind.device().to_string(),
             });
         short.push(ShortFile {
+            id: file.to_string(),
             path,
             copies,
             media,

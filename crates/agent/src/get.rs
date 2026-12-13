@@ -119,6 +119,7 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
             .last()
             .map_or(0, |v| v.size);
         entries.push(FileEntry {
+            id: listed.file.to_string(),
             path: listed.path,
             size,
             placeholder: newest

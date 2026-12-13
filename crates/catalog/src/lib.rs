@@ -89,6 +89,14 @@ impl std::fmt::Display for FileId {
     }
 }
 
+/// Reads the id as `Display` writes it; `Err` when it is not one.
+impl std::str::FromStr for FileId {
+    type Err = uuid::Error;
+    fn from_str(s: &str) -> std::result::Result<FileId, uuid::Error> {
+        uuid::Uuid::parse_str(s).map(|u| FileId(u.into_bytes()))
+    }
+}
+
 /// A Version's identity. Recording the same Version again changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VersionId(pub [u8; 16]);
@@ -103,6 +111,14 @@ impl VersionId {
 impl std::fmt::Display for VersionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         uuid::Uuid::from_bytes(self.0).fmt(f)
+    }
+}
+
+/// Reads the id as `Display` writes it; `Err` when it is not one.
+impl std::str::FromStr for VersionId {
+    type Err = uuid::Error;
+    fn from_str(s: &str) -> std::result::Result<VersionId, uuid::Error> {
+        uuid::Uuid::parse_str(s).map(|u| VersionId(u.into_bytes()))
     }
 }
 
