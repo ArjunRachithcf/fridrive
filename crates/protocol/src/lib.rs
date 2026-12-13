@@ -1149,9 +1149,12 @@ pub struct VersionEntry {
 /// Parameters of the `restore` call: bring back a Version of the File at
 /// this absolute path, picked by exactly one of `version`, its id
 /// (`VersionEntry::id`), or `at_ms` (milliseconds since the Unix epoch),
-/// the one recorded latest at or before then, or the newest when none was
-/// recorded after it (a Device whose clock is behind times a Version
-/// earlier than the ones before it). Versions are timed by when the
+/// the last Version in history whose recorded time is at or before then.
+/// History is in the order every Catalog applies changes in, and times can
+/// run out of that order under clock skew or after a File joins another
+/// (`SamePathAnswer::SameFile`): a Version timed later than the one after
+/// it is then reached only by `version`, which picks a Version exactly.
+/// Versions are timed by when the
 /// Agent recorded them, not by the file's modified time, so changes made
 /// while the Agent was stopped carry the time it started again. An Agent
 /// before ids reads only `at_ms`. The current

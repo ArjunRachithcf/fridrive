@@ -341,7 +341,7 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
 }
 
 #[tokio::test]
-async fn restoring_a_time_picks_the_newest_recorded_by_then_not_the_last_applied() {
+async fn restoring_a_time_picks_the_last_in_history_timed_by_then_even_when_times_run_backwards() {
     // A clock set back between edits stands in for Devices whose clocks
     // disagree: each later Version is timed earlier than the one before.
     let (_root, home, folder) = dirs();
@@ -363,27 +363,36 @@ async fn restoring_a_time_picks_the_newest_recorded_by_then_not_the_last_applied
     let (one, second, third) = (&versions[0], &versions[1], &versions[2]);
     assert!(third.recorded_ms < second.recorded_ms && second.recorded_ms < one.recorded_ms);
 
-    // At or after every time, nothing came since: the newest is the File
-    // as it was then, as it is now.
-    let restored = agent
-        .client()
-        .await
-        .restore(&file, one.recorded_ms)
-        .await
-        .unwrap();
-    assert!(restored.already_newest && restored.version == third.id);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "third!");
+    // History, not the times, says which is later: at the first's time and
+    // at the second's, the third is the last in history timed by then, so
+    // only it can be reached by time.
+    for at_ms in [one.recorded_ms, second.recorded_ms] {
+        let restored = agent.client().await.restore(&file, at_ms).await.unwrap();
+        assert!(restored.already_newest && restored.version == third.id);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "third!");
+    }
 
-    // Before then the third, applied last, is timed earlier too, yet the
-    // second is the one recorded latest at or before it.
-    let restored = agent
+    // Before every time, the refusal names the Version timed earliest, the
+    // third, not the first in history.
+    let refused = agent
         .client()
         .await
-        .restore(&file, second.recorded_ms)
+        .restore(&file, third.recorded_ms - 1)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.reason(), Reason::NoSuchVersion);
+    let data = e.data.as_deref().unwrap();
+    assert_eq!(data.version.as_deref(), Some(third.id.as_str()));
+    assert_eq!(data.recorded_ms, Some(third.recorded_ms));
+
+    // The others are reached by their ids.
+    let restored = (agent.client().await)
+        .restore_version(&file, &second.id)
         .await
         .unwrap();
     assert_eq!(restored.version, second.id);
-    assert_eq!(restored.from_ms, second.recorded_ms);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 }
 
