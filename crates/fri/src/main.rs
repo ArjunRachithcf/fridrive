@@ -1,8 +1,10 @@
 //! `fri`, the FriDrive command line. A thin client: it only talks to the
 //! Agent over the local socket and never opens the database or keys (ADR 0002).
-//! The one other program it runs is the Proton Drive CLI's `auth login`, in
-//! the user's terminal, which signs in through the browser; the session it
-//! keeps is the CLI's own, and FriDrive never sees the password.
+//! Proton Drive is signed in through the Agent too (`proton_sign_in`); only
+//! with an Agent from before that call does it run the Proton Drive CLI's
+//! `auth login` itself, in the user's terminal. Either way the sign-in is
+//! in the browser, the session is the CLI's own, and FriDrive never sees
+//! the password.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -538,8 +540,8 @@ async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>
 }
 
 /// Recovers from the Store folders `folders` and the Proton Drive
-/// folder `proton`. While the Proton Drive CLI is signed out, runs its
-/// `auth login` here, then tries once more.
+/// folder `proton`. While the Proton Drive CLI is signed out, signs it
+/// in, then tries once more.
 async fn recover(
     folders: &[String],
     proton: Option<&str>,
@@ -555,7 +557,7 @@ async fn recover(
     let phrase = read_phrase()?;
     let recovered = match agent.recover_from(&phrase, &stores, &proton).await {
         Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
-            sign_in()?;
+            sign_in(&mut agent).await?;
             agent.recover_from(&phrase, &stores, &proton).await?
         }
         result => result?,
@@ -876,13 +878,12 @@ fn render_needs(rule: Option<Rule>, unmeetable: Option<&Unmeetable>) -> String {
 }
 
 /// Adds a Proton Drive folder as a Store. While the Proton Drive CLI is
-/// signed out, runs its `auth login` here, which signs in in the browser,
-/// then tries once more.
+/// signed out, signs it in, then tries once more.
 async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let store = match agent.add_proton_store(folder).await {
         Err(ClientError::Rpc(e)) if e.code == RpcError::SIGNED_OUT => {
-            sign_in()?;
+            sign_in(&mut agent).await?;
             agent.add_proton_store(folder).await?
         }
         result => result?,
@@ -899,13 +900,33 @@ async fn add_proton_store(folder: &str) -> Result<(), Box<dyn std::error::Error>
     .await
 }
 
-/// Runs the Proton Drive CLI's `auth login` here, which signs in in the
-/// browser.
-fn sign_in() -> Result<(), Box<dyn std::error::Error>> {
+/// Signs the Proton Drive CLI in through the Agent, which runs its
+/// `auth login`: the browser opens, and the page to sign in at is shown in
+/// case it did not. With an Agent from before that call, runs `auth login`
+/// here instead (`sign_in_here`).
+async fn sign_in(agent: &mut Client) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("Proton Drive is signed out; signing in, in your browser");
+    let signed_in = agent
+        .proton_sign_in(|page| {
+            eprintln!("If no browser opened, sign in at this page, on any device:\n  {page}");
+        })
+        .await;
+    match signed_in {
+        Err(ClientError::Rpc(e))
+            if e.code == RpcError::METHOD_NOT_FOUND || e.reason() == Reason::NotAnOperation =>
+        {
+            sign_in_here()
+        }
+        signed_in => Ok(signed_in?),
+    }
+}
+
+/// Runs the Proton Drive CLI's `auth login` here, in this terminal, which
+/// signs in in the browser.
+fn sign_in_here() -> Result<(), Box<dyn std::error::Error>> {
     let cli = proton_cli();
     eprintln!(
-        "Proton Drive is signed out; signing in through the Proton Drive CLI \
-         ({}), in your browser",
+        "signing in through the Proton Drive CLI ({}), in your browser",
         cli.display()
     );
     let signed_in = std::process::Command::new(&cli)

@@ -40,6 +40,7 @@ mod operations;
 mod reached;
 mod recover;
 mod retire;
+mod sign_in;
 mod takeover;
 mod wake;
 
@@ -136,6 +137,7 @@ impl Agent {
             method::REMOVE_STORE => self.remove_store(params).await,
             method::REVIEW => self.review().await,
             method::ANSWER => self.answer(params).await,
+            method::PROTON_SIGN_IN => self.proton_sign_in(op).await,
             // `serve` answers these itself.
             method::SUBSCRIBE | method::START | method::CANCEL => Ok(Value::Null),
             other => Err(rpc_error(
@@ -767,6 +769,17 @@ impl Agent {
             .await
             .map_err(internal)?;
         self.store_added(library, store, false)
+    }
+
+    /// Signs the Proton Drive CLI in (`sign_in`); needs no Library, as a
+    /// Device recovered from Proton Drive signs in before it has one. A
+    /// Store left out while signed out is tried again at once.
+    async fn proton_sign_in(&self, op: &Op) -> Result<Value, RpcError> {
+        sign_in::sign_in(&fridrive_protocol::proton_cli(), op).await?;
+        if let Some(library) = self.library.lock().await.as_ref() {
+            library.try_stores_now();
+        }
+        Ok(Value::Null)
     }
 
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
@@ -2393,9 +2406,11 @@ fn too_many_calls() -> RpcError {
 /// stop: a folder added is watched from the moment it is asked.
 fn operation(method: &str) -> Option<bool> {
     match method {
-        method::GET | method::RECOVER | method::ADD_PROTON_STORE | method::JOIN_FINISH => {
-            Some(true)
-        }
+        method::GET
+        | method::RECOVER
+        | method::ADD_PROTON_STORE
+        | method::PROTON_SIGN_IN
+        | method::JOIN_FINISH => Some(true),
         method::ADD => Some(false),
         _ => None,
     }

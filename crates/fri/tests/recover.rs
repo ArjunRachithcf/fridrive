@@ -219,12 +219,16 @@ fn fri_recovers_from_a_proton_folder_signing_in_first_and_a_wrong_phrase_changes
     assert_eq!(out.status.code(), Some(2));
     assert!(text(out.stderr).contains("--proton takes one Proton Drive folder at most"));
 
-    // Signed out: fri runs the CLI's sign-in, then recovers.
+    // Signed out: fri has the Agent sign the CLI in, then recovers.
     let out = fri_recover_proton(&b, &cli, &phrase, &["--proton", "/my-files/Backup"]);
     assert!(out.status.success(), "{}", text(out.stderr));
     let said = text(out.stderr);
     assert!(
-        said.contains("signing in through the Proton Drive CLI"),
+        said.contains("Proton Drive is signed out; signing in, in your browser"),
+        "{said}"
+    );
+    assert!(
+        said.contains("https://account.proton.me/fake-sign-in"),
         "{said}"
     );
     let said = text(out.stdout);

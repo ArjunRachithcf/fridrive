@@ -13,7 +13,7 @@ use fridrive_catalog::{
 };
 use fridrive_protocol::{
     Client, ClientError, FailingKind, LeftOutKind, Next, Reason, RpcError, Rule, Status,
-    StoreEntry, StoreStatus, Takeover, socket_path,
+    StoreEntry, StoreStatus, Takeover, method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -37,11 +37,10 @@ async fn start(home: &Path, cli: &Path) -> RunningAgent {
     start_with(home, cli, &[]).await
 }
 
-/// `start`, with more of the Agent's environment.
+/// `start`, with more of the Agent's environment, or other values.
 async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
-            .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PROTON_CLI", cli)
@@ -49,6 +48,8 @@ async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAge
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
             .env("FRIDRIVE_RETRY_MS", "200")
             .env("FRIDRIVE_SYNC_MS", "200")
+            // Given last, so they win over the above.
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -275,6 +276,128 @@ async fn while_the_proton_cli_is_signed_out_no_store_is_added() {
     client.add_proton_store(FOLDER).await.unwrap();
     assert_eq!(client.status().await.unwrap().stores.len(), 2);
     assert!(dirs.proton().join("fridrive-store").exists());
+}
+
+/// The page the fake CLI says to sign in at.
+const SIGN_IN_PAGE: &str = "https://account.proton.me/fake-sign-in?request=";
+
+#[tokio::test]
+async fn the_agent_signs_the_proton_cli_in_with_no_terminal_and_tells_the_page() {
+    let dirs = dirs();
+    std::fs::remove_file(dirs.account.join("signed-in")).unwrap();
+    // The sign-in waits, as while the user signs in in the browser.
+    let waits = dirs.account.join("sign-in-waits");
+    std::fs::write(&waits, b"").unwrap();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+
+    // No Library is needed: a Device recovered from Proton Drive signs in
+    // before it has one. The page comes while the CLI still waits.
+    let mut pages = Vec::new();
+    client
+        .proton_sign_in(|page| {
+            pages.push(page.to_owned());
+            std::fs::remove_file(&waits).unwrap();
+        })
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert!(pages[0].starts_with(SIGN_IN_PAGE), "{pages:?}");
+    assert!(dirs.account.join("signed-in").exists());
+    let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap();
+    assert_eq!(calls.lines().collect::<Vec<_>>(), ["auth login"]);
+
+    // Signed in, the Store is added.
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    assert!(dirs.proton().join("fridrive-store").exists());
+}
+
+#[tokio::test]
+async fn a_cancelled_sign_in_ends_the_cli_and_leaves_it_signed_out() {
+    let dirs = dirs();
+    std::fs::remove_file(dirs.account.join("signed-in")).unwrap();
+    let waits = dirs.account.join("sign-in-waits");
+    std::fs::write(&waits, b"").unwrap();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+
+    let operation = client
+        .start(method::PROTON_SIGN_IN, serde_json::Value::Null)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(dirs.account.join("calls"))
+        .is_ok_and(|c| c.contains("auth login"))
+    {
+        assert!(Instant::now() < deadline, "the CLI was never run");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(client.cancel(&operation).await.unwrap());
+    let ended = client
+        .wait::<serde_json::Value>(&operation, |_, _, _| {})
+        .await;
+    let Err(ClientError::Rpc(e)) = ended else {
+        panic!("{ended:?}")
+    };
+    assert_eq!(e.code, RpcError::CANCELLED);
+
+    // The CLI was ended: let go now, it signs nothing in.
+    std::fs::remove_file(&waits).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!dirs.account.join("signed-in").exists());
+}
+
+#[tokio::test]
+async fn a_sign_in_that_fails_says_why_and_names_no_page() {
+    let dirs = dirs();
+    std::fs::remove_file(dirs.account.join("signed-in")).unwrap();
+    std::fs::write(dirs.account.join("sign-in-refused"), b"").unwrap();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+
+    let refused = client.proton_sign_in(|_| {}).await.unwrap_err();
+    let ClientError::Rpc(e) = refused else {
+        panic!("{refused}")
+    };
+    assert_eq!(e.code, RpcError::SIGNED_OUT);
+    assert_eq!(e.reason(), Reason::SignInFailed);
+    assert!(e.message.contains("Authentication failed"), "{}", e.message);
+    assert!(!e.message.contains("https://"), "{}", e.message);
+    assert!(!dirs.account.join("signed-in").exists());
+}
+
+#[tokio::test]
+async fn a_store_left_out_while_signed_out_is_tried_again_once_signed_in() {
+    let dirs = dirs();
+    // A failed Store waits ten minutes before it is tried again.
+    let agent = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_RETRY_MS", "600000")]).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    std::fs::remove_file(dirs.account.join("signed-in")).unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    status_until(&mut client, |s| {
+        proton_of(s)
+            .failing
+            .as_ref()
+            .is_some_and(|f| f.kind == FailingKind::SignedOut)
+    })
+    .await;
+
+    // Signed in, it is tried again at once, not in ten minutes.
+    client.proton_sign_in(|_| {}).await.unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
 }
 
 #[tokio::test]
