@@ -42,10 +42,12 @@ impl Joins {
     }
 
     /// Forgets every request but the takeover waits still running, as a
-    /// new `join` starts: the request it drops, and those that ended.
-    pub fn clear(&self) {
+    /// new request is made: those that ended, including one a new `join`
+    /// dropped; never request `keep`.
+    pub fn clear(&self, keep: Option<u64>) {
+        let keep = keep.map(|id| id.to_string());
         self.list_mut()
-            .retain(|j| j.state == JoinState::TakeoverWaiting);
+            .retain(|j| j.state == JoinState::TakeoverWaiting || Some(&j.id) == keep.as_ref());
         self.changed.send_replace(());
     }
 

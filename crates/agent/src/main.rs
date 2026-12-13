@@ -893,23 +893,20 @@ impl Agent {
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
-        let earlier = match joining.take() {
-            Some(earlier) if !earlier.takeover => {
-                earlier.waiting.abort();
-                None
-            }
-            takeover => takeover,
-        };
-        // The request dropped, and those that ended, are no longer listed.
-        self.joins.clear();
-        let asked = match self.ask_approval(&ticket).await {
-            Ok(asked) => asked,
-            // Still the request out, so `join_finish` waits on it.
-            Err(e) => {
-                *joining = earlier;
-                return Err(e);
-            }
-        };
+        // The request still out is dropped, but a takeover wait (#175). It
+        // stays the one `join_finish` names until a new request is out, so
+        // a `join` that fails first leaves it, and how it ended, as it was.
+        if let Some(earlier) = joining.as_ref()
+            && !earlier.takeover
+            && self.joins.outcome(earlier.id).is_none()
+        {
+            earlier.waiting.abort();
+            let took_place = "a new request to join took its place";
+            self.joins
+                .ended(earlier.id, Err(join_failed(took_place.into())));
+        }
+        let keep = joining.as_ref().map(|e| e.id);
+        let asked = self.ask_approval(&ticket, keep).await?;
         if let Some(asked) = asked {
             let code = asked.code.clone();
             *joining = Some(asked.waiting);
@@ -957,6 +954,9 @@ impl Agent {
         };
         let old = replacing.map(|(old, _)| old);
         let to = link::ticket_addr(&ticket).map_err(join_failed)?;
+        // The requests that ended are no longer listed once a new one is
+        // made; a `join` refused before keeps them.
+        self.joins.clear(keep);
         let id = self.joins.asked(DeviceId(*to.id.as_bytes()), old, false);
         let _gone = self.joins.guard(id, operations::cancelled());
         let asked = match link::Joining::ask(&device_key, &ticket, replacing).await {
@@ -969,6 +969,7 @@ impl Agent {
         };
         let code = asked.code.clone();
         self.joins.waiting(id, &code);
+        self.joins.clear(Some(id));
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
         let library_set = self.library_set.clone();
@@ -1123,7 +1124,11 @@ impl Agent {
     /// Stores waiting, or once typed back those taken over. Returns the code, with the task
     /// that waits for the approval and then takes the Stores over (ADR
     /// 0023). `None` on any other Device.
-    async fn ask_approval(&self, ticket: &str) -> Result<Option<AskedApproval>, RpcError> {
+    async fn ask_approval(
+        &self,
+        ticket: &str,
+        keep: Option<u64>,
+    ) -> Result<Option<AskedApproval>, RpcError> {
         let (links, pending, library_key, device) = {
             let library = self.library.lock().await;
             let Some(library) = library.as_ref() else {
@@ -1160,6 +1165,8 @@ impl Agent {
             }
         }
         let to = link::ticket_addr(ticket).map_err(join_failed)?;
+        // Not the wait `join` puts back if this request fails.
+        self.joins.clear(keep);
         let id = self.joins.asked(DeviceId(*to.id.as_bytes()), None, true);
         let _gone = self.joins.guard(id, operations::cancelled());
         let stores: Vec<_> = (pending.stores().into_iter()).map(|(s, _)| s).collect();
@@ -1172,6 +1179,7 @@ impl Agent {
             }
         };
         self.joins.waiting(id, &pending.shown());
+        self.joins.clear(Some(id));
         let slot = self.library.clone();
         // Never stopped: the Device asked acts on its approval (it gives
         // up the Stores it reached) before this one hears of it, so a

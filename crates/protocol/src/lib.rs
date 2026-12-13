@@ -1386,8 +1386,8 @@ pub struct JoinAsking {
 
 /// A request to join another Device's Library, or to be approved by
 /// another Device for a takeover (ADR 0023), that this Device made, as
-/// `status` lists it and `Event::JoinChanged` tells it. It is listed from
-/// `join` until the next `join`, outcome included, so a client that went
+/// `status` lists it and `Event::JoinChanged` tells it. It is listed until
+/// the next request is made, outcome included, so a client that went
 /// away meanwhile finds how it ended; not across a restart of the Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinOut {
