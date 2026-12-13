@@ -5,8 +5,10 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Health, PROTOCOL_VERSION, PhraseWord, Reason, RpcError, socket_path,
+    Client, ClientError, HELLO_WITHOUT_RANGE, Health, Hello, OLDEST_PROTOCOL, PROTOCOL_VERSION,
+    PhraseWord, ProtocolRange, Reason, RpcError, Update, socket_path,
 };
+use serde_json::{Value, json};
 
 struct RunningAgent {
     child: Child,
@@ -75,6 +77,48 @@ async fn unknown_method_is_an_error() {
     assert_eq!(err.reason(), fridrive_protocol::Reason::UnknownMethod);
     // The connection stays usable after an error.
     client.status().await.unwrap();
+}
+
+/// `hello` picks the newest version the client and the Agent both speak;
+/// a client that names none, as every one from before ranges, speaks only
+/// version 11; one that shares none is refused, naming the side to update.
+#[tokio::test]
+async fn hello_picks_the_newest_shared_version_or_says_which_side_to_update() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert_eq!(client.protocol(), PROTOCOL_VERSION);
+    let ours = ProtocolRange::OURS;
+
+    let hello: Hello = client.call("hello", Value::Null).await.unwrap();
+    assert_eq!(hello.protocol, HELLO_WITHOUT_RANGE);
+    assert_eq!(hello.protocols, Some(ours));
+
+    let wide = json!({"protocols": {"min": 1, "max": PROTOCOL_VERSION + 5}});
+    let hello: Hello = client.call("hello", wide).await.unwrap();
+    assert_eq!(hello.protocol, PROTOCOL_VERSION);
+
+    for (min, max, side) in [
+        (PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 3, Update::Agent),
+        (1, OLDEST_PROTOCOL - 1, Update::Client),
+    ] {
+        let theirs = json!({"protocols": {"min": min, "max": max}});
+        let err = client.call::<Hello>("hello", theirs).await.unwrap_err();
+        let ClientError::Rpc(err) = err else {
+            panic!("expected a refusal, got {err:?}");
+        };
+        assert_eq!(err.code, RpcError::WRONG_PROTOCOL);
+        assert_eq!(err.reason(), Reason::WrongProtocol);
+        let data = err.data.unwrap();
+        assert_eq!((data.protocols, data.update), (Some(ours), Some(side)));
+    }
+
+    let backwards = json!({"protocols": {"min": 12, "max": 11}});
+    let err = client.call::<Hello>("hello", backwards).await.unwrap_err();
+    let ClientError::Rpc(err) = err else {
+        panic!("expected a refusal, got {err:?}");
+    };
+    assert_eq!(err.reason(), Reason::BadParams);
 }
 
 #[tokio::test]

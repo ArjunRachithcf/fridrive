@@ -13,9 +13,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// Version of the socket protocol. `Client::connect` checks it with `hello`
-/// and refuses to talk to an Agent that speaks another version.
+/// The newest version of the socket protocol this build speaks. A change
+/// that a client or Agent from before would misread raises it; one it can
+/// skip, such as a field with a default, does not (ADR 0026).
 pub const PROTOCOL_VERSION: u32 = 11;
+
+/// The oldest version this build still speaks: an Agent serves a client of
+/// any version from here to `PROTOCOL_VERSION`, and a client talks to such
+/// an Agent, each in the newest version both speak (`hello`).
+pub const OLDEST_PROTOCOL: u32 = 11;
+
+/// The version a `hello` that names none speaks, as every client before
+/// ranges sent none and spoke exactly this one. It never changes.
+pub const HELLO_WITHOUT_RANGE: u32 = 11;
 
 /// The Agent's exit status when another Agent already runs for its folder,
 /// so a service manager can tell it from a crash and not restart it.
@@ -1211,10 +1221,88 @@ impl std::fmt::Debug for PhraseWord {
     }
 }
 
-/// Result of the `hello` call, made once per connection.
+/// The versions of the protocol one side speaks, `min` to `max`, both
+/// included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl ProtocolRange {
+    /// The versions this build speaks.
+    pub const OURS: ProtocolRange = ProtocolRange {
+        min: OLDEST_PROTOCOL,
+        max: PROTOCOL_VERSION,
+    };
+
+    /// Only `version`.
+    pub fn only(version: u32) -> ProtocolRange {
+        ProtocolRange {
+            min: version,
+            max: version,
+        }
+    }
+
+    pub fn contains(&self, version: u32) -> bool {
+        (self.min..=self.max).contains(&version)
+    }
+
+    /// The newest version an Agent speaking `self` and a client speaking
+    /// `client` both speak; if none, which of them to update.
+    pub fn newest_shared(&self, client: ProtocolRange) -> Result<u32, Update> {
+        let newest = self.max.min(client.max);
+        if newest >= self.min.max(client.min) {
+            Ok(newest)
+        } else if self.max < client.min {
+            Err(Update::Agent)
+        } else {
+            Err(Update::Client)
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.min == self.max {
+            write!(f, "protocol {}", self.min)
+        } else {
+            write!(f, "protocols {} to {}", self.min, self.max)
+        }
+    }
+}
+
+/// Which side to update when the Agent and a client share no version of
+/// the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    /// The Agent is older than the client.
+    Agent,
+    /// The client is older than the Agent.
+    Client,
+    /// A side this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
+}
+
+/// Parameters of the `hello` call: the versions the client speaks. A
+/// `hello` without them speaks only `HELLO_WITHOUT_RANGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloParams {
+    pub protocols: ProtocolRange,
+}
+
+/// Result of the `hello` call, made once per connection, first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
+    /// The version this connection speaks: the newest both sides speak.
+    /// An Agent from before ranges sends the one version it speaks.
     pub protocol: u32,
+    /// The versions the Agent speaks; none from an Agent before ranges,
+    /// which speaks only `protocol`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<ProtocolRange>,
 }
 
 /// Result of the `status` call.
@@ -1674,6 +1762,12 @@ pub struct ErrorData {
     /// from 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub positions: Vec<u32>,
+    /// The versions of the protocol the Agent speaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<ProtocolRange>,
+    /// Which side to update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<Update>,
 }
 
 /// Which case an error is, of the many its code covers: stable, so a
@@ -1855,6 +1949,12 @@ pub enum Reason {
     /// once one ends (`BUSY`).
     TooManyCalls,
 
+    // The connection.
+    /// The Agent and the client share no version of the protocol: the
+    /// Agent's are `protocols`, and `update` says which side to update
+    /// (`WRONG_PROTOCOL`).
+    WrongProtocol,
+
     // The Agent itself.
     /// Watching folders has stopped (`INTERNAL`).
     WatcherStopped,
@@ -1936,6 +2036,26 @@ impl RpcError {
         self
     }
 
+    /// The refusal of a client speaking `client` by an Agent speaking
+    /// `agent`, as `update` says which to update.
+    pub fn wrong_protocol(agent: ProtocolRange, client: ProtocolRange, update: Update) -> RpcError {
+        let mut error = RpcError::new(
+            RpcError::WRONG_PROTOCOL,
+            format!(
+                "the Agent speaks {agent} but this client speaks {client}; update {}",
+                match update {
+                    Update::Agent => "the Agent",
+                    Update::Client | Update::Other => "this client",
+                }
+            ),
+        )
+        .because(Reason::WrongProtocol);
+        let data = error.data_mut();
+        data.protocols = Some(agent);
+        data.update = Some(update);
+        error
+    }
+
     /// The positions of words of the Recovery phrase the error is about.
     pub fn phrase_positions(&self) -> &[u32] {
         self.data.as_ref().map_or(&[], |d| &d.positions)
@@ -1980,6 +2100,8 @@ impl RpcError {
     pub const SIGNED_OUT: i64 = -32008;
     /// The operation was cancelled and changed nothing.
     pub const CANCELLED: i64 = -32009;
+    /// The Agent and the client share no version of the protocol.
+    pub const WRONG_PROTOCOL: i64 = -32010;
 }
 
 #[derive(Debug)]
@@ -1991,9 +2113,11 @@ pub enum ClientError {
     BadReply(String),
     /// The socket path cannot be used.
     BadSocket(String),
-    /// The Agent speaks another protocol version than this client.
+    /// The Agent and this client share no version of the protocol: the
+    /// Agent speaks `agent`, and `update` says which side to update.
     WrongProtocol {
-        agent: u32,
+        agent: ProtocolRange,
+        update: Update,
     },
 }
 
@@ -2010,10 +2134,10 @@ impl std::fmt::Display for ClientError {
             ClientError::BadSocket(why) => write!(f, "{why}"),
             ClientError::Io(e) => write!(f, "talking to the Agent failed: {e}"),
             ClientError::Rpc(e) => write!(f, "{} (code {})", e.message, e.code),
-            ClientError::WrongProtocol { agent } => write!(
+            ClientError::WrongProtocol { agent, update } => write!(
                 f,
-                "the Agent speaks protocol {agent} but this client speaks {PROTOCOL_VERSION}; \
-                 update both to the same release"
+                "{}",
+                RpcError::wrong_protocol(*agent, ProtocolRange::OURS, *update).message
             ),
             ClientError::BadReply(why) => write!(f, "the Agent sent a reply we cannot read: {why}"),
         }
@@ -2038,6 +2162,8 @@ pub struct Client {
     ended: std::collections::HashMap<String, Result<Value, RpcError>>,
     /// Whether the Agent runs operations, once asked (`knows_operations`).
     operations: Option<bool>,
+    /// The version of the protocol this connection speaks (`hello`).
+    protocol: u32,
 }
 
 /// The most events a `Client` keeps while calls wait; past it the oldest
@@ -2070,14 +2196,46 @@ impl Client {
             read_at: 0,
             ended: std::collections::HashMap::new(),
             operations: None,
+            protocol: 0,
         };
-        let hello: Hello = client.call(method::HELLO, Value::Null).await?;
-        if hello.protocol != PROTOCOL_VERSION {
+        let params = serde_json::to_value(HelloParams {
+            protocols: ProtocolRange::OURS,
+        })
+        .expect("serialises");
+        let hello: Hello = match client.call(method::HELLO, params).await {
+            Err(ClientError::Rpc(e)) if e.reason() == Reason::WrongProtocol => {
+                let data = e.data.as_deref();
+                return Err(ClientError::WrongProtocol {
+                    agent: data
+                        .and_then(|d| d.protocols)
+                        .unwrap_or(ProtocolRange::only(0)),
+                    update: data.and_then(|d| d.update).unwrap_or(Update::Other),
+                });
+            }
+            reply => reply?,
+        };
+        // An Agent from before ranges ignores the client's, and sends the
+        // one version it speaks.
+        if !ProtocolRange::OURS.contains(hello.protocol) {
             return Err(ClientError::WrongProtocol {
-                agent: hello.protocol,
+                agent: hello
+                    .protocols
+                    .unwrap_or(ProtocolRange::only(hello.protocol)),
+                update: if hello.protocol < OLDEST_PROTOCOL {
+                    Update::Agent
+                } else {
+                    Update::Client
+                },
             });
         }
+        client.protocol = hello.protocol;
         Ok(client)
+    }
+
+    /// The version of the protocol this connection speaks: the newest the
+    /// Agent and this client both speak.
+    pub fn protocol(&self) -> u32 {
+        self.protocol
     }
 
     pub async fn call<T: DeserializeOwned>(

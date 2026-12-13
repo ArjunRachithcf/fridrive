@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
     Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions,
-    GetFile, Health, Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest,
-    Next, PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, Refuse,
-    RemoveDevice, RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED,
-    SamePath, SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved,
-    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
-    Watched, home, method, read_line, socket_path,
+    GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join, JoinAsking,
+    JoinCode, Line, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem, ProblemKind,
+    ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, Response,
+    Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
+    Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
+    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line,
+    socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -122,9 +123,7 @@ impl Agent {
     /// progress (`operations`).
     async fn handle(&self, method: &str, params: Value, op: &Op) -> Result<Value, RpcError> {
         match method {
-            method::HELLO => Ok(to_value(Hello {
-                protocol: PROTOCOL_VERSION,
-            })),
+            method::HELLO => hello(params),
             method::STATUS => self.status().await,
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase(params).await,
@@ -2366,6 +2365,31 @@ fn own_disk(library: &Library, store: &StoreRecord, vault_disk: Option<&str>) ->
     *device == library.device
         && fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
         && disk::of(path).ok().as_deref() == vault_disk
+}
+
+/// `hello`: the newest version the client and this Agent both speak, or
+/// which of them to update (ADR 0026). A client that names no versions,
+/// as every one before ranges, speaks only `HELLO_WITHOUT_RANGE`.
+fn hello(params: Value) -> Result<Value, RpcError> {
+    let client = if params.is_null() {
+        ProtocolRange::only(HELLO_WITHOUT_RANGE)
+    } else {
+        parse::<HelloParams>(params)?.protocols
+    };
+    if client.min > client.max {
+        return Err(invalid(
+            Reason::BadParams,
+            format!("no versions from {} to {}", client.min, client.max),
+        ));
+    }
+    let ours = ProtocolRange::OURS;
+    match ours.newest_shared(client) {
+        Ok(protocol) => Ok(to_value(Hello {
+            protocol,
+            protocols: Some(ours),
+        })),
+        Err(update) => Err(RpcError::wrong_protocol(ours, client, update)),
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
