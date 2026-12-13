@@ -1821,7 +1821,9 @@ impl Source {
             }
         };
         let Some(chosen) = chosen else {
-            let first = versions.first();
+            // The earliest recorded, not the first applied: each Device
+            // times its Versions by its own clock, so the words hold true.
+            let first = versions.iter().min_by_key(|v| v.recorded_ms);
             let why = match &pick {
                 Pick::At(_) => format!(
                     "FriDrive has no Version of {} from before {}, when it first recorded it",

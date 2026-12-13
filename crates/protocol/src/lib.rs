@@ -1946,7 +1946,7 @@ pub enum Reason {
     /// FriDrive has no File at `path` (`NOT_FOUND`).
     NoSuchFile,
     /// FriDrive has no Version of the File at `path` at the time asked
-    /// (`NOT_FOUND`). Asked by time, of a File with Versions, its first
+    /// (`NOT_FOUND`). Asked by time, of a File with Versions, its earliest
     /// Version comes with it, as `version` and `recorded_ms`.
     NoSuchVersion,
     /// `path` is in no watched folder (`NOT_FOUND`).
