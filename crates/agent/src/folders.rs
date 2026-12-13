@@ -1814,7 +1814,7 @@ impl Source {
         let chosen = match &pick {
             Pick::At(at_ms) => versions.iter().rev().find(|v| v.recorded_ms <= *at_ms),
             Pick::Version(id) => {
-                let id = id.trim().parse::<VersionId>().ok();
+                let id = id.parse::<VersionId>().ok();
                 versions.iter().find(|v| Some(v.version) == id)
             }
         };

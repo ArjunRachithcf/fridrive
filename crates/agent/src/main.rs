@@ -440,15 +440,15 @@ impl Agent {
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
         let VersionsOf { file: path, id } = parse(params)?;
-        let by_path = match id {
-            None => Some(resolved(&path)?),
-            Some(_) if !path.as_os_str().is_empty() => {
+        let by_path = match (&id, path.as_os_str().is_empty()) {
+            (None, false) => Some(resolved(&path)?),
+            (Some(_), true) => None,
+            _ => {
                 return Err(invalid(
                     Reason::BadParams,
-                    "give the File's path or its id, not both",
+                    "give the File's path or its id, one of them",
                 ));
             }
-            Some(_) => None,
         };
         let held = match &by_path {
             Some(path) => self.folders().await?.held_at(path).map_err(internal)?,
@@ -458,7 +458,7 @@ impl Agent {
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let file = match &by_path {
             Some(path) => get::at(catalog, path, held).map_err(internal)?,
-            None => id.and_then(|id| id.trim().parse::<FileId>().ok()),
+            None => id.and_then(|id| id.parse::<FileId>().ok()),
         };
         let not_found = || match &by_path {
             Some(path) => rpc_error(
@@ -1340,15 +1340,27 @@ impl Agent {
     }
 
     async fn get(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
-        let GetFile { file, to } = parse(params)?;
+        let GetFile { file, id, to } = parse(params)?;
         // Not holding the Library while downloading, so other calls are
         // answered.
         let here = self.here().await?;
-        let held = match fridrive_protocol::resolve(&file) {
-            Ok(path) => self.folders().await?.held_at(&path).map_err(internal)?,
-            Err(_) => None,
+        let which = match (id, file.as_os_str().is_empty()) {
+            (None, false) => {
+                let held = match fridrive_protocol::resolve(&file) {
+                    Ok(path) => self.folders().await?.held_at(&path).map_err(internal)?,
+                    Err(_) => None,
+                };
+                get::Which::Path { path: file, held }
+            }
+            (Some(id), true) => get::Which::Id(id),
+            _ => {
+                return Err(invalid(
+                    Reason::BadParams,
+                    "give the File's path or its id, one of them",
+                ));
+            }
         };
-        match get::get(here, file, to, held, op).await {
+        match get::get(here, which, to, op).await {
             Ok(got) => Ok(to_value(got)),
             Err(get::GetError::Refused(error)) => Err(error),
             Err(get::GetError::Stopped) => Err(operations::cancelled()),
@@ -1655,6 +1667,7 @@ impl Agent {
                 asked_ms: q.asked_ms,
                 found: newest(q.file)?,
                 there_first: newest(q.beside)?,
+                there_first_file: q.beside.to_string(),
             });
         }
         Ok(to_value(Review { questions }))
@@ -1700,7 +1713,8 @@ impl Agent {
             .map_err(internal)?
             .and_then(|record| record.path)
             .ok_or_else(|| internal("the File answered about is at no path"))?;
-        Ok(to_value(Answered { path }))
+        let file = catalog.read(Joined(file)).map_err(internal)?.to_string();
+        Ok(to_value(Answered { path, file }))
     }
 
     async fn here(&self) -> Result<get::Here, RpcError> {

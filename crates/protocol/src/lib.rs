@@ -491,8 +491,8 @@ pub struct Review {
 /// (ADR 0011): are they one File? Both are kept until it is answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamePath {
-    /// The question, named by the File found second; `answer` takes it or
-    /// the start of it.
+    /// The question, named by the id of the File found second
+    /// (`FileEntry::id`); `answer` takes it or the start of it.
     pub id: String,
     pub path: PathBuf,
     /// The Device the File found second was found on, by its key.
@@ -503,6 +503,10 @@ pub struct SamePath {
     pub found: Newest,
     /// The newest Version of the File that was there first.
     pub there_first: Newest,
+    /// The File that was there first, by its id (`FileEntry::id`); empty
+    /// from an Agent before ids.
+    #[serde(default)]
+    pub there_first_file: String,
 }
 
 /// A File's newest Version, as `review` shows it.
@@ -541,6 +545,11 @@ pub struct Answered {
     /// Where the File found second is now: its new name, or, joined, the
     /// path of the one File.
     pub path: PathBuf,
+    /// That File by its id (`FileEntry::id`): the File found second, or,
+    /// joined, the one File, which is the File that was there first. Empty
+    /// from an Agent before ids.
+    #[serde(default)]
+    pub file: String,
 }
 
 /// Result of the `files` call: every File at a path and not in the Trash,
@@ -567,13 +576,17 @@ pub struct FileEntry {
 }
 
 /// Parameters of the `get` call: write the newest Version of the File at
-/// `file`, a path as `files` lists it, to `to`, an absolute path where
-/// nothing is yet. A Placeholder is downloaded first, from a Device whose
+/// `file`, a path as `files` lists it, or, given `id`, of the File with
+/// that id (`FileEntry::id`), and `file` is left out, to `to`, an absolute
+/// path where nothing is yet. An Agent before ids reads only `file`. A Placeholder is downloaded first, from a Device whose
 /// Vault holds it, into this Device's Vault, so it is a Placeholder no
 /// more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetFile {
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub to: PathBuf,
 }
 
@@ -2392,6 +2405,22 @@ impl Client {
     pub async fn get(&mut self, file: &Path, to: &Path) -> Result<Got, ClientError> {
         let params = GetFile {
             file: file.to_owned(),
+            id: None,
+            to: to.to_owned(),
+        };
+        self.operation(
+            method::GET,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    /// Writes the newest Version of the File with this id
+    /// (`FileEntry::id`) to `to`.
+    pub async fn get_by_id(&mut self, id: &str, to: &Path) -> Result<Got, ClientError> {
+        let params = GetFile {
+            file: PathBuf::new(),
+            id: Some(id.to_owned()),
             to: to.to_owned(),
         };
         self.operation(

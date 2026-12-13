@@ -89,11 +89,12 @@ impl std::fmt::Display for FileId {
     }
 }
 
-/// Reads the id as `Display` writes it; `Err` when it is not one.
+/// Reads the id only in the form `Display` writes it, hyphenated and in
+/// lower case, so one id has one spelling; `Err` otherwise.
 impl std::str::FromStr for FileId {
-    type Err = uuid::Error;
-    fn from_str(s: &str) -> std::result::Result<FileId, uuid::Error> {
-        uuid::Uuid::parse_str(s).map(|u| FileId(u.into_bytes()))
+    type Err = NotAnId;
+    fn from_str(s: &str) -> std::result::Result<FileId, NotAnId> {
+        parse_id(s).map(FileId)
     }
 }
 
@@ -114,11 +115,34 @@ impl std::fmt::Display for VersionId {
     }
 }
 
-/// Reads the id as `Display` writes it; `Err` when it is not one.
+/// Reads the id only in the form `Display` writes it, hyphenated and in
+/// lower case, so one id has one spelling; `Err` otherwise.
 impl std::str::FromStr for VersionId {
-    type Err = uuid::Error;
-    fn from_str(s: &str) -> std::result::Result<VersionId, uuid::Error> {
-        uuid::Uuid::parse_str(s).map(|u| VersionId(u.into_bytes()))
+    type Err = NotAnId;
+    fn from_str(s: &str) -> std::result::Result<VersionId, NotAnId> {
+        parse_id(s).map(VersionId)
+    }
+}
+
+/// A string that is no id in the form `Display` writes ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAnId;
+
+impl std::fmt::Display for NotAnId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not an id")
+    }
+}
+
+impl std::error::Error for NotAnId {}
+
+/// The bytes of a UUID written hyphenated and in lower case, as the ids'
+/// `Display` writes it.
+fn parse_id(s: &str) -> std::result::Result<[u8; 16], NotAnId> {
+    let u = uuid::Uuid::try_parse(s).map_err(|_| NotAnId)?;
+    match u.hyphenated().to_string() == s {
+        true => Ok(u.into_bytes()),
+        false => Err(NotAnId),
     }
 }
 

@@ -567,6 +567,36 @@ async fn files_versions_and_short_files_carry_their_ids_across_a_rename() {
     assert_eq!(by_id, after);
     let ids_after: Vec<&str> = by_id.versions.iter().map(|v| v.id.as_str()).collect();
     assert_eq!(ids_after, version_ids);
+    // `get` takes the id too.
+    let out = tempfile::tempdir().unwrap();
+    let to = out.path().join("got");
+    let got = agent.client().await.get_by_id(&id, &to).await.unwrap();
+    assert_eq!(
+        (got.size, std::fs::read(&to).unwrap()),
+        (6, b"second".to_vec())
+    );
+
+    // Only the form ids are written in names a File; and `versions` needs
+    // a path or an id.
+    let refused = agent
+        .client()
+        .await
+        .versions_by_id(&id.to_uppercase())
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.reason(), Reason::NoSuchFile);
+    let refused = (agent.client().await)
+        .call::<FileVersions>("versions", serde_json::json!({}))
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(
+        (e.code, e.reason()),
+        (RpcError::INVALID_PARAMS, Reason::BadParams)
+    );
 
     let unknown = agent
         .client()

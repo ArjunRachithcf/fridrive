@@ -256,6 +256,8 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
         .unwrap();
     let renamed = dirs.watched.join(format!("notes ({}).txt", &b_key[..8]));
     assert_eq!(answered.path, renamed);
+    // Two Files: each keeps its id, the one found second the question's.
+    assert_eq!(answered.file, question.id);
 
     wait_until("B has the answer", async || b.status().await.questions == 0).await;
     let mut paths: Vec<PathBuf> = (b.files().await.into_iter()).map(|f| f.path).collect();
@@ -314,6 +316,16 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
     b.client().await.add(&dirs.watched).await.unwrap();
     let review = b.client().await.review().await.unwrap();
     let id = review.questions[0].id.clone();
+    // The question names both Files by the ids `files` lists them by.
+    let there_first = review.questions[0].there_first_file.clone();
+    let mut listed: Vec<String> = (b.files().await.into_iter()).map(|f| f.id).collect();
+    listed.sort();
+    let mut asked = vec![id.clone(), there_first.clone()];
+    asked.sort();
+    assert_eq!(listed, asked);
+    let found_version = b.client().await.versions_by_id(&id).await.unwrap().versions[0]
+        .id
+        .clone();
 
     let answered = b
         .client()
@@ -322,6 +334,22 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
         .await
         .unwrap();
     assert_eq!(answered.path, notes(&dirs));
+    // One File: the one there first, which the other joined, by either id,
+    // with each Version's id kept.
+    assert_eq!(answered.file, there_first);
+    assert_eq!(b.files().await[0].id, there_first);
+    let joined = b.client().await.versions_by_id(&id).await.unwrap();
+    assert_eq!(joined.id, there_first);
+    assert_eq!(
+        joined,
+        b.client().await.versions_by_id(&there_first).await.unwrap()
+    );
+    assert_eq!(joined.versions[1].id, found_version);
+    let restored = (b.client().await)
+        .restore_version(&notes(&dirs), &found_version)
+        .await
+        .unwrap();
+    assert!(restored.already_newest && restored.version == found_version);
     let status = b.status().await;
     assert_eq!((status.files, status.versions, status.questions), (1, 2, 0));
     let on_b = b.files().await;

@@ -150,4 +150,22 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
         serde_json::to_value(by_path).unwrap(),
         json!({"file": "/a"})
     );
+    let get_by_path = fridrive_protocol::GetFile {
+        file: "/a".into(),
+        id: None,
+        to: "/b".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(get_by_path).unwrap(),
+        json!({"file": "/a", "to": "/b"})
+    );
+    let answered: fridrive_protocol::Answered =
+        serde_json::from_value(json!({"path": "/a"})).unwrap();
+    assert_eq!(answered.file, "");
+    let asked: fridrive_protocol::SamePath = serde_json::from_value(json!({
+        "id": "x", "path": "/a", "device": "d", "asked_ms": 1,
+        "found": {"size": 1, "modified_ms": 1}, "there_first": {"size": 1, "modified_ms": 1},
+    }))
+    .unwrap();
+    assert_eq!(asked.there_first_file, "");
 }
