@@ -83,6 +83,26 @@ fn fri_add_says_how_many_files_the_folder_holds() {
     );
 }
 
+/// A Store refused as on the same disk is worded with the command that
+/// adds it anyway, from the error's reason (ADR 0026).
+#[test]
+fn fri_store_add_on_the_same_disk_says_how_to_add_it_anyway() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, disk) = (root.join("home"), root.join("external"));
+    std::fs::create_dir(&disk).unwrap();
+    let _agent = start(&home);
+    assert!(fri(&home, &["init"]).status.success());
+    let out = fri(&home, &["store", "add", disk.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let said = text(out.stderr);
+    let step = format!(
+        ": `fri store add --same-disk {}` (code -32602)\n",
+        disk.display()
+    );
+    assert!(said.ends_with(&step), "{said}");
+}
+
 #[test]
 fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     let root = tempfile::tempdir().unwrap();

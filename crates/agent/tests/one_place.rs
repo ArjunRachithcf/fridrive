@@ -13,7 +13,7 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, Placements, StoreId, StoreKind, StoreRecord, Stores,
     SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, Next, RpcError, Rule, Status, socket_path};
+use fridrive_protocol::{Client, ClientError, Next, Reason, RpcError, Rule, Status, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -171,13 +171,16 @@ async fn knows_stores(home: &Path, n: usize) -> Vec<StoreRecord> {
     }
 }
 
+/// The message of a refusal of a place that is already another current
+/// Device's Store, which says so as its reason, with that Device and Store.
 fn invalid<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
     match result {
-        Err(ClientError::Rpc(RpcError {
-            code: RpcError::INVALID_PARAMS,
-            message,
-            ..
-        })) => message,
+        Err(ClientError::Rpc(e)) if e.code == RpcError::INVALID_PARAMS => {
+            assert_eq!(e.reason(), Reason::StoreOfAnotherDevice, "{}", e.message);
+            let data = e.data.unwrap();
+            assert!(data.device.is_some() && data.store.is_some(), "{data:?}");
+            e.message
+        }
         other => panic!("expected INVALID_PARAMS, got {other:?}"),
     }
 }
@@ -336,7 +339,10 @@ async fn with_three_devices_a_copy_in_a_shared_store_counts_once_everywhere() {
 
 fn busy<T: std::fmt::Debug>(result: Result<T, ClientError>) -> RpcError {
     match result {
-        Err(ClientError::Rpc(e)) if e.code == RpcError::BUSY => e,
+        Err(ClientError::Rpc(e)) if e.code == RpcError::BUSY => {
+            assert_eq!(e.reason(), Reason::StoreNotHereYet, "{}", e.message);
+            e
+        }
         other => panic!("expected BUSY, got {other:?}"),
     }
 }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind,
+    LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PROTON_FOLDER, Problem, ProblemKind, Reason,
     Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreAdded,
     StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, shown_time, socket_path,
 };
@@ -232,10 +232,14 @@ fn main() {
 fn render_error(e: &RpcError) -> String {
     // An Agent from before ADR 0026 names the command itself.
     let named = e.message.contains("`fri ");
-    let step = match e.next_step() {
-        Some(next) => step(next),
-        None if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
-        None => String::new(),
+    let path = e.data.as_ref().and_then(|d| d.path.as_ref());
+    let step = match (e.next_step(), e.reason(), path) {
+        (Some(next), _, _) => step(next),
+        (None, Reason::SameDisk, Some(path)) => {
+            format!(": `fri store add --same-disk {}`", path.display())
+        }
+        (None, _, _) if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
+        (None, _, _) => String::new(),
     };
     format!("{}{step} (code {})", e.message, e.code)
 }

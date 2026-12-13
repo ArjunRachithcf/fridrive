@@ -13,7 +13,8 @@ use fridrive_catalog::{
     SystemClock,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, Event, Next, RpcError, Rule, Status, StoreEntry, socket_path,
+    AlertKind, Client, ClientError, Event, Next, Reason, RpcError, Rule, Status, StoreEntry,
+    socket_path,
 };
 
 struct RunningAgent {
@@ -189,6 +190,7 @@ async fn a_store_removed_is_retired_and_its_copies_made_again_elsewhere() {
         panic!("the Vault was retired");
     };
     assert_eq!(refused.code, RpcError::INVALID_PARAMS);
+    assert_eq!(refused.reason(), Reason::VaultNotRetired);
     assert!(refused.message.contains("Vault"), "{}", refused.message);
     assert!(!refused.message.contains("fri "), "{}", refused.message);
     let this = (client.devices().await.unwrap().devices.into_iter())
