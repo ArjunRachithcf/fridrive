@@ -2343,7 +2343,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
                 // A request can carry the Recovery phrase.
                 zeroize::Zeroize::zeroize(&mut line);
                 let reply = match request {
-                    Err(reply) => Some(reply),
+                    Err(reply) => Some(*reply),
                     Ok((id, method, params)) => match method.as_str() {
                         // Heard from before the reply goes, so nothing
                         // after it is missed.
@@ -2438,15 +2438,21 @@ async fn start(
     mut params: Value,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Option<Response> {
-    // Taken out, never parsed into a copy: `recover`'s hold the Recovery
-    // phrase.
-    let inner = params.get_mut("params").map(Value::take);
+    // Taken out, never parsed into a copy, and wiped unless run:
+    // `recover`'s hold the Recovery phrase.
+    let mut inner = params
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
     let method = params
         .get("method")
         .and_then(Value::as_str)
         .map(str::to_owned);
     fridrive_protocol::wipe(&mut params);
-    let refused = |error| id.clone().map(|id| Response::err(id, error));
+    let mut refused = |error| {
+        fridrive_protocol::wipe(&mut inner);
+        id.clone().map(|id| Response::err(id, error))
+    };
     let Some(method) = method else {
         return refused(rpc_error(
             RpcError::INVALID_PARAMS,
@@ -2472,14 +2478,13 @@ async fn start(
             .is_err()
         {
             calls.end(key);
+            fridrive_protocol::wipe(&mut inner);
             return None;
         }
     }
     let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
     tokio::spawn(async move {
-        let result = agent
-            .handle(&method, inner.unwrap_or(Value::Null), &op)
-            .await;
+        let result = agent.handle(&method, inner, &op).await;
         calls.end(key);
         drop(permit);
         let (result, error) = match result {
@@ -2510,10 +2515,10 @@ fn cancel(calls: &Calls, params: Value) -> Result<Value, RpcError> {
 
 /// One JSON-RPC 2.0 request: its id (none for a notification, which gets
 /// no reply), method and parameters; or the reply refusing it.
-fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Response> {
+fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Box<Response>> {
     let mut message: Value = serde_json::from_slice(line).map_err(|e| {
         let error = rpc_error(RpcError::PARSE_ERROR, Reason::NotJson, e.to_string());
-        Response::err(Value::Null, error)
+        Box::new(Response::err(Value::Null, error))
     })?;
     // Taken out, so the message keeps no copy of what `handle` wipes.
     let params = message.get_mut("params").map(Value::take);
@@ -2530,7 +2535,7 @@ fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Response> {
             Reason::NotJsonRpc,
             "not a JSON-RPC 2.0 request",
         );
-        return Err(Response::err(id.unwrap_or(Value::Null), error));
+        return Err(Box::new(Response::err(id.unwrap_or(Value::Null), error)));
     };
     Ok((id, method.to_owned(), params.unwrap_or(Value::Null)))
 }
