@@ -149,6 +149,8 @@ pub mod method {
     pub const JOIN: &str = "join";
     pub const JOIN_FINISH: &str = "join_finish";
     pub const APPROVE: &str = "approve";
+    /// Turns a Device asking to join away (`Refuse`).
+    pub const REFUSE: &str = "refuse";
     pub const FILES: &str = "files";
     pub const GET: &str = "get";
     pub const RECOVER: &str = "recover";
@@ -198,18 +200,22 @@ pub enum Event {
     SyncChanged { sync: SyncStatus },
     /// How many questions wait in the Review queue changed.
     ReviewChanged { questions: u64 },
-    /// A Device asks to join this Library. It is let in with `approve` and
-    /// the code shown on that Device, which this event leaves out so the
-    /// user still compares the two Devices.
+    /// A Device asks to join this Library, or what it asks changed: one
+    /// already shown for the same `device` takes its place. It is let in
+    /// with `approve` and its `code`, once the user saw that the Device
+    /// asking shows the same code, or turned away with `refuse`.
     JoinAsked {
-        /// The Device asking, by its key.
-        device: String,
-        /// The Device it joins in place of, by its key, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replaces: Option<String>,
+        #[serde(flatten)]
+        asking: JoinAsking,
     },
     /// The Device no longer asks to join: approved, refused or gone.
     JoinAskEnded { device: String },
+    /// A request to join that this Device made changed state, or is new:
+    /// one already shown with the same `id` takes its place.
+    JoinChanged { join: JoinOut },
+    /// The request to join with this `id` is no longer listed, as a new
+    /// `join` was asked.
+    JoinCleared { id: String },
     /// This client fell behind and events were dropped: read the state
     /// again.
     Missed,
@@ -370,6 +376,15 @@ pub struct Approve {
     /// removes; refused otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacing: Option<String>,
+}
+
+/// Parameters of the `refuse` call: turn away the Device asking to join,
+/// by its whole key, as `Status::joins_asked` lists it. It hears that it
+/// was refused (`Reason::JoinRefused`). Replies `null`; a Device not
+/// asking is `NOT_FOUND`, `Reason::NoSuchJoinRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refuse {
+    pub device: String,
 }
 
 /// Result of the `approve` call.
@@ -1210,6 +1225,11 @@ pub struct Status {
     /// says them, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joins_asked: Vec<JoinAsking>,
+    /// The requests to join this Device made since the last `join`, and
+    /// takeover waits still running, oldest first, as `Event::JoinChanged`
+    /// says them. Also on a Device with no Library yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins_out: Vec<JoinOut>,
     /// The `Pushed::seq` of the last event sent when this was read: events
     /// up to it are already in it (ADR 0026). `Client::status` keeps it,
     /// and `Client::next_event` skips them. It counts only within one run
@@ -1332,14 +1352,89 @@ pub enum Next {
     Other,
 }
 
-/// A Device asking to join this Library, as `status` lists it.
+/// A Device asking to join this Library, as `status` lists it and
+/// `Event::JoinAsked` tells it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinAsking {
     /// The Device asking, by its key.
     pub device: String,
-    /// The Device it joins in place of, by its key, if any.
+    /// The Device it joins in place of, by its key, if any: approving it
+    /// removes that Device, and `approve` names it (`Approve::replacing`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// The code the Device asking shows, as `123-456`, which `approve`
+    /// takes. Show it for the user to compare with that Device's before
+    /// approving: a request made by anyone else shows another code. Empty
+    /// from an Agent before this field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// A recovered Device asking to be approved for its takeover (ADR
+    /// 0023), whose code is its takeover's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovered: bool,
+    /// When `recovered`: the Stores this Device reaches that approving it
+    /// gives up to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_up: Vec<TakenStore>,
+    /// When it asked, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub asked_ms: u64,
+    /// When the request lapses unless approved or refused first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub until_ms: u64,
+}
+
+/// A request to join another Device's Library, or to be approved by
+/// another Device for a takeover (ADR 0023), that this Device made, as
+/// `status` lists it and `Event::JoinChanged` tells it. It is listed from
+/// `join` until the next `join`, outcome included, so a client that went
+/// away meanwhile finds how it ended; not across a restart of the Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinOut {
+    /// Names the request within this run of the Agent (`events_run`).
+    pub id: String,
+    pub state: JoinState,
+    /// The Device asked, by its key.
+    pub device: String,
+    /// The code to approve it with there, as `123-456`, once it is held
+    /// there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// The Device this one joins in place of, by its key, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// Asked as a recovered Device, to be approved for its takeover.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovered: bool,
+    /// When it took its state, in milliseconds since the Unix epoch.
+    pub since_ms: u64,
+    /// `refused`: why, with its `reason` (`join_refused`, `join_lapsed`,
+    /// `cancelled`, `join_failed` and the rest) as `join_finish` would end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+/// Where a request to join this Device made stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinState {
+    /// Being made: the Device asked does not hold it yet.
+    Asked,
+    /// Held by the Device asked, for the user to approve there with
+    /// `code`; a cancel of `join_finish`, or a new `join`, drops it.
+    Waiting,
+    /// A recovered Device's request held by the Device asked (ADR 0023):
+    /// nothing here stops it, as that Device gives up its Stores as it
+    /// approves, before this one hears of it.
+    TakeoverWaiting,
+    /// Approved: the Library is here (it then catches up, as
+    /// `SyncStatus::catching_up` says), or the takeover was done.
+    Approved,
+    /// It did not go through: `error` says why.
+    Refused,
+    /// A state this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 /// The most Files `status` lists in `Status::short`.
@@ -1671,6 +1766,11 @@ pub enum Reason {
     ReplacesDevice,
     /// The join did not go through, as said in words (`JOIN_FAILED`).
     JoinFailed,
+    /// The Device asked turned the request away (`refuse`) (`JOIN_FAILED`).
+    JoinRefused,
+    /// The request was neither approved nor refused in time, or the
+    /// invite it came with ran out first (`JOIN_FAILED`).
+    JoinLapsed,
     /// Not a Recovery phrase (`RECOVER_FAILED`).
     NotAPhrase,
     /// The recovery did not go through, as said in words
@@ -2324,11 +2424,24 @@ impl Client {
     }
 
     /// Waits until the join `join` started is approved and this Device
-    /// holds the Library, or fails.
+    /// holds the Library, or fails. Once it ended, says how again.
     pub async fn join_finish(&mut self) -> Result<(), ClientError> {
         self.operation::<Value>(method::JOIN_FINISH, Value::Null)
             .await
             .map(drop)
+    }
+
+    /// Turns away the Device asking to join, by its whole key.
+    pub async fn refuse(&mut self, device: &str) -> Result<(), ClientError> {
+        let params = Refuse {
+            device: device.to_owned(),
+        };
+        self.call::<Value>(
+            method::REFUSE,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn approve(

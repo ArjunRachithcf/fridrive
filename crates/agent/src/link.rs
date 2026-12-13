@@ -114,8 +114,8 @@ use fridrive_catalog::{
 use fridrive_vault::Vault;
 use iroh::Watcher;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection, EndpointHooks,
-    RecvStream, SendStream, presets::Empty,
+    AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection, ConnectionError,
+    EndpointHooks, RecvStream, SendStream, presets::Empty,
 };
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use rustls::NamedGroup;
@@ -137,6 +137,10 @@ const NOT_HELD: u32 = 5;
 const TOO_SLOW: u32 = 6;
 const REPLACED: u32 = 7;
 const REMOVED: u32 = 8;
+/// The user turned the request to join away (`Links::refuse`).
+const REFUSED: u32 = 9;
+/// The request to join was not approved in time, or its invite ran out.
+const LAPSED: u32 = 10;
 
 /// How long a request to join waits to be approved, and how long an
 /// invite stays open.
@@ -599,6 +603,14 @@ impl Shared {
             .any(|i| i.secret.iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0)
     }
 
+    /// How long `secret`'s invite stays open; none once it is not.
+    fn invite_left(&self, secret: &[u8; 16]) -> Duration {
+        let invites = self.invites.lock().expect("never poisoned");
+        (invites.iter().find(|i| i.secret == *secret)).map_or(Duration::ZERO, |i| {
+            i.until.saturating_duration_since(Instant::now())
+        })
+    }
+
     /// Uses up `secret`'s invite; returns whether it was still open.
     fn use_invite(&self, secret: &[u8; 16]) -> bool {
         let mut invites = self.invites.lock().expect("never poisoned");
@@ -621,10 +633,88 @@ struct Waiting {
     /// For a recovered Device, the Stores waiting for its code: those this
     /// Device reaches it takes over once approved (ADR 0023).
     stores: Vec<StoreId>,
+    /// Asked as a recovered Device, to be approved for its takeover.
+    recovered: bool,
     /// The secret of the invite it came with.
     invite: [u8; 16],
-    /// Takes where to say whether the new Device got the Library.
-    approve: oneshot::Sender<oneshot::Sender<Result<(), String>>>,
+    /// When it asked, and when it lapses, in milliseconds since the epoch.
+    asked_ms: u64,
+    until_ms: u64,
+    /// Takes what the user decided.
+    decided: oneshot::Sender<Decision>,
+}
+
+/// What the user decided of a request to join.
+enum Decision {
+    /// Approved: takes where to say whether the new Device got the Library.
+    Approve(oneshot::Sender<Result<(), String>>),
+    /// Turned away (`Links::refuse`).
+    Refuse,
+    /// Approved too late: its invite ran out.
+    Lapse,
+}
+
+/// A Device asking to join, as `Links::asking_to_join` lists it.
+pub struct Asking {
+    pub device: DeviceId,
+    /// The Device it replaces, if any.
+    pub replaces: Option<DeviceId>,
+    /// The code to approve it with, as shown.
+    pub code: String,
+    /// A recovered Device asking to be approved for its takeover.
+    pub recovered: bool,
+    /// For a recovered Device, the Stores waiting for its code.
+    pub stores: Vec<StoreId>,
+    pub asked_ms: u64,
+    pub until_ms: u64,
+}
+
+/// How a request to join, or a recovered Device's to be approved, ended
+/// without going through, as the Device asking hears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// The Device asked turned it away.
+    Refused(String),
+    /// It was not approved in time, or its invite ran out.
+    Lapsed(String),
+    /// Anything else, said in words.
+    Failed(String),
+}
+
+impl From<String> for Ended {
+    fn from(why: String) -> Ended {
+        Ended::Failed(why)
+    }
+}
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ended::Refused(why) | Ended::Lapsed(why) | Ended::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// How the Device asked ended a request, from how it closed `conn`,
+/// with `why` in words.
+fn ended(conn: &Connection, why: String) -> Ended {
+    match conn.close_reason() {
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == REFUSED.into() => {
+            Ended::Refused(why)
+        }
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == LAPSED.into() => {
+            Ended::Lapsed(why)
+        }
+        _ => Ended::Failed(why),
+    }
+}
+
+/// A code's six digits as shown, `123-456`.
+fn shown_code(digits: &str) -> String {
+    match digits.len() {
+        6 => format!("{}-{}", &digits[..3], &digits[3..]),
+        _ => digits.to_owned(),
+    }
 }
 
 /// The addresses each other Device was last heard at, kept in a file.
@@ -956,11 +1046,35 @@ impl Links {
         self.shared.changed.subscribe()
     }
 
-    /// The Devices asking to join now, each with the Device it replaces.
-    pub fn asking_to_join(&self) -> Vec<(DeviceId, Option<DeviceId>)> {
+    /// The Devices asking to join now, oldest first.
+    pub fn asking_to_join(&self) -> Vec<Asking> {
         (self.shared.waiting.lock().expect("never poisoned").iter())
-            .map(|w| (w.device, w.replaces))
+            .map(|w| Asking {
+                device: w.device,
+                replaces: w.replaces,
+                code: shown_code(&w.code),
+                recovered: w.recovered,
+                stores: w.stores.clone(),
+                asked_ms: w.asked_ms,
+                until_ms: w.until_ms,
+            })
             .collect()
+    }
+
+    /// Turns away the request to join of `device`, by its whole key,
+    /// which hears so;
+    /// whether it was asking.
+    pub fn refuse(&self, device: &str) -> bool {
+        let request = {
+            let mut waiting = self.shared.waiting.lock().expect("never poisoned");
+            let Some(i) = waiting.iter().position(|w| w.device.to_string() == device) else {
+                return false;
+            };
+            waiting.remove(i)
+        };
+        self.shared.changed.send_replace(());
+        // Gone meanwhile, it was not asking any more.
+        request.decided.send(Decision::Refuse).is_ok()
     }
 
     /// Keeps `to` as where its Device is.
@@ -1365,6 +1479,7 @@ impl Links {
         };
         // One Device per invite, and only while it is open.
         if !self.shared.use_invite(&request.invite) {
+            let _ = request.decided.send(Decision::Lapse);
             return Err(Refusal::Failed(
                 "the invite this Device asked with has expired or was used; \
                  it asks again with a new invite"
@@ -1373,7 +1488,7 @@ impl Links {
         }
         let (done, outcome) = oneshot::channel();
         let gone = || Refusal::Failed("the Device stopped asking to join".into());
-        request.approve.send(done).map_err(|_| gone())?;
+        (request.decided.send(Decision::Approve(done))).map_err(|_| gone())?;
         outcome
             .await
             .map_err(|_| gone())?
@@ -1458,7 +1573,7 @@ impl Approval {
     /// Waits until the Device asked says it approved this one (`in`).
     /// Fails when it ended the request first, or the word was lost: the
     /// caller learns which by syncing (`Links::approved_by`).
-    pub async fn approved(mut self) -> Result<(), String> {
+    pub async fn approved(mut self) -> Result<(), Ended> {
         let mut said = [0; 2];
         let heard = self.recv.read_exact(&mut said).await;
         // Only in debug builds, which tests use: drops the word that it
@@ -1468,12 +1583,17 @@ impl Approval {
         #[cfg(not(debug_assertions))]
         let lost = false;
         let result = match heard {
-            Ok(()) if lost => Err("the word that it approved this one was lost".to_owned()),
+            Ok(()) if lost => Err("the word that it approved this one was lost"
+                .to_owned()
+                .into()),
             Ok(()) if said == *b"in" => Ok(()),
-            Ok(()) => Err("the other Device answered otherwise".to_owned()),
+            Ok(()) => Err("the other Device answered otherwise".to_owned().into()),
             Err(e) => Err(match self.conn.close_reason() {
-                Some(reason) => format!("the other Device ended the request: {reason}"),
-                None => format!("the request was not approved: {e}"),
+                Some(reason) => ended(
+                    &self.conn,
+                    format!("the other Device ended the request: {reason}"),
+                ),
+                None => format!("the request was not approved: {e}").into(),
             }),
         };
         self.conn.close(0u32.into(), b"done");
@@ -1647,7 +1767,9 @@ impl Serving {
             Some((code, stores)) => (code.clone(), stores.clone()),
             None => (digits(&join_code(conn)?), Vec::new()),
         };
-        let (approve, approved) = oneshot::channel();
+        let (decided, decision) = oneshot::channel();
+        // It lapses once its invite could no longer let it in.
+        let lapses_in = self.shared.invite_left(&invite).min(JOIN_WAIT);
         let id = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
             if waiting.len() >= MAX_WAITING || waiting.iter().any(|w| w.device == device) {
@@ -1658,25 +1780,44 @@ impl Serving {
                 return Ok(());
             }
             let id = waiting.iter().map(|w| w.id + 1).max().unwrap_or(0);
+            let asked_ms = now_ms();
             waiting.push(Waiting {
                 id,
                 code,
                 device,
                 replaces,
                 stores,
+                recovered: recovered.is_some(),
                 invite,
-                approve,
+                asked_ms,
+                until_ms: asked_ms + lapses_in.as_millis() as u64,
+                decided,
             });
             id
         };
         self.shared.changed.send_replace(());
-        // Tells the joining Device its code can be approved now.
+        // Tells the joining Device its code can be approved now. A
+        // request ended here is closed saying why, before `send` goes.
         let done = match send.write_all(b"w").await {
             Err(_) => None,
             Ok(()) => tokio::select! {
-                done = approved => done.ok(),
+                decision = decision => match decision {
+                    Ok(Decision::Approve(done)) => Some(done),
+                    Ok(Decision::Refuse) => {
+                        conn.close(REFUSED.into(), b"the request to join was refused there");
+                        None
+                    }
+                    Ok(Decision::Lapse) => {
+                        conn.close(LAPSED.into(), b"the invite it came with ran out or was used");
+                        None
+                    }
+                    Err(_) => None,
+                },
                 _ = conn.closed() => None,
-                _ = tokio::time::sleep(JOIN_WAIT) => None,
+                _ = tokio::time::sleep(lapses_in) => {
+                    conn.close(LAPSED.into(), b"the request to join was not approved in time");
+                    None
+                }
             },
         };
         self.shared
@@ -2012,6 +2153,23 @@ pub struct Joining {
     pub code: String,
 }
 
+/// A request dropped before it ended, as when its join is cancelled or a
+/// new one takes its place, is closed at once, so the Device asked stops
+/// listing it, rather than once the connection times out.
+impl Drop for Joining {
+    fn drop(&mut self) {
+        if self.conn.close_reason().is_some() {
+            return;
+        }
+        self.conn
+            .close(0u32.into(), b"the request to join was dropped");
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.endpoint.clone();
+            runtime.spawn(async move { endpoint.close().await });
+        }
+    }
+}
+
 /// What a Device joining gets once approved.
 pub struct Handed {
     pub library_key: [u8; 32],
@@ -2091,13 +2249,16 @@ impl Joining {
     pub async fn finish<T>(
         mut self,
         take: impl AsyncFnOnce(Handed) -> Result<T, String>,
-    ) -> Result<(T, bool), String> {
+    ) -> Result<(T, bool), Ended> {
         let joined = async {
             let mut library_key = [0; 32];
             if let Err(e) = self.recv.read_exact(&mut library_key).await {
                 return Err(match self.conn.close_reason() {
-                    Some(reason) => format!("the other Device ended the request: {reason}"),
-                    None => format!("the request to join was not approved: {e}"),
+                    Some(reason) => ended(
+                        &self.conn,
+                        format!("the other Device ended the request: {reason}"),
+                    ),
+                    None => format!("the request to join was not approved: {e}").into(),
                 });
             }
             let handed = Handed {

@@ -12,11 +12,11 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
     Approved, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions, GetFile, Health,
     Hello, Init, Invite, Join, JoinAsking, JoinCode, Line, Media, Need, Newest, Next,
-    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, RemoveDevice,
-    RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
-    SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
-    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
-    home, method, read_line, socket_path,
+    PROTOCOL_VERSION, Problem, ProblemKind, Pushed, Reason, Recover, Recovered, Refuse,
+    RemoveDevice, RemoveStore, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED,
+    SamePath, SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved,
+    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
+    Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,6 +32,7 @@ mod folders;
 mod forget;
 mod get;
 mod health;
+mod joins;
 mod library;
 mod link;
 mod mailbox;
@@ -78,6 +79,9 @@ struct Agent {
     /// The Devices this recovered one waits on to approve its takeover,
     /// waited for or not (`Agent::ask_approval`).
     asked: Arc<std::sync::Mutex<HashSet<DeviceId>>>,
+    /// The requests to join this Device made, and how they ended
+    /// (`Status::joins_out`).
+    joins: Arc<joins::Joins>,
 }
 
 /// Keeps `1` in the set `0` while held.
@@ -91,9 +95,11 @@ impl Drop for Asked {
 
 /// A request to join, or a recovered Device's to be approved, out.
 struct Joining {
+    /// Its id in `Agent::joins`, which says how it ended.
+    id: u64,
     /// Ends once approved and the Library is here, or the Stores taken
-    /// over.
-    waiting: tokio::task::JoinHandle<Result<(), String>>,
+    /// over, having said how in `Agent::joins`.
+    waiting: tokio::task::JoinHandle<()>,
     /// Committed once the Device asked handed this one what it waited
     /// for: from then on `join_finish` no longer stops.
     gate: Arc<operations::Gate>,
@@ -129,6 +135,7 @@ impl Agent {
             method::JOIN => self.join(params).await,
             method::JOIN_FINISH => self.join_finish(op).await,
             method::APPROVE => self.approve(params).await,
+            method::REFUSE => self.refuse(params).await,
             method::FILES => self.files().await,
             method::GET => self.get(params, op).await,
             method::RECOVER => self.recover(params, op).await,
@@ -171,6 +178,7 @@ impl Agent {
                 why_stopped: None,
                 takeover: None,
                 joins_asked: Vec::new(),
+                joins_out: self.joins.list(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
                 events_run: self.events_run.clone(),
             }));
@@ -266,7 +274,8 @@ impl Agent {
             stopped,
             why_stopped,
             takeover: library.takeover().map_err(internal)?,
-            joins_asked: joins_asked(library),
+            joins_asked: joins_asked(library).map_err(internal)?,
+            joins_out: self.joins.list(),
             // Read with the Library held, as events are sent (`events`).
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
@@ -891,6 +900,8 @@ impl Agent {
             }
             takeover => takeover,
         };
+        // The request dropped, and those that ended, are no longer listed.
+        self.joins.clear();
         let asked = match self.ask_approval(&ticket).await {
             Ok(asked) => asked,
             // Still the request out, so `join_finish` waits on it.
@@ -945,17 +956,26 @@ impl Agent {
             }
         };
         let old = replacing.map(|(old, _)| old);
-        let asked = link::Joining::ask(&device_key, &ticket, replacing)
-            .await
-            .map_err(join_failed)?;
+        let to = link::ticket_addr(&ticket).map_err(join_failed)?;
+        let id = self.joins.asked(DeviceId(*to.id.as_bytes()), old, false);
+        let _gone = self.joins.guard(id, operations::cancelled());
+        let asked = match link::Joining::ask(&device_key, &ticket, replacing).await {
+            Ok(asked) => asked,
+            Err(why) => {
+                let error = join_failed(why);
+                self.joins.ended(id, Err(error.clone()));
+                return Err(error);
+            }
+        };
         let code = asked.code.clone();
+        self.joins.waiting(id, &code);
         let replaces = replacing.map(|(old, _)| old);
         let (home, slot) = (self.home.clone(), self.library.clone());
         let library_set = self.library_set.clone();
         let (home_again, slot_again) = (home.clone(), slot.clone());
         let gate = operations::Gate::new();
         let handed_over = gate.clone();
-        let waiting = tokio::spawn(async move {
+        let work = async move {
             let to = asked.to.clone();
             let ((links, aside), heard) = asked
                 .finish(async |handed: link::Handed| {
@@ -1058,7 +1078,8 @@ impl Agent {
                 return Err(format!(
                     "{why}; the Library made for it was put aside. Join again with a new \
                      invite from that Device"
-                ));
+                )
+                .into());
             }
             // This Device takes the Library's changes, over as many paced
             // rounds as they need, and the Device asked learns of this
@@ -1072,9 +1093,18 @@ impl Agent {
                     eprintln!("fridrive-agent: {e}");
                 }
             });
-            Ok(())
+            Ok::<(), link::Ended>(())
+        };
+        let (joins, stopped_by) = (self.joins.clone(), gate.clone());
+        let waiting = tokio::spawn(async move {
+            let ended = work.await.map_err(|e| match stopped_by.is_cancelled() {
+                true => operations::cancelled(),
+                false => join_ended(e),
+            });
+            joins.ended(id, ended);
         });
         *joining = Some(Joining {
+            id,
             waiting,
             gate,
             takeover: false,
@@ -1129,19 +1159,19 @@ impl Agent {
                 }));
             }
         }
-        let asked = links
-            .ask_approval(
-                ticket,
-                &pending.code,
-                &pending
-                    .stores()
-                    .into_iter()
-                    .map(|(s, _)| s)
-                    .collect::<Vec<_>>(),
-                &library_key,
-            )
-            .await
-            .map_err(join_failed)?;
+        let to = link::ticket_addr(ticket).map_err(join_failed)?;
+        let id = self.joins.asked(DeviceId(*to.id.as_bytes()), None, true);
+        let _gone = self.joins.guard(id, operations::cancelled());
+        let stores: Vec<_> = (pending.stores().into_iter()).map(|(s, _)| s).collect();
+        let asked = match (links.ask_approval(ticket, &pending.code, &stores, &library_key)).await {
+            Ok(asked) => asked,
+            Err(why) => {
+                let error = join_failed(why);
+                self.joins.ended(id, Err(error.clone()));
+                return Err(error);
+            }
+        };
+        self.joins.waiting(id, &pending.shown());
         let slot = self.library.clone();
         // Never stopped: the Device asked acts on its approval (it gives
         // up the Stores it reached) before this one hears of it, so a
@@ -1154,7 +1184,7 @@ impl Agent {
             .unwrap_or_else(|e| e.into_inner())
             .insert(by);
         let held = Asked(self.asked.clone(), by);
-        let waiting = tokio::spawn(async move {
+        let work = async move {
             let _held = held;
             let to = asked.to.clone();
             // The word may be lost after the approval: a sync tells. Said
@@ -1166,13 +1196,16 @@ impl Agent {
                 return Err(why);
             }
             {
+                let not_done = |e: String| {
+                    eprintln!("fridrive-agent: takeover not done: {e}");
+                    link::Ended::Failed(e)
+                };
                 let slot = slot.lock().await;
                 let library = (slot.as_ref())
                     .filter(|l| l.device == device)
-                    .ok_or("this Device's Library changed meanwhile")
-                    .inspect_err(|e| eprintln!("fridrive-agent: takeover not done: {e}"))?;
+                    .ok_or_else(|| not_done("this Device's Library changed meanwhile".into()))?;
                 (library.take_over(Confirm::ApprovedBy(by)).await)
-                    .inspect_err(|e| eprintln!("fridrive-agent: takeover not done: {e}"))?;
+                    .map_err(|e| not_done(e.to_string()))?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -1180,10 +1213,15 @@ impl Agent {
                 }
             });
             Ok(())
+        };
+        let joins = self.joins.clone();
+        let waiting = tokio::spawn(async move {
+            joins.ended(id, work.await.map_err(join_ended));
         });
         Ok(Some(AskedApproval {
             code: pending.shown(),
             waiting: Joining {
+                id,
                 waiting,
                 gate,
                 takeover: true,
@@ -1191,40 +1229,62 @@ impl Agent {
         }))
     }
 
-    /// Waits for the request `join` made to be approved and the Library to
-    /// be on this Device.
+    /// Waits for the request `join` made last to be approved and the
+    /// Library to be on this Device, or the takeover done; once it ended,
+    /// says how again, so a client that went away meanwhile learns it.
+    /// Several may wait on it.
     /// A cancel stops it while the Device asked has yet to hand this one
     /// the Library: the request to join is dropped, as when `join` asks
     /// again, and nothing is made. Once the Library is being made here it
     /// goes on.
     async fn join_finish(&self, op: &Op) -> Result<Value, RpcError> {
-        let Some(joining) = self.joining.lock().await.take() else {
-            return Err(rpc_error(
-                RpcError::JOIN_FAILED,
-                Reason::NoJoinRequestOut,
-                "no request to join is out",
-            )
-            .next(Next::Join {
-                through: Vec::new(),
-            }));
-        };
-        let Joining {
-            mut waiting, gate, ..
-        } = joining;
-        op.gate.hand_to(gate.clone());
-        op.tell(Step::WaitingForApproval, None, None);
-        let ended = tokio::select! {
-            ended = &mut waiting => ended,
-            () = gate.cancelled() => {
-                waiting.abort();
-                return Err(operations::cancelled());
+        let (id, gate, waiting) = match self.joining.lock().await.as_ref() {
+            Some(j) => (j.id, j.gate.clone(), j.waiting.abort_handle()),
+            None => {
+                return Err(rpc_error(
+                    RpcError::JOIN_FAILED,
+                    Reason::NoJoinRequestOut,
+                    "no request to join is out",
+                )
+                .next(Next::Join {
+                    through: Vec::new(),
+                }));
             }
         };
-        match ended {
-            Ok(Ok(())) => Ok(Value::Null),
-            _ if gate.is_cancelled() => Err(operations::cancelled()),
-            Ok(Err(why)) => Err(join_failed(why)),
-            Err(e) => Err(join_failed(e.to_string())),
+        let mut changed = self.joins.changes();
+        if self.joins.outcome(id).is_none() {
+            op.gate.hand_to(gate.clone());
+            op.tell(Step::WaitingForApproval, None, None);
+        }
+        loop {
+            if let Some(outcome) = self.joins.outcome(id) {
+                return outcome.map(|()| Value::Null);
+            }
+            if !self.joins.listed(id) {
+                return Err(join_failed("a new request to join took its place".into()));
+            }
+            tokio::select! {
+                _ = changed.changed() => {}
+                () = gate.cancelled() => {
+                    waiting.abort();
+                    self.joins.ended(id, Err(operations::cancelled()));
+                }
+            }
+        }
+    }
+
+    /// Turns away the Device asking to join named by its whole key.
+    async fn refuse(&self, params: Value) -> Result<Value, RpcError> {
+        let Refuse { device } = parse(params)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        match library.links.refuse(&device) {
+            true => Ok(Value::Null),
+            false => Err(rpc_error(
+                RpcError::NOT_FOUND,
+                Reason::NoSuchJoinRequest,
+                "no Device with this key is asking to join",
+            )),
         }
     }
 
@@ -2073,13 +2133,36 @@ fn current_stores(stores: &[StoreRecord], devices: &[DeviceId]) -> Vec<StoreReco
 }
 
 /// The Devices asking to join, as `status` lists them.
-fn joins_asked(library: &Library) -> Vec<JoinAsking> {
-    (library.links.asking_to_join().into_iter())
-        .map(|(device, replaces)| JoinAsking {
-            device: device.to_string(),
-            replaces: replaces.map(|d| d.to_string()),
+fn joins_asked(library: &Library) -> Result<Vec<JoinAsking>, fridrive_catalog::Error> {
+    let asking = library.links.asking_to_join();
+    let stores = match asking.iter().any(|a| a.recovered) {
+        true => library.catalog.read(Stores)?,
+        false => Vec::new(),
+    };
+    Ok((asking.into_iter())
+        .map(|a| JoinAsking {
+            device: a.device.to_string(),
+            replaces: a.replaces.map(|d| d.to_string()),
+            code: a.code,
+            recovered: a.recovered,
+            // As `approve` says them once it gave them up.
+            gives_up: (stores.iter())
+                .filter(|s| a.stores.contains(&s.store))
+                .filter_map(|s| match &s.kind {
+                    StoreKind::Proton { device, folder } if *device == library.device => {
+                        Some(TakenStore {
+                            store: s.store.to_string(),
+                            folder: folder.clone(),
+                            device: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect(),
+            asked_ms: a.asked_ms,
+            until_ms: a.until_ms,
         })
-        .collect()
+        .collect())
 }
 
 /// Every other Device of the Library, in the order they were approved,
@@ -2306,6 +2389,15 @@ fn join_failed(why: String) -> RpcError {
     rpc_error(RpcError::JOIN_FAILED, Reason::JoinFailed, why)
 }
 
+/// How a request to join ended, as an error with its reason.
+fn join_ended(ended: link::Ended) -> RpcError {
+    match ended {
+        link::Ended::Refused(why) => rpc_error(RpcError::JOIN_FAILED, Reason::JoinRefused, why),
+        link::Ended::Lapsed(why) => rpc_error(RpcError::JOIN_FAILED, Reason::JoinLapsed, why),
+        link::Ended::Failed(why) => join_failed(why),
+    }
+}
+
 /// Whether one folder is inside the other, or they are the same.
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
@@ -2381,6 +2473,7 @@ async fn run(home: PathBuf) -> Result<(), String> {
         publishing,
         library_set: Arc::new(tokio::sync::Notify::new()),
         asked: Arc::default(),
+        joins: Arc::new(joins::Joins::new()),
     });
     tokio::spawn(events::publish(agent.clone()));
     let shutdown = async {

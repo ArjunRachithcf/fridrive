@@ -3,8 +3,9 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    Failing, FailingKind, FileList, FileVersions, LeftOutKind, Next, ProblemKind, Reason,
-    Recovered, Restore, Restored, RpcError, ShortFile, Status, StopKind, VersionsOf,
+    Event, Failing, FailingKind, FileList, FileVersions, JoinAsking, JoinState, LeftOutKind, Next,
+    ProblemKind, Reason, Recovered, Restore, Restored, RpcError, ShortFile, Status, StopKind,
+    VersionsOf,
 };
 use serde_json::json;
 
@@ -168,4 +169,64 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
     }))
     .unwrap();
     assert_eq!(asked.there_first_file, "");
+}
+
+#[test]
+fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
+    // An Agent from before this slice names only the Device and what it
+    // replaces.
+    let event: Event = serde_json::from_value(json!({
+        "event": "join_asked", "device": "ab", "replaces": "cd",
+    }))
+    .unwrap();
+    let Event::JoinAsked { asking } = event else {
+        panic!("{event:?}")
+    };
+    assert_eq!((asking.device.as_str(), asking.code.as_str()), ("ab", ""));
+    assert_eq!(asking.replaces.as_deref(), Some("cd"));
+    assert!(!asking.recovered && asking.gives_up.is_empty());
+
+    // Sent flat, as before, with the code beside the Device.
+    let said = serde_json::to_value(Event::JoinAsked {
+        asking: JoinAsking {
+            device: "ab".into(),
+            replaces: None,
+            code: "123-456".into(),
+            recovered: false,
+            gives_up: Vec::new(),
+            asked_ms: 1,
+            until_ms: 2,
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        said,
+        json!({"event": "join_asked", "device": "ab", "code": "123-456",
+               "asked_ms": 1, "until_ms": 2})
+    );
+
+    // This Device's own requests, from a newer Agent's states.
+    let status: Status = serde_json::from_value(json!({
+        "protocol": 11, "devices": 0, "files": 0, "versions": 0, "health": "no_library",
+        "joins_out": [{"id": "1", "state": "something_new", "device": "ab", "since_ms": 1}],
+    }))
+    .unwrap();
+    assert_eq!(status.joins_out[0].state, JoinState::Other);
+    let event: Event = serde_json::from_value(json!({
+        "event": "join_changed",
+        "join": {"id": "1", "state": "refused", "device": "ab", "since_ms": 1,
+                 "error": {"code": -32005, "message": "no", "data": {"reason": "join_refused"}}},
+    }))
+    .unwrap();
+    let Event::JoinChanged { join } = event else {
+        panic!("{event:?}")
+    };
+    assert_eq!(join.state, JoinState::Refused);
+    assert_eq!(join.error.unwrap().reason(), Reason::JoinRefused);
+    // An Agent from before lists none.
+    let status: Status = serde_json::from_value(json!({
+        "protocol": 11, "devices": 0, "files": 0, "versions": 0, "health": "no_library",
+    }))
+    .unwrap();
+    assert!(status.joins_out.is_empty());
 }

@@ -2900,6 +2900,28 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     let asked = r_client.join(&ticket).await.unwrap();
     assert_eq!(asked.code, takeover.code);
     assert!(asked.recovered);
+    // R lists its request as a takeover waiting, and A lists it with
+    // the Store approving it gives up.
+    let status = r_client.status().await.unwrap();
+    let [out] = &status.joins_out[..] else {
+        panic!("{:?}", status.joins_out)
+    };
+    assert_eq!(out.state, fridrive_protocol::JoinState::TakeoverWaiting);
+    assert!(out.recovered);
+    assert_eq!(out.code, takeover.code);
+    let asking = a_client.status().await.unwrap().joins_asked;
+    let [asking] = &asking[..] else {
+        panic!("{asking:?}")
+    };
+    assert_eq!(
+        (asking.device.as_str(), asking.code.as_str()),
+        (r_id.as_str(), takeover.code.as_str())
+    );
+    assert!(asking.recovered);
+    let [gives_up] = &asking.gives_up[..] else {
+        panic!("{:?}", asking.gives_up)
+    };
+    assert_eq!(gives_up.folder, FOLDER);
     let wrong = if takeover.code == "000-000" {
         "000-001"
     } else {
@@ -2933,6 +2955,12 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
         .wait::<serde_json::Value>(&operation, |_, _, _| {})
         .await
         .unwrap();
+    let status = r_client.status().await.unwrap();
+    assert_eq!(status.joins_out.len(), 1, "{:?}", status.joins_out);
+    assert_eq!(
+        status.joins_out[0].state,
+        fridrive_protocol::JoinState::Approved
+    );
 
     // R reaches A's Store now, and A learns so and stops reaching it. B's
     // Store still waits: A's approval says nothing of B.
@@ -3028,6 +3056,12 @@ async fn a_second_join_never_drops_a_takeover_the_device_asked_approved_already(
             code: takeover.code.clone()
         })
     );
+    // The first wait is still listed as running.
+    let status = r_client.status().await.unwrap();
+    let [out] = &status.joins_out[..] else {
+        panic!("{:?}", status.joins_out)
+    };
+    assert_eq!(out.state, fridrive_protocol::JoinState::TakeoverWaiting);
 
     // The first wait ran on, and is still the request out: once a sync
     // tells R it was approved, R takes A's Store over, so some Device
