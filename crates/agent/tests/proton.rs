@@ -2763,6 +2763,16 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     let error = rpc_error(a_client.approve(wrong, None).await.unwrap_err());
     assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
     assert!(r_client.status().await.unwrap().takeover.is_some());
+    // R waits for the approval as an operation, which no cancel stops: A
+    // gives up its Stores as it approves, before R hears of it.
+    let operation = r_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    assert!(!r_client.cancel(&operation).await.unwrap());
     // A says which of its Stores it gives up.
     let approved = a_client.approve(&takeover.code, None).await.unwrap();
     assert_eq!(approved.device, r_id);
@@ -2774,7 +2784,10 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
         (gives_up.folder.as_str(), &gives_up.device),
         (FOLDER, &None)
     );
-    r_client.join_finish().await.unwrap();
+    r_client
+        .wait::<serde_json::Value>(&operation, |_, _, _| {})
+        .await
+        .unwrap();
 
     // R reaches A's Store now, and A learns so and stops reaching it. B's
     // Store still waits: A's approval says nothing of B.

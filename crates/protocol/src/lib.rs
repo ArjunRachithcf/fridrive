@@ -2033,9 +2033,16 @@ impl Client {
     async fn operation<T: DeserializeOwned>(
         &mut self,
         method: &str,
-        params: Value,
+        mut params: Value,
     ) -> Result<T, ClientError> {
-        if !self.knows_operations().await? {
+        let knows = match self.knows_operations().await {
+            Ok(knows) => knows,
+            Err(e) => {
+                wipe(&mut params);
+                return Err(e);
+            }
+        };
+        if !knows {
             return self.call(method, params).await;
         }
         let operation = self.start(method, params).await?;
