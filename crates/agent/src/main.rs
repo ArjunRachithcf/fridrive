@@ -823,12 +823,22 @@ impl Agent {
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
-        if let Some(earlier) = joining.take()
-            && !earlier.takeover
-        {
-            earlier.waiting.abort();
-        }
-        if let Some(asked) = self.ask_approval(&ticket).await? {
+        let earlier = match joining.take() {
+            Some(earlier) if !earlier.takeover => {
+                earlier.waiting.abort();
+                None
+            }
+            takeover => takeover,
+        };
+        let asked = match self.ask_approval(&ticket).await {
+            Ok(asked) => asked,
+            // Still the request out, so `join_finish` waits on it.
+            Err(e) => {
+                *joining = earlier;
+                return Err(e);
+            }
+        };
+        if let Some(asked) = asked {
             let code = asked.code.clone();
             *joining = Some(asked.waiting);
             return Ok(to_value(JoinCode {
@@ -1050,7 +1060,7 @@ impl Agent {
                     RpcError::JOIN_FAILED,
                     Reason::AlreadyAsked,
                     "this Device already asked that one to approve it, and the request \
-                     still waits there; approve it there",
+                     still waits there, or was just approved; approve it there",
                 )
                 .device(to)
                 .next(Next::Approve {

@@ -2884,9 +2884,21 @@ async fn a_second_join_never_drops_a_takeover_the_device_asked_approved_already(
         })
     );
 
-    // The first wait ran on: once a sync tells R it was approved, R takes
-    // A's Store over, so some Device still reaches it.
+    // The first wait ran on, and is still the request out: once a sync
+    // tells R it was approved, R takes A's Store over, so some Device
+    // still reaches it.
+    let operation = r_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
     std::fs::remove_file(&cut).unwrap();
+    r_client
+        .wait::<serde_json::Value>(&operation, |_, _, _| {})
+        .await
+        .unwrap();
     let status = status_until(&mut r_client, |s| proton_at(s, FOLDER).device.is_none()).await;
     let waiting = status.takeover.expect("C still unconfirmed");
     assert!(waiting.stores.is_empty(), "{:?}", waiting.stores);
