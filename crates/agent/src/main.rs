@@ -871,6 +871,10 @@ impl Agent {
                 .finish(async |handed: link::Handed| {
                     // The Library is made from here on, whatever comes
                     // after; a cancel before drops the request instead.
+                    // The Device asked records nothing until this one says
+                    // it took the Library (`link::hand_over`), which it
+                    // does only past here, so a cancel changes nothing
+                    // there either.
                     handed_over
                         .commit()
                         .map_err(|_| "cancelled; nothing was changed".to_string())?;
@@ -1024,8 +1028,11 @@ impl Agent {
             .await
             .map_err(join_failed)?;
         let slot = self.library.clone();
+        // Never stopped: the Device asked acts on its approval (it gives
+        // up the Stores it reached) before this one hears of it, so a
+        // cancel here could not say nothing was changed.
         let gate = operations::Gate::new();
-        let approved = gate.clone();
+        let _ = gate.commit();
         let waiting = tokio::spawn(async move {
             let to = asked.to.clone();
             let by = DeviceId(*to.id.as_bytes());
@@ -1035,10 +1042,6 @@ impl Agent {
             {
                 return Err(why);
             }
-            // The Stores are taken over from here on, whatever comes after.
-            approved
-                .commit()
-                .map_err(|_| "cancelled; nothing was changed".to_string())?;
             {
                 let slot = slot.lock().await;
                 let library = (slot.as_ref())
@@ -2303,9 +2306,17 @@ fn bind(socket: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// The most calls one connection runs at once; past it, the next waits
-/// to be read.
+/// The most calls one connection runs at once; past it, the next is
+/// refused (`too_many_calls`). `cancel` and `subscribe` are always taken.
 const CALLS_AT_ONCE: usize = 64;
+
+fn too_many_calls() -> RpcError {
+    rpc_error(
+        RpcError::BUSY,
+        Reason::TooManyCalls,
+        format!("this connection already runs {CALLS_AT_ONCE} calls; try again once one ends"),
+    )
+}
 
 /// The calls `start` runs as operations (ADR 0026), and whether each can
 /// stop: a folder added is watched from the moment it is asked.
@@ -2356,16 +2367,23 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
                             }
                             id.map(|id| Response::ok(id, Value::Null))
                         }
-                        method::START => {
-                            let permit = room.clone().acquire_owned().await.expect("never closed");
-                            start(&agent, &calls, &out, id, params, permit).await
-                        }
                         method::CANCEL => id.map(|id| match cancel(&calls, params) {
                             Ok(value) => Response::ok(id, value),
                             Err(error) => Response::err(id, error),
                         }),
+                        // Refused rather than waited for, so the connection
+                        // still reads `cancel`, `subscribe` and its close.
+                        _ if room.available_permits() == 0 => {
+                            let mut params = params;
+                            fridrive_protocol::wipe(&mut params);
+                            id.map(|id| Response::err(id, too_many_calls()))
+                        }
+                        method::START => {
+                            let permit = room.clone().try_acquire_owned().expect("one is free");
+                            start(&agent, &calls, &out, id, params, permit).await
+                        }
                         _ => {
-                            let permit = room.clone().acquire_owned().await.expect("never closed");
+                            let permit = room.clone().try_acquire_owned().expect("one is free");
                             let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
                             tokio::spawn(async move {
                                 let (key, op) = calls.plain();

@@ -45,6 +45,7 @@ use crate::operations::{Op, Stopped};
 use crate::reached::{Reached, marker};
 
 /// What `files` and `get` need from the Library.
+#[derive(Clone)]
 pub struct Here {
     pub catalog: Arc<Catalog>,
     pub links: Links,
@@ -465,12 +466,11 @@ async fn download_into_vault(
     op: Option<&Op>,
 ) -> Result<(Source, Written), GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
-    // Only the download, the Agent's own, is left behind on `op`'s cancel,
-    // and the caller removes it.
-    let downloading = download_from(here, placement, file, stored, download);
     let source = match op {
-        Some(op) => op.gate.until(downloading).await??,
-        None => downloading.await?,
+        Some(op) => {
+            downloaded_unless_cancelled(here, placement, file, stored, download, op).await?
+        }
+        None => download_from(here, placement, file, stored, download).await?,
     };
     let (vault, download, key) = (
         here.vault.clone(),
@@ -552,6 +552,40 @@ impl Drop for Written {
         if let Some(version) = &self.version {
             lock(&self.vault).settle(version);
         }
+    }
+}
+
+/// `download_from`, unless `op` is cancelled first. The download goes on,
+/// on a task of its own, until whatever it runs ends (a read from a Store
+/// runs on a thread nothing can stop), and only then is `download`, the
+/// Agent's own, removed, so no read made after the cancel leaves it there.
+async fn downloaded_unless_cancelled(
+    here: &Here,
+    placement: &Placement,
+    file: FileId,
+    stored: &fridrive_vault::Version,
+    download: &Path,
+    op: &Op,
+) -> Result<Source, GetError> {
+    let (here, placement, stored, path) = (
+        here.clone(),
+        placement.clone(),
+        stored.clone(),
+        download.to_owned(),
+    );
+    let mut downloading =
+        tokio::spawn(async move { download_from(&here, &placement, file, &stored, &path).await });
+    tokio::select! {
+        biased;
+        () = op.gate.cancelled() => {
+            let download = download.to_owned();
+            tokio::spawn(async move {
+                let _ = downloading.await;
+                let _ = std::fs::remove_file(&download);
+            });
+            Err(GetError::Stopped)
+        }
+        done = &mut downloading => done.map_err(|e| GetError::Failed(e.to_string()))?,
     }
 }
 

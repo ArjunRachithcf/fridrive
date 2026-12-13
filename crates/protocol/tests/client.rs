@@ -33,9 +33,12 @@ async fn agent(before: Vec<String>, seq: u64, after: Vec<String>) -> (tempfile::
             let request: Value = serde_json::from_str(&line).unwrap();
             let id = request["id"].clone();
             let mut out = String::new();
-            // An Agent from before operations knows no `start`.
-            if request["method"] == "start" {
-                let error = json!({"code": -32601, "message": "unknown method `start`"});
+            // An Agent from before operations knows no `cancel`, and is
+            // never sent `start`, which would leave a Recovery phrase in
+            // it unwiped.
+            assert_ne!(request["method"], "start");
+            if request["method"] == "cancel" {
+                let error = json!({"code": -32601, "message": "unknown method `cancel`"});
                 let reply = json!({"jsonrpc": "2.0", "id": id, "error": error});
                 write
                     .write_all(format!("{reply}\n").as_bytes())
@@ -133,6 +136,7 @@ async fn operating(lines: Vec<Value>) -> (tempfile::TempDir, PathBuf) {
             let result = match request["method"].as_str().unwrap() {
                 "hello" => json!({"protocol": PROTOCOL_VERSION}),
                 "start" => json!({"operation": "7"}),
+                "cancel" => json!({"stopping": false}),
                 other => panic!("the client called {other}"),
             };
             let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -191,4 +195,21 @@ async fn a_long_call_whose_operation_was_cancelled_fails_with_it() {
         }
         other => panic!("{other}"),
     }
+}
+
+/// An operation's end read while waiting for another event is kept for
+/// `wait`, not lost.
+#[tokio::test]
+async fn an_operations_end_read_by_next_event_is_kept_for_wait() {
+    let got = json!({"to": "/out/tax.pdf", "size": 3, "was_kept": false});
+    let (_dir, socket) = operating(vec![
+        pushed(json!({"seq": 0, "event": "operation_ended", "operation": "7", "result": got})),
+        pushed(json!({"seq": 5, "event": "review_changed", "questions": 2})),
+    ])
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    let operation = client.start("get", Value::Null).await.unwrap();
+    assert_eq!(questions(client.next_event().await.unwrap()), 2);
+    let got: fridrive_protocol::Got = client.wait(&operation, |_, _, _| {}).await.unwrap();
+    assert_eq!(got.size, 3);
 }

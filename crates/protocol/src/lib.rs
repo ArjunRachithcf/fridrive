@@ -1608,6 +1608,9 @@ pub enum Reason {
     /// No operation this connection started and still running has the id
     /// given (`NOT_FOUND`).
     NoSuchOperation,
+    /// The connection already runs as many calls as it may; try again
+    /// once one ends (`BUSY`).
+    TooManyCalls,
 
     // The Agent itself.
     /// Watching folders has stopped (`INTERNAL`).
@@ -1779,6 +1782,8 @@ pub struct Client {
     /// How the operations that ended while nothing waited for them ended,
     /// by id, until `wait` takes them.
     ended: std::collections::HashMap<String, Result<Value, RpcError>>,
+    /// Whether the Agent runs operations, once asked (`knows_operations`).
+    operations: Option<bool>,
 }
 
 /// The most events a `Client` keeps while calls wait; past it the oldest
@@ -1810,6 +1815,7 @@ impl Client {
             events: std::collections::VecDeque::new(),
             read_at: 0,
             ended: std::collections::HashMap::new(),
+            operations: None,
         };
         let hello: Hello = client.call(method::HELLO, Value::Null).await?;
         if hello.protocol != PROTOCOL_VERSION {
@@ -1854,6 +1860,15 @@ impl Client {
                 Incoming::Event(pushed) => self.keep(pushed),
             }
         };
+        // Replies may come out of order (ADR 0026); this client waits for
+        // each, so another's is a fault. One with no id refuses a line the
+        // Agent could not read, which can only be this one.
+        if response.id != id && !response.id.is_null() {
+            return Err(ClientError::BadReply(format!(
+                "a reply to call {} came while call {id} waited",
+                response.id
+            )));
+        }
         if let Some(error) = response.error {
             return Err(ClientError::Rpc(error));
         }
@@ -1923,13 +1938,20 @@ impl Client {
     }
 
     /// The next event, waiting for one; only after `subscribe`. Events
-    /// the last `status` read already shows are skipped.
+    /// the last `status` read already shows are skipped; an operation's
+    /// end is kept for `wait`, and its progress dropped.
     pub async fn next_event(&mut self) -> Result<Event, ClientError> {
         loop {
             let pushed = match self.events.pop_front() {
                 Some(pushed) => pushed,
                 None => match self.incoming().await? {
-                    Incoming::Event(pushed) => pushed,
+                    Incoming::Event(pushed) => match pushed.event {
+                        Event::OperationEnded { .. } | Event::OperationProgress { .. } => {
+                            self.keep(pushed);
+                            continue;
+                        }
+                        _ => pushed,
+                    },
                     Incoming::Reply(_) => {
                         return Err(ClientError::BadReply("a reply came to no call".into()));
                     }
@@ -2005,28 +2027,34 @@ impl Client {
     }
 
     /// `method` as an operation, waited for; made as a plain call to an
-    /// Agent from before operations, which knows no `start`.
+    /// Agent from before operations, which knows no `start`. Which it is
+    /// is asked first, so `recover`'s Recovery phrase never goes to an
+    /// Agent that would drop it unwiped.
     async fn operation<T: DeserializeOwned>(
         &mut self,
         method: &str,
         params: Value,
     ) -> Result<T, ClientError> {
-        // Kept for the plain call, and wiped either way (`call` wipes what
-        // it sends): `recover`'s carry the Recovery phrase.
-        let mut plain = params.clone();
-        match self.start(method, params).await {
-            Ok(operation) => {
-                wipe(&mut plain);
-                self.wait(&operation, |_, _, _| {}).await
-            }
-            Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => {
-                self.call(method, plain).await
-            }
-            Err(e) => {
-                wipe(&mut plain);
-                Err(e)
-            }
+        if !self.knows_operations().await? {
+            return self.call(method, params).await;
         }
+        let operation = self.start(method, params).await?;
+        self.wait(&operation, |_, _, _| {}).await
+    }
+
+    /// Whether the Agent runs operations: one from before knows no
+    /// `cancel`. Asked once per connection, by cancelling none.
+    async fn knows_operations(&mut self) -> Result<bool, ClientError> {
+        if let Some(knows) = self.operations {
+            return Ok(knows);
+        }
+        let knows = match self.cancel("").await {
+            Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => false,
+            Ok(_) | Err(ClientError::Rpc(_)) => true,
+            Err(e) => return Err(e),
+        };
+        self.operations = Some(knows);
+        Ok(knows)
     }
 
     pub async fn status(&mut self) -> Result<Status, ClientError> {

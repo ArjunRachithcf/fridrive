@@ -325,3 +325,60 @@ async fn only_long_calls_are_started() {
         .unwrap_err());
     assert_eq!(error.reason(), Reason::NoSuchFile);
 }
+
+#[tokio::test]
+async fn a_call_past_the_most_a_connection_runs_is_refused_and_cancel_still_answered() {
+    let dirs = dirs();
+    let agent = start(&dirs).await;
+    std::fs::write(&dirs.hold, b"").unwrap();
+    let mut raw = Raw::connect(&agent.socket).await;
+
+    // 63 plain `get`s and one started, all held.
+    for n in 1..=63 {
+        let to = dirs.out.join(format!("{n}.pdf"));
+        raw.send(n, method::GET, get_params(&dirs, &to)).await;
+    }
+    let last = dirs.out.join("64.pdf");
+    let start = json!({"method": method::GET, "params": get_params(&dirs, &last)});
+    raw.send(64, method::START, start).await;
+    let started = raw.next().await;
+    assert_eq!(started["id"], 64, "{started}");
+    let operation = started["result"]["operation"].clone();
+    for n in 1..=64 {
+        held(&dirs.out.join(format!("{n}.pdf"))).await;
+    }
+
+    // The 65th is refused at once, as busy.
+    raw.send(65, method::STATUS, Value::Null).await;
+    let refused = raw.next().await;
+    assert_eq!(refused["id"], 65, "{refused}");
+    assert_eq!(refused["error"]["code"], RpcError::BUSY, "{refused}");
+    assert_eq!(refused["error"]["data"]["reason"], "too_many_calls");
+
+    // `cancel` is still read and answered.
+    raw.send(66, method::CANCEL, json!({"operation": operation}))
+        .await;
+    let mut cancelled = false;
+    let mut ended = false;
+    while !(cancelled && ended) {
+        let line = raw.next().await;
+        if line["id"] == 66 {
+            assert_eq!(line["result"]["stopping"], true, "{line}");
+            cancelled = true;
+        } else if line["params"]["event"] == "operation_ended" {
+            assert_eq!(line["params"]["error"]["code"], RpcError::CANCELLED);
+            ended = true;
+        }
+    }
+
+    // So is the close: every held `get` stops, and writes nothing.
+    drop(raw);
+    std::fs::remove_file(&dirs.hold).unwrap();
+    let again = dirs.out.join("again.pdf");
+    let mut client = agent.client().await;
+    client
+        .get(&dirs.watched.join("tax.pdf"), &again)
+        .await
+        .unwrap();
+    assert_eq!(left_in(&dirs.out), vec!["again.pdf".to_string()]);
+}
