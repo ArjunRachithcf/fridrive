@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Files, Get, LibraryId, Listed,
-    Origin, Summary, VersionId, Versions,
+    Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Files, FilesFrom, Get,
+    LibraryId, Listed, Origin, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -635,4 +635,96 @@ async fn files_lists_every_file_at_a_path_and_out_of_the_trash_by_path() {
         catalog.read(Files).unwrap(),
         vec![listed(a, "/docs/a"), listed(b, "/docs/m")]
     );
+}
+
+#[tokio::test]
+async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits() {
+    let (catalog, _) = catalog();
+    let (a, b, c, trashed) = (FileId::new(), FileId::new(), FileId::new(), FileId::new());
+    catalog
+        .record(
+            Origin::User,
+            vec![
+                added(c, "/docs/Ärger.txt"),
+                added(a, "/docs/a.txt"),
+                added(b, "/docs/b.md"),
+                added(trashed, "/docs/t.txt"),
+                Fact::FileTrashed { file: trashed },
+            ],
+        )
+        .await
+        .unwrap();
+    let from = |after: Option<(PathBuf, FileId)>, query: Option<&str>, most| {
+        let listed = catalog.read(FilesFrom {
+            after,
+            query: query.map(str::to_owned),
+            most,
+        });
+        listed
+            .unwrap()
+            .into_iter()
+            .map(|l| l.file)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(from(None, None, 2), vec![a, b]);
+    assert_eq!(from(Some(("/docs/b.md".into(), b)), None, 2), vec![c]);
+    // At the same path, only past the File given.
+    let before_b = Some(("/docs/b.md".into(), FileId([0; 16])));
+    assert_eq!(from(before_b, None, 9), vec![b, c]);
+    // Whatever its case, past ASCII too.
+    assert_eq!(from(None, Some("äRGER"), 9), vec![c]);
+    assert_eq!(from(None, Some(".TXT"), 9), vec![a, c]);
+    assert_eq!(from(None, Some(""), 9), vec![a, b, c]);
+}
+
+#[tokio::test]
+async fn files_at_one_path_are_each_read_once_wherever_a_part_ends() {
+    let (catalog, _) = catalog();
+    let (first, before, after) = (FileId::new(), FileId::new(), FileId::new());
+    let (second, third) = (FileId::new(), FileId::new());
+    let beside = |file| Fact::FileAddedBeside {
+        file,
+        path: "/d/m".into(),
+        beside: first,
+    };
+    catalog
+        .record(
+            Origin::User,
+            vec![
+                added(after, "/d/z"),
+                added(first, "/d/m"),
+                added(before, "/d/a"),
+                beside(second),
+                beside(third),
+            ],
+        )
+        .await
+        .unwrap();
+    let all = catalog.read(Files).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(
+        all.iter()
+            .filter(|l| l.path.as_path() == std::path::Path::new("/d/m"))
+            .count(),
+        3
+    );
+    for most in [1, 2] {
+        let mut read: Vec<Listed> = Vec::new();
+        loop {
+            let after = read.last().map(|l| (l.path.clone(), l.file));
+            let part = catalog
+                .read(FilesFrom {
+                    after,
+                    query: None,
+                    most,
+                })
+                .unwrap();
+            if part.is_empty() {
+                break;
+            }
+            assert!(part.len() <= most);
+            read.extend(part);
+        }
+        assert_eq!(read, all, "parts of {most}");
+    }
 }

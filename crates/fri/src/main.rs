@@ -109,8 +109,9 @@ commands:
                  provider such as Proton Drive (1 for --offsite alone);
                  only Copies held encrypted in a Store count, never the
                  original in a watched folder. The flags go in any order
-  files          list every File in the Library, whichever Device saved
-                 it; a Placeholder's contents are not on this Device yet
+  files [<text>] list every File in the Library, whichever Device saved
+                 it, or only those whose path holds <text>, whatever its
+                 case; a Placeholder's contents are not on this Device yet
   get <file> [<to>]
                  write the newest Version of a File, as `fri files` lists
                  it, to <to> (by default its name in this folder), never
@@ -216,7 +217,9 @@ fn main() {
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
-        Some("files") if args.len() == 1 => runtime.block_on(files()),
+        Some("files") if args.len() <= 2 => {
+            runtime.block_on(files(args.get(1).map(String::as_str)))
+        }
         Some("get") if args.len() == 2 || args.len() == 3 => {
             runtime.block_on(get(&args[1], args.get(2).map(String::as_str)))
         }
@@ -1293,15 +1296,18 @@ fn render_rule(rule: Option<Rule>) -> String {
     }
 }
 
-async fn files() -> Result<(), Box<dyn std::error::Error>> {
+async fn files(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    print!("{}", render_files(&agent.files().await?));
+    print!("{}", render_files(&agent.search(text).await?, text));
     Ok(())
 }
 
-fn render_files(list: &FileList) -> String {
+fn render_files(list: &FileList, text: Option<&str>) -> String {
     if list.files.is_empty() {
-        return "No Files yet\n".into();
+        return match text {
+            Some(text) => format!("No File's path holds {text:?}\n"),
+            None => "No Files yet\n".into(),
+        };
     }
     let mut out = String::new();
     for file in &list.files {

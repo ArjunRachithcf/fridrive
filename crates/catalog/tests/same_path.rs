@@ -515,7 +515,7 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys = OFF;
-         DROP INDEX files_by_path;
+         DROP INDEX files_by_path_and_id;
          CREATE TABLE old_files (id BLOB PRIMARY KEY, path BLOB UNIQUE,
                                  added_at_ms INTEGER NOT NULL);
          INSERT INTO old_files SELECT * FROM files;

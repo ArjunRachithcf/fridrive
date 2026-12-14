@@ -24,15 +24,15 @@
 //! downloaded into the Vault by then stays there as its Copy, recorded,
 //! as for a `get` that failed to write it out.
 
-use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Files, Get, JobKind, Jobs, Origin, Placement,
-    Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, HeldIn, JobKind, Jobs, Listed, Origin,
+    Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId,
+    Versions,
 };
 use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step, proton_cli};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -101,33 +101,27 @@ impl GetError {
     }
 }
 
-/// Every File at a path and out of the Trash, by path.
-pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
-    // Placements come in the order Versions were recorded, so the last one
-    // seen for a File is its newest Version's.
-    let newest: HashMap<FileId, Placement> = here
-        .catalog
-        .read(Placements)?
-        .into_iter()
-        .map(|p| (p.file, p))
-        .collect();
-    let mut entries = Vec::new();
-    for listed in here.catalog.read(Files)? {
-        let size = here
+/// A File as `files` lists it: its newest Version's size, and whether this
+/// Device's Vault holds that Version. Worked out for one File only, so a
+/// page costs its own Files' reads.
+pub fn entry(here: &Here, listed: Listed) -> fridrive_catalog::Result<FileEntry> {
+    let newest = here.catalog.read(Versions(listed.file))?.pop();
+    let placeholder = match &newest {
+        Some(newest) => here
             .catalog
-            .read(Versions(listed.file))?
-            .last()
-            .map_or(0, |v| v.size);
-        entries.push(FileEntry {
-            id: listed.file.to_string(),
-            path: listed.path,
-            size,
-            placeholder: newest
-                .get(&listed.file)
-                .is_some_and(|p| !p.stores.contains(&here.vault_store)),
-        });
-    }
-    Ok(entries)
+            .read(HeldIn {
+                store: here.vault_store,
+                versions: vec![newest.version],
+            })?
+            .is_empty(),
+        None => false,
+    };
+    Ok(FileEntry {
+        id: listed.file.to_string(),
+        path: listed.path,
+        size: newest.map_or(0, |v| v.size),
+        placeholder,
+    })
 }
 
 /// Which File `get` writes out.

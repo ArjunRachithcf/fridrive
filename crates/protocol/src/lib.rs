@@ -38,6 +38,18 @@ pub const EXIT_ALREADY_RUNNING: i32 = 3;
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
 
+/// How many entries a page of a list call (`files`, `versions`, `review`)
+/// holds when its `limit` is left out.
+pub const PAGE_DEFAULT: u32 = 200;
+
+/// The most entries a page holds: a larger `limit` reads as this.
+pub const PAGE_MOST: u32 = 1000;
+
+/// The most bytes a page's entries take, as JSON: a page ends before the
+/// entry that would pass it, so every reply fits well within `MAX_LINE`,
+/// however long its paths. A page holds one entry at least.
+pub const PAGE_BYTES: usize = MAX_LINE / 2;
+
 /// The folder where the Agent keeps everything it owns on this Device.
 /// `FRIDRIVE_HOME` overrides the platform default. Always absolute, so
 /// `fri` and the Agent find the same folder whatever their working directory.
@@ -141,6 +153,7 @@ pub mod method {
     pub const INIT: &str = "init";
     pub const CONFIRM_PHRASE: &str = "confirm_phrase";
     pub const ADD: &str = "add";
+    /// A File's Version history, oldest first; paged (`VersionsOf`).
     pub const VERSIONS: &str = "versions";
     pub const RESTORE: &str = "restore";
     pub const ADD_STORE: &str = "add_store";
@@ -152,6 +165,7 @@ pub mod method {
     pub const APPROVE: &str = "approve";
     /// Turns a Device asking to join away (`Refuse`).
     pub const REFUSE: &str = "refuse";
+    /// The Library's Files by path; paged and searched (`ListFiles`).
     pub const FILES: &str = "files";
     pub const GET: &str = "get";
     pub const RECOVER: &str = "recover";
@@ -160,6 +174,7 @@ pub mod method {
     /// Gives a Device a new name (`RenameDevice`).
     pub const RENAME_DEVICE: &str = "rename_device";
     pub const REMOVE_STORE: &str = "remove_store";
+    /// The Review queue; paged (`ReviewPage`).
     pub const REVIEW: &str = "review";
     pub const ANSWER: &str = "answer";
     /// Signs the Proton Drive CLI in: the Agent runs its `auth login`,
@@ -577,11 +592,28 @@ pub struct StoreRemoved {
     pub versions_lost: u64,
 }
 
+/// Parameters of the `review` call, read a page at a time as `ListFiles`
+/// says. Left out, or with neither field, the whole queue is the reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewPage {
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
 /// Result of the `review` call: the Review queue, the questions FriDrive
-/// could not settle on its own, oldest first. Nothing waits on them.
+/// could not settle on its own, by when they were found
+/// (`SamePath::asked_ms`, by the clock of the Device that found each, so
+/// oldest first only as far as those clocks agree), then by id. Nothing
+/// waits on them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     pub questions: Vec<SamePath>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// Two Files found at one path on two Devices with different contents
@@ -649,11 +681,45 @@ pub struct Answered {
     pub file: String,
 }
 
+/// Parameters of the `files` call (ADR 0026, point 15). Every list call
+/// that can grow without end, `files`, `versions` and `review`, is read a
+/// page at a time the same way: the first page is asked with no `after`,
+/// and each next one with the `next` the page before gave, until a page
+/// gives none. A page holds at most `limit` entries (`PAGE_DEFAULT` when
+/// left out, at most `PAGE_MOST`; 0 is refused, `bad_params`), fewer when
+/// they would pass `PAGE_BYTES`, and asking for one with any of `after`,
+/// `limit` or `query` is what makes the reply a page. A cursor is opaque:
+/// a client passes it back as it came, to the same call. It names where
+/// the last entry given stands in the list's order, not how many came
+/// before, so an entry added or taken away meanwhile shifts no other, and
+/// each entry there all along is given once. One that cannot be read is
+/// refused (`INVALID_PARAMS`, `bad_cursor`).
+///
+/// `query` keeps only the Files whose path holds it, whatever its case.
+///
+/// A call with none of these, as every client before paging made, is
+/// answered with the whole list, as before, when it fits in one reply;
+/// when it does not, it is refused (`INVALID_PARAMS`, `needs_paging`), as
+/// such a client could not read the reply anyway.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFiles {
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
 /// Result of the `files` call: every File at a path and not in the Trash,
-/// by path, whichever Device saved it.
+/// by path (as bytes) then id, whichever Device saved it; or one page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileList {
     pub files: Vec<FileEntry>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,13 +1217,19 @@ impl AlertData {
 /// Parameters of the `versions` call: the File now (or, if it is in the
 /// Trash, last) at this absolute path, or, given `id`, the File with that
 /// id (`FileEntry::id`) wherever it is, and `file` is left out. An Agent
-/// before ids reads only `file`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// before ids reads only `file`. Read a page at a time with `after` and
+/// `limit`, as `ListFiles` says; with neither, the whole history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsOf {
     #[serde(default, skip_serializing_if = "is_empty_path")]
     pub file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 fn is_empty_path(path: &Path) -> bool {
@@ -1175,8 +1247,11 @@ pub struct FileVersions {
     /// the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_ms: Option<u64>,
-    /// Oldest first; the last one is the newest.
+    /// Oldest first; the last one is the newest, on the last page.
     pub versions: Vec<VersionEntry>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// One Version in the `versions` result.
@@ -1927,6 +2002,11 @@ pub enum Reason {
     UnknownMethod,
     /// The parameters do not fit the method (`INVALID_PARAMS`).
     BadParams,
+    /// A list call's `after` is no cursor that call gave (`INVALID_PARAMS`).
+    BadCursor,
+    /// The whole list asked for does not fit in one reply: it is read a
+    /// page at a time (`ListFiles`; `INVALID_PARAMS`).
+    NeedsPaging,
 
     // The Library.
     /// There is no Library on this Device yet (`NO_LIBRARY`).
@@ -2670,29 +2750,45 @@ impl Client {
         .await
     }
 
+    /// The whole history of the File at `file`, read page by page.
     pub async fn versions(&mut self, file: &Path) -> Result<FileVersions, ClientError> {
-        let params = VersionsOf {
+        self.all_versions(VersionsOf {
             file: file.to_owned(),
-            id: None,
-        };
+            ..VersionsOf::default()
+        })
+        .await
+    }
+
+    /// The whole history of the File with this id (`FileEntry::id`), read
+    /// page by page.
+    pub async fn versions_by_id(&mut self, id: &str) -> Result<FileVersions, ClientError> {
+        self.all_versions(VersionsOf {
+            id: Some(id.to_owned()),
+            ..VersionsOf::default()
+        })
+        .await
+    }
+
+    /// One page of a File's history, as `VersionsOf` asks.
+    pub async fn versions_page(&mut self, of: VersionsOf) -> Result<FileVersions, ClientError> {
         self.call(
             method::VERSIONS,
-            serde_json::to_value(params).expect("serialises"),
+            serde_json::to_value(of).expect("serialises"),
         )
         .await
     }
 
-    /// The Versions of the File with this id (`FileEntry::id`).
-    pub async fn versions_by_id(&mut self, id: &str) -> Result<FileVersions, ClientError> {
-        let params = VersionsOf {
-            file: PathBuf::new(),
-            id: Some(id.to_owned()),
-        };
-        self.call(
-            method::VERSIONS,
-            serde_json::to_value(params).expect("serialises"),
-        )
-        .await
+    async fn all_versions(&mut self, mut of: VersionsOf) -> Result<FileVersions, ClientError> {
+        of.limit = Some(PAGE_MOST);
+        let mut all = self.versions_page(of.clone()).await?;
+        while let Some(after) = all.next.take() {
+            same_page(&of.after, &after)?;
+            of.after = Some(after);
+            let mut page = self.versions_page(of.clone()).await?;
+            all.versions.append(&mut page.versions);
+            all.next = page.next;
+        }
+        Ok(all)
     }
 
     /// Restores the Version of `file` picked by `at_ms`, as `Restore` says.
@@ -2893,8 +2989,30 @@ impl Client {
         .await
     }
 
+    /// The whole Review queue, read page by page.
     pub async fn review(&mut self) -> Result<Review, ClientError> {
-        self.call(method::REVIEW, Value::Null).await
+        let mut asked = ReviewPage {
+            after: None,
+            limit: Some(PAGE_MOST),
+        };
+        let mut all = self.review_page(asked.clone()).await?;
+        while let Some(after) = all.next.take() {
+            same_page(&asked.after, &after)?;
+            asked.after = Some(after);
+            let mut page = self.review_page(asked.clone()).await?;
+            all.questions.append(&mut page.questions);
+            all.next = page.next;
+        }
+        Ok(all)
+    }
+
+    /// One page of the Review queue.
+    pub async fn review_page(&mut self, page: ReviewPage) -> Result<Review, ClientError> {
+        self.call(
+            method::REVIEW,
+            serde_json::to_value(page).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn answer(
@@ -2913,8 +3031,38 @@ impl Client {
         .await
     }
 
+    /// Every File of the Library, read page by page.
     pub async fn files(&mut self) -> Result<FileList, ClientError> {
-        self.call(method::FILES, Value::Null).await
+        self.search(None).await
+    }
+
+    /// Every File whose path holds `query`, whatever its case (every File
+    /// for `None`), read page by page. An Agent from before paging ignores
+    /// `query` and lists every File.
+    pub async fn search(&mut self, query: Option<&str>) -> Result<FileList, ClientError> {
+        let mut asked = ListFiles {
+            after: None,
+            limit: Some(PAGE_MOST),
+            query: query.map(str::to_owned),
+        };
+        let mut all = self.files_page(asked.clone()).await?;
+        while let Some(after) = all.next.take() {
+            same_page(&asked.after, &after)?;
+            asked.after = Some(after);
+            let mut page = self.files_page(asked.clone()).await?;
+            all.files.append(&mut page.files);
+            all.next = page.next;
+        }
+        Ok(all)
+    }
+
+    /// One page of the Library's Files, as `ListFiles` asks.
+    pub async fn files_page(&mut self, asked: ListFiles) -> Result<FileList, ClientError> {
+        self.call(
+            method::FILES,
+            serde_json::to_value(asked).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn get(&mut self, file: &Path, to: &Path) -> Result<Got, ClientError> {
@@ -2989,6 +3137,17 @@ impl Client {
         self.call::<Value>(method::CONFIRM_PHRASE, value)
             .await
             .map(drop)
+    }
+}
+
+/// Refuses a `next` that is the cursor the page was asked with, which would
+/// read the same page for ever.
+fn same_page(asked: &Option<String>, next: &str) -> Result<(), ClientError> {
+    match asked.as_deref() == Some(next) {
+        true => Err(ClientError::BadReply(
+            "the Agent gave the same page again".into(),
+        )),
+        false => Ok(()),
     }
 }
 
