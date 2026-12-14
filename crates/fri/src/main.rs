@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
     JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Problem, ProblemKind,
-    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, Status, Stop, StopKind, StoreAdded,
-    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, Status, Stop, StopKind,
+    StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -280,7 +280,21 @@ fn step(next: &Next) -> String {
         Next::RemoveStoreLost { store } => format!(": `fri store remove --lost {}`", short(store)),
         Next::Get { file } => format!(": `fri get {} <to>`", file.display()),
         Next::Versions { file } => format!("; `fri versions {}` lists them", file.display()),
+        Next::AddStore | Next::AddProtonStore | Next::Invite => {
+            format!(": `{}`", adding(next).map_or("", |(_, command)| command))
+        }
         Next::Other => String::new(),
+    }
+}
+
+/// What a step that adds a Store adds, and the `fri` command that takes
+/// it.
+fn adding(next: &Next) -> Option<(&'static str, &'static str)> {
+    match next {
+        Next::AddStore => Some(("an external disk", "fri store add <folder>")),
+        Next::AddProtonStore => Some(("an offsite Store", "fri store add --proton")),
+        Next::Invite => Some(("another Device", "fri invite")),
+        _ => None,
     }
 }
 
@@ -489,11 +503,11 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The Library's Rule and what it still needs, once this Device has caught
-/// up with the Device it joined through, as the Rule comes with its
-/// Catalog. Until then it may hold an older Rule, so it waits a little,
-/// for the Agent to say a sync changed rather than asking it again and
-/// again.
+/// The Library's Rule and what it still needs, once the Agent says this
+/// Device holds it (`Status::rule_catching_up`), as the Rule comes with
+/// the Catalog of the Device it joined through. Until then it waits a
+/// little, for the Agent to say the Rule changed rather than asking it
+/// again and again.
 async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     const LATER: &str = "`fri rules` shows the Library's Rule once this Device has caught up.";
@@ -504,9 +518,11 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
         Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => false,
         Err(e) => return Err(e),
     };
+    // An Agent from before `rule_catching_up` says it of the sync alone.
+    let catching_up = |s: &Status| s.rule_catching_up || s.syncs.iter().any(|s| s.catching_up);
     let status = loop {
         let status = agent.status().await?;
-        if !status.syncs.iter().any(|s| s.catching_up) {
+        if !catching_up(&status) {
             break status;
         }
         if !subscribed {
@@ -516,6 +532,11 @@ async fn joined_rule(agent: &mut Client) -> Result<(), ClientError> {
         let changed = tokio::time::timeout_at(deadline, async {
             loop {
                 match agent.next_event().await? {
+                    Event::RuleChanged {
+                        rule_catching_up: false,
+                        ..
+                    } => return Ok(()),
+                    // From an Agent before `Event::RuleChanged`.
                     Event::SyncChanged { sync } if !sync.catching_up => return Ok(()),
                     Event::Missed => return Ok(()),
                     _ => {}
@@ -1068,10 +1089,9 @@ async fn added(
 }
 
 /// What the Library still needs for its Stores to meet the Rule, as the
-/// Agent counts it, by the command that adds it, or that they now can
-/// (ADR 0022, P5).
+/// Agent counts it, by the commands that add it, as the Agent names their
+/// steps, or that they now can (ADR 0022, P5).
 fn render_needs(rule: Option<Rule>, unmeetable: Option<&Unmeetable>) -> String {
-    const PROTON: &str = "fri store add --proton";
     if rule.is_none() {
         return format!("{}\n", render_rule(None));
     }
@@ -1079,33 +1099,27 @@ fn render_needs(rule: Option<Rule>, unmeetable: Option<&Unmeetable>) -> String {
         return "The Library's Stores can now meet the Rule.\n".into();
     };
     let mut out = String::new();
-    for need in &have.needs {
-        let (what, how) = match need {
-            Need::Offsite(1) => ("an offsite Store".to_owned(), PROTON.to_owned()),
-            Need::Offsite(n) => (format!("{n} more offsite Stores"), PROTON.to_owned()),
-            Need::Media { more, of } => {
-                let what = match more {
-                    1 => "another kind of media".to_owned(),
-                    n => format!("{n} more kinds of media"),
-                };
-                let how: Vec<&str> = (of.iter())
-                    .map(|m| match m {
-                        Media::DeviceDisk => "fri invite",
-                        Media::ExternalDisk => "fri store add <folder>",
-                        Media::Cloud => PROTON,
-                    })
-                    .collect();
-                (what, how.join(" or "))
-            }
-            Need::Stores(n) => (
-                match n {
-                    1 => "another Store".to_owned(),
-                    n => format!("{n} more Stores"),
-                },
-                format!("fri store add <folder>, {PROTON} or fri invite"),
-            ),
+    for (i, need) in have.needs.iter().enumerate() {
+        let what = match need {
+            Need::Offsite(1) => "an offsite Store".to_owned(),
+            Need::Offsite(n) => format!("{n} more offsite Stores"),
+            Need::Media { more: 1, .. } => "another kind of media".to_owned(),
+            Need::Media { more, .. } => format!("{more} more kinds of media"),
+            Need::Stores(1) => "another Store".to_owned(),
+            Need::Stores(n) => format!("{n} more Stores"),
         };
-        out.push_str(&format!("The Rule still needs {what}: {how}\n"));
+        // None from an Agent before `Unmeetable::ways`.
+        let how: Vec<&str> = (have.ways.get(i).into_iter().flatten())
+            .filter_map(|next| Some(adding(next)?.1))
+            .collect();
+        match how.as_slice() {
+            [] => out.push_str(&format!("The Rule still needs {what}.\n")),
+            [one] => out.push_str(&format!("The Rule still needs {what}: {one}\n")),
+            [some @ .., last] => out.push_str(&format!(
+                "The Rule still needs {what}: {} or {last}\n",
+                some.join(", ")
+            )),
+        }
     }
     out
 }
@@ -1210,7 +1224,10 @@ async fn set_rule(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn parse_rule(args: &[String]) -> Result<Rule, String> {
+/// The Rule asked for, leaving out `--media` and `--offsite` where not
+/// given, for the Agent to fill in (`Rule`). `--offsite` alone asks for
+/// one offsite Copy.
+fn parse_rule(args: &[String]) -> Result<SetRule, String> {
     const USAGE: &str = "fri rules takes --copies <n> [--media <m>] [--offsite [<k>]]";
     let count = |flag: &str, value: Option<&String>, least: u32| -> Result<u32, String> {
         let value = value.ok_or_else(|| format!("{flag} needs a number"))?;
@@ -1239,10 +1256,10 @@ fn parse_rule(args: &[String]) -> Result<Rule, String> {
             },
         });
     }
-    Ok(Rule {
+    Ok(SetRule {
         min_copies: copies.ok_or(USAGE)?,
-        media: media.unwrap_or(1),
-        offsite: offsite.unwrap_or(0),
+        media,
+        offsite,
     })
 }
 
@@ -1700,13 +1717,9 @@ fn render_rule_status(out: &mut String, status: &Status) {
 }
 
 /// What the Library's Stores lack to meet `rule` at all, what to add, and
-/// the most they can meet (ADR 0022, P5).
+/// the most they can meet, as the Agent says them (ADR 0022, P5).
 fn render_unmeetable(out: &mut String, rule: Rule, have: &Unmeetable) {
-    const DISK: (&str, &str) = ("an external disk", "fri store add <folder>");
-    const PROTON: &str = "fri store add --proton";
     let kinds = u32::try_from(have.media.len()).unwrap_or(u32::MAX);
-    // What would lessen each short part, by command, each command once.
-    let mut add: Vec<(&str, &str)> = Vec::new();
     if have.stores < rule.min_copies {
         let stores = match have.stores {
             1 => "1 Store".to_owned(),
@@ -1732,28 +1745,19 @@ fn render_unmeetable(out: &mut String, rule: Rule, have: &Unmeetable) {
             "  The Library has {} offsite {stores}; the Rule asks for {}.\n",
             have.offsite, rule.offsite
         ));
-        add.push(("an offsite Store in another place or provider", PROTON));
     }
-    if kinds < rule.media {
-        for missing in [Media::DeviceDisk, Media::ExternalDisk, Media::Cloud] {
-            if !have.media.contains(&missing) {
-                add.push(match missing {
-                    Media::DeviceDisk => ("another Device", "fri invite"),
-                    Media::ExternalDisk => DISK,
-                    Media::Cloud => ("an offsite Store", PROTON),
-                });
-            }
-        }
-    }
-    if have.stores < rule.min_copies {
-        add.extend([
-            DISK,
-            ("an offsite Store", PROTON),
-            ("another Device", "fri invite"),
-        ]);
-    }
+    // What would add each need, each command once.
     let mut said: Vec<&str> = Vec::new();
-    for (what, command) in add {
+    let ways = (have.needs.iter().zip(&have.ways))
+        .flat_map(|(need, ways)| ways.iter().map(move |next| (need, next)));
+    for (need, next) in ways {
+        let Some((what, command)) = adding(next) else {
+            continue;
+        };
+        let what = match need {
+            Need::Offsite(_) => "an offsite Store in another place or provider",
+            _ => what,
+        };
         if said.contains(&command) {
             continue;
         }
@@ -1761,18 +1765,17 @@ fn render_unmeetable(out: &mut String, rule: Rule, have: &Unmeetable) {
         out.push_str(&format!("  {lead} {what}: {command}\n"));
         said.push(command);
     }
-    // The most the Stores can meet.
-    let copies = rule.min_copies.min(have.stores).max(1);
-    let media = rule.media.min(kinds).min(copies).max(1);
-    let offsite = rule.offsite.min(have.offsite).min(copies);
-    let mut lower = format!("fri rules --copies {copies}");
-    if media > 1 {
-        lower.push_str(&format!(" --media {media}"));
+    // None from an Agent before `Unmeetable::meetable`.
+    if let Some(most) = have.meetable {
+        let mut lower = format!("fri rules --copies {}", most.min_copies);
+        if most.media > 1 {
+            lower.push_str(&format!(" --media {}", most.media));
+        }
+        if most.offsite > 0 {
+            lower.push_str(&format!(" --offsite {}", most.offsite));
+        }
+        out.push_str(&format!("  Or lower the Rule: {lower}\n"));
     }
-    if offsite > 0 {
-        lower.push_str(&format!(" --offsite {offsite}"));
-    }
-    out.push_str(&format!("  Or lower the Rule: {lower}\n"));
 }
 
 /// A Device's key as `status` shows it: its first 8 digits, enough to tell

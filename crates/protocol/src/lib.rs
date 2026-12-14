@@ -201,6 +201,18 @@ pub enum Event {
     StoreChanged { store: StoreStatus },
     /// Syncing with another Device changed, as when it stops catching up.
     SyncChanged { sync: SyncStatus },
+    /// The Rule, what the Stores lack to meet it, or whether this Device
+    /// still catches up, as `status` says them, changed: once
+    /// `rule_catching_up` is false, `rule` and `unmeetable` are the
+    /// Library's.
+    RuleChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<Rule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unmeetable: Option<Unmeetable>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        rule_catching_up: bool,
+    },
     /// A Device of the Library, as `devices` lists it, is new or changed:
     /// its name, what it told of itself, its Stores, its sync, or when it
     /// was last heard of. One already shown with the same `device` takes
@@ -828,11 +840,14 @@ pub struct AddProtonStore {
     pub folder: String,
 }
 
-/// Parameters of the `set_rule` call, and the Rule `status` reports: every
-/// Version should have at least `min_copies` Copies, counting only Copies
-/// held encrypted in a Store, on at least `media` kinds of media (a
-/// Device's disk, an external disk, the cloud), `offsite` of them offsite,
-/// such as in Proton Drive (ADR 0022). One Rule covers every File for now.
+/// The Rule `status` reports, and the parameters of the `set_rule` call
+/// (`SetRule`): every Version should have at least `min_copies` Copies,
+/// counting only Copies held encrypted in a Store, on at least `media`
+/// kinds of media (a Device's disk, an external disk, the cloud),
+/// `offsite` of them offsite, such as in Proton Drive (ADR 0022). One Rule
+/// covers every File for now. `set_rule` without `media` asks for 1 kind,
+/// any, and without `offsite` for none offsite: the Agent fills them in
+/// (ADR 0026, point 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub min_copies: u32,
@@ -844,6 +859,28 @@ pub struct Rule {
 
 fn one() -> u32 {
     1
+}
+
+/// Parameters of the `set_rule` call: the Rule, with `media` and
+/// `offsite` left out where the user gave none, for the Agent to fill in
+/// as `Rule` says. A client offering offsite as yes or no sends 1 for yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRule {
+    pub min_copies: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offsite: Option<u32>,
+}
+
+impl From<Rule> for SetRule {
+    fn from(rule: Rule) -> SetRule {
+        SetRule {
+            min_copies: rule.min_copies,
+            media: Some(rule.media),
+            offsite: Some(rule.offsite),
+        }
+    }
 }
 
 /// The reply to `set_rule`.
@@ -939,6 +976,17 @@ pub struct Unmeetable {
     /// counted after the ones before it, so adding them all meets it.
     #[serde(default)]
     pub needs: Vec<Need>,
+    /// For each of `needs`, in the same order, the steps that add one of
+    /// it, any one of them: `Next::AddStore`,
+    /// `Next::AddProtonStore` or `Next::Invite`. Empty from an Agent
+    /// before this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ways: Vec<Vec<Next>>,
+    /// The most of the Rule these Stores can meet: the Rule lowered in
+    /// each part to what they give, to offer in place of adding Stores.
+    /// `None` from an Agent before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meetable: Option<Rule>,
 }
 
 /// One thing a Library still needs for its Stores to meet the Rule.
@@ -1391,6 +1439,12 @@ pub struct Status {
     /// The Library's Rule, once one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<Rule>,
+    /// This Device is still catching up with the Device it joined
+    /// through, so `rule` and `unmeetable` may be an older Rule's, or none
+    /// though the Library has one, until it has: a client shows them as
+    /// not known yet, and `Event::RuleChanged` tells when they are.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rule_catching_up: bool,
     /// Set when the Library's Stores cannot meet the Rule at all, whatever
     /// is placed: what they give, so the client can say once what to add
     /// instead of listing every File as short.
@@ -1553,6 +1607,16 @@ pub enum Next {
     Get { file: PathBuf },
     /// List the Versions of the File at this path (`versions`).
     Versions { file: PathBuf },
+    /// Add a folder on an external disk as a Store (`add_store`): a
+    /// Store, of the kind of media external disk.
+    AddStore,
+    /// Add a folder in Proton Drive as a Store (`add_proton_store`): a
+    /// Store, offsite, of the kind of media cloud.
+    AddProtonStore,
+    /// Add another Device to the Library (`invite` here, `join` there with
+    /// its ticket, then `approve` here): a Store, its Vault, of the kind
+    /// of media Device disk.
+    Invite,
     /// A step this client does not know, from a newer Agent.
     #[serde(other)]
     Other,
@@ -2186,7 +2250,9 @@ impl RpcError {
     /// a folder given is not one of its Library's Stores. Nothing changed.
     pub const RECOVER_FAILED: i64 = -32007;
     /// The Proton Drive CLI has no session; the user signs in, in the
-    /// browser, through `proton_sign_in`, and tries again.
+    /// browser, through `proton_sign_in`, and the client then makes the
+    /// call that failed again, unchanged: one refused this way changed
+    /// nothing a second one would not do the same (ADR 0026, point 14).
     pub const SIGNED_OUT: i64 = -32008;
     /// The operation was cancelled and changed nothing.
     pub const CANCELLED: i64 = -32009;
@@ -2720,10 +2786,10 @@ impl Client {
         .map(drop)
     }
 
-    pub async fn set_rule(&mut self, rule: Rule) -> Result<RuleSet, ClientError> {
+    pub async fn set_rule(&mut self, rule: impl Into<SetRule>) -> Result<RuleSet, ClientError> {
         self.call(
             method::SET_RULE,
-            serde_json::to_value(rule).expect("serialises"),
+            serde_json::to_value(rule.into()).expect("serialises"),
         )
         .await
     }

@@ -4,8 +4,8 @@
 
 use fridrive_protocol::{
     DeviceList, Event, Failing, FailingKind, FileList, FileVersions, JoinAsking, JoinState,
-    LeftOutKind, Next, ProblemKind, Reason, Recovered, Restore, Restored, RpcError, ShortFile,
-    Status, StopKind, VersionsOf,
+    LeftOutKind, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored, RpcError, Rule,
+    SetRule, ShortFile, Status, StopKind, VersionsOf,
 };
 use serde_json::json;
 
@@ -245,5 +245,68 @@ fn devices_from_an_agent_before_names_read_with_none_and_details_are_left_out_wh
     assert_eq!(
         serde_json::to_value(&older.devices[0]).unwrap(),
         json!({"device": key, "this": true})
+    );
+}
+
+/// A Rule leaves out what the user did not give, for the Agent to fill
+/// in, and the Rule's state from an Agent before the steps that meet it
+/// reads with none (ADR 0026, point 14).
+#[test]
+fn a_rule_is_sent_without_what_was_not_given_and_reads_from_an_older_agent() {
+    let asked = SetRule {
+        min_copies: 2,
+        media: None,
+        offsite: None,
+    };
+    let sent = serde_json::to_value(asked).unwrap();
+    assert_eq!(sent, json!({"min_copies": 2}));
+    // What the Agent reads it as.
+    let rule: Rule = serde_json::from_value(sent).unwrap();
+    assert_eq!(
+        rule,
+        Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0
+        }
+    );
+
+    let status: Status = serde_json::from_value(json!({
+        "protocol": 11, "devices": 1, "files": 0, "versions": 0, "health": "ok",
+        "rule": {"min_copies": 2, "media": 2, "offsite": 1},
+        "unmeetable": {"stores": 1, "media": ["device_disk"], "offsite": 0,
+                       "needs": [{"offsite": 1}]},
+    }))
+    .unwrap();
+    assert!(!status.rule_catching_up);
+    let unmeetable = status.unmeetable.unwrap();
+    assert_eq!(unmeetable.needs, vec![Need::Offsite(1)]);
+    assert!(unmeetable.ways.is_empty() && unmeetable.meetable.is_none());
+
+    // Steps that add a Store are sent by name; one a client does not know
+    // reads as `other`.
+    let ways: Vec<Next> = serde_json::from_value(
+        json!([{"step": "add_store"}, {"step": "add_proton_store"}, {"step": "invite"},
+               {"step": "add_s3_store"}]),
+    )
+    .unwrap();
+    assert_eq!(
+        ways,
+        vec![
+            Next::AddStore,
+            Next::AddProtonStore,
+            Next::Invite,
+            Next::Other
+        ]
+    );
+    let told: Event =
+        serde_json::from_value(json!({"event": "rule_changed", "rule_catching_up": true})).unwrap();
+    assert_eq!(
+        told,
+        Event::RuleChanged {
+            rule: None,
+            unmeetable: None,
+            rule_catching_up: true
+        }
     );
 }

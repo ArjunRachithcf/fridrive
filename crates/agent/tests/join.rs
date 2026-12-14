@@ -1224,6 +1224,8 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
     let code = c_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     c_client.join_finish().await.unwrap();
+    let mut c_events = c.client().await;
+    c_events.subscribe().await.unwrap();
     let mut listed_b = false;
     wait_within(Duration::from_secs(120), "C lists every File", async || {
         let status = c_client.status().await.unwrap();
@@ -1231,6 +1233,8 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
             listed_b = true;
             let on_a = status.syncs.iter().find(|s| s.device == a_id).unwrap();
             assert!(on_a.catching_up, "{status:?}");
+            // So the Rule it holds may not be the Library's yet.
+            assert!(status.rule_catching_up, "{status:?}");
         }
         file_count(&mut c_client).await == FILES
     })
@@ -1243,6 +1247,23 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
     .await;
     let status = c_client.status().await.unwrap();
     assert_eq!(status.syncs[0].device, a_id);
+    // Caught up, it holds the Library's Rule, and says so, as the event
+    // telling it did.
+    assert!(!status.rule_catching_up);
+    assert_eq!(status.rule, Some(ONE_COPY));
+    let told = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Event::RuleChanged {
+                rule,
+                rule_catching_up: false,
+                ..
+            } = c_events.next_event().await.unwrap()
+            {
+                return rule;
+            }
+        }
+    });
+    assert_eq!(told.await.expect("never told the Rule"), Some(ONE_COPY));
 }
 
 /// Small rounds, so a Device joining takes a Catalog of hundreds of Files
