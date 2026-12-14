@@ -129,11 +129,11 @@ commands:
                  found second after its Device. The answer reaches every
                  Device
   restore <file> --at <time>
-                 bring back the newest Version FriDrive had recorded by
-                 that time; the one it has now stays in history. A File in
-                 the Trash is put back first. The restored file keeps the
-                 permissions of the one it replaces, not its owner, extended
-                 attributes or ACLs.
+                 bring back the last Version in history, as `versions`
+                 lists it, recorded by that time; the one it has now stays
+                 in history. A File in the Trash is put back first. The
+                 restored file keeps the permissions of the one it replaces,
+                 not its owner, extended attributes or ACLs.
   service install
                  run the Agent now, at every login, and again after a
                  crash: a systemd user service on Linux, a launchd job on

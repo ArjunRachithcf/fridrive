@@ -417,4 +417,26 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
         other => panic!("{other:?}"),
     }
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), older);
+
+    // B's own notes were recorded after A's, yet the join set them aside:
+    // just before B's next save, A's is still the Version by then, and B's
+    // set-aside notes are not brought back.
+    std::fs::write(notes(&dirs), b"B, later").unwrap();
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+    let history = b.client().await.versions(&notes(&dirs)).await.unwrap();
+    let (set_aside, a_s, later) = (&history.versions[0], newest, &history.versions[2]);
+    assert!(set_aside.recorded_ms > a_s.recorded_ms);
+    let refused = (b.client().await)
+        .restore(&notes(&dirs), later.recorded_ms - 1)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.reason(), Reason::NotOnDevice);
+    let data = e.data.as_deref().unwrap();
+    assert_eq!(data.version.as_deref(), Some(a_s.id.as_str()));
+    assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B, later");
 }

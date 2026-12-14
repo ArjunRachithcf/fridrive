@@ -29,10 +29,15 @@ async fn watching(home: &Path, folder: &Path) -> RunningAgent {
 }
 
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+async fn start_with(home: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -333,6 +338,62 @@ async fn restoring_a_time_before_the_file_existed_fails_clearly() {
     assert_eq!(e.code, RpcError::NOT_FOUND);
     assert_eq!(e.reason(), Reason::NoSuchFile);
     assert!(e.message.contains("no File at"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn restoring_a_time_picks_the_last_in_history_timed_by_then_even_when_times_run_backwards() {
+    // A clock set back between edits stands in for Devices whose clocks
+    // disagree: each later Version is timed earlier than the one before.
+    let (_root, home, folder) = dirs();
+    let clock = home.with_file_name("clock");
+    std::fs::write(&clock, "200000").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_CLOCK_FILE", &clock)]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+    let file = folder.join("notes.txt");
+    for (n, (skew, text)) in [("200000", "one"), ("100000", "second"), ("0", "third!")]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&clock, skew).unwrap();
+        std::fs::write(&file, text).unwrap();
+        agent.wait_for(&file, |v| v.versions.len() == n + 1).await;
+    }
+    let versions = agent.versions(&file).await.versions;
+    let (one, second, third) = (&versions[0], &versions[1], &versions[2]);
+    assert!(third.recorded_ms < second.recorded_ms && second.recorded_ms < one.recorded_ms);
+
+    // History, not the times, says which is later: at the first's time and
+    // at the second's, the third is the last in history timed by then, so
+    // only it can be reached by time.
+    for at_ms in [one.recorded_ms, second.recorded_ms] {
+        let restored = agent.client().await.restore(&file, at_ms).await.unwrap();
+        assert!(restored.already_newest && restored.version == third.id);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "third!");
+    }
+
+    // Before every time, the refusal names the Version timed earliest, the
+    // third, not the first in history.
+    let refused = agent
+        .client()
+        .await
+        .restore(&file, third.recorded_ms - 1)
+        .await;
+    let Err(ClientError::Rpc(e)) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.reason(), Reason::NoSuchVersion);
+    let data = e.data.as_deref().unwrap();
+    assert_eq!(data.version.as_deref(), Some(third.id.as_str()));
+    assert_eq!(data.recorded_ms, Some(third.recorded_ms));
+
+    // The others are reached by their ids.
+    let restored = (agent.client().await)
+        .restore_version(&file, &second.id)
+        .await
+        .unwrap();
+    assert_eq!(restored.version, second.id);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 }
 
 #[tokio::test]
