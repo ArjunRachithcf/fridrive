@@ -1,0 +1,277 @@
+//! Lists read a page at a time (ADR 0026, point 15), through a real Agent
+//! and its socket: `files`, searched or not, and `versions`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use fridrive_protocol::{
+    Client, ClientError, FileList, ListFiles, PAGE_DEFAULT, Reason, VersionsOf, socket_path,
+};
+
+struct RunningAgent {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl RunningAgent {
+    async fn client(&self) -> Client {
+        Client::connect(&self.socket).await.unwrap()
+    }
+}
+
+/// An Agent with a Library, watching `folder`.
+async fn watching(home: &Path, folder: &Path) -> RunningAgent {
+    let agent = RunningAgent {
+        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+            .env("FRIDRIVE_HOME", home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .spawn()
+            .unwrap(),
+        socket: socket_path(home),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Client::connect(&agent.socket).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the Agent never opened its socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add(folder).await.unwrap();
+    agent
+}
+
+/// A folder to watch and a home for the Agent, side by side, resolved.
+fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let folder = real.join("watched");
+    std::fs::create_dir(&folder).unwrap();
+    (root, real.join("home"), folder)
+}
+
+fn paths(list: &FileList) -> Vec<PathBuf> {
+    list.files.iter().map(|f| f.path.clone()).collect()
+}
+
+/// Waits until the Library lists `n` Files.
+async fn wait_for_files(agent: &RunningAgent, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent.client().await.files().await.unwrap().files.len() != n {
+        assert!(Instant::now() < deadline, "never got to {n} Files");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn more_files_than_a_page_are_read_page_by_page_each_once() {
+    let (_root, home, folder) = dirs();
+    let many = PAGE_DEFAULT as usize + 50;
+    for i in 0..many {
+        std::fs::write(folder.join(format!("file {i:04}.txt")), format!("{i}")).unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+
+    // A client from before paging asks with nothing and gets everything.
+    let whole = client.files_page(ListFiles::default()).await.unwrap();
+    assert_eq!(whole.files.len(), many);
+    assert_eq!(whole.next, None);
+
+    // A page with no limit holds the default.
+    let first = (client.files_page(ListFiles {
+        query: Some(String::new()),
+        ..ListFiles::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(first.files.len(), PAGE_DEFAULT as usize);
+    assert!(first.next.is_some());
+
+    // Pages of 100; Files added meanwhile on either side of the place
+    // reached shift none of those there all along.
+    let mut asked = ListFiles {
+        limit: Some(100),
+        ..ListFiles::default()
+    };
+    let mut paged = Vec::new();
+    loop {
+        let page = client.files_page(asked.clone()).await.unwrap();
+        assert!(page.files.len() <= 100);
+        paged.extend(paths(&page));
+        if paged.len() == 100 {
+            std::fs::write(folder.join("a first.txt"), "before").unwrap();
+            std::fs::write(folder.join("zz last.txt"), "after").unwrap();
+            wait_for_files(&agent, many + 2).await;
+        }
+        match page.next {
+            Some(next) => asked.after = Some(next),
+            None => break,
+        }
+    }
+    let mut expected = paths(&whole);
+    expected.push(folder.join("zz last.txt"));
+    assert_eq!(paged, expected, "each once, in order, the later one too");
+
+    // The whole list, read by the client page by page, is the same as the
+    // one reply.
+    let all = client.files().await.unwrap();
+    assert_eq!(all.files.len(), many + 2);
+    assert_eq!(all.next, None);
+}
+
+#[tokio::test]
+async fn a_query_keeps_the_files_whose_path_holds_it_whatever_its_case() {
+    let (_root, home, folder) = dirs();
+    for name in ["Notes.txt", "old notes.md", "photo.jpg"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    let found = client.search(Some("NOTES")).await.unwrap();
+    assert_eq!(
+        paths(&found),
+        vec![folder.join("Notes.txt"), folder.join("old notes.md")]
+    );
+    // Paged, a query and a cursor go together.
+    let first = (client.files_page(ListFiles {
+        limit: Some(1),
+        query: Some("notes".into()),
+        ..ListFiles::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(paths(&first), vec![folder.join("Notes.txt")]);
+    let second = (client.files_page(ListFiles {
+        after: first.next,
+        limit: Some(1),
+        query: Some("notes".into()),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(paths(&second), vec![folder.join("old notes.md")]);
+    assert_eq!(second.next, None);
+    assert!(
+        client
+            .search(Some("nothing"))
+            .await
+            .unwrap()
+            .files
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_bad_cursor_or_an_empty_page_is_refused_with_its_reason() {
+    let (_root, home, folder) = dirs();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    let refused = |result: Result<FileList, ClientError>| match result {
+        Err(ClientError::Rpc(e)) => e.reason(),
+        other => panic!("{other:?}"),
+    };
+    let bad = ListFiles {
+        after: Some("not hex".into()),
+        ..ListFiles::default()
+    };
+    assert_eq!(refused(client.files_page(bad).await), Reason::BadCursor);
+    let empty = ListFiles {
+        limit: Some(0),
+        ..ListFiles::default()
+    };
+    assert_eq!(refused(client.files_page(empty).await), Reason::BadParams);
+}
+
+#[tokio::test]
+async fn a_long_list_asked_whole_is_refused_and_read_by_pages_instead() {
+    let (_root, home, folder) = dirs();
+    // Long paths, so a few hundred Files pass what one line holds.
+    let mut deep = folder.clone();
+    for i in 0..14 {
+        deep = deep.join(format!("{i:02}{}", "d".repeat(240)));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let many = 300;
+    for i in 0..many {
+        std::fs::write(deep.join(format!("{i:03}{}", "f".repeat(200))), "x").unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    match client.files_page(ListFiles::default()).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::NeedsPaging),
+        other => panic!("{other:?}"),
+    }
+    // Pages end before they grow past what a line holds, whatever the limit.
+    let first = (client.files_page(ListFiles {
+        limit: Some(1000),
+        ..ListFiles::default()
+    }))
+    .await
+    .unwrap();
+    assert!(first.files.len() < many && first.next.is_some());
+    assert_eq!(client.files().await.unwrap().files.len(), many);
+}
+
+#[tokio::test]
+async fn a_history_is_read_a_page_at_a_time() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("notes.txt");
+    std::fs::write(&file, "0").unwrap();
+    let agent = watching(&home, &folder).await;
+    for i in 1..5 {
+        std::fs::write(&file, "edit ".repeat(i)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while agent
+            .client()
+            .await
+            .versions(&file)
+            .await
+            .unwrap()
+            .versions
+            .len()
+            != i + 1
+        {
+            assert!(Instant::now() < deadline, "edit {i} never recorded");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let mut client = agent.client().await;
+    let whole = client.versions(&file).await.unwrap();
+    assert_eq!(whole.versions.len(), 5);
+
+    let mut asked = VersionsOf {
+        file: file.clone(),
+        limit: Some(2),
+        ..VersionsOf::default()
+    };
+    let mut sizes = Vec::new();
+    loop {
+        let page = client.versions_page(asked.clone()).await.unwrap();
+        assert!(page.versions.len() <= 2);
+        assert_eq!(page.path, file);
+        sizes.extend(page.versions.iter().map(|v| v.size));
+        match page.next {
+            Some(next) => asked.after = Some(next),
+            None => break,
+        }
+    }
+    let all: Vec<u64> = whole.versions.iter().map(|v| v.size).collect();
+    assert_eq!(sizes, all);
+
+    asked.after = Some("no such version".into());
+    match client.versions_page(asked).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::BadCursor),
+        other => panic!("{other:?}"),
+    }
+}

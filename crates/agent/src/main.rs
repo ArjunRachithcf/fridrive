@@ -12,12 +12,12 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
     Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions,
     GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join, JoinAsking,
-    JoinCode, Line, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem, ProblemKind,
+    JoinCode, Line, ListFiles, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem, ProblemKind,
     ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore,
-    RenameDevice, Response, Restore, Review, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
-    SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved, StoreStatus,
-    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
-    home, method, read_line, socket_path,
+    RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED,
+    SamePath, SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved,
+    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
+    Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,6 +40,7 @@ mod link;
 mod mailbox;
 mod mover;
 mod operations;
+mod pages;
 mod reached;
 mod recover;
 mod retire;
@@ -139,14 +140,14 @@ impl Agent {
             method::JOIN_FINISH => self.join_finish(op).await,
             method::APPROVE => self.approve(params).await,
             method::REFUSE => self.refuse(params).await,
-            method::FILES => self.files().await,
+            method::FILES => self.files(params).await,
             method::GET => self.get(params, op).await,
             method::RECOVER => self.recover(params, op).await,
             method::DEVICES => self.devices().await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
             method::RENAME_DEVICE => self.rename_device(params).await,
             method::REMOVE_STORE => self.remove_store(params).await,
-            method::REVIEW => self.review().await,
+            method::REVIEW => self.review(params).await,
             method::ANSWER => self.answer(params).await,
             method::PROTON_SIGN_IN => self.proton_sign_in(op).await,
             // `serve` answers these itself.
@@ -455,7 +456,13 @@ impl Agent {
     }
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
-        let VersionsOf { file: path, id } = parse(params)?;
+        let VersionsOf {
+            file: path,
+            id,
+            after,
+            limit,
+        } = parse(params)?;
+        let take = pages::Take::asked(after.is_some(), limit)?;
         let by_path = match (&id, path.as_os_str().is_empty()) {
             (None, false) => Some(resolved(&path)?),
             (Some(_), true) => None,
@@ -499,19 +506,31 @@ impl Agent {
         let path = (record.path.or(by_path))
             .or_else(|| versions.last().map(|v| v.path.clone()))
             .unwrap_or_default();
+        // A Version is never taken out of history, and a new one goes at
+        // its end, so the last Version given marks where a page ends.
+        let from = match &after {
+            None => 0,
+            Some(after) => {
+                1 + (versions.iter())
+                    .position(|v| v.version.to_string() == *after)
+                    .ok_or_else(pages::bad_cursor)?
+            }
+        };
+        let entries = versions.into_iter().skip(from).map(|v| {
+            Ok::<_, RpcError>(VersionEntry {
+                id: v.version.to_string(),
+                recorded_ms: v.recorded_ms,
+                size: v.size,
+                path: v.path,
+            })
+        });
+        let page = pages::take(take, entries, |v| v.id.clone())?;
         Ok(to_value(FileVersions {
             id: catalog.read(Joined(file)).map_err(internal)?.to_string(),
             path,
             trashed_ms: record.trashed_ms,
-            versions: versions
-                .into_iter()
-                .map(|v| VersionEntry {
-                    id: v.version.to_string(),
-                    recorded_ms: v.recorded_ms,
-                    size: v.size,
-                    path: v.path,
-                })
-                .collect(),
+            versions: page.items,
+            next: page.next,
         }))
     }
 
@@ -1403,10 +1422,23 @@ impl Agent {
         }
     }
 
-    async fn files(&self) -> Result<Value, RpcError> {
+    async fn files(&self, params: Value) -> Result<Value, RpcError> {
+        let ListFiles {
+            after,
+            limit,
+            query,
+        } = parse_or_default(params)?;
+        let take = pages::Take::asked(after.is_some() || query.is_some(), limit)?;
+        // Paged by path: the last path given marks where a page ends.
+        let after = after.as_deref().map(pages::bytes_of).transpose()?;
         let here = self.here().await?;
+        let files = get::files(&here, after, query.as_deref()).map_err(internal)?;
+        let page = pages::take(take, files.map(|f| f.map_err(internal)), |f| {
+            pages::bytes_cursor(std::os::unix::ffi::OsStrExt::as_bytes(f.path.as_os_str()))
+        })?;
         Ok(to_value(FileList {
-            files: get::files(&here).map_err(internal)?,
+            files: page.items,
+            next: page.next,
         }))
     }
 
@@ -1708,7 +1740,20 @@ impl Agent {
         }))
     }
 
-    async fn review(&self) -> Result<Value, RpcError> {
+    async fn review(&self, params: Value) -> Result<Value, RpcError> {
+        let ReviewPage { after, limit } = parse_or_default(params)?;
+        let take = pages::Take::asked(after.is_some(), limit)?;
+        // Paged by when each was found, then by id: an answered question
+        // leaves the queue, so only where it stood in that order, not the
+        // question itself, can mark where a page ends.
+        let after = match &after {
+            None => None,
+            Some(after) => {
+                let (ms, id) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
+                let ms = ms.parse::<u64>().map_err(|_| pages::bad_cursor())?;
+                Some((ms, id.to_owned()))
+            }
+        };
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let newest = |file| -> Result<Newest, RpcError> {
@@ -1724,19 +1769,31 @@ impl Agent {
                 },
             ))
         };
-        let mut questions = Vec::new();
-        for q in catalog.read(ReviewQueue).map_err(internal)? {
-            questions.push(SamePath {
-                id: q.file.to_string(),
+        let mut queue: Vec<_> = (catalog.read(ReviewQueue).map_err(internal)?.into_iter())
+            .map(|q| (q.asked_ms, q.file.to_string(), q))
+            .filter(|(ms, id, _)| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| (*ms, id) > (after.0, &after.1))
+            })
+            .collect();
+        queue.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let questions = queue.into_iter().map(|(_, id, q)| {
+            Ok::<_, RpcError>(SamePath {
+                id,
                 path: q.path,
                 device: q.device.to_string(),
                 asked_ms: q.asked_ms,
                 found: newest(q.file)?,
                 there_first: newest(q.beside)?,
                 there_first_file: q.beside.to_string(),
-            });
-        }
-        Ok(to_value(Review { questions }))
+            })
+        });
+        let page = pages::take(take, questions, |q| format!("{}.{}", q.asked_ms, q.id))?;
+        Ok(to_value(Review {
+            questions: page.items,
+            next: page.next,
+        }))
     }
 
     /// Answers the question whose id starts with the digits given.
@@ -2508,6 +2565,17 @@ fn hello(params: Value) -> Result<Value, RpcError> {
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| invalid(Reason::BadParams, e.to_string()))
+}
+
+/// `parse`, reading params left out as every field left out, as a client
+/// that gave none before a call took any sent none.
+fn parse_or_default<T: serde::de::DeserializeOwned + Default>(
+    params: Value,
+) -> Result<T, RpcError> {
+    match params {
+        Value::Null => Ok(T::default()),
+        params => parse(params),
+    }
 }
 
 /// A path a client gave, resolved the way watched folders are, so a path

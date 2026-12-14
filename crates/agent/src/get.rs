@@ -101,8 +101,15 @@ impl GetError {
     }
 }
 
-/// Every File at a path and out of the Trash, by path.
-pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
+/// Every File at a path and out of the Trash, by path as bytes, from just
+/// past the path `after`, keeping only those whose path holds `query`
+/// whatever its case. Each is worked out only as it is taken, so a page
+/// costs its own Files' reads, not the whole Library's.
+pub fn files<'a>(
+    here: &'a Here,
+    after: Option<Vec<u8>>,
+    query: Option<&str>,
+) -> fridrive_catalog::Result<impl Iterator<Item = fridrive_catalog::Result<FileEntry>> + 'a> {
     // Placements come in the order Versions were recorded, so the last one
     // seen for a File is its newest Version's.
     let newest: HashMap<FileId, Placement> = here
@@ -111,23 +118,31 @@ pub fn files(here: &Here) -> fridrive_catalog::Result<Vec<FileEntry>> {
         .into_iter()
         .map(|p| (p.file, p))
         .collect();
-    let mut entries = Vec::new();
-    for listed in here.catalog.read(Files)? {
+    let query = query.filter(|q| !q.is_empty()).map(str::to_lowercase);
+    // The Catalog lists them in the order of their bytes, as compared here.
+    let listed = here.catalog.read(Files)?.into_iter().filter(move |listed| {
+        after
+            .as_deref()
+            .is_none_or(|after| listed.path.as_os_str().as_bytes() > after)
+            && query
+                .as_deref()
+                .is_none_or(|query| (listed.path.to_string_lossy().to_lowercase()).contains(query))
+    });
+    Ok(listed.map(move |listed| {
         let size = here
             .catalog
             .read(Versions(listed.file))?
             .last()
             .map_or(0, |v| v.size);
-        entries.push(FileEntry {
+        Ok(FileEntry {
             id: listed.file.to_string(),
             path: listed.path,
             size,
             placeholder: newest
                 .get(&listed.file)
                 .is_some_and(|p| !p.stores.contains(&here.vault_store)),
-        });
-    }
-    Ok(entries)
+        })
+    }))
 }
 
 /// Which File `get` writes out.

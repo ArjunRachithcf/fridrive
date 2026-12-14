@@ -7,8 +7,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, Next, Reason, Restored, RpcError, Rule, SamePathAnswer, Status,
-    socket_path,
+    Client, ClientError, FileEntry, Next, Reason, Restored, ReviewPage, RpcError, Rule,
+    SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -439,4 +439,52 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     let data = e.data.as_deref().unwrap();
     assert_eq!(data.version.as_deref(), Some(a_s.id.as_str()));
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B, later");
+}
+
+#[tokio::test]
+async fn the_review_queue_is_read_a_page_at_a_time() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let names = ["a.txt", "b.txt", "c.txt", "notes.txt"];
+    for name in &names[..3] {
+        std::fs::write(dirs.watched.join(name), b"A's").unwrap();
+    }
+    let b = agents.pop().unwrap();
+    wait_until("B holds A's Files", async || b.files().await.len() == 4).await;
+    drop(agents);
+    for name in names {
+        std::fs::write(dirs.watched.join(name), b"B's own, longer").unwrap();
+    }
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let whole = b.client().await.review().await.unwrap();
+    assert_eq!(whole.questions.len(), 4, "{whole:?}");
+    assert_eq!(whole.next, None);
+
+    let mut client = b.client().await;
+    let mut asked = ReviewPage {
+        after: None,
+        limit: Some(3),
+    };
+    let first = client.review_page(asked.clone()).await.unwrap();
+    assert_eq!(first.questions.len(), 3);
+    // Answered meanwhile, the last question given still marks the place.
+    let last = first.questions[2].id.clone();
+    client
+        .answer(&last, SamePathAnswer::DifferentFiles)
+        .await
+        .unwrap();
+    asked.after = first.next.clone();
+    let second = client.review_page(asked.clone()).await.unwrap();
+    assert_eq!(second.next, None);
+    let paged: Vec<_> = (first.questions.iter().chain(&second.questions))
+        .map(|q| q.id.clone())
+        .collect();
+    let all: Vec<_> = whole.questions.iter().map(|q| q.id.clone()).collect();
+    assert_eq!(paged, all, "each question once, in the queue's order");
+
+    asked.after = Some("not a cursor".into());
+    match client.review_page(asked).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::BadCursor),
+        other => panic!("{other:?}"),
+    }
 }

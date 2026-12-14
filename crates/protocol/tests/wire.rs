@@ -145,7 +145,7 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
     );
     let by_path = VersionsOf {
         file: "/a".into(),
-        id: None,
+        ..VersionsOf::default()
     };
     assert_eq!(
         serde_json::to_value(by_path).unwrap(),
