@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -516,15 +517,19 @@ impl Agent {
                     .ok_or_else(pages::bad_cursor)?
             }
         };
-        let entries = versions.into_iter().skip(from).map(|v| {
-            Ok::<_, RpcError>(VersionEntry {
-                id: v.version.to_string(),
-                recorded_ms: v.recorded_ms,
-                size: v.size,
-                path: v.path,
-            })
-        });
-        let page = pages::take(take, entries, |v| v.id.clone())?;
+        let page = pages::take(
+            take,
+            versions.into_iter().skip(from),
+            |v| {
+                Ok::<_, RpcError>(VersionEntry {
+                    id: v.version.to_string(),
+                    recorded_ms: v.recorded_ms,
+                    size: v.size,
+                    path: v.path,
+                })
+            },
+            |v| v.id.clone(),
+        )?;
         Ok(to_value(FileVersions {
             id: catalog.read(Joined(file)).map_err(internal)?.to_string(),
             path,
@@ -1429,13 +1434,35 @@ impl Agent {
             query,
         } = parse_or_default(params)?;
         let take = pages::Take::asked(after.is_some() || query.is_some(), limit)?;
-        // Paged by path: the last path given marks where a page ends.
-        let after = after.as_deref().map(pages::bytes_of).transpose()?;
+        // Paged by path as bytes, then id, as two Files share a path while
+        // the Review queue asks about them: the last File given, by both,
+        // marks where a page ends.
+        let after = match after.as_deref() {
+            None => None,
+            Some(after) => {
+                let (path, id) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
+                let path = PathBuf::from(std::ffi::OsString::from_vec(pages::bytes_of(path)?));
+                let id = id.parse::<FileId>().map_err(|_| pages::bad_cursor())?;
+                Some((path, id))
+            }
+        };
         let here = self.here().await?;
-        let files = get::files(&here, after, query.as_deref()).map_err(internal)?;
-        let page = pages::take(take, files.map(|f| f.map_err(internal)), |f| {
-            pages::bytes_cursor(std::os::unix::ffi::OsStrExt::as_bytes(f.path.as_os_str()))
-        })?;
+        let listed = (here.catalog)
+            .read(fridrive_catalog::FilesFrom {
+                after,
+                query,
+                most: take.reading(),
+            })
+            .map_err(internal)?;
+        let page = pages::take(
+            take,
+            listed,
+            |listed| get::entry(&here, listed).map_err(internal),
+            |f| {
+                let path = f.path.as_os_str().as_bytes();
+                format!("{}.{}", pages::bytes_cursor(path), f.id)
+            },
+        )?;
         Ok(to_value(FileList {
             files: page.items,
             next: page.next,
@@ -1777,19 +1804,25 @@ impl Agent {
                     .is_none_or(|after| (*ms, id) > (after.0, &after.1))
             })
             .collect();
+        // The whole queue is read and sorted for every page, as it is small;
+        // paging bounds the reply, and the Versions read for the page alone.
         queue.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let questions = queue.into_iter().map(|(_, id, q)| {
-            Ok::<_, RpcError>(SamePath {
-                id,
-                path: q.path,
-                device: q.device.to_string(),
-                asked_ms: q.asked_ms,
-                found: newest(q.file)?,
-                there_first: newest(q.beside)?,
-                there_first_file: q.beside.to_string(),
-            })
-        });
-        let page = pages::take(take, questions, |q| format!("{}.{}", q.asked_ms, q.id))?;
+        let page = pages::take(
+            take,
+            queue,
+            |(_, id, q)| {
+                Ok::<_, RpcError>(SamePath {
+                    id,
+                    path: q.path,
+                    device: q.device.to_string(),
+                    asked_ms: q.asked_ms,
+                    found: newest(q.file)?,
+                    there_first: newest(q.beside)?,
+                    there_first_file: q.beside.to_string(),
+                })
+            },
+            |q| format!("{}.{}", q.asked_ms, q.id),
+        )?;
         Ok(to_value(Review {
             questions: page.items,
             next: page.next,

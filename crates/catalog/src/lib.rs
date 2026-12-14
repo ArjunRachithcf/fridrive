@@ -946,7 +946,7 @@ impl sealed::Run for Files {
             "SELECT files.id, files.path FROM files
              WHERE files.path IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
-             ORDER BY files.path",
+             ORDER BY files.path, files.id",
         )?;
         Ok(stmt
             .query_map([], |r| {
@@ -956,6 +956,66 @@ impl sealed::Run for Files {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Part of `Files`, in the same order, by path as bytes then id (two
+/// Files share a path while the Review queue asks about them): those
+/// just past `after`, a path as `Listed` gives it and its File, keeping
+/// only those whose path holds `query` whatever its case, at most `most`.
+/// It reads no further than it keeps, so a part costs what it holds and
+/// the rows it skips for `query`, not the whole Library.
+pub struct FilesFrom {
+    pub after: Option<(PathBuf, FileId)>,
+    pub query: Option<String>,
+    pub most: usize,
+}
+
+impl Query for FilesFrom {}
+
+impl sealed::Run for FilesFrom {
+    type Output = Vec<Listed>;
+    fn run(&self, db: &Connection) -> Result<Vec<Listed>> {
+        // Two statements, so each walks `files_by_path_and_id` in order.
+        let mut stmt = db.prepare_cached(match self.after {
+            None => {
+                "SELECT files.id, files.path FROM files
+                 WHERE files.path IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+                 ORDER BY files.path, files.id"
+            }
+            Some(_) => {
+                "SELECT files.id, files.path FROM files
+                 WHERE files.path >= ?1 AND (files.path > ?1 OR files.id > ?2)
+                   AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+                 ORDER BY files.path, files.id"
+            }
+        })?;
+        // Lower case beyond ASCII, which SQLite's `lower` is not.
+        let query = (self.query.as_deref())
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let mut rows = match &self.after {
+            None => stmt.query([])?,
+            Some((path, file)) => {
+                stmt.query(params![path.as_os_str().as_bytes(), file.0.as_slice()])?
+            }
+        };
+        let mut kept = Vec::new();
+        while kept.len() < self.most {
+            let Some(row) = rows.next()? else { break };
+            let path = PathBuf::from(OsString::from_vec(row.get(1)?));
+            if query
+                .as_deref()
+                .is_none_or(|q| path.to_string_lossy().to_lowercase().contains(q))
+            {
+                kept.push(Listed {
+                    file: FileId(row.get(0)?),
+                    path,
+                });
+            }
+        }
+        Ok(kept)
     }
 }
 
@@ -1880,6 +1940,11 @@ impl Catalog {
         // For `Versions`, which `fri files` reads once per File.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS versions_by_file ON versions (file, seq)",
+            [],
+        )?;
+        // For `FilesFrom`, which reads Files from a place in their order.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS files_by_path_and_id ON files (path, id)",
             [],
         )?;
         // A Catalog made before the change log: log what it holds.

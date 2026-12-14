@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, Next, Reason, Restored, ReviewPage, RpcError, Rule,
+    Client, ClientError, FileEntry, ListFiles, Next, Reason, Restored, ReviewPage, RpcError, Rule,
     SamePathAnswer, Status, socket_path,
 };
 
@@ -439,6 +439,35 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     let data = e.data.as_deref().unwrap();
     assert_eq!(data.version.as_deref(), Some(a_s.id.as_str()));
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B, later");
+}
+
+#[tokio::test]
+async fn two_files_at_one_path_are_each_listed_when_a_page_ends_between_them() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes, longer").unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let mut client = b.client().await;
+    let whole = client.files_page(ListFiles::default()).await.unwrap();
+    assert_eq!(whole.files.len(), 2);
+
+    let mut asked = ListFiles {
+        limit: Some(1),
+        ..ListFiles::default()
+    };
+    let mut paged = Vec::new();
+    loop {
+        let page = client.files_page(asked.clone()).await.unwrap();
+        paged.extend(page.files.into_iter().map(|f| f.id));
+        match page.next {
+            Some(next) => asked.after = Some(next),
+            None => break,
+        }
+    }
+    let all: Vec<String> = whole.files.into_iter().map(|f| f.id).collect();
+    assert_eq!(paged, all, "both Files at the path, each once");
 }
 
 #[tokio::test]

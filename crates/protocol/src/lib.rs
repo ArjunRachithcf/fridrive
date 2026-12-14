@@ -604,8 +604,10 @@ pub struct ReviewPage {
 }
 
 /// Result of the `review` call: the Review queue, the questions FriDrive
-/// could not settle on its own, oldest first by when they were found
-/// (`SamePath::asked_ms`), then by id. Nothing waits on them.
+/// could not settle on its own, by when they were found
+/// (`SamePath::asked_ms`, by the clock of the Device that found each, so
+/// oldest first only as far as those clocks agree), then by id. Nothing
+/// waits on them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     pub questions: Vec<SamePath>,
@@ -711,7 +713,7 @@ pub struct ListFiles {
 }
 
 /// Result of the `files` call: every File at a path and not in the Trash,
-/// by path (as bytes), whichever Device saved it; or one page of them.
+/// by path (as bytes) then id, whichever Device saved it; or one page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileList {
     pub files: Vec<FileEntry>,
@@ -2780,6 +2782,7 @@ impl Client {
         of.limit = Some(PAGE_MOST);
         let mut all = self.versions_page(of.clone()).await?;
         while let Some(after) = all.next.take() {
+            same_page(&of.after, &after)?;
             of.after = Some(after);
             let mut page = self.versions_page(of.clone()).await?;
             all.versions.append(&mut page.versions);
@@ -2994,6 +2997,7 @@ impl Client {
         };
         let mut all = self.review_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {
+            same_page(&asked.after, &after)?;
             asked.after = Some(after);
             let mut page = self.review_page(asked.clone()).await?;
             all.questions.append(&mut page.questions);
@@ -3043,6 +3047,7 @@ impl Client {
         };
         let mut all = self.files_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {
+            same_page(&asked.after, &after)?;
             asked.after = Some(after);
             let mut page = self.files_page(asked.clone()).await?;
             all.files.append(&mut page.files);
@@ -3132,6 +3137,17 @@ impl Client {
         self.call::<Value>(method::CONFIRM_PHRASE, value)
             .await
             .map(drop)
+    }
+}
+
+/// Refuses a `next` that is the cursor the page was asked with, which would
+/// read the same page for ever.
+fn same_page(asked: &Option<String>, next: &str) -> Result<(), ClientError> {
+    match asked.as_deref() == Some(next) {
+        true => Err(ClientError::BadReply(
+            "the Agent gave the same page again".into(),
+        )),
+        false => Ok(()),
     }
 }
 

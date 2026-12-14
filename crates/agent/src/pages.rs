@@ -37,14 +37,27 @@ pub struct Page<T> {
     pub next: Option<String>,
 }
 
+impl Take {
+    /// How many entries to read for this take: one past a page, to tell
+    /// whether more follow.
+    pub fn reading(self) -> usize {
+        match self {
+            Take::Whole => usize::MAX,
+            Take::Page(most) => most + 1,
+        }
+    }
+}
+
 /// Takes from `items`, those up to the cursor already passed over, what
-/// `take` asks: a page ends at its limit, or before the entry that would
-/// take its entries past `PAGE_BYTES`; `cursor` names an entry's place in
-/// the list's order. The whole list is refused when it would not fit in
-/// one reply, as the client asking could not read it.
-pub fn take<T: Serialize, E>(
+/// `take` asks, making each entry with `make` only once it is taken (or
+/// weighed): a page ends at its limit, or before the entry that would take
+/// its entries past `PAGE_BYTES`; `cursor` names an entry's place in the
+/// list's order. The whole list is refused when it would not fit in one
+/// reply, as the client asking could not read it.
+pub fn take<L, T: Serialize, E>(
     take: Take,
-    items: impl IntoIterator<Item = Result<T, E>>,
+    items: impl IntoIterator<Item = L>,
+    mut make: impl FnMut(L) -> Result<T, E>,
     cursor: impl Fn(&T) -> String,
 ) -> Result<Page<T>, E>
 where
@@ -57,9 +70,13 @@ where
     let mut page = Vec::new();
     let mut used = 0;
     for item in items {
-        let item = item?;
+        if page.len() == most {
+            let next = page.last().map(&cursor);
+            return Ok(Page { items: page, next });
+        }
+        let item = make(item)?;
         let size = serde_json::to_vec(&item).map_or(0, |json| json.len() + 1);
-        if page.len() == most || (!page.is_empty() && used + size > bytes) {
+        if !page.is_empty() && used + size > bytes {
             if take == Take::Whole {
                 return Err(RpcError::new(
                     RpcError::INVALID_PARAMS,
