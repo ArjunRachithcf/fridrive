@@ -1778,6 +1778,7 @@ impl Agent {
             Some(after) => {
                 let (ms, id) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
                 let ms = ms.parse::<u64>().map_err(|_| pages::bad_cursor())?;
+                id.parse::<FileId>().map_err(|_| pages::bad_cursor())?;
                 Some((ms, id.to_owned()))
             }
         };

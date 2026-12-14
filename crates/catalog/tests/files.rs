@@ -676,3 +676,55 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
     assert_eq!(from(None, Some(".TXT"), 9), vec![a, c]);
     assert_eq!(from(None, Some(""), 9), vec![a, b, c]);
 }
+
+#[tokio::test]
+async fn files_at_one_path_are_each_read_once_wherever_a_part_ends() {
+    let (catalog, _) = catalog();
+    let (first, before, after) = (FileId::new(), FileId::new(), FileId::new());
+    let (second, third) = (FileId::new(), FileId::new());
+    let beside = |file| Fact::FileAddedBeside {
+        file,
+        path: "/d/m".into(),
+        beside: first,
+    };
+    catalog
+        .record(
+            Origin::User,
+            vec![
+                added(after, "/d/z"),
+                added(first, "/d/m"),
+                added(before, "/d/a"),
+                beside(second),
+                beside(third),
+            ],
+        )
+        .await
+        .unwrap();
+    let all = catalog.read(Files).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(
+        all.iter()
+            .filter(|l| l.path.as_path() == std::path::Path::new("/d/m"))
+            .count(),
+        3
+    );
+    for most in [1, 2] {
+        let mut read: Vec<Listed> = Vec::new();
+        loop {
+            let after = read.last().map(|l| (l.path.clone(), l.file));
+            let part = catalog
+                .read(FilesFrom {
+                    after,
+                    query: None,
+                    most,
+                })
+                .unwrap();
+            if part.is_empty() {
+                break;
+            }
+            assert!(part.len() <= most);
+            read.extend(part);
+        }
+        assert_eq!(read, all, "parts of {most}");
+    }
+}

@@ -1809,9 +1809,12 @@ impl Catalog {
                 return Err(e.into());
             }
         }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS files_by_path ON files (path)",
-            [],
+        // By path, and in order of path and id for `FilesFrom`; it takes
+        // the place of an index on path alone, which an older build made
+        // (and makes again, harmlessly, if it opens this Catalog).
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS files_by_path_and_id ON files (path, id);
+             DROP INDEX IF EXISTS files_by_path;",
         )?;
         conn.execute_batch(log::SCHEMA)?;
         conn.execute_batch(standing::SCHEMA)?;
@@ -1940,11 +1943,6 @@ impl Catalog {
         // For `Versions`, which `fri files` reads once per File.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS versions_by_file ON versions (file, seq)",
-            [],
-        )?;
-        // For `FilesFrom`, which reads Files from a place in their order.
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS files_by_path_and_id ON files (path, id)",
             [],
         )?;
         // A Catalog made before the change log: log what it holds.

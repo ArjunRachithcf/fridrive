@@ -196,15 +196,18 @@ async fn a_bad_cursor_or_an_empty_page_is_refused_with_its_reason() {
 #[tokio::test]
 async fn a_long_list_asked_whole_is_refused_and_read_by_pages_instead() {
     let (_root, home, folder) = dirs();
-    // Long paths, so a few hundred Files pass what one line holds.
+    // Long paths, so some thousand Files pass what one line holds, each
+    // path still within what macOS takes (1024 bytes, `PATH_MAX`).
     let mut deep = folder.clone();
-    for i in 0..14 {
-        deep = deep.join(format!("{i:02}{}", "d".repeat(240)));
+    for i in 0..3 {
+        deep = deep.join(format!("{i:02}{}", "d".repeat(238)));
     }
     std::fs::create_dir_all(&deep).unwrap();
-    let many = 300;
+    let many = 1200;
     for i in 0..many {
-        std::fs::write(deep.join(format!("{i:03}{}", "f".repeat(200))), "x").unwrap();
+        let file = deep.join(format!("{i:04}{}", "f".repeat(96)));
+        assert!(file.as_os_str().len() < 1000, "{}", file.display());
+        std::fs::write(file, "x").unwrap();
     }
     let agent = watching(&home, &folder).await;
     let mut client = agent.client().await;

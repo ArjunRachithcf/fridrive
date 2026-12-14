@@ -452,6 +452,10 @@ async fn two_files_at_one_path_are_each_listed_when_a_page_ends_between_them() {
     let mut client = b.client().await;
     let whole = client.files_page(ListFiles::default()).await.unwrap();
     assert_eq!(whole.files.len(), 2);
+    assert_eq!(
+        whole.files[0].path, whole.files[1].path,
+        "two Files at one path"
+    );
 
     let mut asked = ListFiles {
         limit: Some(1),
