@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, watch};
 use crate::library::Library;
 use crate::{
     Agent, current_stores, device_entries, disk, joins_asked, now_ms, own_disk, rule_catching_up,
-    syncs, unmeetable,
+    rule_of, syncs, unmeetable,
 };
 
 /// How many events wait for the slowest client; one further behind is
@@ -218,11 +218,7 @@ fn look(
     let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
     let alerts = agent.alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)?;
     let rule = RuleNow {
-        rule: rule.map(|r| Rule {
-            min_copies: r.min_copies,
-            media: r.media,
-            offsite: r.offsite,
-        }),
+        rule: rule.map(rule_of),
         unmeetable,
         rule_catching_up: rule_catching_up(library),
     };

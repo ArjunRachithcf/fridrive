@@ -267,11 +267,7 @@ impl Agent {
                     own_disk(library, s, vault_disk.as_deref())
                 })
                 .map_err(internal)?,
-            rule: rule.map(|r| Rule {
-                min_copies: r.min_copies,
-                media: r.media,
-                offsite: r.offsite,
-            }),
+            rule: rule.map(rule_of),
             unmeetable,
             rule_catching_up,
             files_short,
@@ -331,11 +327,7 @@ impl Agent {
                 why: unmet_parts(rule, have),
                 store: None,
                 data: AlertData {
-                    rule: Some(Rule {
-                        min_copies: rule.min_copies,
-                        media: rule.media,
-                        offsite: rule.offsite,
-                    }),
+                    rule: Some(rule_of(rule)),
                     unmeetable: Some(have.clone()),
                     ..AlertData::default()
                 },
@@ -715,11 +707,7 @@ impl Agent {
             .ok_or_else(|| internal("the Store added is not recorded"))?;
         Ok(to_value(StoreAdded {
             store,
-            rule: rule.map(|r| Rule {
-                min_copies: r.min_copies,
-                media: r.media,
-                offsite: r.offsite,
-            }),
+            rule: rule.map(rule_of),
             unmeetable,
             already_there,
         }))
@@ -2302,6 +2290,16 @@ pub(crate) fn device_entries(
             }
         })
         .collect())
+}
+
+/// The Catalog's Rule as the protocol says it, in `status`, the events,
+/// Alerts and what `add_store` returns.
+fn rule_of(rule: fridrive_catalog::Rule) -> Rule {
+    Rule {
+        min_copies: rule.min_copies,
+        media: rule.media,
+        offsite: rule.offsite,
+    }
 }
 
 /// Whether this Device still catches up with the Device it joined

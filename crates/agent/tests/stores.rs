@@ -612,3 +612,65 @@ fn library_id(home: &Path) -> LibraryId {
     let derived = blake3::derive_key("fridrive 2026 library id", &key);
     LibraryId(derived[..16].try_into().unwrap())
 }
+
+/// A need for kinds of media is met by the steps that add each kind the
+/// Library lacks, counted after an offsite need, which already adds the
+/// cloud (ADR 0026, point 14).
+#[tokio::test]
+async fn a_media_need_names_the_steps_adding_each_kind_still_lacking() {
+    let (_root, home, _, _) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let unmeetable = async |client: &mut Client, rule: Rule| {
+        client.set_rule(rule).await.unwrap();
+        client.status().await.unwrap().unmeetable.unwrap()
+    };
+
+    // The Vault alone, on a Device disk: an external disk or the cloud
+    // adds the second kind.
+    let two_kinds = Rule {
+        min_copies: 2,
+        media: 2,
+        offsite: 0,
+    };
+    let have = unmeetable(&mut client, two_kinds).await;
+    assert_eq!(
+        have.needs,
+        vec![Need::Media {
+            more: 1,
+            of: vec![Media::ExternalDisk, Media::Cloud]
+        }]
+    );
+    assert_eq!(have.ways, vec![vec![Next::AddStore, Next::AddProtonStore]]);
+
+    // The offsite Store gives the cloud, so the third kind can only be an
+    // external disk.
+    let three_kinds = Rule {
+        min_copies: 3,
+        media: 3,
+        offsite: 1,
+    };
+    let have = unmeetable(&mut client, three_kinds).await;
+    assert_eq!(
+        have.needs,
+        vec![
+            Need::Offsite(1),
+            Need::Media {
+                more: 1,
+                of: vec![Media::ExternalDisk]
+            }
+        ]
+    );
+    assert_eq!(
+        have.ways,
+        vec![vec![Next::AddProtonStore], vec![Next::AddStore]]
+    );
+    assert_eq!(
+        have.meetable,
+        Some(Rule {
+            min_copies: 1,
+            media: 1,
+            offsite: 0
+        })
+    );
+}

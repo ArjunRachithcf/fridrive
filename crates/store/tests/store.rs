@@ -566,8 +566,20 @@ fn a_signed_out_proton_store_says_to_sign_in() {
     assert!(matches!(err, Error::SignedOut), "{err}");
     assert!(err.to_string().contains("proton-drive auth login"), "{err}");
 
+    // Signed in again, it is made, also where a try signed out midway left
+    // the folder made without its marker, so the call can be made again.
+    std::fs::create_dir_all(account.path().join("drive/my-files/FriDrive")).unwrap();
     std::fs::write(account.path().join("signed-in"), b"").unwrap();
     let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    assert_eq!(
+        std::fs::read(
+            account
+                .path()
+                .join("drive/my-files/FriDrive/fridrive-store")
+        )
+        .unwrap(),
+        ID.as_bytes()
+    );
     std::fs::remove_file(account.path().join("signed-in")).unwrap();
     assert!(matches!(store.list(), Err(Error::SignedOut)));
 }

@@ -1224,8 +1224,29 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
     let code = c_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();
     c_client.join_finish().await.unwrap();
+    // Followed throughout, as a client would, so no event waits unread:
+    // the Rule once told caught up, or read again after events were
+    // dropped, as `Event::Missed` asks.
     let mut c_events = c.client().await;
     c_events.subscribe().await.unwrap();
+    let told = tokio::spawn(async move {
+        loop {
+            match c_events.next_event().await.unwrap() {
+                Event::RuleChanged {
+                    rule,
+                    rule_catching_up: false,
+                    ..
+                } => return rule,
+                Event::Missed => {
+                    let status = c_events.status().await.unwrap();
+                    if !status.rule_catching_up {
+                        return status.rule;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
     let mut listed_b = false;
     wait_within(Duration::from_secs(120), "C lists every File", async || {
         let status = c_client.status().await.unwrap();
@@ -1251,19 +1272,9 @@ async fn a_device_catching_up_says_so_while_it_still_lists_a_device_removed_sinc
     // telling it did.
     assert!(!status.rule_catching_up);
     assert_eq!(status.rule, Some(ONE_COPY));
-    let told = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Event::RuleChanged {
-                rule,
-                rule_catching_up: false,
-                ..
-            } = c_events.next_event().await.unwrap()
-            {
-                return rule;
-            }
-        }
-    });
-    assert_eq!(told.await.expect("never told the Rule"), Some(ONE_COPY));
+    let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+    let told = told.expect("never told the Rule caught up").unwrap();
+    assert_eq!(told, Some(ONE_COPY));
 }
 
 /// Small rounds, so a Device joining takes a Catalog of hundreds of Files
