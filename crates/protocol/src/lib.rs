@@ -170,6 +170,13 @@ pub mod method {
     pub const GET: &str = "get";
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
+    /// Every Store and how it is doing, as `status` lists them
+    /// (`StoreList`).
+    pub const STORES: &str = "stores";
+    /// The Alerts, as `status` lists them (`AlertList`).
+    pub const ALERTS: &str = "alerts";
+    /// Every File short of the Rule; paged (`ShortFilesPage`).
+    pub const SHORT_FILES: &str = "short_files";
     pub const REMOVE_DEVICE: &str = "remove_device";
     /// Gives a Device a new name (`RenameDevice`).
     pub const RENAME_DEVICE: &str = "rename_device";
@@ -483,6 +490,71 @@ pub struct DeviceList {
     #[serde(default)]
     pub events_seq: u64,
     /// As `Status::events_run`; empty from an Agent before it.
+    #[serde(default)]
+    pub events_run: String,
+}
+
+/// Result of the `stores` call: every Store, as `Status::stores` lists
+/// them, for a client's Stores screen. Each change to one is pushed as
+/// `Event::StoreChanged`; `events_seq` and `events_run` say which events
+/// it already shows, as `Status`'s do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreList {
+    pub stores: Vec<StoreStatus>,
+    /// As `Status::events_seq`.
+    #[serde(default)]
+    pub events_seq: u64,
+    /// As `Status::events_run`.
+    #[serde(default)]
+    pub events_run: String,
+}
+
+/// Result of the `alerts` call: the Alerts, as `Status::alerts` lists
+/// them, the most pressing first. Each one raised or changed is pushed as
+/// `Event::AlertRaised`, and one over as `Event::AlertCleared`;
+/// `events_seq` and `events_run` say which events it already shows, as
+/// `Status`'s do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertList {
+    pub alerts: Vec<Alert>,
+    /// As `Status::events_seq`.
+    #[serde(default)]
+    pub events_seq: u64,
+    /// As `Status::events_run`.
+    #[serde(default)]
+    pub events_run: String,
+}
+
+/// Parameters of the `short_files` call, always read a page at a time as
+/// `ListFiles` says: with no `after`, or no params, the first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortFilesPage {
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Result of the `short_files` call: a page of the Files short of the
+/// Rule, as `Status::short` lists the first of them and in the same
+/// order, by where each File's first short Version stands in history;
+/// none while the Library has no Rule. How many there are is
+/// `Status::files_short`. No event names a short File: what changes one
+/// comes as `Event::CatalogChanged`, `Event::StoreChanged`,
+/// `Event::SyncChanged` or `Event::RuleChanged`, after which a client
+/// reads again the pages it shows; `events_seq` and `events_run` say
+/// which events this page already shows, as `Status`'s do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortFiles {
+    pub files: Vec<ShortFile>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// As `Status::events_seq`.
+    #[serde(default)]
+    pub events_seq: u64,
+    /// As `Status::events_run`.
     #[serde(default)]
     pub events_run: String,
 }
@@ -1533,7 +1605,7 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub files_short: u64,
     /// The first of those Files, at most `SHORT_LISTED`, in the order their
-    /// Versions were recorded.
+    /// first short Versions were recorded; `short_files` lists them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub short: Vec<ShortFile>,
     /// How many questions wait in the Review queue; `review` lists them.
@@ -1782,7 +1854,8 @@ pub enum JoinState {
     Other,
 }
 
-/// The most Files `status` lists in `Status::short`.
+/// The most Files `status` lists in `Status::short`; `short_files` lists
+/// them all.
 pub const SHORT_LISTED: usize = 5;
 
 /// A File short of the Rule, as `status` lists it. Each count is the
@@ -2944,6 +3017,49 @@ impl Client {
 
     pub async fn devices(&mut self) -> Result<DeviceList, ClientError> {
         self.call(method::DEVICES, Value::Null).await
+    }
+
+    /// Every Store. An Agent from before this call refuses it with
+    /// `METHOD_NOT_FOUND`; `status` lists them there.
+    pub async fn stores(&mut self) -> Result<StoreList, ClientError> {
+        self.call(method::STORES, Value::Null).await
+    }
+
+    /// The Alerts. An Agent from before this call refuses it with
+    /// `METHOD_NOT_FOUND`; `status` lists them there.
+    pub async fn alerts(&mut self) -> Result<AlertList, ClientError> {
+        self.call(method::ALERTS, Value::Null).await
+    }
+
+    /// Every File short of the Rule, read page by page; `events_seq` is
+    /// the first page's. An Agent from before this call refuses it with
+    /// `METHOD_NOT_FOUND`; `status` lists the first `SHORT_LISTED` there.
+    pub async fn short_files(&mut self) -> Result<ShortFiles, ClientError> {
+        let mut asked = ShortFilesPage {
+            after: None,
+            limit: Some(PAGE_MOST),
+        };
+        let mut all = self.short_files_page(asked.clone()).await?;
+        while let Some(after) = all.next.take() {
+            same_page(&asked.after, &after)?;
+            asked.after = Some(after);
+            let mut page = self.short_files_page(asked.clone()).await?;
+            all.files.append(&mut page.files);
+            all.next = page.next;
+        }
+        Ok(all)
+    }
+
+    /// One page of the Files short of the Rule.
+    pub async fn short_files_page(
+        &mut self,
+        page: ShortFilesPage,
+    ) -> Result<ShortFiles, ClientError> {
+        self.call(
+            method::SHORT_FILES,
+            serde_json::to_value(page).expect("serialises"),
+        )
+        .await
     }
 
     pub async fn remove_device(&mut self, device: &str) -> Result<DeviceRemoved, ClientError> {

@@ -1,12 +1,14 @@
 //! Lists read a page at a time (ADR 0026, point 15), through a real Agent
-//! and its socket: `files`, searched or not, and `versions`.
+//! and its socket: `files`, searched or not, `versions` and `short_files`;
+//! and `stores` and `alerts`, read apart from `status`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileList, ListFiles, PAGE_DEFAULT, Reason, VersionsOf, socket_path,
+    AlertKind, Client, ClientError, FileList, ListFiles, PAGE_DEFAULT, Reason, Rule, SHORT_LISTED,
+    ShortFiles, ShortFilesPage, VersionsOf, socket_path,
 };
 
 struct RunningAgent {
@@ -276,5 +278,121 @@ async fn a_history_is_read_a_page_at_a_time() {
     match client.versions_page(asked).await {
         Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::BadCursor),
         other => panic!("{other:?}"),
+    }
+}
+
+/// Waits until `status` counts `n` Files short of the Rule.
+async fn wait_for_short(agent: &RunningAgent, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent.client().await.status().await.unwrap().files_short != n {
+        assert!(Instant::now() < deadline, "never got to {n} Files short");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A Rule of two Copies, which a Library with only its Vault cannot meet.
+fn two_copies() -> Rule {
+    Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    }
+}
+
+/// `short_files` lists every File short of the Rule, page by page, the
+/// first page being the Files `status` lists (ADR 0026, point 16).
+#[tokio::test]
+async fn every_short_file_is_read_page_by_page_each_once() {
+    let (_root, home, folder) = dirs();
+    for i in 0..12 {
+        std::fs::write(folder.join(format!("file {i:02}.txt")), format!("{i}")).unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    wait_for_files(&agent, 12).await;
+    // Only the Vault holds Copies, so every File is short.
+    let mut client = agent.client().await;
+    client.set_rule(two_copies()).await.unwrap();
+    wait_for_short(&agent, 12).await;
+    let status = client.status().await.unwrap();
+    assert_eq!(status.short.len(), SHORT_LISTED);
+
+    let mut asked = ShortFilesPage {
+        after: None,
+        limit: Some(5),
+    };
+    let (mut pages, mut ids) = (Vec::new(), Vec::new());
+    loop {
+        let page = client.short_files_page(asked.clone()).await.unwrap();
+        assert_eq!(page.events_run, status.events_run);
+        assert!(page.events_seq >= status.events_seq);
+        pages.push(page.files.len());
+        ids.extend(page.files.iter().map(|f| f.id.clone()));
+        // A File saved meanwhile goes past the place reached, and is given.
+        if ids.len() == 5 {
+            std::fs::write(folder.join("a new one.txt"), "new").unwrap();
+            wait_for_short(&agent, 13).await;
+        }
+        match page.next {
+            Some(next) => asked.after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, [5, 5, 3]);
+    let listed: Vec<String> = status.short.iter().map(|f| f.id.clone()).collect();
+    assert_eq!(
+        ids[..SHORT_LISTED],
+        listed[..],
+        "status lists the first page"
+    );
+    let mut each_once = ids.clone();
+    each_once.sort();
+    each_once.dedup();
+    assert_eq!(each_once.len(), 13, "{ids:?}");
+
+    // Read whole by the client, page by page.
+    let all = client.short_files().await.unwrap();
+    let all_ids: Vec<String> = all.files.iter().map(|f| f.id.clone()).collect();
+    assert_eq!((all_ids, all.next), (ids, None));
+
+    // A cursor this list did not give, or an empty page, is refused.
+    let refused = |result: Result<ShortFiles, ClientError>| match result {
+        Err(ClientError::Rpc(e)) => e.reason(),
+        other => panic!("{other:?}"),
+    };
+    let bad = ShortFilesPage {
+        after: Some("not a version".into()),
+        limit: None,
+    };
+    let bad = client.short_files_page(bad).await;
+    assert_eq!(refused(bad), Reason::BadCursor);
+    let empty = ShortFilesPage {
+        after: None,
+        limit: Some(0),
+    };
+    let empty = client.short_files_page(empty).await;
+    assert_eq!(refused(empty), Reason::BadParams);
+}
+
+/// `stores` and `alerts` list what `status` does, for a client's screens
+/// of their own, with which events they already show (point 16).
+#[tokio::test]
+async fn stores_and_alerts_are_read_on_their_own_as_status_lists_them() {
+    let (_root, home, folder) = dirs();
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    client.set_rule(two_copies()).await.unwrap();
+    let status = client.status().await.unwrap();
+    let stores = client.stores().await.unwrap();
+    let alerts = client.alerts().await.unwrap();
+    assert_eq!(stores.stores, status.stores);
+    assert_eq!(stores.stores.len(), 1);
+    assert_eq!(alerts.alerts, status.alerts);
+    assert_eq!(alerts.alerts[0].kind, AlertKind::RuleUnmeetable);
+    for (run, seq) in [
+        (&stores.events_run, stores.events_seq),
+        (&alerts.events_run, alerts.events_seq),
+    ] {
+        assert_eq!(run, &status.events_run);
+        assert!(seq >= status.events_seq);
     }
 }
