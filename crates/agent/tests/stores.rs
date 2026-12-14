@@ -9,8 +9,8 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Media, Need, Reason, RpcError, Rule, Status, StoreEntry, Unmeetable,
-    socket_path,
+    Client, ClientError, Media, Need, Next, Reason, RpcError, Rule, SetRule, Status, StoreEntry,
+    Unmeetable, socket_path,
 };
 
 struct RunningAgent {
@@ -129,11 +129,13 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
     let again = client.add_store(&disk, true).await.unwrap().unwrap();
     assert_eq!(again.store.id, added.store.id);
     assert!(again.already_there);
+    // The Agent fills in what a Rule leaves out: 1 kind of media, none
+    // offsite (ADR 0026, point 14).
     client
-        .set_rule(Rule {
+        .set_rule(SetRule {
             min_copies: 2,
-            media: 1,
-            offsite: 0,
+            media: None,
+            offsite: None,
         })
         .await
         .unwrap();
@@ -203,8 +205,11 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
             stores: 2,
             media: vec![Media::DeviceDisk, Media::ExternalDisk],
             offsite: 0,
-            // One offsite Store meets it all.
+            // One offsite Store meets it all, which Proton Drive gives;
+            // until then they meet 2 Copies on 2 kinds.
             needs: vec![Need::Offsite(1)],
+            ways: vec![vec![Next::AddProtonStore]],
+            meetable: Some(rule(0)),
         })
     );
 
@@ -219,9 +224,23 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
         .await
         .unwrap();
     let status = client.status().await.unwrap();
+    let unmeetable = status.unmeetable.unwrap();
+    assert_eq!(unmeetable.needs, vec![Need::Offsite(2), Need::Stores(1)]);
+    // Any kind of Store adds a Store.
     assert_eq!(
-        status.unmeetable.map(|u| u.needs),
-        Some(vec![Need::Offsite(2), Need::Stores(1)])
+        unmeetable.ways,
+        vec![
+            vec![Next::AddProtonStore],
+            vec![Next::AddStore, Next::AddProtonStore, Next::Invite]
+        ]
+    );
+    assert_eq!(
+        unmeetable.meetable,
+        Some(Rule {
+            min_copies: 2,
+            media: 2,
+            offsite: 0
+        })
     );
     client.set_rule(rule(1)).await.unwrap();
 
@@ -592,4 +611,66 @@ fn library_id(home: &Path) -> LibraryId {
     let key = std::fs::read(home.join("keys/library.key")).unwrap();
     let derived = blake3::derive_key("fridrive 2026 library id", &key);
     LibraryId(derived[..16].try_into().unwrap())
+}
+
+/// A need for kinds of media is met by the steps that add each kind the
+/// Library lacks, counted after an offsite need, which already adds the
+/// cloud (ADR 0026, point 14).
+#[tokio::test]
+async fn a_media_need_names_the_steps_adding_each_kind_still_lacking() {
+    let (_root, home, _, _) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let unmeetable = async |client: &mut Client, rule: Rule| {
+        client.set_rule(rule).await.unwrap();
+        client.status().await.unwrap().unmeetable.unwrap()
+    };
+
+    // The Vault alone, on a Device disk: an external disk or the cloud
+    // adds the second kind.
+    let two_kinds = Rule {
+        min_copies: 2,
+        media: 2,
+        offsite: 0,
+    };
+    let have = unmeetable(&mut client, two_kinds).await;
+    assert_eq!(
+        have.needs,
+        vec![Need::Media {
+            more: 1,
+            of: vec![Media::ExternalDisk, Media::Cloud]
+        }]
+    );
+    assert_eq!(have.ways, vec![vec![Next::AddStore, Next::AddProtonStore]]);
+
+    // The offsite Store gives the cloud, so the third kind can only be an
+    // external disk.
+    let three_kinds = Rule {
+        min_copies: 3,
+        media: 3,
+        offsite: 1,
+    };
+    let have = unmeetable(&mut client, three_kinds).await;
+    assert_eq!(
+        have.needs,
+        vec![
+            Need::Offsite(1),
+            Need::Media {
+                more: 1,
+                of: vec![Media::ExternalDisk]
+            }
+        ]
+    );
+    assert_eq!(
+        have.ways,
+        vec![vec![Next::AddProtonStore], vec![Next::AddStore]]
+    );
+    assert_eq!(
+        have.meetable,
+        Some(Rule {
+            min_copies: 1,
+            media: 1,
+            offsite: 0
+        })
+    );
 }

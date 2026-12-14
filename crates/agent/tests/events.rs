@@ -8,7 +8,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    AlertKind, Client, Event, Need, Rule, StoreEntry, StoreStatus, socket_path,
+    AlertKind, Client, Event, Need, Next, Rule, StoreEntry, StoreStatus, socket_path,
 };
 
 struct RunningAgent {
@@ -163,6 +163,63 @@ async fn a_subscriber_hears_the_rules_alert_raised_changed_and_cleared() {
     .await;
     assert_eq!(cleared, raised.id);
     assert!(events.status().await.unwrap().alerts.is_empty());
+}
+
+#[tokio::test]
+async fn a_subscriber_hears_the_rule_and_what_to_add_for_it_whole() {
+    let (_root, home, _, disk) = dirs();
+    let agent = start(&home, &[]).await;
+    let mut calls = agent.client().await;
+    calls.init().await.unwrap();
+    calls.confirm_phrase().await.unwrap();
+    let mut events = agent.subscribed().await;
+    let rule_told = |e: &Event| match e {
+        Event::RuleChanged {
+            rule,
+            unmeetable,
+            rule_catching_up,
+        } => Some((*rule, unmeetable.clone(), *rule_catching_up)),
+        _ => None,
+    };
+
+    // A Rule set is told whole, with what the Stores lack and the steps
+    // that add it, as `status` says them: nothing for a client to work out.
+    let three = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 0,
+    };
+    calls.set_rule(three).await.unwrap();
+    let (rule, unmeetable, catching_up) = heard(&mut events, |e| {
+        rule_told(e).filter(|(rule, _, _)| *rule == Some(three))
+    })
+    .await;
+    let status = calls.status().await.unwrap();
+    assert_eq!((rule, &unmeetable), (status.rule, &status.unmeetable));
+    assert!(!catching_up && !status.rule_catching_up);
+    let unmeetable = unmeetable.unwrap();
+    assert_eq!(unmeetable.needs, vec![Need::Stores(2)]);
+    assert_eq!(
+        unmeetable.ways,
+        vec![vec![Next::AddStore, Next::AddProtonStore, Next::Invite]]
+    );
+    assert_eq!(
+        unmeetable.meetable,
+        Some(Rule {
+            min_copies: 1,
+            media: 1,
+            offsite: 0
+        })
+    );
+
+    // A Store added changes what the Stores lack, the Rule unchanged.
+    calls.add_store(&disk, true).await.unwrap();
+    let (rule, unmeetable, _) = heard(&mut events, |e| {
+        rule_told(e).filter(|(_, u, _)| u.as_ref().is_some_and(|u| u.stores == 2))
+    })
+    .await;
+    assert_eq!(rule, Some(three));
+    assert_eq!(unmeetable.unwrap().needs, vec![Need::Stores(1)]);
 }
 
 #[tokio::test]

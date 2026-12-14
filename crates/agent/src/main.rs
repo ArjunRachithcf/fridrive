@@ -173,6 +173,7 @@ impl Agent {
                 alerts: Vec::new(),
                 rule: None,
                 unmeetable: None,
+                rule_catching_up: false,
                 files_short: 0,
                 short: Vec::new(),
                 questions: 0,
@@ -196,6 +197,7 @@ impl Agent {
         let now_ms = now_ms();
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        let rule_catching_up = rule_catching_up(library);
         let health = &library.health;
         let asleep = |device: DeviceId| {
             let (last_sync_ms, failing) = health.device(device);
@@ -265,12 +267,9 @@ impl Agent {
                     own_disk(library, s, vault_disk.as_deref())
                 })
                 .map_err(internal)?,
-            rule: rule.map(|r| Rule {
-                min_copies: r.min_copies,
-                media: r.media,
-                offsite: r.offsite,
-            }),
+            rule: rule.map(rule_of),
             unmeetable,
+            rule_catching_up,
             files_short,
             short,
             problems: problems.iter().map(|p| p.what.clone()).collect(),
@@ -328,11 +327,7 @@ impl Agent {
                 why: unmet_parts(rule, have),
                 store: None,
                 data: AlertData {
-                    rule: Some(Rule {
-                        min_copies: rule.min_copies,
-                        media: rule.media,
-                        offsite: rule.offsite,
-                    }),
+                    rule: Some(rule_of(rule)),
                     unmeetable: Some(have.clone()),
                     ..AlertData::default()
                 },
@@ -712,11 +707,7 @@ impl Agent {
             .ok_or_else(|| internal("the Store added is not recorded"))?;
         Ok(to_value(StoreAdded {
             store,
-            rule: rule.map(|r| Rule {
-                min_copies: r.min_copies,
-                media: r.media,
-                offsite: r.offsite,
-            }),
+            rule: rule.map(rule_of),
             unmeetable,
             already_there,
         }))
@@ -2301,6 +2292,23 @@ pub(crate) fn device_entries(
         .collect())
 }
 
+/// The Catalog's Rule as the protocol says it, in `status`, the events,
+/// Alerts and what `add_store` returns.
+fn rule_of(rule: fridrive_catalog::Rule) -> Rule {
+    Rule {
+        min_copies: rule.min_copies,
+        media: rule.media,
+        offsite: rule.offsite,
+    }
+}
+
+/// Whether this Device still catches up with the Device it joined
+/// through, as `SyncStatus::catching_up` says of that Device, so the Rule
+/// it holds may be older than the Library's.
+fn rule_catching_up(library: &Library) -> bool {
+    library.links.joining().is_some()
+}
+
 /// Every other Device of the Library, in the order they were approved,
 /// and how syncing with it goes.
 fn syncs(library: &Library, devices: Vec<DeviceId>) -> Vec<SyncStatus> {
@@ -2398,12 +2406,38 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
     if more_stores < rule.min_copies {
         needs.push(Need::Stores(rule.min_copies - more_stores));
     }
+    let ways = needs.iter().map(ways).collect();
+    // The most they can meet: as many Copies as there are Stores, a
+    // Store holding one kind of media and offsite or not.
+    let copies = rule.min_copies.min(stores).max(1);
+    let meetable = Rule {
+        min_copies: copies,
+        media: rule.media.min(count(media.len())).min(copies).max(1),
+        offsite: rule.offsite.min(offsite).min(copies),
+    };
     Some(Unmeetable {
         stores,
         media,
         offsite,
         needs,
+        ways,
+        meetable: Some(meetable),
     })
+}
+
+/// The steps that each add one of `need` (ADR 0026, point 14).
+fn ways(need: &Need) -> Vec<Next> {
+    let adding = |media: &Media| match media {
+        Media::DeviceDisk => Next::Invite,
+        Media::ExternalDisk => Next::AddStore,
+        Media::Cloud => Next::AddProtonStore,
+    };
+    match need {
+        // Proton Drive is the one offsite kind of Store there is.
+        Need::Offsite(_) => vec![Next::AddProtonStore],
+        Need::Media { of, .. } => of.iter().map(adding).collect(),
+        Need::Stores(_) => vec![Next::AddStore, Next::AddProtonStore, Next::Invite],
+    }
 }
 
 /// The parts of `rule` the Stores cannot meet, as the Rule's Alert says

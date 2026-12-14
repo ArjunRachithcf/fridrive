@@ -7,7 +7,7 @@
 //! `LOOK_EVERY` for what changes with time alone, such as a Store failing
 //! for over a day becoming an Alert; never more than once every
 //! `LOOK_GAP`, so a busy Library costs one look a second at most. It works
-//! out the Alerts, Stores, syncs, Review queue and requests to join as
+//! out the Alerts, Stores, syncs, Rule, Review queue and requests to join as
 //! `status` would, and sends what differs from what it last told, each
 //! event numbered, all with the Library held: a `status` read after says
 //! which events it already shows (`Status::events_seq`). On a Device with
@@ -23,15 +23,16 @@ use std::time::Duration;
 
 use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores};
 use fridrive_protocol::{
-    Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, Notification, Pushed, StoreStatus,
-    SyncStatus,
+    Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, Notification, Pushed, Rule,
+    StoreStatus, SyncStatus, Unmeetable,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
 use crate::{
-    Agent, current_stores, device_entries, disk, joins_asked, now_ms, own_disk, syncs, unmeetable,
+    Agent, current_stores, device_entries, disk, joins_asked, now_ms, own_disk, rule_catching_up,
+    rule_of, syncs, unmeetable,
 };
 
 /// How many events wait for the slowest client; one further behind is
@@ -61,6 +62,16 @@ struct Told {
     asking: BTreeMap<String, JoinAsking>,
     /// The requests to join this Device made, by their ids.
     joins_out: BTreeMap<String, JoinOut>,
+    /// The Rule, once told.
+    rule: Option<RuleNow>,
+}
+
+/// The Rule as `status` says it and `Event::RuleChanged` tells it.
+#[derive(Clone, PartialEq)]
+struct RuleNow {
+    rule: Option<Rule>,
+    unmeetable: Option<Unmeetable>,
+    rule_catching_up: bool,
 }
 
 /// Whether each Store is on this Device's own disk, found when it was
@@ -189,6 +200,7 @@ struct Now {
     devices: Vec<DeviceEntry>,
     questions: u64,
     asking: BTreeMap<String, JoinAsking>,
+    rule: RuleNow,
 }
 
 /// What `status` would say of it now.
@@ -205,6 +217,11 @@ fn look(
     let now_ms = now_ms();
     let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
     let alerts = agent.alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)?;
+    let rule = RuleNow {
+        rule: rule.map(rule_of),
+        unmeetable,
+        rule_catching_up: rule_catching_up(library),
+    };
     let asking = (joins_asked(library)?.into_iter())
         .map(|j| (j.device.clone(), j))
         .collect();
@@ -231,6 +248,7 @@ fn look(
         devices: device_entries(library)?,
         questions,
         asking,
+        rule,
     })
 }
 
@@ -305,6 +323,13 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
             device: key.clone(),
         });
     }
+    if told.rule.as_ref() != Some(&now.rule) {
+        send(Event::RuleChanged {
+            rule: now.rule.rule,
+            unmeetable: now.rule.unmeetable.clone(),
+            rule_catching_up: now.rule.rule_catching_up,
+        });
+    }
     if now.questions != told.questions {
         send(Event::ReviewChanged {
             questions: now.questions,
@@ -328,6 +353,7 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
     told.devices = devices;
     told.questions = now.questions;
     told.asking = now.asking;
+    told.rule = Some(now.rule);
 }
 
 /// Sends what differs in the requests to join this Device made, `now`,
