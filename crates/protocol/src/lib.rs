@@ -171,11 +171,13 @@ pub mod method {
     pub const RECOVER: &str = "recover";
     pub const DEVICES: &str = "devices";
     /// Every Store and how it is doing, as `status` lists them
-    /// (`StoreList`).
+    /// (`StoreList`); `NO_LIBRARY` on a Device with no Library yet.
     pub const STORES: &str = "stores";
-    /// The Alerts, as `status` lists them (`AlertList`).
+    /// The Alerts, as `status` lists them (`AlertList`); `NO_LIBRARY` on
+    /// a Device with no Library yet.
     pub const ALERTS: &str = "alerts";
-    /// Every File short of the Rule; paged (`ShortFilesPage`).
+    /// Every File short of the Rule; paged (`ShortFilesPage`);
+    /// `NO_LIBRARY` on a Device with no Library yet.
     pub const SHORT_FILES: &str = "short_files";
     pub const REMOVE_DEVICE: &str = "remove_device";
     /// Gives a Device a new name (`RenameDevice`).
@@ -544,7 +546,10 @@ pub struct ShortFilesPage {
 /// comes as `Event::CatalogChanged`, `Event::StoreChanged`,
 /// `Event::SyncChanged` or `Event::RuleChanged`, after which a client
 /// reads again the pages it shows; `events_seq` and `events_run` say
-/// which events this page already shows, as `Status`'s do.
+/// which events this page already shows, as `Status`'s do. Time alone
+/// changes some of it with no event, such as `waited_in` once a Copy has
+/// waited a day and a Device passed over once unheard of for long, so a
+/// client showing it also reads it again now and then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortFiles {
     pub files: Vec<ShortFile>,
@@ -3031,9 +3036,12 @@ impl Client {
         self.call(method::ALERTS, Value::Null).await
     }
 
-    /// Every File short of the Rule, read page by page; `events_seq` is
-    /// the first page's. An Agent from before this call refuses it with
-    /// `METHOD_NOT_FOUND`; `status` lists the first `SHORT_LISTED` there.
+    /// Every File short of the Rule, read page by page, each once;
+    /// `events_seq` is the first page's. A File that moved later in the
+    /// list while it was read, as when a Copy of its first short Version
+    /// landed, comes twice, and only the later, fresher entry is kept. An
+    /// Agent from before this call refuses it with `METHOD_NOT_FOUND`;
+    /// `status` lists the first `SHORT_LISTED` there.
     pub async fn short_files(&mut self) -> Result<ShortFiles, ClientError> {
         let mut asked = ShortFilesPage {
             after: None,
@@ -3047,6 +3055,10 @@ impl Client {
             all.files.append(&mut page.files);
             all.next = page.next;
         }
+        let mut seen = std::collections::HashSet::new();
+        all.files.reverse();
+        all.files.retain(|f| seen.insert(f.id.clone()));
+        all.files.reverse();
         Ok(all)
     }
 

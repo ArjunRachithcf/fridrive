@@ -54,7 +54,8 @@ use folders::{Folders, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
     JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
-    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
+    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
+    Versions,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -203,8 +204,16 @@ impl Agent {
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
         let rule_catching_up = rule_catching_up(library);
-        // The first of the Files short, as `short_files` gives its first page.
-        let (files_short, short) = short_of_rule(library, pages::Take::Page(SHORT_LISTED), None)?;
+        // The first of the Files short, as `short_files` gives its first
+        // page, against the Rule and Stores read above.
+        let of = ShortOf {
+            rule,
+            stores: &stores,
+            here: library.device,
+            current: &current,
+        };
+        let (files_short, short) =
+            short_of_rule(library, of, pages::Take::Page(SHORT_LISTED), None)?;
         let short = short.items;
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
@@ -296,7 +305,17 @@ impl Agent {
         let take = pages::Take::asked(true, limit)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let (_, page) = short_of_rule(library, take, after.as_deref())?;
+        let rule = library.catalog.read(LibraryRule).map_err(internal)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        let current = current_stores(&stores, &devices);
+        let of = ShortOf {
+            rule,
+            stores: &stores,
+            here: library.device,
+            current: &current,
+        };
+        let (_, page) = short_of_rule(library, of, take, after.as_deref())?;
         Ok(to_value(ShortFiles {
             files: page.items,
             next: page.next,
@@ -2181,18 +2200,18 @@ fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> Rpc
 
 /// How many Files have a Version short of the Library's Rule, and the
 /// page of them `take` and `after` ask, as `status` and `short_files`
-/// give them (`files_short_of`).
+/// give them (`files_short_of`). `of` is what the caller read of the
+/// Rule and the Stores, so a `status` reply measures its short Files
+/// against the same Rule and Stores it gives.
 fn short_of_rule(
     library: &Library,
+    of: ShortOf<'_>,
     take: pages::Take,
     after: Option<&str>,
 ) -> Result<(u64, pages::Page<ShortFile>), RpcError> {
     let catalog = &library.catalog;
-    let rule = catalog.read(LibraryRule).map_err(internal)?;
-    let stores = catalog.read(Stores).map_err(internal)?;
-    let devices = catalog.read(Devices).map_err(internal)?;
     let jobs = catalog.read(Jobs).map_err(internal)?;
-    let current = current_stores(&stores, &devices);
+    let current = of.current;
     let health = &library.health;
     let asleep = |device: DeviceId| {
         let (last_sync_ms, failing) = health.device(device);
@@ -2207,20 +2226,14 @@ fn short_of_rule(
     // A Store a Version's Copy waited in a day, unless the Planner does
     // not hand it on, as every Device holding it is passed over.
     let waited = |p: &fridrive_catalog::Placement| {
-        if holders_passed_over(p, &current, library.device, passed_over) {
+        if holders_passed_over(p, current, library.device, passed_over) {
             return None;
         }
         (stuck.iter())
             .find(|(v, _)| *v == p.version)
             .map(|&(_, s)| s)
     };
-    let short = ShortOf {
-        rule,
-        stores: &stores,
-        here: library.device,
-        current: &current,
-    };
-    files_short_of(catalog, short, waited, asleep, take, after)
+    files_short_of(catalog, of, waited, asleep, take, after)
 }
 
 /// What `files_short_of` measures Files against: the Rule, every Store,
@@ -2268,8 +2281,9 @@ fn files_short_of(
     let from = match after {
         None => 0,
         Some(after) => {
+            let after: VersionId = after.parse().map_err(|_| pages::bad_cursor())?;
             (placements.iter())
-                .position(|p| p.version.to_string() == after)
+                .position(|p| p.version == after)
                 .ok_or_else(pages::bad_cursor)?
                 + 1
         }
