@@ -425,6 +425,101 @@ fn status_lists_each_short_part_of_a_file_and_each_stores_kind_of_media() {
 }
 
 #[test]
+fn status_lists_the_first_files_short_and_fri_rules_lists_them_all() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, watched, disk) = (root.join("home"), root.join("watched"), root.join("disk"));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    for i in 0..7 {
+        std::fs::write(watched.join(format!("file {i}.txt")), format!("{i}")).unwrap();
+    }
+    let _agent = start(&home);
+    assert!(common::init(&home).status.success());
+    add_disk(&home, &disk);
+    // The disk out of reach: the Files stay in the Vault alone, though the
+    // Stores could meet the Rule.
+    unplug(&disk);
+    rules(&home, &["--copies", "2"]);
+    add(&home, &watched);
+    let status = status_until(&home, "not every File is short", |s| {
+        s.contains("(short for 7 Files)")
+    });
+    assert!(
+        status.contains("  and 2 more; `fri rules` lists them all\n"),
+        "{status}"
+    );
+
+    let shown = text(fri(&home, &["rules"]).stdout);
+    assert!(
+        shown.starts_with("Every Version keeps at least 2 Copies (short for 7 Files)\n"),
+        "{shown}"
+    );
+    for i in 0..7 {
+        let file = watched.join(format!("file {i}.txt"));
+        let line = format!("  {}: 1 of 2 Copies\n", file.display());
+        assert!(shown.contains(&line), "{shown}");
+    }
+    assert!(!shown.contains("more"), "{shown}");
+}
+
+/// An Agent from before `short_files` (ADR 0026, point 16), at the same
+/// protocol version: `status` lists 2 of 3 Files short, and it answers
+/// any other call as an unknown method.
+fn agent_before_short_files(home: &Path) {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(home.join("agent.sock")).unwrap();
+    let protocol = fridrive_protocol::PROTOCOL_VERSION;
+    let short =
+        |name: &str| json!({"path": format!("/w/{name}"), "copies": 1, "media": 1, "offsite": 0});
+    let status = json!({
+        "protocol": protocol, "devices": 1, "files": 3, "versions": 3, "health": "ok",
+        "rule": {"min_copies": 2, "media": 1, "offsite": 0},
+        "files_short": 3, "short": [short("a"), short("b")],
+    });
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let status = status.clone();
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    let id = request["id"].clone();
+                    let reply = match request["method"].as_str().unwrap() {
+                        "hello" => {
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"protocol": protocol}})
+                        }
+                        "status" => json!({"jsonrpc": "2.0", "id": id, "result": status}),
+                        _ => {
+                            let error = json!({"code": -32601, "message": "unknown method"});
+                            json!({"jsonrpc": "2.0", "id": id, "error": error})
+                        }
+                    };
+                    writeln!(out, "{reply}").unwrap();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn fri_rules_against_an_agent_before_short_files_lists_what_status_does() {
+    let home = tempfile::tempdir().unwrap();
+    agent_before_short_files(home.path());
+    let out = fri(home.path(), &["rules"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert_eq!(
+        text(out.stdout),
+        "Every Version keeps at least 2 Copies (short for 3 Files)\n  \
+         /w/a: 1 of 2 Copies\n  \
+         /w/b: 1 of 2 Copies\n  \
+         and 1 more, which this Agent can list once it is updated\n"
+    );
+}
+
+#[test]
 fn with_only_a_vault_status_says_once_the_rule_cannot_be_met_and_what_to_add() {
     let root = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(root.path()).unwrap();

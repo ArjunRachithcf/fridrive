@@ -10,15 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
-    Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AnswerQuestion, Answered, Approve,
-    Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList, FileVersions,
-    GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join, JoinAsking,
-    JoinCode, Line, ListFiles, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem, ProblemKind,
-    ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore,
-    RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED,
-    SamePath, SamePathAnswer, ShortFile, Status, Step, StoreAdded, StoreEntry, StoreRemoved,
-    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
-    Watched, home, method, read_line, socket_path,
+    Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
+    Answered, Approve, Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList,
+    FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join,
+    JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem,
+    ProblemKind, ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice,
+    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet,
+    SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, ShortFiles, ShortFilesPage, Status, Step,
+    StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
+    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line,
+    socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -53,7 +54,8 @@ use folders::{Folders, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
     JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
-    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Versions,
+    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
+    Versions,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -145,6 +147,9 @@ impl Agent {
             method::GET => self.get(params, op).await,
             method::RECOVER => self.recover(params, op).await,
             method::DEVICES => self.devices().await,
+            method::STORES => self.stores().await,
+            method::ALERTS => self.alert_list().await,
+            method::SHORT_FILES => self.short_files(params).await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
             method::RENAME_DEVICE => self.rename_device(params).await,
             method::REMOVE_STORE => self.remove_store(params).await,
@@ -195,42 +200,21 @@ impl Agent {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
-        let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let now_ms = now_ms();
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
         let rule_catching_up = rule_catching_up(library);
-        let health = &library.health;
-        let asleep = |device: DeviceId| {
-            let (last_sync_ms, failing) = health.device(device);
-            failing.map(|_| last_sync_ms)
-        };
-        // The Jobs stuck (`Snapshot::stuck`), and the Devices passed over,
-        // as the Mover finds them.
-        let progress = library.catalog.read(JobProgress).map_err(internal)?;
-        let (stuck, _) = health.stuck(&jobs, &progress);
-        let heard = library.catalog.read(LastHeard).map_err(internal)?;
-        let passed_over = |d: DeviceId| health.passed_over(d, heard.get(&d).copied());
-        // A Store a Version's Copy waited in a day, unless the Planner does
-        // not hand it on, as every Device holding it is passed over.
-        let waited = |p: &fridrive_catalog::Placement| {
-            if holders_passed_over(p, &current, library.device, passed_over) {
-                return None;
-            }
-            (stuck.iter())
-                .find(|(v, _)| *v == p.version)
-                .map(|&(_, s)| s)
-        };
-        let (files_short, short) = short_files(
-            &library.catalog,
+        // The first of the Files short, as `short_files` gives its first
+        // page, against the Rule and Stores read above.
+        let of = ShortOf {
             rule,
-            &stores,
-            library.device,
-            &current,
-            waited,
-            asleep,
-        )
-        .map_err(internal)?;
+            stores: &stores,
+            here: library.device,
+            current: &current,
+        };
+        let (files_short, short) =
+            short_of_rule(library, of, pages::Take::Page(SHORT_LISTED), None)?;
+        let short = short.items;
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
             problems.push(Problem {
@@ -245,7 +229,6 @@ impl Agent {
             });
         }
         let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
-        let vault_disk = disk::of(&self.home).ok();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
             .map_err(internal)?;
@@ -264,11 +247,7 @@ impl Agent {
                 Health::Incomplete
             },
             syncs: syncs(library, devices),
-            stores: self
-                .store_statuses(library, stores, &jobs, now_ms, |s| {
-                    own_disk(library, s, vault_disk.as_deref())
-                })
-                .map_err(internal)?,
+            stores: self.stores_now(library, stores, now_ms)?,
             rule: rule.map(rule_of),
             unmeetable,
             rule_catching_up,
@@ -285,6 +264,79 @@ impl Agent {
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
         }))
+    }
+
+    /// Every Store, as `status` lists them (ADR 0026, point 16).
+    async fn stores(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        Ok(to_value(StoreList {
+            stores: self.stores_now(library, stores, now_ms())?,
+            // Taken with the Library held, as `status` takes it.
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
+        }))
+    }
+
+    /// The Alerts, as `status` lists them (ADR 0026, point 16).
+    async fn alert_list(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        let rule = library.catalog.read(LibraryRule).map_err(internal)?;
+        let current = current_stores(&stores, &devices);
+        let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        let alerts = self
+            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms())
+            .map_err(internal)?;
+        Ok(to_value(AlertList {
+            alerts,
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
+        }))
+    }
+
+    /// A page of the Files short of the Rule, in the order `status` lists
+    /// the first of them (ADR 0026, point 16).
+    async fn short_files(&self, params: Value) -> Result<Value, RpcError> {
+        let ShortFilesPage { after, limit } = parse_or_default(params)?;
+        let take = pages::Take::asked(true, limit)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let rule = library.catalog.read(LibraryRule).map_err(internal)?;
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let devices = library.catalog.read(Devices).map_err(internal)?;
+        let current = current_stores(&stores, &devices);
+        let of = ShortOf {
+            rule,
+            stores: &stores,
+            here: library.device,
+            current: &current,
+        };
+        let (_, page) = short_of_rule(library, of, take, after.as_deref())?;
+        Ok(to_value(ShortFiles {
+            files: page.items,
+            next: page.next,
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
+        }))
+    }
+
+    /// `stores`, as `status` lists them.
+    fn stores_now(
+        &self,
+        library: &Library,
+        stores: Vec<StoreRecord>,
+        now_ms: u64,
+    ) -> Result<Vec<StoreStatus>, RpcError> {
+        let jobs = library.catalog.read(Jobs).map_err(internal)?;
+        let vault_disk = disk::of(&self.home).ok();
+        self.store_statuses(library, stores, &jobs, now_ms, |s| {
+            own_disk(library, s, vault_disk.as_deref())
+        })
+        .map_err(internal)
     }
 
     /// The Alerts, the most pressing first: this Device's Stores failing
@@ -2146,32 +2198,103 @@ fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> Rpc
     }
 }
 
-/// How many Files have a Version short of `rule`, and the first
-/// `SHORT_LISTED` of them, each with the fewest Copies, kinds of media and
-/// offsite Copies any short Version has, and the Device it waits for.
-/// `current` are the Stores of every current Device, `here` this Device,
-/// `waited` gives the Store a Version's Copy has waited over a day in and
-/// is handed on from (`Snapshot::stuck`), and `asleep` says when a Device
-/// was last seen if it is unreached now.
-fn short_files(
-    catalog: &Catalog,
+/// How many Files have a Version short of the Library's Rule, and the
+/// page of them `take` and `after` ask, as `status` and `short_files`
+/// give them (`files_short_of`). `of` is what the caller read of the
+/// Rule and the Stores, so a `status` reply measures its short Files
+/// against the same Rule and Stores it gives.
+fn short_of_rule(
+    library: &Library,
+    of: ShortOf<'_>,
+    take: pages::Take,
+    after: Option<&str>,
+) -> Result<(u64, pages::Page<ShortFile>), RpcError> {
+    let catalog = &library.catalog;
+    let jobs = catalog.read(Jobs).map_err(internal)?;
+    let current = of.current;
+    let health = &library.health;
+    let asleep = |device: DeviceId| {
+        let (last_sync_ms, failing) = health.device(device);
+        failing.map(|_| last_sync_ms)
+    };
+    // The Jobs stuck (`Snapshot::stuck`), and the Devices passed over, as
+    // the Mover finds them.
+    let progress = catalog.read(JobProgress).map_err(internal)?;
+    let (stuck, _) = health.stuck(&jobs, &progress);
+    let heard = catalog.read(LastHeard).map_err(internal)?;
+    let passed_over = |d: DeviceId| health.passed_over(d, heard.get(&d).copied());
+    // A Store a Version's Copy waited in a day, unless the Planner does
+    // not hand it on, as every Device holding it is passed over.
+    let waited = |p: &fridrive_catalog::Placement| {
+        if holders_passed_over(p, current, library.device, passed_over) {
+            return None;
+        }
+        (stuck.iter())
+            .find(|(v, _)| *v == p.version)
+            .map(|&(_, s)| s)
+    };
+    files_short_of(catalog, of, waited, asleep, take, after)
+}
+
+/// What `files_short_of` measures Files against: the Rule, every Store,
+/// this Device, and the Stores of every current Device.
+struct ShortOf<'a> {
     rule: Option<fridrive_catalog::Rule>,
-    stores: &[StoreRecord],
+    stores: &'a [StoreRecord],
     here: DeviceId,
-    current: &[StoreRecord],
+    current: &'a [StoreRecord],
+}
+
+/// How many Files have a Version short of the Rule, and the page `take`
+/// asks of them from past `after`, each with the fewest Copies, kinds of
+/// media and offsite Copies any short Version has, and the Device it
+/// waits for. A File stands where its first short Version stands in
+/// history, and a page's cursor is that Version's id: a Version never
+/// leaves history, so the cursor marks its place even once that Version
+/// is no longer short. `waited` gives the Store a Version's Copy has
+/// waited over a day in and is handed on from (`Snapshot::stuck`), and
+/// `asleep` says when a Device was last seen if it is unreached now.
+fn files_short_of(
+    catalog: &Catalog,
+    of: ShortOf<'_>,
     waited: impl Fn(&fridrive_catalog::Placement) -> Option<StoreId>,
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
-) -> fridrive_catalog::Result<(u64, Vec<ShortFile>)> {
+    take: pages::Take,
+    after: Option<&str>,
+) -> Result<(u64, pages::Page<ShortFile>), RpcError> {
+    let ShortOf {
+        rule,
+        stores,
+        here,
+        current,
+    } = of;
     let Some(rule) = rule else {
-        return Ok((0, Vec::new()));
+        let none = pages::Page {
+            items: Vec::new(),
+            next: None,
+        };
+        return Ok((0, none));
     };
     let can_be_met = unmeetable(rule, current).is_none();
-    let mut order = Vec::new();
+    let placements = catalog.read(Placements).map_err(internal)?;
+    // Where the page starts: past the Version the cursor names.
+    let from = match after {
+        None => 0,
+        Some(after) => {
+            let after: VersionId = after.parse().map_err(|_| pages::bad_cursor())?;
+            (placements.iter())
+                .position(|p| p.version == after)
+                .ok_or_else(pages::bad_cursor)?
+                + 1
+        }
+    };
+    // Each File short, with where its first short Version stands.
+    let mut order: Vec<(FileId, usize)> = Vec::new();
     let mut fewest: HashMap<FileId, (u32, u32, u32)> = HashMap::new();
-    // The short Versions of the Files listed, to tell what they wait for.
-    let mut versions: HashMap<FileId, Vec<fridrive_catalog::Placement>> = HashMap::new();
-    for placement in catalog.read(Placements)? {
-        let short = rule.short(&placement, stores);
+    // The short Versions of each, to tell what they wait for.
+    let mut versions: HashMap<FileId, Vec<&fridrive_catalog::Placement>> = HashMap::new();
+    for (at, placement) in placements.iter().enumerate() {
+        let short = rule.short(placement, stores);
         if short.copies.max(short.media).max(short.offsite) == 0 {
             continue;
         }
@@ -2180,32 +2303,29 @@ fn short_files(
         let media = rule.media - short.media;
         let offsite = rule.offsite - short.offsite;
         let file = fewest.entry(placement.file).or_insert_with(|| {
-            order.push(placement.file);
+            order.push((placement.file, at));
             (copies, media, offsite)
         });
         *file = (file.0.min(copies), file.1.min(media), file.2.min(offsite));
-        if order
-            .iter()
-            .take(SHORT_LISTED)
-            .any(|f| *f == placement.file)
-        {
-            versions.entry(placement.file).or_default().push(placement);
-        }
+        versions.entry(placement.file).or_default().push(placement);
     }
-    let mut short = Vec::new();
-    for file in order.iter().take(SHORT_LISTED) {
-        let path = match catalog.read(Get(*file))?.and_then(|r| r.path) {
+    let make = |(file, at): (FileId, usize)| -> Result<(String, ShortFile), RpcError> {
+        let path = match catalog
+            .read(Get(file))
+            .map_err(internal)?
+            .and_then(|r| r.path)
+        {
             Some(path) => path,
-            None => match catalog.read(Versions(*file))?.pop() {
-                Some(newest) => newest.path,
-                None => continue,
-            },
+            // A File short has a Version, so this is never empty.
+            None => (catalog.read(Versions(file)).map_err(internal)?.pop())
+                .map(|newest| newest.path)
+                .unwrap_or_default(),
         };
-        let (copies, media, offsite) = fewest[file];
+        let (copies, media, offsite) = fewest[&file];
         // It waits for a Device only when every short Version does.
         let mut waits = None;
         if can_be_met {
-            for placement in &versions[file] {
+            for placement in &versions[&file] {
                 waits = waits_for(rule, placement, stores, here, current, &asleep);
                 if waits.is_none() {
                     break;
@@ -2213,15 +2333,15 @@ fn short_files(
             }
         }
         // The first Store a short Version's Copy waited in a day.
-        let waited_in = (versions[file].iter())
-            .filter_map(&waited)
+        let waited_in = (versions[&file].iter())
+            .filter_map(|p| waited(p))
             .find_map(|id| stores.iter().find(|s| s.store == id))
             .map(|s| WaitedIn {
                 id: s.store.to_string(),
                 store: store_name(&s.kind),
                 device: s.kind.device().to_string(),
             });
-        short.push(ShortFile {
+        let short = ShortFile {
             id: file.to_string(),
             path,
             copies,
@@ -2232,9 +2352,17 @@ fn short_files(
                 last_seen_ms: asleep(device).flatten(),
             }),
             waited_in,
-        });
-    }
-    Ok((order.len() as u64, short))
+        };
+        Ok((placements[at].version.to_string(), short))
+    };
+    let count = order.len() as u64;
+    let past = order.into_iter().filter(|&(_, at)| at >= from);
+    let page = pages::take(take, past, make, |(cursor, _)| cursor.clone())?;
+    let page = pages::Page {
+        items: page.items.into_iter().map(|(_, short)| short).collect(),
+        next: page.next,
+    };
+    Ok((count, page))
 }
 
 /// A Store as `fri status` names it, such as `/media/b (local disk)`.

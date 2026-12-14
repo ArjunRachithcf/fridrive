@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
     JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Problem, ProblemKind,
-    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, Status, Stop, StopKind,
-    StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop,
+    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
+    socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -101,7 +102,8 @@ commands:
                  reached for 90 days is retired on its own, after `fri
                  status` warned of it for 30 days, unless it holds such a
                  Copy
-  rules          show the Rule every File follows
+  rules          show the Rule every File follows, and every File short
+                 of it
   rules --copies <n> [--media <m>] [--offsite [<k>]]
                  keep at least n Copies of every Version, on m kinds of
                  media (a Device's disk, an external disk, the cloud; 1 if
@@ -1189,9 +1191,31 @@ fn sign_in_here() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The Rule, whether the Stores can meet it, and every File short of it.
 async fn rules() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    print!("{}", render_rule_whether_met(&agent.status().await?));
+    let status = agent.status().await?;
+    let Some(rule) = status
+        .rule
+        .filter(|_| status.unmeetable.is_none() && status.files_short > 0)
+    else {
+        print!("{}", render_rule_whether_met(&status));
+        return Ok(());
+    };
+    let mut out = render_rule(Some(rule));
+    match agent.short_files().await {
+        Ok(all) => {
+            let count = all.files.len() as u64;
+            render_short(&mut out, rule, count, &all.files, "");
+        }
+        // An Agent from before `short_files` lists only the first few.
+        Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => {
+            let more = ", which this Agent can list once it is updated";
+            render_short(&mut out, rule, status.files_short, &status.short, more);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    print!("{out}");
     Ok(())
 }
 
@@ -1682,12 +1706,20 @@ fn render_rule_status(out: &mut String, status: &Status) {
         render_unmeetable(out, rule, have);
         return;
     }
-    match status.files_short {
+    let more = "; `fri rules` lists them all";
+    render_short(out, rule, status.files_short, &status.short, more);
+}
+
+/// Whether `rule` is met, after the Rule's line, and each File short of
+/// it listed in `files` with the parts it is short of, of `count` in all;
+/// `more` follows how many more there are.
+fn render_short(out: &mut String, rule: Rule, count: u64, files: &[ShortFile], more: &str) {
+    match count {
         0 => out.push_str(" (met)\n"),
         1 => out.push_str(" (short for 1 File)\n"),
         n => out.push_str(&format!(" (short for {n} Files)\n")),
     }
-    for file in &status.short {
+    for file in files {
         // Copies always; the other parts only when short.
         let mut parts = vec![format!("{} of {} Copies", file.copies, rule.min_copies)];
         if file.media < rule.media {
@@ -1716,9 +1748,9 @@ fn render_rule_status(out: &mut String, status: &Status) {
             parts.join("; ")
         ));
     }
-    let listed = status.short.len() as u64;
-    if status.files_short > listed {
-        out.push_str(&format!("  and {} more\n", status.files_short - listed));
+    let listed = files.len() as u64;
+    if count > listed {
+        out.push_str(&format!("  and {} more{more}\n", count - listed));
     }
 }
 

@@ -329,3 +329,43 @@ async fn a_refusal_without_its_data_stays_as_sent() {
         other => panic!("{other}"),
     }
 }
+
+/// A File that moved later in the list of Files short while the client
+/// read it, as when a Copy of its first short Version landed, is kept
+/// once, as the later page gives it (ADR 0026, point 16).
+#[tokio::test]
+async fn a_short_file_given_twice_while_paging_is_kept_once_as_given_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let file = |id: &str, copies: u32| json!({"id": id, "path": format!("/w/{id}"), "copies": copies, "media": 1, "offsite": 0});
+    let first = json!({"files": [file("a", 1), file("b", 1)], "next": "v-b"});
+    let second = json!({"files": [file("c", 1), file("a", 2)]});
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines_in = BufReader::new(read).lines();
+        while let Some(line) = lines_in.next_line().await.unwrap() {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["method"].as_str().unwrap() {
+                "hello" => json!({"protocol": PROTOCOL_VERSION}),
+                "short_files" if request["params"]["after"].is_null() => first.clone(),
+                "short_files" => second.clone(),
+                other => panic!("the client called {other}"),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut client = Client::connect(&socket).await.unwrap();
+    let all = client.short_files().await.unwrap();
+    let got: Vec<(&str, u32)> = all
+        .files
+        .iter()
+        .map(|f| (f.id.as_str(), f.copies))
+        .collect();
+    assert_eq!(got, [("b", 1), ("c", 1), ("a", 2)]);
+}
