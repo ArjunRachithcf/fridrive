@@ -362,6 +362,19 @@ pub(crate) fn heads(db: &Connection, device: Option<DeviceId>) -> Result<Heads> 
     Ok(Heads(heads))
 }
 
+/// The Devices a removal signed by `by` removes, in the log.
+pub(crate) fn removed_by(db: &Connection, by: DeviceId) -> Result<Vec<DeviceId>> {
+    let mut stmt = db.prepare("SELECT body FROM ops WHERE device = ?1 ORDER BY seq")?;
+    let bodies = stmt.query_map([by.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut removed = Vec::new();
+    for body in bodies {
+        if let Ok(Body::Removed { device, .. }) = decode(&body?) {
+            removed.push(device);
+        }
+    }
+    Ok(removed)
+}
+
 /// Whether the log holds every op `heads` names, each with its signature.
 pub(crate) fn holds(db: &Connection, heads: &Heads) -> Result<bool> {
     for (device, (seq, sig)) in &heads.0 {

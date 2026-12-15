@@ -856,11 +856,21 @@ impl Links {
         let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
+        let addresses = Addresses::open(home.join("addresses.json"));
+        // Every Device heard before, so a Catalog restored from a backup
+        // cannot forget one (ADR 0027).
+        let heard: Vec<[u8; 32]> = (addresses.known.lock().expect("never poisoned"))
+            .keys()
+            .map(|d| d.0)
+            .collect();
+        if let Err(e) = (vault.lock().unwrap_or_else(|p| p.into_inner())).saw(&heard, &[]) {
+            eprintln!("fridrive-agent: cannot keep the Devices heard: {e}");
+        }
         let links = Links {
             endpoint: endpoint.clone(),
             shared: shared.clone(),
             catalog: catalog.clone(),
-            addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            addresses: Arc::new(addresses),
             told: Arc::new(Told::open(home.join("told.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
@@ -1020,14 +1030,17 @@ impl Links {
 
     /// `device` answered a sync round, having said it holds `theirs` when
     /// it started, with `heads`, the newest of this Device's changes it
-    /// holds after taking this one's in.
+    /// holds after taking this one's in, if it said. A round that does not
+    /// show the Catalog whole takes back what an earlier one showed.
     fn shows(&self, device: DeviceId, theirs: &Frontier, heads: Option<Heads>) {
-        let Some(heads) = heads else {
-            return;
+        let whole = heads.is_some_and(|heads| {
+            crate::forget::shows_whole(&self.catalog, self.device(), theirs, &heads)
+        });
+        let mut shown = self.shared.shown_whole_by.lock().expect("never poisoned");
+        match whole {
+            true => shown.insert(device),
+            false => shown.remove(&device),
         };
-        if crate::forget::shows_whole(&self.catalog, self.device(), theirs, &heads) {
-            (self.shared.shown_whole_by.lock().expect("never poisoned")).insert(device);
-        }
     }
 
     /// A sync with `device` went through, in which it said it holds `holds`.
@@ -2055,6 +2068,13 @@ impl Serving {
     /// Syncs with an approved Device that asked to. A removed one hands
     /// over its changes, is sent none, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
+        // Whoever asks, approved or not, may hold a change this Catalog
+        // lacks: kept in the Vault for good (ADR 0027).
+        let saw =
+            (self.vault.lock().unwrap_or_else(|p| p.into_inner())).saw(&[device_of(conn).0], &[]);
+        if let Err(e) = saw {
+            eprintln!("fridrive-agent: cannot keep a Device seen: {e}");
+        }
         let removed = !self.links.current(device_of(conn)) && self.was_removed(conn)?;
         if !removed && !self.approved(conn)? {
             return Ok(());
@@ -2092,10 +2112,16 @@ impl Serving {
         // The newest of the asker's own changes held here, so it can tell
         // this Catalog holds none it lacks (ADR 0027). An asker from
         // before reads no further, and may be gone already.
-        if let Ok(heads) = self.links.catalog.heads(Some(device)) {
-            let _ = write_blob(&mut send, &heads.to_bytes()).await;
+        let told = match self.links.catalog.heads(Some(device)) {
+            Ok(heads) => write_blob(&mut send, &heads.to_bytes()).await.is_ok(),
+            Err(_) => true,
+        };
+        // An asker gone after the count, as one from before, went through.
+        if let Err(e) = send.finish()
+            && told
+        {
+            return Err(e.to_string());
         }
-        send.finish().map_err(|e| e.to_string())?;
         // It reached this Device, and holds at least what it said, at
         // every round, level or not: that keeps it from counting as
         // unreached while it catches up.

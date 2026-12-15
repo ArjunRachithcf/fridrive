@@ -1225,3 +1225,45 @@ fn a_write_discarded_here_leaves_the_catalogs_word_counting() {
     );
     assert_eq!(read(&vault, &v1), first);
 }
+
+#[test]
+fn every_pinned_chunk_must_be_named_but_those_a_discard_here_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir.path(), 77);
+    let mut naming = vault.naming().unwrap();
+    naming.name(&v1);
+    assert!(
+        naming.unnamed() > 0,
+        "the second's own chunk is named by none"
+    );
+    naming.name(&v2);
+    assert_eq!(naming.unnamed(), 0);
+
+    // A torn read discarded here is pinned when the Vault opens again,
+    // but no Version need name it.
+    let torn = vault
+        .write(v1.key(), noise(2 * MIB, 78).as_slice())
+        .unwrap();
+    vault.discard(&torn).unwrap();
+    vault.close().unwrap();
+    drop(vault);
+    let vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let mut naming = vault.naming().unwrap();
+    naming.name(&v1);
+    naming.name(&v2);
+    assert_eq!(naming.unnamed(), 0);
+}
+
+#[test]
+fn the_devices_and_stores_seen_are_kept_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        vault.saw(&[[1; 32], [2; 32]], &[[3; 16]]).unwrap();
+        vault.saw(&[[1; 32]], &[]).unwrap();
+    }
+    let vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let (mut devices, stores) = vault.seen().unwrap();
+    devices.sort();
+    assert_eq!((devices, stores), (vec![[1; 32], [2; 32]], vec![[3; 16]]));
+}

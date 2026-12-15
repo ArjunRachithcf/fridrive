@@ -531,6 +531,30 @@ impl Forgetting {
     }
 }
 
+/// The Devices and the Stores given to [`Vault::saw`].
+pub type Seen = (Vec<[u8; 32]>, Vec<[u8; 16]>);
+
+/// The pinned chunks no Version given to [`Naming::name`] names yet, made
+/// by [`Vault::naming`]; needs no Vault, as the Catalog is read with it
+/// free.
+pub struct Naming {
+    unnamed: HashSet<[u8; 32]>,
+}
+
+impl Naming {
+    /// `version` names each of its chunks.
+    pub fn name(&mut self, version: &Version) {
+        for id in &version.chunks {
+            self.unnamed.remove(id);
+        }
+    }
+
+    /// How many pinned chunks no Version given names.
+    pub fn unnamed(&self) -> usize {
+        self.unnamed.len()
+    }
+}
+
 /// The lock on a Vault's directory, given up when dropped. Closing the
 /// file is not enough: a program being started by another thread holds a
 /// copy of the file until it runs, and with it the lock.
@@ -693,7 +717,15 @@ impl Vault {
                  one    INTEGER PRIMARY KEY CHECK (one = 1),
                  heads  BLOB NOT NULL,
                  counts INTEGER NOT NULL
-             );",
+             );
+             -- Pinned chunks a write discarded here left: named by no
+             -- Version, as nothing recorded them.
+             CREATE TABLE IF NOT EXISTS junk (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             -- Every Device and Store the caller ever said it saw, kept
+             -- here so a Catalog restored from a backup cannot forget
+             -- one (ADR 0027).
+             CREATE TABLE IF NOT EXISTS seen_devices (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS seen_stores (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
         count_puts(&mut index)?;
         let mut id = [0; 16];
@@ -1356,6 +1388,49 @@ impl Vault {
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Keeps that the caller saw each Device of `devices` and each Store
+    /// of `stores`, for good: a Catalog restored from a backup may no
+    /// longer name one, which may yet hold a change the Catalog lacks.
+    pub fn saw(&mut self, devices: &[[u8; 32]], stores: &[[u8; 16]]) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for id in devices {
+            tx.execute("INSERT OR IGNORE INTO seen_devices (id) VALUES (?1)", [id])?;
+        }
+        for id in stores {
+            tx.execute("INSERT OR IGNORE INTO seen_stores (id) VALUES (?1)", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every Device and every Store given to [`Vault::saw`].
+    pub fn seen(&self) -> Result<Seen> {
+        let mut devices = self.index.prepare("SELECT id FROM seen_devices")?;
+        let devices = devices.query_map([], |r| r.get(0))?;
+        let mut stores = self.index.prepare("SELECT id FROM seen_stores")?;
+        let stores = stores.query_map([], |r| r.get(0))?;
+        Ok((
+            devices.collect::<rusqlite::Result<_>>()?,
+            stores.collect::<rusqlite::Result<_>>()?,
+        ))
+    }
+
+    /// Starts telling whether every pinned chunk is named by a Version the
+    /// caller gives [`Naming::name`], but those a write discarded here
+    /// left. One named by none may be a Version's that a Catalog restored
+    /// from a backup lacks (ADR 0027).
+    pub fn naming(&self) -> Result<Naming> {
+        let mut stmt = self.index.prepare(
+            "SELECT id FROM pinned
+                 WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.id = pinned.id)
+                   AND NOT EXISTS (SELECT 1 FROM junk WHERE junk.id = pinned.id)",
+        )?;
+        let unnamed = stmt.query_map([], |r| r.get(0))?;
+        Ok(Naming {
+            unnamed: unnamed.collect::<rusqlite::Result<_>>()?,
+        })
+    }
+
     /// Says the caller listed `ids`, given by [`Vault::pin_held`], as let
     /// go again.
     pub fn relisted(&mut self, ids: &[[u8; 16]]) -> Result<()> {
@@ -1546,6 +1621,7 @@ impl Vault {
             tx.execute("DELETE FROM let_go WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM pinned WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM discarded WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM junk WHERE id = ?1", [id])?;
         }
         for n in &made {
             tx.execute("INSERT INTO rewritten (pack) VALUES (?1)", [n])?;
@@ -2291,6 +2367,10 @@ fn count_puts(index: &mut Connection) -> Result<()> {
                  WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id)
                    AND NOT EXISTS (SELECT 1 FROM pinned WHERE pinned.id = chunks.id)
                    AND NOT EXISTS (SELECT 1 FROM discarded WHERE discarded.id = chunks.id));
+             INSERT OR IGNORE INTO junk (id) SELECT id FROM discarded
+                 WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.id = discarded.id)
+                   AND NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = discarded.id)
+                   AND NOT EXISTS (SELECT 1 FROM pinned WHERE pinned.id = discarded.id);
              INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
                  WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);
              DELETE FROM discarded;",

@@ -305,6 +305,30 @@ const DAMAGED: &str = "damaged-packs.json";
 /// space, never data.
 const LET_GO: &str = "let-go.json";
 
+/// The longest wait between tries to show the Catalog whole (ADR 0027).
+const SHOW_AT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The Catalog Copies in the Stores this Device reaches, as the Mover
+/// reaches them.
+struct StoreCopies<'a>(&'a Shared);
+
+impl StoreCopies<'_> {
+    fn reached(&self, store: &StoreRecord) -> Result<Reached, String> {
+        (Reached::of(&self.0.library, store, self.0.device))
+            .ok_or_else(|| "a Store this Device does not reach".to_owned())
+    }
+}
+
+impl forget::CatalogCopies for StoreCopies<'_> {
+    fn reach(&self, store: &StoreRecord) -> Result<(), String> {
+        self.reached(store)?.reach().map_err(|e| e.to_string())
+    }
+
+    fn read(&self, store: &StoreRecord) -> Result<Vec<Vec<u8>>, String> {
+        every_catalog_copy(&self.reached(store)?, &self.0.library_key).map_err(|e| e.to_string())
+    }
+}
+
 /// How long a Store that failed is first left out, as the environment sets
 /// it.
 pub(crate) fn retry() -> Duration {
@@ -386,6 +410,7 @@ pub fn start(
             forget_failed: None,
             show_at: None,
             show_failed: None,
+            show_wait: None,
         }
     };
     let mut mover = fresh();
@@ -951,16 +976,17 @@ impl Shared {
 
     /// Keeps that this Device let go of `versions` in its Vault, before it
     /// records them gone from it.
-    fn let_go(&self, versions: &[VersionId]) {
+    fn let_go(&self, versions: &[VersionId]) -> bool {
         let mut let_go = lock(&self.let_go);
         let_go.extend(versions.iter().map(|v| v.0));
-        self.keep_let_go(&let_go);
+        self.keep_let_go(&let_go)
     }
 
     /// Writes the list of Versions let go, synced: one not written is
     /// still forgotten while the Agent runs, but not after a restart, so
-    /// its space would be lost; that is said.
-    fn keep_let_go(&self, let_go: &HashSet<[u8; 16]>) {
+    /// its space would be lost; that is said. Returns whether it was
+    /// written.
+    fn keep_let_go(&self, let_go: &HashSet<[u8; 16]>) -> bool {
         let path = &self.let_go_path;
         let partial = path.with_extension("partial");
         let written = serde_json::to_vec(let_go)
@@ -979,7 +1005,9 @@ impl Shared {
                  come back after a restart",
                 path.display()
             );
+            return false;
         }
+        true
     }
 
     /// The Vault forgot `versions`, or they are held here again.
@@ -1068,6 +1096,8 @@ struct Mover {
     /// said once.
     show_at: Option<Instant>,
     show_failed: Option<String>,
+    /// How long the last wait was.
+    show_wait: Option<Duration>,
 }
 
 impl Mover {
@@ -1313,13 +1343,18 @@ impl Mover {
             vault_store: shared.here.vault_store,
             reaches: &reaches,
         };
+        // So a Catalog restored from a backup cannot forget one.
+        if let Err(e) = forget::note_seen(&here) {
+            eprintln!("fridrive-agent: cannot keep the Devices and Stores seen: {e}");
+        }
         let showing = self.show_whole(&here);
         let mut let_go = let_go;
         // Let go again once the Catalog is whole, to go on its word.
+        // Kept in the Vault until kept in the list.
         if let Ok(again) = forget::to_let_go_again(&here)
             && !again.is_empty()
+            && shared.let_go(&again)
         {
-            shared.let_go(&again);
             let ids: Vec<[u8; 16]> = again.iter().map(|v| v.0).collect();
             if let Err(e) = lock(&shared.vault).relisted(&ids) {
                 eprintln!("fridrive-agent: cannot keep what the Vault let go again: {e}");
@@ -1367,8 +1402,10 @@ impl Mover {
     }
 
     /// Tries to show the Catalog whole while pinned chunks of Versions let
-    /// go wait on it (`forget::show_whole`), at most once each `retry`
-    /// while it cannot. Returns when to try again, if it is to be.
+    /// go wait on it (`forget::show_whole`): after a try that could not,
+    /// again after `retry`, then twice as long after each, up to a day, as
+    /// a try may read every Catalog Copy. Returns when to try again, if it
+    /// is to be.
     fn show_whole(&mut self, here: &ThisDevice) -> Option<Instant> {
         if self.show_at.is_some_and(|at| at > Instant::now()) {
             return self.show_at;
@@ -1380,16 +1417,13 @@ impl Mover {
         let shared = &self.shared;
         let links = &shared.here.links;
         let shown_by = |device| links.shown_whole_by(device);
-        let copies = |store: &StoreRecord| {
-            let reached = (Reached::of(&shared.library, store, shared.device))
-                .ok_or("a Store this Device does not reach")?;
-            every_catalog_copy(&reached, &shared.library_key).map_err(|e| e.to_string())
-        };
+        let copies = StoreCopies(shared);
         let shown = tokio::runtime::Handle::current()
             .block_on(forget::show_whole(here, &shown_by, &copies));
         match shown {
             Ok(true) => {
                 self.show_failed = None;
+                self.show_wait = None;
                 eprintln!(
                     "fridrive-agent: every other Catalog was shown to hold no change of this \
                      Device's that its Catalog lacks: the Vault frees chunks held from before \
@@ -1405,7 +1439,11 @@ impl Mover {
                 self.show_failed = Some(e);
             }
         }
-        self.show_at = Some(Instant::now() + shared.retry);
+        let wait = self
+            .show_wait
+            .map_or(shared.retry, |w| (w * 2).min(SHOW_AT_MOST));
+        self.show_wait = Some(wait);
+        self.show_at = Some(Instant::now() + wait);
         self.show_at
     }
 

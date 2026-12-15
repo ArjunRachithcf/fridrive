@@ -692,6 +692,19 @@ impl sealed::Run for Removed {
     }
 }
 
+/// The Devices a removal signed by this Device removes, whatever else
+/// removed them too (ADR 0027).
+pub struct RemovedBy(pub DeviceId);
+
+impl Query for RemovedBy {}
+
+impl sealed::Run for RemovedBy {
+    type Output = Vec<DeviceId>;
+    fn run(&self, db: &Connection) -> Result<Vec<DeviceId>> {
+        log::removed_by(db, self.0)
+    }
+}
+
 /// Why this Device no longer writes to its Catalog (ADR 0010). Until it
 /// joins the Library again as a new Device, its Catalog still takes in
 /// other Devices' changes.
