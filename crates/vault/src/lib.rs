@@ -725,7 +725,10 @@ impl Vault {
              -- here so a Catalog restored from a backup cannot forget
              -- one (ADR 0027).
              CREATE TABLE IF NOT EXISTS seen_devices (id BLOB PRIMARY KEY) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS seen_stores (id BLOB PRIMARY KEY) WITHOUT ROWID;",
+             CREATE TABLE IF NOT EXISTS seen_stores (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             -- Every Device the caller said this Vault was opened for:
+             -- more than one once a recovery or a rejoin kept it.
+             CREATE TABLE IF NOT EXISTS owners (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
         count_puts(&mut index)?;
         let mut id = [0; 16];
@@ -1409,6 +1412,23 @@ impl Vault {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Keeps, for good, that this Vault was opened for the Device `device`,
+    /// as each start of the Agent says: a recovery or a rejoin gives the
+    /// Vault to a new Device, and the Versions its old self recorded are
+    /// then not the new one's (ADR 0027).
+    pub fn opened_for(&mut self, device: [u8; 32]) -> Result<()> {
+        self.index
+            .execute("INSERT OR IGNORE INTO owners (id) VALUES (?1)", [device])?;
+        Ok(())
+    }
+
+    /// Every Device given to [`Vault::opened_for`].
+    pub fn opened_by(&self) -> Result<Vec<[u8; 32]>> {
+        let mut stmt = self.index.prepare("SELECT id FROM owners")?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Every Device and every Store given to [`Vault::saw`].

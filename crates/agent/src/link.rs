@@ -548,9 +548,14 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
-    /// The Devices that showed, in a sync this one asked since the Agent
-    /// started, that they hold no change this Catalog lacks (ADR 0027).
-    shown_whole_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// What each Device said at the last sync round this one asked of it
+    /// since the Agent started: its Frontier then, and the newest change
+    /// of each Device it held once it took this one's in, if it said
+    /// (ADR 0027).
+    last_round: Mutex<HashMap<DeviceId, (Frontier, Option<Heads>)>>,
+    /// Every Device that asked to sync, or wrote a letter, since the Agent
+    /// started, approved or not: kept for this run only.
+    heard: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// What this Device sent each other one in the rounds that went
     /// through, since when, asking (`true`) and answering apart: each is
     /// one round after another, so the other's Frontier at the next round
@@ -584,13 +589,33 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
-            shown_whole_by: Mutex::default(),
+            last_round: Mutex::default(),
+            heard: Mutex::default(),
             sent: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
             changed: watch::Sender::new(()),
             abouts: Arc::new(tokio::sync::Semaphore::new(MAX_ABOUTS)),
         }
+    }
+}
+
+impl crate::forget::Peers for Links {
+    fn last_round(&self, device: DeviceId) -> Option<(Frontier, Option<Heads>)> {
+        (self.shared.last_round.lock().expect("never poisoned"))
+            .get(&device)
+            .cloned()
+    }
+
+    fn heard(&self) -> Vec<DeviceId> {
+        let mut heard: Vec<DeviceId> = (self.shared.heard.lock().expect("never poisoned"))
+            .iter()
+            .copied()
+            .collect();
+        // Every Device heard at an address, since before #171 too: the
+        // file is never pruned.
+        heard.extend(self.addresses.known.lock().expect("never poisoned").keys());
+        heard
     }
 }
 
@@ -857,15 +882,6 @@ impl Links {
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
         let addresses = Addresses::open(home.join("addresses.json"));
-        // Every Device heard before, so a Catalog restored from a backup
-        // cannot forget one (ADR 0027).
-        let heard: Vec<[u8; 32]> = (addresses.known.lock().expect("never poisoned"))
-            .keys()
-            .map(|d| d.0)
-            .collect();
-        if let Err(e) = (vault.lock().unwrap_or_else(|p| p.into_inner())).saw(&heard, &[]) {
-            eprintln!("fridrive-agent: cannot keep the Devices heard: {e}");
-        }
         let links = Links {
             endpoint: endpoint.clone(),
             shared: shared.clone(),
@@ -1019,28 +1035,10 @@ impl Links {
         level.get(&device).cloned()
     }
 
-    /// Whether `device` showed, in a sync this Device asked of it since the
-    /// Agent started, that it holds no change this Catalog lacks: every
-    /// change its Frontier named then is held here, and the newest of this
-    /// Device's own that it held is held here with the same signature, so
-    /// every one before it too, the very same (ADR 0027).
-    pub fn shown_whole_by(&self, device: DeviceId) -> bool {
-        (self.shared.shown_whole_by.lock().expect("never poisoned")).contains(&device)
-    }
-
-    /// `device` answered a sync round, having said it holds `theirs` when
-    /// it started, with `heads`, the newest of this Device's changes it
-    /// holds after taking this one's in, if it said. A round that does not
-    /// show the Catalog whole takes back what an earlier one showed.
-    fn shows(&self, device: DeviceId, theirs: &Frontier, heads: Option<Heads>) {
-        let whole = heads.is_some_and(|heads| {
-            crate::forget::shows_whole(&self.catalog, self.device(), theirs, &heads)
-        });
-        let mut shown = self.shared.shown_whole_by.lock().expect("never poisoned");
-        match whole {
-            true => shown.insert(device),
-            false => shown.remove(&device),
-        };
+    /// `device` asked to sync, or wrote a letter, approved or not: it may
+    /// hold a change the Catalog lacks (ADR 0027).
+    pub fn heard_from(&self, device: DeviceId) {
+        (self.shared.heard.lock().expect("never poisoned")).insert(device);
     }
 
     /// A sync with `device` went through, in which it said it holds `holds`.
@@ -1345,7 +1343,8 @@ impl Links {
                 .ok()
                 .and_then(Result::ok)
                 .and_then(|bytes| Heads::from_bytes(&bytes).ok());
-            self.shows(device, &theirs, heads);
+            (self.shared.last_round.lock().expect("never poisoned"))
+                .insert(device, (theirs.clone(), heads));
             Ok((here, moved, u64::from_le_bytes(added), theirs))
         }
         .await;
@@ -2069,12 +2068,8 @@ impl Serving {
     /// over its changes, is sent none, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
         // Whoever asks, approved or not, may hold a change this Catalog
-        // lacks: kept in the Vault for good (ADR 0027).
-        let saw =
-            (self.vault.lock().unwrap_or_else(|p| p.into_inner())).saw(&[device_of(conn).0], &[]);
-        if let Err(e) = saw {
-            eprintln!("fridrive-agent: cannot keep a Device seen: {e}");
-        }
+        // lacks (ADR 0027): kept for this run, without the Vault.
+        self.links.heard_from(device_of(conn));
         let removed = !self.links.current(device_of(conn)) && self.was_removed(conn)?;
         if !removed && !self.approved(conn)? {
             return Ok(());
@@ -2109,10 +2104,11 @@ impl Serving {
         // learns of it: a batch the asker still failed to take in is one
         // lost, and `next_batch` leaves out only changes untaken twice.
         self.links.note(sent);
-        // The newest of the asker's own changes held here, so it can tell
-        // this Catalog holds none it lacks (ADR 0027). An asker from
-        // before reads no further, and may be gone already.
-        let told = match self.links.catalog.heads(Some(device)) {
+        // The newest change of each Device held here, so the asker can
+        // tell this Catalog holds none it lacks of the Devices its Vault
+        // was opened for (ADR 0027). An asker from before reads no
+        // further, and may be gone already.
+        let told = match self.links.catalog.heads(None) {
             Ok(heads) => write_blob(&mut send, &heads.to_bytes()).await.is_ok(),
             Err(_) => true,
         };

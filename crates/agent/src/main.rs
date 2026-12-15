@@ -189,6 +189,7 @@ impl Agent {
                 stopped: None,
                 why_stopped: None,
                 takeover: None,
+                pinned: None,
                 joins_asked: Vec::new(),
                 joins_out: self.joins.list(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
@@ -258,6 +259,7 @@ impl Agent {
             stopped,
             why_stopped,
             takeover: library.takeover().map_err(internal)?,
+            pinned: library.health.pinned(),
             joins_asked: joins_asked(library).map_err(internal)?,
             joins_out: self.joins.list(),
             // Read with the Library held, as events are sent (`events`).

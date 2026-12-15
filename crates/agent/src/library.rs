@@ -127,7 +127,10 @@ impl Library {
         let library = library_id(&library_key);
         let catalog = Arc::new(open_catalog(catalog_path(home), library, &device_key)?);
         let device = DeviceKey::from_bytes(&device_key).device();
-        let vault = Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
+        let mut vault =
+            Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
+        // A recovery or a rejoin keeps the Vault for a new Device (ADR 0027).
+        (vault.opened_for(device.0)).map_err(|e| e.to_string())?;
         // What a download cut short by a stop left: never checked, so gone.
         let downloads = home.join("downloads");
         let _ = std::fs::remove_dir_all(&downloads);

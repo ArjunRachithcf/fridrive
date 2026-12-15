@@ -49,6 +49,9 @@ struct Inner {
     alert_after: Duration,
     /// Woken whenever what is kept changes (`Health::changes`).
     changed: tokio::sync::watch::Sender<()>,
+    /// Why the Vault still keeps the space of Versions let go (ADR 0027):
+    /// for this run only.
+    pinned: Mutex<Option<fridrive_protocol::Pinned>>,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,7 +128,24 @@ impl Health {
             written: Mutex::new(None),
             alert_after: crate::mover::ms_from_env("FRIDRIVE_ALERT_MS", ALERT_AFTER),
             changed: tokio::sync::watch::Sender::new(()),
+            pinned: Mutex::new(None),
         }))
+    }
+
+    /// Why the Vault still keeps the space of Versions let go, if it does.
+    pub fn pinned(&self) -> Option<fridrive_protocol::Pinned> {
+        lock(&self.0.pinned).clone()
+    }
+
+    /// Says why the Vault still keeps the space of Versions let go, or
+    /// that it does not.
+    pub fn set_pinned(&self, pinned: Option<fridrive_protocol::Pinned>) {
+        let mut kept = lock(&self.0.pinned);
+        if *kept != pinned {
+            *kept = pinned;
+            drop(kept);
+            self.0.changed.send_replace(());
+        }
     }
 
     /// When this Device last synced with `device`, and since when it cannot

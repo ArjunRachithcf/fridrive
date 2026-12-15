@@ -1633,6 +1633,10 @@ pub struct Status {
     /// A recovered Device's takeover still waiting for its code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Takeover>,
+    /// Space of Versions this Device let go that the Vault keeps until
+    /// the Catalog is shown whole (ADR 0027), and why it is not yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<Pinned>,
     /// The Devices asking to join this Library now, as `Event::JoinAsked`
     /// says them, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1696,6 +1700,57 @@ pub enum ProblemKind {
     /// new Device.
     RemovedBy,
     /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Versions let go whose space the Vault keeps, as it held some of their
+/// chunks before it counted its writes, until the Catalog is shown to lack
+/// no change of this Device's that another Catalog holds (ADR 0027).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinned {
+    /// How many Versions let go wait on it.
+    pub versions: u64,
+    #[serde(default)]
+    pub why: PinnedWhy,
+    /// The Device it waits on, by its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The Store it waits on, by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// With `PinnedWhy::ChunksUnnamed`, how many.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chunks: u64,
+    /// In English.
+    pub what: String,
+}
+
+/// Why the Catalog is not shown whole yet. Each but `Other` stays until
+/// what it names changes: a Device syncs, a Store is reached, and so on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinnedWhy {
+    /// This Device stopped writing.
+    Stopped,
+    /// The Catalog lacks changes it held when it was last shown whole, as
+    /// when restored from a backup: the space stays kept for good.
+    Behind,
+    /// `Pinned::device` has not synced with this Device, as asked by it,
+    /// since the Agent started, or runs a FriDrive from before #171.
+    DeviceNotShown,
+    /// `Pinned::device` was seen, but the Catalog does not name it.
+    DeviceUnknown,
+    /// `Pinned::device` was removed, by another Device or from a Vault
+    /// another Device had before: it may hold a change this Catalog lacks.
+    DeviceRemoved,
+    /// `Pinned::store` was seen, but the Catalog does not name it.
+    StoreUnknown,
+    /// `Pinned::chunks` chunks the Vault held before it counted its writes
+    /// are named by no Version the Catalog holds.
+    ChunksUnnamed,
+    /// A Store could not be read, or a kind this client does not know.
     #[default]
     #[serde(other)]
     Other,

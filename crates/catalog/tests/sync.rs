@@ -1030,7 +1030,8 @@ async fn a_catalog_that_reused_a_number_holds_not_the_heads_another_holds_of_it(
     let me = again.key.device();
     let theirs = b.catalog.heads(Some(me)).unwrap();
     let theirs = fridrive_catalog::Heads::from_bytes(&theirs.to_bytes()).unwrap();
-    assert!(theirs.only_of(me));
+    assert_eq!(theirs.of(&[me]), theirs);
+    assert_eq!(b.catalog.heads(None).unwrap().of(&[me]), theirs);
     assert!(!again.catalog.holds_heads(&theirs).unwrap());
     assert!(first.catalog.holds_heads(&theirs).unwrap());
     assert!(

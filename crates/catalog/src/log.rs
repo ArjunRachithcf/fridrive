@@ -342,9 +342,11 @@ impl Heads {
         Ok(Heads(heads))
     }
 
-    /// Whether these name no Device's changes but `device`'s.
-    pub fn only_of(&self, device: DeviceId) -> bool {
-        self.0.keys().all(|d| *d == device)
+    /// These, of `devices` only.
+    pub fn of(&self, devices: &[DeviceId]) -> Heads {
+        let mut heads = self.0.clone();
+        heads.retain(|d, _| devices.contains(d));
+        Heads(heads)
     }
 }
 

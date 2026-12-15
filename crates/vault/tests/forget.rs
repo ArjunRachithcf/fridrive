@@ -1267,3 +1267,18 @@ fn the_devices_and_stores_seen_are_kept_for_good() {
     devices.sort();
     assert_eq!((devices, stores), (vec![[1; 32], [2; 32]], vec![[3; 16]]));
 }
+
+#[test]
+fn every_device_the_vault_was_opened_for_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        vault.opened_for([1; 32]).unwrap();
+        vault.opened_for([1; 32]).unwrap();
+    }
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    vault.opened_for([2; 32]).unwrap();
+    let mut owners = vault.opened_by().unwrap();
+    owners.sort();
+    assert_eq!(owners, vec![[1; 32], [2; 32]]);
+}

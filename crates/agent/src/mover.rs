@@ -231,6 +231,7 @@ use fridrive_catalog::{
     StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
+use fridrive_protocol::{Pinned, PinnedWhy};
 use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies, every_catalog_copy};
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
@@ -308,6 +309,30 @@ const LET_GO: &str = "let-go.json";
 /// The longest wait between tries to show the Catalog whole (ADR 0027).
 const SHOW_AT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Why the Vault keeps the space of `versions` Versions let go, as
+/// `status` says it: `not` as data, when known, and `what` in English.
+fn pinned(versions: usize, not: Option<&forget::NotWhole>, what: String) -> Pinned {
+    use forget::NotWhole;
+    let (why, device, store, chunks) = match not {
+        Some(NotWhole::Stopped) => (PinnedWhy::Stopped, None, None, 0),
+        Some(NotWhole::Behind) => (PinnedWhy::Behind, None, None, 0),
+        Some(NotWhole::NotShown(d)) => (PinnedWhy::DeviceNotShown, Some(*d), None, 0),
+        Some(NotWhole::Unknown(d)) => (PinnedWhy::DeviceUnknown, Some(*d), None, 0),
+        Some(NotWhole::Removed(d)) => (PinnedWhy::DeviceRemoved, Some(*d), None, 0),
+        Some(NotWhole::UnknownStore(s)) => (PinnedWhy::StoreUnknown, None, Some(*s), 0),
+        Some(NotWhole::Unnamed(n)) => (PinnedWhy::ChunksUnnamed, None, None, *n as u64),
+        None => (PinnedWhy::Other, None, None, 0),
+    };
+    Pinned {
+        versions: versions as u64,
+        why,
+        device: device.map(|d| d.to_string()),
+        store: store.map(|s| s.to_string()),
+        chunks,
+        what,
+    }
+}
+
 /// The Catalog Copies in the Stores this Device reaches, as the Mover
 /// reaches them.
 struct StoreCopies<'a>(&'a Shared);
@@ -325,7 +350,11 @@ impl forget::CatalogCopies for StoreCopies<'_> {
     }
 
     fn read(&self, store: &StoreRecord) -> Result<Vec<Vec<u8>>, String> {
-        every_catalog_copy(&self.reached(store)?, &self.0.library_key).map_err(|e| e.to_string())
+        let reached = self.reached(store)?;
+        let key = &self.0.library_key;
+        let mut read = every_catalog_copy(&reached, key).map_err(|e| e.to_string())?;
+        read.extend(crate::mailbox::every_letter(&reached, key).map_err(|e| e.to_string())?);
+        Ok(read)
     }
 }
 
@@ -411,6 +440,7 @@ pub fn start(
             show_at: None,
             show_failed: None,
             show_wait: None,
+            noted: None,
         }
     };
     let mut mover = fresh();
@@ -1096,8 +1126,11 @@ struct Mover {
     /// said once.
     show_at: Option<Instant>,
     show_failed: Option<String>,
-    /// How long the last wait was.
+    /// How long the last wait was, after a try that read Catalog Copies.
     show_wait: Option<Duration>,
+    /// The Devices and Stores the Catalog named when the Vault last kept
+    /// them (`forget::note_seen`).
+    noted: Option<(Vec<DeviceId>, Vec<StoreId>)>,
 }
 
 impl Mover {
@@ -1343,9 +1376,15 @@ impl Mover {
             vault_store: shared.here.vault_store,
             reaches: &reaches,
         };
-        // So a Catalog restored from a backup cannot forget one.
-        if let Err(e) = forget::note_seen(&here) {
-            eprintln!("fridrive-agent: cannot keep the Devices and Stores seen: {e}");
+        // So a Catalog restored from a backup cannot forget one: written
+        // only when what the Catalog names changed.
+        match forget::named(&here) {
+            Ok(named) if self.noted.as_ref() != Some(&named) => match forget::note_seen(&here) {
+                Ok(()) => self.noted = Some(named),
+                Err(e) => eprintln!("fridrive-agent: cannot keep the Devices and Stores seen: {e}"),
+            },
+            Ok(_) => {}
+            Err(e) => eprintln!("fridrive-agent: cannot keep the Devices and Stores seen: {e}"),
         }
         let showing = self.show_whole(&here);
         let mut let_go = let_go;
@@ -1402,28 +1441,34 @@ impl Mover {
     }
 
     /// Tries to show the Catalog whole while pinned chunks of Versions let
-    /// go wait on it (`forget::show_whole`): after a try that could not,
-    /// again after `retry`, then twice as long after each, up to a day, as
-    /// a try may read every Catalog Copy. Returns when to try again, if it
-    /// is to be.
+    /// go wait on it (`forget::show_whole`), and tells `fri status` why it
+    /// is not. A try that stopped at a cheap check is made again after
+    /// `retry`; one that read every Catalog Copy, or failed reading one,
+    /// after `retry`, then twice as long after each, up to a day. Returns
+    /// when to try again, if it is to be.
     fn show_whole(&mut self, here: &ThisDevice) -> Option<Instant> {
+        let shared = self.shared.clone();
+        let waiting = forget::waiting_on_whole(here).unwrap_or(0);
+        if waiting == 0 {
+            shared.health.set_pinned(None);
+            self.show_at = None;
+            return None;
+        }
         if self.show_at.is_some_and(|at| at > Instant::now()) {
             return self.show_at;
         }
-        self.show_at = None;
-        if !forget::waits_on_whole(here).unwrap_or(false) {
-            return None;
-        }
-        let shared = &self.shared;
-        let links = &shared.here.links;
-        let shown_by = |device| links.shown_whole_by(device);
-        let copies = StoreCopies(shared);
-        let shown = tokio::runtime::Handle::current()
-            .block_on(forget::show_whole(here, &shown_by, &copies));
-        match shown {
-            Ok(true) => {
+        let copies = StoreCopies(&shared);
+        let shown = tokio::runtime::Handle::current().block_on(forget::show_whole(
+            here,
+            &shared.here.links,
+            &copies,
+        ));
+        let (why, read) = match shown {
+            Ok(forget::Shown::Whole) => {
                 self.show_failed = None;
                 self.show_wait = None;
+                self.show_at = None;
+                shared.health.set_pinned(None);
                 eprintln!(
                     "fridrive-agent: every other Catalog was shown to hold no change of this \
                      Device's that its Catalog lacks: the Vault frees chunks held from before \
@@ -1431,18 +1476,29 @@ impl Mover {
                 );
                 return None;
             }
-            Ok(false) => {}
-            Err(e) => {
-                if self.show_failed.as_ref() != Some(&e) {
-                    eprintln!("fridrive-agent: cannot show the Catalog whole yet: {e}");
-                }
-                self.show_failed = Some(e);
-            }
+            Ok(forget::Shown::Not(not, read)) => (Ok(not), read),
+            Err(e) => (Err(e), true),
+        };
+        let said = match &why {
+            Ok(not) => not.to_string(),
+            Err(e) => format!("a Store could not be read: {e}"),
+        };
+        // Said once, while it stays the same.
+        if self.show_failed.as_ref() != Some(&said) {
+            eprintln!(
+                "fridrive-agent: the Vault keeps the space of {waiting} Versions let go, as \
+                 the Catalog is not shown whole yet: {said}"
+            );
         }
-        let wait = self
-            .show_wait
-            .map_or(shared.retry, |w| (w * 2).min(SHOW_AT_MOST));
-        self.show_wait = Some(wait);
+        shared
+            .health
+            .set_pinned(Some(pinned(waiting, why.as_ref().ok(), said.clone())));
+        self.show_failed = Some(said);
+        let wait = match read {
+            true => (self.show_wait).map_or(shared.retry, |w| (w * 2).min(SHOW_AT_MOST)),
+            false => shared.retry,
+        };
+        self.show_wait = read.then_some(wait);
         self.show_at = Some(Instant::now() + wait);
         self.show_at
     }

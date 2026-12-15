@@ -269,6 +269,12 @@ impl Mailbox {
                     }
                 };
                 let letter = open(&self.library_key, &name, &bytes)
+                    .inspect(|l| {
+                        // It may hold a change the Catalog lacks (ADR 0027).
+                        if !devices.contains(&l.from) && !removed.contains(&l.from) {
+                            self.links.heard_from(l.from);
+                        }
+                    })
                     .and_then(|l| match l.to == self.device {
                         true => Ok(l),
                         false => Err("it is for another Device".into()),
@@ -487,6 +493,24 @@ fn names(listed: &[Listed], pick: impl Fn(&str, &str) -> bool) -> Vec<PackName> 
         })
         .map(|l| l.name.clone())
         .collect()
+}
+
+/// The changes of every letter in `store` that opens, whoever it is for,
+/// each as a change log: one not taken in yet may hold changes its
+/// writer's Catalog lost since (ADR 0027).
+pub(crate) fn every_letter(
+    store: &dyn Store,
+    library_key: &[u8; 32],
+) -> fridrive_store::Result<Vec<Vec<u8>>> {
+    let mut found = Vec::new();
+    for name in names(&store.list()?, |_, _| true) {
+        if let Some(bytes) = store.get(&name)?
+            && let Ok(letter) = open(library_key, &name, &bytes)
+        {
+            found.push(letter.ops.to_bytes());
+        }
+    }
+    Ok(found)
 }
 
 /// The tag a letter's name gives `device` in this Library.
