@@ -1392,6 +1392,14 @@ impl Vault {
     /// of `stores`, for good: a Catalog restored from a backup may no
     /// longer name one, which may yet hold a change the Catalog lacks.
     pub fn saw(&mut self, devices: &[[u8; 32]], stores: &[[u8; 16]]) -> Result<()> {
+        // Written, and synced, only when one is new: the Mover tells it
+        // every Device and Store at every round.
+        let (seen_devices, seen_stores) = self.seen()?;
+        let new = devices.iter().any(|d| !seen_devices.contains(d))
+            || stores.iter().any(|s| !seen_stores.contains(s));
+        if !new {
+            return Ok(());
+        }
         let tx = self.index.transaction()?;
         for id in devices {
             tx.execute("INSERT OR IGNORE INTO seen_devices (id) VALUES (?1)", [id])?;
