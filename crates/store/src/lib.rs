@@ -19,7 +19,8 @@ mod catalog;
 mod proton;
 
 pub use catalog::{
-    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, padded, put_catalog,
+    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, every_catalog_copy, padded,
+    put_catalog,
 };
 pub use proton::ProtonDrive;
 

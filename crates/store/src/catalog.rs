@@ -310,6 +310,22 @@ pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found
     Ok(found)
 }
 
+/// The change log of every generation of every Catalog Copy in `store`
+/// that opens, each up to its first change that does not: all that any
+/// Catalog Copy there still gives, older generations too (ADR 0027).
+/// Fails only when the Store cannot be read.
+pub fn every_catalog_copy(store: &dyn Store, library_key: &[u8; 32]) -> Result<Vec<Vec<u8>>> {
+    let mut found = Vec::new();
+    for generations in held(store)?.values() {
+        for steps in generations.values() {
+            if let Ok(Some((copy, _))) = read_generation(store, library_key, steps)? {
+                found.push(copy.catalog);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// What `catalog_copies` found in a Store.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Found {

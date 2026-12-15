@@ -15,7 +15,7 @@ mod log;
 mod rewind;
 mod standing;
 
-pub use log::{Frontier, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
+pub use log::{Frontier, Heads, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
 
 use standing::Standing;
 
@@ -2140,6 +2140,18 @@ impl Catalog {
     /// Catalog's `ops_after`.
     pub fn frontier(&self) -> Result<Frontier> {
         log::frontier(&self.lock())
+    }
+
+    /// The newest change this Catalog holds of each Device, or only of
+    /// `device`, by number and signature (ADR 0027).
+    pub fn heads(&self, device: Option<DeviceId>) -> Result<Heads> {
+        log::heads(&self.lock(), device)
+    }
+
+    /// Whether this Catalog holds every change `heads` names, the very
+    /// same, and so every change before them.
+    pub fn holds_heads(&self, heads: &Heads) -> Result<bool> {
+        log::holds(&self.lock(), heads)
     }
 
     /// Every change this Catalog holds that `theirs` lacks.

@@ -12,13 +12,19 @@
 //! found by their ids alone. A Version written meanwhile is either
 //! recorded by then, and so read again, or not settled yet, and so kept by
 //! the Vault itself.
+//!
+//! Chunks the Vault pinned, as it held them before it counted its writes,
+//! go only on the Catalog's word, and only once [`show_whole`] has shown
+//! the Catalog lacks no change of this Device's that another Catalog holds,
+//! while it still holds what it held then (ADR 0027).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use fridrive_catalog::{
-    AllVersions, Catalog, DeviceId, HeldIn, JobKind, Jobs, LostByAnother, Removed, StoreId,
-    StoreRecord, Stores, VersionById, VersionId, VersionIds,
+    AllVersions, Catalog, DeviceId, Devices, Frontier, Heads, HeldIn, JobKind, Jobs, LostByAnother,
+    OpBatch, Removed, RetiredStores, StoreId, StoreKind, StoreRecord, Stores, VersionById,
+    VersionId, VersionIds,
 };
 use fridrive_vault::{Forgetting, Forgot, Vault, Version};
 
@@ -55,6 +61,8 @@ pub(crate) struct Read {
     plan: Forgetting,
     /// The id of every Version read.
     seen: HashSet<VersionId>,
+    /// Pinned chunks go on the Catalog's word.
+    whole: bool,
 }
 
 /// Forgets the Versions of `let_go` it may: [`read`], then [`finish`].
@@ -105,6 +113,7 @@ pub(crate) fn read(here: &ThisDevice, let_go: &HashSet<VersionId>) -> Result<Wai
     if gone.is_empty() {
         return Ok(Waiting::Nothing(again));
     }
+    let whole = whole(here)?;
     let mut known = HashMap::new();
     for v in &gone {
         if let Some(recorded) = catalog.read(VersionById(*v)).map_err(fail)? {
@@ -116,7 +125,7 @@ pub(crate) fn read(here: &ThisDevice, let_go: &HashSet<VersionId>) -> Result<Wai
     let dropped: Vec<([u8; 16], Version)> = (known.iter())
         .map(|(v, version)| (v.0, version.clone()))
         .collect();
-    let mut plan = (lock(here.vault).forgetting(&dropped)).map_err(|e| e.to_string())?;
+    let mut plan = (lock(here.vault).forgetting(&dropped, whole)).map_err(|e| e.to_string())?;
     // Every other Version the Catalog knows is kept, whatever its File: a
     // Version held here, lost by another Device's word, or nowhere at all
     // costs only space.
@@ -141,6 +150,7 @@ pub(crate) fn read(here: &ThisDevice, let_go: &HashSet<VersionId>) -> Result<Wai
         gone,
         plan,
         seen,
+        whole,
     })))
 }
 
@@ -152,8 +162,12 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
         gone,
         mut plan,
         seen,
+        whole: was_whole,
     } = read;
     let catalog = here.catalog;
+    if was_whole && !whole(here)? {
+        return Err("the Catalog no longer holds what it held when shown whole".into());
+    }
     let mut vault = lock(here.vault);
     if stopped(here)? {
         return Ok(None);
@@ -200,6 +214,118 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
         forgot,
         done: again,
     }))
+}
+
+/// Whether pinned chunks go on the Catalog's word now: it was shown
+/// whole, that still counts, and the Catalog holds every change it held
+/// then, the very same (ADR 0027).
+pub(crate) fn whole(here: &ThisDevice) -> Result<bool, String> {
+    let at = lock(here.vault).whole_at().map_err(|e| e.to_string())?;
+    let Some((heads, true)) = at else {
+        return Ok(false);
+    };
+    let heads = Heads::from_bytes(&heads).map_err(fail)?;
+    here.catalog.holds_heads(&heads).map_err(fail)
+}
+
+/// Whether Versions let go, some of whose chunks only a pin kept, wait for
+/// the Catalog to be shown whole, and it is not.
+pub(crate) fn waits_on_whole(here: &ThisDevice) -> Result<bool, String> {
+    let held = lock(here.vault).pin_held().map_err(|e| e.to_string())?;
+    Ok(!held.is_empty() && !whole(here)?)
+}
+
+/// The Versions let go, some of whose chunks only a pin kept, once the
+/// Catalog is whole: to list as let go again, so they are forgotten on its
+/// word, then to give to `Vault::relisted`.
+pub(crate) fn to_let_go_again(here: &ThisDevice) -> Result<Vec<VersionId>, String> {
+    let held = lock(here.vault).pin_held().map_err(|e| e.to_string())?;
+    if held.is_empty() || !whole(here)? {
+        return Ok(Vec::new());
+    }
+    Ok(held.into_iter().map(VersionId).collect())
+}
+
+/// Every Catalog Copy, of every generation, a Store holds, each as the
+/// change log it gives.
+pub(crate) type Copies<'a> = &'a dyn Fn(&StoreRecord) -> Result<Vec<Vec<u8>>, String>;
+
+/// Shows the Catalog whole, and has the Vault keep that, when it lacks no
+/// change of this Device's that another Catalog holds (ADR 0027): when
+/// every other Device in the Library has shown so since the Agent started
+/// (`shown_by`), none was ever removed, as one may hold such a change and
+/// hand it over still, and every Catalog Copy of every generation in each
+/// Store this Device reaches (`copies`) is taken in and shows none.
+///
+/// A change no Catalog holds names Versions no Device can ever read, so
+/// their chunks go on the Catalog's word as nobody's. Pinned chunks of the
+/// others go only when the Catalog, which then names them, keeps them no
+/// more. Never shown on a Device that stopped (ADR 0010), nor when the
+/// Catalog no longer holds what it held when last shown whole.
+pub(crate) async fn show_whole(
+    here: &ThisDevice<'_>,
+    shown_by: &dyn Fn(DeviceId) -> bool,
+    copies: Copies<'_>,
+) -> Result<bool, String> {
+    let catalog = here.catalog;
+    if stopped(here)? || !all_shown(here, shown_by)? {
+        return Ok(false);
+    }
+    let retired = catalog.read(RetiredStores).map_err(fail)?;
+    for store in catalog.read(Stores).map_err(fail)? {
+        let vault = matches!(store.kind, StoreKind::Vault { .. });
+        if vault || retired.contains(&store.store) || !(here.reaches)(&store) {
+            continue;
+        }
+        for bytes in copies(&store)? {
+            let ops = OpBatch::from_bytes(&bytes).map_err(fail)?;
+            catalog.merge(ops).await.map_err(fail)?;
+        }
+    }
+    // A Copy may have shown this Device rolled back, or named another.
+    if stopped(here)? || !all_shown(here, shown_by)? {
+        return Ok(false);
+    }
+    let heads = catalog.heads(None).map_err(fail)?;
+    let mut vault = lock(here.vault);
+    if let Some((before, _)) = vault.whole_at().map_err(|e| e.to_string())? {
+        let before = Heads::from_bytes(&before).map_err(fail)?;
+        if !catalog.holds_heads(&before).map_err(fail)? {
+            return Ok(false);
+        }
+    }
+    vault
+        .shown_whole(&heads.to_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Whether another Device shows, in a sync round this one asked, that it
+/// holds no change `catalog`, this Device's (`me`), lacks: every change
+/// its Frontier named when the round started (`theirs`) is held here, and
+/// the newest of this Device's own that it held once it took this one's
+/// in (`heads`) is held here with the same signature, so every one before
+/// it too, the very same.
+pub(crate) fn shows_whole(
+    catalog: &Catalog,
+    me: DeviceId,
+    theirs: &Frontier,
+    heads: &Heads,
+) -> bool {
+    heads.only_of(me)
+        && catalog.holds_heads(heads).unwrap_or(false)
+        && (catalog.frontier()).is_ok_and(|ours| ours.includes(theirs))
+}
+
+/// Whether no Device was ever removed and every other one in the Library
+/// showed it holds no change this Catalog lacks.
+fn all_shown(here: &ThisDevice, shown_by: &dyn Fn(DeviceId) -> bool) -> Result<bool, String> {
+    if !here.catalog.read(Removed).map_err(fail)?.is_empty() {
+        return Ok(false);
+    }
+    Ok((here.catalog.read(Devices).map_err(fail)?.into_iter())
+        .filter(|d| *d != here.device)
+        .all(shown_by))
 }
 
 fn stopped(here: &ThisDevice) -> Result<bool, String> {
@@ -452,7 +578,9 @@ mod tests {
             let recorded = catalog.read(VersionById(*v)).map_err(fail)?.unwrap();
             busy_versions.push(parsed(*v, &recorded.content)?);
         }
-        let mut plan = vault.forgetting(&dropped).map_err(|e| e.to_string())?;
+        let mut plan = vault
+            .forgetting(&dropped, false)
+            .map_err(|e| e.to_string())?;
         for version in &keep {
             plan.keep(version).map_err(|e| e.to_string())?;
         }
@@ -948,5 +1076,274 @@ mod tests {
             held_now < Duration::from_secs(1),
             "the Vault is held too long"
         );
+    }
+
+    /// Two Versions of one File, the second the first with 6 MB more,
+    /// written into the Vault in `dir` by an Agent from before the Vault
+    /// counted its writes: every chunk of theirs is pinned once it opens
+    /// again. Each with its contents.
+    fn pinned_versions(dir: &Path) -> [(Version, Vec<u8>); 2] {
+        let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+        let key = vault.new_file_key().unwrap();
+        let first = noise(3_000_000, 91);
+        let second = [first.clone(), noise(6_000_000, 92)].concat();
+        let mut written = Vec::new();
+        for content in [first, second] {
+            let version = vault.write(&key, content.as_slice()).unwrap();
+            // As written counting nothing.
+            vault.discard(&version).unwrap();
+            vault.close().unwrap();
+            written.push((version, content));
+        }
+        written.try_into().unwrap()
+    }
+
+    impl World {
+        /// Records `version` of `file` held in the Vault, as an Agent from
+        /// before the count did.
+        async fn held_before(&self, file: FileId, version: &Version) -> VersionId {
+            let id = VersionId::new();
+            (self.record(vec![
+                Fact::VersionAdded {
+                    file,
+                    version: id,
+                    path: PathBuf::from("/saved"),
+                    content: serde_json::to_vec(version).unwrap(),
+                    size: 1,
+                    modified_ms: 1,
+                },
+                Fact::CopyAdded {
+                    version: id,
+                    store: self.store,
+                },
+            ]))
+            .await;
+            id
+        }
+
+        /// Shows the Catalog whole, if it is, when every other Device
+        /// showed it holds no change this one lacks, or none did, and the
+        /// Store this Device reaches holds Catalog Copies of `copies`.
+        async fn show(&self, others_shown: bool, copies: Vec<Vec<u8>>) -> bool {
+            let shown_by = move |_| others_shown;
+            let copies = move |_: &StoreRecord| Ok(copies.clone());
+            show_whole(&self.here(), &shown_by, &copies).await.unwrap()
+        }
+
+        /// The Versions to let go again once the Catalog is whole, listed.
+        fn let_go_again(&self) -> Vec<VersionId> {
+            let again = to_let_go_again(&self.here()).unwrap();
+            let ids: Vec<[u8; 16]> = again.iter().map(|v| v.0).collect();
+            lock(&self.vault).relisted(&ids).unwrap();
+            again
+        }
+
+        /// Forgets the Versions of `let_go`, returning how many bytes the
+        /// Vault gave back.
+        fn forget(&self, let_go: &[VersionId]) -> u64 {
+            let let_go = let_go.iter().copied().collect();
+            forget(&self.here(), &let_go)
+                .unwrap()
+                .map_or(0, |f| f.forgot.freed)
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_chunks_go_on_the_catalogs_word_once_every_other_device_shows_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, first), (v2, _)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let other = DeviceKey::from_bytes(&[8; 32]).device();
+        world
+            .record(vec![Fact::DeviceApproved { device: other }])
+            .await;
+        let file = world.file("/a").await;
+        world.held_before(file, &v1).await;
+        let id2 = world.held_before(file, &v2).await;
+        world.release(id2).await;
+
+        // Let go while nothing showed the Catalog whole: its pins keep all,
+        // and it leaves the list until then.
+        assert_eq!(world.forget(&[id2]), 0);
+        assert!(world.let_go_again().is_empty());
+
+        assert!(world.show(true, Vec::new()).await);
+        // Let go again, on the Catalog's word: only what no Version it
+        // names needs goes, the second's own 6 MB.
+        assert_eq!(world.let_go_again(), vec![id2]);
+        let freed = world.forget(&[id2]);
+        assert!(freed >= 5_000_000, "freed {freed}");
+        assert_eq!(world.reads(&v1), Some(first));
+        assert!(world.let_go_again().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_device_offline_since_the_agent_started_keeps_the_catalog_from_being_shown_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, _), (v2, second)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let other = DeviceKey::from_bytes(&[8; 32]).device();
+        world
+            .record(vec![Fact::DeviceApproved { device: other }])
+            .await;
+        let file = world.file("/a").await;
+        let id1 = world.held_before(file, &v1).await;
+        world.held_before(file, &v2).await;
+        world.release(id1).await;
+        assert_eq!(world.forget(&[id1]), 0);
+
+        // It may hold a change of this Device's the Catalog lacks.
+        assert!(!world.show(false, Vec::new()).await);
+        assert!(waits_on_whole(&world.here()).unwrap());
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id1]), 0);
+        assert_eq!(world.reads(&v2), Some(second));
+    }
+
+    #[tokio::test]
+    async fn a_removed_device_keeps_the_catalog_from_being_shown_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, _), (v2, _)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let other = DeviceKey::from_bytes(&[8; 32]).device();
+        world
+            .record(vec![Fact::DeviceApproved { device: other }])
+            .await;
+        world
+            .record(vec![Fact::DeviceRemoved { device: other }])
+            .await;
+        let file = world.file("/a").await;
+        world.held_before(file, &v1).await;
+        let id2 = world.held_before(file, &v2).await;
+        world.release(id2).await;
+        assert_eq!(world.forget(&[id2]), 0);
+
+        // It may hold such a change, and still hand it over.
+        assert!(!world.show(true, Vec::new()).await);
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id2]), 0);
+    }
+
+    #[tokio::test]
+    async fn a_library_of_one_device_is_shown_whole_by_its_catalog_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, first), (v2, _)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        world.held_before(file, &v1).await;
+        let id2 = world.held_before(file, &v2).await;
+        world.release(id2).await;
+        assert_eq!(world.forget(&[id2]), 0);
+        // Its Store's Copy, as put before: nothing in it the Catalog lacks.
+        let copy = world.catalog.ops_after(&Default::default()).unwrap();
+
+        assert!(world.show(false, vec![copy.to_bytes()]).await);
+        assert_eq!(world.let_go_again(), vec![id2]);
+        assert!(world.forget(&[id2]) >= 5_000_000);
+        assert_eq!(world.reads(&v1), Some(first));
+    }
+
+    #[tokio::test]
+    async fn a_catalog_rolled_back_is_never_shown_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let vault = dir.path().join("vault");
+        let [(v1, _), (v2, second)] = pinned_versions(&vault);
+        let catalog = Db::File(home.join("library.sqlite"));
+        let mut world = World::with(&vault, catalog).await;
+        let file = world.file("/a").await;
+        let id1 = world.held_before(file, &v1).await;
+        world.release(id1).await;
+        assert_eq!(world.forget(&[id1]), 0);
+        let backup = dir.path().join("backup");
+        back_up(&home, &backup);
+        // The File's next Version, sharing the first's chunks, recorded
+        // and put in the Store's Catalog Copy, then lost with a restore.
+        world.held_before(file, &v2).await;
+        let copy = world.catalog.ops_after(&Default::default()).unwrap();
+        world.catalog = World::catalog(Db::File(backup.join("library.sqlite")));
+
+        // Every other Device may show nothing lacking, but the Copy does:
+        // the Device stops (ADR 0010), and nothing pinned goes.
+        assert!(!world.show(true, vec![copy.to_bytes()]).await);
+        assert!(world.catalog.stopped().unwrap().is_some());
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.reads(&v2), Some(second));
+    }
+
+    #[tokio::test]
+    async fn a_catalog_rolled_back_behind_where_it_was_shown_whole_frees_nothing_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let vault = dir.path().join("vault");
+        let [(v1, _), (v2, second)] = pinned_versions(&vault);
+        let catalog = Db::File(home.join("library.sqlite"));
+        let mut world = World::with(&vault, catalog).await;
+        let file = world.file("/a").await;
+        let id1 = world.held_before(file, &v1).await;
+        world.release(id1).await;
+        assert_eq!(world.forget(&[id1]), 0);
+        let backup = dir.path().join("backup");
+        back_up(&home, &backup);
+        world.held_before(file, &v2).await;
+        assert!(world.show(true, Vec::new()).await);
+
+        // Restored from before: the Catalog lacks what it held when shown
+        // whole, the second Version, which shares the first's chunks.
+        world.catalog = World::catalog(Db::File(backup.join("library.sqlite")));
+        assert!(!whole(&world.here()).unwrap());
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id1]), 0);
+        assert_eq!(world.reads(&v2), Some(second));
+        // Nor is it shown whole again while it lacks that.
+        assert!(!world.show(true, Vec::new()).await);
+    }
+
+    #[tokio::test]
+    async fn a_device_holding_a_change_of_this_ones_the_catalog_lacks_shows_it_not_whole() {
+        let me = DeviceKey::from_bytes(&[7; 32]).device();
+        let other = DeviceKey::from_bytes(&[8; 32]).device();
+        let theirs = Catalog::open(
+            Db::Memory,
+            LibraryId([4; 16]),
+            DeviceKey::from_bytes(&[8; 32]),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let approve = Fact::DeviceApproved { device: me };
+        theirs.record(Origin::User, vec![approve]).await.unwrap();
+        let rule = |min_copies| Fact::RuleSet {
+            min_copies,
+            media: 1,
+            offsite: 0,
+        };
+        // This Device made a change, the other took it in, and this one's
+        // Catalog was then rolled back and made another under its number.
+        let before = World::catalog(Db::Memory);
+        before.record(Origin::User, vec![rule(2)]).await.unwrap();
+        (theirs.merge(before.ops_after(&Default::default()).unwrap()))
+            .await
+            .unwrap();
+        let catalog = World::catalog(Db::Memory);
+        catalog.record(Origin::User, vec![rule(3)]).await.unwrap();
+        let other_ops = theirs.ops_after(&catalog.frontier().unwrap()).unwrap();
+        catalog.merge(other_ops).await.unwrap();
+
+        let heads = theirs.heads(Some(me)).unwrap();
+        let frontier = theirs.frontier().unwrap();
+        assert!(!shows_whole(&catalog, me, &frontier, &heads));
+        assert!(shows_whole(&before, me, &Frontier::default(), &heads));
+        // Nor does one whose changes are not all held here yet.
+        assert!(!shows_whole(&before, me, &frontier, &heads));
+        // Nor heads of another Device's changes.
+        let theirs_own = theirs.heads(Some(other)).unwrap();
+        assert!(!shows_whole(
+            &catalog,
+            me,
+            &Frontier::default(),
+            &theirs_own
+        ));
     }
 }

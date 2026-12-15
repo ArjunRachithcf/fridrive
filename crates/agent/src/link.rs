@@ -34,7 +34,9 @@
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
-//!   once it has taken them in.
+//!   once it has taken them in, then with the newest of the asker's own
+//!   changes it holds, by number and signature (ADR 0027), which a Device
+//!   from before that sends not.
 //! - `fridrive/get/1`: an approved Device asks for one Version's contents
 //!   (its File's id and its own id) and the Device asked sends them from
 //!   its Vault. The asker writes them into its own Vault and checks they
@@ -108,7 +110,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, LastSent, OpBatch, Origin, Removed,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, Heads, LastSent, OpBatch, Origin, Removed,
     StoreId, VersionId, Versions,
 };
 use fridrive_vault::Vault;
@@ -546,6 +548,9 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
+    /// The Devices that showed, in a sync this one asked since the Agent
+    /// started, that they hold no change this Catalog lacks (ADR 0027).
+    shown_whole_by: Mutex<std::collections::BTreeSet<DeviceId>>,
     /// What this Device sent each other one in the rounds that went
     /// through, since when, asking (`true`) and answering apart: each is
     /// one round after another, so the other's Frontier at the next round
@@ -579,6 +584,7 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
+            shown_whole_by: Mutex::default(),
             sent: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
@@ -1003,6 +1009,27 @@ impl Links {
         level.get(&device).cloned()
     }
 
+    /// Whether `device` showed, in a sync this Device asked of it since the
+    /// Agent started, that it holds no change this Catalog lacks: every
+    /// change its Frontier named then is held here, and the newest of this
+    /// Device's own that it held is held here with the same signature, so
+    /// every one before it too, the very same (ADR 0027).
+    pub fn shown_whole_by(&self, device: DeviceId) -> bool {
+        (self.shared.shown_whole_by.lock().expect("never poisoned")).contains(&device)
+    }
+
+    /// `device` answered a sync round, having said it holds `theirs` when
+    /// it started, with `heads`, the newest of this Device's changes it
+    /// holds after taking this one's in.
+    fn shows(&self, device: DeviceId, theirs: &Frontier, heads: Option<Heads>) {
+        let Some(heads) = heads else {
+            return;
+        };
+        if crate::forget::shows_whole(&self.catalog, self.device(), theirs, &heads) {
+            (self.shared.shown_whole_by.lock().expect("never poisoned")).insert(device);
+        }
+    }
+
     /// A sync with `device` went through, in which it said it holds `holds`.
     fn went_through(&self, device: DeviceId, holds: Frontier) {
         (self.shared.level.lock().expect("never poisoned")).insert(device, holds);
@@ -1298,6 +1325,14 @@ impl Links {
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
             self.note(sent);
+            // Then the newest of this Device's changes it holds; a Device
+            // from before sends none, and shows nothing.
+            let heads = tokio::time::timeout(CLOSE_WAIT, read_blob(&mut recv, MAX_SMALL))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|bytes| Heads::from_bytes(&bytes).ok());
+            self.shows(device, &theirs, heads);
             Ok((here, moved, u64::from_le_bytes(added), theirs))
         }
         .await;
@@ -2054,6 +2089,12 @@ impl Serving {
         // learns of it: a batch the asker still failed to take in is one
         // lost, and `next_batch` leaves out only changes untaken twice.
         self.links.note(sent);
+        // The newest of the asker's own changes held here, so it can tell
+        // this Catalog holds none it lacks (ADR 0027). An asker from
+        // before reads no further, and may be gone already.
+        if let Ok(heads) = self.links.catalog.heads(Some(device)) {
+            let _ = write_blob(&mut send, &heads.to_bytes()).await;
+        }
         send.finish().map_err(|e| e.to_string())?;
         // It reached this Device, and holds at least what it said, at
         // every round, level or not: that keeps it from counting as

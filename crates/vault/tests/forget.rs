@@ -124,7 +124,7 @@ fn forget_as(
     keep: &[Version],
     busy: &[Version],
 ) -> fridrive_vault::Result<Forgot> {
-    let mut plan = vault.forgetting(let_go)?;
+    let mut plan = vault.forgetting(let_go, false)?;
     for version in keep {
         plan.keep(version)?;
     }
@@ -1103,4 +1103,125 @@ fn chunks_an_agent_from_before_163_stored_meanwhile_are_never_forgotten() {
     let forgot = forget_as(&mut vault, &[([3; 16], y)], &[], &[]).unwrap();
     assert_eq!(forgot.freed, 0);
     assert_eq!(read(&vault, &x), content);
+}
+
+/// A Vault in `dir` from before it counted its writes, holding two
+/// Versions of one File sharing every chunk but the first, opened again:
+/// every chunk it holds is pinned.
+fn pinned_versions(dir: &Path, seed: u64) -> (Vault, [(Version, Vec<u8>); 2]) {
+    let versions = {
+        let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+        two_versions(&mut vault, seed).1
+    };
+    alter_index(
+        dir,
+        "DROP TABLE puts; DROP TABLE let_go; DROP TABLE counted; DROP TABLE pinned;",
+    );
+    (Vault::open(dir, &LIBRARY_KEY).unwrap(), versions)
+}
+
+/// Forgets `let_go`, keeping `keep`, as the Catalog shown whole says.
+fn forget_shown_whole(vault: &mut Vault, let_go: &[Version], keep: &[Version]) -> Forgot {
+    let let_go: Vec<_> = let_go.iter().map(|v| (id_of(v), v.clone())).collect();
+    let mut plan = vault.forgetting(&let_go, true).unwrap();
+    for version in keep {
+        plan.keep(version).unwrap();
+    }
+    vault.forget(plan, &[]).unwrap()
+}
+
+#[test]
+fn pinned_chunks_of_a_version_let_go_go_once_the_catalog_is_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, [(v1, first), (v2, _)]) = pinned_versions(dir.path(), 71);
+
+    // Forgotten while nothing showed the Catalog whole: the pins keep all,
+    // and the Version is named to let go again once it is.
+    let forgot = forget(&mut vault, std::slice::from_ref(&v2), &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(vault.pin_held().unwrap(), vec![id_of(&v2)]);
+    vault.relisted(&[id_of(&v2)]).unwrap();
+    assert!(vault.pin_held().unwrap().is_empty());
+    // Shown whole, but the word asked for is not given: still nothing.
+    vault.shown_whole(b"heads").unwrap();
+    let forgot = forget(&mut vault, std::slice::from_ref(&v2), &[], &[]).unwrap();
+    assert_eq!(forgot.freed, 0);
+
+    // On the Catalog's word, which still keeps the first Version.
+    forget_shown_whole(
+        &mut vault,
+        std::slice::from_ref(&v2),
+        std::slice::from_ref(&v1),
+    );
+    assert_eq!(read(&vault, &v1), first);
+    // The first let go too: its space comes back.
+    let forgot = forget_shown_whole(&mut vault, std::slice::from_ref(&v1), &[]);
+    assert!(forgot.freed >= 3 * MIB as u64, "freed {}", forgot.freed);
+    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), true)));
+}
+
+#[test]
+fn a_pinned_chunk_a_version_written_since_put_stays_while_that_version_is_not_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, [(v1, first), (v2, _)]) = pinned_versions(dir.path(), 72);
+    // The first's contents written again since, as a new Version: it puts
+    // every chunk, which the Catalog, rolled back since, may not name.
+    let key = v1.key().clone();
+    let again = vault.write(&key, first.as_slice()).unwrap();
+    settled_as(&mut vault, [9; 16], &again);
+    vault.close().unwrap();
+    vault.shown_whole(b"heads").unwrap();
+
+    let forgot = forget_shown_whole(&mut vault, &[v1.clone(), v2], &[]);
+    assert_eq!(read(&vault, &again), first);
+    assert!(forgot.freed < 3 * MIB as u64);
+    // Let go too, its put is answered, but the Catalog keeps the first.
+    let mut plan = vault.forgetting(&[([9; 16], again)], true).unwrap();
+    plan.keep(&v1).unwrap();
+    assert_eq!(vault.forget(plan, &[]).unwrap().freed, 0);
+    // Then the first, kept no more: its space comes back.
+    let forgot = forget_shown_whole(&mut vault, std::slice::from_ref(&v1), &[]);
+    assert!(forgot.freed >= 3 * MIB as u64, "freed {}", forgot.freed);
+}
+
+#[test]
+fn pinned_chunks_stay_once_another_agent_stored_chunks_after_the_catalog_was_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir.path(), 73);
+    vault.shown_whole(b"heads").unwrap();
+    let key = v1.key().clone();
+    let x = vault.write(&key, noise(3 * MIB, 74).as_slice()).unwrap();
+    vault.settle(&x);
+    vault.close().unwrap();
+    drop(vault);
+    // An Agent from before #163 wrote the last Version, counting nothing.
+    alter_index(dir.path(), "DELETE FROM puts;");
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), false)));
+    let forgot = forget_shown_whole(&mut vault, &[v1, v2], &[]);
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(read(&vault, &x), noise(3 * MIB, 74));
+}
+
+#[test]
+fn a_write_discarded_here_leaves_the_catalogs_word_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, [(v1, first), (v2, _)]) = pinned_versions(dir.path(), 75);
+    vault.shown_whole(b"heads").unwrap();
+    let torn = vault
+        .write(v1.key(), noise(2 * MIB, 76).as_slice())
+        .unwrap();
+    vault.discard(&torn).unwrap();
+    vault.close().unwrap();
+    drop(vault);
+
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), true)));
+    forget_shown_whole(
+        &mut vault,
+        std::slice::from_ref(&v2),
+        std::slice::from_ref(&v1),
+    );
+    assert_eq!(read(&vault, &v1), first);
 }

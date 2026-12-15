@@ -310,6 +310,68 @@ impl Frontier {
     }
 }
 
+/// The newest change a Catalog holds of each Device, by number and
+/// signature. Each change names the signature of the one before it, so a
+/// Catalog that holds these holds every change before them too, the very
+/// same ones (ADR 0027).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Heads(BTreeMap<DeviceId, (u64, [u8; 64])>);
+
+impl Heads {
+    /// The Heads as bytes, to keep or carry over a Link.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Vec::new();
+        put_u64(&mut w, self.0.len() as u64);
+        for (device, (seq, sig)) in &self.0 {
+            w.extend_from_slice(&device.0);
+            put_u64(&mut w, *seq);
+            w.extend_from_slice(sig);
+        }
+        w
+    }
+
+    /// Reads Heads made by `to_bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Heads> {
+        let mut r = Reader(bytes);
+        let n = r.u64()?;
+        let mut heads = BTreeMap::new();
+        for _ in 0..n {
+            heads.insert(DeviceId(r.array()?), (r.u64()?, r.array()?));
+        }
+        r.end()?;
+        Ok(Heads(heads))
+    }
+
+    /// Whether these name no Device's changes but `device`'s.
+    pub fn only_of(&self, device: DeviceId) -> bool {
+        self.0.keys().all(|d| *d == device)
+    }
+}
+
+/// The newest op of each Device the log holds, or only of `device`.
+pub(crate) fn heads(db: &Connection, device: Option<DeviceId>) -> Result<Heads> {
+    let mut heads = BTreeMap::new();
+    for (device, seq) in frontier(db)?.0 {
+        if let Some(sig) = stored_sig(db, device, seq)? {
+            heads.insert(device, (seq, sig));
+        }
+    }
+    if let Some(only) = device {
+        heads.retain(|d, _| *d == only);
+    }
+    Ok(Heads(heads))
+}
+
+/// Whether the log holds every op `heads` names, each with its signature.
+pub(crate) fn holds(db: &Connection, heads: &Heads) -> Result<bool> {
+    for (device, (seq, sig)) in &heads.0 {
+        if stored_sig(db, *device, *seq)? != Some(*sig) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeReport {
     /// How many ops were new here. Duplicates are left out, and so are ops

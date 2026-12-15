@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fridrive_store::{
     CatalogCopy, Error, Fake, LocalDisk, Pack, PackName, Store, add_to_catalog, catalog_copies,
-    put_catalog,
+    every_catalog_copy, put_catalog,
 };
 use fridrive_vault::{Vault, Version, read_packed};
 
@@ -180,6 +180,27 @@ fn the_newest_catalog_copy_is_read_and_the_one_before_it_kept() {
     let names = catalog_names(&store);
     assert_eq!(names.len(), 2, "the first is removed");
     assert!(names[0].contains("-00000002-") && names[1].contains("-00000003-"));
+}
+
+#[test]
+fn every_generation_kept_is_read_with_its_changes() {
+    let store = Fake::default();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let vault = Vault::open(vault_dir.path(), &LIBRARY_KEY).unwrap();
+    let copy = |catalog: &[u8]| CatalogCopy {
+        catalog: catalog.to_vec(),
+        map: vault.map().unwrap(),
+    };
+    let written = put_catalog(&store, &LIBRARY_KEY, &copy(b"first")).unwrap();
+    add_to_catalog(&store, &LIBRARY_KEY, &written, &copy(b" and more")).unwrap();
+    put_catalog(&store, &LIBRARY_KEY, &copy(b"second")).unwrap();
+
+    // The newest alone is what recovery reads; the one kept before it
+    // may still hold changes the newest lacks.
+    assert_eq!(
+        every_catalog_copy(&store, &LIBRARY_KEY).unwrap(),
+        vec![b"first and more".to_vec(), b"second".to_vec()]
+    );
 }
 
 /// A Catalog Copy on a local disk, with the file of each of its packs.

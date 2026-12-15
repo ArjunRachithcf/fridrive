@@ -231,7 +231,7 @@ use fridrive_catalog::{
     StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
-use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies};
+use fridrive_store::{LocalDisk, PackMap, PackName, Store, catalog_copies, every_catalog_copy};
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
@@ -384,6 +384,8 @@ pub fn start(
             catalog_waited: None,
             forget_at: None,
             forget_failed: None,
+            show_at: None,
+            show_failed: None,
         }
     };
     let mut mover = fresh();
@@ -1061,6 +1063,11 @@ struct Mover {
     forget_at: Option<Instant>,
     /// The last reason the Vault could not forget, said once.
     forget_failed: Option<String>,
+    /// When to try showing the Catalog whole again, so pinned chunks may
+    /// go (ADR 0027), after a try that could not; and why the last failed,
+    /// said once.
+    show_at: Option<Instant>,
+    show_failed: Option<String>,
 }
 
 impl Mover {
@@ -1291,13 +1298,13 @@ impl Mover {
     /// yet stored and what is being read, as by another Device
     /// downloading it. Nothing is forgotten on a Device that stopped or
     /// was removed. Returns when to look again, if before the next change.
+    ///
+    /// The Vault's pinned chunks of Versions let go, which only their pin
+    /// kept, are forgotten too, on the Catalog's word, once it is shown
+    /// whole (ADR 0027).
     fn forget(&mut self) -> Option<Duration> {
         let shared = self.shared.clone();
         let let_go = lock(&shared.let_go).clone();
-        let due = self.forget_at.is_none_or(|at| at <= Instant::now());
-        if let_go.is_empty() || !due {
-            return (self.forget_at).map(|at| at.saturating_duration_since(Instant::now()));
-        }
         let reaches = |s: &StoreRecord| Reached::of(&shared.library, s, shared.device).is_some();
         let here = ThisDevice {
             catalog: &shared.catalog,
@@ -1306,6 +1313,27 @@ impl Mover {
             vault_store: shared.here.vault_store,
             reaches: &reaches,
         };
+        let showing = self.show_whole(&here);
+        let mut let_go = let_go;
+        // Let go again once the Catalog is whole, to go on its word.
+        if let Ok(again) = forget::to_let_go_again(&here)
+            && !again.is_empty()
+        {
+            shared.let_go(&again);
+            let ids: Vec<[u8; 16]> = again.iter().map(|v| v.0).collect();
+            if let Err(e) = lock(&shared.vault).relisted(&ids) {
+                eprintln!("fridrive-agent: cannot keep what the Vault let go again: {e}");
+            }
+            let_go = lock(&shared.let_go).clone();
+        }
+        let due = self.forget_at.is_none_or(|at| at <= Instant::now());
+        if let_go.is_empty() || !due {
+            return [self.forget_at, showing]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|at| at.saturating_duration_since(Instant::now()));
+        }
         let ids: HashSet<VersionId> = let_go.iter().map(|id| VersionId(*id)).collect();
         match forget::forget(&here, &ids) {
             Ok(None) => {}
@@ -1331,7 +1359,54 @@ impl Mover {
                 self.forget_at = Some(Instant::now() + shared.retry);
             }
         }
-        (self.forget_at).map(|at| at.saturating_duration_since(Instant::now()))
+        [self.forget_at, showing]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Tries to show the Catalog whole while pinned chunks of Versions let
+    /// go wait on it (`forget::show_whole`), at most once each `retry`
+    /// while it cannot. Returns when to try again, if it is to be.
+    fn show_whole(&mut self, here: &ThisDevice) -> Option<Instant> {
+        if self.show_at.is_some_and(|at| at > Instant::now()) {
+            return self.show_at;
+        }
+        self.show_at = None;
+        if !forget::waits_on_whole(here).unwrap_or(false) {
+            return None;
+        }
+        let shared = &self.shared;
+        let links = &shared.here.links;
+        let shown_by = |device| links.shown_whole_by(device);
+        let copies = |store: &StoreRecord| {
+            let reached = (Reached::of(&shared.library, store, shared.device))
+                .ok_or("a Store this Device does not reach")?;
+            every_catalog_copy(&reached, &shared.library_key).map_err(|e| e.to_string())
+        };
+        let shown = tokio::runtime::Handle::current()
+            .block_on(forget::show_whole(here, &shown_by, &copies));
+        match shown {
+            Ok(true) => {
+                self.show_failed = None;
+                eprintln!(
+                    "fridrive-agent: every other Catalog was shown to hold no change of this \
+                     Device's that its Catalog lacks: the Vault frees chunks held from before \
+                     it counted its writes on the Catalog's word"
+                );
+                return None;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if self.show_failed.as_ref() != Some(&e) {
+                    eprintln!("fridrive-agent: cannot show the Catalog whole yet: {e}");
+                }
+                self.show_failed = Some(e);
+            }
+        }
+        self.show_at = Some(Instant::now() + shared.retry);
+        self.show_at
     }
 
     /// Closes the Vault's pack being filled when `m`'s Version needs it and

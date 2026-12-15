@@ -706,7 +706,7 @@ fn forget_every_version(home: &Path) -> (u64, u64) {
         let_go.push((p.version.0, version));
     }
     vault.close().unwrap();
-    let plan = vault.forgetting(&let_go).unwrap();
+    let plan = vault.forgetting(&let_go, false).unwrap();
     (vault.forget(plan, &[]).unwrap().freed, held)
 }
 
