@@ -269,8 +269,9 @@ pub(crate) trait Peers {
     fn last_round(&self, device: DeviceId) -> Option<(Frontier, Option<Heads>)>;
     /// Every Device heard of in this run that may hold a change this
     /// Catalog lacks, wherever it is named: every Device that asked to
-    /// sync or wrote a letter, and every one kept in `addresses.json`.
-    fn heard(&self) -> Vec<DeviceId>;
+    /// sync or wrote a letter, and every one kept in `addresses.json`;
+    /// `None` when more were heard than the Links keep.
+    fn heard(&self) -> Option<Vec<DeviceId>>;
 }
 
 /// Why the Catalog is not shown whole (ADR 0027).
@@ -290,6 +291,8 @@ pub(crate) enum NotWhole {
     UnknownStore(StoreId),
     /// How many pinned chunks no Version the Catalog holds names.
     Unnamed(usize),
+    /// More Devices were heard of in this run than the Links keep.
+    HeardTooMany,
 }
 
 impl std::fmt::Display for NotWhole {
@@ -325,6 +328,11 @@ impl std::fmt::Display for NotWhole {
                 f,
                 "{n} chunks held from before the Vault counted its writes are named by no \
                  Version the Catalog holds"
+            ),
+            NotWhole::HeardTooMany => write!(
+                f,
+                "more Devices asked to sync or wrote letters since the Agent started than \
+                 it keeps"
             ),
         }
     }
@@ -523,9 +531,12 @@ fn not_shown(here: &ThisDevice, peers: &dyn Peers) -> Result<Option<NotWhole>, S
         .collect();
     let owners = owners(here)?;
     let only_mine = owners == [here.device];
+    let Some(heard) = peers.heard() else {
+        return Ok(Some(NotWhole::HeardTooMany));
+    };
     let (seen_devices, seen_stores) = lock(here.vault).seen().map_err(|e| e.to_string())?;
     let mut devices: Vec<DeviceId> = (seen_devices.into_iter().map(DeviceId))
-        .chain(peers.heard())
+        .chain(heard)
         .chain(current.iter().copied())
         .chain(removed.iter().copied())
         .chain(owners.iter().copied())
@@ -1338,8 +1349,8 @@ mod tests {
     }
 
     /// Other Devices that each showed the Catalog whole at their last
-    /// round, or none did, and the Devices heard of.
-    struct FakePeers(bool, Vec<DeviceId>);
+    /// round, or none did, and the Devices heard of, unless too many were.
+    struct FakePeers(bool, Option<Vec<DeviceId>>);
 
     impl Peers for FakePeers {
         fn last_round(&self, _: DeviceId) -> Option<(Frontier, Option<Heads>)> {
@@ -1347,7 +1358,7 @@ mod tests {
                 .then(|| (Frontier::default(), Some(Heads::default())))
         }
 
-        fn heard(&self) -> Vec<DeviceId> {
+        fn heard(&self) -> Option<Vec<DeviceId>> {
             self.1.clone()
         }
     }
@@ -1392,7 +1403,7 @@ mod tests {
         /// showed it holds no change this one lacks, or none did, and the
         /// Store this Device reaches holds Catalog Copies of `copies`.
         async fn show(&self, others_shown: bool, copies: Vec<Vec<u8>>) -> bool {
-            self.show_with(&FakePeers(others_shown, Vec::new()), copies)
+            self.show_with(&FakePeers(others_shown, Some(Vec::new())), copies)
                 .await
                 == Shown::Whole
         }
@@ -1797,7 +1808,7 @@ mod tests {
 
         // It recorded the Versions held here, and may hand them over still.
         let shown = world
-            .show_with(&FakePeers(true, Vec::new()), Vec::new())
+            .show_with(&FakePeers(true, Some(Vec::new())), Vec::new())
             .await;
         assert_eq!(shown, Shown::Not(NotWhole::Removed(old), false));
         assert!(world.let_go_again().is_empty());
@@ -1826,7 +1837,7 @@ mod tests {
         assert_eq!(world.forget(&[id2]), 0);
 
         let shown = world
-            .show_with(&FakePeers(true, Vec::new()), Vec::new())
+            .show_with(&FakePeers(true, Some(Vec::new())), Vec::new())
             .await;
         assert_eq!(shown, Shown::Not(NotWhole::Removed(old), false));
     }
@@ -1846,9 +1857,13 @@ mod tests {
         let heard = DeviceKey::from_bytes(&[9; 32]).device();
 
         let shown = world
-            .show_with(&FakePeers(true, vec![heard]), Vec::new())
+            .show_with(&FakePeers(true, Some(vec![heard])), Vec::new())
             .await;
         assert_eq!(shown, Shown::Not(NotWhole::Unknown(heard), false));
         assert_eq!(waiting_on_whole(&world.here()).unwrap(), 1);
+
+        // Too many heard to keep: none can be checked.
+        let shown = world.show_with(&FakePeers(true, None), Vec::new()).await;
+        assert_eq!(shown, Shown::Not(NotWhole::HeardTooMany, false));
     }
 }

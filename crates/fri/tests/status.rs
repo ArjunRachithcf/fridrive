@@ -898,3 +898,37 @@ fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
         "{shown}"
     );
 }
+
+#[test]
+fn status_says_versions_let_go_take_space_until_every_other_device_syncs() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    let (a_agent, b_agent) = (start(&a), start(&b));
+    assert!(common::init(&a).status.success());
+    join_through(&a, &b);
+    let b_key = device_of(&b);
+    drop((a_agent, b_agent));
+    // A Version let go some of whose chunks only a pin kept, as forgetting
+    // it on a Vault from before #167 leaves (ADR 0027).
+    let index = rusqlite::Connection::open(a.join("vault").join("index.sqlite")).unwrap();
+    (index.execute(
+        "INSERT INTO pin_held (version) VALUES (?1)",
+        [&[7u8; 16][..]],
+    ))
+    .unwrap();
+    drop(index);
+
+    // B is offline: it has not shown A's Catalog whole.
+    let _a_agent = start(&a);
+    let waiting = format!(
+        "\nSpace:    1 Version let go still takes space in the Vault: waiting for Device \
+         {b_key} to sync with this one\n"
+    );
+    status_until(&a, "A never says it waits on B", |s| s.contains(&waiting));
+    // Once A asks B to sync, B's answer shows it whole: no space waits.
+    let _b_agent = start(&b);
+    status_until(&a, "B's sync never shows A's Catalog whole", |s| {
+        s.contains("Devices:  2") && !s.contains("Space:")
+    });
+}

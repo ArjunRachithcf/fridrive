@@ -11,10 +11,10 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Problem, ProblemKind,
-    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop,
-    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
-    socket_path,
+    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy,
+    Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule,
+    ShortFile, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched,
+    home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -1574,6 +1574,9 @@ fn render(status: &Status) -> String {
             "Review:   {n} questions waiting; `fri review` shows them\n"
         )),
     }
+    if let Some(pinned) = &status.pinned {
+        out.push_str(&render_pinned(pinned));
+    }
     out.push_str(&render_joins(status));
     if status.health == Health::NoLibrary {
         return out;
@@ -1601,6 +1604,46 @@ fn render(status: &Status) -> String {
     }
     render_rule_status(&mut out, status);
     out
+}
+
+/// The line saying how many Versions let go still take space in the
+/// Vault, as the Catalog is not shown whole yet (ADR 0027), and why; the
+/// Agent's words for a reason this `fri` does not know.
+fn render_pinned(pinned: &Pinned) -> String {
+    let device = pinned.device.as_deref().map(short).unwrap_or("?");
+    let store = pinned.store.as_deref().unwrap_or("?");
+    let why = match pinned.why {
+        PinnedWhy::Stopped => "this Device stopped".to_owned(),
+        PinnedWhy::Behind => "this Device's Catalog was rolled back, as when restored from a \
+                              backup, so it is kept for good"
+            .to_owned(),
+        PinnedWhy::DeviceNotShown => {
+            format!("waiting for Device {device} to sync with this one")
+        }
+        PinnedWhy::DeviceUnknown => format!(
+            "Device {device} was heard from, but the Catalog does not name it, as when \
+             restored from a backup"
+        ),
+        PinnedWhy::DeviceRemoved => format!(
+            "Device {device} was removed, and may hold changes this Catalog lacks, so it \
+             is kept for good"
+        ),
+        PinnedWhy::StoreUnknown => format!(
+            "Store {store} was seen, but the Catalog does not name it, as when restored \
+             from a backup"
+        ),
+        PinnedWhy::ChunksUnnamed => format!(
+            "{} pieces kept from before the Vault counted its writes belong to no Version \
+             the Catalog names",
+            pinned.chunks
+        ),
+        PinnedWhy::Other => pinned.what.clone(),
+    };
+    let versions = match pinned.versions {
+        1 => "1 Version let go still takes".to_owned(),
+        n => format!("{n} Versions let go still take"),
+    };
+    format!("Space:    {versions} space in the Vault: {why}\n")
 }
 
 /// A problem as `fri status` says it, with the command that deals with

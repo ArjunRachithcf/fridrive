@@ -321,7 +321,7 @@ fn pinned(versions: usize, not: Option<&forget::NotWhole>, what: String) -> Pinn
         Some(NotWhole::Removed(d)) => (PinnedWhy::DeviceRemoved, Some(*d), None, 0),
         Some(NotWhole::UnknownStore(s)) => (PinnedWhy::StoreUnknown, None, Some(*s), 0),
         Some(NotWhole::Unnamed(n)) => (PinnedWhy::ChunksUnnamed, None, None, *n as u64),
-        None => (PinnedWhy::Other, None, None, 0),
+        Some(NotWhole::HeardTooMany) | None => (PinnedWhy::Other, None, None, 0),
     };
     Pinned {
         versions: versions as u64,

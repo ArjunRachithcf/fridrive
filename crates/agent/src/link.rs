@@ -237,6 +237,8 @@ const MAX_ROUNDS: usize = 10_000;
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
 const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// The most Devices heard of that one run of the Agent keeps (ADR 0027).
+const MAX_HEARD: usize = 10_000;
 /// How long changes another Device took none of are left out of what is
 /// sent it, before they go again in case it takes them in by then.
 const LEAVE_OUT_FOR: Duration = SYNC_EVERY;
@@ -554,8 +556,9 @@ struct Shared {
     /// (ADR 0027).
     last_round: Mutex<HashMap<DeviceId, (Frontier, Option<Heads>)>>,
     /// Every Device that asked to sync, or wrote a letter, since the Agent
-    /// started, approved or not: kept for this run only.
-    heard: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// started, approved or not: kept for this run only, up to
+    /// `MAX_HEARD`, and whether more were.
+    heard: Mutex<(std::collections::BTreeSet<DeviceId>, bool)>,
     /// What this Device sent each other one in the rounds that went
     /// through, since when, asking (`true`) and answering apart: each is
     /// one round after another, so the other's Frontier at the next round
@@ -607,15 +610,16 @@ impl crate::forget::Peers for Links {
             .cloned()
     }
 
-    fn heard(&self) -> Vec<DeviceId> {
-        let mut heard: Vec<DeviceId> = (self.shared.heard.lock().expect("never poisoned"))
-            .iter()
-            .copied()
-            .collect();
+    fn heard(&self) -> Option<Vec<DeviceId>> {
+        let heard = self.shared.heard.lock().expect("never poisoned");
+        if heard.1 {
+            return None;
+        }
+        let mut heard: Vec<DeviceId> = heard.0.iter().copied().collect();
         // Every Device heard at an address, since before #171 too: the
         // file is never pruned.
         heard.extend(self.addresses.known.lock().expect("never poisoned").keys());
-        heard
+        Some(heard)
     }
 }
 
@@ -1037,8 +1041,15 @@ impl Links {
 
     /// `device` asked to sync, or wrote a letter, approved or not: it may
     /// hold a change the Catalog lacks (ADR 0027).
+    /// Past `MAX_HEARD`, none more is kept, and the Catalog is not shown
+    /// whole in this run.
     pub fn heard_from(&self, device: DeviceId) {
-        (self.shared.heard.lock().expect("never poisoned")).insert(device);
+        let mut heard = self.shared.heard.lock().expect("never poisoned");
+        if heard.0.len() < MAX_HEARD || heard.0.contains(&device) {
+            heard.0.insert(device);
+        } else {
+            heard.1 = true;
+        }
     }
 
     /// A sync with `device` went through, in which it said it holds `holds`.
