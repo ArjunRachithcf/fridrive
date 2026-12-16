@@ -28,7 +28,7 @@ use fridrive_catalog::{
     OpBatch, Removed, RemovedBy, RetiredStores, StoreId, StoreKind, StoreRecord, Stores,
     VersionById, VersionId, VersionIds,
 };
-use fridrive_vault::{Forgetting, Forgot, Naming, Vault, Version, WholeAt};
+use fridrive_vault::{Boot, Forgetting, Forgot, Naming, Vault, Version, WholeAt};
 
 /// The Versions read from the Catalog a page at a time.
 const PAGE: u32 = 1_000;
@@ -40,6 +40,9 @@ const WAIT_STEP_MS: u64 = DAY_MS;
 /// How far ahead of the wall clock the time the Catalog was shown whole
 /// may be before the clock counts as set back.
 const CLOCK_SLACK_MS: u64 = 60 * 60 * 1000;
+/// What a try may count beyond the time since the Device started moved,
+/// for the two clocks' ticks.
+const STEP_SLACK_MS: u64 = 1000;
 
 /// This Device, as forgetting in its Vault needs it.
 pub(crate) struct ThisDevice<'a> {
@@ -55,6 +58,22 @@ pub(crate) struct ThisDevice<'a> {
     pub now: &'a dyn Fn() -> u64,
     /// The other Devices, as the Links know them in this run.
     pub peers: &'a dyn Peers,
+    /// This start of the Device, and how long since it (`wake::boot`).
+    pub boot: &'a dyn Fn() -> Boot,
+}
+
+/// The most of the wall clock's time a try may count as waited, at `now`,
+/// since the last at `last` (ADR 0027): as much as the clock that runs on
+/// while the Device sleeps moved, so a wall clock set back and forth counts
+/// nothing more; up to `WAIT_STEP_MS` once a start, as nothing tells how
+/// long the Device was off.
+fn most_waited(last: &Boot, now: &Boot) -> u64 {
+    match last.id == now.id {
+        true => (now.ms.saturating_sub(last.ms))
+            .saturating_add(STEP_SLACK_MS)
+            .min(WAIT_STEP_MS),
+        false => WAIT_STEP_MS,
+    }
 }
 
 /// What forgetting did.
@@ -481,7 +500,8 @@ pub(crate) async fn show_whole(
             lock(here.vault).doubt_whole().map_err(|e| e.to_string())?;
             return Ok(Shown::Not(not, false));
         }
-        let at = (lock(here.vault).count_wait(now, WAIT_STEP_MS))
+        let boot = (here.boot)();
+        let at = (lock(here.vault).count_wait(now, most_waited(&at.boot, &boot), &boot))
             .map_err(|e| e.to_string())?
             .ok_or("the Vault no longer keeps the Catalog shown whole")?;
         // A Device or Store the Catalog does not name holds off what goes
@@ -520,8 +540,11 @@ pub(crate) async fn show_whole(
     let heads = catalog.heads(None).map_err(fail)?;
     // Timed once every Catalog Copy is read, which may take long.
     let mut vault = lock(here.vault);
-    (vault.shown_whole(&heads.to_bytes(), (here.now)())).map_err(|e| e.to_string())?;
-    let at = (vault.whole_at().map_err(|e| e.to_string())?).ok_or("not kept")?;
+    let now = (here.now)();
+    (vault.shown_whole(&heads.to_bytes(), now)).map_err(|e| e.to_string())?;
+    let at = (vault.count_wait(now, 0, &(here.boot)()))
+        .map_err(|e| e.to_string())?
+        .ok_or("not kept")?;
     drop(vault);
     waited(here, &at)
 }
@@ -810,6 +833,9 @@ mod tests {
         clock: Box<dyn Fn() -> u64>,
         /// The other Devices, as the last try was given them.
         peers: Mutex<FakePeers>,
+        /// This start of the Device, as `wake::boot` gives it, and read.
+        boot: Arc<Mutex<Boot>>,
+        boot_clock: Box<dyn Fn() -> Boot>,
     }
 
     impl Peers for World {
@@ -862,6 +888,10 @@ mod tests {
             ];
             catalog.record(Origin::User, facts).await.unwrap();
             let now = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
+            let boot = Arc::new(Mutex::new(Boot {
+                id: "first".into(),
+                ms: 1_000,
+            }));
             World {
                 catalog,
                 vault: Mutex::new(vault),
@@ -873,6 +903,8 @@ mod tests {
                 now: now.clone(),
                 clock: Box::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
                 peers: Mutex::new(FakePeers(true, Some(Vec::new()))),
+                boot: boot.clone(),
+                boot_clock: Box::new(move || boot.lock().unwrap().clone()),
             }
         }
 
@@ -890,11 +922,29 @@ mod tests {
                 reaches: &*self.reaches,
                 now: &*self.clock,
                 peers: self,
+                boot: &*self.boot_clock,
             }
         }
 
-        /// Moves the wall clock on to `ms` since the epoch.
+        /// Moves the wall clock to `ms` since the epoch, and the clock
+        /// since the Device started on as far, if it went on.
         fn at(&self, ms: u64) {
+            let on = ms.saturating_sub(now(self));
+            self.boot.lock().unwrap().ms += on;
+            self.set_clock(ms);
+        }
+
+        /// The Device starts again.
+        fn reboot(&self) {
+            *self.boot.lock().unwrap() = Boot {
+                id: "again".into(),
+                ms: 1_000,
+            };
+        }
+
+        /// Sets the wall clock to `ms` since the epoch, as a clock set wrong
+        /// does: no time goes by.
+        fn set_clock(&self, ms: u64) {
             self.now.store(ms, std::sync::atomic::Ordering::SeqCst);
         }
 
@@ -1735,6 +1785,42 @@ mod tests {
         // No longer heard of, as once the Catalog names it.
         assert_eq!(world.show_with(&peers, Vec::new()).await, Shown::Whole);
         assert_eq!(world.let_go_again(), vec![id2]);
+    }
+
+    #[tokio::test]
+    async fn a_clock_jumping_back_and_forth_counts_nothing_more_and_a_start_a_day_at_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, _), (v2, _)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        world.held_before(file, &v1).await;
+        let id2 = world.held_before(file, &v2).await;
+        world.release(id2).await;
+        assert_eq!(world.forget(&[id2]), 0);
+        let peers = FakePeers(true, Some(Vec::new()));
+        let start = now(&world);
+        world.show_with(&peers, Vec::new()).await;
+        let waited = || lock(&world.vault).whole_at().unwrap().unwrap().waited_ms;
+
+        // A bad clock jumps a day on and back, again and again, as at each
+        // start of the Agent or by a bad time server: only the moments that
+        // really went by count.
+        for _ in 0..40 {
+            world.set_clock(start + DAY_MS);
+            let shown = world.show_with(&peers, Vec::new()).await;
+            assert!(matches!(shown, Shown::Waiting(Some(_))), "{shown:?}");
+            world.set_clock(start);
+            world.show_with(&peers, Vec::new()).await;
+        }
+        assert!(waited() < 60_000, "waited {}", waited());
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id2]), 0);
+        // After the Device starts again, a day at most.
+        world.reboot();
+        world.set_clock(start + 5 * DAY_MS);
+        world.show_with(&peers, Vec::new()).await;
+        assert!(waited() < DAY_MS + 60_000, "waited {}", waited());
+        assert!(waited() >= DAY_MS);
     }
 
     #[tokio::test]

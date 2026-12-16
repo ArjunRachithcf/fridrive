@@ -1358,9 +1358,17 @@ fn a_shown_whole_record_with_no_time_counts_no_more() {
 fn the_wait_counts_at_most_so_much_at_a_time_and_nothing_while_the_clock_goes_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    assert_eq!(vault.count_wait(1_000, 100).unwrap(), None);
+    let boot = fridrive_vault::Boot {
+        id: "boot".into(),
+        ms: 7,
+    };
+    assert_eq!(vault.count_wait(1_000, 100, &boot).unwrap(), None);
     vault.shown_whole(b"heads", 1_000).unwrap();
-    let waited = |vault: &mut Vault, now| vault.count_wait(now, 100).unwrap().unwrap().waited_ms;
+    let waited = |vault: &mut Vault, now| {
+        let at = vault.count_wait(now, 100, &boot).unwrap().unwrap();
+        assert_eq!(at.boot, boot);
+        at.waited_ms
+    };
     // A clock set forward counts only so much.
     assert_eq!(waited(&mut vault, 1_000_000), 100);
     assert_eq!(waited(&mut vault, 1_000_050), 150);

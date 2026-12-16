@@ -550,6 +550,17 @@ pub struct WholeAt {
     pub waited_ms: u64,
     /// When [`Vault::count_wait`] last counted, in ms since the epoch.
     pub seen_ms: u64,
+    /// The Device's start and clock since then it was last given; an empty
+    /// id when never.
+    pub boot: Boot,
+}
+
+/// Which start of the Device, and how long since it, by a clock that runs
+/// on while the Device sleeps and is never set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Boot {
+    pub id: String,
+    pub ms: u64,
 }
 
 /// The pinned chunks no Version given to [`Naming::name`] names yet, made
@@ -739,7 +750,9 @@ impl Vault {
                  counts    INTEGER NOT NULL,
                  since_ms  INTEGER NOT NULL DEFAULT 0,
                  waited_ms INTEGER NOT NULL DEFAULT 0,
-                 seen_ms   INTEGER NOT NULL DEFAULT 0
+                 seen_ms   INTEGER NOT NULL DEFAULT 0,
+                 boot_id   TEXT NOT NULL DEFAULT '',
+                 boot_ms   INTEGER NOT NULL DEFAULT 0
              );
              -- How many days after the Catalog is shown whole pinned
              -- chunks may go; NULL for never. No row: `OLD_CHUNK_WAIT`.
@@ -1400,22 +1413,30 @@ impl Vault {
         Ok(())
     }
 
-    /// Counts the time since the caller last did, at `now_ms`, as waited
-    /// since the Catalog was shown whole, but at most `most_ms`, and none
-    /// when the clock went back: so a clock set forward, or a Device
-    /// asleep or off, counts at most `most_ms` at a time. Only while it
-    /// counts. Returns what is kept then.
-    pub fn count_wait(&mut self, now_ms: u64, most_ms: u64) -> Result<Option<WholeAt>> {
+    /// Counts the time since the caller last did, at `now_ms` by the wall
+    /// clock, as waited since the Catalog was shown whole, but at most
+    /// `most_ms`, and none when the clock went back; and keeps `boot`, the
+    /// caller's clock since the Device started, for the caller to tell
+    /// `most_ms` next time. Only while it counts. Returns what is kept
+    /// then.
+    pub fn count_wait(
+        &mut self,
+        now_ms: u64,
+        most_ms: u64,
+        boot: &Boot,
+    ) -> Result<Option<WholeAt>> {
         let Some(at) = self.whole_at()? else {
             return Ok(None);
         };
         if at.counts {
             let gone = now_ms.saturating_sub(at.seen_ms).min(most_ms);
             self.index.execute(
-                "UPDATE shown_whole SET waited_ms = ?1, seen_ms = ?2",
+                "UPDATE shown_whole SET waited_ms = ?1, seen_ms = ?2, boot_id = ?3, boot_ms = ?4",
                 params![
                     at.waited_ms.saturating_add(gone).min(i64::MAX as u64) as i64,
-                    now_ms.min(i64::MAX as u64) as i64
+                    now_ms.min(i64::MAX as u64) as i64,
+                    boot.id,
+                    boot.ms.min(i64::MAX as u64) as i64
                 ],
             )?;
         }
@@ -1427,7 +1448,8 @@ impl Vault {
         Ok(self
             .index
             .query_row(
-                "SELECT heads, counts, since_ms, waited_ms, seen_ms FROM shown_whole",
+                "SELECT heads, counts, since_ms, waited_ms, seen_ms, boot_id, boot_ms
+                     FROM shown_whole",
                 [],
                 |r| {
                     let since_ms = r.get::<_, i64>(2)?.max(0) as u64;
@@ -1439,6 +1461,10 @@ impl Vault {
                         since_ms,
                         waited_ms: r.get::<_, i64>(3)?.max(0) as u64,
                         seen_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                        boot: Boot {
+                            id: r.get(5)?,
+                            ms: r.get::<_, i64>(6)?.max(0) as u64,
+                        },
                     })
                 },
             )
@@ -2583,7 +2609,13 @@ fn count_puts(index: &mut Connection) -> Result<()> {
 fn dated_shown_whole(index: &mut Connection) -> Result<()> {
     let tx = index.transaction()?;
     let mut added = false;
-    for column in ["since_ms", "waited_ms", "seen_ms"] {
+    for (column, kind) in [
+        ("since_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("waited_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("seen_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("boot_id", "TEXT NOT NULL DEFAULT ''"),
+        ("boot_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         let has: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shown_whole') WHERE name = ?1)",
             [column],
@@ -2591,7 +2623,7 @@ fn dated_shown_whole(index: &mut Connection) -> Result<()> {
         )?;
         if !has {
             tx.execute_batch(&format!(
-                "ALTER TABLE shown_whole ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE shown_whole ADD COLUMN {column} {kind};"
             ))?;
             added = true;
         }

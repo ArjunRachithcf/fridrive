@@ -333,7 +333,7 @@ fn pinned(
             NotWhole::Removed(d) => (PinnedWhy::DeviceRemoved, Some(*d), None, None),
             NotWhole::UnknownStore(s) => (PinnedWhy::StoreUnknown, None, Some(*s), None),
             NotWhole::HeardTooMany => (PinnedWhy::HeardTooMany, None, None, None),
-            NotWhole::ClockSetBack => (PinnedWhy::Other, None, None, None),
+            NotWhole::ClockSetBack => (PinnedWhy::ClockSetBack, None, None, None),
         },
         Some(Shown::Whole) | None => (PinnedWhy::Other, None, None, None),
     };
@@ -1403,6 +1403,7 @@ impl Mover {
             reaches: &reaches,
             now: &|| fridrive_catalog::Clock::now_ms(&crate::wake::Wall),
             peers: &shared.here.links,
+            boot: &crate::wake::boot,
         };
         // So a Catalog restored from a backup cannot forget one: written
         // only when what the Catalog names changed.

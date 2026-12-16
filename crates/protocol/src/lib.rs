@@ -1798,6 +1798,9 @@ pub enum PinnedWhy {
     WaitIsNever,
     /// More Devices asked to sync since the Agent started than it keeps.
     HeardTooMany,
+    /// The clock was set back to well before the Catalog was shown whole:
+    /// it must be shown whole again, and the wait starts again.
+    ClockSetBack,
     /// A Store could not be read, or a kind this client does not know.
     #[default]
     #[serde(other)]

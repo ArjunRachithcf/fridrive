@@ -1715,6 +1715,9 @@ fn render_pinned(pinned: &Pinned) -> String {
             None => "freed once the wait `fri old-chunks` sets is over".to_owned(),
         },
         PinnedWhy::WaitIsNever => "kept for good, as `fri old-chunks` is set to never".to_owned(),
+        PinnedWhy::ClockSetBack => "this Device's clock was set back, so the wait starts again \
+                                     once every Catalog is shown to hold its changes again"
+            .to_owned(),
         PinnedWhy::HeardTooMany => {
             "too many Devices asked to sync since the Agent started".to_owned()
         }
