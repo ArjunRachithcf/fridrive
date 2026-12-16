@@ -131,6 +131,10 @@ impl Library {
             Vault::open(&home.join("vault"), &library_key).map_err(|e| e.to_string())?;
         // A recovery or a rejoin keeps the Vault for a new Device (ADR 0027).
         (vault.opened_for(device.0)).map_err(|e| e.to_string())?;
+        // A Catalog restored since it was shown whole: it must be shown
+        // whole again, and the old chunk wait starts again (ADR 0027).
+        crate::forget::doubt_if_behind(&catalog, &mut vault)?;
+        let old_chunk_wait = old_chunk_wait(vault.old_chunk_wait().map_err(|e| e.to_string())?);
         // What a download cut short by a stop left: never checked, so gone.
         let downloads = home.join("downloads");
         let _ = std::fs::remove_dir_all(&downloads);
@@ -152,6 +156,7 @@ impl Library {
         let vault = Arc::new(Mutex::new(vault));
         let stop = watch::Sender::new(false);
         let health = Arc::new(Health::open(home.join("health.json")));
+        health.set_old_chunk_wait(old_chunk_wait);
         let woke = wake::start();
         let links = Links::start(
             home,
@@ -1280,6 +1285,18 @@ pub mod phrase_check {
                 })
             })
             .collect()
+    }
+}
+
+/// The old chunk wait as the Vault keeps it (`None` for never), as the
+/// protocol says it.
+pub fn old_chunk_wait(days: Option<u32>) -> fridrive_protocol::OldChunkWait {
+    match days {
+        Some(days) => fridrive_protocol::OldChunkWait { days, never: false },
+        None => fridrive_protocol::OldChunkWait {
+            days: 0,
+            never: true,
+        },
     }
 }
 

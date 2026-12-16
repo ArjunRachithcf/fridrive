@@ -309,26 +309,32 @@ const LET_GO: &str = "let-go.json";
 /// The longest wait between tries to show the Catalog whole (ADR 0027).
 const SHOW_AT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Why the Vault keeps the space of `versions` Versions let go, as
-/// `status` says it: `not` as data, when known, and `what` in English.
-fn pinned(versions: usize, not: Option<&forget::NotWhole>, what: String) -> Pinned {
-    use forget::NotWhole;
-    let (why, device, store, chunks) = match not {
-        Some(NotWhole::Stopped) => (PinnedWhy::Stopped, None, None, 0),
-        Some(NotWhole::Behind) => (PinnedWhy::Behind, None, None, 0),
-        Some(NotWhole::NotShown(d)) => (PinnedWhy::DeviceNotShown, Some(*d), None, 0),
-        Some(NotWhole::Unknown(d)) => (PinnedWhy::DeviceUnknown, Some(*d), None, 0),
-        Some(NotWhole::Removed(d)) => (PinnedWhy::DeviceRemoved, Some(*d), None, 0),
-        Some(NotWhole::UnknownStore(s)) => (PinnedWhy::StoreUnknown, None, Some(*s), 0),
-        Some(NotWhole::Unnamed(n)) => (PinnedWhy::ChunksUnnamed, None, None, *n as u64),
-        Some(NotWhole::HeardTooMany) | None => (PinnedWhy::Other, None, None, 0),
+/// Why the Vault keeps the space of `versions` Versions let go and
+/// `chunks` chunks no Version names, as `status` says it: `shown` as
+/// data, when known, and `what` in English.
+fn pinned(versions: usize, chunks: usize, shown: Option<&forget::Shown>, what: String) -> Pinned {
+    use forget::{NotWhole, Shown};
+    let (why, device, store, free_at_ms) = match shown {
+        Some(Shown::Waiting(Some(at))) => (PinnedWhy::WaitingForTime, None, None, Some(*at)),
+        Some(Shown::Waiting(None)) => (PinnedWhy::WaitIsNever, None, None, None),
+        Some(Shown::Not(not, _)) => match not {
+            NotWhole::Stopped => (PinnedWhy::Stopped, None, None, None),
+            NotWhole::Behind => (PinnedWhy::Behind, None, None, None),
+            NotWhole::NotShown(d) => (PinnedWhy::DeviceNotShown, Some(*d), None, None),
+            NotWhole::Unknown(d) => (PinnedWhy::DeviceUnknown, Some(*d), None, None),
+            NotWhole::Removed(d) => (PinnedWhy::DeviceRemoved, Some(*d), None, None),
+            NotWhole::UnknownStore(s) => (PinnedWhy::StoreUnknown, None, Some(*s), None),
+            NotWhole::HeardTooMany => (PinnedWhy::HeardTooMany, None, None, None),
+        },
+        Some(Shown::Whole) | None => (PinnedWhy::Other, None, None, None),
     };
     Pinned {
         versions: versions as u64,
         why,
         device: device.map(|d| d.to_string()),
         store: store.map(|s| s.to_string()),
-        chunks,
+        chunks: chunks as u64,
+        free_at_ms,
         what,
     }
 }
@@ -441,6 +447,7 @@ pub fn start(
             show_failed: None,
             show_wait: None,
             noted: None,
+            leftovers: None,
         }
     };
     let mut mover = fresh();
@@ -1131,6 +1138,9 @@ struct Mover {
     /// The Devices and Stores the Catalog named when the Vault last kept
     /// them (`forget::note_seen`).
     noted: Option<(Vec<DeviceId>, Vec<StoreId>)>,
+    /// How many pinned chunks no Version names wait on the old chunk wait:
+    /// counted once a run, and none once they went.
+    leftovers: Option<usize>,
 }
 
 impl Mover {
@@ -1375,6 +1385,7 @@ impl Mover {
             device: shared.device,
             vault_store: shared.here.vault_store,
             reaches: &reaches,
+            now_ms: fridrive_catalog::Clock::now_ms(&crate::wake::Wall),
         };
         // So a Catalog restored from a backup cannot forget one: written
         // only when what the Catalog names changed.
@@ -1441,15 +1452,30 @@ impl Mover {
     }
 
     /// Tries to show the Catalog whole while pinned chunks of Versions let
-    /// go wait on it (`forget::show_whole`), and tells `fri status` why it
-    /// is not. A try that stopped at a cheap check is made again after
-    /// `retry`; one that read every Catalog Copy, or failed reading one,
-    /// after `retry`, then twice as long after each, up to a day. Returns
-    /// when to try again, if it is to be.
+    /// go, or pinned chunks no Version names, wait on it
+    /// (`forget::show_whole`), and tells `fri status` why they wait. Once
+    /// it is, and the old chunk wait has gone by, the chunks no Version
+    /// names go (`forget::forget_leftovers`); the Versions let go are let
+    /// go again by the caller. A try that stopped at a cheap check, or
+    /// found the wait not over, is made again after `retry`; one that
+    /// read every Catalog Copy, or failed reading one, after `retry`, then
+    /// twice as long after each, up to a day. Returns when to try again,
+    /// if it is to be.
     fn show_whole(&mut self, here: &ThisDevice) -> Option<Instant> {
         let shared = self.shared.clone();
-        let waiting = forget::waiting_on_whole(here).unwrap_or(0);
-        if waiting == 0 {
+        let versions = forget::waiting_on_whole(here).unwrap_or(0);
+        // Counted once a run: it reads every Version.
+        let leftovers = match self.leftovers {
+            Some(n) => n,
+            None => match forget::leftovers(here) {
+                Ok(n) => *self.leftovers.insert(n),
+                Err(e) => {
+                    eprintln!("fridrive-agent: cannot count the chunks no Version names: {e}");
+                    0
+                }
+            },
+        };
+        if versions == 0 && leftovers == 0 {
             shared.health.set_pinned(None);
             self.show_at = None;
             return None;
@@ -1463,37 +1489,48 @@ impl Mover {
             &shared.here.links,
             &copies,
         ));
-        let (why, read) = match shown {
+        let said = match &shown {
             Ok(forget::Shown::Whole) => {
                 self.show_failed = None;
                 self.show_wait = None;
                 self.show_at = None;
                 shared.health.set_pinned(None);
-                eprintln!(
-                    "fridrive-agent: every other Catalog was shown to hold no change of this \
-                     Device's that its Catalog lacks: the Vault frees chunks held from before \
-                     it counted its writes on the Catalog's word"
-                );
+                if leftovers > 0 {
+                    self.forget_leftovers(here);
+                }
                 return None;
             }
-            Ok(forget::Shown::Not(not, read)) => (Ok(not), read),
-            Err(e) => (Err(e), true),
-        };
-        let said = match &why {
-            Ok(not) => not.to_string(),
-            Err(e) => format!("a Store could not be read: {e}"),
+            Ok(forget::Shown::Waiting(Some(at))) => format!(
+                "the Catalog was shown whole; they go {}, once the old chunk wait has gone by",
+                shown_time(*at)
+            ),
+            Ok(forget::Shown::Waiting(None)) => {
+                "the Catalog was shown whole, but the old chunk wait is set to never".to_owned()
+            }
+            Ok(forget::Shown::Not(not, _)) => {
+                format!("the Catalog is not shown whole yet: {not}")
+            }
+            Err(e) => format!("the Catalog is not shown whole yet: a Store could not be read: {e}"),
         };
         // Said once, while it stays the same.
         if self.show_failed.as_ref() != Some(&said) {
             eprintln!(
-                "fridrive-agent: the Vault keeps the space of {waiting} Versions let go, as \
-                 the Catalog is not shown whole yet: {said}"
+                "fridrive-agent: the Vault keeps the space of {versions} Versions let go and \
+                 {leftovers} chunks no Version names, as {said}"
             );
         }
-        shared
-            .health
-            .set_pinned(Some(pinned(waiting, why.as_ref().ok(), said.clone())));
+        shared.health.set_pinned(Some(pinned(
+            versions,
+            leftovers,
+            shown.as_ref().ok(),
+            said.clone(),
+        )));
         self.show_failed = Some(said);
+        let read = match &shown {
+            Ok(forget::Shown::Not(_, read)) => *read,
+            Ok(_) => false,
+            Err(_) => true,
+        };
         let wait = match read {
             true => (self.show_wait).map_or(shared.retry, |w| (w * 2).min(SHOW_AT_MOST)),
             false => shared.retry,
@@ -1501,6 +1538,25 @@ impl Mover {
         self.show_wait = read.then_some(wait);
         self.show_at = Some(Instant::now() + wait);
         self.show_at
+    }
+
+    /// Gives back the space of the pinned chunks no Version names, once
+    /// they go (ADR 0027); counted none after, for this run.
+    fn forget_leftovers(&mut self, here: &ThisDevice) {
+        match forget::forget_leftovers(here) {
+            Ok(Some(forgot)) => {
+                self.leftovers = Some(0);
+                eprintln!(
+                    "fridrive-agent: the Vault gave back {} bytes of chunks no Version names, \
+                     as crashes and torn reads leave",
+                    forgot.freed
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot give back the chunks no Version names: {e}")
+            }
+        }
     }
 
     /// Closes the Vault's pack being filled when `m`'s Version needs it and

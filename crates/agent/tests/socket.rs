@@ -5,8 +5,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, HELLO_WITHOUT_RANGE, Health, Hello, OLDEST_PROTOCOL, PROTOCOL_VERSION,
-    PhraseWord, ProtocolRange, Reason, RpcError, Update, socket_path,
+    Client, ClientError, HELLO_WITHOUT_RANGE, Health, Hello, OLDEST_PROTOCOL, OldChunkWait,
+    PROTOCOL_VERSION, PhraseWord, ProtocolRange, Reason, RpcError, Update, socket_path,
 };
 use serde_json::{Value, json};
 
@@ -260,6 +260,40 @@ async fn the_library_is_there_after_a_restart() {
     let agent = start(home.path()).await;
     let mut client = Client::connect(&agent.socket).await.unwrap();
     assert!(client.init().await.is_err());
+}
+
+#[tokio::test]
+async fn the_old_chunk_wait_is_set_over_the_socket_and_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let never = OldChunkWait {
+        days: 0,
+        never: true,
+    };
+    let days = |days| OldChunkWait { days, never: false };
+    {
+        let agent = start(home.path()).await;
+        let mut client = Client::connect(&agent.socket).await.unwrap();
+        assert_eq!(client.status().await.unwrap().old_chunk_wait, None);
+        let err = client.set_old_chunk_wait(days(7)).await.unwrap_err();
+        assert!(matches!(err, ClientError::Rpc(e) if e.reason() == Reason::NoLibrary));
+        client.init().await.unwrap();
+        let status = client.status().await.unwrap();
+        assert_eq!(status.old_chunk_wait, Some(OldChunkWait::DEFAULT));
+        assert_eq!(client.set_old_chunk_wait(days(7)).await.unwrap(), days(7));
+        assert_eq!(client.status().await.unwrap().old_chunk_wait, Some(days(7)));
+        // At least a day, and at most `MAX_DAYS`.
+        for bad in [days(0), days(OldChunkWait::MAX_DAYS + 1)] {
+            let err = client.set_old_chunk_wait(bad).await.unwrap_err();
+            assert!(matches!(err, ClientError::Rpc(e) if e.reason() == Reason::BadParams));
+        }
+        assert_eq!(client.set_old_chunk_wait(never).await.unwrap(), never);
+        // As JSON.
+        let status = serde_json::to_value(client.status().await.unwrap()).unwrap();
+        assert_eq!(status["old_chunk_wait"], json!({"never": true}));
+    }
+    let agent = start(home.path()).await;
+    let mut client = Client::connect(&agent.socket).await.unwrap();
+    assert_eq!(client.status().await.unwrap().old_chunk_wait, Some(never));
 }
 
 /// The words of `phrase` at `positions`, as a user types them back.

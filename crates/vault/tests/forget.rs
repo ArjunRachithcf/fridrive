@@ -1143,7 +1143,7 @@ fn pinned_chunks_of_a_version_let_go_go_once_the_catalog_is_shown_whole() {
     vault.relisted(&[id_of(&v2)]).unwrap();
     assert!(vault.pin_held().unwrap().is_empty());
     // Shown whole, but the word asked for is not given: still nothing.
-    vault.shown_whole(b"heads").unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
     let forgot = forget(&mut vault, std::slice::from_ref(&v2), &[], &[]).unwrap();
     assert_eq!(forgot.freed, 0);
 
@@ -1157,7 +1157,10 @@ fn pinned_chunks_of_a_version_let_go_go_once_the_catalog_is_shown_whole() {
     // The first let go too: its space comes back.
     let forgot = forget_shown_whole(&mut vault, std::slice::from_ref(&v1), &[]);
     assert!(forgot.freed >= 3 * MIB as u64, "freed {}", forgot.freed);
-    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), true)));
+    assert_eq!(
+        vault.whole_at().unwrap().map(|w| (w.heads, w.counts)),
+        Some((b"heads".to_vec(), true))
+    );
 }
 
 #[test]
@@ -1170,7 +1173,7 @@ fn a_pinned_chunk_a_version_written_since_put_stays_while_that_version_is_not_le
     let again = vault.write(&key, first.as_slice()).unwrap();
     settled_as(&mut vault, [9; 16], &again);
     vault.close().unwrap();
-    vault.shown_whole(b"heads").unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
 
     let forgot = forget_shown_whole(&mut vault, &[v1.clone(), v2], &[]);
     assert_eq!(read(&vault, &again), first);
@@ -1188,7 +1191,7 @@ fn a_pinned_chunk_a_version_written_since_put_stays_while_that_version_is_not_le
 fn pinned_chunks_stay_once_another_agent_stored_chunks_after_the_catalog_was_shown_whole() {
     let dir = tempfile::tempdir().unwrap();
     let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir.path(), 73);
-    vault.shown_whole(b"heads").unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
     let key = v1.key().clone();
     let x = vault.write(&key, noise(3 * MIB, 74).as_slice()).unwrap();
     vault.settle(&x);
@@ -1198,7 +1201,10 @@ fn pinned_chunks_stay_once_another_agent_stored_chunks_after_the_catalog_was_sho
     alter_index(dir.path(), "DELETE FROM puts;");
 
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), false)));
+    assert_eq!(
+        vault.whole_at().unwrap().map(|w| (w.heads, w.counts)),
+        Some((b"heads".to_vec(), false))
+    );
     let forgot = forget_shown_whole(&mut vault, &[v1, v2], &[]);
     assert_eq!(forgot.freed, 0);
     assert_eq!(read(&vault, &x), noise(3 * MIB, 74));
@@ -1208,7 +1214,7 @@ fn pinned_chunks_stay_once_another_agent_stored_chunks_after_the_catalog_was_sho
 fn a_write_discarded_here_leaves_the_catalogs_word_counting() {
     let dir = tempfile::tempdir().unwrap();
     let (mut vault, [(v1, first), (v2, _)]) = pinned_versions(dir.path(), 75);
-    vault.shown_whole(b"heads").unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
     let torn = vault
         .write(v1.key(), noise(2 * MIB, 76).as_slice())
         .unwrap();
@@ -1217,7 +1223,10 @@ fn a_write_discarded_here_leaves_the_catalogs_word_counting() {
     drop(vault);
 
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    assert_eq!(vault.whole_at().unwrap(), Some((b"heads".to_vec(), true)));
+    assert_eq!(
+        vault.whole_at().unwrap().map(|w| (w.heads, w.counts)),
+        Some((b"heads".to_vec(), true))
+    );
     forget_shown_whole(
         &mut vault,
         std::slice::from_ref(&v2),
@@ -1227,31 +1236,64 @@ fn a_write_discarded_here_leaves_the_catalogs_word_counting() {
 }
 
 #[test]
-fn every_pinned_chunk_must_be_named_but_those_a_discard_here_left() {
+fn leftovers_go_only_while_the_catalogs_word_counts_and_never_a_chunk_named() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir.path(), 77);
-    let mut naming = vault.naming().unwrap();
-    naming.name(&v1);
-    assert!(
-        naming.unnamed() > 0,
-        "the second's own chunk is named by none"
-    );
-    naming.name(&v2);
-    assert_eq!(naming.unnamed(), 0);
-
-    // A torn read discarded here is pinned when the Vault opens again,
-    // but no Version need name it.
+    let (mut vault, [(v1, first), (v2, second)]) = pinned_versions(dir.path(), 77);
+    // A torn read discarded here, in a pack of its own: pinned when the
+    // Vault opens again, and named by no Version.
     let torn = vault
         .write(v1.key(), noise(2 * MIB, 78).as_slice())
         .unwrap();
     vault.discard(&torn).unwrap();
     vault.close().unwrap();
     drop(vault);
-    let vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
-    let mut naming = vault.naming().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let named = |vault: &Vault| {
+        let mut naming = vault.leftovers().unwrap();
+        naming.name(&v1);
+        naming.name(&v2);
+        naming
+    };
+    let mut naming = vault.leftovers().unwrap();
     naming.name(&v1);
-    naming.name(&v2);
-    assert_eq!(naming.unnamed(), 0);
+    assert!(
+        naming.unnamed() > 0,
+        "the second's own chunk and the torn read's"
+    );
+
+    // Never shown whole, then doubted: nothing goes.
+    let left = |vault: &mut Vault, busy: &[Version]| {
+        let naming = named(vault);
+        vault.forget_leftovers(naming, busy).unwrap().freed
+    };
+    assert_eq!(left(&mut vault, &[]), 0);
+    vault.shown_whole(b"heads", 1).unwrap();
+    vault.doubt_whole().unwrap();
+    assert_eq!(left(&mut vault, &[]), 0);
+    // Shown whole again: only the torn read goes, not while a worker may
+    // put it, and every Version named reads the same.
+    vault.shown_whole(b"heads", 2).unwrap();
+    assert_eq!(vault.whole_at().unwrap().map(|w| w.since_ms), Some(2));
+    assert_eq!(left(&mut vault, std::slice::from_ref(&torn)), 0);
+    let freed = left(&mut vault, &[]);
+    assert!(freed >= 2 * MIB as u64, "freed {freed}");
+    assert_eq!(read(&vault, &v1), first);
+    assert_eq!(read(&vault, &v2), second);
+}
+
+#[test]
+fn the_old_chunk_wait_is_30_days_until_set_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        assert_eq!(vault.old_chunk_wait().unwrap(), Some(30));
+        vault.set_old_chunk_wait(None).unwrap();
+        assert_eq!(vault.old_chunk_wait().unwrap(), None);
+    }
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.old_chunk_wait().unwrap(), None);
+    vault.set_old_chunk_wait(Some(7)).unwrap();
+    assert_eq!(vault.old_chunk_wait().unwrap(), Some(7));
 }
 
 #[test]
