@@ -2070,17 +2070,36 @@ impl Catalog {
                     .into(),
             }));
         }
+        let (kept, changed) = self.write_in(&tx, writes, &before)?;
+        tx.commit()?;
+        drop(db);
+        if changed {
+            self.changed.send_replace(());
+        }
+        Ok(kept)
+    }
+
+    /// Records `writes` as changes of this Device's in `tx`, uncommitted,
+    /// `before` being what counted when `tx` started. Returns how many
+    /// `IfKept` were kept, and whether anything changed.
+    fn write_in(
+        &self,
+        tx: &Transaction,
+        writes: Vec<Write>,
+        before: &Standing,
+    ) -> Result<(usize, bool)> {
+        let me = self.key.device();
         let now = self.clock.now_ms();
         to_i64(now, "clock time")?;
-        let mut log = log::Writer::new(&tx, self.library, &self.key)?;
+        let mut log = log::Writer::new(tx, self.library, &self.key)?;
         let mut changed = false;
         // Where the first removal recorded here is: whether it counts is
         // known only once it is in the log.
         let mut removal = None;
         let body_of = |fact: Fact| -> Result<log::Body> {
             let fact = canonical_fact(&fact)?;
-            apply::check(&tx, &fact, me)?;
-            apply::body(&tx, fact, me)
+            apply::check(tx, &fact, me)?;
+            apply::body(tx, fact, me)
         };
         let mut kept = 0;
         for write in writes {
@@ -2091,7 +2110,7 @@ impl Catalog {
                     store,
                     lost,
                 } => {
-                    if !(apply::kept(&tx, version, store)?) {
+                    if !(apply::kept(tx, version, store)?) {
                         continue;
                     }
                     kept += 1;
@@ -2111,33 +2130,28 @@ impl Catalog {
                 _ => false,
             };
             let at = log.next(now)?;
-            rewind::during(&tx, Some(at))?;
-            if apply::apply(&tx, &body, now, me)? || raises {
-                log.append(&tx, &body, now, now)?;
+            rewind::during(tx, Some(at))?;
+            if apply::apply(tx, &body, now, me)? || raises {
+                log.append(tx, &body, now, now)?;
                 changed = true;
                 if let log::Body::Removed { .. } = body {
                     removal = removal.or(Some(at));
                 }
             }
         }
-        rewind::during(&tx, None)?;
+        rewind::during(tx, None)?;
         if changed {
             // A removal can be cut off by one already held, and an approval
             // can make ops already held count, as when a Device approved
             // only by a removed one is approved again.
-            let after = Standing::of(&standing::grants(&tx)?, me);
-            let from = standing::changed_from(&tx, &before, &after)?;
+            let after = Standing::of(&standing::grants(tx)?, me);
+            let from = standing::changed_from(tx, before, &after)?;
             if let Some(from) = from.into_iter().chain(removal).min() {
-                rewind::again_from(&tx, from, &after)?;
+                rewind::again_from(tx, from, &after)?;
             }
-            rewind::written(&tx)?;
+            rewind::written(tx)?;
         }
-        tx.commit()?;
-        drop(db);
-        if changed {
-            self.changed.send_replace(());
-        }
-        Ok(kept)
+        Ok((kept, changed))
     }
 
     /// Why this Device stopped writing, if it did: once stopped, it stays
@@ -2315,18 +2329,20 @@ impl Catalog {
             rewind::written(&tx)?;
         }
         let now_stopped = stopped(&tx, &after, me)?.is_some();
+        // Raised in the same transaction: written apart, a crash between
+        // the two would leave the removed Device's changes this Catalog
+        // held not counting for good, as nothing finds them again (#171).
+        let mut raised = false;
+        if !raises.is_empty() && !now_stopped {
+            let raises = (raises.into_iter())
+                .map(|(device, upto)| Write::Raise { device, upto })
+                .collect();
+            raised = self.write_in(&tx, raises, &after)?.1;
+        }
         tx.commit()?;
         drop(db);
-        if !fresh.is_empty() || now_stopped != was_stopped {
+        if !fresh.is_empty() || now_stopped != was_stopped || raised {
             self.changed.send_replace(());
-        }
-        if !raises.is_empty() && !now_stopped {
-            let raises = raises.into_iter();
-            self.write(
-                raises
-                    .map(|(device, upto)| Write::Raise { device, upto })
-                    .collect(),
-            )?;
         }
         Ok(MergeReport {
             added: fresh.len(),

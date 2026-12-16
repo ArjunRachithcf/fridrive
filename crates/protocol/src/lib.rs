@@ -1728,11 +1728,10 @@ pub struct Pinned {
     /// The Store it waits on, by its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
-    /// How many chunks no Version names, as a crash or a torn read leaves,
-    /// wait on it too, as counted when the Agent started; 0 when not
-    /// counted yet.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub chunks: u64,
+    /// How many old chunks no Version names, as a crash or a torn read
+    /// leaves, wait on it too, as counted once a run; none until counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<u64>,
     /// With `PinnedWhy::WaitingForTime`, when they start to go, in ms
     /// since the epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1747,7 +1746,8 @@ pub struct Pinned {
 /// sets it. `{"days": 30}`, or `{"never": true}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OldChunkWait {
-    /// From 1 to `OldChunkWait::MAX_DAYS`; left out with `never`.
+    /// From `OldChunkWait::MIN_DAYS` to `OldChunkWait::MAX_DAYS`; left out
+    /// with `never`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub days: u32,
     /// They are never freed.
@@ -1756,6 +1756,8 @@ pub struct OldChunkWait {
 }
 
 impl OldChunkWait {
+    /// The shortest wait in days: a rollback needs time to show.
+    pub const MIN_DAYS: u32 = 1;
     /// The longest wait in days.
     pub const MAX_DAYS: u32 = 3650;
     /// The wait until one is set.
@@ -2161,6 +2163,17 @@ pub struct ErrorData {
     /// Which side to update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Update>,
+    /// The days a wait may be, and its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_range: Option<DaysRange>,
+}
+
+/// The days a wait may be, and the one it is until set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaysRange {
+    pub min: u32,
+    pub max: u32,
+    pub default: u32,
 }
 
 /// Which case an error is, of the many its code covers: stable, so a
@@ -2248,6 +2261,8 @@ pub enum Reason {
     // The Rule.
     /// The Rule asked for cannot hold, such as 0 Copies.
     BadRule,
+    /// `set_old_chunk_wait` asked for a wait out of range: `days_range`.
+    BadOldChunkWait,
 
     // Devices, Stores and questions named.
     /// No Device of the Library fits what was given (`NOT_FOUND`).

@@ -1324,3 +1324,50 @@ fn every_device_the_vault_was_opened_for_is_kept() {
     owners.sort();
     assert_eq!(owners, vec![[1; 32], [2; 32]]);
 }
+
+#[test]
+fn a_shown_whole_record_with_no_time_counts_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let counts = |dir: &Path| {
+        let vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+        vault.whole_at().unwrap().unwrap().counts
+    };
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        vault.shown_whole(b"heads", 5).unwrap();
+    }
+    assert!(counts(dir.path()));
+    // From before the Vault kept times.
+    alter_index(
+        dir.path(),
+        "ALTER TABLE shown_whole DROP COLUMN seen_ms;
+         ALTER TABLE shown_whole DROP COLUMN waited_ms;
+         ALTER TABLE shown_whole DROP COLUMN since_ms;",
+    );
+    assert!(!counts(dir.path()));
+    // Counting with no time, as a crash in an earlier migration left it.
+    {
+        let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+        vault.shown_whole(b"heads", 5).unwrap();
+    }
+    alter_index(dir.path(), "UPDATE shown_whole SET since_ms = 0;");
+    assert!(!counts(dir.path()));
+}
+
+#[test]
+fn the_wait_counts_at_most_so_much_at_a_time_and_nothing_while_the_clock_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    assert_eq!(vault.count_wait(1_000, 100).unwrap(), None);
+    vault.shown_whole(b"heads", 1_000).unwrap();
+    let waited = |vault: &mut Vault, now| vault.count_wait(now, 100).unwrap().unwrap().waited_ms;
+    // A clock set forward counts only so much.
+    assert_eq!(waited(&mut vault, 1_000_000), 100);
+    assert_eq!(waited(&mut vault, 1_000_050), 150);
+    // Set back: nothing, and counted from there.
+    assert_eq!(waited(&mut vault, 900), 150);
+    assert_eq!(waited(&mut vault, 960), 210);
+    // Doubted, it counts no more.
+    vault.doubt_whole().unwrap();
+    assert_eq!(waited(&mut vault, 1_000), 210);
+}

@@ -929,6 +929,14 @@ fn status_says_versions_let_go_take_space_until_every_other_device_syncs_and_the
     status_until(&a, "A never says it waits on B", |s| s.contains(&waiting));
     // Once A asks B to sync, B's answer shows it whole: the space waits
     // the old chunk wait, a day here.
+    for bad in ["0", "3651", "soon"] {
+        let refused = fri(&a, &["old-chunks", bad]);
+        assert!(!refused.status.success());
+        assert!(
+            text(refused.stderr).contains("a number of days from 1 to 3650, or `never`"),
+            "{bad}"
+        );
+    }
     let set = fri(&a, &["old-chunks", "1"]);
     assert!(set.status.success(), "{}", text(set.stderr));
     assert_eq!(

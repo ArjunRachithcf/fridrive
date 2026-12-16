@@ -963,15 +963,28 @@ impl Agent {
         let wait: OldChunkWait = parse(params)?;
         let days = match wait {
             OldChunkWait { never: true, .. } => None,
-            OldChunkWait { days, .. } if (1..=OldChunkWait::MAX_DAYS).contains(&days) => Some(days),
+            OldChunkWait { days, .. }
+                if (OldChunkWait::MIN_DAYS..=OldChunkWait::MAX_DAYS).contains(&days) =>
+            {
+                Some(days)
+            }
             _ => {
-                return Err(invalid(
-                    Reason::BadParams,
+                let mut err = invalid(
+                    Reason::BadOldChunkWait,
                     format!(
-                        "the wait is from 1 to {} days, or never",
+                        "the wait is from {} to {} days, or never",
+                        OldChunkWait::MIN_DAYS,
                         OldChunkWait::MAX_DAYS
                     ),
-                ));
+                );
+                if let Some(data) = err.data.as_mut() {
+                    data.days_range = Some(fridrive_protocol::DaysRange {
+                        min: OldChunkWait::MIN_DAYS,
+                        max: OldChunkWait::MAX_DAYS,
+                        default: OldChunkWait::DEFAULT.days,
+                    });
+                }
+                return Err(err);
             }
         };
         let library = self.library.lock().await;
@@ -987,6 +1000,8 @@ impl Agent {
         .map_err(internal)?;
         let wait = library::old_chunk_wait(days);
         library.health.set_old_chunk_wait(wait);
+        // The Mover tries again with it now.
+        library.try_stores_now();
         Ok(to_value(wait))
     }
 

@@ -546,6 +546,10 @@ pub struct WholeAt {
     pub counts: bool,
     /// When it was shown whole, in ms since the epoch.
     pub since_ms: u64,
+    /// How long it has waited since, as [`Vault::count_wait`] counted.
+    pub waited_ms: u64,
+    /// When [`Vault::count_wait`] last counted, in ms since the epoch.
+    pub seen_ms: u64,
 }
 
 /// The pinned chunks no Version given to [`Naming::name`] names yet, made
@@ -727,12 +731,15 @@ impl Vault {
              -- What the Catalog held of each Device's changes when it was
              -- last shown whole, whether that still counts: not once
              -- another Agent stored chunks meanwhile, or the caller
-             -- doubted it, and since when, in ms since the epoch.
+             -- doubted it; since when, in ms since the epoch, how long the
+             -- caller counted it waited since, and when it last counted.
              CREATE TABLE IF NOT EXISTS shown_whole (
-                 one      INTEGER PRIMARY KEY CHECK (one = 1),
-                 heads    BLOB NOT NULL,
-                 counts   INTEGER NOT NULL,
-                 since_ms INTEGER NOT NULL DEFAULT 0
+                 one       INTEGER PRIMARY KEY CHECK (one = 1),
+                 heads     BLOB NOT NULL,
+                 counts    INTEGER NOT NULL,
+                 since_ms  INTEGER NOT NULL DEFAULT 0,
+                 waited_ms INTEGER NOT NULL DEFAULT 0,
+                 seen_ms   INTEGER NOT NULL DEFAULT 0
              );
              -- How many days after the Catalog is shown whole pinned
              -- chunks may go; NULL for never. No row: `OLD_CHUNK_WAIT`.
@@ -749,19 +756,7 @@ impl Vault {
              -- more than one once a recovery or a rejoin kept it.
              CREATE TABLE IF NOT EXISTS owners (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
-        // A record from before it kept since when: shown whole again.
-        let dated: bool = index.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shown_whole')
-                 WHERE name = 'since_ms')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !dated {
-            index.execute_batch(
-                "ALTER TABLE shown_whole ADD COLUMN since_ms INTEGER NOT NULL DEFAULT 0;
-                 UPDATE shown_whole SET counts = 0;",
-            )?;
-        }
+        dated_shown_whole(&mut index)?;
         count_puts(&mut index)?;
         let mut id = [0; 16];
         random(&mut id)?;
@@ -1397,24 +1392,56 @@ impl Vault {
     /// this Vault or the caller doubts it.
     pub fn shown_whole(&mut self, heads: &[u8], now_ms: u64) -> Result<()> {
         self.index.execute(
-            "INSERT OR REPLACE INTO shown_whole (one, heads, counts, since_ms)
-                 VALUES (1, ?1, 1, ?2)",
-            params![heads, now_ms as i64],
+            "INSERT OR REPLACE INTO shown_whole
+                 (one, heads, counts, since_ms, waited_ms, seen_ms)
+                 VALUES (1, ?1, 1, ?2, 0, ?2)",
+            params![heads, now_ms.min(i64::MAX as u64) as i64],
         )?;
         Ok(())
+    }
+
+    /// Counts the time since the caller last did, at `now_ms`, as waited
+    /// since the Catalog was shown whole, but at most `most_ms`, and none
+    /// when the clock went back: so a clock set forward, or a Device
+    /// asleep or off, counts at most `most_ms` at a time. Only while it
+    /// counts. Returns what is kept then.
+    pub fn count_wait(&mut self, now_ms: u64, most_ms: u64) -> Result<Option<WholeAt>> {
+        let Some(at) = self.whole_at()? else {
+            return Ok(None);
+        };
+        if at.counts {
+            let gone = now_ms.saturating_sub(at.seen_ms).min(most_ms);
+            self.index.execute(
+                "UPDATE shown_whole SET waited_ms = ?1, seen_ms = ?2",
+                params![
+                    at.waited_ms.saturating_add(gone).min(i64::MAX as u64) as i64,
+                    now_ms.min(i64::MAX as u64) as i64
+                ],
+            )?;
+        }
+        self.whole_at()
     }
 
     /// What was last given to [`Vault::shown_whole`], if anything.
     pub fn whole_at(&self) -> Result<Option<WholeAt>> {
         Ok(self
             .index
-            .query_row("SELECT heads, counts, since_ms FROM shown_whole", [], |r| {
-                Ok(WholeAt {
-                    heads: r.get(0)?,
-                    counts: r.get(1)?,
-                    since_ms: r.get::<_, i64>(2)?.max(0) as u64,
-                })
-            })
+            .query_row(
+                "SELECT heads, counts, since_ms, waited_ms, seen_ms FROM shown_whole",
+                [],
+                |r| {
+                    let since_ms = r.get::<_, i64>(2)?.max(0) as u64;
+                    Ok(WholeAt {
+                        heads: r.get(0)?,
+                        // A record with no time never counts: it was not
+                        // made by `shown_whole`.
+                        counts: r.get::<_, bool>(1)? && since_ms > 0,
+                        since_ms,
+                        waited_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                        seen_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                },
+            )
             .optional()?)
     }
 
@@ -2546,6 +2573,32 @@ fn count_puts(index: &mut Connection) -> Result<()> {
          ) WITHOUT ROWID;
          DROP TABLE IF EXISTS held_twice;",
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Gives a `shown_whole` record from before it kept times the columns it
+/// lacks, and has it count no more, all in one transaction: a crash
+/// between the two would leave it counting with no time.
+fn dated_shown_whole(index: &mut Connection) -> Result<()> {
+    let tx = index.transaction()?;
+    let mut added = false;
+    for column in ["since_ms", "waited_ms", "seen_ms"] {
+        let has: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shown_whole') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            tx.execute_batch(&format!(
+                "ALTER TABLE shown_whole ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))?;
+            added = true;
+        }
+    }
+    if added {
+        tx.execute("UPDATE shown_whole SET counts = 0", [])?;
+    }
     tx.commit()?;
     Ok(())
 }

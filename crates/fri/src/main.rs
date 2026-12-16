@@ -115,8 +115,9 @@ commands:
                  show, or set, how long this Device's Vault waits, once
                  every other Device has shown its Catalog lacks none of
                  this Device's changes, before it frees what it kept from
-                 before it counted its writes, and pieces no Version names
-                 as crashes leave: 30 days unless set, at least 1. The
+                 before it counted its writes, and old chunks no Version
+                 names as crashes leave: 30 days unless set, from 1 to
+                 3650. The
                  wait lets a Catalog restored from a backup show itself
                  first; `never` keeps them for good
   files [<text>] list every File in the Library, whichever Device saved
@@ -1231,25 +1232,43 @@ async fn rules() -> Result<(), Box<dyn std::error::Error>> {
 /// `fri old-chunks [<days> | never]`: shows the old chunk wait, or sets it
 /// first.
 async fn old_chunks(set: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
-    const USAGE: &str = "fri old-chunks takes a number of days, or `never`";
+    let usage = format!(
+        "fri old-chunks takes a number of days from {} to {}, or `never`",
+        OldChunkWait::MIN_DAYS,
+        OldChunkWait::MAX_DAYS
+    );
+    const OLDER: &str = "this Agent is older than the old chunk wait; update FriDrive first";
     let wait = match set.map(String::as_str) {
         None => None,
         Some("never") => Some(OldChunkWait {
             days: 0,
             never: true,
         }),
-        Some(days) => Some(OldChunkWait {
-            days: days.parse().map_err(|_| USAGE)?,
-            never: false,
-        }),
+        Some(days) => match days.parse() {
+            Ok(days) if (OldChunkWait::MIN_DAYS..=OldChunkWait::MAX_DAYS).contains(&days) => {
+                Some(OldChunkWait { days, never: false })
+            }
+            _ => return Err(usage.into()),
+        },
     };
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let wait = match wait {
-        Some(wait) => agent.set_old_chunk_wait(wait).await?,
-        None => match agent.status().await?.old_chunk_wait {
-            Some(wait) => wait,
-            None => return Err("no Library on this Device yet (run `fri init`)".into()),
+        Some(wait) => match agent.set_old_chunk_wait(wait).await {
+            Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => {
+                return Err(OLDER.into());
+            }
+            set => set?,
         },
+        None => {
+            let status = agent.status().await?;
+            match (status.old_chunk_wait, status.health) {
+                (Some(wait), _) => wait,
+                (None, Health::NoLibrary) => {
+                    return Err("no Library on this Device yet (run `fri init`)".into());
+                }
+                (None, _) => return Err(OLDER.into()),
+            }
+        }
     };
     println!("{}", render_old_chunk_wait(wait));
     Ok(())
@@ -1707,12 +1726,12 @@ fn render_pinned(pinned: &Pinned) -> String {
         1 => what.push("1 Version let go".to_owned()),
         n => what.push(format!("{n} Versions let go")),
     }
-    match pinned.chunks {
+    match pinned.chunks.unwrap_or(0) {
         0 => {}
-        1 => what.push("1 piece no Version names".to_owned()),
-        n => what.push(format!("{n} pieces no Version names")),
+        1 => what.push("1 old chunk no Version names".to_owned()),
+        n => what.push(format!("{n} old chunks no Version names")),
     }
-    let verb = match pinned.versions + pinned.chunks {
+    let verb = match pinned.versions + pinned.chunks.unwrap_or(0) {
         1 => "takes",
         _ => "take",
     };

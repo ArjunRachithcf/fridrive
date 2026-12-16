@@ -284,7 +284,12 @@ async fn the_old_chunk_wait_is_set_over_the_socket_and_kept() {
         // At least a day, and at most `MAX_DAYS`.
         for bad in [days(0), days(OldChunkWait::MAX_DAYS + 1)] {
             let err = client.set_old_chunk_wait(bad).await.unwrap_err();
-            assert!(matches!(err, ClientError::Rpc(e) if e.reason() == Reason::BadParams));
+            let ClientError::Rpc(err) = err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(err.reason(), Reason::BadOldChunkWait);
+            let range = err.data.unwrap().days_range.unwrap();
+            assert_eq!((range.min, range.max, range.default), (1, 3650, 30));
         }
         assert_eq!(client.set_old_chunk_wait(never).await.unwrap(), never);
         // As JSON.

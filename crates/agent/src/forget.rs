@@ -28,12 +28,18 @@ use fridrive_catalog::{
     OpBatch, Removed, RemovedBy, RetiredStores, StoreId, StoreKind, StoreRecord, Stores,
     VersionById, VersionId, VersionIds,
 };
-use fridrive_vault::{Forgetting, Forgot, Naming, Vault, Version};
+use fridrive_vault::{Forgetting, Forgot, Naming, Vault, Version, WholeAt};
 
 /// The Versions read from the Catalog a page at a time.
 const PAGE: u32 = 1_000;
 /// A day, in ms.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// The most of the wall clock's time one try counts as waited: a clock
+/// set forward, or a Device asleep or off, counts no more (ADR 0027).
+const WAIT_STEP_MS: u64 = DAY_MS;
+/// How far ahead of the wall clock the time the Catalog was shown whole
+/// may be before the clock counts as set back.
+const CLOCK_SLACK_MS: u64 = 60 * 60 * 1000;
 
 /// This Device, as forgetting in its Vault needs it.
 pub(crate) struct ThisDevice<'a> {
@@ -46,7 +52,9 @@ pub(crate) struct ThisDevice<'a> {
     /// into, so a worker of its may be putting one of the Vault's now.
     pub reaches: &'a dyn Fn(&StoreRecord) -> bool,
     /// The wall clock, in ms since the epoch, as the Catalog dates changes.
-    pub now_ms: u64,
+    pub now: &'a dyn Fn() -> u64,
+    /// The other Devices, as the Links know them in this run.
+    pub peers: &'a dyn Peers,
 }
 
 /// What forgetting did.
@@ -226,36 +234,38 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
 /// whole, that still counts, and the Catalog holds every change it held
 /// then, the very same (ADR 0027).
 pub(crate) fn whole(here: &ThisDevice) -> Result<bool, String> {
-    Ok(match shown_since(here)? {
-        Some(since) => waited(here, since)? == Shown::Whole,
-        None => false,
-    })
+    let Some(at) = shown(here)? else {
+        return Ok(false);
+    };
+    Ok(waited(here, &at)? == Shown::Whole && rolled_back(here)?.is_none())
 }
 
-/// When the Catalog was shown whole, if that still counts and it still
-/// holds every change it held then, the very same.
-fn shown_since(here: &ThisDevice) -> Result<Option<u64>, String> {
+/// What the Vault kept of the Catalog being shown whole, if that still
+/// counts and the Catalog still holds every change it held then, the very
+/// same.
+fn shown(here: &ThisDevice) -> Result<Option<WholeAt>, String> {
     let at = lock(here.vault).whole_at().map_err(|e| e.to_string())?;
     let Some(at) = at.filter(|w| w.counts) else {
         return Ok(None);
     };
     let heads = Heads::from_bytes(&at.heads).map_err(fail)?;
-    Ok((here.catalog.holds_heads(&heads).map_err(fail)?).then_some(at.since_ms))
+    Ok((here.catalog.holds_heads(&heads).map_err(fail)?).then_some(at))
 }
 
 /// Whether the old chunk wait has gone by since the Catalog was shown
-/// whole at `since`: `Whole` if so, else when it will, if ever.
-fn waited(here: &ThisDevice, since: u64) -> Result<Shown, String> {
+/// whole, as `at` counted it waited: `Whole` if so, else when it will, if
+/// ever and if the clock runs on.
+fn waited(here: &ThisDevice, at: &WholeAt) -> Result<Shown, String> {
     let days = lock(here.vault)
         .old_chunk_wait()
         .map_err(|e| e.to_string())?;
     Ok(match days {
         None => Shown::Waiting(None),
         Some(days) => {
-            let at = since.saturating_add(u64::from(days) * DAY_MS);
-            match here.now_ms >= at {
+            let wait = u64::from(days) * DAY_MS;
+            match at.waited_ms >= wait {
                 true => Shown::Whole,
-                false => Shown::Waiting(Some(at)),
+                false => Shown::Waiting(Some((here.now)().saturating_add(wait - at.waited_ms))),
             }
         }
     })
@@ -339,6 +349,8 @@ pub(crate) enum NotWhole {
     UnknownStore(StoreId),
     /// More Devices were heard of in this run than the Links keep.
     HeardTooMany,
+    /// The wall clock is well before when the Catalog was shown whole.
+    ClockSetBack,
 }
 
 impl std::fmt::Display for NotWhole {
@@ -369,6 +381,10 @@ impl std::fmt::Display for NotWhole {
                 f,
                 "Store {s} was seen, but the Catalog does not name it, as when restored \
                  from a backup"
+            ),
+            NotWhole::ClockSetBack => write!(
+                f,
+                "the clock was set back to before the Catalog was shown whole"
             ),
             NotWhole::HeardTooMany => write!(
                 f,
@@ -444,22 +460,38 @@ pub(crate) fn named(here: &ThisDevice) -> Result<(Vec<DeviceId>, Vec<StoreId>), 
 /// more.
 pub(crate) async fn show_whole(
     here: &ThisDevice<'_>,
-    peers: &dyn Peers,
     copies: &dyn CatalogCopies,
 ) -> Result<Shown, String> {
     let catalog = here.catalog;
+    let peers = here.peers;
     let at = lock(here.vault).whole_at().map_err(|e| e.to_string())?;
     if let Some(at) = at.filter(|w| w.counts) {
+        let now = (here.now)();
         let heads = Heads::from_bytes(&at.heads).map_err(fail)?;
-        let not = match catalog.holds_heads(&heads).map_err(fail)? {
-            true => rolled_back(here, peers)?,
-            false => Some(NotWhole::Behind),
+        let doubt = if !catalog.holds_heads(&heads).map_err(fail)? {
+            Some(NotWhole::Behind)
+        } else if at.since_ms > now.saturating_add(CLOCK_SLACK_MS) {
+            Some(NotWhole::ClockSetBack)
+        } else if stopped(here)? {
+            Some(NotWhole::Stopped)
+        } else {
+            None
         };
-        let Some(not) = not else {
-            return waited(here, at.since_ms);
-        };
-        lock(here.vault).doubt_whole().map_err(|e| e.to_string())?;
-        return Ok(Shown::Not(not, false));
+        if let Some(not) = doubt {
+            lock(here.vault).doubt_whole().map_err(|e| e.to_string())?;
+            return Ok(Shown::Not(not, false));
+        }
+        let at = (lock(here.vault).count_wait(now, WAIT_STEP_MS))
+            .map_err(|e| e.to_string())?
+            .ok_or("the Vault no longer keeps the Catalog shown whole")?;
+        // A Device or Store the Catalog does not name holds off what goes
+        // while it is heard of: it hands over what it holds when it syncs,
+        // and a change of this Device's then stops it (ADR 0010).
+        note_seen(here)?;
+        if let Some(not) = unknown(here, peers)? {
+            return Ok(Shown::Not(not, false));
+        }
+        return waited(here, &at);
     }
     if let Some(not) = cheap_checks(here, peers)? {
         return Ok(Shown::Not(not, false));
@@ -486,8 +518,12 @@ pub(crate) async fn show_whole(
         return Ok(Shown::Not(not, true));
     }
     let heads = catalog.heads(None).map_err(fail)?;
-    (lock(here.vault).shown_whole(&heads.to_bytes(), here.now_ms)).map_err(|e| e.to_string())?;
-    waited(here, here.now_ms)
+    // Timed once every Catalog Copy is read, which may take long.
+    let mut vault = lock(here.vault);
+    (vault.shown_whole(&heads.to_bytes(), (here.now)())).map_err(|e| e.to_string())?;
+    let at = (vault.whole_at().map_err(|e| e.to_string())?).ok_or("not kept")?;
+    drop(vault);
+    waited(here, &at)
 }
 
 /// The first check of [`show_whole`] that fails, but the Catalog Copies.
@@ -502,15 +538,14 @@ fn cheap_checks(here: &ThisDevice, peers: &dyn Peers) -> Result<Option<NotWhole>
     not_shown(here, peers)
 }
 
-/// The first sign, while the old chunk wait goes by, that the Catalog
-/// shown whole was rolled back: this Device stopped (ADR 0010), or a
+/// The first sign that the Catalog shown whole was rolled back, checked
+/// before anything pinned goes: this Device stopped (ADR 0010), or a
 /// Device or Store seen or heard of is one it does not name.
-fn rolled_back(here: &ThisDevice, peers: &dyn Peers) -> Result<Option<NotWhole>, String> {
+fn rolled_back(here: &ThisDevice) -> Result<Option<NotWhole>, String> {
     if stopped(here)? {
         return Ok(Some(NotWhole::Stopped));
     }
-    note_seen(here)?;
-    unknown(here, peers)
+    unknown(here, here.peers)
 }
 
 /// Whether the Catalog holds what it held when last shown whole, or never
@@ -770,8 +805,25 @@ mod tests {
         disk: StoreId,
         others: StoreId,
         reaches: Box<dyn Fn(&StoreRecord) -> bool>,
-        /// The wall clock, in ms since the epoch.
-        now: std::sync::atomic::AtomicU64,
+        /// The wall clock, in ms since the epoch, and read.
+        now: Arc<std::sync::atomic::AtomicU64>,
+        clock: Box<dyn Fn() -> u64>,
+        /// The other Devices, as the last try was given them.
+        peers: Mutex<FakePeers>,
+    }
+
+    impl Peers for World {
+        fn last_round(&self, device: DeviceId) -> Option<(Frontier, Option<Heads>)> {
+            lock_peers(&self.peers).last_round(device)
+        }
+
+        fn heard(&self) -> Option<Vec<DeviceId>> {
+            lock_peers(&self.peers).heard()
+        }
+    }
+
+    fn lock_peers(peers: &Mutex<FakePeers>) -> MutexGuard<'_, FakePeers> {
+        peers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     impl World {
@@ -809,6 +861,7 @@ mod tests {
                 },
             ];
             catalog.record(Origin::User, facts).await.unwrap();
+            let now = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000_000));
             World {
                 catalog,
                 vault: Mutex::new(vault),
@@ -817,7 +870,9 @@ mod tests {
                 disk,
                 others,
                 reaches: Box::new(move |s: &StoreRecord| s.kind.device() == device),
-                now: std::sync::atomic::AtomicU64::new(1_800_000_000_000),
+                now: now.clone(),
+                clock: Box::new(move || now.load(std::sync::atomic::Ordering::SeqCst)),
+                peers: Mutex::new(FakePeers(true, Some(Vec::new()))),
             }
         }
 
@@ -833,7 +888,8 @@ mod tests {
                 device: self.device,
                 vault_store: self.store,
                 reaches: &*self.reaches,
-                now_ms: self.now.load(std::sync::atomic::Ordering::SeqCst),
+                now: &*self.clock,
+                peers: self,
             }
         }
 
@@ -1483,6 +1539,7 @@ mod tests {
 
     /// Other Devices that each showed the Catalog whole at their last
     /// round, or none did, and the Devices heard of, unless too many were.
+    #[derive(Clone)]
     struct FakePeers(bool, Option<Vec<DeviceId>>);
 
     impl Peers for FakePeers {
@@ -1538,20 +1595,24 @@ mod tests {
         /// The old chunk wait is let go by when it is shown whole.
         async fn show(&self, others_shown: bool, copies: Vec<Vec<u8>>) -> bool {
             let peers = FakePeers(others_shown, Some(Vec::new()));
-            match self.show_with(&peers, copies.clone()).await {
-                Shown::Waiting(Some(at)) => {
-                    self.at(at);
-                    self.show_with(&peers, copies).await == Shown::Whole
-                }
-                shown => shown == Shown::Whole,
+            let shown = self.show_with(&peers, copies.clone()).await;
+            self.wait_out(&peers, shown).await == Shown::Whole
+        }
+
+        /// Tries again, a day of the clock at a time, while `shown` waits
+        /// for a time.
+        async fn wait_out(&self, peers: &FakePeers, mut shown: Shown) -> Shown {
+            while let Shown::Waiting(Some(at)) = shown {
+                self.at(at.min(now(self) + DAY_MS));
+                shown = self.show_with(peers, Vec::new()).await;
             }
+            shown
         }
 
         /// What a try to show the Catalog whole finds, given `peers`.
         async fn show_with(&self, peers: &FakePeers, copies: Vec<Vec<u8>>) -> Shown {
-            show_whole(&self.here(), peers, &Copies(copies))
-                .await
-                .unwrap()
+            *lock_peers(&self.peers) = peers.clone();
+            show_whole(&self.here(), &Copies(copies)).await.unwrap()
         }
 
         /// The Versions to let go again once the Catalog is whole, listed.
@@ -1590,12 +1651,15 @@ mod tests {
         lock(&world.vault).set_old_chunk_wait(Some(3)).unwrap();
 
         let peers = FakePeers(true, Some(Vec::new()));
-        let free_at = now(&world) + 3 * DAY_MS;
+        let start = now(&world);
+        let free_at = start + 3 * DAY_MS;
         let shown = world.show_with(&peers, Vec::new()).await;
         assert_eq!(shown, Shown::Waiting(Some(free_at)));
-        // Still waiting a moment before: nothing goes.
-        world.at(free_at - 1);
-        assert_eq!(world.show_with(&peers, Vec::new()).await, shown);
+        // Tried a day apart; still waiting a moment before: nothing goes.
+        for at in [start + DAY_MS, start + 2 * DAY_MS, free_at - 1] {
+            world.at(at);
+            assert_eq!(world.show_with(&peers, Vec::new()).await, shown);
+        }
         assert_eq!(waiting_on_whole(&world.here()).unwrap(), 1);
         assert!(world.let_go_again().is_empty());
         assert_eq!(world.forget(&[id2]), 0);
@@ -1641,7 +1705,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_device_heard_of_during_the_wait_that_the_catalog_does_not_name_starts_it_again() {
+    async fn a_device_heard_of_during_the_wait_that_the_catalog_does_not_name_holds_it_off() {
         let dir = tempfile::tempdir().unwrap();
         let [(v1, _), (v2, _)] = pinned_versions(dir.path());
         let world = World::new(dir.path()).await;
@@ -1655,14 +1719,51 @@ mod tests {
         let shown = world.show_with(&peers, Vec::new()).await;
         assert_eq!(shown, Shown::Waiting(Some(start + 30 * DAY_MS)));
 
+        // Heard of while the wait goes by, and after: nothing goes while
+        // it is, but the wait goes on, and it need not be shown whole
+        // again.
         let heard = DeviceKey::from_bytes(&[9; 32]).device();
-        world.at(start + DAY_MS);
-        let shown = (world.show_with(&FakePeers(true, Some(vec![heard])), Vec::new())).await;
-        assert_eq!(shown, Shown::Not(NotWhole::Unknown(heard), false));
-        // Gone for this run: shown whole again, and the wait counts from
-        // now.
+        let with_heard = FakePeers(true, Some(vec![heard]));
+        for day in 1..=31 {
+            world.at(start + day * DAY_MS);
+            let shown = world.show_with(&with_heard, Vec::new()).await;
+            assert_eq!(shown, Shown::Not(NotWhole::Unknown(heard), false));
+        }
+        assert!(lock(&world.vault).whole_at().unwrap().unwrap().counts);
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id2]), 0);
+        // No longer heard of, as once the Catalog names it.
+        assert_eq!(world.show_with(&peers, Vec::new()).await, Shown::Whole);
+        assert_eq!(world.let_go_again(), vec![id2]);
+    }
+
+    #[tokio::test]
+    async fn a_clock_set_forward_counts_only_a_day_of_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(v1, _), (v2, _)] = pinned_versions(dir.path());
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        world.held_before(file, &v1).await;
+        let id2 = world.held_before(file, &v2).await;
+        world.release(id2).await;
+        assert_eq!(world.forget(&[id2]), 0);
+        let peers = FakePeers(true, Some(Vec::new()));
+        let start = now(&world);
+        world.show_with(&peers, Vec::new()).await;
+
+        // A year on at once, as a clock set wrong, or a Device off.
+        let later = start + 365 * DAY_MS;
+        world.at(later);
         let shown = world.show_with(&peers, Vec::new()).await;
-        assert_eq!(shown, Shown::Waiting(Some(start + 31 * DAY_MS)));
+        assert_eq!(shown, Shown::Waiting(Some(later + 29 * DAY_MS)));
+        assert!(world.let_go_again().is_empty());
+        assert_eq!(world.forget(&[id2]), 0);
+        // Set back well before it was shown whole: it must be shown whole
+        // again.
+        world.at(start - 2 * DAY_MS);
+        let shown = world.show_with(&peers, Vec::new()).await;
+        assert_eq!(shown, Shown::Not(NotWhole::ClockSetBack, false));
+        assert!(!lock(&world.vault).whole_at().unwrap().unwrap().counts);
     }
 
     #[tokio::test]
@@ -2030,7 +2131,12 @@ mod tests {
         let free_at = start + 30 * DAY_MS;
         let shown = world.show_with(&peers, Vec::new()).await;
         assert_eq!(shown, Shown::Waiting(Some(free_at)));
+        for day in 1..30 {
+            world.at(start + day * DAY_MS);
+            world.show_with(&peers, Vec::new()).await;
+        }
         world.at(free_at - 1);
+        assert_eq!(world.show_with(&peers, Vec::new()).await, shown);
         assert!(forget_leftovers(&world.here()).unwrap().is_none());
         assert_eq!(world.reads(&v2), Some(second));
         // Once it has gone by, they go: the risk ADR 0027 takes.

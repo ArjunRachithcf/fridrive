@@ -308,11 +308,19 @@ const LET_GO: &str = "let-go.json";
 
 /// The longest wait between tries to show the Catalog whole (ADR 0027).
 const SHOW_AT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest wait between tries while the old chunk wait goes by, each
+/// counting the clock's time since the last as waited (ADR 0027).
+const WAIT_WAKE: Duration = Duration::from_secs(60 * 60);
 
 /// Why the Vault keeps the space of `versions` Versions let go and
 /// `chunks` chunks no Version names, as `status` says it: `shown` as
 /// data, when known, and `what` in English.
-fn pinned(versions: usize, chunks: usize, shown: Option<&forget::Shown>, what: String) -> Pinned {
+fn pinned(
+    versions: usize,
+    chunks: Option<usize>,
+    shown: Option<&forget::Shown>,
+    what: String,
+) -> Pinned {
     use forget::{NotWhole, Shown};
     let (why, device, store, free_at_ms) = match shown {
         Some(Shown::Waiting(Some(at))) => (PinnedWhy::WaitingForTime, None, None, Some(*at)),
@@ -325,6 +333,7 @@ fn pinned(versions: usize, chunks: usize, shown: Option<&forget::Shown>, what: S
             NotWhole::Removed(d) => (PinnedWhy::DeviceRemoved, Some(*d), None, None),
             NotWhole::UnknownStore(s) => (PinnedWhy::StoreUnknown, None, Some(*s), None),
             NotWhole::HeardTooMany => (PinnedWhy::HeardTooMany, None, None, None),
+            NotWhole::ClockSetBack => (PinnedWhy::Other, None, None, None),
         },
         Some(Shown::Whole) | None => (PinnedWhy::Other, None, None, None),
     };
@@ -333,7 +342,7 @@ fn pinned(versions: usize, chunks: usize, shown: Option<&forget::Shown>, what: S
         why,
         device: device.map(|d| d.to_string()),
         store: store.map(|s| s.to_string()),
-        chunks: chunks as u64,
+        chunks: chunks.map(|n| n as u64),
         free_at_ms,
         what,
     }
@@ -448,6 +457,7 @@ pub fn start(
             show_wait: None,
             noted: None,
             leftovers: None,
+            wait_was: None,
         }
     };
     let mut mover = fresh();
@@ -522,6 +532,9 @@ pub fn start(
                         shared.retries.try_now();
                         lock(&shared.state).check_disks += 1;
                         mover.reached_at = None;
+                        // The old chunk wait counts the time slept, up to
+                        // a step (ADR 0027).
+                        mover.show_at = None;
                         break;
                     }
                     () = reach => {
@@ -1141,6 +1154,9 @@ struct Mover {
     /// How many pinned chunks no Version names wait on the old chunk wait:
     /// counted once a run, and none once they went.
     leftovers: Option<usize>,
+    /// The old chunk wait as the last try found it: a new one is tried at
+    /// once.
+    wait_was: Option<Option<u32>>,
 }
 
 impl Mover {
@@ -1385,7 +1401,8 @@ impl Mover {
             device: shared.device,
             vault_store: shared.here.vault_store,
             reaches: &reaches,
-            now_ms: fridrive_catalog::Clock::now_ms(&crate::wake::Wall),
+            now: &|| fridrive_catalog::Clock::now_ms(&crate::wake::Wall),
+            peers: &shared.here.links,
         };
         // So a Catalog restored from a backup cannot forget one: written
         // only when what the Catalog names changed.
@@ -1457,38 +1474,40 @@ impl Mover {
     /// it is, and the old chunk wait has gone by, the chunks no Version
     /// names go (`forget::forget_leftovers`); the Versions let go are let
     /// go again by the caller. A try that stopped at a cheap check, or
-    /// found the wait not over, is made again after `retry`; one that
-    /// read every Catalog Copy, or failed reading one, after `retry`, then
-    /// twice as long after each, up to a day. Returns when to try again,
-    /// if it is to be.
+    /// held off by a Device heard of, is made again after `retry`; one
+    /// that read every Catalog Copy, or failed reading one, after `retry`,
+    /// then twice as long after each, up to a day. While the wait goes by,
+    /// every `WAIT_WAKE`, so each try counts at most that much of the
+    /// clock's time as waited, or when it is over if sooner; never while
+    /// it is set to never, until it is set again. Returns when to try
+    /// again, if it is to be.
     fn show_whole(&mut self, here: &ThisDevice) -> Option<Instant> {
         let shared = self.shared.clone();
         let versions = forget::waiting_on_whole(here).unwrap_or(0);
         // Counted once a run: it reads every Version.
-        let leftovers = match self.leftovers {
-            Some(n) => n,
-            None => match forget::leftovers(here) {
-                Ok(n) => *self.leftovers.insert(n),
+        if self.leftovers.is_none() {
+            match forget::leftovers(here) {
+                Ok(n) => self.leftovers = Some(n),
                 Err(e) => {
-                    eprintln!("fridrive-agent: cannot count the chunks no Version names: {e}");
-                    0
+                    eprintln!("fridrive-agent: cannot count the chunks no Version names: {e}")
                 }
-            },
-        };
+            }
+        }
+        let leftovers = self.leftovers.unwrap_or(0);
         if versions == 0 && leftovers == 0 {
             shared.health.set_pinned(None);
             self.show_at = None;
             return None;
         }
+        let wait = lock(&shared.vault).old_chunk_wait().unwrap_or(None);
+        if self.wait_was.replace(wait) != Some(wait) {
+            self.show_at = None;
+        }
         if self.show_at.is_some_and(|at| at > Instant::now()) {
             return self.show_at;
         }
         let copies = StoreCopies(&shared);
-        let shown = tokio::runtime::Handle::current().block_on(forget::show_whole(
-            here,
-            &shared.here.links,
-            &copies,
-        ));
+        let shown = tokio::runtime::Handle::current().block_on(forget::show_whole(here, &copies));
         let said = match &shown {
             Ok(forget::Shown::Whole) => {
                 self.show_failed = None;
@@ -1521,14 +1540,26 @@ impl Mover {
         }
         shared.health.set_pinned(Some(pinned(
             versions,
-            leftovers,
+            self.leftovers,
             shown.as_ref().ok(),
             said.clone(),
         )));
         self.show_failed = Some(said);
         let read = match &shown {
+            Ok(forget::Shown::Waiting(None)) => {
+                self.show_wait = None;
+                self.show_at = None;
+                return None;
+            }
+            Ok(forget::Shown::Waiting(Some(at))) => {
+                let left = Duration::from_millis(at.saturating_sub((here.now)()));
+                self.show_wait = None;
+                let wake = left.min(WAIT_WAKE).max(shared.retry.min(WAIT_WAKE));
+                self.show_at = Some(Instant::now() + wake);
+                return self.show_at;
+            }
             Ok(forget::Shown::Not(_, read)) => *read,
-            Ok(_) => false,
+            Ok(forget::Shown::Whole) => false,
             Err(_) => true,
         };
         let wait = match read {
