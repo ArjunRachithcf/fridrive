@@ -48,16 +48,77 @@ pub fn start() -> watch::Sender<()> {
 /// Only in debug builds, which tests use: a release build has no switch
 /// that moves its clock.
 fn wall() -> SystemTime {
+    SystemTime::now() + skew()
+}
+
+/// How far `FRIDRIVE_TEST_CLOCK_FILE` moves the clocks on, as time slept.
+fn skew() -> Duration {
     #[cfg(debug_assertions)]
     {
-        let skew = std::env::var_os("FRIDRIVE_TEST_CLOCK_FILE")
+        std::env::var_os("FRIDRIVE_TEST_CLOCK_FILE")
             .and_then(|file| std::fs::read_to_string(file).ok())
             .and_then(|ms| ms.trim().parse().ok())
-            .map_or(Duration::ZERO, Duration::from_millis);
-        SystemTime::now() + skew
+            .map_or(Duration::ZERO, Duration::from_millis)
     }
     #[cfg(not(debug_assertions))]
-    SystemTime::now()
+    Duration::ZERO
+}
+
+/// This start of the Device, and how long since it by a clock that runs
+/// on while the Device sleeps and that no one sets (ADR 0027). A Device
+/// whose start cannot be told is taken as never started again.
+pub fn boot() -> fridrive_vault::Boot {
+    fridrive_vault::Boot {
+        id: boot_id().unwrap_or_else(|| "unknown".into()),
+        ms: (since_boot() + skew()).as_millis() as u64,
+    }
+}
+
+fn since_boot() -> Duration {
+    // Linux's boot time and the Mac's monotonic clock both run on while
+    // asleep.
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        ts.tv_sec.max(0) as u64,
+        ts.tv_nsec.clamp(0, 999_999_999) as u32,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot_id() -> Option<String> {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    let name = c"kern.bootsessionuuid";
+    let got = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if got != 0 {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&buf[..len.min(buf.len())]);
+    Some(id.trim_end_matches('\0').trim().to_owned()).filter(|id| !id.is_empty())
 }
 
 /// The wall clock the Catalog dates its changes by.

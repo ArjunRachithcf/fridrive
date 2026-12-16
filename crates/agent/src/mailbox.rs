@@ -269,6 +269,12 @@ impl Mailbox {
                     }
                 };
                 let letter = open(&self.library_key, &name, &bytes)
+                    .inspect(|l| {
+                        // It may hold a change the Catalog lacks (ADR 0027).
+                        if !devices.contains(&l.from) && !removed.contains(&l.from) {
+                            self.links.heard_from(l.from);
+                        }
+                    })
                     .and_then(|l| match l.to == self.device {
                         true => Ok(l),
                         false => Err("it is for another Device".into()),
@@ -489,6 +495,37 @@ fn names(listed: &[Listed], pick: impl Fn(&str, &str) -> bool) -> Vec<PackName> 
         .collect()
 }
 
+/// The changes of every letter in `store` that opens, whoever it is for,
+/// each as a change log: one not taken in yet may hold changes its
+/// writer's Catalog lost since (ADR 0027). Each is left where it is. A
+/// letter that cannot be got is tried again at once, `LETTER_TRIES` times
+/// in all, then fails the whole read: one passed over could hold the
+/// change that matters.
+pub(crate) fn every_letter(
+    store: &dyn Store,
+    library_key: &[u8; 32],
+) -> fridrive_store::Result<Vec<Vec<u8>>> {
+    let mut found = Vec::new();
+    for name in names(&store.list()?, |_, _| true) {
+        let mut tries = 1;
+        let got = loop {
+            match store.get(&name) {
+                Err(_) if tries < LETTER_TRIES => tries += 1,
+                got => break got?,
+            }
+        };
+        if let Some(bytes) = got
+            && let Ok(letter) = open(library_key, &name, &bytes)
+        {
+            found.push(letter.ops.to_bytes());
+        }
+    }
+    Ok(found)
+}
+
+/// How many times `every_letter` tries to get each letter.
+const LETTER_TRIES: u32 = 3;
+
 /// The tag a letter's name gives `device` in this Library.
 fn tag(library_key: &[u8; 32], device: DeviceId) -> String {
     let key = blake3::derive_key("fridrive 2026 mailbox tag", library_key);
@@ -665,6 +702,64 @@ mod tests {
         assert_ne!(pack.name(), other.name(), "every letter has a new name");
         assert!(open(&LIBRARY, &name(&other), pack.bytes()).is_err());
         assert!(open(&[8; 32], &name(&pack), pack.bytes()).is_err());
+    }
+
+    /// A Store whose first `.2` gets of each pack fail, as one cut off for
+    /// a moment.
+    #[derive(Default)]
+    struct Flaky(
+        fridrive_store::Fake,
+        std::sync::Mutex<HashMap<PackName, u32>>,
+        u32,
+    );
+
+    impl Store for Flaky {
+        fn put(&self, pack: &Pack) -> fridrive_store::Result<()> {
+            self.0.put(pack)
+        }
+
+        fn get(&self, name: &PackName) -> fridrive_store::Result<Option<Vec<u8>>> {
+            let mut failed = self.1.lock().unwrap();
+            let failed = failed.entry(name.clone()).or_default();
+            *failed += 1;
+            match *failed <= self.2 {
+                true => Err(fridrive_store::Error::Failed("cut off".into())),
+                false => self.0.get(name),
+            }
+        }
+
+        fn delete(&self, name: &PackName) -> fridrive_store::Result<()> {
+            self.0.delete(name)
+        }
+
+        fn list(&self) -> fridrive_store::Result<Vec<Listed>> {
+            self.0.list()
+        }
+    }
+
+    #[test]
+    fn every_letter_reads_one_for_another_device_and_leaves_it_in_the_store() {
+        let store = Flaky(Default::default(), Default::default(), 1);
+        // From A to B: read by a Device that is neither.
+        let pack = seal(&LIBRARY, &A, &letter(&A)).unwrap();
+        store.put(&pack).unwrap();
+        let read = every_letter(&store, &LIBRARY).unwrap();
+        assert_eq!(read, vec![OpBatch::default().to_bytes()]);
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.0.get(&name(&pack)).unwrap().is_some());
+        // Under another Library key, none opens.
+        assert!(every_letter(&store, &[8; 32]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_letter_fails_while_a_letter_cannot_be_got() {
+        let store = Flaky(Default::default(), Default::default(), LETTER_TRIES);
+        store
+            .put(&seal(&LIBRARY, &A, &letter(&A)).unwrap())
+            .unwrap();
+        assert!(every_letter(&store, &LIBRARY).is_err());
+        // Got at the next read.
+        assert_eq!(every_letter(&store, &LIBRARY).unwrap().len(), 1);
     }
 
     #[test]

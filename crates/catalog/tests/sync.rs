@@ -997,6 +997,52 @@ async fn two_devices_given_different_changes_with_one_number_find_out() {
 }
 
 #[tokio::test]
+async fn a_catalog_that_reused_a_number_holds_not_the_heads_another_holds_of_it() {
+    let b = device(2);
+    // A's Catalog is rolled back after B took in its change, and makes as
+    // many changes again: their Frontiers match.
+    let first = device(1);
+    let again = device(1);
+    let rule = |min_copies| Fact::RuleSet {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    let approve = Fact::DeviceApproved {
+        device: first.key.device(),
+    };
+    b.catalog.record(Origin::User, vec![approve]).await.unwrap();
+    first
+        .catalog
+        .record(Origin::User, vec![rule(2)])
+        .await
+        .unwrap();
+    send(&first, &b).await;
+    again
+        .catalog
+        .record(Origin::User, vec![rule(3)])
+        .await
+        .unwrap();
+    let held = again.catalog.frontier().unwrap();
+    assert!(b.catalog.frontier().unwrap().includes(&held));
+    assert!(held.includes(&first.catalog.frontier().unwrap()));
+
+    let me = again.key.device();
+    let theirs = b.catalog.heads(Some(me)).unwrap();
+    let theirs = fridrive_catalog::Heads::from_bytes(&theirs.to_bytes()).unwrap();
+    assert_eq!(theirs.of(&[me]), theirs);
+    assert_eq!(b.catalog.heads(None).unwrap().of(&[me]), theirs);
+    assert!(!again.catalog.holds_heads(&theirs).unwrap());
+    assert!(first.catalog.holds_heads(&theirs).unwrap());
+    assert!(
+        first
+            .catalog
+            .holds_heads(&first.catalog.heads(None).unwrap())
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn a_file_added_where_another_was_moved_meanwhile_is_kept() {
     let devices = library(2).await;
     let (a, b) = (&devices[0], &devices[1]);

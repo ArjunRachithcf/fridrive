@@ -11,10 +11,10 @@ use std::path::PathBuf;
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    JoinState, LeftOutKind, Media, Need, Next, PROTOCOL_VERSION, PhraseWord, Problem, ProblemKind,
-    Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop,
-    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
-    socket_path,
+    JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned,
+    PinnedWhy, Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer,
+    SetRule, ShortFile, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable,
+    Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -111,6 +111,15 @@ commands:
                  provider such as Proton Drive (1 for --offsite alone);
                  only Copies held encrypted in a Store count, never the
                  original in a watched folder. The flags go in any order
+  old-chunks [<days> | never]
+                 show, or set, how long this Device's Vault waits, once
+                 every other Device has shown its Catalog lacks none of
+                 this Device's changes, before it frees what it kept from
+                 before it counted its writes, and old chunks no Version
+                 names as crashes leave: 30 days unless set, from 1 to
+                 3650. The
+                 wait lets a Catalog restored from a backup show itself
+                 first; `never` keeps them for good
   files [<text>] list every File in the Library, whichever Device saved
                  it, or only those whose path holds <text>, whatever its
                  case; a Placeholder's contents are not on this Device yet
@@ -218,6 +227,7 @@ fn main() {
             runtime.block_on(remove_store(&args[3], true))
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
+        Some("old-chunks") if args.len() <= 2 => runtime.block_on(old_chunks(args.get(1))),
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
         Some("files") if args.len() <= 2 => {
             runtime.block_on(files(args.get(1).map(String::as_str)))
@@ -1219,6 +1229,70 @@ async fn rules() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `fri old-chunks [<days> | never]`: shows the old chunk wait, or sets it
+/// first.
+async fn old_chunks(set: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
+    let usage = format!(
+        "fri old-chunks takes a number of days from {} to {}, or `never`",
+        OldChunkWait::MIN_DAYS,
+        OldChunkWait::MAX_DAYS
+    );
+    const OLDER: &str = "this Agent is older than the old chunk wait; update FriDrive first";
+    let wait = match set.map(String::as_str) {
+        None => None,
+        Some("never") => Some(OldChunkWait {
+            days: 0,
+            never: true,
+        }),
+        Some(days) => match days.parse() {
+            Ok(days) if (OldChunkWait::MIN_DAYS..=OldChunkWait::MAX_DAYS).contains(&days) => {
+                Some(OldChunkWait { days, never: false })
+            }
+            _ => return Err(usage.into()),
+        },
+    };
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let wait = match wait {
+        Some(wait) => match agent.set_old_chunk_wait(wait).await {
+            Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => {
+                return Err(OLDER.into());
+            }
+            set => set?,
+        },
+        None => {
+            let status = agent.status().await?;
+            match (status.old_chunk_wait, status.health) {
+                (Some(wait), _) => wait,
+                (None, Health::NoLibrary) => {
+                    return Err("no Library on this Device yet (run `fri init`)".into());
+                }
+                (None, _) => return Err(OLDER.into()),
+            }
+        }
+    };
+    println!("{}", render_old_chunk_wait(wait));
+    Ok(())
+}
+
+fn render_old_chunk_wait(wait: OldChunkWait) -> String {
+    match wait {
+        OldChunkWait { never: true, .. } => {
+            "Old chunks are kept for good, even once every Catalog is shown to hold this \
+             Device's changes."
+                .to_owned()
+        }
+        OldChunkWait { days: 1, .. } => {
+            "Old chunks are freed 1 day after every Catalog is shown to hold this Device's \
+             changes."
+                .to_owned()
+        }
+        OldChunkWait { days, .. } => format!(
+            "Old chunks are freed {days} days after every Catalog is shown to hold this \
+             Device's changes."
+        ),
+    }
+}
+
 /// The Rule as `fri rules` shows it, then, when the Library's Stores
 /// cannot meet it, why and what to add (ADR 0022, P5).
 fn render_rule_whether_met(status: &Status) -> String {
@@ -1574,6 +1648,9 @@ fn render(status: &Status) -> String {
             "Review:   {n} questions waiting; `fri review` shows them\n"
         )),
     }
+    if let Some(pinned) = &status.pinned {
+        out.push_str(&render_pinned(pinned));
+    }
     out.push_str(&render_joins(status));
     if status.health == Health::NoLibrary {
         return out;
@@ -1601,6 +1678,70 @@ fn render(status: &Status) -> String {
     }
     render_rule_status(&mut out, status);
     out
+}
+
+/// The line saying how many Versions let go, and pieces no Version
+/// names, still take space in the Vault, as the Catalog is not shown
+/// whole yet or the old chunk wait is not over (ADR 0027), and why; the
+/// Agent's words for a reason this `fri` does not know.
+fn render_pinned(pinned: &Pinned) -> String {
+    let device = pinned.device.as_deref().map(short).unwrap_or("?");
+    let store = pinned.store.as_deref().unwrap_or("?");
+    let why = match pinned.why {
+        PinnedWhy::Stopped => "this Device stopped".to_owned(),
+        PinnedWhy::Behind => "this Device's Catalog was rolled back, as when restored from a \
+                              backup"
+            .to_owned(),
+        PinnedWhy::DeviceNotShown => {
+            format!("waiting for Device {device} to sync with this one")
+        }
+        PinnedWhy::DeviceUnknown => format!(
+            "Device {device} was heard from, but the Catalog does not name it, as when \
+             restored from a backup"
+        ),
+        PinnedWhy::DeviceRemoved => format!(
+            "Device {device} was removed, and may hold changes this Catalog lacks, so it \
+             is kept for good"
+        ),
+        PinnedWhy::StoreUnknown => format!(
+            "Store {store} was seen, but the Catalog does not name it, as when restored \
+             from a backup"
+        ),
+        PinnedWhy::WaitingForTime => match pinned.free_at_ms {
+            Some(ms) => format!(
+                "freed {}, once the wait `fri old-chunks` sets is over",
+                shown_time(ms)
+            ),
+            None => "freed once the wait `fri old-chunks` sets is over".to_owned(),
+        },
+        PinnedWhy::WaitIsNever => "kept for good, as `fri old-chunks` is set to never".to_owned(),
+        PinnedWhy::ClockSetBack => "this Device's clock was set back, so the wait starts again \
+                                     once every Catalog is shown to hold its changes again"
+            .to_owned(),
+        PinnedWhy::HeardTooMany => {
+            "too many Devices asked to sync since the Agent started".to_owned()
+        }
+        PinnedWhy::Other => pinned.what.clone(),
+    };
+    let mut what = Vec::new();
+    match pinned.versions {
+        0 => {}
+        1 => what.push("1 Version let go".to_owned()),
+        n => what.push(format!("{n} Versions let go")),
+    }
+    match pinned.chunks.unwrap_or(0) {
+        0 => {}
+        1 => what.push("1 old chunk no Version names".to_owned()),
+        n => what.push(format!("{n} old chunks no Version names")),
+    }
+    let verb = match pinned.versions + pinned.chunks.unwrap_or(0) {
+        1 => "takes",
+        _ => "take",
+    };
+    format!(
+        "Space:    {} still {verb} space in the Vault: {why}\n",
+        what.join(" and ")
+    )
 }
 
 /// A problem as `fri status` says it, with the command that deals with

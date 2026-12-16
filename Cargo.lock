@@ -834,6 +834,7 @@ dependencies = [
  "fridrive-protocol",
  "jiff",
  "libc",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

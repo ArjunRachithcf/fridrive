@@ -29,7 +29,8 @@
 //! each chunk by Version tag, the Versions `recorded` since their put,
 //! and the Versions let go, so a Catalog rolled back cannot make it drop
 //! a chunk another Version needs (#163, #167). Chunks held before it
-//! counted are never dropped.
+//! counted are pinned: dropped only on the Catalog's word, once the
+//! caller has shown the Catalog whole (`shown_whole`, ADR 0027).
 //!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
@@ -490,6 +491,8 @@ pub struct Forgetting {
     let_go: HashMap<[u8; 16], Version>,
     dropped: HashSet<[u8; 32]>,
     needed: HashSet<[u8; 32]>,
+    /// Pinned chunks go on the word of the Versions kept.
+    whole: bool,
 }
 
 impl Forgetting {
@@ -525,6 +528,59 @@ impl Forgetting {
             return Err(Error("this Version has been altered".into()));
         }
         Ok(())
+    }
+}
+
+/// The Devices and the Stores given to [`Vault::saw`].
+pub type Seen = (Vec<[u8; 32]>, Vec<[u8; 16]>);
+
+/// The days [`Vault::old_chunk_wait`] gives until set.
+pub const OLD_CHUNK_WAIT: u32 = 30;
+
+/// What was last given to [`Vault::shown_whole`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeAt {
+    pub heads: Vec<u8>,
+    /// Whether pinned chunks still go on the Catalog's word: not once
+    /// another Agent stored chunks here since, or the caller doubted it.
+    pub counts: bool,
+    /// When it was shown whole, in ms since the epoch.
+    pub since_ms: u64,
+    /// How long it has waited since, as [`Vault::count_wait`] counted.
+    pub waited_ms: u64,
+    /// When [`Vault::count_wait`] last counted, in ms since the epoch.
+    pub seen_ms: u64,
+    /// The Device's start and clock since then it was last given; an empty
+    /// id when never.
+    pub boot: Boot,
+}
+
+/// Which start of the Device, and how long since it, by a clock that runs
+/// on while the Device sleeps and is never set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Boot {
+    pub id: String,
+    pub ms: u64,
+}
+
+/// The pinned chunks no Version given to [`Naming::name`] names yet, made
+/// by [`Vault::leftovers`]; needs no Vault, as the Catalog is read with it
+/// free.
+pub struct Naming {
+    unnamed: HashSet<[u8; 32]>,
+}
+
+impl Naming {
+    /// `version` names each of its chunks.
+    pub fn name(&mut self, version: &Version) {
+        for id in &version.chunks {
+            self.unnamed.remove(id);
+        }
+    }
+
+    /// How many pinned chunks no Version given names.
+    pub fn unnamed(&self) -> usize {
+        self.unnamed.len()
     }
 }
 
@@ -675,8 +731,45 @@ impl Vault {
              CREATE TABLE IF NOT EXISTS rewritten (pack INTEGER PRIMARY KEY);
              -- Packs `forget` is writing and has not recorded yet: any left
              -- when the Vault opens are deleted.
-             CREATE TABLE IF NOT EXISTS rewriting (pack INTEGER PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS rewriting (pack INTEGER PRIMARY KEY);
+             -- Versions let go, by the caller's id, some of whose chunks
+             -- only a pin kept: let go again once the Catalog is shown
+             -- whole (ADR 0027).
+             CREATE TABLE IF NOT EXISTS pin_held (version BLOB PRIMARY KEY) WITHOUT ROWID;
+             -- Chunks a write discarded here left with no put: pinned at
+             -- the next opening as this Agent's own, not another's.
+             CREATE TABLE IF NOT EXISTS discarded (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             -- What the Catalog held of each Device's changes when it was
+             -- last shown whole, whether that still counts: not once
+             -- another Agent stored chunks meanwhile, or the caller
+             -- doubted it; since when, in ms since the epoch, how long the
+             -- caller counted it waited since, and when it last counted.
+             CREATE TABLE IF NOT EXISTS shown_whole (
+                 one       INTEGER PRIMARY KEY CHECK (one = 1),
+                 heads     BLOB NOT NULL,
+                 counts    INTEGER NOT NULL,
+                 since_ms  INTEGER NOT NULL DEFAULT 0,
+                 waited_ms INTEGER NOT NULL DEFAULT 0,
+                 seen_ms   INTEGER NOT NULL DEFAULT 0,
+                 boot_id   TEXT NOT NULL DEFAULT '',
+                 boot_ms   INTEGER NOT NULL DEFAULT 0
+             );
+             -- How many days after the Catalog is shown whole pinned
+             -- chunks may go; NULL for never. No row: `OLD_CHUNK_WAIT`.
+             CREATE TABLE IF NOT EXISTS old_chunk_wait (
+                 one  INTEGER PRIMARY KEY CHECK (one = 1),
+                 days INTEGER
+             );
+             -- Every Device and Store the caller ever said it saw, kept
+             -- here so a Catalog restored from a backup cannot forget
+             -- one (ADR 0027).
+             CREATE TABLE IF NOT EXISTS seen_devices (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS seen_stores (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             -- Every Device the caller said this Vault was opened for:
+             -- more than one once a recovery or a rejoin kept it.
+             CREATE TABLE IF NOT EXISTS owners (id BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
+        dated_shown_whole(&mut index)?;
         count_puts(&mut index)?;
         let mut id = [0; 16];
         random(&mut id)?;
@@ -872,6 +965,11 @@ impl Vault {
                 "DELETE FROM puts WHERE id = ?1 AND tag = ?2 AND n <= 0",
                 params![id, version.tag],
             )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO discarded (id)
+                     SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE id = ?1)",
+                [id],
+            )?;
         }
         tx.commit()?;
         take_one(&mut self.uncounted, &version.tag);
@@ -953,8 +1051,8 @@ impl Vault {
     }
 
     /// Records each Version of `let_go` that is counted as answering for
-    /// one put of each of its chunks the Vault holds and has not pinned,
-    /// and counts it no more, all in one transaction: so a Version let go
+    /// one put of each of its chunks the Vault holds, pinned or not, and
+    /// counts it no more, all in one transaction: so a Version let go
     /// again, as after a crash, or after its chunks went and others stored
     /// them again, never answers twice, nor for another's put. A Version
     /// not counted, as one written before the Vault counted, answers for
@@ -973,8 +1071,7 @@ impl Vault {
                 tx.execute(
                     "INSERT OR IGNORE INTO let_go (id, version, tag)
                          SELECT ?1, ?2, ?3
-                         WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?1)
-                           AND NOT EXISTS (SELECT 1 FROM pinned WHERE id = ?1)",
+                         WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?1)",
                     params![chunk, id, version.tag],
                 )?;
             }
@@ -983,22 +1080,25 @@ impl Vault {
         Ok(())
     }
 
-    /// Whether no Version but those let go can need chunk `id`: it is not
-    /// pinned, and for each Version tag, its puts with that tag are at
-    /// most the Versions let go with that tag that answer for one. Every
-    /// Version held here put each of its chunks with its own tag, by its
-    /// own write or `hold`, and a Version answers only for a put it made
-    /// itself, once; so then every Version that has this chunk is let go.
-    fn freeable(&self, id: &[u8; 32]) -> Result<bool> {
+    /// Whether no Version but those let go can need chunk `id`: for each
+    /// Version tag, its puts with that tag are at most the Versions let go
+    /// with that tag that answer for one, and it has a put, or is pinned
+    /// while the Catalog is shown `whole`. Every Version held here put each
+    /// of its chunks with its own tag, by its own write or `hold`, and a
+    /// Version answers only for a put it made itself, once; so then every
+    /// Version that has this chunk is let go. A pinned chunk may also have
+    /// Versions from before the count, which no put stands for: only the
+    /// Catalog, shown whole, knows them, and keeps them (ADR 0027).
+    fn freeable(&self, id: &[u8; 32], whole: bool) -> Result<bool> {
         let mut stmt = (self.index).prepare_cached(
-            "SELECT NOT EXISTS (SELECT 1 FROM pinned WHERE id = ?1)
-                AND EXISTS (SELECT 1 FROM puts WHERE id = ?1 AND n > 0)
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM pinned WHERE id = ?1) THEN ?2
+                    ELSE EXISTS (SELECT 1 FROM puts WHERE id = ?1 AND n > 0) END
                 AND NOT EXISTS (
                     SELECT 1 FROM puts WHERE id = ?1
                         AND n > (SELECT COUNT(*) FROM let_go
                                  WHERE let_go.id = ?1 AND let_go.tag = puts.tag))",
         )?;
-        Ok(stmt.query_row([id], |r| r.get(0))?)
+        Ok(stmt.query_row(params![id, whole], |r| r.get(0))?)
     }
 
     /// Writes the contents of `version` to `out`, exactly as written, one
@@ -1273,14 +1373,21 @@ impl Vault {
     /// `hold` or `held_again`: two Versions with the same contents are two
     /// Versions, and one let go again after a crash is the same one.
     ///
+    /// `whole` says the caller has found the Catalog to hold what it held
+    /// when last [`Vault::shown_whole`]: pinned chunks then go on the word
+    /// of the Versions given to `keep`. It counts only while
+    /// [`Vault::whole_at`] does.
+    ///
     /// Refused when a Version given has been altered.
-    pub fn forgetting(&self, let_go: &[([u8; 16], Version)]) -> Result<Forgetting> {
+    pub fn forgetting(&self, let_go: &[([u8; 16], Version)], whole: bool) -> Result<Forgetting> {
+        let whole = whole && self.whole_at()?.is_some_and(|w| w.counts);
         let mut plan = Forgetting {
             vault: self.id,
             wrap: self.wrap.clone(),
             let_go: HashMap::new(),
             dropped: HashSet::new(),
             needed: HashSet::new(),
+            whole,
         };
         for (id, version) in let_go {
             plan.checked(version)?;
@@ -1288,6 +1395,235 @@ impl Vault {
             plan.let_go.insert(*id, version.clone());
         }
         Ok(plan)
+    }
+
+    /// Records that the Catalog, holding `heads` of each Device's changes
+    /// as the caller tells them, was shown whole at `now_ms`: it lacks no
+    /// change of this Device's that any other Catalog holds (ADR 0027).
+    /// Pinned chunks then go on its word, once the caller's wait is over,
+    /// while it still holds `heads`, until another Agent stores chunks in
+    /// this Vault or the caller doubts it.
+    pub fn shown_whole(&mut self, heads: &[u8], now_ms: u64) -> Result<()> {
+        self.index.execute(
+            "INSERT OR REPLACE INTO shown_whole
+                 (one, heads, counts, since_ms, waited_ms, seen_ms)
+                 VALUES (1, ?1, 1, ?2, 0, ?2)",
+            params![heads, now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Counts the time since the caller last did, at `now_ms` by the wall
+    /// clock, as waited since the Catalog was shown whole, but at most
+    /// `most_ms`, and none when the clock went back; and keeps `boot`, the
+    /// caller's clock since the Device started, for the caller to tell
+    /// `most_ms` next time. Only while it counts. Returns what is kept
+    /// then.
+    pub fn count_wait(
+        &mut self,
+        now_ms: u64,
+        most_ms: u64,
+        boot: &Boot,
+    ) -> Result<Option<WholeAt>> {
+        let Some(at) = self.whole_at()? else {
+            return Ok(None);
+        };
+        if at.counts {
+            let gone = now_ms.saturating_sub(at.seen_ms).min(most_ms);
+            self.index.execute(
+                "UPDATE shown_whole SET waited_ms = ?1, seen_ms = ?2, boot_id = ?3, boot_ms = ?4",
+                params![
+                    at.waited_ms.saturating_add(gone).min(i64::MAX as u64) as i64,
+                    now_ms.min(i64::MAX as u64) as i64,
+                    boot.id,
+                    boot.ms.min(i64::MAX as u64) as i64
+                ],
+            )?;
+        }
+        self.whole_at()
+    }
+
+    /// What was last given to [`Vault::shown_whole`], if anything.
+    pub fn whole_at(&self) -> Result<Option<WholeAt>> {
+        Ok(self
+            .index
+            .query_row(
+                "SELECT heads, counts, since_ms, waited_ms, seen_ms, boot_id, boot_ms
+                     FROM shown_whole",
+                [],
+                |r| {
+                    let since_ms = r.get::<_, i64>(2)?.max(0) as u64;
+                    Ok(WholeAt {
+                        heads: r.get(0)?,
+                        // A record with no time never counts: it was not
+                        // made by `shown_whole`.
+                        counts: r.get::<_, bool>(1)? && since_ms > 0,
+                        since_ms,
+                        waited_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                        seen_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                        boot: Boot {
+                            id: r.get(5)?,
+                            ms: r.get::<_, i64>(6)?.max(0) as u64,
+                        },
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Pinned chunks no longer go on the Catalog's word, until it is shown
+    /// whole again: the caller found a sign it may have been rolled back.
+    pub fn doubt_whole(&mut self) -> Result<()> {
+        self.index
+            .execute("UPDATE shown_whole SET counts = 0", [])?;
+        Ok(())
+    }
+
+    /// How many days after the Catalog is shown whole pinned chunks may
+    /// go, as set by [`Vault::set_old_chunk_wait`]; `None` for never.
+    pub fn old_chunk_wait(&self) -> Result<Option<u32>> {
+        let set: Option<Option<i64>> = (self.index)
+            .query_row("SELECT days FROM old_chunk_wait", [], |r| r.get(0))
+            .optional()?;
+        Ok(match set {
+            None => Some(OLD_CHUNK_WAIT),
+            Some(days) => days.map(|d| d.clamp(0, u32::MAX as i64) as u32),
+        })
+    }
+
+    /// Sets [`Vault::old_chunk_wait`]: `None` for never.
+    pub fn set_old_chunk_wait(&mut self, days: Option<u32>) -> Result<()> {
+        self.index.execute(
+            "INSERT OR REPLACE INTO old_chunk_wait (one, days) VALUES (1, ?1)",
+            [days],
+        )?;
+        Ok(())
+    }
+
+    /// Every pinned chunk the Vault holds, to give the ones no Version
+    /// names to [`Vault::forget_leftovers`]: left by a crash, a torn read
+    /// or a discarded write, or a Version no Catalog names (ADR 0027).
+    pub fn leftovers(&self) -> Result<Naming> {
+        let mut stmt = self.index.prepare(
+            "SELECT id FROM pinned
+                 WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.id = pinned.id)",
+        )?;
+        let unnamed = stmt.query_map([], |r| r.get(0))?;
+        Ok(Naming {
+            unnamed: unnamed.collect::<rusqlite::Result<_>>()?,
+        })
+    }
+
+    /// Gives back the space of the pinned chunks `naming` left unnamed,
+    /// as [`Vault::forget`] does: but those `busy` needs, a write not
+    /// settled yet holds, a read holds, or a counted put keeps. Only while
+    /// the Catalog's word counts ([`Vault::whole_at`]); the caller checks
+    /// its wait is over and that the Catalog still holds the heads.
+    pub fn forget_leftovers(&mut self, naming: Naming, busy: &[Version]) -> Result<Forgot> {
+        if !self.whole_at()?.is_some_and(|w| w.counts) {
+            return Ok(Forgot::default());
+        }
+        let mut busy_chunks: HashSet<[u8; 32]> = HashSet::new();
+        for version in busy {
+            self.checked_keys(version)?;
+            busy_chunks.extend(version.chunks.iter().copied());
+        }
+        let dropped = naming.unnamed;
+        let mut packs: BTreeSet<u32> = BTreeSet::new();
+        for id in dropped.difference(&busy_chunks) {
+            if !self.freeable(id, true)? {
+                continue;
+            }
+            let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
+            if let Some(n) = stmt.query_row([id], |r| r.get(0)).optional()? {
+                packs.insert(n);
+            }
+        }
+        let mut by_pack: BTreeMap<u32, Vec<Placed>> = BTreeMap::new();
+        {
+            let mut stmt = self.index.prepare_cached(
+                "SELECT id, pack, offset, len FROM chunks WHERE pack = ?1 ORDER BY offset",
+            )?;
+            for n in packs {
+                let rows =
+                    stmt.query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                by_pack.insert(n, rows.collect::<rusqlite::Result<_>>()?);
+            }
+        }
+        let needed = busy_chunks.clone();
+        self.drop_unused(&dropped, &needed, &busy_chunks, by_pack, true)
+    }
+
+    /// The Versions let go, by the caller's id, some of whose chunks only
+    /// a pin kept when they were forgotten: to let go again once the
+    /// Catalog is shown whole, then given to [`Vault::relisted`].
+    pub fn pin_held(&self) -> Result<Vec<[u8; 16]>> {
+        let mut stmt = self.index.prepare("SELECT version FROM pin_held")?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps that the caller saw each Device of `devices` and each Store
+    /// of `stores`, for good: a Catalog restored from a backup may no
+    /// longer name one, which may yet hold a change the Catalog lacks.
+    pub fn saw(&mut self, devices: &[[u8; 32]], stores: &[[u8; 16]]) -> Result<()> {
+        // Written, and synced, only when one is new: the Mover tells it
+        // every Device and Store at every round.
+        let (seen_devices, seen_stores) = self.seen()?;
+        let new = devices.iter().any(|d| !seen_devices.contains(d))
+            || stores.iter().any(|s| !seen_stores.contains(s));
+        if !new {
+            return Ok(());
+        }
+        let tx = self.index.transaction()?;
+        for id in devices {
+            tx.execute("INSERT OR IGNORE INTO seen_devices (id) VALUES (?1)", [id])?;
+        }
+        for id in stores {
+            tx.execute("INSERT OR IGNORE INTO seen_stores (id) VALUES (?1)", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keeps, for good, that this Vault was opened for the Device `device`,
+    /// as each start of the Agent says: a recovery or a rejoin gives the
+    /// Vault to a new Device, and the Versions its old self recorded are
+    /// then not the new one's (ADR 0027).
+    pub fn opened_for(&mut self, device: [u8; 32]) -> Result<()> {
+        self.index
+            .execute("INSERT OR IGNORE INTO owners (id) VALUES (?1)", [device])?;
+        Ok(())
+    }
+
+    /// Every Device given to [`Vault::opened_for`].
+    pub fn opened_by(&self) -> Result<Vec<[u8; 32]>> {
+        let mut stmt = self.index.prepare("SELECT id FROM owners")?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every Device and every Store given to [`Vault::saw`].
+    pub fn seen(&self) -> Result<Seen> {
+        let mut devices = self.index.prepare("SELECT id FROM seen_devices")?;
+        let devices = devices.query_map([], |r| r.get(0))?;
+        let mut stores = self.index.prepare("SELECT id FROM seen_stores")?;
+        let stores = stores.query_map([], |r| r.get(0))?;
+        Ok((
+            devices.collect::<rusqlite::Result<_>>()?,
+            stores.collect::<rusqlite::Result<_>>()?,
+        ))
+    }
+
+    /// Says the caller listed `ids`, given by [`Vault::pin_held`], as let
+    /// go again.
+    pub fn relisted(&mut self, ids: &[[u8; 16]]) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM pin_held WHERE version = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Gives back the space of the chunks of the Versions `plan` lets go
@@ -1324,7 +1660,11 @@ impl Vault {
             return Err(Error("this was made to forget in another Vault".into()));
         }
         let Forgetting {
-            let_go, mut needed, ..
+            let_go,
+            mut needed,
+            dropped,
+            whole,
+            ..
         } = plan;
         let mut busy_chunks: HashSet<[u8; 32]> = HashSet::new();
         for version in busy {
@@ -1333,13 +1673,14 @@ impl Vault {
         }
         needed.extend(busy_chunks.iter().copied());
         self.record_let_go(&let_go)?;
-        let dropped: HashSet<[u8; 32]> = (let_go.values())
-            .flat_map(|v| v.chunks.iter().copied())
-            .collect();
         // A pack holding no chunk that may go gives nothing back.
         let mut packs: BTreeSet<u32> = BTreeSet::new();
+        let mut pin_held: HashSet<[u8; 32]> = HashSet::new();
         for id in dropped.difference(&needed) {
-            if !self.freeable(id)? {
+            if !self.freeable(id, whole)? {
+                if !whole && self.freeable(id, true)? {
+                    pin_held.insert(*id);
+                }
                 continue;
             }
             let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
@@ -1358,7 +1699,15 @@ impl Vault {
                 by_pack.insert(n, rows.collect::<rusqlite::Result<_>>()?);
             }
         }
-        self.drop_unused(&dropped, &needed, &busy_chunks, by_pack)
+        // Kept only by a pin, they are let go again once the Catalog is
+        // shown whole; this lost, it costs space, never data.
+        for (v, version) in &let_go {
+            if version.chunks.iter().any(|c| pin_held.contains(c)) {
+                (self.index)
+                    .execute("INSERT OR IGNORE INTO pin_held (version) VALUES (?1)", [v])?;
+            }
+        }
+        self.drop_unused(&dropped, &needed, &busy_chunks, by_pack, whole)
     }
 
     /// Drops the chunks of `dropped` that `needed` lacks, that no write
@@ -1371,6 +1720,7 @@ impl Vault {
         needed: &HashSet<[u8; 32]>,
         busy: &HashSet<[u8; 32]>,
         by_pack: BTreeMap<u32, Vec<Placed>>,
+        shown_whole: bool,
     ) -> Result<Forgot> {
         let reading: HashSet<[u8; 32]> = lock(&self.reading).keys().copied().collect();
         let filling = self.filling();
@@ -1390,7 +1740,7 @@ impl Vault {
                 if !dropped.contains(&id)
                     || needed.contains(&id)
                     || self.unsettled.contains_key(&id)
-                    || !self.freeable(&id)?
+                    || !self.freeable(&id, shown_whole)?
                 {
                     kept.push(row);
                 } else if reading.contains(&id) {
@@ -1453,6 +1803,8 @@ impl Vault {
         for id in &going {
             tx.execute("DELETE FROM puts WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM let_go WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM pinned WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM discarded WHERE id = ?1", [id])?;
         }
         for n in &made {
             tx.execute("INSERT INTO rewritten (pack) VALUES (?1)", [n])?;
@@ -2175,6 +2527,12 @@ impl<'a> Packer<'a> {
 /// with no put counted. A chunk such an Agent's write found held already
 /// gets no put that can be told, as under #163: running an Agent from
 /// before #163 on the Vault is not safe.
+///
+/// Pinned chunks go on the Catalog's word once it is shown whole (ADR
+/// 0027), but not once another Agent may have stored chunks here since:
+/// its Versions were never shown, and a later rollback could take them
+/// from the Catalog. So a chunk found with no put, that no write discarded
+/// here left, or a list from #163, makes that word no longer count.
 fn count_puts(index: &mut Connection) -> Result<()> {
     let has = |index: &Connection, table: &str| -> Result<bool> {
         Ok(index.query_row(
@@ -2185,16 +2543,25 @@ fn count_puts(index: &mut Connection) -> Result<()> {
     };
     let (counted, listed) = (has(index, "puts")?, has(index, "held_twice")?);
     if counted && !listed {
-        index.execute_batch(
-            "INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
-                 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);",
+        let tx = index.transaction()?;
+        tx.execute_batch(
+            "UPDATE shown_whole SET counts = 0 WHERE EXISTS (
+                 SELECT 1 FROM chunks
+                 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id)
+                   AND NOT EXISTS (SELECT 1 FROM pinned WHERE pinned.id = chunks.id)
+                   AND NOT EXISTS (SELECT 1 FROM discarded WHERE discarded.id = chunks.id));
+             INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
+                 WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);
+             DELETE FROM discarded;",
         )?;
+        tx.commit()?;
         return Ok(());
     }
     let tx = index.transaction()?;
     if counted {
         tx.execute_batch(
-            "INSERT OR IGNORE INTO pinned (id) SELECT id FROM held_twice;
+            "UPDATE shown_whole SET counts = 0;
+             INSERT OR IGNORE INTO pinned (id) SELECT id FROM held_twice;
              INSERT OR IGNORE INTO pinned (id) SELECT id FROM chunks
                  WHERE NOT EXISTS (SELECT 1 FROM puts WHERE puts.id = chunks.id);
              DELETE FROM puts WHERE id NOT IN (SELECT id FROM chunks);
@@ -2232,6 +2599,38 @@ fn count_puts(index: &mut Connection) -> Result<()> {
          ) WITHOUT ROWID;
          DROP TABLE IF EXISTS held_twice;",
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Gives a `shown_whole` record from before it kept times the columns it
+/// lacks, and has it count no more, all in one transaction: a crash
+/// between the two would leave it counting with no time.
+fn dated_shown_whole(index: &mut Connection) -> Result<()> {
+    let tx = index.transaction()?;
+    let mut added = false;
+    for (column, kind) in [
+        ("since_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("waited_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("seen_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("boot_id", "TEXT NOT NULL DEFAULT ''"),
+        ("boot_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shown_whole') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            tx.execute_batch(&format!(
+                "ALTER TABLE shown_whole ADD COLUMN {column} {kind};"
+            ))?;
+            added = true;
+        }
+    }
+    if added {
+        tx.execute("UPDATE shown_whole SET counts = 0", [])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -2494,7 +2893,7 @@ mod tests {
                     by_pack.entry(row.1).or_default().push(row);
                 }
             }
-            self.drop_unused(&dropped, &needed, &busy, by_pack)
+            self.drop_unused(&dropped, &needed, &busy, by_pack, false)
         }
     }
 
@@ -2618,7 +3017,7 @@ mod tests {
                     true => vault.forget_as_before(&let_go, &keep, &busy).unwrap(),
                     false => {
                         let ids: Vec<_> = let_go.iter().map(|v| (id_of(v), v.clone())).collect();
-                        let mut plan = vault.forgetting(&ids).unwrap();
+                        let mut plan = vault.forgetting(&ids, false).unwrap();
                         // In another order, some twice.
                         for v in keep.iter().rev().chain(keep.iter().step_by(2)) {
                             plan.keep(v).unwrap();

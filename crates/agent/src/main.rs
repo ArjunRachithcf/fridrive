@@ -13,13 +13,13 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
     Answered, Approve, Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList,
     FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join,
-    JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next, PROTOCOL_VERSION, Problem,
-    ProblemKind, ProtocolRange, Pushed, Reason, Recover, Recovered, Refuse, RemoveDevice,
-    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet,
-    SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, ShortFiles, ShortFilesPage, Status, Step,
-    StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
-    Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line,
-    socket_path,
+    JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next, OldChunkWait,
+    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, Reason, Recover, Recovered,
+    Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage,
+    RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, ShortFiles,
+    ShortFilesPage, Status, Step, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus,
+    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
+    home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -138,6 +138,7 @@ impl Agent {
             method::ADD_STORE => self.add_store(params).await,
             method::ADD_PROTON_STORE => self.add_proton_store(params, op).await,
             method::SET_RULE => self.set_rule(params).await,
+            method::SET_OLD_CHUNK_WAIT => self.set_old_chunk_wait(params).await,
             method::INVITE => self.invite().await,
             method::JOIN => self.join(params).await,
             method::JOIN_FINISH => self.join_finish(op).await,
@@ -189,6 +190,8 @@ impl Agent {
                 stopped: None,
                 why_stopped: None,
                 takeover: None,
+                pinned: None,
+                old_chunk_wait: None,
                 joins_asked: Vec::new(),
                 joins_out: self.joins.list(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
@@ -258,6 +261,8 @@ impl Agent {
             stopped,
             why_stopped,
             takeover: library.takeover().map_err(internal)?,
+            pinned: library.health.pinned(),
+            old_chunk_wait: library.health.old_chunk_wait(),
             joins_asked: joins_asked(library).map_err(internal)?,
             joins_out: self.joins.list(),
             // Read with the Library held, as events are sent (`events`).
@@ -949,6 +954,55 @@ impl Agent {
         Ok(to_value(RuleSet {
             older_fridrive_holds_back: !rule.older_fridrive_reads(),
         }))
+    }
+
+    /// Keeps how long after the Catalog is shown whole the Vault waits
+    /// before it frees old pinned chunks (ADR 0027). At least a day: a
+    /// rollback the proof missed needs time to show.
+    async fn set_old_chunk_wait(&self, params: Value) -> Result<Value, RpcError> {
+        let wait: OldChunkWait = parse(params)?;
+        let days = match wait {
+            OldChunkWait { never: true, .. } => None,
+            OldChunkWait { days, .. }
+                if (OldChunkWait::MIN_DAYS..=OldChunkWait::MAX_DAYS).contains(&days) =>
+            {
+                Some(days)
+            }
+            _ => {
+                let mut err = invalid(
+                    Reason::BadOldChunkWait,
+                    format!(
+                        "the wait is from {} to {} days, or never",
+                        OldChunkWait::MIN_DAYS,
+                        OldChunkWait::MAX_DAYS
+                    ),
+                );
+                if let Some(data) = err.data.as_mut() {
+                    data.days_range = Some(fridrive_protocol::DaysRange {
+                        min: OldChunkWait::MIN_DAYS,
+                        max: OldChunkWait::MAX_DAYS,
+                        default: OldChunkWait::DEFAULT.days,
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let vault = library.vault.clone();
+        // A write may hold the Vault a while.
+        tokio::task::spawn_blocking(move || {
+            let mut vault = vault.lock().unwrap_or_else(|p| p.into_inner());
+            vault.set_old_chunk_wait(days)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        let wait = library::old_chunk_wait(days);
+        library.health.set_old_chunk_wait(wait);
+        // The Mover tries again with it now.
+        library.try_stores_now();
+        Ok(to_value(wait))
     }
 
     async fn invite(&self) -> Result<Value, RpcError> {

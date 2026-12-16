@@ -369,6 +369,27 @@ async fn a_removal_by_a_device_behind_keeps_what_others_held_before_it() {
 }
 
 #[tokio::test]
+async fn a_removal_by_a_device_behind_takes_nothing_back_unless_what_counts_is_written_with_it() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    add_file(b).await;
+    send(b, c).await;
+    remove(a, b).await;
+    // C cannot write the change that keeps B's File counting, as when it
+    // is killed between taking in the removal and writing it (#171).
+    let was = c.clock.0.load(Ordering::SeqCst);
+    c.clock.0.store(u64::MAX, Ordering::SeqCst);
+    let batch = a.catalog.ops_after(&c.catalog.frontier().unwrap()).unwrap();
+    assert!(c.catalog.merge(batch).await.is_err());
+    assert_eq!(files_of(c), 1, "the removal is not taken in without it");
+    assert!(c.catalog.read(Removed).unwrap().is_empty());
+    c.clock.0.store(was, Ordering::SeqCst);
+    send(a, c).await;
+    assert_eq!(files_of(c), 1);
+    assert_eq!(c.catalog.read(Removed).unwrap(), vec![b.key.device()]);
+}
+
+#[tokio::test]
 async fn a_removed_key_cancels_no_removal_of_itself_and_approves_no_one() {
     let devices = library(3).await;
     let (a, b, c) = (&devices[0], &devices[1], &devices[2]);

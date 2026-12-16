@@ -34,7 +34,9 @@
 //! - `fridrive/sync/1`: two approved Devices bring their Catalogs level.
 //!   Each sends its address and Frontier, then the changes the other
 //!   lacks; the Device asked answers last with how many were new to it,
-//!   once it has taken them in.
+//!   once it has taken them in, then with the newest of the asker's own
+//!   changes it holds, by number and signature (ADR 0027), which a Device
+//!   from before that sends not.
 //! - `fridrive/get/1`: an approved Device asks for one Version's contents
 //!   (its File's id and its own id) and the Device asked sends them from
 //!   its Vault. The asker writes them into its own Vault and checks they
@@ -108,7 +110,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, LastSent, OpBatch, Origin, Removed,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, Heads, LastSent, OpBatch, Origin, Removed,
     StoreId, VersionId, Versions,
 };
 use fridrive_vault::Vault;
@@ -235,6 +237,8 @@ const MAX_ROUNDS: usize = 10_000;
 const MAX_SMALL: usize = 1 << 20;
 /// How often each other Device is synced with when nothing changed.
 const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// The most Devices heard of that one run of the Agent keeps (ADR 0027).
+const MAX_HEARD: usize = 10_000;
 /// How long changes another Device took none of are left out of what is
 /// sent it, before they go again in case it takes them in by then.
 const LEAVE_OUT_FOR: Duration = SYNC_EVERY;
@@ -546,6 +550,15 @@ struct Shared {
     level: Mutex<HashMap<DeviceId, Frontier>>,
     /// When a sync with each Device last went through, either way.
     went_through: Mutex<HashMap<DeviceId, Instant>>,
+    /// What each Device said at the last sync round this one asked of it
+    /// since the Agent started: its Frontier then, and the newest change
+    /// of each Device it held once it took this one's in, if it said
+    /// (ADR 0027).
+    last_round: Mutex<HashMap<DeviceId, (Frontier, Option<Heads>)>>,
+    /// Every Device that asked to sync, or wrote a letter, since the Agent
+    /// started, approved or not: kept for this run only, up to
+    /// `MAX_HEARD`, and whether more were.
+    heard: Mutex<(std::collections::BTreeSet<DeviceId>, bool)>,
     /// What this Device sent each other one in the rounds that went
     /// through, since when, asking (`true`) and answering apart: each is
     /// one round after another, so the other's Frontier at the next round
@@ -579,12 +592,34 @@ impl Default for Shared {
             unreached: Mutex::default(),
             level: Mutex::default(),
             went_through: Mutex::default(),
+            last_round: Mutex::default(),
+            heard: Mutex::default(),
             sent: Mutex::default(),
             joining: Mutex::default(),
             joined: tokio::sync::Notify::new(),
             changed: watch::Sender::new(()),
             abouts: Arc::new(tokio::sync::Semaphore::new(MAX_ABOUTS)),
         }
+    }
+}
+
+impl crate::forget::Peers for Links {
+    fn last_round(&self, device: DeviceId) -> Option<(Frontier, Option<Heads>)> {
+        (self.shared.last_round.lock().expect("never poisoned"))
+            .get(&device)
+            .cloned()
+    }
+
+    fn heard(&self) -> Option<Vec<DeviceId>> {
+        let heard = self.shared.heard.lock().expect("never poisoned");
+        if heard.1 {
+            return None;
+        }
+        let mut heard: Vec<DeviceId> = heard.0.iter().copied().collect();
+        // Every Device heard at an address, since before #171 too: the
+        // file is never pruned.
+        heard.extend(self.addresses.known.lock().expect("never poisoned").keys());
+        Some(heard)
     }
 }
 
@@ -850,11 +885,12 @@ impl Links {
         let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
         *shared.joining.lock().expect("never poisoned") = read_joining(home);
+        let addresses = Addresses::open(home.join("addresses.json"));
         let links = Links {
             endpoint: endpoint.clone(),
             shared: shared.clone(),
             catalog: catalog.clone(),
-            addresses: Arc::new(Addresses::open(home.join("addresses.json"))),
+            addresses: Arc::new(addresses),
             told: Arc::new(Told::open(home.join("told.json"))),
             health,
             // `FRIDRIVE_SYNC_BATCH_BYTES` makes it smaller, for tests.
@@ -1001,6 +1037,19 @@ impl Links {
     pub fn level_with(&self, device: DeviceId) -> Option<Frontier> {
         let level = self.shared.level.lock().expect("never poisoned");
         level.get(&device).cloned()
+    }
+
+    /// `device` asked to sync, or wrote a letter, approved or not: it may
+    /// hold a change the Catalog lacks (ADR 0027).
+    /// Past `MAX_HEARD`, none more is kept, and the Catalog is not shown
+    /// whole in this run.
+    pub fn heard_from(&self, device: DeviceId) {
+        let mut heard = self.shared.heard.lock().expect("never poisoned");
+        if heard.0.len() < MAX_HEARD || heard.0.contains(&device) {
+            heard.0.insert(device);
+        } else {
+            heard.1 = true;
+        }
     }
 
     /// A sync with `device` went through, in which it said it holds `holds`.
@@ -1298,6 +1347,15 @@ impl Links {
                 .map_err(|_| failed(&"the other Device never answered"))?
                 .map_err(|e| failed(&e))?;
             self.note(sent);
+            // Then the newest of this Device's changes it holds; a Device
+            // from before sends none, and shows nothing.
+            let heads = tokio::time::timeout(CLOSE_WAIT, read_blob(&mut recv, MAX_SMALL))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|bytes| Heads::from_bytes(&bytes).ok());
+            (self.shared.last_round.lock().expect("never poisoned"))
+                .insert(device, (theirs.clone(), heads));
             Ok((here, moved, u64::from_le_bytes(added), theirs))
         }
         .await;
@@ -2020,6 +2078,9 @@ impl Serving {
     /// Syncs with an approved Device that asked to. A removed one hands
     /// over its changes, is sent none, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
+        // Whoever asks, approved or not, may hold a change this Catalog
+        // lacks (ADR 0027): kept for this run, without the Vault.
+        self.links.heard_from(device_of(conn));
         let removed = !self.links.current(device_of(conn)) && self.was_removed(conn)?;
         if !removed && !self.approved(conn)? {
             return Ok(());
@@ -2054,7 +2115,20 @@ impl Serving {
         // learns of it: a batch the asker still failed to take in is one
         // lost, and `next_batch` leaves out only changes untaken twice.
         self.links.note(sent);
-        send.finish().map_err(|e| e.to_string())?;
+        // The newest change of each Device held here, so the asker can
+        // tell this Catalog holds none it lacks of the Devices its Vault
+        // was opened for (ADR 0027). An asker from before reads no
+        // further, and may be gone already.
+        let told = match self.links.catalog.heads(None) {
+            Ok(heads) => write_blob(&mut send, &heads.to_bytes()).await.is_ok(),
+            Err(_) => true,
+        };
+        // An asker gone after the count, as one from before, went through.
+        if let Err(e) = send.finish()
+            && told
+        {
+            return Err(e.to_string());
+        }
         // It reached this Device, and holds at least what it said, at
         // every round, level or not: that keeps it from counting as
         // unreached while it catches up.

@@ -898,3 +898,63 @@ fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
         "{shown}"
     );
 }
+
+#[test]
+fn status_says_versions_let_go_take_space_until_every_other_device_syncs_and_the_wait_is_over() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b, clock) = (root.join("a"), root.join("b"), root.join("clock"));
+    std::fs::write(&clock, "0").unwrap();
+    let (a_agent, b_agent) = (start(&a), start(&b));
+    assert!(common::init(&a).status.success());
+    join_through(&a, &b);
+    let b_key = device_of(&b);
+    drop((a_agent, b_agent));
+    // A Version let go some of whose chunks only a pin kept, as forgetting
+    // it on a Vault from before #167 leaves (ADR 0027).
+    let index = rusqlite::Connection::open(a.join("vault").join("index.sqlite")).unwrap();
+    (index.execute(
+        "INSERT INTO pin_held (version) VALUES (?1)",
+        [&[7u8; 16][..]],
+    ))
+    .unwrap();
+    drop(index);
+
+    // B is offline: it has not shown A's Catalog whole.
+    let _a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &clock)]);
+    let waiting = format!(
+        "\nSpace:    1 Version let go still takes space in the Vault: waiting for Device \
+         {b_key} to sync with this one\n"
+    );
+    status_until(&a, "A never says it waits on B", |s| s.contains(&waiting));
+    // Once A asks B to sync, B's answer shows it whole: the space waits
+    // the old chunk wait, a day here.
+    for bad in ["0", "3651", "soon"] {
+        let refused = fri(&a, &["old-chunks", bad]);
+        assert!(!refused.status.success());
+        assert!(
+            text(refused.stderr).contains("a number of days from 1 to 3650, or `never`"),
+            "{bad}"
+        );
+    }
+    let set = fri(&a, &["old-chunks", "1"]);
+    assert!(set.status.success(), "{}", text(set.stderr));
+    assert_eq!(
+        text(set.stdout),
+        "Old chunks are freed 1 day after every Catalog is shown to hold this Device's \
+         changes.\n"
+    );
+    let _b_agent = start(&b);
+    status_until(&a, "B's sync never shows A's Catalog whole", |s| {
+        s.contains("Devices:  2")
+            && s.contains("\nSpace:    1 Version let go still takes space in the Vault: freed ")
+            && s.contains(", once the wait `fri old-chunks` sets is over\n")
+    });
+    // A day later, it goes.
+    std::fs::write(&clock, (24 * 60 * 60 * 1000 + 60_000).to_string()).unwrap();
+    status_until(&a, "the space is never freed once the wait is over", |s| {
+        !s.contains("Space:")
+    });
+    let shown = fri(&a, &["old-chunks"]);
+    assert!(text(shown.stdout).starts_with("Old chunks are freed 1 day after"));
+}

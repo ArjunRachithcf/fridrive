@@ -159,6 +159,9 @@ pub mod method {
     pub const ADD_STORE: &str = "add_store";
     pub const ADD_PROTON_STORE: &str = "add_proton_store";
     pub const SET_RULE: &str = "set_rule";
+    /// Sets how long after the Catalog is shown whole the Vault waits
+    /// before it frees old pinned chunks (`OldChunkWait`); replies with it.
+    pub const SET_OLD_CHUNK_WAIT: &str = "set_old_chunk_wait";
     pub const INVITE: &str = "invite";
     pub const JOIN: &str = "join";
     pub const JOIN_FINISH: &str = "join_finish";
@@ -1633,6 +1636,14 @@ pub struct Status {
     /// A recovered Device's takeover still waiting for its code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover: Option<Takeover>,
+    /// Space of Versions this Device let go that the Vault keeps until
+    /// the Catalog is shown whole (ADR 0027), and why it is not yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<Pinned>,
+    /// The old chunk wait (`OldChunkWait`); none on a Device with no
+    /// Library yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_chunk_wait: Option<OldChunkWait>,
     /// The Devices asking to join this Library now, as `Event::JoinAsked`
     /// says them, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1696,6 +1707,101 @@ pub enum ProblemKind {
     /// new Device.
     RemovedBy,
     /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Space the Vault keeps, as it held the chunks before it counted its
+/// writes, until the Catalog is shown to lack no change of this Device's
+/// that another Catalog holds, and the old chunk wait has gone by since
+/// (ADR 0027): of Versions let go, and of chunks no Version names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinned {
+    /// How many Versions let go wait on it.
+    pub versions: u64,
+    #[serde(default)]
+    pub why: PinnedWhy,
+    /// The Device it waits on, by its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The Store it waits on, by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// How many old chunks no Version names, as a crash or a torn read
+    /// leaves, wait on it too, as counted once a run; none until counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<u64>,
+    /// With `PinnedWhy::WaitingForTime`, when they start to go, in ms
+    /// since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_at_ms: Option<u64>,
+    /// In English.
+    pub what: String,
+}
+
+/// How long after the Catalog is shown whole the Vault waits before it
+/// frees old pinned chunks and what crashes left (ADR 0027): kept by each
+/// Device for its own Vault, as `status` reports it and `set_old_chunk_wait`
+/// sets it. `{"days": 30}`, or `{"never": true}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldChunkWait {
+    /// From `OldChunkWait::MIN_DAYS` to `OldChunkWait::MAX_DAYS`; left out
+    /// with `never`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub days: u32,
+    /// They are never freed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never: bool,
+}
+
+impl OldChunkWait {
+    /// The shortest wait in days: a rollback needs time to show.
+    pub const MIN_DAYS: u32 = 1;
+    /// The longest wait in days.
+    pub const MAX_DAYS: u32 = 3650;
+    /// The wait until one is set.
+    pub const DEFAULT: OldChunkWait = OldChunkWait {
+        days: 30,
+        never: false,
+    };
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Why the Catalog is not shown whole yet. Each but `Other` stays until
+/// what it names changes: a Device syncs, a Store is reached, and so on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinnedWhy {
+    /// This Device stopped writing.
+    Stopped,
+    /// The Catalog lacks changes it held when it was last shown whole, as
+    /// when restored from a backup: the space stays kept for good.
+    Behind,
+    /// `Pinned::device` has not synced with this Device, as asked by it,
+    /// since the Agent started, or runs a FriDrive from before #171.
+    DeviceNotShown,
+    /// `Pinned::device` was seen, but the Catalog does not name it.
+    DeviceUnknown,
+    /// `Pinned::device` was removed, by another Device or from a Vault
+    /// another Device had before: it may hold a change this Catalog lacks.
+    DeviceRemoved,
+    /// `Pinned::store` was seen, but the Catalog does not name it.
+    StoreUnknown,
+    /// The Catalog was shown whole; the space goes at `Pinned::free_at_ms`,
+    /// once the old chunk wait has gone by.
+    WaitingForTime,
+    /// The Catalog was shown whole, but the old chunk wait is set to never.
+    WaitIsNever,
+    /// More Devices asked to sync since the Agent started than it keeps.
+    HeardTooMany,
+    /// The clock was set back to well before the Catalog was shown whole:
+    /// it must be shown whole again, and the wait starts again.
+    ClockSetBack,
+    /// A Store could not be read, or a kind this client does not know.
     #[default]
     #[serde(other)]
     Other,
@@ -2060,6 +2166,17 @@ pub struct ErrorData {
     /// Which side to update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Update>,
+    /// The days a wait may be, and its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_range: Option<DaysRange>,
+}
+
+/// The days a wait may be, and the one it is until set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaysRange {
+    pub min: u32,
+    pub max: u32,
+    pub default: u32,
 }
 
 /// Which case an error is, of the many its code covers: stable, so a
@@ -2147,6 +2264,8 @@ pub enum Reason {
     // The Rule.
     /// The Rule asked for cannot hold, such as 0 Copies.
     BadRule,
+    /// `set_old_chunk_wait` asked for a wait out of range: `days_range`.
+    BadOldChunkWait,
 
     // Devices, Stores and questions named.
     /// No Device of the Library fits what was given (`NOT_FOUND`).
@@ -2964,6 +3083,17 @@ impl Client {
         self.call(
             method::SET_RULE,
             serde_json::to_value(rule.into()).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn set_old_chunk_wait(
+        &mut self,
+        wait: OldChunkWait,
+    ) -> Result<OldChunkWait, ClientError> {
+        self.call(
+            method::SET_OLD_CHUNK_WAIT,
+            serde_json::to_value(wait).expect("serialises"),
         )
         .await
     }

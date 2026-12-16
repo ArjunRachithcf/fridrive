@@ -310,6 +310,83 @@ impl Frontier {
     }
 }
 
+/// The newest change a Catalog holds of each Device, by number and
+/// signature. Each change names the signature of the one before it, so a
+/// Catalog that holds these holds every change before them too, the very
+/// same ones (ADR 0027).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Heads(BTreeMap<DeviceId, (u64, [u8; 64])>);
+
+impl Heads {
+    /// The Heads as bytes, to keep or carry over a Link.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Vec::new();
+        put_u64(&mut w, self.0.len() as u64);
+        for (device, (seq, sig)) in &self.0 {
+            w.extend_from_slice(&device.0);
+            put_u64(&mut w, *seq);
+            w.extend_from_slice(sig);
+        }
+        w
+    }
+
+    /// Reads Heads made by `to_bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Heads> {
+        let mut r = Reader(bytes);
+        let n = r.u64()?;
+        let mut heads = BTreeMap::new();
+        for _ in 0..n {
+            heads.insert(DeviceId(r.array()?), (r.u64()?, r.array()?));
+        }
+        r.end()?;
+        Ok(Heads(heads))
+    }
+
+    /// These, of `devices` only.
+    pub fn of(&self, devices: &[DeviceId]) -> Heads {
+        let mut heads = self.0.clone();
+        heads.retain(|d, _| devices.contains(d));
+        Heads(heads)
+    }
+}
+
+/// The newest op of each Device the log holds, or only of `device`.
+pub(crate) fn heads(db: &Connection, device: Option<DeviceId>) -> Result<Heads> {
+    let mut heads = BTreeMap::new();
+    for (device, seq) in frontier(db)?.0 {
+        if let Some(sig) = stored_sig(db, device, seq)? {
+            heads.insert(device, (seq, sig));
+        }
+    }
+    if let Some(only) = device {
+        heads.retain(|d, _| *d == only);
+    }
+    Ok(Heads(heads))
+}
+
+/// The Devices a removal signed by `by` removes, in the log.
+pub(crate) fn removed_by(db: &Connection, by: DeviceId) -> Result<Vec<DeviceId>> {
+    let mut stmt = db.prepare("SELECT body FROM ops WHERE device = ?1 ORDER BY seq")?;
+    let bodies = stmt.query_map([by.0.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut removed = Vec::new();
+    for body in bodies {
+        if let Ok(Body::Removed { device, .. }) = decode(&body?) {
+            removed.push(device);
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether the log holds every op `heads` names, each with its signature.
+pub(crate) fn holds(db: &Connection, heads: &Heads) -> Result<bool> {
+    for (device, (seq, sig)) in &heads.0 {
+        if stored_sig(db, *device, *seq)? != Some(*sig) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeReport {
     /// How many ops were new here. Duplicates are left out, and so are ops
