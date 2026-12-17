@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
+    Catalog, Db, DeviceKey, Frontier, LibraryId, LibraryRule, Placements, StoreKind, Stores,
+    SystemClock,
 };
 use fridrive_protocol::{
     AlertKind, Client, ClientError, Media, Need, Next, Reason, RpcError, Rule, SetRule, Status,
@@ -443,6 +444,57 @@ async fn a_stores_kind_of_media_follows_the_disk_it_is_found_on() {
     assert!(status.stores[1].own_disk);
     let status = found(&start_on(&home, &[&disk]).await, external).await;
     assert!(!status.stores[1].own_disk);
+}
+
+/// A drive unplugged leaves its mountpoint empty, on the Vault's disk: no
+/// marker there, so it is not taken for a Store on the Device's own disk,
+/// and nothing is recorded of it, while a Store found there is.
+#[tokio::test]
+async fn an_empty_mountpoint_on_the_vaults_disk_is_not_taken_for_the_store() {
+    let (root, home, _, disk) = dirs();
+    let beside = root.path().canonicalize().unwrap().join("beside");
+    std::fs::create_dir(&beside).unwrap();
+    {
+        let agent = started_on(&home, &[&disk, &beside]).await;
+        let mut client = agent.client().await;
+        client.add_store(&disk, false).await.unwrap();
+        client.add_store(&beside, false).await.unwrap();
+    }
+    let ops = || {
+        let catalog = open_catalog(&home);
+        catalog.ops_after(&Frontier::default()).unwrap().0.len()
+    };
+    let before = ops();
+    std::fs::rename(&disk, root.path().join("away")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+
+    // On the Vault's disk now: `beside` is found there, the empty
+    // mountpoint is not.
+    {
+        let agent = start(&home).await;
+        let mut client = agent.client().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = client.status().await.unwrap();
+            let media: Vec<_> = (status.stores.iter())
+                .map(|s| (s.media, s.own_disk))
+                .collect();
+            let unplugged = (Media::ExternalDisk, false);
+            if media
+                == [
+                    (Media::DeviceDisk, false),
+                    unplugged,
+                    (Media::DeviceDisk, true),
+                ]
+            {
+                break;
+            }
+            assert_eq!(media[1], unplugged, "{status:?}");
+            assert!(Instant::now() < deadline, "{status:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(ops(), before + 1, "only `beside` is recorded");
 }
 
 #[tokio::test]

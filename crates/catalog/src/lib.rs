@@ -2581,6 +2581,42 @@ mod tests {
         assert!(a.read(Get(x)).unwrap().unwrap().path.is_some());
     }
 
+    /// A Store's kind of media a local disk cannot be on, or said by a
+    /// Device that does not reach the Store, changes nothing.
+    #[tokio::test]
+    async fn a_stores_media_no_local_disk_can_have_or_another_device_said_changes_nothing() {
+        let (a, b) = (open(1), open(2));
+        let approve = |c: &Catalog| Fact::DeviceApproved {
+            device: c.key.device(),
+        };
+        a.record(Origin::User, vec![approve(&a), approve(&b)])
+            .await
+            .unwrap();
+        b.record(Origin::User, vec![approve(&a)]).await.unwrap();
+        let disk = StoreId::new();
+        let added = Fact::StoreAdded {
+            store: disk,
+            kind: StoreKind::LocalDisk {
+                device: b.key.device(),
+                path: "/media/backup".into(),
+            },
+        };
+        b.record(Origin::User, vec![added]).await.unwrap();
+        let says = |media| Fact::StoreMedia { store: disk, media };
+        craft(&b, vec![says(Media::Cloud)]);
+        craft(&a, vec![says(Media::DeviceDisk)]);
+        a.merge(b.ops_after(&a.frontier().unwrap()).unwrap())
+            .await
+            .unwrap();
+        b.merge(a.ops_after(&b.frontier().unwrap()).unwrap())
+            .await
+            .unwrap();
+        for c in [&a, &b] {
+            let media: Vec<Media> = c.read(Stores).unwrap().iter().map(|s| s.media).collect();
+            assert_eq!(media, [Media::ExternalDisk]);
+        }
+    }
+
     /// A change of a kind this FriDrive cannot read, as a newer one writes
     /// (such as `ProtonReached` to a FriDrive from before it, ADR 0023), is
     /// held back with every later change of its Device; the ones before it

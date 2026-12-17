@@ -1677,7 +1677,7 @@ impl Mover {
     /// 0022, #193). Returns whether one was recorded.
     fn record_media(&self, stores: &[StoreRecord]) -> bool {
         let shared = &self.shared;
-        let vault_disk = crate::disk::of(&shared.home).ok();
+        let vault_disk = crate::vault_disk(&shared.home);
         let media = crate::media_changes(
             &shared.library,
             shared.device,

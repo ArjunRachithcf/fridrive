@@ -617,7 +617,13 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
              WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
             params![store.0.as_slice(), device.0, folder.as_bytes(), PROTON],
         )?,
-        // Only the Device that reaches it says so, as for `StoreReached`.
+        // Only the Device that reaches it says so, as for `StoreReached`,
+        // and only of the kinds a local disk can be on.
+        Fact::StoreMedia { media, .. }
+            if !matches!(media, Media::DeviceDisk | Media::ExternalDisk) =>
+        {
+            0
+        }
         Fact::StoreMedia { store, media } => db.execute(
             "UPDATE stores SET media = ?2
              WHERE id = ?1 AND kind = ?3 AND device = ?4 AND media IS NOT ?2",

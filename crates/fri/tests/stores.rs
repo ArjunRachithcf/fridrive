@@ -579,6 +579,9 @@ fn fri_store_add_names_its_media_and_what_the_rule_still_needs() {
         text(out.stdout),
         format!(
             "Keeping Copies in {} (Device disk, not offsite).\n\
+             It is on this Device's own disk, so it adds no kind of media. Devices running \
+             an older FriDrive hold back this Device's changes from now on, until they are \
+             updated.\n\
              The Rule still needs an offsite Store: fri store add --proton\n",
             disk.display()
         )
