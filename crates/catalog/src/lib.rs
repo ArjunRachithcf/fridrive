@@ -223,8 +223,10 @@ impl StoreKind {
         matches!(self, StoreKind::Proton { .. })
     }
 
-    /// Its kind of media, by its Store kind (ADR 0022).
-    pub fn media(&self) -> Media {
+    /// The kind of media its Store kind gives (ADR 0022). The Device that
+    /// reaches a local-disk Store may record another
+    /// (`Fact::StoreMedia`): count `StoreRecord::media`.
+    pub fn media_by_kind(&self) -> Media {
         match self {
             StoreKind::Vault { .. } => Media::DeviceDisk,
             StoreKind::LocalDisk { .. } => Media::ExternalDisk,
@@ -248,6 +250,24 @@ pub enum Media {
 impl Media {
     /// How many kinds of media FriDrive knows: the most a Rule asks for.
     pub const KINDS: u32 = 3;
+
+    /// How an op and the Catalog's tables write it.
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Media::DeviceDisk => 0,
+            Media::ExternalDisk => 1,
+            Media::Cloud => 2,
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Option<Media> {
+        match code {
+            0 => Some(Media::DeviceDisk),
+            1 => Some(Media::ExternalDisk),
+            2 => Some(Media::Cloud),
+            _ => None,
+        }
+    }
 }
 
 /// Milliseconds since the Unix epoch. Tests pass a manual clock.
@@ -386,6 +406,17 @@ pub enum Fact {
     /// A kind of op of its own, so a FriDrive from before it holds it back
     /// as unreadable instead of applying half of it.
     StoreRetired { store: StoreId },
+    /// A Store's kind of media is `media`, not the one its kind gives, as
+    /// for a local-disk Store on its Device's own disk, which fails with
+    /// that Device (ADR 0022, #193). Only the Device that reaches the Store
+    /// records it, and only once it found the Store there, so every Device
+    /// counts the Store's media alike; one signed by another Device changes
+    /// nothing. A Store that is not a local disk, a kind of media other
+    /// than a Device disk or an external disk, or a Store retired, unknown
+    /// or reached by another Device is an error. A kind of op of its own,
+    /// so a FriDrive from before it holds it back as unreadable instead of
+    /// counting the Store as it did.
+    StoreMedia { store: StoreId, media: Media },
     /// A Device's Vault was made again, empty, with the id `vault`: the
     /// Copies its Store held are gone. Unknown or other Stores are an error.
     VaultReplaced { store: StoreId, vault: [u8; 16] },
@@ -1085,6 +1116,18 @@ pub struct StoreRecord {
     pub store: StoreId,
     /// A `LocalDisk` path is in canonical form.
     pub kind: StoreKind,
+    /// Its kind of media: the one its kind gives, unless the Device that
+    /// reaches it recorded another (`Fact::StoreMedia`). Every count of
+    /// kinds of media reads this.
+    pub media: Media,
+}
+
+impl StoreRecord {
+    /// A Store whose kind of media is the one its kind gives.
+    pub fn new(store: StoreId, kind: StoreKind) -> StoreRecord {
+        let media = kind.media_by_kind();
+        StoreRecord { store, kind, media }
+    }
 }
 
 impl Query for Stores {}
@@ -1093,7 +1136,7 @@ impl sealed::Run for Stores {
     type Output = Vec<StoreRecord>;
     fn run(&self, db: &Connection) -> Result<Vec<StoreRecord>> {
         let mut stmt = db.prepare(
-            "SELECT id, kind, device, path, vault FROM stores
+            "SELECT id, kind, device, path, vault, media FROM stores
                  WHERE retired_ms IS NULL ORDER BY rowid",
         )?;
         let rows = stmt
@@ -1104,11 +1147,12 @@ impl sealed::Run for Stores {
                     DeviceId(r.get(2)?),
                     r.get::<_, Option<Vec<u8>>>(3)?,
                     r.get::<_, Option<[u8; 16]>>(4)?,
+                    r.get::<_, Option<u8>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|(store, kind, device, path, vault)| {
+            .map(|(store, kind, device, path, vault, media)| {
                 let kind = match (kind.as_str(), path, vault) {
                     (VAULT, None, Some(vault)) => StoreKind::Vault { device, vault },
                     (LOCAL_DISK, Some(path), None) => StoreKind::LocalDisk {
@@ -1121,7 +1165,12 @@ impl sealed::Run for Stores {
                     },
                     _ => return Err(Error(format!("Store {store} has an unknown kind"))),
                 };
-                Ok(StoreRecord { store, kind })
+                let by_kind = kind.media_by_kind();
+                Ok(StoreRecord {
+                    store,
+                    kind,
+                    media: media.and_then(Media::from_code).unwrap_or(by_kind),
+                })
             })
             .collect()
     }
@@ -1220,7 +1269,7 @@ impl Rule {
         let holding: Vec<&StoreRecord> = (stores.iter())
             .filter(|s| placement.stores.contains(&s.store))
             .collect();
-        let mut media: Vec<Media> = holding.iter().map(|s| s.kind.media()).collect();
+        let mut media: Vec<Media> = holding.iter().map(|s| s.media).collect();
         media.sort();
         media.dedup();
         let offsite = holding.iter().filter(|s| s.kind.offsite()).count();
@@ -1255,8 +1304,8 @@ impl Rule {
             return false;
         }
         let short = self.short(placement, stores);
-        let new_media = !(stores.iter())
-            .any(|s| placement.stores.contains(&s.store) && s.kind.media() == to.kind.media());
+        let new_media =
+            !(stores.iter()).any(|s| placement.stores.contains(&s.store) && s.media == to.media);
         short.copies > 0
             || (short.offsite > 0 && to.kind.offsite())
             || (short.media > 0 && new_media)
@@ -1731,7 +1780,8 @@ impl Catalog {
                  path BLOB,              -- a local disk's or Proton folder
                  vault BLOB,             -- a Vault's own id
                  added_at_ms INTEGER NOT NULL,
-                 retired_ms INTEGER      -- when it was retired, if it was
+                 retired_ms INTEGER,     -- when it was retired, if it was
+                 media INTEGER           -- `Media::code` its Device recorded
              );
              CREATE TABLE IF NOT EXISTS rule (
                  one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -1905,6 +1955,16 @@ impl Catalog {
         )?;
         if !has_retired {
             conn.execute("ALTER TABLE stores ADD COLUMN retired_ms INTEGER", [])?;
+        }
+        // A Catalog made before a Store's Device could record its kind of
+        // media: no op set it yet, so no rebuild is needed.
+        let has_store_media: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('stores') WHERE name = 'media'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_store_media {
+            conn.execute("ALTER TABLE stores ADD COLUMN media INTEGER", [])?;
         }
         // A Catalog made before a Vault's kept Copies were told apart: the
         // tables are built again from the log below, which marks them.

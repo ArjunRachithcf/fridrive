@@ -6,6 +6,10 @@
 //! and for mounts without a device (tmpfs, network shares), it is the
 //! device number. Two partitions or APFS volumes of one physical disk still
 //! look like two disks; telling them apart needs the platform's disk APIs.
+//!
+//! Tests cannot plug in a disk, so each folder `FRIDRIVE_TEST_DISKS` names
+//! (separated by `:`) is a disk of its own, with what is in it (debug
+//! builds only).
 
 use std::path::Path;
 
@@ -15,6 +19,16 @@ pub fn of(path: &Path) -> Result<String, String> {
     let dev = std::os::unix::fs::MetadataExt::dev(
         &std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?,
     );
+    // Only in debug builds, which tests use.
+    #[cfg(debug_assertions)]
+    if let Some(disks) = std::env::var_os("FRIDRIVE_TEST_DISKS") {
+        for (n, disk) in std::env::split_paths(&disks).enumerate() {
+            let disk = std::fs::canonicalize(&disk).unwrap_or(disk);
+            if !disk.as_os_str().is_empty() && path.starts_with(&disk) {
+                return Ok(format!("test disk {n}"));
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(source) = mount_source(path) {
         return Ok(source);

@@ -411,7 +411,7 @@ impl Agent {
         Ok(stores
             .into_iter()
             .map(|s| {
-                let (media, offsite) = (media(s.kind.media()), s.kind.offsite());
+                let (media, offsite) = (media(s.media), s.kind.offsite());
                 let own_disk = own_disk(&s);
                 let (kind, device) = match s.kind {
                     StoreKind::Vault { device, .. } => (StoreEntry::Vault, device),
@@ -653,6 +653,7 @@ impl Agent {
         };
         let stores = library.catalog.read(Stores).map_err(internal)?;
         if let Some(there) = stores.iter().find(|s| s.kind == kind) {
+            self.record_media(library).await?;
             return self.store_added(library, there.store, true);
         }
         // The Store this Library already knows in this folder, when its
@@ -760,7 +761,22 @@ impl Agent {
             .record(Origin::User, vec![fact])
             .await
             .map_err(internal)?;
+        self.record_media(library).await?;
         self.store_added(library, store, false)
+    }
+
+    /// Records the kind of media of each local-disk Store this Device
+    /// reaches where the Catalog counts it otherwise (`media_changes`), as
+    /// one added with `same_disk` or moved off the Vault's disk, so the
+    /// reply and the Rule count it at once.
+    async fn record_media(&self, library: &Library) -> Result<(), RpcError> {
+        let stores = library.catalog.read(Stores).map_err(internal)?;
+        let vault_disk = disk::of(&self.home).ok();
+        let media = media_changes(&library.id, library.device, &stores, vault_disk.as_deref());
+        if !media.is_empty() {
+            (library.catalog.record(Origin::User, media).await).map_err(internal)?;
+        }
+        Ok(())
     }
 
     /// What `add_store` and `add_proton_store` return: the Store `store`
@@ -2644,7 +2660,7 @@ fn waits_for(
 /// once), of too few kinds of media, or too few offsite.
 fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<Unmeetable> {
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let mut kinds: Vec<_> = current.iter().map(|s| s.kind.media()).collect();
+    let mut kinds: Vec<_> = current.iter().map(|s| s.media).collect();
     kinds.sort();
     kinds.dedup();
     let stores = count(current.len());
@@ -2744,13 +2760,70 @@ fn media(media: fridrive_catalog::Media) -> Media {
 /// Whether `store` is a local-disk Store this Device reaches, there now
 /// (its marker in place), on the disk its Vault is on, `vault_disk`.
 fn own_disk(library: &Library, store: &StoreRecord, vault_disk: Option<&str>) -> bool {
-    let StoreKind::LocalDisk { device, path } = &store.kind else {
-        return false;
+    found_media(&library.id, library.device, store, vault_disk) == Some(DiskMedia::DeviceDisk)
+}
+
+/// The kind of media `store` is on, when it is a local-disk Store the
+/// Device `device` of the Library `library` reaches, there now (its marker
+/// in place): a Device disk on the disk its Vault is on, `vault_disk`, an
+/// external disk elsewhere. `None` when that cannot be told, as for a disk
+/// unplugged, whose empty mountpoint is on the Device's own disk.
+fn found_media(
+    library: &str,
+    device: DeviceId,
+    store: &StoreRecord,
+    vault_disk: Option<&str>,
+) -> Option<DiskMedia> {
+    let StoreKind::LocalDisk {
+        device: reaches,
+        path,
+    } = &store.kind
+    else {
+        return None;
     };
-    let marker = format!("{} {}", library.id, store.store);
-    *device == library.device
-        && fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
-        && disk::of(path).ok().as_deref() == vault_disk
+    let vault_disk = vault_disk?;
+    let marker = format!("{library} {}", store.store);
+    if *reaches != device
+        || !fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
+    {
+        return None;
+    }
+    Some(match disk::of(path).ok()? == vault_disk {
+        true => DiskMedia::DeviceDisk,
+        false => DiskMedia::ExternalDisk,
+    })
+}
+
+/// What `StoreMedia` records each local-disk Store `device` reaches, there
+/// now, is on, for those the Catalog counts otherwise (ADR 0022, #193): a
+/// Store on the Vault's own disk fails with the Device, so it adds no kind
+/// of media. Written only when it changed, so the log does not grow with
+/// every look.
+fn media_changes(
+    library: &str,
+    device: DeviceId,
+    stores: &[StoreRecord],
+    vault_disk: Option<&str>,
+) -> Vec<Fact> {
+    (stores.iter())
+        .filter_map(|s| {
+            let media = match found_media(library, device, s, vault_disk)? {
+                DiskMedia::DeviceDisk => fridrive_catalog::Media::DeviceDisk,
+                DiskMedia::ExternalDisk => fridrive_catalog::Media::ExternalDisk,
+            };
+            (media != s.media).then_some(Fact::StoreMedia {
+                store: s.store,
+                media,
+            })
+        })
+        .collect()
+}
+
+/// The kinds of media a local-disk Store can be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskMedia {
+    DeviceDisk,
+    ExternalDisk,
 }
 
 /// `hello`: the newest version the client and this Agent both speak, or

@@ -50,10 +50,12 @@ fn start(home: &Path) -> RunningAgent {
 }
 
 /// `start`, with more of the Agent's environment. It syncs with other
-/// Devices often.
+/// Devices often, and sees the folder `disk` beside its home as a disk of
+/// its own, as an external drive is, unless `env` says otherwise.
 fn start_with(home: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
+            .env("FRIDRIVE_TEST_DISKS", home.with_file_name("disk"))
             .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
@@ -231,7 +233,8 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
     std::fs::create_dir(&watched).unwrap();
     std::fs::create_dir(&disk).unwrap();
     std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
-    let _agent = start(&home);
+    // The disk is on the Vault's disk, as every folder of a test is.
+    let _agent = start_with(&home, &[("FRIDRIVE_TEST_DISKS", Path::new(""))]);
     assert!(common::init(&home).status.success());
     assert!(
         fri(&home, &["add", watched.to_str().unwrap()])
@@ -274,9 +277,9 @@ fn status_lists_files_below_their_minimum_until_the_rule_is_met() {
         status.contains("  this Device's Vault (Device disk): last Copy 20"),
         "{status}"
     );
-    // Added with --same-disk: still external disk, and this Device, which
-    // reaches it, says it is on its own disk.
-    let disk_shown = format!("  {} (local disk, external disk)", disk.display());
+    // Added with --same-disk: a Device disk, as the Vault is, since it is
+    // lost with it, and this Device, which reaches it, says why (#193).
+    let disk_shown = format!("  {} (local disk, Device disk)", disk.display());
     assert!(
         status.contains(&format!(
             "{disk_shown}, on this Device's own disk: last Copy 20"

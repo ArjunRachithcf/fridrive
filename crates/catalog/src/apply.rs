@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::log::{self, Body};
 use crate::{
-    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId, Media,
     PROTON, Result, Rule, StoreId, StoreKind, VAULT, VersionId, holder, holders, joined, place,
     shown, to_i64,
 };
@@ -267,6 +267,27 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
         Fact::VaultReplaced { store, .. } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Err(Error(format!("no Vault Store {store}")));
+            }
+        }
+        Fact::StoreMedia { store, media } => {
+            if kind(db, *store)?.as_deref() != Some(LOCAL_DISK) {
+                return Err(Error(format!("no local-disk Store {store}")));
+            }
+            not_retired(db, *store)?;
+            if !matches!(media, Media::DeviceDisk | Media::ExternalDisk) {
+                return Err(Error(
+                    "a local-disk Store is on a Device disk or an external disk".into(),
+                ));
+            }
+            let reaches: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM stores WHERE id = ?1 AND device = ?2)",
+                params![store.0.as_slice(), by.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if !reaches {
+                return Err(Error(
+                    "only the Device that reaches a Store records its kind of media".into(),
+                ));
             }
         }
         Fact::StoreRetired { store } => match kind(db, *store)?.as_deref() {
@@ -595,6 +616,17 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             "UPDATE stores SET device = ?2, path = ?3
              WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
             params![store.0.as_slice(), device.0, folder.as_bytes(), PROTON],
+        )?,
+        // Only the Device that reaches it says so, as for `StoreReached`.
+        Fact::StoreMedia { store, media } => db.execute(
+            "UPDATE stores SET media = ?2
+             WHERE id = ?1 AND kind = ?3 AND device = ?4 AND media IS NOT ?2",
+            params![
+                store.0.as_slice(),
+                media.code(),
+                LOCAL_DISK,
+                by.0.as_slice()
+            ],
         )?,
         Fact::VaultReplaced { store, vault } => {
             if kind(db, *store)?.as_deref() != Some(VAULT) {

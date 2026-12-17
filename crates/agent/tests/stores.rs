@@ -9,8 +9,8 @@ use fridrive_catalog::{
     Catalog, Db, DeviceKey, LibraryId, LibraryRule, Placements, StoreKind, Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Media, Need, Next, Reason, RpcError, Rule, SetRule, Status, StoreEntry,
-    Unmeetable, socket_path,
+    AlertKind, Client, ClientError, Media, Need, Next, Reason, RpcError, Rule, SetRule, Status,
+    StoreEntry, Unmeetable, socket_path,
 };
 
 struct RunningAgent {
@@ -26,10 +26,17 @@ impl Drop for RunningAgent {
 }
 
 async fn start(home: &Path) -> RunningAgent {
+    start_on(home, &[]).await
+}
+
+/// An Agent that sees each of `disks` as a disk of its own, apart from
+/// its Vault's, as an external drive is.
+async fn start_on(home: &Path, disks: &[&Path]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_TEST_DISKS", std::env::join_paths(disks).unwrap())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -63,7 +70,12 @@ fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 }
 
 async fn started_with_library(home: &Path) -> RunningAgent {
-    let agent = start(home).await;
+    started_on(home, &[]).await
+}
+
+/// `started_with_library`, with `disks` each a disk of its own.
+async fn started_on(home: &Path, disks: &[&Path]) -> RunningAgent {
+    let agent = start_on(home, disks).await;
     agent.client().await.init().await.unwrap();
     agent
 }
@@ -98,7 +110,7 @@ fn refused_by<T: std::fmt::Debug>(result: Result<T, ClientError>) -> Reason {
 #[tokio::test]
 async fn a_local_disk_store_and_a_rule_show_in_status() {
     let (_root, home, _, disk) = dirs();
-    let agent = started_with_library(&home).await;
+    let agent = started_on(&home, &[&disk]).await;
     let mut client = agent.client().await;
 
     let status = client.status().await.unwrap();
@@ -173,12 +185,12 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
 #[tokio::test]
 async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot_be_met() {
     let (root, home, watched, disk) = dirs();
-    let agent = started_with_library(&home).await;
+    let agent = started_on(&home, &[&disk]).await;
     let mut client = agent.client().await;
-    client.add_store(&disk, true).await.unwrap();
+    client.add_store(&disk, false).await.unwrap();
 
     // Each Store's kind of media, whether it is offsite, and whether it is
-    // on this Device's own disk, as a Store added on the same disk is.
+    // on this Device's own disk.
     let status = client.status().await.unwrap();
     let parts: Vec<_> = (status.stores.iter())
         .map(|s| (s.media, s.offsite, s.own_disk))
@@ -187,7 +199,7 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
         parts,
         vec![
             (Media::DeviceDisk, false, false),
-            (Media::ExternalDisk, false, true)
+            (Media::ExternalDisk, false, false)
         ]
     );
 
@@ -258,8 +270,6 @@ async fn status_gives_each_stores_media_each_short_part_and_when_the_rule_cannot
     let short = &status.short[0];
     assert_eq!((short.copies, short.media, short.offsite), (1, 1, 0));
     assert_eq!(short.waits_for, None);
-    // Unplugged, it is no longer told to be on this Device's disk.
-    assert!(!status.stores[1].own_disk, "{status:?}");
 }
 
 #[tokio::test]
@@ -358,6 +368,81 @@ async fn a_store_on_the_vaults_disk_is_added_only_when_asked() {
     assert_eq!(client.status().await.unwrap().stores.len(), 2);
     // The marker that tells this Store from an empty mountpoint.
     assert!(disk.join("fridrive-store").is_file());
+}
+
+/// A Store on the Vault's disk is lost with it, so it is a Device disk, as
+/// the Vault is, and adds no kind of media (#193): the Rule's second kind
+/// needs an external disk or Proton Drive.
+#[tokio::test]
+async fn a_store_on_the_vaults_disk_adds_no_kind_of_media() {
+    let (_root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let two_kinds = |media| Rule {
+        min_copies: 2,
+        media,
+        offsite: 0,
+    };
+    client.set_rule(two_kinds(2)).await.unwrap();
+
+    let added = client.add_store(&disk, true).await.unwrap().unwrap();
+    assert_eq!(
+        (added.store.media, added.store.own_disk),
+        (Media::DeviceDisk, true)
+    );
+    let unmeetable = Unmeetable {
+        stores: 2,
+        media: vec![Media::DeviceDisk],
+        offsite: 0,
+        needs: vec![Need::Media {
+            more: 1,
+            of: vec![Media::ExternalDisk, Media::Cloud],
+        }],
+        ways: vec![vec![Next::AddStore, Next::AddProtonStore]],
+        meetable: Some(two_kinds(1)),
+    };
+    assert_eq!(added.unmeetable.as_ref(), Some(&unmeetable));
+    let status = client.status().await.unwrap();
+    assert_eq!(status.unmeetable.as_ref(), Some(&unmeetable));
+    let alert = (status.alerts.iter()).find(|a| a.kind == AlertKind::RuleUnmeetable);
+    assert_eq!(
+        alert.map(|a| a.why.as_str()),
+        Some("1 of 2 kinds of media"),
+        "{status:?}"
+    );
+}
+
+/// A Store recorded before its Device told which disk it is on, as in a
+/// Library from before #193, is counted again on its own: the Device finds
+/// it on its Vault's disk and records so, and records it off it once it is
+/// on a disk of its own.
+#[tokio::test]
+async fn a_stores_kind_of_media_follows_the_disk_it_is_found_on() {
+    let (_root, home, _, disk) = dirs();
+    let media = |status: Status| (status.stores.iter()).map(|s| s.media).collect::<Vec<_>>();
+    let found = async |agent: &RunningAgent, want: Vec<Media>| {
+        let mut client = agent.client().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = client.status().await.unwrap();
+            if media(status.clone()) == want {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{status:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let external = vec![Media::DeviceDisk, Media::ExternalDisk];
+    let same_disk = vec![Media::DeviceDisk, Media::DeviceDisk];
+    {
+        let agent = started_on(&home, &[&disk]).await;
+        agent.client().await.add_store(&disk, false).await.unwrap();
+        found(&agent, external.clone()).await;
+    }
+    let status = found(&start(&home).await, same_disk).await;
+    assert!(status.stores[1].own_disk);
+    let status = found(&start_on(&home, &[&disk]).await, external).await;
+    assert!(!status.stores[1].own_disk);
 }
 
 #[tokio::test]

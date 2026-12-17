@@ -1668,7 +1668,31 @@ impl Mover {
         }
         let ids: Vec<StoreId> = stores.iter().map(|s| s.store).collect();
         self.shared.health.keep_stores(&ids);
-        changed | self.retire_unseen(&stores)
+        changed | self.record_media(&stores) | self.retire_unseen(&stores)
+    }
+
+    /// Records the kind of media of each local-disk Store this Device
+    /// reaches where the Catalog counts it otherwise, as one on the
+    /// Vault's own disk in a Library from before it was told apart (ADR
+    /// 0022, #193). Returns whether one was recorded.
+    fn record_media(&self, stores: &[StoreRecord]) -> bool {
+        let shared = &self.shared;
+        let vault_disk = crate::disk::of(&shared.home).ok();
+        let media = crate::media_changes(
+            &shared.library,
+            shared.device,
+            stores,
+            vault_disk.as_deref(),
+        );
+        if media.is_empty() {
+            return false;
+        }
+        let recorded = tokio::runtime::Handle::current()
+            .block_on((shared.catalog).record(Origin::Automatic, media));
+        if let Err(e) = &recorded {
+            eprintln!("fridrive-agent: cannot record the Stores' kinds of media: {e}");
+        }
+        recorded.is_ok()
     }
 
     /// Warns of, then retires, each Store this Device reaches that it has

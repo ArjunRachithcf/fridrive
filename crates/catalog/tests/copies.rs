@@ -98,14 +98,8 @@ async fn stores_are_listed_in_the_order_they_were_added() {
     assert_eq!(
         catalog.read(Stores).unwrap(),
         vec![
-            StoreRecord {
-                store: a,
-                kind: vault()
-            },
-            StoreRecord {
-                store: b,
-                kind: disk("/media/backup/FriDrive")
-            },
+            StoreRecord::new(a, vault()),
+            StoreRecord::new(b, disk("/media/backup/FriDrive")),
         ]
     );
 }

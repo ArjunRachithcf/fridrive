@@ -37,6 +37,8 @@ async fn start(home: &Path, cli: &Path) -> RunningAgent {
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
             .env("FRIDRIVE_RETRY_MS", "200")
             .env("FRIDRIVE_SYNC_MS", "200")
+            // The folder they all share is an external disk.
+            .env("FRIDRIVE_TEST_DISKS", home.with_file_name("shared"))
             .spawn()
             .unwrap(),
         socket: socket_path(home),

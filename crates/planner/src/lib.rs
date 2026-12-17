@@ -250,7 +250,7 @@ fn picks<'a>(
     let mut kinds: Vec<_> = (snapshot.stores.iter())
         .filter(|s| placement.stores.contains(&s.store))
         .chain(picks.iter().copied())
-        .map(|s| s.kind.media())
+        .map(|s| s.media)
         .collect();
     kinds.sort();
     kinds.dedup();
@@ -258,9 +258,9 @@ fn picks<'a>(
         if kinds.len() >= rule.media as usize {
             break;
         }
-        if !picks.contains(s) && !kinds.contains(&s.kind.media()) {
+        if !picks.contains(s) && !kinds.contains(&s.media) {
             picks.push(s);
-            kinds.push(s.kind.media());
+            kinds.push(s.media);
         }
     }
     for s in candidates.iter().filter(|_| parts.copies) {
@@ -370,11 +370,11 @@ fn fetches(
         .collect();
     let held_media: Vec<_> = (snapshot.stores.iter())
         .filter(|s| counted.stores.contains(&s.store))
-        .map(|s| s.kind.media())
+        .map(|s| s.media)
         .collect();
     let parts = Parts {
         offsite: !theirs.iter().any(|s| s.kind.offsite()),
-        media: !theirs.iter().any(|s| !held_media.contains(&s.kind.media())),
+        media: !theirs.iter().any(|s| !held_media.contains(&s.media)),
         copies: theirs.is_empty(),
     };
     let candidates: Vec<&StoreRecord> = (snapshot.stores.iter().filter(current))
