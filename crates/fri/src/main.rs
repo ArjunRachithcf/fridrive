@@ -1099,6 +1099,17 @@ async fn added(
     };
     let failing = failing("cannot be used", added.store.failing.as_ref());
     println!("{keeping} Copies in {what} ({media}, {offsite}){failing}.");
+    // On the Device's own disk, recorded as such (`StoreMedia`, #193): a
+    // kind of change a FriDrive from before cannot read.
+    if matches!(added.store.kind, StoreEntry::LocalDisk { .. })
+        && added.store.media == Media::DeviceDisk
+    {
+        println!(
+            "It is on this Device's own disk, so it adds no kind of media. Devices running \
+             an older FriDrive hold back this Device's changes from now on, until they are \
+             updated."
+        );
+    }
     print!("{}", render_needs(added.rule, added.unmeetable.as_ref()));
     Ok(())
 }

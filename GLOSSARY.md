@@ -41,7 +41,7 @@ A **Version** held encrypted in a **Store**; only **Copies** count toward a **Ru
 _Avoid_: replica, backup, duplicate
 
 **Kind of media**:
-The sort of **Store** a **Copy** is on, counted by the **Rule**: Device disk (a **Device**'s Vault), external disk, or cloud. Fixed by the kind of **Store**, except S3 or a NAS, whose kind of media and whether it is offsite the user states when adding it.
+The sort of **Store** a **Copy** is on, counted by the **Rule**: Device disk (a **Device**'s Vault), external disk, or cloud. Fixed by the kind of **Store**, except a local-disk **Store** on its **Device**'s own disk, which is a Device disk as its Vault is (its **Device** records it), and S3 or a NAS, whose kind of media and whether it is offsite the user states when adding it.
 _Avoid_: medium type, storage class
 
 **Link**:

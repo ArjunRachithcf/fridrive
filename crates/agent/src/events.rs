@@ -31,8 +31,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
 use crate::{
-    Agent, current_stores, device_entries, disk, joins_asked, now_ms, own_disk, rule_catching_up,
-    rule_of, syncs, unmeetable,
+    Agent, current_stores, device_entries, joins_asked, now_ms, own_disk, rule_catching_up,
+    rule_of, syncs, unmeetable, vault_disk,
 };
 
 /// How many events wait for the slowest client; one further behind is
@@ -94,7 +94,7 @@ impl State {
         State {
             told: Told::default(),
             own_disks: OwnDisks {
-                vault_disk: disk::of(home).ok(),
+                vault_disk: vault_disk(home),
                 found: HashMap::new(),
             },
         }

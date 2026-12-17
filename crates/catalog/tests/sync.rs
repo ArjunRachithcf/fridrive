@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, MergeReport, OpBatch, Origin,
+    JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, Media, MergeReport, OpBatch, Origin,
     Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId,
     Versions,
 };
@@ -150,6 +150,10 @@ enum Write {
     ReplaceVault(usize),
     AddDisk(usize),
     MoveDisk(usize, usize),
+    /// Says the `n`th Store is on its Device's own disk, or not.
+    StoreMedia(usize, bool),
+    /// The writing Device now reaches the `n`th Store, at a disk path.
+    Reach(usize, usize),
     CopyAdded(usize, usize),
     CopyLost(usize, usize),
     Rule(u32, u32, u32),
@@ -196,6 +200,8 @@ fn any_write() -> impl Strategy<Value = Write> {
         i().prop_map(Write::ReplaceVault),
         (0..DISKS.len()).prop_map(Write::AddDisk),
         (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::MoveDisk(s, p)),
+        (i(), any::<bool>()).prop_map(|(s, own)| Write::StoreMedia(s, own)),
+        (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::Reach(s, p)),
         (i(), i()).prop_map(|(v, s)| Write::CopyAdded(v, s)),
         (i(), i()).prop_map(|(v, s)| Write::CopyLost(v, s)),
         (1..4u32, 1..4u32, 0..4u32).prop_map(|(n, m, k)| Write::Rule(n, m.min(n), k.min(n))),
@@ -295,6 +301,18 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
         }
         Write::MoveDisk(s, p) => Fact::StoreMoved {
             store: pick(&ids.stores, *s)?,
+            path: DISKS[*p].into(),
+        },
+        Write::StoreMedia(s, own) => Fact::StoreMedia {
+            store: pick(&ids.stores, *s)?,
+            media: match own {
+                true => Media::DeviceDisk,
+                false => Media::ExternalDisk,
+            },
+        },
+        Write::Reach(s, p) => Fact::StoreReached {
+            store: pick(&ids.stores, *s)?,
+            device: me,
             path: DISKS[*p].into(),
         },
         Write::CopyAdded(v, s) => Fact::CopyAdded {

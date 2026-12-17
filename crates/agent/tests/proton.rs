@@ -1381,9 +1381,10 @@ async fn met_on(agents: &[&RunningAgent]) {
 #[tokio::test]
 async fn a_kind_of_media_only_another_devices_disk_gives_is_fetched_onto_it() {
     let dirs = dirs();
-    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let external = [("FRIDRIVE_TEST_DISKS", dirs.disk.to_str().unwrap())];
+    let (a_home, a, b) = two_devices(&dirs, &external).await;
     // B reaches an external disk; A has only its Vault.
-    b.client().await.add_store(&dirs.disk, true).await.unwrap();
+    b.client().await.add_store(&dirs.disk, false).await.unwrap();
     let rule = Rule {
         min_copies: 2,
         media: 2,

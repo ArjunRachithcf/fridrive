@@ -17,8 +17,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LibraryId, Result, StoreId,
-    StoreKind, VersionId, to_i64,
+    Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LibraryId, Media, Result,
+    StoreId, StoreKind, VersionId, to_i64,
 };
 
 /// A hybrid logical clock reading: the wall clock in milliseconds, and a
@@ -1062,6 +1062,11 @@ fn encode(body: &Body) -> Vec<u8> {
             w.push(21);
             w.extend_from_slice(&store.0);
         }
+        Fact::StoreMedia { store, media } => {
+            w.push(24);
+            w.extend_from_slice(&store.0);
+            w.push(media.code());
+        }
         Fact::VaultReplaced { store, vault } => {
             w.push(8);
             w.extend_from_slice(&store.0);
@@ -1279,6 +1284,11 @@ fn decode(bytes: &[u8]) -> Result<Body> {
         },
         21 => Fact::StoreRetired {
             store: StoreId(r.array()?),
+        },
+        24 => Fact::StoreMedia {
+            store: StoreId(r.array()?),
+            media: Media::from_code(r.array::<1>()?[0])
+                .ok_or_else(|| Error("an unknown kind of media in an op".into()))?,
         },
         23 => Fact::DeviceNamed {
             device: DeviceId(r.array()?),

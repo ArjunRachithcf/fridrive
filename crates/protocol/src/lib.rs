@@ -970,7 +970,9 @@ pub struct Takeover {
 pub struct AddStore {
     pub folder: PathBuf,
     /// Accept a folder on the same disk as this Device's Vault. Its Copies
-    /// count toward the Rule, though they are lost with that disk.
+    /// count toward the Rule's Copies, though they are lost with that disk,
+    /// and it is a Device disk, as the Vault is, so it adds no kind of
+    /// media (#193).
     #[serde(default)]
     pub same_disk: bool,
 }
@@ -1081,16 +1083,17 @@ pub struct StoreStatus {
     /// lease.
     #[serde(default, skip_serializing_if = "is_false")]
     pub putting: bool,
-    /// Its kind of media, by its Store kind (ADR 0022).
+    /// Its kind of media, by its Store kind (ADR 0022), except a local-disk
+    /// Store its Device found on that Device's own disk, which is a Device
+    /// disk like the Vault (#193). The same on every Device.
     pub media: Media,
     /// Whether it is offsite, such as in Proton Drive.
     #[serde(default, skip_serializing_if = "is_false")]
     pub offsite: bool,
     /// A Store this Device reaches that is on this Device's own disk, as
-    /// one added with `AddStore::same_disk` may be: it still counts as an
-    /// external disk, though its Copies are lost with this Device's disk.
-    /// Only the Device that reaches it can tell, and only while it is
-    /// there.
+    /// one added with `AddStore::same_disk` may be: its Copies are lost with
+    /// this Device's disk, so its `media` is a Device disk. Only the Device
+    /// that reaches it can tell, and only while it is there.
     #[serde(default, skip_serializing_if = "is_false")]
     pub own_disk: bool,
 }

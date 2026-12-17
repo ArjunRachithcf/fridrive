@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fridrive_catalog::{
-    DeviceId, FileId, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
+    DeviceId, FileId, Media, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
 use fridrive_planner::{Move, Snapshot, counted, holders_passed_over, plan, released};
 
@@ -12,23 +12,23 @@ const ME: DeviceId = DeviceId([1; 32]);
 const OTHER: DeviceId = DeviceId([2; 32]);
 
 fn vault(device: DeviceId) -> StoreRecord {
-    StoreRecord {
-        store: StoreId::new(),
-        kind: StoreKind::Vault {
+    StoreRecord::new(
+        StoreId::new(),
+        StoreKind::Vault {
             device,
             vault: [9; 16],
         },
-    }
+    )
 }
 
 fn disk(device: DeviceId, path: &str) -> StoreRecord {
-    StoreRecord {
-        store: StoreId::new(),
-        kind: StoreKind::LocalDisk {
+    StoreRecord::new(
+        StoreId::new(),
+        StoreKind::LocalDisk {
             device,
             path: PathBuf::from(path),
         },
-    }
+    )
 }
 
 fn held_by(stores: &[&StoreRecord]) -> Placement {
@@ -179,13 +179,13 @@ fn a_store_that_refused_a_version_is_skipped_for_that_version_alone() {
 }
 
 fn proton(device: DeviceId) -> StoreRecord {
-    StoreRecord {
-        store: StoreId::new(),
-        kind: StoreKind::Proton {
+    StoreRecord::new(
+        StoreId::new(),
+        StoreKind::Proton {
             device,
             folder: "/my-files/FriDrive".into(),
         },
-    }
+    )
 }
 
 fn offsite(mut snapshot: Snapshot) -> Snapshot {
@@ -262,6 +262,27 @@ fn a_kind_of_media_short_goes_to_a_store_of_a_new_kind_not_the_next_disk() {
         vec![to(&alone, &d1), to(&alone, &proton)]
     );
     assert_eq!(three_kinds(&held_by(&[&vault, &d1, &proton])), vec![]);
+}
+
+#[test]
+fn a_store_on_the_devices_own_disk_adds_no_kind_of_media() {
+    // Recorded on the Vault's disk (`Fact::StoreMedia`, #193): a Device
+    // disk, as the Vault is.
+    let mut same_disk = disk(ME, "/home/me/FriDrive-store");
+    same_disk.media = Media::DeviceDisk;
+    let (vault, external) = (vault(ME), disk(ME, "/media/a"));
+    let stores = [&vault, &same_disk, &external];
+    let two_kinds = |placement: &Placement| {
+        let mut s = snapshot(2, &stores, std::slice::from_ref(placement));
+        s.rule.as_mut().unwrap().media = 2;
+        plan(&s)
+    };
+    // The Store added first, yet only the external disk adds a kind.
+    let alone = held_by(&[&vault]);
+    assert_eq!(two_kinds(&alone), vec![to(&alone, &external)]);
+    // In the Vault and on the same disk: two Copies, one kind.
+    let one_kind = held_by(&[&vault, &same_disk]);
+    assert_eq!(two_kinds(&one_kind), vec![to(&one_kind, &external)]);
 }
 
 #[test]
@@ -953,10 +974,10 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                     };
                     let held_media: Vec<_> = (stores.iter())
                         .filter(|s| placement.stores.contains(&s.store))
-                        .map(|s| s.kind.media())
+                        .map(|s| s.media)
                         .collect();
                     if (short.offsite == 0 || lessens(&|s| s.kind.offsite()))
-                        && (short.media == 0 || lessens(&|s| !held_media.contains(&s.kind.media())))
+                        && (short.media == 0 || lessens(&|s| !held_media.contains(&s.media)))
                         && (short.copies == 0 || lessens(&|_| true))
                     {
                         assert_eq!(moves, vec![], "{why}");

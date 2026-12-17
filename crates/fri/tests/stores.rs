@@ -111,7 +111,7 @@ fn fri_store_add_on_the_same_disk_says_how_to_add_it_anyway() {
     assert!(out.status.success(), "{}", text(out.stderr));
     let said = text(out.stdout);
     let already = format!(
-        "Already keeping Copies in {} (external disk, not offsite).\n",
+        "Already keeping Copies in {} (Device disk, not offsite).\n",
         disk.display()
     );
     assert!(said.starts_with(&already), "{said}");
@@ -143,7 +143,7 @@ fn fri_adds_a_local_disk_store_and_sets_a_rule_of_2_copies() {
     assert!(status.contains("Stores:   2"), "{status}");
     assert!(status.contains("this Device's Vault"), "{status}");
     assert!(
-        status.contains(&format!("{} (local disk, external disk)", disk.display())),
+        status.contains(&format!("{} (local disk, Device disk)", disk.display())),
         "{status}"
     );
     assert!(
@@ -484,7 +484,7 @@ fn fri_status_reaches_met_for_three_copies_on_two_kinds_one_offsite() {
         // Met with the Version recorded and a Copy in each Store, not
         // because no Version is recorded yet.
         let disk_line = format!(
-            "  {} (local disk, external disk), on this Device's own disk: last Copy",
+            "  {} (local disk, Device disk), on this Device's own disk: last Copy",
             disk.display()
         );
         if status.contains(met)
@@ -578,7 +578,10 @@ fn fri_store_add_names_its_media_and_what_the_rule_still_needs() {
     assert_eq!(
         text(out.stdout),
         format!(
-            "Keeping Copies in {} (external disk, not offsite).\n\
+            "Keeping Copies in {} (Device disk, not offsite).\n\
+             It is on this Device's own disk, so it adds no kind of media. Devices running \
+             an older FriDrive hold back this Device's changes from now on, until they are \
+             updated.\n\
              The Rule still needs an offsite Store: fri store add --proton\n",
             disk.display()
         )

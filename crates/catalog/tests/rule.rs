@@ -197,10 +197,7 @@ async fn a_rule_that_cannot_mean_anything_is_refused_with_the_reason() {
 }
 
 fn store(kind: StoreKind) -> StoreRecord {
-    StoreRecord {
-        store: StoreId::new(),
-        kind,
-    }
+    StoreRecord::new(StoreId::new(), kind)
 }
 
 fn held_by(stores: &[&StoreRecord]) -> Placement {
@@ -227,7 +224,11 @@ fn each_store_kind_has_its_kind_of_media_and_only_proton_is_offsite() {
         folder: "/my-files/FriDrive".into(),
     };
     assert_eq!(
-        [vault.media(), disk.media(), proton.media()],
+        [
+            vault.media_by_kind(),
+            disk.media_by_kind(),
+            proton.media_by_kind()
+        ],
         [Media::DeviceDisk, Media::ExternalDisk, Media::Cloud]
     );
     assert_eq!(
