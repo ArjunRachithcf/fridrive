@@ -609,7 +609,7 @@ fn snapshot(
     stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
     at_home: Option<&HashSet<FileId>>,
-    (copy_wait, seen): (Duration, &Mutex<HashMap<(VersionId, StoreId, u64), u64>>),
+    (copy_wait, seen): (Duration, &Mutex<WaitingSeen>),
 ) -> fridrive_catalog::Result<(Snapshot, Option<Duration>)> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -686,6 +686,11 @@ fn snapshot(
     Ok((snapshot, waits))
 }
 
+/// When this Agent first saw each Copy wait for its Catalog Copy, by
+/// Version, Store and when it was recorded, in milliseconds since the Unix
+/// epoch.
+type WaitingSeen = HashMap<(VersionId, StoreId, u64), u64>;
+
 /// What the planning side and the workers share.
 struct Shared {
     catalog: Arc<Catalog>,
@@ -711,7 +716,7 @@ struct Shared {
     copy_wait: Duration,
     /// When this Agent first saw each Copy wait, by Version, Store and
     /// when it was recorded (`snapshot`).
-    waiting_seen: Mutex<HashMap<(VersionId, StoreId, u64), u64>>,
+    waiting_seen: Mutex<WaitingSeen>,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
