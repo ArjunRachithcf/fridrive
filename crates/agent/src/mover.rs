@@ -319,6 +319,10 @@ const CHECKED: &str = "checked-stores.json";
 /// kept there, as this Device has no whole copy to put back, and never
 /// again taken as holding a Version.
 const DAMAGED: &str = "damaged-packs.json";
+/// Where when this Device first saw each Copy wait for its Store's
+/// Catalog Copy is kept, in the home (#197): lost, a Copy waits its day
+/// again from the next start.
+const WAITING_SEEN: &str = "waiting-copies.json";
 /// Where the Versions this Device let go of in its Vault, and the Vault
 /// has not forgotten yet, are kept, in the home (ADR 0025). Lost, it costs
 /// space, never data.
@@ -444,7 +448,8 @@ pub fn start(
         retries,
         copies,
         copy_wait: ms_from_env("FRIDRIVE_COPY_WAIT_MS", COPY_WAIT),
-        waiting_seen: Mutex::new(HashMap::new()),
+        waiting_seen: Mutex::new(read_json(&home.join(WAITING_SEEN))),
+        waiting_seen_path: home.join(WAITING_SEEN),
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
@@ -595,11 +600,12 @@ pub fn start(
 /// (#197): its Store may never take one, and the Device that put it may be
 /// gone, so another Copy is put, by its Store's Device again or elsewhere.
 /// So is one in a Store this Device leaves out for refusing its Catalog
-/// Copies. It has waited since it was recorded, or since this Agent first saw it
-/// wait (`seen`), whichever is later: a Catalog built again by the update
-/// makes Copies recorded long before wait, and they wait their day from
-/// then, while the Keeper's first round lets them count. Also returns how
-/// long until the next waiting Copy has waited that long.
+/// Copies. It has waited since it was recorded, or since this Device first
+/// saw it wait (`seen`, kept at `seen_path` across restarts), whichever is
+/// later: a Catalog built again by the update makes Copies recorded long
+/// before wait, and they wait their day from then, while the Keeper's
+/// first round lets them count. Also returns how long until the next
+/// waiting Copy has waited that long.
 #[allow(clippy::too_many_arguments)]
 fn snapshot(
     catalog: &Catalog,
@@ -609,7 +615,7 @@ fn snapshot(
     stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
     at_home: Option<&HashSet<FileId>>,
-    (copy_wait, seen): (Duration, &Mutex<WaitingSeen>),
+    (copy_wait, seen, seen_path): (Duration, &Mutex<WaitingSeen>, &Path),
 ) -> fridrive_catalog::Result<(Snapshot, Option<Duration>)> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -628,14 +634,17 @@ fn snapshot(
     let mut waits: Option<Duration> = None;
     let waiting = catalog.read(Waiting)?;
     let mut seen = lock(seen);
-    let current: HashSet<(VersionId, StoreId, u64)> = (waiting.iter())
-        .map(|w| (w.version, w.store, w.recorded_ms))
-        .collect();
+    let key =
+        |w: &fridrive_catalog::WaitingCopy| format!("{} {} {}", w.version, w.store, w.recorded_ms);
+    let current: HashSet<String> = waiting.iter().map(key).collect();
+    let before = seen.len();
     seen.retain(|copy, _| current.contains(copy));
+    let mut changed = seen.len() != before;
     for w in waiting {
-        let first = *seen
-            .entry((w.version, w.store, w.recorded_ms))
-            .or_insert(now);
+        let first = *seen.entry(key(&w)).or_insert_with(|| {
+            changed = true;
+            now
+        });
         // In a Store this Device leaves out for refusing Catalog Copies,
         // it may never count: put again elsewhere now.
         if health.catalog_refusing(w.store) {
@@ -655,6 +664,12 @@ fn snapshot(
             }
         }
     }
+    // Kept across restarts, so a Device off every night still sees a Copy
+    // wait its whole day.
+    if changed {
+        write_json(seen_path, &*seen);
+    }
+    drop(seen);
     if !too_long.is_empty() {
         for p in &mut placements {
             let version = p.version;
@@ -686,10 +701,10 @@ fn snapshot(
     Ok((snapshot, waits))
 }
 
-/// When this Agent first saw each Copy wait for its Catalog Copy, by
+/// When this Device first saw each Copy wait for its Catalog Copy, by
 /// Version, Store and when it was recorded, in milliseconds since the Unix
-/// epoch.
-type WaitingSeen = HashMap<(VersionId, StoreId, u64), u64>;
+/// epoch (`snapshot`).
+type WaitingSeen = HashMap<String, u64>;
 
 /// What the planning side and the workers share.
 struct Shared {
@@ -717,6 +732,7 @@ struct Shared {
     /// When this Agent first saw each Copy wait, by Version, Store and
     /// when it was recorded (`snapshot`).
     waiting_seen: Mutex<WaitingSeen>,
+    waiting_seen_path: PathBuf,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
@@ -1300,7 +1316,11 @@ impl Mover {
                 stuck,
                 &heard,
                 at_home.as_ref(),
-                (self.shared.copy_wait, &self.shared.waiting_seen),
+                (
+                    self.shared.copy_wait,
+                    &self.shared.waiting_seen,
+                    &self.shared.waiting_seen_path,
+                ),
             )?;
             // So may a Copy wait too long for its Catalog Copy.
             let sticking = [sticking, waits].into_iter().flatten().min();

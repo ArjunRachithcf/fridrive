@@ -80,6 +80,11 @@ use crate::reached::Reached;
 /// `FRIDRIVE_CATALOG_WAIT_MS` overrides it; 0 puts them at once.
 const CATALOG_WAIT: Duration = Duration::from_secs(5 * 60);
 
+/// How long a Copy this Device recorded is looked at again at each round
+/// when no map in its Store reads it, as a Store whose listing lags may
+/// not list its packs yet.
+const FRESH: Duration = Duration::from_secs(10 * 60);
+
 /// Puts the Catalog's Copies in this Device's Stores until the Agent stops,
 /// leaving out a Store that failed as `copies` says.
 pub fn start(
@@ -171,7 +176,8 @@ pub struct CatalogCopies {
     /// The Copies waiting in a Store this Device reaches that no map in
     /// the Store was found to read, or whose Version's record does not
     /// read, as this Device last looked: looked at again only once the Mover
-    /// put packs there, not at every round.
+    /// put packs there, not at every round. One this Device recorded within
+    /// `FRESH` is never put here.
     unread: Mutex<HashSet<(VersionId, StoreId, u64)>>,
 }
 
@@ -389,15 +395,31 @@ impl CatalogCopies {
         };
         let mut maps = vec![now.map.clone()];
         maps.extend(found.copies.into_iter().map(|c| c.map));
+        // A Copy this Device recorded a moment ago may not be listed yet by
+        // a Store whose listing lags: tried again at the next round.
+        let fresh = |w: &WaitingCopy| {
+            w.recorded_by == Some(self.device)
+                && now_ms().saturating_sub(w.recorded_ms) < FRESH.as_millis() as u64
+        };
         for ((w, _), read) in rest.iter().zip(read(&rest, &maps)) {
             match read {
                 true => copies.push((w.version, w.recorded_ms)),
+                false if fresh(w) => {}
                 false => {
                     lock(&self.unread).insert((w.version, id, w.recorded_ms));
                 }
             }
         }
         copies
+    }
+
+    /// Whether `store` had Copies this Device recorded within `FRESH`
+    /// waiting when `now` was read.
+    fn fresh_waiting(&self, store: StoreId, now: &Now) -> bool {
+        let fresh = now_ms().saturating_sub(FRESH.as_millis() as u64);
+        (now.waiting.iter()).any(|w| {
+            w.store == store && w.recorded_by == Some(self.device) && w.recorded_ms > fresh
+        })
     }
 
     /// Whether `store` has Copies waiting that a put there may count.
@@ -539,6 +561,9 @@ impl Keeper {
                 continue;
             }
             match copies.give(record.store, &store, &now, &mut whole, false) {
+                // Copies just put that the Store did not list yet are
+                // looked at again soon.
+                Ok(()) if copies.fresh_waiting(record.store, &now) => retry_in(self.retry),
                 Ok(()) => {}
                 Err(Failed::Catalog(_)) => retry_in(self.retry),
                 Err(Failed::Store(_)) => {
@@ -552,4 +577,10 @@ impl Keeper {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }

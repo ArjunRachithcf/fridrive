@@ -1770,6 +1770,10 @@ async fn a_copy_recorded_waiting_long_before_the_agent_started_waits_its_time_fr
     // recorded before: it waits its time from now, so it is not put again
     // before the Keeper's first round lets it count.
     std::fs::remove_file(dirs.account.join("no-catalog")).unwrap();
+    // An Agent that never saw it wait, nor Proton refuse, as after the
+    // update.
+    std::fs::remove_file(dirs.home.join("waiting-copies.json")).unwrap();
+    let _ = std::fs::remove_file(dirs.home.join("health.json"));
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let env = [("FRIDRIVE_COPY_WAIT_MS", "5000")];
     let agent = start_with(&dirs.home, &dirs.cli, &env).await;
@@ -1777,6 +1781,58 @@ async fn a_copy_recorded_waiting_long_before_the_agent_started_waits_its_time_fr
     status_until(&mut client, |s| s.files_short == 0).await;
     assert!(counted_and_waiting(&dirs.home).1.is_empty());
     assert_eq!(uploads_of(&dirs, &first), 1, "put again");
+}
+
+#[tokio::test]
+async fn a_restart_does_not_start_again_the_time_a_copy_waits() {
+    let dirs = dirs();
+    let env = [("FRIDRIVE_COPY_WAIT_MS", "10000")];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client.add_store(&dirs.disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    // Proton takes the packs, then cannot be reached before the Catalog
+    // Copy: the Copy waits, and the disk is not asked meanwhile.
+    std::fs::write(dirs.account.join("hold-after"), b"").unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    holds_a_pack(&dirs.proton()).await;
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    std::fs::remove_file(dirs.account.join("hold-after")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while counted_and_waiting(&dirs.home).1.is_empty() {
+        assert!(Instant::now() < deadline, "the Copy was never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waited_from = Instant::now();
+    let disk = store_of(&dirs.home, false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!counted_and_waiting(&dirs.home).0.contains(&disk));
+    drop(client);
+    drop(agent);
+
+    // Started again, the Copy has waited since before: once its 10 s are
+    // up, not 10 s after the start, the disk takes a Copy.
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let started = Instant::now();
+    while !counted_and_waiting(&dirs.home).0.contains(&disk) {
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "the disk took no Copy {:?} after the first wait began",
+            waited_from.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(agent);
 }
 
 /// Every Version recorded in the Catalog in `home` that its Vault reads

@@ -3066,3 +3066,59 @@ mod tests {
         assert!(freed > 0, "nothing was ever given back");
     }
 }
+
+#[cfg(test)]
+mod mapped_tests {
+    //! `all_mapped_into` against `mapped_into`, Version by Version.
+
+    use super::*;
+
+    fn version(chunks: &[u8]) -> Version {
+        Version {
+            key: FileKey(vec![1]),
+            chunks: chunks.iter().map(|&c| [c; 32]).collect(),
+            len: 0,
+            tag: [0; 32],
+        }
+    }
+
+    fn map(vault: u8, placed: &[(u8, u32)]) -> PackMap {
+        PackMap {
+            vault: [vault; 16],
+            chunks: (placed.iter())
+                .map(|&(c, pack)| Mapped {
+                    id: [c; 32],
+                    pack,
+                    offset: 0,
+                    len: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn all_mapped_into_answers_as_mapped_into_does_for_each_version() {
+        let maps = [map(1, &[(1, 1), (2, 2), (3, 3)]), map(2, &[(3, 1), (4, 2)])];
+        // Pack 3 of the first Vault is not there; the second Vault's
+        // pack 1 holds chunk 3 all the same. Chunk 5 is in no map.
+        let held = [
+            pack_name(&[1; 16], 1),
+            pack_name(&[1; 16], 2),
+            pack_name(&[2; 16], 1),
+        ];
+        let there = |name: &str| held.iter().any(|h| h == name);
+        let versions = [
+            version(&[1, 2]),
+            version(&[1, 3]),
+            version(&[4]),
+            version(&[2, 5]),
+            version(&[]),
+        ];
+        let all: Vec<&Version> = versions.iter().collect();
+        let each: Vec<bool> = (versions.iter())
+            .map(|v| mapped_into(v, &maps, there))
+            .collect();
+        assert_eq!(each, vec![true, true, false, false, true]);
+        assert_eq!(all_mapped_into(&all, &maps, there), each);
+    }
+}
