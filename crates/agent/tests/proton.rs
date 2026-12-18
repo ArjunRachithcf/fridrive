@@ -1772,7 +1772,7 @@ async fn a_copy_recorded_waiting_long_before_the_agent_started_waits_its_time_fr
     std::fs::remove_file(dirs.account.join("no-catalog")).unwrap();
     // An Agent that never saw it wait, nor Proton refuse, as after the
     // update.
-    std::fs::remove_file(dirs.home.join("waiting-copies.json")).unwrap();
+    let _ = std::fs::remove_file(dirs.home.join("waiting-copies.json"));
     let _ = std::fs::remove_file(dirs.home.join("health.json"));
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let env = [("FRIDRIVE_COPY_WAIT_MS", "5000")];
