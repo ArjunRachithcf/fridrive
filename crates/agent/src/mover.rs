@@ -40,6 +40,12 @@
 //! them. A pack only some of the Jobs cannot have put sends only those
 //! Jobs elsewhere; the others' Copies are recorded.
 //!
+//! A Copy recorded in a Store counts only once the Store holds a Catalog
+//! Copy with its record and the Vault's map of its packs, so the Store can
+//! be read without this Device (#197, see `catalog_copies`). A worker puts
+//! one once its Jobs are done, and after every `PUTS_PER_CATALOG_COPY`
+//! puts while more wait, so a long upload adds one now and then.
+//!
 //! # A Store that fails
 //!
 //! A Store that fails, such as a disk that is not connected or Proton Drive
@@ -237,6 +243,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
+use crate::catalog_copies::CatalogCopies;
 use crate::folders::Folders;
 use crate::forget::{self, ThisDevice};
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
@@ -254,6 +261,12 @@ const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// The most Jobs a worker takes on at once.
 const JOBS_AT_ONCE: usize = 32;
+/// How many puts of packs a worker makes before it puts a Catalog Copy in
+/// its Store, so their Copies count (#197), when it has more Jobs to do;
+/// it puts one too once its Jobs are done. A put is at most a few packs
+/// (`Reached::batch`), so on Proton Drive one Catalog Copy, at least
+/// 64 KB, goes with up to about a GB of packs.
+const PUTS_PER_CATALOG_COPY: usize = 16;
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
@@ -393,13 +406,16 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 /// and trying every Store again when `woke` says the Device woke from
 /// sleep. Keeps which pack each Store's checks read last
 /// in `home`. `folders` says which Files are at home here, whose Copies in
-/// this Vault are never released.
+/// this Vault are never released; `copies` puts the Catalog Copies that
+/// let the Copies put count.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     home: &Path,
     here: Here,
     folders: Folders,
     health: Arc<Health>,
     retries: Arc<Retries>,
+    copies: Arc<CatalogCopies>,
     mut woke: watch::Receiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -421,6 +437,7 @@ pub fn start(
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
         proton_check_every: ms_from_env("FRIDRIVE_PROTON_CHECK_MS", PROTON_CHECK),
         retries,
+        copies,
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
@@ -629,6 +646,8 @@ struct Shared {
     health: Arc<Health>,
     /// How long each Store that failed is left out.
     retries: Arc<Retries>,
+    /// Puts the Catalog Copy that lets the Copies put count.
+    copies: Arc<CatalogCopies>,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
@@ -997,6 +1016,7 @@ impl Shared {
                 fetch_after: None,
                 transit: HashMap::new(),
                 transit_packs: HashSet::new(),
+                puts_uncounted: 0,
             };
             tokio::runtime::Handle::current().spawn(work(worker, woken, self.stop.clone()));
             workers.insert(record.store, wake);
@@ -2076,6 +2096,9 @@ struct Worker {
     transit: HashMap<JobId, Vec<u32>>,
     /// Every transit pack this worker made whose file is still there.
     transit_packs: HashSet<u32>,
+    /// The puts of packs whose Copies were recorded since the Store last
+    /// took a Catalog Copy from this worker: they count once it does.
+    puts_uncounted: usize,
 }
 
 /// Runs `worker` until the Agent stops or this Device no longer reaches
@@ -2169,10 +2192,14 @@ impl Worker {
             Ok(Some(lease)) => lease,
             Ok(None) if self.skipped.is_empty() && fetch_now => {
                 self.catalog_waited = None;
+                self.count_puts(&store);
                 return Next::After(check_due);
             }
             // Looked at again once what was passed over may be tried.
-            Ok(None) => return Next::After(shared.retry.min(check_due)),
+            Ok(None) => {
+                self.count_puts(&store);
+                return Next::After(shared.retry.min(check_due));
+            }
             Err(e) => {
                 self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
                 return Next::After(self.catalog_wait());
@@ -2224,6 +2251,7 @@ impl Worker {
                 shared.reached(self.store);
                 self.said = None;
                 self.catalog_waited = None;
+                self.put_counted(&store);
                 Next::Again
             }
             // Nothing was put: nothing shows the Store works.
@@ -2388,6 +2416,7 @@ impl Worker {
                 shared.reached(self.store);
                 self.said = None;
                 self.catalog_waited = None;
+                self.put_counted(store);
                 Next::Again
             }
             Ok(false) | Err(Failed::Lost) => Next::Again,
@@ -2562,6 +2591,32 @@ impl Worker {
             .filter(|n| !self.put.contains_key(n))
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// Counts a put whose Copies were recorded: every
+    /// `PUTS_PER_CATALOG_COPY` of them, the Store is given a Catalog Copy
+    /// so they count.
+    fn put_counted(&mut self, store: &Reached) {
+        self.puts_uncounted += 1;
+        if self.puts_uncounted >= PUTS_PER_CATALOG_COPY {
+            self.count_puts(store);
+        }
+    }
+
+    /// Gives the Store a Catalog Copy holding the Copies this worker
+    /// recorded there, so they count (#197), if any wait for one. One that
+    /// fails is tried again at the next put, or by the Keeper's round.
+    fn count_puts(&mut self, store: &Reached) {
+        if self.puts_uncounted == 0 {
+            return;
+        }
+        let copies = self.shared.copies.clone();
+        let given = (copies.now())
+            .map_err(crate::catalog_copies::Failed::Catalog)
+            .and_then(|now| copies.give(self.store, store, &now, &mut None));
+        if given.is_ok() {
+            self.puts_uncounted = 0;
+        }
     }
 
     /// Logs `why`, unless it was the last thing logged.
@@ -2866,9 +2921,11 @@ impl Worker {
             }
         };
         shared.listed(record.store, &self.skipped);
+        // Those waiting for their Catalog Copy too: one put again now
+        // counts once it is there.
         let copies: Vec<&Placement> = placements
             .iter()
-            .filter(|p| p.stores.contains(&record.store))
+            .filter(|p| p.stores.contains(&record.store) || p.unmapped.contains(&record.store))
             .collect();
         if copies.is_empty() {
             return Ok((lost, true));

@@ -1536,6 +1536,93 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
     }
 }
 
+/// The Stores holding the Version in the Catalog in `home` whose Copies
+/// count, and those whose Copies wait for their Catalog Copy (#197).
+fn counted_and_waiting(home: &Path) -> (Vec<StoreId>, Vec<StoreId>) {
+    let mut placement = catalog(home).read(Placements).unwrap().remove(0);
+    placement.stores.sort();
+    (placement.stores, placement.unmapped)
+}
+
+#[tokio::test]
+async fn a_copy_put_by_a_device_lost_before_its_catalog_copy_counts_for_nothing() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
+
+    // A adds Proton Drive, which takes the packs of the Copy B's Vault
+    // stood for, but not the Catalog Copy that reads them.
+    std::fs::write(dirs.account.join("no-catalog"), b"").unwrap();
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    let proton = store_of(&a_home, true);
+    let mut vaults = vec![a_vault, b_vault];
+    vaults.sort();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while counted_and_waiting(&dirs.home) != (vaults.clone(), vec![proton]) {
+        assert!(
+            Instant::now() < deadline,
+            "B never learnt of the Copy: {:?}",
+            counted_and_waiting(&dirs.home)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!packs(&dirs.proton()).is_empty());
+
+    // A is lost before Proton holds its Catalog Copy: Proton holds packs no
+    // other Device can read. The Copy there counts for nothing, so B keeps
+    // its own.
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(counted_and_waiting(&dirs.home), (vaults, vec![proton]));
+    let files = b.client().await.files().await.unwrap().files;
+    assert!(!files[0].placeholder, "released: {files:?}");
+    assert!(!packs(&dirs.home.join("vault/packs")).is_empty());
+}
+
+#[tokio::test]
+async fn a_store_refusing_the_catalog_copy_is_an_alert_and_its_copies_count_once_it_takes_one() {
+    let dirs = dirs();
+    let env = [("FRIDRIVE_CATALOG_ALERT_MS", "0")];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    std::fs::write(dirs.account.join("no-catalog"), b"").unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+
+    // The packs go in, but the Copy does not count: the File is short,
+    // and the Store refusing the Catalog is an Alert.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while counted_and_waiting(&dirs.home).1.is_empty() {
+        assert!(Instant::now() < deadline, "the Copy was never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!packs(&dirs.proton()).is_empty());
+    assert_eq!(counted_and_waiting(&dirs.home).0.len(), 1, "the Vault's");
+    let status = status_until(&mut client, |s| !s.alerts.is_empty()).await;
+    let alert = &status.alerts[0];
+    assert_eq!(alert.kind, fridrive_protocol::AlertKind::CatalogCopyFailing);
+    assert_eq!(alert.store.as_deref(), Some(proton_of(&status).id.as_str()));
+    assert_eq!(proton_of(&status).failing, None, "the Store is there");
+    assert_eq!(status.files_short, 1);
+
+    // Once Proton takes it, the Copy counts and the Alert ends.
+    std::fs::remove_file(dirs.account.join("no-catalog")).unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    let status = status_until(&mut client, |s| s.alerts.is_empty()).await;
+    assert_eq!(status.files_short, 0);
+    assert!(counted_and_waiting(&dirs.home).1.is_empty());
+}
+
 /// Every Version recorded in the Catalog in `home` that its Vault reads
 /// whole, by id; the Agent there is stopped.
 fn readable(home: &Path) -> Vec<fridrive_catalog::VersionId> {

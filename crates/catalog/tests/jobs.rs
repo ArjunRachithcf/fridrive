@@ -8,7 +8,7 @@ use std::time::Duration;
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs,
     KeptInVaults, LibraryId, LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores,
-    VersionId,
+    Unmapped, VersionId,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -188,6 +188,11 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
             version,
             store: disk,
         },
+        // The disk holds the Catalog Copy that reads it (#197).
+        Fact::CopiesMapped {
+            store: disk,
+            versions: vec![version],
+        },
     ])
     .await
     .unwrap();
@@ -206,10 +211,16 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     assert!(rule.lacks_offsite(&placement(), &stores));
     assert_eq!(rule.missing(&placement(), &stores), 1);
 
-    a.record(vec![Fact::CopyAdded {
-        version,
-        store: proton,
-    }])
+    a.record(vec![
+        Fact::CopyAdded {
+            version,
+            store: proton,
+        },
+        Fact::CopiesMapped {
+            store: proton,
+            versions: vec![version],
+        },
+    ])
     .await
     .unwrap();
     assert!(!rule.lacks_offsite(&placement(), &stores));
@@ -225,6 +236,63 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     .unwrap();
     let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(rule.offsite, 0);
+}
+
+/// A Copy in a Store counts on every Device once the Device that reaches
+/// the Store says the Store holds the Catalog Copy that reads it (#197),
+/// and only that Device can say so.
+#[tokio::test]
+async fn a_copy_in_a_store_counts_once_its_catalog_copy_is_there() {
+    let (a, b) = two().await;
+    let (version, proton, _) = copy_job(&a).await;
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    send(&a, &b).await;
+    for device in [&a, &b] {
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![]);
+        assert_eq!(placement.unmapped, vec![proton]);
+    }
+    assert_eq!(
+        a.catalog.read(Unmapped { device: id(1) }).unwrap(),
+        vec![(version, proton)]
+    );
+    // B reaches no such Store, so has none to put a Catalog Copy in.
+    assert_eq!(b.catalog.read(Unmapped { device: id(2) }).unwrap(), vec![]);
+    let mapped = Fact::CopiesMapped {
+        store: proton,
+        versions: vec![version],
+    };
+    assert!(b.record(vec![mapped.clone()]).await.is_err());
+
+    a.record(vec![mapped]).await.unwrap();
+    send(&a, &b).await;
+    for device in [&a, &b] {
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![proton]);
+        assert_eq!(placement.unmapped, vec![]);
+    }
+    assert_eq!(a.catalog.read(Unmapped { device: id(1) }).unwrap(), vec![]);
+
+    // Lost and put again, it waits for a Catalog Copy again.
+    a.record(vec![
+        Fact::CopyLost {
+            version,
+            store: proton,
+        },
+        Fact::CopyAdded {
+            version,
+            store: proton,
+        },
+    ])
+    .await
+    .unwrap();
+    let placement = a.catalog.read(Placements).unwrap().remove(0);
+    assert_eq!(placement.unmapped, vec![proton]);
 }
 
 #[tokio::test]
@@ -284,7 +352,11 @@ async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
         .unwrap();
     assert!(still_held);
     assert_eq!(a.catalog.read(Jobs).unwrap(), vec![]);
-    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![proton]);
+    // Counted once Proton holds the Catalog Copy that reads it (#197).
+    assert_eq!(
+        a.catalog.read(Placements).unwrap()[0].unmapped,
+        vec![proton]
+    );
     // An ended Job is claimed by no one again.
     assert_eq!(a.catalog.claim(|_| true, LEASE).await.unwrap(), None);
 }

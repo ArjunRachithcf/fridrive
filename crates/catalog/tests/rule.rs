@@ -205,6 +205,7 @@ fn held_by(stores: &[&StoreRecord]) -> Placement {
         file: FileId::new(),
         version: VersionId::new(),
         stores: stores.iter().map(|s| s.store).collect(),
+        unmapped: vec![],
     }
 }
 

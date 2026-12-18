@@ -1128,6 +1128,14 @@ fn encode(body: &Body) -> Vec<u8> {
             w.extend_from_slice(&version.0);
             w.extend_from_slice(&store.0);
         }
+        Fact::CopiesMapped { store, versions } => {
+            w.push(25);
+            w.extend_from_slice(&store.0);
+            put_u64(&mut w, versions.len() as u64);
+            for version in versions {
+                w.extend_from_slice(&version.0);
+            }
+        }
         Fact::FileAddedBeside { file, path, beside } => {
             w.push(15);
             w.extend_from_slice(&file.0);
@@ -1261,6 +1269,17 @@ fn decode(bytes: &[u8]) -> Result<Body> {
             version: VersionId(r.array()?),
             store: StoreId(r.array()?),
         },
+        25 => {
+            let store = StoreId(r.array()?);
+            let n = r.u64()?;
+            // Grown as read, so a count no op could hold is cut short, not
+            // taken as room to set aside.
+            let mut versions = Vec::new();
+            for _ in 0..n {
+                versions.push(VersionId(r.array()?));
+            }
+            Fact::CopiesMapped { store, versions }
+        }
         12 => {
             let file = FileId(r.array()?);
             r.end()?;

@@ -30,9 +30,10 @@
 //!
 //! A Copy kept so is planned as if it were not there (`counted`), so once
 //! a Store can take a Copy, it takes the one the Vault stood for; once that
-//! one is recorded, the Vault lets its Copy go (`released`), as a Remove
-//! download (ADR 0017). Both ask `Rule::helps` of the same Copies, so a
-//! Copy released is never wanted back, nor one wanted released.
+//! one counts, its Store holding the Catalog Copy that reads it (#197), the
+//! Vault lets its Copy go (`released`), as a Remove download (ADR 0017).
+//! Both ask `Rule::helps`, `released` of no more Copies than the Planner,
+//! so a Copy released is never wanted back, nor one wanted released.
 
 use std::collections::HashSet;
 
@@ -124,6 +125,7 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
         .collect();
     let mut moves = Vec::new();
     for placement in &snapshot.placements {
+        let placement = &held(placement);
         let counted = counted(snapshot, placement);
         if rule.missing(&counted, &snapshot.stores) == 0 {
             continue;
@@ -156,10 +158,21 @@ pub fn plan(snapshot: &Snapshot) -> Vec<Move> {
 /// that can take a Copy takes the one a Vault kept, which is then
 /// released. A Copy Job is needed while its Store lessens a short part of
 /// these, as `Rule::helps` says: the Mover asks it of the same Copies.
+/// A Copy waiting for its Store's Catalog Copy (`Placement::unmapped`) is
+/// planned by, so it is not put again elsewhere meanwhile; it counts for
+/// nothing else, and lets no Vault's Copy go (`released`).
 pub fn counted(snapshot: &Snapshot, placement: &Placement) -> Placement {
-    let mut counted = placement.clone();
+    let mut counted = held(placement);
     (counted.stores).retain(|&s| !snapshot.kept.contains(&(placement.version, s)));
     counted
+}
+
+/// `placement` with the Copies waiting for their Catalog Copy among those
+/// held: what the Planner plans by.
+fn held(placement: &Placement) -> Placement {
+    let mut held = placement.clone();
+    held.stores.append(&mut held.unmapped);
+    held
 }
 
 /// The Versions whose Copy this Device's Vault kept as a last resort is
@@ -171,8 +184,10 @@ pub fn counted(snapshot: &Snapshot, placement: &Placement) -> Placement {
 /// the Vault added last lets go first, and whatever all of them release
 /// together, the Rule stays met. Only Copies a current Device reaches
 /// count: one in a Store of a removed Device may be out of every Device's
-/// reach. A Copy no Job kept, as one `fri get` downloaded, is never
-/// released.
+/// reach, and one whose Store may not hold the Catalog Copy that reads it
+/// (`Placement::unmapped`) cannot be read there without the Device that
+/// put it (#197). A Copy no Job kept, as one `fri get` downloaded, is
+/// never released.
 pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();

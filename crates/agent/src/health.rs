@@ -11,6 +11,10 @@
 //!
 //! A Store failing for over `ALERT_AFTER` (a day) is an Alert: `fri status`
 //! shows it apart, as Copies that should go there have not for that long.
+//! So is a Store there that has not taken a Catalog Copy for over
+//! `CATALOG_ALERT_AFTER` (an hour): the Copies put there since do not count
+//! (#197), and the Library cannot be recovered from it with the changes
+//! since.
 //!
 //! The file is written, off the async threads, when a failure starts,
 //! changes or ends, or its next try is set; a sync going through alone
@@ -36,6 +40,11 @@ const SEEN_KEPT_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How long a Store fails before it is an Alert.
 /// `FRIDRIVE_ALERT_MS` overrides it.
 const ALERT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a Store that is there refuses Catalog Copies before it is an
+/// Alert: past a few tries, as the Catalog Copies' waits grow to an hour
+/// at most (see `backoff`).
+/// `FRIDRIVE_CATALOG_ALERT_MS` overrides it.
+const CATALOG_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
 pub struct Health(Arc<Inner>);
 
@@ -47,6 +56,7 @@ struct Inner {
     /// When the file was last written.
     written: Mutex<Option<Instant>>,
     alert_after: Duration,
+    catalog_alert_after: Duration,
     /// Woken whenever what is kept changes (`Health::changes`).
     changed: tokio::sync::watch::Sender<()>,
     /// Why the Vault still keeps the space of Versions let go (ADR 0027):
@@ -65,6 +75,16 @@ struct Kept {
     /// By Store id.
     #[serde(default)]
     stores: BTreeMap<String, Outage>,
+    /// The Stores there that refuse Catalog Copies, by Store id.
+    #[serde(default)]
+    catalogs: BTreeMap<String, Refused>,
+}
+
+/// Since when a Store there refuses Catalog Copies, and what it said last.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Refused {
+    since_ms: u64,
+    why: String,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,6 +150,10 @@ impl Health {
             writing: Mutex::new(()),
             written: Mutex::new(None),
             alert_after: crate::mover::ms_from_env("FRIDRIVE_ALERT_MS", ALERT_AFTER),
+            catalog_alert_after: crate::mover::ms_from_env(
+                "FRIDRIVE_CATALOG_ALERT_MS",
+                CATALOG_ALERT_AFTER,
+            ),
             changed: tokio::sync::watch::Sender::new(()),
             pinned: Mutex::new(None),
             old_chunk_wait: Mutex::new(None),
@@ -219,6 +243,39 @@ impl Health {
         let after = self.0.alert_after.as_millis() as u64;
         self.store(store)
             .filter(|f| now_ms().saturating_sub(f.since_ms) >= after)
+    }
+
+    /// `store`, which is there, refused a Catalog Copy, for `why`. Returns
+    /// whether that is news.
+    pub fn catalog_refused(&self, store: StoreId, why: &str) -> bool {
+        let now = now_ms();
+        self.change(|kept| match kept.catalogs.get_mut(&store.to_string()) {
+            Some(r) if r.why == why => false,
+            Some(r) => {
+                r.why = why.to_owned();
+                true
+            }
+            None => {
+                let why = why.to_owned();
+                (kept.catalogs).insert(store.to_string(), Refused { since_ms: now, why });
+                true
+            }
+        })
+    }
+
+    /// `store` took a Catalog Copy. Returns whether it refused them until
+    /// now.
+    pub fn catalog_taken(&self, store: StoreId) -> bool {
+        self.change(|kept| kept.catalogs.remove(&store.to_string()).is_some())
+    }
+
+    /// Since when `store`, which is there, has refused Catalog Copies, and
+    /// why, when that is over `CATALOG_ALERT_AFTER` ago: an Alert.
+    pub fn catalog_alert(&self, store: StoreId) -> Option<(u64, String)> {
+        let after = self.0.catalog_alert_after.as_millis() as u64;
+        let refused = self.lock().catalogs.get(&store.to_string()).cloned()?;
+        (now_ms().saturating_sub(refused.since_ms) >= after)
+            .then_some((refused.since_ms, refused.why))
     }
 
     /// Whether `device` is passed over when choosing which Device fetches a
@@ -374,7 +431,10 @@ impl Health {
     /// Forgets every Store but `stores`, as those retired.
     pub fn keep_stores(&self, stores: &[StoreId]) {
         let keep: Vec<String> = stores.iter().map(StoreId::to_string).collect();
-        self.change(|kept| kept.stores.retain(|id, _| keep.contains(id)));
+        self.change(|kept| {
+            kept.stores.retain(|id, _| keep.contains(id));
+            kept.catalogs.retain(|id, _| keep.contains(id));
+        });
     }
 
     /// `store`, which is failing, is tried next at `retry_ms`, or at a time
@@ -455,7 +515,7 @@ impl Kept {
                 o.seen_ms = None;
                 o.noticed_ms = o.noticed_ms.map(|_| 0);
             }
-            (devices, stores)
+            (devices, stores, kept.catalogs.clone())
         };
         failures(self) == failures(other)
     }

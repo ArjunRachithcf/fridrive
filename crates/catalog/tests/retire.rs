@@ -169,6 +169,10 @@ async fn setup(device: &Device) -> Setup {
                 version,
                 store: disk,
             },
+            Fact::CopiesMapped {
+                store: disk,
+                versions: vec![version],
+            },
         ],
     )
     .await

@@ -1222,7 +1222,8 @@ pub enum FailingKind {
 
 /// Something the user is told at once, as data is at risk: for now, a
 /// Store this Device uses that has failed for over a day, so the Copies
-/// that should go there have not, a Store not reached for long, or a Rule
+/// that should go there have not, a Store there that refuses the Catalog
+/// Copy that reads its Copies, a Store not reached for long, or a Rule
 /// the Library's Stores cannot meet, one Alert however many Files it
 /// leaves short (ADR 0022, P5). A client shows it from `kind`, `store`
 /// and `data`; `what` and `why` say it in English for one that does not
@@ -1267,6 +1268,11 @@ pub enum AlertKind {
     /// The Library's Stores cannot meet `AlertData::rule`;
     /// `AlertData::unmeetable` says what they give and what they need.
     RuleUnmeetable,
+    /// `Alert::store` is there but has not taken this Device's Catalog
+    /// Copy since `since_ms`, for over an hour; `why` says what it
+    /// answered. The Copies put there since do not count yet, and the
+    /// Library cannot be recovered from it with the changes since.
+    CatalogCopyFailing,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]

@@ -344,8 +344,8 @@ impl Agent {
         .map_err(internal)
     }
 
-    /// The Alerts, the most pressing first: this Device's Stores failing
-    /// or unreached for long, and the Rule when the Stores cannot meet it,
+    /// The Alerts, the most pressing first: this Device's Stores failing,
+    /// refusing its Catalog Copy, or unreached for long, and the Rule when the Stores cannot meet it,
     /// whose `unmeetable` is given.
     fn alerts(
         &self,
@@ -375,6 +375,28 @@ impl Agent {
                 })
             })
             .collect();
+        // Only this Device puts its Catalog Copy in its own Stores.
+        alerts.extend(
+            (stores.iter())
+                .filter(|s| s.kind.device() == library.device)
+                .filter(|s| !matches!(s.kind, StoreKind::Vault { .. }))
+                .filter_map(|s| {
+                    let (since_ms, why) = library.health.catalog_alert(s.store)?;
+                    Some(Alert {
+                        id: format!("catalog_copy_failing:{}", s.store),
+                        kind: AlertKind::CatalogCopyFailing,
+                        what: format!("The Catalog cannot be put in {}", store_name(&s.kind)),
+                        since_ms,
+                        why: format!(
+                            "{why}. The Copies put there since do not count until it is, \
+                             and the Library cannot be recovered from it with the changes \
+                             since"
+                        ),
+                        store: Some(s.store.to_string()),
+                        data: AlertData::default(),
+                    })
+                }),
+        );
         alerts.extend(retiring_alerts(library, stores, now_ms)?);
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
         match (rule, unmeetable) {

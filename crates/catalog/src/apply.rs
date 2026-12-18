@@ -290,6 +290,27 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                 ));
             }
         }
+        Fact::CopiesMapped { store, .. } => {
+            match kind(db, *store)?.as_deref() {
+                None => return Err(Error(format!("no Store {store}"))),
+                Some(VAULT) => {
+                    return Err(Error(
+                        "a Device's Vault holds no Catalog Copy of its own".into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+            let reaches: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM stores WHERE id = ?1 AND device = ?2)",
+                params![store.0.as_slice(), by.0.as_slice()],
+                |r| r.get(0),
+            )?;
+            if !reaches {
+                return Err(Error(
+                    "only the Device that reaches a Store puts its Catalog Copy there".into(),
+                ));
+            }
+        }
         Fact::StoreRetired { store } => match kind(db, *store)?.as_deref() {
             None => return Err(Error(format!("no Store {store}"))),
             Some(VAULT) => {
@@ -729,23 +750,43 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             }
             // Kept when recorded by the Device holding an open Copy Job into
             // the Store, as the Job keeping it in a Vault records it
-            // (`KeptInVaults`); `fri get` holds no Job.
+            // (`KeptInVaults`); `fri get` holds no Job. A Copy in a Store
+            // that is not a Vault waits for its Catalog Copy there
+            // (`CopiesMapped`, #197).
             db.execute(
-                "INSERT INTO copies (version, store, recorded_ms, held, kept, recorded_by)
+                "INSERT INTO copies (version, store, recorded_ms, held, kept, recorded_by, mapped)
                  VALUES (?1, ?2, ?3, ?4, ?4 AND EXISTS (SELECT 1 FROM jobs
-                     WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5), ?5)
+                     WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5), ?5,
+                     (SELECT kind = ?6 FROM stores WHERE id = ?2))
                  ON CONFLICT (version, store) DO UPDATE
                  SET held = excluded.held, recorded_ms = excluded.recorded_ms,
-                     kept = excluded.kept, recorded_by = excluded.recorded_by
+                     kept = excluded.kept, recorded_by = excluded.recorded_by,
+                     mapped = excluded.mapped
                  WHERE held != excluded.held",
                 params![
                     version.0.as_slice(),
                     store.0.as_slice(),
                     at,
                     held,
-                    by.0.as_slice()
+                    by.0.as_slice(),
+                    VAULT
                 ],
             )?
+        }
+        // Only the Copies the Device that reaches the Store recorded
+        // there, one Version at a time.
+        Fact::CopiesMapped { store, versions } => {
+            let mut changed = 0;
+            for version in versions {
+                changed += db.execute(
+                    "UPDATE copies SET mapped = 1
+                     WHERE version = ?1 AND store = ?2 AND held = 1 AND mapped = 0
+                       AND recorded_by = ?3
+                       AND EXISTS (SELECT 1 FROM stores WHERE id = ?2 AND device = ?3)",
+                    params![version.0.as_slice(), store.0.as_slice(), by.0.as_slice()],
+                )?;
+            }
+            changed
         }
         // The person's: kept as a last resort no more (`KeptInVaults`).
         Fact::CopyGot { version, store } => db.execute(

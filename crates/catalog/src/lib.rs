@@ -447,6 +447,20 @@ pub enum Fact {
     /// own, so a FriDrive from before it holds it back as unreadable and
     /// keeps counting the Copy as kept, which loses nothing.
     CopyGot { version: VersionId, store: StoreId },
+    /// The Store holds a Catalog Copy, put by the Device that records
+    /// this, with the Copies of `versions` it recorded there and its
+    /// Vault's map of their packs, so the Store is read without that
+    /// Device (#197): those Copies count from now on. A Copy in a Store
+    /// that is not a Vault counts toward the Rule, and lets a Vault's Copy
+    /// kept as a last resort go, only once this is recorded after it
+    /// (`Placement::unmapped` until then). A Copy recorded by another
+    /// Device, not held, or already counted is left as it is. A Vault, a
+    /// Store the Catalog does not know or one another Device reaches is
+    /// an error.
+    CopiesMapped {
+        store: StoreId,
+        versions: Vec<VersionId>,
+    },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
     JobWanted { job: JobId, kind: JobKind },
@@ -1343,9 +1357,15 @@ pub struct Placements;
 pub struct Placement {
     pub file: FileId,
     pub version: VersionId,
-    /// The Stores holding a Copy, in the order each Store's Copy was first
-    /// recorded; a Copy lost is left out.
+    /// The Stores holding a Copy that counts, in the order each Store's
+    /// Copy was first recorded; a Copy lost is left out.
     pub stores: Vec<StoreId>,
+    /// The Stores holding a Copy that does not count yet, as its Store
+    /// may not hold the Catalog Copy that reads it without the Device
+    /// that put it (`Fact::CopiesMapped`, #197). It can be read there all
+    /// the same while that Device is there, and the Planner plans it as
+    /// held, so it is not put again elsewhere meanwhile.
+    pub unmapped: Vec<StoreId>,
 }
 
 impl Query for Placements {}
@@ -1354,7 +1374,7 @@ impl sealed::Run for Placements {
     type Output = Vec<Placement>;
     fn run(&self, db: &Connection) -> Result<Vec<Placement>> {
         let mut stmt = db.prepare(
-            "SELECT versions.file, versions.id, copies.store FROM versions
+            "SELECT versions.file, versions.id, copies.store, copies.mapped FROM versions
              LEFT JOIN copies ON copies.version = versions.id AND copies.held = 1
              ORDER BY versions.seq, copies.rowid",
         )?;
@@ -1363,22 +1383,53 @@ impl sealed::Run for Placements {
                 FileId(r.get(0)?),
                 VersionId(r.get(1)?),
                 r.get::<_, Option<[u8; 16]>>(2)?.map(StoreId),
+                r.get::<_, Option<bool>>(3)?.unwrap_or(true),
             ))
         })?;
         let mut placements: Vec<Placement> = Vec::new();
         for row in rows {
-            let (file, version, store) = row?;
+            let (file, version, store, mapped) = row?;
             if placements.last().is_none_or(|p| p.version != version) {
                 placements.push(Placement {
                     file,
                     version,
                     stores: Vec::new(),
+                    unmapped: Vec::new(),
                 });
             }
             let last = placements.last_mut().expect("pushed above");
-            last.stores.extend(store);
+            match mapped {
+                true => last.stores.extend(store),
+                false => last.unmapped.extend(store),
+            }
         }
         Ok(placements)
+    }
+}
+
+/// The Copies `device` recorded in the Stores it reaches that do not
+/// count yet (`Placement::unmapped`), by Version and Store, in the order
+/// recorded: those its next Catalog Copy in each of those Stores lets
+/// count (`Fact::CopiesMapped`).
+pub struct Unmapped {
+    pub device: DeviceId,
+}
+
+impl Query for Unmapped {}
+
+impl sealed::Run for Unmapped {
+    type Output = Vec<(VersionId, StoreId)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+        let mut stmt = db.prepare(
+            "SELECT copies.version, copies.store FROM copies
+             JOIN stores ON stores.id = copies.store AND stores.device = ?1
+             WHERE copies.held = 1 AND copies.mapped = 0 AND copies.recorded_by = ?1
+             ORDER BY copies.rowid",
+        )?;
+        let rows = stmt.query_map([self.device.0.as_slice()], |r| {
+            Ok((VersionId(r.get(0)?), StoreId(r.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -1810,6 +1861,9 @@ impl Catalog {
                  kept INTEGER NOT NULL DEFAULT 0,
                  -- The Device whose change set `held` last.
                  recorded_by BLOB,
+                 -- 0 while a Copy in a Store that is not a Vault waits
+                 -- for its Catalog Copy there (`CopiesMapped`, #197).
+                 mapped INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
              );
              CREATE TABLE IF NOT EXISTS library (
@@ -1994,6 +2048,22 @@ impl Catalog {
             let tx = writing_unchecked(&conn)?;
             tx.execute_batch(
                 "ALTER TABLE copies ADD COLUMN recorded_by BLOB;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // A Catalog made before a Copy waited for its Catalog Copy
+        // (#197): the tables are built again from the log, as above, so
+        // every Device counts the same Copies.
+        let has_mapped: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'mapped'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_mapped {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN mapped INTEGER NOT NULL DEFAULT 1;
                  DELETE FROM rewind_upto;",
             )?;
             tx.commit()?;

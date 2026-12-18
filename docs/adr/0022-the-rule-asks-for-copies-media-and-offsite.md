@@ -12,7 +12,7 @@ FriDrive is for anyone, so the Rule has to work for every Library shape: one Dev
 
 ### What counts
 
-- **Copies (n)**: every Store holding a Copy, as today. A Device's Vault counts. It is a Store on that Device's disk, and the Planner, `fri status` and Remove download (ADR 0017) already count it. A Version passing through transit packs (ADR 0021) is never in the Vault and never counts there.
+- **Copies (n)**: every Store holding a Copy, as today; since #197, a Copy in a Store that is not a Vault counts only once that Store holds the Catalog Copy that reads it (ADR 0012). A Device's Vault counts. It is a Store on that Device's disk, and the Planner, `fri status` and Remove download (ADR 0017) already count it. A Version passing through transit packs (ADR 0021) is never in the Vault and never counts there.
 - **Offsite (k)**: Copies in offsite Stores, each Store once. `--offsite 2` needs two offsite Stores, such as a Proton Drive folder and an S3 bucket at another provider. Two folders in one cloud account count as two Stores, yet they fail together; FriDrive cannot tell from outside, so `fri rules` explains offsite as "in a different place or provider" and `fri status` lists each offsite Store, so the user can see it.
 - **Kinds of media (m)**: each Store has one kind of media. A Version's media are the distinct kinds among the Stores holding it. Two Devices' Vaults are one kind, and a Vault plus a cloud Store are two.
 

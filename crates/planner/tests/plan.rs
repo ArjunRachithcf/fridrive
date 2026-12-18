@@ -36,6 +36,7 @@ fn held_by(stores: &[&StoreRecord]) -> Placement {
         file: FileId::new(),
         version: VersionId::new(),
         stores: stores.iter().map(|s| s.store).collect(),
+        unmapped: vec![],
     }
 }
 
@@ -1331,6 +1332,33 @@ fn a_kept_copy_the_rule_still_needs_stays_and_no_other_vault_keeps_one() {
         assert_eq!(plan(&snapshot), vec![], "{device:?}");
         assert_eq!(released(&snapshot), vec![], "{device:?}");
     }
+}
+
+#[test]
+fn a_copy_whose_store_lacks_its_catalog_copy_releases_nothing_and_is_not_put_again() {
+    // A's disk took the Copy B's Vault stood for, but A was lost before the
+    // disk held the Catalog Copy that reads it (#197): the disk holds packs
+    // no other Device can read.
+    let (a_vault, b_vault, a_disk) = (vault(A), vault(B), disk(A, "/media/a"));
+    let stores = [&a_vault, &b_vault, &a_disk];
+    let held = held_by(&[&a_vault, &b_vault]);
+    let seen = |placement: &Placement, device| {
+        let snapshot = seen_from(device, ruled(2, 1, 0, &stores, placement));
+        kept(snapshot, &[(placement, &b_vault)])
+    };
+    let put = Placement {
+        unmapped: vec![a_disk.store],
+        ..held.clone()
+    };
+    // B keeps its Copy, and the disk is not given the Copy again.
+    for device in [A, B] {
+        assert_eq!(released(&seen(&put, device)), vec![]);
+        assert_eq!(plan(&seen(&put, device)), vec![]);
+    }
+
+    // Once the disk holds it, B lets its Copy go.
+    let counted = now_in(&held, &[&a_vault, &b_vault, &a_disk]);
+    assert_eq!(released(&seen(&counted, B)), vec![counted.version]);
 }
 
 #[test]
