@@ -1829,6 +1829,13 @@ fn render_store(out: &mut String, store: &StoreStatus) {
             out.push_str(&format!("; {n} {copies} to put{now}"));
         }
     }
+    match store.copies_waiting {
+        0 => {}
+        1 => out.push_str("; 1 Copy there counts once it holds the Catalog that reads it"),
+        n => out.push_str(&format!(
+            "; {n} Copies there count once it holds the Catalog that reads them"
+        )),
+    }
     out.push_str(&failing("cannot be used", store.failing.as_ref()));
     if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
         out.push_str(&format!("; trying again {}", shown_time(ms)));

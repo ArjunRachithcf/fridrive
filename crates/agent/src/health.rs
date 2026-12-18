@@ -269,6 +269,12 @@ impl Health {
         self.change(|kept| kept.catalogs.remove(&store.to_string()).is_some())
     }
 
+    /// Whether `store`, which is there, refused the last Catalog Copy put
+    /// in it: the Copies put there would not count (#197).
+    pub fn catalog_refusing(&self, store: StoreId) -> bool {
+        self.lock().catalogs.contains_key(&store.to_string())
+    }
+
     /// Since when `store`, which is there, has refused Catalog Copies, and
     /// why, when that is over `CATALOG_ALERT_AFTER` ago: an Alert.
     pub fn catalog_alert(&self, store: StoreId) -> Option<(u64, String)> {

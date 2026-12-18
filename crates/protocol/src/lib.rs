@@ -1083,6 +1083,12 @@ pub struct StoreStatus {
     /// lease.
     #[serde(default, skip_serializing_if = "is_false")]
     pub putting: bool,
+    /// How many Copies it holds that do not count yet, as it may not hold
+    /// the Catalog Copy that reads them without the Device that put them
+    /// (#197): they count once that Device puts one there. Its Files may
+    /// be short of the Rule meanwhile.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_waiting: u64,
     /// Its kind of media, by its Store kind (ADR 0022), except a local-disk
     /// Store its Device found on that Device's own disk, which is a Device
     /// disk like the Vault (#193). The same on every Device.

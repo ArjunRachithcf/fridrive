@@ -97,7 +97,8 @@ type Held = BTreeMap<String, BTreeMap<u64, Steps>>;
 /// Puts `copy` in `store` whole, as a new generation of its Vault's Catalog
 /// Copy. Of the Vault's generations before it, only the newest that opens
 /// is kept, with its changes, to fall back on should the new one turn out
-/// unreadable; finding it reads that generation back once. Once this
+/// unreadable; finding it reads that generation back once. The new one is
+/// read back once put, and this fails when it does not open. Once this
 /// returns, the Store holds `copy` whole; if it fails, the Store still
 /// holds the newest generation before it that opens.
 pub fn put_catalog(
@@ -147,7 +148,14 @@ pub fn put_catalog(
         whole: bytes.len(),
         added: 0,
     };
-    put_step(store, library_key, &written, 0, &bytes)?;
+    // Read back once, as each addition is: a Copy counts only once its
+    // Catalog Copy is in the Store (#197).
+    let parts = put_step(store, library_key, &written, 0, &bytes)?;
+    if !matches!(read_step(store, library_key, &parts)?, Ok(Some(_))) {
+        return Err(Error::Failed(
+            "the Catalog put in the Store does not read back".into(),
+        ));
+    }
     Ok(written)
 }
 

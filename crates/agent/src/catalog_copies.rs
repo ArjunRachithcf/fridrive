@@ -30,10 +30,14 @@
 //! until a Catalog Copy holding its record and the Vault's map of its
 //! packs is in that Store: until then, should this Device be lost, the
 //! Store holds packs no one can read. Each put here, the Mover's or the
-//! Keeper's, then records `CopiesMapped` for every such Copy this Device
-//! recorded in that Store before the put read the Catalog, and from then
-//! on they count, toward the Rule and toward letting a Vault's Copy kept
-//! as a last resort go. The Mover asks for a put once its Store's Jobs are
+//! Keeper's, then records `CopiesMapped` for every such Copy waiting in
+//! that Store when the put read the Catalog, each named by when it was
+//! recorded, and from then on they count, toward the Rule and toward
+//! letting a Vault's Copy kept as a last resort go. One this Device
+//! recorded counts at once; one another Device recorded, as before the
+//! Store came to this Device, counts once a map in the Store, this
+//! Device's or one in its Catalog Copies, places its chunks in packs the
+//! Store lists (`CatalogCopies::counted`). The Mover asks for a put once its Store's Jobs are
 //! all done, and after every `PUTS_PER_CATALOG_COPY` puts of packs, so a
 //! long upload adds a Catalog Copy every so often, not one per batch of
 //! packs; the Keeper's own round counts whatever is left. See ADR 0012.
@@ -59,10 +63,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use std::collections::HashSet;
+
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, Frontier, Origin, StoreId, Stores, Unmapped, VersionId,
+    Catalog, DeviceId, Fact, Frontier, Origin, StoreId, Stores, VersionById, VersionId, Waiting,
+    WaitingCopy,
 };
-use fridrive_store::{CatalogCopy, Written, add_to_catalog, put_catalog};
+use fridrive_store::{CatalogCopy, Store, Written, add_to_catalog, catalog_copies, put_catalog};
 use fridrive_vault::{PackMap, Vault};
 
 use crate::backoff::Retries;
@@ -162,6 +169,11 @@ pub struct CatalogCopies {
     /// the Stores this showed failing, and why, so it clears only those
     /// failures.
     failed: Mutex<Failures>,
+    /// The Copies another Device recorded in a Store this Device reaches
+    /// that the Store's Catalog Copies were found not to read, as this
+    /// Device's Keeper last looked: looked at again only once the Mover
+    /// put packs there, not at every round.
+    unread: Mutex<HashSet<(VersionId, StoreId, u64)>>,
 }
 
 #[derive(Default)]
@@ -188,7 +200,7 @@ pub(crate) struct Now {
     read: u64,
     frontier: Frontier,
     map: PackMap,
-    unmapped: Vec<(VersionId, StoreId)>,
+    waiting: Vec<WaitingCopy>,
 }
 
 /// Why a Store was not given the Catalog's Copy.
@@ -226,21 +238,17 @@ impl CatalogCopies {
             reads: Mutex::new(0),
             sent: Mutex::new(HashMap::new()),
             failed: Mutex::new(Failures::default()),
+            unread: Mutex::new(HashSet::new()),
         }
     }
 
     /// The Catalog's Frontier and the Vault's map, as they are now, and the
-    /// Copies this Device recorded that wait for a Catalog Copy. Those
-    /// Copies are read first, so the changes after the Frontier hold their
+    /// Copies that wait for a Catalog Copy. Those Copies are read first, so the changes after the Frontier hold their
     /// records, and the Frontier before the map, so changes read after it
     /// hold every one it names and the map every chunk their packs hold.
     pub(crate) fn now(&self) -> Result<Now, String> {
         let mut reads = lock(&self.reads);
-        let unmapped = (self.catalog)
-            .read(Unmapped {
-                device: self.device,
-            })
-            .map_err(|e| e.to_string())?;
+        let waiting = self.catalog.read(Waiting).map_err(|e| e.to_string())?;
         let frontier = self.catalog.frontier().map_err(|e| e.to_string())?;
         let map = lock(&self.vault).map().map_err(|e| e.to_string())?;
         *reads += 1;
@@ -248,22 +256,28 @@ impl CatalogCopies {
             read: *reads,
             frontier,
             map,
-            unmapped,
+            waiting,
         })
     }
 
     /// Gives `store` (`id`) what it lacks of `now`, the changes since what
     /// it was given or else the whole Copy, made once into `whole`; then
-    /// records that the Copies `now` found waiting in it count. Shows how
-    /// the Store did in `fri status`, and leaves a Store that failed out
-    /// for a while.
+    /// records that the Copies `now` found waiting in it count
+    /// (`counted`). Shows how the Store did in `fri status`, and leaves a
+    /// Store that failed out for a while. `packs_put` says the Mover put
+    /// packs there since, so Copies another Device recorded there are
+    /// looked at again.
     pub(crate) fn give(
         &self,
         id: StoreId,
         store: &Reached,
         now: &Now,
         whole: &mut Option<CatalogCopy>,
+        packs_put: bool,
     ) -> Result<(), Failed> {
+        if packs_put {
+            lock(&self.unread).retain(|(_, s, _)| *s != id);
+        }
         let given = self.put(id, store, now, whole);
         match &given {
             Ok(()) => {
@@ -303,21 +317,83 @@ impl CatalogCopies {
             }
         }
         given?;
-        let versions: Vec<VersionId> = (now.unmapped.iter())
-            .filter(|(_, s)| *s == id)
-            .map(|(v, _)| *v)
-            .collect();
-        if versions.is_empty() {
+        let copies = self.counted(id, store, now);
+        if copies.is_empty() {
             return Ok(());
         }
-        let mapped = vec![Fact::CopiesMapped {
-            store: id,
-            versions,
-        }];
+        let mapped = vec![Fact::CopiesMapped { store: id, copies }];
         tokio::runtime::Handle::current()
             .block_on(self.catalog.record(Origin::Automatic, mapped))
             .map(drop)
             .map_err(|e| Failed::Catalog(e.to_string()))
+    }
+
+    /// The Copies `now` found waiting in `store` (`id`) that count now that
+    /// it holds this Device's Catalog Copy as of `now`, by Version and when
+    /// each was recorded.
+    ///
+    /// One this Device recorded counts at once: it was recorded once its
+    /// packs, from this Vault, were in the Store, so `now`'s map places
+    /// them, and `now`'s changes hold its record. One another Device
+    /// recorded, as before a disk moved here or a recovered Device took
+    /// over a Proton Store (ADR 0023), counts once a map in the Store
+    /// places every chunk of its Version in packs the Store holds: this
+    /// Device's, or one in the Store's Catalog Copies, read once for all
+    /// of them. Its record is in this Device's Catalog Copy now.
+    fn counted(&self, id: StoreId, store: &Reached, now: &Now) -> Vec<(VersionId, u64)> {
+        let here = (now.waiting.iter()).filter(|w| w.store == id);
+        let (mine, theirs): (Vec<&WaitingCopy>, Vec<&WaitingCopy>) =
+            here.partition(|w| w.recorded_by == Some(self.device));
+        let mut copies: Vec<(VersionId, u64)> =
+            (mine.iter()).map(|w| (w.version, w.recorded_ms)).collect();
+        let unread = lock(&self.unread).clone();
+        let theirs: Vec<&WaitingCopy> = (theirs.into_iter())
+            .filter(|w| !unread.contains(&(w.version, id, w.recorded_ms)))
+            .collect();
+        if theirs.is_empty() {
+            return copies;
+        }
+        let held: HashSet<String> = match store.list() {
+            Ok(listed) => listed
+                .into_iter()
+                .map(|l| l.name.as_str().to_owned())
+                .collect(),
+            Err(_) => return copies,
+        };
+        let mut maps = vec![now.map.clone()];
+        let mut read_store = false;
+        for w in theirs {
+            let version = (self.catalog.read(VersionById(w.version)).ok().flatten())
+                .and_then(|r| serde_json::from_slice::<fridrive_vault::Version>(&r.content).ok());
+            let Some(version) = version else {
+                continue;
+            };
+            let mut read = fridrive_vault::mapped_into(&version, &maps, |n| held.contains(n));
+            if !read && !read_store {
+                read_store = true;
+                if let Ok(found) = catalog_copies(store as &dyn Store, &self.library_key) {
+                    maps.extend(found.copies.into_iter().map(|c| c.map));
+                    read = fridrive_vault::mapped_into(&version, &maps, |n| held.contains(n));
+                }
+            }
+            match read {
+                true => copies.push((w.version, w.recorded_ms)),
+                false => {
+                    lock(&self.unread).insert((w.version, id, w.recorded_ms));
+                }
+            }
+        }
+        copies
+    }
+
+    /// Whether `store` has Copies waiting that a put there may count.
+    fn countable(&self, store: StoreId, now: &Now) -> bool {
+        let unread = lock(&self.unread);
+        (now.waiting.iter()).any(|w| {
+            w.store == store
+                && (w.recorded_by == Some(self.device)
+                    || !unread.contains(&(w.version, store, w.recorded_ms)))
+        })
     }
 
     /// Forgets what was given to Stores no longer recorded.
@@ -448,11 +524,10 @@ impl Keeper {
                 retry_in(left);
                 continue;
             }
-            let waiting = now.unmapped.iter().any(|(_, s)| *s == record.store);
-            if !waiting && copies.holds(record.store, &now) {
+            if !copies.countable(record.store, &now) && copies.holds(record.store, &now) {
                 continue;
             }
-            match copies.give(record.store, &store, &now, &mut whole) {
+            match copies.give(record.store, &store, &now, &mut whole, false) {
                 Ok(()) => {}
                 Err(Failed::Catalog(_)) => retry_in(self.retry),
                 Err(Failed::Store(_)) => {

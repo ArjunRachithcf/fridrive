@@ -773,17 +773,22 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 ],
             )?
         }
-        // Only the Copies the Device that reaches the Store recorded
-        // there, one Version at a time.
-        Fact::CopiesMapped { store, versions } => {
+        // Only by the Device that reaches the Store, and only each Copy as
+        // it was recorded when that Device read it, one at a time.
+        Fact::CopiesMapped { store, copies } => {
             let mut changed = 0;
-            for version in versions {
+            for (version, recorded_ms) in copies {
                 changed += db.execute(
                     "UPDATE copies SET mapped = 1
                      WHERE version = ?1 AND store = ?2 AND held = 1 AND mapped = 0
-                       AND recorded_by = ?3
-                       AND EXISTS (SELECT 1 FROM stores WHERE id = ?2 AND device = ?3)",
-                    params![version.0.as_slice(), store.0.as_slice(), by.0.as_slice()],
+                       AND recorded_ms = ?3
+                       AND EXISTS (SELECT 1 FROM stores WHERE id = ?2 AND device = ?4)",
+                    params![
+                        version.0.as_slice(),
+                        store.0.as_slice(),
+                        to_i64(*recorded_ms, "clock time")?,
+                        by.0.as_slice()
+                    ],
                 )?;
             }
             changed

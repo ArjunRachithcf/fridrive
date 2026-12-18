@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileId, LibraryId, Media, MergeReport, OpBatch, Origin,
-    Placements, Rule, StoreId, StoreKind, Stores, VersionId,
+    Placements, Rule, StoreId, StoreKind, Stores, VersionId, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -103,14 +103,11 @@ async fn setup() -> Setup {
                 version,
                 store: disk,
             },
-            Fact::CopiesMapped {
-                store: disk,
-                versions: vec![version],
-            },
         ],
     )
     .await
     .unwrap();
+    map_waiting(&a.catalog).await;
     record(&b, vec![Fact::DeviceApproved { device: me }])
         .await
         .unwrap();
@@ -246,4 +243,20 @@ async fn a_stores_media_is_an_op_kind_of_its_own() {
     expected.extend_from_slice(&s.disk.0);
     expected.push(0);
     assert_eq!(&bytes[at + 8..at + 8 + len], expected);
+}
+
+/// Records that every Copy waiting in `catalog` holds its Catalog Copy
+/// (#197), as the Device reaching their Stores does after a put.
+async fn map_waiting(catalog: &Catalog) {
+    let mut by_store: Vec<(StoreId, Vec<(VersionId, u64)>)> = Vec::new();
+    for w in catalog.read(Waiting).unwrap() {
+        match by_store.iter_mut().find(|(s, _)| *s == w.store) {
+            Some((_, copies)) => copies.push((w.version, w.recorded_ms)),
+            None => by_store.push((w.store, vec![(w.version, w.recorded_ms)])),
+        }
+    }
+    let facts = (by_store.into_iter())
+        .map(|(store, copies)| Fact::CopiesMapped { store, copies })
+        .collect();
+    catalog.record(Origin::User, facts).await.unwrap();
 }

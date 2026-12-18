@@ -448,18 +448,19 @@ pub enum Fact {
     /// keeps counting the Copy as kept, which loses nothing.
     CopyGot { version: VersionId, store: StoreId },
     /// The Store holds a Catalog Copy, put by the Device that records
-    /// this, with the Copies of `versions` it recorded there and its
-    /// Vault's map of their packs, so the Store is read without that
-    /// Device (#197): those Copies count from now on. A Copy in a Store
-    /// that is not a Vault counts toward the Rule, and lets a Vault's Copy
-    /// kept as a last resort go, only once this is recorded after it
-    /// (`Placement::unmapped` until then). A Copy recorded by another
-    /// Device, not held, or already counted is left as it is. A Vault, a
-    /// Store the Catalog does not know or one another Device reaches is
-    /// an error.
+    /// this and reaches the Store, with the record of each Copy of
+    /// `copies` there and a map of its packs, so the Store is read without
+    /// the Device that put it (#197): those Copies count from now on. Each
+    /// is named by its Version and when it was recorded held there, and
+    /// one recorded again since, as after it was lost and put again, is
+    /// left as it is, as is one not held or already counted. A Copy in a
+    /// Store that is not a Vault counts toward the Rule, and lets a
+    /// Vault's Copy kept as a last resort go, only once this is recorded
+    /// after it (`Placement::unmapped` until then). A Vault, a Store the
+    /// Catalog does not know or one another Device reaches is an error.
     CopiesMapped {
         store: StoreId,
-        versions: Vec<VersionId>,
+        copies: Vec<(VersionId, u64)>,
     },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
@@ -1407,27 +1408,38 @@ impl sealed::Run for Placements {
     }
 }
 
-/// The Copies `device` recorded in the Stores it reaches that do not
-/// count yet (`Placement::unmapped`), by Version and Store, in the order
-/// recorded: those its next Catalog Copy in each of those Stores lets
-/// count (`Fact::CopiesMapped`).
-pub struct Unmapped {
-    pub device: DeviceId,
+/// Every Copy that waits for its Store's Catalog Copy
+/// (`Placement::unmapped`), in the order recorded.
+pub struct Waiting;
+
+/// A Copy that waits for its Store's Catalog Copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingCopy {
+    pub version: VersionId,
+    pub store: StoreId,
+    /// When it was recorded held there: what `Fact::CopiesMapped` names it
+    /// by, and since when it waits.
+    pub recorded_ms: u64,
+    /// The Device that recorded it.
+    pub recorded_by: Option<DeviceId>,
 }
 
-impl Query for Unmapped {}
+impl Query for Waiting {}
 
-impl sealed::Run for Unmapped {
-    type Output = Vec<(VersionId, StoreId)>;
-    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+impl sealed::Run for Waiting {
+    type Output = Vec<WaitingCopy>;
+    fn run(&self, db: &Connection) -> Result<Vec<WaitingCopy>> {
         let mut stmt = db.prepare(
-            "SELECT copies.version, copies.store FROM copies
-             JOIN stores ON stores.id = copies.store AND stores.device = ?1
-             WHERE copies.held = 1 AND copies.mapped = 0 AND copies.recorded_by = ?1
-             ORDER BY copies.rowid",
+            "SELECT version, store, recorded_ms, recorded_by FROM copies
+             WHERE mapped = 0 AND held = 1 ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([self.device.0.as_slice()], |r| {
-            Ok((VersionId(r.get(0)?), StoreId(r.get(1)?)))
+        let rows = stmt.query_map([], |r| {
+            Ok(WaitingCopy {
+                version: VersionId(r.get(0)?),
+                store: StoreId(r.get(1)?),
+                recorded_ms: r.get::<_, i64>(2)? as u64,
+                recorded_by: r.get::<_, Option<[u8; 32]>>(3)?.map(DeviceId),
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2068,6 +2080,11 @@ impl Catalog {
             )?;
             tx.commit()?;
         }
+        // For `Waiting`, which every planning round reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_waiting ON copies (store) WHERE mapped = 0",
+            [],
+        )?;
         // For `KeptInVaults`, which every planning round reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_kept ON copies (store) WHERE kept = 1",

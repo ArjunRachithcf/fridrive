@@ -55,7 +55,7 @@ use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
     JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
     RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
-    Versions,
+    Versions, Waiting,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -430,6 +430,7 @@ impl Agent {
         mut own_disk: impl FnMut(&StoreRecord) -> bool,
     ) -> Result<Vec<StoreStatus>, fridrive_catalog::Error> {
         let last_copies = library.catalog.read(LastCopies)?;
+        let waiting = library.catalog.read(Waiting)?;
         Ok(stores
             .into_iter()
             .map(|s| {
@@ -449,6 +450,7 @@ impl Agent {
                 StoreStatus {
                     id: s.store.to_string(),
                     copies_to_put: to_put.len() as u64,
+                    copies_waiting: waiting.iter().filter(|w| w.store == s.store).count() as u64,
                     putting: to_put
                         .iter()
                         .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
@@ -1902,7 +1904,7 @@ impl Agent {
             }));
         }
         let copies_lost = (placements.iter())
-            .filter(|p| p.stores.contains(&record.store))
+            .filter(|p| p.stores.contains(&record.store) || p.unmapped.contains(&record.store))
             .count() as u64;
         library
             .catalog
