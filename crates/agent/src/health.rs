@@ -85,6 +85,9 @@ struct Kept {
 struct Refused {
     since_ms: u64,
     why: String,
+    /// How many puts in a row it refused.
+    #[serde(default)]
+    times: u32,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,14 +253,19 @@ impl Health {
     pub fn catalog_refused(&self, store: StoreId, why: &str) -> bool {
         let now = now_ms();
         self.change(|kept| match kept.catalogs.get_mut(&store.to_string()) {
-            Some(r) if r.why == why => false,
             Some(r) => {
+                r.times = r.times.saturating_add(1);
+                let news = r.why != why;
                 r.why = why.to_owned();
-                true
+                news
             }
             None => {
-                let why = why.to_owned();
-                (kept.catalogs).insert(store.to_string(), Refused { since_ms: now, why });
+                let refused = Refused {
+                    since_ms: now,
+                    why: why.to_owned(),
+                    times: 1,
+                };
+                kept.catalogs.insert(store.to_string(), refused);
                 true
             }
         })
@@ -269,10 +277,11 @@ impl Health {
         self.change(|kept| kept.catalogs.remove(&store.to_string()).is_some())
     }
 
-    /// Whether `store`, which is there, refused the last Catalog Copy put
-    /// in it: the Copies put there would not count (#197).
+    /// Whether `store`, which is there, refused the last two Catalog
+    /// Copies put in it, so not for a moment only: the Copies put there
+    /// would not count (#197).
     pub fn catalog_refusing(&self, store: StoreId) -> bool {
-        self.lock().catalogs.contains_key(&store.to_string())
+        (self.lock().catalogs.get(&store.to_string())).is_some_and(|r| r.times >= 2)
     }
 
     /// Since when `store`, which is there, has refused Catalog Copies, and

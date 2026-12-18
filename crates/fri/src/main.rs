@@ -1599,6 +1599,9 @@ fn next_step(alert: &Alert, status: &Status) -> String {
         (AlertKind::StoreRetiring, Some(store)) => {
             format!(": `fri store remove {store}`")
         }
+        (AlertKind::CatalogCopyFailing, _) => {
+            ": check that the Store has room and that it can be written to".into()
+        }
         (AlertKind::StoreUnreached, Some(store)) => {
             format!(": `fri store remove --lost {store}`")
         }

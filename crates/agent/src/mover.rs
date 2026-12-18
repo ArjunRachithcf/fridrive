@@ -444,6 +444,7 @@ pub fn start(
         retries,
         copies,
         copy_wait: ms_from_env("FRIDRIVE_COPY_WAIT_MS", COPY_WAIT),
+        waiting_seen: Mutex::new(HashMap::new()),
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
@@ -593,7 +594,12 @@ pub fn start(
 /// `copy_wait` or more for its Store's Catalog Copy is planned as not held
 /// (#197): its Store may never take one, and the Device that put it may be
 /// gone, so another Copy is put, by its Store's Device again or elsewhere.
-/// Also returns how long until the next waiting Copy has waited that long.
+/// So is one in a Store this Device leaves out for refusing its Catalog
+/// Copies. It has waited since it was recorded, or since this Agent first saw it
+/// wait (`seen`), whichever is later: a Catalog built again by the update
+/// makes Copies recorded long before wait, and they wait their day from
+/// then, while the Keeper's first round lets them count. Also returns how
+/// long until the next waiting Copy has waited that long.
 #[allow(clippy::too_many_arguments)]
 fn snapshot(
     catalog: &Catalog,
@@ -603,7 +609,7 @@ fn snapshot(
     stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
     at_home: Option<&HashSet<FileId>>,
-    copy_wait: Duration,
+    (copy_wait, seen): (Duration, &Mutex<HashMap<(VersionId, StoreId, u64), u64>>),
 ) -> fridrive_catalog::Result<(Snapshot, Option<Duration>)> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
@@ -620,8 +626,23 @@ fn snapshot(
     let wait = copy_wait.as_millis() as u64;
     let mut too_long = HashSet::new();
     let mut waits: Option<Duration> = None;
-    for w in catalog.read(Waiting)? {
-        match (w.recorded_ms + wait)
+    let waiting = catalog.read(Waiting)?;
+    let mut seen = lock(seen);
+    let current: HashSet<(VersionId, StoreId, u64)> = (waiting.iter())
+        .map(|w| (w.version, w.store, w.recorded_ms))
+        .collect();
+    seen.retain(|copy, _| current.contains(copy));
+    for w in waiting {
+        let first = *seen
+            .entry((w.version, w.store, w.recorded_ms))
+            .or_insert(now);
+        // In a Store this Device leaves out for refusing Catalog Copies,
+        // it may never count: put again elsewhere now.
+        if health.catalog_refusing(w.store) {
+            too_long.insert((w.version, w.store));
+            continue;
+        }
+        match (w.recorded_ms.max(first) + wait)
             .checked_sub(now)
             .filter(|&left| left > 0)
         {
@@ -688,6 +709,9 @@ struct Shared {
     /// How long a Copy waits for its Store's Catalog Copy before it is
     /// planned as not held (`snapshot`).
     copy_wait: Duration,
+    /// When this Agent first saw each Copy wait, by Version, Store and
+    /// when it was recorded (`snapshot`).
+    waiting_seen: Mutex<HashMap<(VersionId, StoreId, u64), u64>>,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
@@ -861,8 +885,8 @@ impl Shared {
     /// The Stores left out of the plan for now, and those left out for
     /// one Version. A Store found unusable stays out until it is usable,
     /// however long that takes and whatever wakes the Mover, and so does
-    /// one that refused the last Catalog Copy, whose Copies would not count
-    /// (#197), until it takes one: the Catalog Copies' own tries, which
+    /// one that refused the last two Catalog Copies, whose Copies would not
+    /// count (#197), until it takes one: the Catalog Copies' own tries, which
     /// wait longer each time it refuses again, tell.
     fn left_out(&self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         let retry = self.retry;
@@ -1271,7 +1295,7 @@ impl Mover {
                 stuck,
                 &heard,
                 at_home.as_ref(),
-                self.shared.copy_wait,
+                (self.shared.copy_wait, &self.shared.waiting_seen),
             )?;
             // So may a Copy wait too long for its Catalog Copy.
             let sticking = [sticking, waits].into_iter().flatten().min();

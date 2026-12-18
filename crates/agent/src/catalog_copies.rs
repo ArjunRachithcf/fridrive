@@ -33,11 +33,10 @@
 //! Keeper's, then records `CopiesMapped` for every such Copy waiting in
 //! that Store when the put read the Catalog, each named by when it was
 //! recorded, and from then on they count, toward the Rule and toward
-//! letting a Vault's Copy kept as a last resort go. One this Device
-//! recorded counts at once; one another Device recorded, as before the
-//! Store came to this Device, counts once a map in the Store, this
-//! Device's or one in its Catalog Copies, places its chunks in packs the
-//! Store lists (`CatalogCopies::counted`). The Mover asks for a put once its Store's Jobs are
+//! letting a Vault's Copy kept as a last resort go, once a map in the
+//! Store, this Device's or one in its Catalog Copies, places its chunks in
+//! packs the Store lists (`CatalogCopies::counted`): so too one another
+//! Device recorded, as before the Store came to this Device. The Mover asks for a put once its Store's Jobs are
 //! all done, and after every `PUTS_PER_CATALOG_COPY` puts of packs, so a
 //! long upload adds a Catalog Copy every so often, not one per batch of
 //! packs; the Keeper's own round counts whatever is left. See ADR 0012.
@@ -169,9 +168,9 @@ pub struct CatalogCopies {
     /// the Stores this showed failing, and why, so it clears only those
     /// failures.
     failed: Mutex<Failures>,
-    /// The Copies another Device recorded in a Store this Device reaches
-    /// that the Store's Catalog Copies were found not to read, as this
-    /// Device's Keeper last looked: looked at again only once the Mover
+    /// The Copies waiting in a Store this Device reaches that no map in
+    /// the Store was found to read, or whose Version's record does not
+    /// read, as this Device last looked: looked at again only once the Mover
     /// put packs there, not at every round.
     unread: Mutex<HashSet<(VersionId, StoreId, u64)>>,
 }
@@ -305,6 +304,8 @@ impl CatalogCopies {
                     }
                     Ok(()) => {
                         self.health.catalog_refused(id, &why);
+                        // The Mover leaves it out once it refused twice.
+                        self.retries.wake();
                     }
                 }
                 let mut failed = lock(&self.failed);
@@ -330,52 +331,65 @@ impl CatalogCopies {
 
     /// The Copies `now` found waiting in `store` (`id`) that count now that
     /// it holds this Device's Catalog Copy as of `now`, by Version and when
-    /// each was recorded.
+    /// each was recorded. `now`'s changes hold their records.
     ///
-    /// One this Device recorded counts at once: it was recorded once its
-    /// packs, from this Vault, were in the Store, so `now`'s map places
-    /// them, and `now`'s changes hold its record. One another Device
-    /// recorded, as before a disk moved here or a recovered Device took
-    /// over a Proton Store (ADR 0023), counts once a map in the Store
-    /// places every chunk of its Version in packs the Store holds: this
-    /// Device's, or one in the Store's Catalog Copies, read once for all
-    /// of them. Its record is in this Device's Catalog Copy now.
+    /// A Copy counts once a map in the Store places every chunk of its
+    /// Version in packs the Store lists: this Device's own, as for the
+    /// Copies it put there from this Vault, or one in the Store's Catalog
+    /// Copies, read once for all of them, as for Copies another Device put
+    /// there before a disk moved here or a recovered Device took over a
+    /// Proton Store (ADR 0023), or this Device put from a Vault since
+    /// replaced. One no map reads, or whose Version's record does not
+    /// read, is not looked at again until the Mover puts packs there. When
+    /// the Store cannot be listed or its Catalog Copies read, the Copies
+    /// not counted yet are left for the next put.
     fn counted(&self, id: StoreId, store: &Reached, now: &Now) -> Vec<(VersionId, u64)> {
-        let here = (now.waiting.iter()).filter(|w| w.store == id);
-        let (mine, theirs): (Vec<&WaitingCopy>, Vec<&WaitingCopy>) =
-            here.partition(|w| w.recorded_by == Some(self.device));
-        let mut copies: Vec<(VersionId, u64)> =
-            (mine.iter()).map(|w| (w.version, w.recorded_ms)).collect();
         let unread = lock(&self.unread).clone();
-        let theirs: Vec<&WaitingCopy> = (theirs.into_iter())
-            .filter(|w| !unread.contains(&(w.version, id, w.recorded_ms)))
+        let here: Vec<&WaitingCopy> = (now.waiting.iter())
+            .filter(|w| w.store == id && !unread.contains(&(w.version, id, w.recorded_ms)))
             .collect();
-        if theirs.is_empty() {
-            return copies;
+        if here.is_empty() {
+            return Vec::new();
         }
-        let held: HashSet<String> = match store.list() {
-            Ok(listed) => listed
-                .into_iter()
-                .map(|l| l.name.as_str().to_owned())
-                .collect(),
-            Err(_) => return copies,
+        let Ok(listed) = store.list() else {
+            return Vec::new();
         };
-        let mut maps = vec![now.map.clone()];
-        let mut read_store = false;
-        for w in theirs {
+        let held: HashSet<String> = (listed.into_iter())
+            .map(|l| l.name.as_str().to_owned())
+            .collect();
+        let mut versions = Vec::new();
+        for w in here {
             let version = (self.catalog.read(VersionById(w.version)).ok().flatten())
                 .and_then(|r| serde_json::from_slice::<fridrive_vault::Version>(&r.content).ok());
-            let Some(version) = version else {
-                continue;
-            };
-            let mut read = fridrive_vault::mapped_into(&version, &maps, |n| held.contains(n));
-            if !read && !read_store {
-                read_store = true;
-                if let Ok(found) = catalog_copies(store as &dyn Store, &self.library_key) {
-                    maps.extend(found.copies.into_iter().map(|c| c.map));
-                    read = fridrive_vault::mapped_into(&version, &maps, |n| held.contains(n));
+            match version {
+                Some(version) => versions.push((w, version)),
+                None => {
+                    lock(&self.unread).insert((w.version, id, w.recorded_ms));
                 }
             }
+        }
+        let mut copies = Vec::new();
+        let read = |versions: &[(&WaitingCopy, fridrive_vault::Version)], maps: &[PackMap]| {
+            let all: Vec<&fridrive_vault::Version> = versions.iter().map(|(_, v)| v).collect();
+            fridrive_vault::all_mapped_into(&all, maps, |n| held.contains(n))
+        };
+        let own = std::slice::from_ref(&now.map);
+        let mut rest = Vec::new();
+        for ((w, version), read) in versions.iter().zip(read(&versions, own)) {
+            match read {
+                true => copies.push((w.version, w.recorded_ms)),
+                false => rest.push((*w, version.clone())),
+            }
+        }
+        if rest.is_empty() {
+            return copies;
+        }
+        let Ok(found) = catalog_copies(store as &dyn Store, &self.library_key) else {
+            return copies;
+        };
+        let mut maps = vec![now.map.clone()];
+        maps.extend(found.copies.into_iter().map(|c| c.map));
+        for ((w, _), read) in rest.iter().zip(read(&rest, &maps)) {
             match read {
                 true => copies.push((w.version, w.recorded_ms)),
                 false => {
@@ -389,11 +403,8 @@ impl CatalogCopies {
     /// Whether `store` has Copies waiting that a put there may count.
     fn countable(&self, store: StoreId, now: &Now) -> bool {
         let unread = lock(&self.unread);
-        (now.waiting.iter()).any(|w| {
-            w.store == store
-                && (w.recorded_by == Some(self.device)
-                    || !unread.contains(&(w.version, store, w.recorded_ms)))
-        })
+        (now.waiting.iter())
+            .any(|w| w.store == store && !unread.contains(&(w.version, store, w.recorded_ms)))
     }
 
     /// Forgets what was given to Stores no longer recorded.

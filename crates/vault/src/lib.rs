@@ -309,6 +309,31 @@ pub fn mapped_into(version: &Version, maps: &[PackMap], held: impl Fn(&str) -> b
     found.len() == wanted.len()
 }
 
+/// For each of `versions`, whether every chunk of it is in a pack that
+/// `maps` place it in and `held` names, as [`mapped_into`] says, with the
+/// maps read once for all of them.
+pub fn all_mapped_into(
+    versions: &[&Version],
+    maps: &[PackMap],
+    held: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let wanted: HashSet<&[u8; 32]> = versions.iter().flat_map(|v| &v.chunks).collect();
+    let mut found: HashSet<&[u8; 32]> = HashSet::new();
+    let mut packs: HashMap<([u8; 16], u32), bool> = HashMap::new();
+    for map in maps {
+        for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
+            let there = *(packs.entry((map.vault, c.pack)))
+                .or_insert_with(|| held(&pack_name(&map.vault, c.pack)));
+            if there {
+                found.insert(&c.id);
+            }
+        }
+    }
+    (versions.iter())
+        .map(|v| v.chunks.iter().all(|c| found.contains(c)))
+        .collect()
+}
+
 /// Writes the contents of `version` to `out`, read from packs a Store
 /// holds rather than from a Vault: `maps` say which pack holds each chunk,
 /// and `pack` fetches a pack by name (`Ok(None)` when the Store has no

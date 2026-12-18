@@ -1678,8 +1678,9 @@ async fn a_store_refusing_the_catalog_copy_is_left_out_and_the_next_store_takes_
     while !counted_and_waiting(&dirs.home).0.contains(&disk) {
         assert!(
             Instant::now() < deadline,
-            "the disk never took a Copy: {:?}",
-            counted_and_waiting(&dirs.home)
+            "the disk never took a Copy: {:?} {}",
+            counted_and_waiting(&dirs.home),
+            std::fs::read_to_string(dirs.home.join("health.json")).unwrap_or_default()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1730,6 +1731,52 @@ async fn a_store_refusing_the_catalog_copy_is_an_alert_and_its_copies_count_once
     let status = status_until(&mut client, |s| s.alerts.is_empty()).await;
     assert_eq!(status.files_short, 0);
     assert!(counted_and_waiting(&dirs.home).1.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_recorded_waiting_long_before_the_agent_started_waits_its_time_from_then() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(100_000, 7)).unwrap();
+    refuse_the_catalog_once_a_pack_is_in(&dirs, async {
+        client.add(&dirs.watched).await.unwrap();
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while counted_and_waiting(&dirs.home).1.is_empty() {
+        assert!(Instant::now() < deadline, "the Copy was never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let [first] = &holds_a_pack(&dirs.proton()).await[..] else {
+        panic!("one pack in Proton")
+    };
+    let first = first.clone();
+    drop(client);
+    drop(agent);
+
+    // Started again once the Copy was recorded longer ago than a Copy
+    // waits, as a Catalog built again by the update finds every Copy
+    // recorded before: it waits its time from now, so it is not put again
+    // before the Keeper's first round lets it count.
+    std::fs::remove_file(dirs.account.join("no-catalog")).unwrap();
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let env = [("FRIDRIVE_COPY_WAIT_MS", "5000")];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    status_until(&mut client, |s| s.files_short == 0).await;
+    assert!(counted_and_waiting(&dirs.home).1.is_empty());
+    assert_eq!(uploads_of(&dirs, &first), 1, "put again");
 }
 
 /// Every Version recorded in the Catalog in `home` that its Vault reads
