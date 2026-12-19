@@ -26,12 +26,18 @@ impl Drop for RunningAgent {
 /// needs it, so small Versions are copied without waiting, and checks its
 /// Stores often.
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+/// Starts an Agent as `start` does, with `envs` set besides.
+async fn start_with(home: &Path, envs: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CHECK_MS", "100")
+            .envs(envs.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -360,19 +366,23 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
     assert_eq!(copies(&home), vec![2]);
 }
 
-#[tokio::test]
-async fn a_pack_damaged_in_the_vault_before_it_is_first_put_is_never_given_out() {
+/// Saves three small Files into one pack with no Store, flips the byte at
+/// `offset` of that pack in the Vault while the Agent is stopped, as a
+/// power cut on a disk without a journal would, then adds a Store and a
+/// Rule of two. The two Versions the damage missed are copied; the one it
+/// hit never gets a Copy there, however often its Job is tried again.
+async fn a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_copy(offset: usize) {
     let (_root, home, watched, disk) = dirs();
     {
         let agent = start(&home).await;
         let mut client = agent.client().await;
         client.init().await.unwrap();
-        std::fs::write(watched.join("tax.pdf"), noise(100_000, 1)).unwrap();
+        for (i, name) in ["a.pdf", "b.pdf", "c.pdf"].iter().enumerate() {
+            std::fs::write(watched.join(name), noise(100_000, i as u64 + 1)).unwrap();
+        }
         client.add(&watched).await.unwrap();
-        every_version_has(&home, 1, 1).await;
+        every_version_has(&home, 3, 1).await;
     }
-    // Damaged on this disk while its pack waits to be put, as by a power
-    // cut on a disk without a journal.
     let [in_vault] = &files(&home.join("vault/packs"), ".pack")
         .into_keys()
         .collect::<Vec<_>>()[..]
@@ -381,10 +391,11 @@ async fn a_pack_damaged_in_the_vault_before_it_is_first_put_is_never_given_out()
     };
     let in_vault = home.join("vault/packs").join(in_vault);
     let mut damaged = std::fs::read(&in_vault).unwrap();
-    damaged[10] ^= 0xff;
+    damaged[offset] ^= 0xff;
     std::fs::write(&in_vault, &damaged).unwrap();
 
-    let agent = start(&home).await;
+    // Jobs passed over are tried again every 300 ms.
+    let agent = start_with(&home, &[("FRIDRIVE_RETRY_MS", "300")]).await;
     let mut client = agent.client().await;
     client.add_store(&disk, true).await.unwrap();
     client
@@ -395,26 +406,36 @@ async fn a_pack_damaged_in_the_vault_before_it_is_first_put_is_never_given_out()
         })
         .await
         .unwrap();
-    // Many tries later, the Store has not been given it, and no Copy
-    // counts on it.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(files(&disk, ".pack").is_empty());
-    assert_eq!(copies(&home), vec![1]);
-
-    // A Version saved now, in a pack of its own, is copied all the same.
-    std::fs::write(watched.join("photo.jpg"), noise(100_000, 2)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let mut now = copies(&home);
         now.sort();
-        if now == [1, 2] {
+        if now == [1, 2, 2] {
             break;
         }
         assert!(Instant::now() < deadline, "Copies are still {now:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(files(&disk, ".pack").len(), 1);
-    store_packs_are_whole(&home, &disk, false);
+    // Many tries later, the damaged Version still has no Copy there.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut now = copies(&home);
+    now.sort();
+    assert_eq!(now, [1, 2, 2]);
+}
+
+#[tokio::test]
+async fn the_first_version_damaged_in_a_pack_before_its_first_put_gets_no_copy() {
+    a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_copy(10).await;
+}
+
+#[tokio::test]
+async fn the_second_version_damaged_in_a_pack_before_its_first_put_gets_no_copy() {
+    a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_copy(150_000).await;
+}
+
+#[tokio::test]
+async fn the_third_version_damaged_in_a_pack_before_its_first_put_gets_no_copy() {
+    a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_copy(250_000).await;
 }
 
 #[tokio::test]

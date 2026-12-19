@@ -39,7 +39,7 @@ fn copied(dir: &std::path::Path, store: &dyn Store, contents: &[&[u8]]) -> (Vaul
     vault.close().unwrap();
     for version in &versions {
         for n in vault.packs(version).unwrap() {
-            store.put(&vault.pack(n, &[]).unwrap()).unwrap();
+            store.put(&vault.pack(n).unwrap()).unwrap();
         }
     }
     (vault, versions)
@@ -406,7 +406,7 @@ fn saved(vault: &mut Vault, store: &dyn Store, content: &[u8]) -> Version {
     let version = vault.write(&key, content).unwrap();
     vault.close().unwrap();
     for n in vault.packs(&version).unwrap() {
-        store.put(&vault.pack(n, &[]).unwrap()).unwrap();
+        store.put(&vault.pack(n).unwrap()).unwrap();
     }
     version
 }

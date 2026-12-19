@@ -138,12 +138,13 @@
 //!   it over. Each check reads at most one pack from each Store, so a
 //!   Store that is slow or costly to read (Proton) is never read whole.
 //!
-//! A pack can be damaged on this disk before it is first given out too, as
-//! it waits to be closed or put. The first time a pack is put, the Vault
-//! decrypts the chunks it holds of the Versions being put before it keeps
-//! the pack's hash (`for_first_put`); a pack with one that does not
-//! decrypt is refused, its Jobs passed over for a while and said in the
-//! log, so it is never given out as whole (#202).
+//! A pack can be damaged on this disk too, before it is first given out,
+//! as it waits to be closed or put, and its first hash is then taken from
+//! the damaged bytes. So a Copy is recorded only once every chunk of its
+//! Version decrypts from each pack it needs, read from that pack's own
+//! file after the put, whether put then or before (`decrypts`). A Version
+//! held damaged gets no Copy there, its Job is passed over for a while,
+//! and the log says so; the other Versions in the pack are copied (#202).
 //!
 //! A damaged pack is deleted, so its Copies are recorded as lost as if it
 //! had gone, and the Planner has it put again from the Vault. Only a pack
@@ -2835,8 +2836,14 @@ impl Worker {
             }
         }
         let handle = tokio::runtime::Handle::current();
-        for (lease, _) in group {
+        for (lease, packs) in group {
             let JobKind::Copy { version, store } = lease.job.kind;
+            // Only a Version that reads whole from the packs given out
+            // counts there (#202).
+            if let Err(e) = self.decrypts(version, &packs) {
+                self.skip(&lease, &e);
+                continue;
+            }
             // Recorded even when another Device took the Job meanwhile:
             // the Copy is there all the same.
             handle
@@ -2844,6 +2851,35 @@ impl Worker {
                 .map_err(|e| Failed::Catalog(e.to_string()))?;
         }
         Ok(true)
+    }
+
+    /// Whether every chunk of `version` in each of the Vault's packs `packs`
+    /// decrypts from that pack's own bytes, read after the put: a pack
+    /// changes only by damage, so one that decrypts now did when it was
+    /// given out. A pack damaged on this disk before it was first given
+    /// out has its first hash taken from the damaged bytes, and is put for
+    /// the other Versions it holds, but no Copy counts on it for a Version
+    /// it holds damaged (#202).
+    fn decrypts(&self, version: VersionId, packs: &[u32]) -> Result<(), String> {
+        if packs.is_empty() {
+            return Ok(());
+        }
+        let recorded = (self.shared.catalog.read(VersionById(version)))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the Catalog has no such Version".to_owned())?;
+        let stored: fridrive_vault::Version =
+            serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())?;
+        for &n in packs {
+            // The Vault is let go between packs, so saves go on.
+            let checked = lock(&self.shared.vault).check_in_pack(n, &stored);
+            checked.map_err(|e| {
+                format!(
+                    "Version {version} does not read whole from pack {n} in this Vault, \
+                     damaged on this disk, so its Copy is not recorded: {e}"
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Renews each lease of `group` that would not outlast a put, leaving
@@ -2883,11 +2919,7 @@ impl Worker {
         for &n in batch {
             // Not held while the Store writes, so the Vault takes new
             // Versions meanwhile.
-            let pack = self.for_first_put(group, n).and_then(|versions| {
-                lock(&self.shared.vault)
-                    .pack(n, &versions)
-                    .map_err(|e| e.to_string())
-            });
+            let pack = lock(&self.shared.vault).pack(n).map_err(|e| e.to_string());
             match pack.and_then(|pack| {
                 let name = PackName::of(&pack).map_err(|e| e.to_string())?;
                 Ok((name, pack))
@@ -2920,34 +2952,6 @@ impl Worker {
             Some(e) => Err(Failed::Store(e)),
             None => Ok(true),
         }
-    }
-
-    /// The Versions of `group`'s Jobs that need pack `n`, when it has not
-    /// been given out yet: the Vault decrypts their chunks in it before it
-    /// keeps its first hash, and refuses it if one does not decrypt, so
-    /// damage on this disk before then is never given out as whole (#202).
-    /// None are needed once it has been given out.
-    fn for_first_put(
-        &self,
-        group: &[(Lease, Vec<u32>)],
-        n: u32,
-    ) -> Result<Vec<fridrive_vault::Version>, String> {
-        if lock(&self.shared.vault)
-            .given_hash(n)
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
-            return Ok(Vec::new());
-        }
-        let mut versions = Vec::new();
-        for (lease, _) in group.iter().filter(|(_, packs)| packs.contains(&n)) {
-            let JobKind::Copy { version, .. } = lease.job.kind;
-            let recorded = (self.shared.catalog.read(VersionById(version)))
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "the Catalog has no such Version".to_owned())?;
-            versions.push(serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())?);
-        }
-        Ok(versions)
     }
 
     /// Leaves the Jobs of `group` that need pack `n` out, as it could not
@@ -3258,8 +3262,8 @@ impl Worker {
             }
         }
         // Refused when it no longer has the hash it was first given out
-        // with; kept now when it had none, every chunk checked above.
-        lock(&vault).pack(n, &[]).map_err(|e| e.to_string())?;
+        // with; kept now when it had none.
+        lock(&vault).pack(n).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3303,7 +3307,7 @@ impl Worker {
         let vault = &self.shared.vault;
         let given = match lock(vault).given_hash(*n) {
             Ok(Some(given)) => Ok(given),
-            Ok(None) => lock(vault).pack(*n, &[]).map(|pack| pack.hash()),
+            Ok(None) => lock(vault).pack(*n).map(|pack| pack.hash()),
             Err(e) => Err(e),
         };
         match given {
@@ -3373,15 +3377,16 @@ pub(crate) fn local_disk(library: &str, id: StoreId, path: PathBuf) -> LocalDisk
 }
 
 /// Says in the log each pack `forgot` found changed since it was first
-/// given out, or could not read whole, which the Vault keeps as it is
+/// given out, could not read whole, or, not given out yet, holding a
+/// chunk that does not decrypt, which the Vault keeps as it is
 /// rather than rewrite: its damage never goes into a new pack, and Stores
 /// keep their copies. Each pack it could not check is said too.
 fn say_damaged(forgot: &fridrive_vault::Forgot) {
     for n in &forgot.damaged {
         eprintln!(
             "fridrive-agent: pack {n} in the Vault has changed since it was first given out, \
-             or cannot be read whole, so it is kept as it is and not rewritten; Stores keep \
-             their copies of it"
+             cannot be read whole, or, not given out yet, holds a chunk that does not \
+             decrypt, so it is kept as it is and not rewritten; Stores keep their copies of it"
         );
     }
     for n in &forgot.unchecked {
