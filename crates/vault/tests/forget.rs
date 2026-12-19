@@ -1588,6 +1588,59 @@ fn leftovers_go_only_while_the_catalogs_word_counts_and_never_a_chunk_named() {
     assert_eq!(read(&vault, &v2), second);
 }
 
+/// A pinned Vault, then a Version K and a torn read discarded after it,
+/// sharing one pack never given out, the Vault opened again and the
+/// Catalog shown whole: K, its pack and the Versions to name.
+fn leftovers_beside_a_version(dir: &Path, seed: u64) -> (Vault, Version, u32, Vec<Version>) {
+    let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir, seed);
+    let k = written(&mut vault, &noise(150_000, seed + 1));
+    let key = vault.new_file_key().unwrap();
+    let torn = vault
+        .write(&key, noise(3 * MIB, seed + 2).as_slice())
+        .unwrap();
+    vault.discard(&torn).unwrap();
+    vault.close().unwrap();
+    let [n] = vault.packs(&k).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(vault.packs(&torn).unwrap(), vec![n], "they share a pack");
+    drop(vault);
+    let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
+    assert_eq!(vault.given_hash(n).unwrap(), None, "never given out");
+    (vault, k.clone(), n, vec![v1, v2, k])
+}
+
+#[test]
+fn leftovers_in_a_pack_not_given_out_yet_go_once_the_chunks_kept_decrypt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, k, n, named) = leftovers_beside_a_version(dir.path(), 90);
+    let mut naming = vault.leftovers().unwrap();
+    for version in &named {
+        naming.name(version);
+    }
+    let forgot = vault.forget_leftovers(naming, &[]).unwrap();
+    assert!(forgot.freed >= 2 * MIB as u64, "freed {}", forgot.freed);
+    assert!(vault.forgotten(n).unwrap());
+    assert_eq!(read(&vault, &k), noise(150_000, 91));
+}
+
+#[test]
+fn leftovers_in_a_pack_not_given_out_yet_stay_while_a_chunk_kept_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, k, n, named) = leftovers_beside_a_version(dir.path(), 92);
+    // K's chunks come first in the pack.
+    damage(dir.path(), n, 10);
+    let mut naming = vault.leftovers().unwrap();
+    for version in &named {
+        naming.name(version);
+    }
+    let forgot = vault.forget_leftovers(naming, &[]).unwrap();
+    assert_eq!(forgot.damaged, vec![n]);
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(vault.packs(&k).unwrap(), vec![n]);
+}
+
 #[test]
 fn the_old_chunk_wait_is_30_days_until_set_and_kept() {
     let dir = tempfile::tempdir().unwrap();

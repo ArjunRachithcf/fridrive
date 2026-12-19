@@ -542,6 +542,43 @@ fn a_version_is_checked_in_each_pack_from_that_packs_own_bytes() {
 }
 
 #[test]
+fn a_version_is_checked_in_a_pack_as_it_is_given_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let damaged = vault.write(&key, noise(100_000, 83).as_slice()).unwrap();
+    let other = vault.new_file_key().unwrap();
+    let whole = vault.write(&other, noise(100_000, 84).as_slice()).unwrap();
+    vault.close().unwrap();
+    let n = vault.packs(&damaged).unwrap()[0];
+    damage(&dir.path().join("packs").join(format!("{n:08}.pack")), 10);
+
+    // Given out, damage and all, as its first hash is kept from it.
+    let pack = vault.pack(n).unwrap();
+    let err = vault
+        .check_given(n, &pack, &damaged)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("does not decrypt"), "{err}");
+    vault.check_given(n, &pack, &whole).unwrap();
+    // The bytes given are what is checked, whatever the file holds now.
+    damage(&dir.path().join("packs").join(format!("{n:08}.pack")), 10);
+    assert!(vault.check_given(n, &pack, &damaged).is_err());
+    assert!(vault.check_in_pack(n, &damaged).is_ok());
+
+    // A transit pack too, from its own bytes.
+    let content = noise(100_000, 85);
+    let written = vault.write_transit([(&key, content.as_slice())]).unwrap();
+    let [(fetched, transit)] = &written[..] else {
+        panic!("one Version written")
+    };
+    let t = transit[0];
+    damage(&dir.path().join("transit").join(format!("{t:08}.pack")), 10);
+    let pack = vault.pack(t).unwrap();
+    assert!(vault.check_given(t, &pack, fetched).is_err());
+}
+
+#[test]
 fn a_dropped_vault_can_be_opened_again_at_once_while_programs_start() {
     // A program started while a Vault is open shares its lock until it
     // runs, so a dropped Vault must give the lock up by itself.

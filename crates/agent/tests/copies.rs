@@ -370,7 +370,8 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
 /// `offset` of that pack in the Vault while the Agent is stopped, as a
 /// power cut on a disk without a journal would, then adds a Store and a
 /// Rule of two. The two Versions the damage missed are copied; the one it
-/// hit never gets a Copy there, however often its Job is tried again.
+/// hit never gets a Copy there, however often its Job is tried again, and
+/// after a restart.
 async fn a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_copy(offset: usize) {
     let (_root, home, watched, disk) = dirs();
     {
@@ -416,7 +417,15 @@ async fn a_version_damaged_in_the_vault_before_its_pack_is_first_put_gets_no_cop
         assert!(Instant::now() < deadline, "Copies are still {now:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Many tries later, the damaged Version still has no Copy there.
+    // Many tries later, the damaged Version still has no Copy there, nor
+    // once the Agent has started again, with nothing kept from before.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut now = copies(&home);
+    now.sort();
+    assert_eq!(now, [1, 2, 2]);
+    drop(client);
+    drop(agent);
+    let _agent = start_with(&home, &[("FRIDRIVE_RETRY_MS", "300")]).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let mut now = copies(&home);
     now.sort();

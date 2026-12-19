@@ -644,6 +644,11 @@ pub struct Boot {
 /// free.
 pub struct Naming {
     unnamed: HashSet<[u8; 32]>,
+    /// The chunks of the packs not given out yet that hold one unnamed,
+    /// and the File key of each a Version named holds, to check them
+    /// before such a pack is rewritten (#202).
+    ungiven: HashSet<[u8; 32]>,
+    keys: HashMap<[u8; 32], FileKey>,
 }
 
 impl Naming {
@@ -651,6 +656,9 @@ impl Naming {
     pub fn name(&mut self, version: &Version) {
         for id in &version.chunks {
             self.unnamed.remove(id);
+            if self.ungiven.contains(id) && !self.keys.contains_key(id) {
+                self.keys.insert(*id, version.key.clone());
+            }
         }
     }
 
@@ -1472,37 +1480,41 @@ impl Vault {
             plan.dropped.extend(version.chunks.iter().copied());
             plan.let_go.insert(*id, version.clone());
         }
-        // The packs not given out yet that hold a chunk let go, and every
-        // chunk in them: a pack the one being filled closes meanwhile is
-        // left as it is, as none of its keys are kept.
-        let from: u32 = self
-            .index
-            .query_row("SELECT pack FROM hashed_from", [], |r| r.get(0))?;
-        let mut packs = BTreeSet::new();
-        {
-            let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
-            for id in &plan.dropped {
-                if let Some(n) = stmt.query_row([id], |r| r.get::<_, u32>(0)).optional()? {
-                    packs.insert(n);
-                }
-            }
-        }
-        let mut stmt = (self.index).prepare_cached("SELECT id FROM chunks WHERE pack = ?1")?;
-        for n in packs {
-            if n < from || self.kept_hash(n)?.is_some() {
-                continue;
-            }
-            let ids = stmt.query_map([n], |r| r.get::<_, [u8; 32]>(0))?;
-            for id in ids {
-                plan.ungiven.insert(id?);
-            }
-        }
-        drop(stmt);
+        plan.ungiven = self.ungiven(&plan.dropped)?;
         let let_go: Vec<Version> = plan.let_go.values().cloned().collect();
         for version in &let_go {
             plan.key_ungiven(version);
         }
         Ok(plan)
+    }
+
+    /// Every chunk of the packs not given out yet that hold a chunk of
+    /// `going`: such a pack has no hash to check its bytes against, so
+    /// the chunks kept from it are decrypted with their File keys before
+    /// it is rewritten (#202). A pack the one being filled closes after
+    /// this is left as it is, as none of its keys are kept.
+    fn ungiven(&self, going: &HashSet<[u8; 32]>) -> Result<HashSet<[u8; 32]>> {
+        let from: u32 = self
+            .index
+            .query_row("SELECT pack FROM hashed_from", [], |r| r.get(0))?;
+        let mut packs = BTreeSet::new();
+        let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
+        for id in going {
+            if let Some(n) = stmt.query_row([id], |r| r.get::<_, u32>(0)).optional()? {
+                packs.insert(n);
+            }
+        }
+        let mut stmt = (self.index).prepare_cached("SELECT id FROM chunks WHERE pack = ?1")?;
+        let mut ungiven = HashSet::new();
+        for n in packs {
+            if n < from || self.kept_hash(n)?.is_some() {
+                continue;
+            }
+            for id in stmt.query_map([n], |r| r.get::<_, [u8; 32]>(0))? {
+                ungiven.insert(id?);
+            }
+        }
+        Ok(ungiven)
     }
 
     /// Records that the Catalog, holding `heads` of each Device's changes
@@ -1616,9 +1628,12 @@ impl Vault {
             "SELECT id FROM pinned
                  WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.id = pinned.id)",
         )?;
-        let unnamed = stmt.query_map([], |r| r.get(0))?;
+        let unnamed: HashSet<[u8; 32]> =
+            (stmt.query_map([], |r| r.get(0))?).collect::<rusqlite::Result<_>>()?;
         Ok(Naming {
-            unnamed: unnamed.collect::<rusqlite::Result<_>>()?,
+            ungiven: self.ungiven(&unnamed)?,
+            unnamed,
+            keys: HashMap::new(),
         })
     }
 
@@ -1636,7 +1651,11 @@ impl Vault {
             self.checked_keys(version)?;
             busy_chunks.extend(version.chunks.iter().copied());
         }
-        let dropped = naming.unnamed;
+        let Naming {
+            unnamed: dropped,
+            keys,
+            ..
+        } = naming;
         let mut packs: BTreeSet<u32> = BTreeSet::new();
         for id in dropped.difference(&busy_chunks) {
             if !self.freeable(id, true)? {
@@ -1659,14 +1678,7 @@ impl Vault {
             }
         }
         let needed = busy_chunks.clone();
-        self.drop_unused(
-            &dropped,
-            &needed,
-            &busy_chunks,
-            by_pack,
-            true,
-            &HashMap::new(),
-        )
+        self.drop_unused(&dropped, &needed, &busy_chunks, by_pack, true, &keys)
     }
 
     /// The Versions let go, by the caller's id, some of whose chunks only
@@ -2272,7 +2284,6 @@ impl Vault {
     /// Vault holds them; returns their ids, and fails on the first that is
     /// damaged, or when pack `n` is no longer held here.
     pub fn check_in_pack(&self, n: u32, version: &Version) -> Result<Vec<[u8; 32]>> {
-        let keys = self.checked_keys(version)?;
         if self.forgotten(n)? {
             return Err(Error(format!("pack {n} is no longer held on this Device")));
         }
@@ -2280,23 +2291,56 @@ impl Vault {
             true => self.transit_path(n),
             false => self.pack_path(n),
         };
-        let mut stmt = self.index.prepare_cached(
-            "SELECT id, offset, len FROM chunks WHERE pack = ?1
-             UNION ALL SELECT id, offset, len FROM transit WHERE pack = ?1",
-        )?;
-        let here: HashMap<[u8; 32], (i64, i64)> = stmt
-            .query_map([n], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<rusqlite::Result<_>>()?;
         let file = File::open(path)?;
+        self.check_chunks(n, version, |offset, blob| {
+            file.read_exact_at(blob, offset).is_ok()
+        })
+    }
+
+    /// Decrypts and checks each of `version`'s chunks held in pack `n`
+    /// from `pack`, as [`Vault::pack`] gave it out, before it is put:
+    /// fails on the first that is damaged.
+    pub fn check_given(&self, n: u32, pack: &Pack, version: &Version) -> Result<()> {
+        self.check_chunks(n, version, |offset, blob| {
+            (usize::try_from(offset).ok())
+                .and_then(|at| pack.bytes.get(at..at.checked_add(blob.len())?))
+                .map(|bytes| blob.copy_from_slice(bytes))
+                .is_some()
+        })?;
+        Ok(())
+    }
+
+    /// Checks each chunk of `version` held in pack `n`, read with `read`,
+    /// which fills a buffer from an offset in the pack. Each chunk is
+    /// found in the index by its id, so the time it takes follows the
+    /// Version, not the pack.
+    fn check_chunks(
+        &self,
+        n: u32,
+        version: &Version,
+        mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Result<Vec<[u8; 32]>> {
+        let keys = self.checked_keys(version)?;
+        let mut stmt = self.index.prepare_cached(
+            "SELECT offset, len FROM chunks WHERE id = ?2 AND pack = ?1
+             UNION ALL SELECT offset, len FROM transit WHERE pack = ?1 AND id = ?2",
+        )?;
         let mut checked = Vec::new();
         for id in &version.chunks {
-            let Some(&(offset, size)) = here.get(id) else {
+            let Some((offset, size)) = stmt
+                .query_row(params![n, id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()?
+            else {
                 continue;
             };
-            let mut blob = vec![0; usize::try_from(size.clamp(0, MAX_STORED)).unwrap_or(0)];
-            let read = (u64::try_from(offset).ok())
-                .is_some_and(|at| file.read_exact_at(&mut blob, at).is_ok());
-            if !read || !opens(&keys, &blob, id, 0, size) {
+            let whole = (0..=MAX_STORED).contains(&size)
+                && u64::try_from(offset).is_ok_and(|at| {
+                    let mut blob = vec![0; size as usize];
+                    read(at, &mut blob) && opens(&keys, &blob, id, 0, size)
+                });
+            if !whole {
                 return Err(Error(format!(
                     "pack {n} holds a chunk of this Version that does not decrypt"
                 )));
