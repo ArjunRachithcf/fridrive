@@ -239,8 +239,9 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
     }
     let forgot = (vault.forget(plan, &busy_versions)).map_err(|e| e.to_string())?;
     drop(vault);
-    // Forgotten, unless a read held some back: they wait for the next try.
-    if !forgot.waiting {
+    // Forgotten, unless a read held some back, or a pack could not be
+    // read now (#201): they wait for the next try.
+    if !forgot.waiting && forgot.unread.is_empty() {
         again.extend(still);
     }
     Ok(Some(Forgotten {
@@ -1127,6 +1128,39 @@ mod tests {
 
         assert_eq!(world.reads(&v2), Some(first));
         assert_eq!(forgotten.done, HashSet::from([v1]));
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_cannot_be_read_now_keeps_its_versions_let_go_to_forget_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::new(dir.path()).await;
+        let file = world.file("/a").await;
+        let key = lock(&world.vault).new_file_key().unwrap();
+        let (_, kept) = world.save(file, &key, &noise(150_000, 1)).await;
+        let (v1, gone) = world.save(file, &key, &noise(3_000_000, 2)).await;
+        lock(&world.vault).close().unwrap();
+        let [n] = lock(&world.vault).packs(&gone).unwrap()[..] else {
+            panic!("one pack")
+        };
+        world.release(v1).await;
+        let let_go = HashSet::from([v1]);
+        let pack = dir.path().join("packs").join(format!("{n:08}.pack"));
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&pack).is_ok() {
+            eprintln!("skipped: run as root, which every permission lets through");
+            return;
+        }
+
+        let forgotten = forget(&world.here(), &let_go).unwrap().unwrap();
+        assert_eq!(forgotten.forgot.unread, vec![n]);
+        assert!(forgotten.done.is_empty(), "still let go, to forget later");
+
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let forgotten = forget(&world.here(), &let_go).unwrap().unwrap();
+        assert_eq!(forgotten.done, HashSet::from([v1]));
+        assert!(forgotten.forgot.freed > 1_000_000, "{:?}", forgotten.forgot);
+        assert_eq!(world.reads(&kept), Some(noise(150_000, 1)));
     }
 
     /// Copies the Catalog's files in `dir` to `to`, as a backup does.

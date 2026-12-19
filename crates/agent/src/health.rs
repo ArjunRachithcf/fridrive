@@ -65,6 +65,23 @@ struct Inner {
     /// The old chunk wait, as the Vault keeps it, so `status` never waits
     /// on the Vault.
     old_chunk_wait: Mutex<Option<fridrive_protocol::OldChunkWait>>,
+    /// The Vault's damaged packs that cost Copies here, as the Mover last
+    /// found them, so `status` never waits on the Vault.
+    vault_damaged: Mutex<Option<VaultDamaged>>,
+}
+
+/// The packs of this Device's Vault found damaged and not mended, and the
+/// Copies here they cost (#201): an Alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultDamaged {
+    /// When the first of them was found damaged, in ms since the epoch.
+    pub since_ms: u64,
+    pub packs: u64,
+    /// How many Versions' Copies in the Vault were recorded lost for them.
+    pub lost: u64,
+    /// Whether every one was found held whole nowhere, so it is not
+    /// mended; otherwise a Store that could not answer yet may hold one.
+    pub unmended: bool,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +177,7 @@ impl Health {
             changed: tokio::sync::watch::Sender::new(()),
             pinned: Mutex::new(None),
             old_chunk_wait: Mutex::new(None),
+            vault_damaged: Mutex::new(None),
         }))
     }
 
@@ -177,6 +195,21 @@ impl Health {
     pub fn set_old_chunk_wait(&self, wait: fridrive_protocol::OldChunkWait) {
         *lock(&self.0.old_chunk_wait) = Some(wait);
         self.0.changed.send_replace(());
+    }
+
+    /// The Vault's damaged packs that cost Copies here, if there are any.
+    pub fn vault_damaged(&self) -> Option<VaultDamaged> {
+        *lock(&self.0.vault_damaged)
+    }
+
+    /// Says which of the Vault's damaged packs cost Copies here, if any.
+    pub fn set_vault_damaged(&self, damaged: Option<VaultDamaged>) {
+        let mut kept = lock(&self.0.vault_damaged);
+        if *kept != damaged {
+            *kept = damaged;
+            drop(kept);
+            self.0.changed.send_replace(());
+        }
     }
 
     /// Says why the Vault still keeps the space of Versions let go, or
