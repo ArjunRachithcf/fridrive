@@ -716,6 +716,13 @@ impl Chunks {
     }
 }
 
+/// A Version's keys and chunk ids, to check it in each pack it is in:
+/// made by [`Vault::checking`].
+pub struct Checking {
+    keys: FileKeys,
+    ids: HashSet<[u8; 32]>,
+}
+
 /// The subkeys of one File's content key.
 struct FileKeys {
     id: [u8; 32],
@@ -2279,11 +2286,20 @@ impl Vault {
         Ok(ids)
     }
 
-    /// Decrypts and checks each of `version`'s chunks held in pack `n`,
+    /// What [`Vault::check_in_pack`] and [`Vault::check_given`] check a
+    /// Version by, made once for it, however many packs it is checked in.
+    pub fn checking(&self, version: &Version) -> Result<Checking> {
+        Ok(Checking {
+            keys: self.checked_keys(version)?,
+            ids: version.chunks.iter().copied().collect(),
+        })
+    }
+
+    /// Decrypts and checks each of the Version's chunks held in pack `n`,
     /// read from pack `n`'s own file, transit or own, wherever else the
     /// Vault holds them; returns their ids, and fails on the first that is
     /// damaged, or when pack `n` is no longer held here.
-    pub fn check_in_pack(&self, n: u32, version: &Version) -> Result<Vec<[u8; 32]>> {
+    pub fn check_in_pack(&self, n: u32, checking: &Checking) -> Result<Vec<[u8; 32]>> {
         if self.forgotten(n)? {
             return Err(Error(format!("pack {n} is no longer held on this Device")));
         }
@@ -2292,60 +2308,81 @@ impl Vault {
             false => self.pack_path(n),
         };
         let file = File::open(path)?;
-        self.check_chunks(n, version, |offset, blob| {
+        self.check_chunks(n, checking, |offset, blob| {
             file.read_exact_at(blob, offset).is_ok()
         })
     }
 
-    /// Decrypts and checks each of `version`'s chunks held in pack `n`
-    /// from `pack`, as [`Vault::pack`] gave it out, before it is put:
-    /// fails on the first that is damaged.
-    pub fn check_given(&self, n: u32, pack: &Pack, version: &Version) -> Result<()> {
-        self.check_chunks(n, version, |offset, blob| {
+    /// Decrypts and checks each of the Version's chunks held in pack `n`
+    /// from `pack`, as [`Vault::pack`] gave it out, before it is put;
+    /// returns their ids, and fails on the first that is damaged.
+    pub fn check_given(&self, n: u32, pack: &Pack, checking: &Checking) -> Result<Vec<[u8; 32]>> {
+        self.check_chunks(n, checking, |offset, blob| {
             (usize::try_from(offset).ok())
                 .and_then(|at| pack.bytes.get(at..at.checked_add(blob.len())?))
                 .map(|bytes| blob.copy_from_slice(bytes))
                 .is_some()
-        })?;
-        Ok(())
+        })
     }
 
-    /// Checks each chunk of `version` held in pack `n`, read with `read`,
-    /// which fills a buffer from an offset in the pack. Each chunk is
-    /// found in the index by its id, so the time it takes follows the
-    /// Version, not the pack.
+    /// Checks each chunk of the Version held in pack `n`, read with `read`,
+    /// which fills a buffer from an offset in the pack. Found from the
+    /// smaller side: each of the Version's chunks by its id when the pack
+    /// holds more, else each of the pack's rows against the Version's ids,
+    /// so a large Version checked in each of its many packs costs no more
+    /// than the rows of those packs.
     fn check_chunks(
         &self,
         n: u32,
-        version: &Version,
+        checking: &Checking,
         mut read: impl FnMut(u64, &mut [u8]) -> bool,
     ) -> Result<Vec<[u8; 32]>> {
-        let keys = self.checked_keys(version)?;
-        let mut stmt = self.index.prepare_cached(
-            "SELECT offset, len FROM chunks WHERE id = ?2 AND pack = ?1
-             UNION ALL SELECT offset, len FROM transit WHERE pack = ?1 AND id = ?2",
+        let table = match self.is_transit(n)? {
+            true => "transit",
+            false => "chunks",
+        };
+        let more: bool = self.index.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE pack = ?1 LIMIT 1 OFFSET ?2)"),
+            params![n, checking.ids.len() as i64],
+            |r| r.get(0),
         )?;
+        let mut rows: Vec<([u8; 32], i64, i64)> = Vec::new();
+        if more {
+            let mut stmt = self.index.prepare_cached(&format!(
+                "SELECT offset, len FROM {table} WHERE id = ?2 AND pack = ?1"
+            ))?;
+            for id in &checking.ids {
+                if let Some((offset, size)) = stmt
+                    .query_row(params![n, id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+                {
+                    rows.push((*id, offset, size));
+                }
+            }
+        } else {
+            let mut stmt = self.index.prepare_cached(&format!(
+                "SELECT id, offset, len FROM {table} WHERE pack = ?1"
+            ))?;
+            for row in stmt.query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                let row: ([u8; 32], i64, i64) = row?;
+                if checking.ids.contains(&row.0) {
+                    rows.push(row);
+                }
+            }
+        }
         let mut checked = Vec::new();
-        for id in &version.chunks {
-            let Some((offset, size)) = stmt
-                .query_row(params![n, id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })
-                .optional()?
-            else {
-                continue;
-            };
+        for (id, offset, size) in rows {
             let whole = (0..=MAX_STORED).contains(&size)
                 && u64::try_from(offset).is_ok_and(|at| {
                     let mut blob = vec![0; size as usize];
-                    read(at, &mut blob) && opens(&keys, &blob, id, 0, size)
+                    read(at, &mut blob) && opens(&checking.keys, &blob, &id, 0, size)
                 });
             if !whole {
                 return Err(Error(format!(
                     "pack {n} holds a chunk of this Version that does not decrypt"
                 )));
             }
-            checked.push(*id);
+            checked.push(id);
         }
         Ok(checked)
     }

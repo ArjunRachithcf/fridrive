@@ -513,12 +513,25 @@ fn a_version_is_checked_in_each_pack_from_that_packs_own_bytes() {
         panic!("one pack")
     };
     assert_eq!(vault.packs(&whole).unwrap(), vec![n], "they share a pack");
-    assert!(!vault.check_in_pack(n, &damaged).unwrap().is_empty());
+    assert!(
+        !vault
+            .check_in_pack(n, &vault.checking(&damaged).unwrap())
+            .unwrap()
+            .is_empty()
+    );
     // The first Version's chunks come first in the pack.
     damage(&dir.path().join("packs").join(format!("{n:08}.pack")), 10);
-    let err = vault.check_in_pack(n, &damaged).unwrap_err().to_string();
+    let err = vault
+        .check_in_pack(n, &vault.checking(&damaged).unwrap())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("does not decrypt"), "{err}");
-    assert!(!vault.check_in_pack(n, &whole).unwrap().is_empty());
+    assert!(
+        !vault
+            .check_in_pack(n, &vault.checking(&whole).unwrap())
+            .unwrap()
+            .is_empty()
+    );
 
     // A transit pack holding the same chunks as a whole own pack: only
     // its own bytes tell.
@@ -535,10 +548,55 @@ fn a_version_is_checked_in_each_pack_from_that_packs_own_bytes() {
     };
     let own_pack = vault.packs(&own).unwrap()[0];
     assert_ne!(own_pack, t);
-    assert!(vault.check_in_pack(t, fetched).is_ok());
+    assert!(
+        vault
+            .check_in_pack(t, &vault.checking(fetched).unwrap())
+            .is_ok()
+    );
     damage(&dir.path().join("transit").join(format!("{t:08}.pack")), 10);
-    assert!(vault.check_in_pack(t, fetched).is_err());
-    assert!(vault.check_in_pack(own_pack, &own).is_ok());
+    assert!(
+        vault
+            .check_in_pack(t, &vault.checking(fetched).unwrap())
+            .is_err()
+    );
+    assert!(
+        vault
+            .check_in_pack(own_pack, &vault.checking(&own).unwrap())
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_large_version_is_checked_in_each_of_its_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let large = vault.write(&key, noise(20 * MIB, 86).as_slice()).unwrap();
+    vault.close().unwrap();
+    let packs = vault.packs(&large).unwrap();
+    assert!(packs.len() >= 2, "{packs:?}");
+    let checking = vault.checking(&large).unwrap();
+    let mut ids = Vec::new();
+    for &n in &packs {
+        ids.extend(vault.check_in_pack(n, &checking).unwrap());
+    }
+    ids.sort();
+    ids.dedup();
+    let mut all = vault.chunks_in(packs[0]).unwrap();
+    for &n in &packs[1..] {
+        all.extend(vault.chunks_in(n).unwrap());
+    }
+    all.sort();
+    all.dedup();
+    assert_eq!(ids, all, "every chunk is checked, in its own pack");
+
+    let last = *packs.last().unwrap();
+    damage(
+        &dir.path().join("packs").join(format!("{last:08}.pack")),
+        10,
+    );
+    assert!(vault.check_in_pack(packs[0], &checking).is_ok());
+    assert!(vault.check_in_pack(last, &checking).is_err());
 }
 
 #[test]
@@ -556,15 +614,25 @@ fn a_version_is_checked_in_a_pack_as_it_is_given_out() {
     // Given out, damage and all, as its first hash is kept from it.
     let pack = vault.pack(n).unwrap();
     let err = vault
-        .check_given(n, &pack, &damaged)
+        .check_given(n, &pack, &vault.checking(&damaged).unwrap())
         .unwrap_err()
         .to_string();
     assert!(err.contains("does not decrypt"), "{err}");
-    vault.check_given(n, &pack, &whole).unwrap();
+    vault
+        .check_given(n, &pack, &vault.checking(&whole).unwrap())
+        .unwrap();
     // The bytes given are what is checked, whatever the file holds now.
     damage(&dir.path().join("packs").join(format!("{n:08}.pack")), 10);
-    assert!(vault.check_given(n, &pack, &damaged).is_err());
-    assert!(vault.check_in_pack(n, &damaged).is_ok());
+    assert!(
+        vault
+            .check_given(n, &pack, &vault.checking(&damaged).unwrap())
+            .is_err()
+    );
+    assert!(
+        vault
+            .check_in_pack(n, &vault.checking(&damaged).unwrap())
+            .is_ok()
+    );
 
     // A transit pack too, from its own bytes.
     let content = noise(100_000, 85);
@@ -575,7 +643,11 @@ fn a_version_is_checked_in_a_pack_as_it_is_given_out() {
     let t = transit[0];
     damage(&dir.path().join("transit").join(format!("{t:08}.pack")), 10);
     let pack = vault.pack(t).unwrap();
-    assert!(vault.check_given(t, &pack, fetched).is_err());
+    assert!(
+        vault
+            .check_given(t, &pack, &vault.checking(fetched).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
