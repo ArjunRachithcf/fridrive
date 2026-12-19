@@ -1419,12 +1419,13 @@ pub enum AlertKind {
     /// answered. The Copies put there since do not count yet, and the
     /// Library cannot be recovered from it with the changes since.
     CatalogCopyFailing,
-    /// Packs of this Device's Vault, `Alert::store`, are damaged on its
-    /// disk and no Store held them whole to mend them from, since
-    /// `since_ms`: the Copies there of `AlertData::lost` Versions that no
-    /// longer read whole are recorded lost, and copied again from their
-    /// other Copies where there are any (#201). A pack a Store holds whole
-    /// is mended without an Alert.
+    /// `AlertData::packs` packs of this Device's Vault, `Alert::store`, are
+    /// damaged on its disk and not mended, since `since_ms`: the Copies
+    /// there of `AlertData::lost` Versions that no longer read whole are
+    /// recorded lost, and copied again from their other Copies where there
+    /// are any (#201). `AlertData::unmended` says whether no Store holds
+    /// them whole, or one that could not answer yet may. A pack mended
+    /// has its Copies recorded again, and the Alert ends.
     VaultDamaged,
     /// A kind this client does not know, from a newer Agent.
     #[default]
@@ -1452,6 +1453,14 @@ pub struct AlertData {
     /// recorded lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<u64>,
+    /// `VaultDamaged`: how many of the Vault's packs are damaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<u64>,
+    /// `VaultDamaged`: whether every one was found held whole by no Store,
+    /// so it is not mended; `false` while a Store that could not answer
+    /// yet may hold one, and it is mended once it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmended: Option<bool>,
 }
 
 impl AlertData {

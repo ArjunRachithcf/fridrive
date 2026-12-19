@@ -348,21 +348,29 @@ async fn vault_damaged_alert(client: &mut Client) -> Alert {
     }
 }
 
-#[tokio::test]
-async fn a_pack_damaged_in_the_vault_is_mended_from_a_store_and_its_versions_read_whole() {
-    let (_root, home, watched, disk) = dirs();
-    let envs = [("FRIDRIVE_REACH_MS", "100"), ("FRIDRIVE_RETRY_MS", "300")];
-    let agent = start_with(&home, &envs).await;
-    let mut client = agent.client().await;
+/// The Agent's settings for the tests of a damaged Vault: the disks are
+/// asked about often, and what waits is tried again soon.
+const MENDING: [(&str, &str); 2] = [("FRIDRIVE_REACH_MS", "100"), ("FRIDRIVE_RETRY_MS", "300")];
+
+/// Saves three small Files into one pack before there is a Store, then
+/// adds `disk` as a Store with a Rule of two, so the pack is given out to
+/// it. Returns the contents, by name, the Vault's pack and its bytes.
+async fn three_versions_in_a_given_pack(
+    client: &mut Client,
+    home: &Path,
+    watched: &Path,
+    disk: &Path,
+) -> (Vec<(PathBuf, Vec<u8>)>, PathBuf, Vec<u8>) {
     client.init().await.unwrap();
-    // Saved into one pack before there is a Store to put it in.
-    let contents: Vec<Vec<u8>> = (1..=3).map(|i| noise(100_000, i)).collect();
-    for (i, content) in contents.iter().enumerate() {
-        std::fs::write(watched.join(format!("{i}.pdf")), content).unwrap();
+    let contents: Vec<(PathBuf, Vec<u8>)> = (1..=3)
+        .map(|i| (watched.join(format!("{i}.pdf")), noise(100_000, i)))
+        .collect();
+    for (path, content) in &contents {
+        std::fs::write(path, content).unwrap();
     }
-    client.add(&watched).await.unwrap();
-    every_version_has(&home, 3, 1).await;
-    client.add_store(&disk, true).await.unwrap();
+    client.add(watched).await.unwrap();
+    every_version_has(home, 3, 1).await;
+    client.add_store(disk, true).await.unwrap();
     client
         .set_rule(Rule {
             min_copies: 2,
@@ -371,58 +379,225 @@ async fn a_pack_damaged_in_the_vault_is_mended_from_a_store_and_its_versions_rea
         })
         .await
         .unwrap();
-    every_version_has(&home, 3, 2).await;
-    let [(name, whole)] = &files(&disk, ".pack").into_iter().collect::<Vec<_>>()[..] else {
+    every_version_has(home, 3, 2).await;
+    let [(name, whole)] = &files(disk, ".pack").into_iter().collect::<Vec<_>>()[..] else {
         panic!("one pack in the Store")
     };
     let (_vault_id, n) = name.split_once('-').unwrap();
     let in_vault = home.join("vault/packs").join(n);
     assert_eq!(&std::fs::read(&in_vault).unwrap(), whole);
+    (contents, in_vault, whole.clone())
+}
 
-    // Damaged on this disk, as a bad sector would, under every Version.
-    let mut damaged = whole.clone();
+/// Damages `pack` under every one of the three Versions, as a bad sector
+/// would.
+fn damage_under_every_version(pack: &Path, whole: &[u8]) {
+    let mut damaged = whole.to_vec();
     for at in [10, 150_000, 250_000] {
         damaged[at] ^= 0xff;
     }
-    std::fs::write(&in_vault, &damaged).unwrap();
+    std::fs::write(pack, &damaged).unwrap();
+}
+
+/// Each of `contents` reads back whole with `get`.
+async fn every_version_reads_whole(
+    client: &mut Client,
+    contents: &[(PathBuf, Vec<u8>)],
+    out: &Path,
+) {
+    std::fs::create_dir_all(out).unwrap();
+    for (i, (path, content)) in contents.iter().enumerate() {
+        let to = out.join(format!("{i}"));
+        client.get(path, &to).await.unwrap();
+        assert_eq!(&std::fs::read(&to).unwrap(), content);
+    }
+}
+
+/// Waits until the Copies of the Versions, sorted, are `want`.
+async fn copies_are(home: &Path, want: &[usize]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut now = copies(home);
+        now.sort();
+        if now == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Copies are still {now:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn no_vault_alert(status: &fridrive_protocol::Status) {
+    assert!(
+        !(status.alerts.iter()).any(|a| a.kind == AlertKind::VaultDamaged),
+        "{:?}",
+        status.alerts
+    );
+}
+
+#[tokio::test]
+async fn a_pack_damaged_in_the_vault_is_mended_from_a_store_and_its_versions_read_whole() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    damage_under_every_version(&in_vault, &whole);
+
+    // Read, it is found damaged, and mended from the Store's copy.
     let out = home.with_file_name("out");
     std::fs::create_dir(&out).unwrap();
-    // Read, it is found damaged, and mended from the Store's copy.
     assert!(
         client
-            .get(&watched.join("0.pdf"), &out.join("first"))
+            .get(&contents[0].0, &out.join("first"))
             .await
             .is_err()
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    while std::fs::read(&in_vault).unwrap() != *whole {
+    while std::fs::read(&in_vault).unwrap() != whole {
         assert!(
             Instant::now() < deadline,
             "the Vault's pack was never mended"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    for (i, content) in contents.iter().enumerate() {
-        let to = out.join(format!("{i}"));
-        client
-            .get(&watched.join(format!("{i}.pdf")), &to)
-            .await
-            .unwrap();
-        assert_eq!(&std::fs::read(&to).unwrap(), content);
-    }
-    let status = client.status().await.unwrap();
-    assert!(
-        !status
-            .alerts
-            .iter()
-            .any(|a| a.kind == AlertKind::VaultDamaged),
-        "{:?}",
-        status.alerts
-    );
-    let mut now = copies(&home);
-    now.sort();
-    assert_eq!(now, [2, 2, 2]);
+    every_version_reads_whole(&mut client, &contents, &out).await;
+    copies_are(&home, &[2, 2, 2]).await;
+    no_vault_alert(&client.status().await.unwrap());
     store_packs_are_whole(&home, &disk, true);
+}
+
+/// Unplugs `disk`, leaving its mountpoint as an empty folder; returns
+/// where its files wait to be plugged back.
+fn unplug(disk: &Path) -> PathBuf {
+    let away = disk.with_file_name("away");
+    std::fs::rename(disk, &away).unwrap();
+    std::fs::create_dir(disk).unwrap();
+    away
+}
+
+#[tokio::test]
+async fn a_vault_pack_damaged_while_its_store_is_unplugged_costs_its_copies_until_it_is_back() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    let mut events = agent.client().await;
+    events.subscribe().await.unwrap();
+    let away = unplug(&disk);
+    damage_under_every_version(&in_vault, &whole);
+    let out = home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(
+        client
+            .get(&contents[0].0, &out.join("first"))
+            .await
+            .is_err()
+    );
+
+    // Not mended while the Store cannot answer, but the Copies here no
+    // longer count meanwhile, and that is an Alert, told as an event.
+    let raised = loop {
+        match tokio::time::timeout(Duration::from_secs(60), events.next_event())
+            .await
+            .expect("the event never came")
+            .unwrap()
+        {
+            fridrive_protocol::Event::AlertRaised { alert }
+                if alert.kind == AlertKind::VaultDamaged =>
+            {
+                break alert;
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(raised.data.lost, Some(3));
+    assert_eq!(raised.data.packs, Some(1));
+    assert_eq!(raised.data.unmended, Some(false));
+    copies_are(&home, &[1, 1, 1]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(std::fs::read(&in_vault).unwrap(), whole);
+    assert_eq!(
+        vault_damaged_alert(&mut client).await.data.unmended,
+        Some(false)
+    );
+
+    // Plugged back, the pack is mended from it, the Copies are recorded
+    // again, and the Alert is over.
+    std::fs::remove_dir(&disk).unwrap();
+    std::fs::rename(&away, &disk).unwrap();
+    copies_are(&home, &[2, 2, 2]).await;
+    assert_eq!(std::fs::read(&in_vault).unwrap(), whole);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), events.next_event())
+            .await
+            .expect("the event never came")
+            .unwrap()
+        {
+            fridrive_protocol::Event::AlertCleared { id } if id == raised.id => break,
+            _ => {}
+        }
+    }
+    no_vault_alert(&client.status().await.unwrap());
+    every_version_reads_whole(&mut client, &contents, &out).await;
+}
+
+#[tokio::test]
+async fn a_vault_pack_found_damaged_that_reads_whole_after_a_restart_gets_its_copies_back() {
+    let (_root, home, watched, disk) = dirs();
+    let (contents, in_vault, whole) = {
+        let agent = start_with(&home, &MENDING).await;
+        let mut client = agent.client().await;
+        let found = three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+        let (contents, in_vault, whole) = &found;
+        unplug(&disk);
+        damage_under_every_version(in_vault, whole);
+        let out = home.with_file_name("out");
+        assert!(client.get(&contents[0].0, &out).await.is_err());
+        copies_are(&home, &[1, 1, 1]).await;
+        vault_damaged_alert(&mut client).await;
+        found
+    };
+    // Whole again while the Agent was stopped, as when it was killed
+    // between writing the mended pack and keeping that it was.
+    std::fs::write(&in_vault, &whole).unwrap();
+
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    copies_are(&home, &[2, 2, 2]).await;
+    no_vault_alert(&client.status().await.unwrap());
+    every_version_reads_whole(&mut client, &contents, &home.with_file_name("out2")).await;
+}
+
+#[tokio::test]
+async fn a_vault_pack_unreadable_for_a_passing_reason_costs_no_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, watched, disk) = dirs();
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, _) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    std::fs::set_permissions(&in_vault, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&in_vault).is_ok() {
+        // Run as root, which every permission lets through.
+        return;
+    }
+    let out = home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(
+        client
+            .get(&contents[0].0, &out.join("first"))
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(copies(&home), vec![2, 2, 2]);
+    no_vault_alert(&client.status().await.unwrap());
+
+    std::fs::set_permissions(&in_vault, std::fs::Permissions::from_mode(0o644)).unwrap();
+    every_version_reads_whole(&mut client, &contents, &out).await;
+    assert_eq!(copies(&home), vec![2, 2, 2]);
 }
 
 #[tokio::test]
@@ -460,6 +635,7 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
     // it was: it holds the only whole copy of the chunks before the cut.
     let alert = vault_damaged_alert(&mut client).await;
     assert_eq!(alert.data.lost, Some(1));
+    assert_eq!(alert.data.unmended, Some(true));
     let status = client.status().await.unwrap();
     let vault = (status.stores.iter())
         .find(|s| matches!(s.kind, fridrive_protocol::StoreEntry::Vault))

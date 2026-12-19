@@ -104,7 +104,9 @@ fn a_pack_damaged_since_it_was_given_out_is_found_as_it_is_read_and_mended() {
     assert_eq!(found.pack, n);
     assert_eq!(found.given, vault.given_hash(n).unwrap());
     assert!(found.given.is_some());
-    assert_eq!(found.lost, None);
+    assert!(!found.unmended);
+    assert!(found.lost.is_empty());
+    assert!(!vault.reads_as_given(n).unwrap());
 
     // Only the bytes first given out mend it.
     let mut other = whole.clone();
@@ -113,7 +115,9 @@ fn a_pack_damaged_since_it_was_given_out_is_found_as_it_is_read_and_mended() {
     assert!(vault.mend(n, &whole[..whole.len() - 1]).is_err());
     assert!(read(&vault, &x).is_err());
 
-    assert_eq!(vault.mend(n, &whole).unwrap(), Vec::<[u8; 16]>::new());
+    vault.mend(n, &whole).unwrap();
+    assert!(vault.reads_as_given(n).unwrap());
+    assert_eq!(vault.whole_again().unwrap(), Default::default());
     assert_eq!(read(&vault, &x).unwrap(), noise(150_000, 1));
     assert_eq!(read(&vault, &y).unwrap(), noise(3 * MIB, 2));
     assert_eq!(vault.pack(n).unwrap().bytes(), &whole[..]);
@@ -139,8 +143,68 @@ fn a_pack_found_damaged_as_it_is_given_out_stays_found_after_a_restart() {
     let found = vault.damaged().unwrap();
     assert_eq!(found.iter().map(|d| d.pack).collect::<Vec<_>>(), [n]);
 
-    vault.unmended(n, 3).unwrap();
-    assert_eq!(vault.damaged().unwrap()[0].lost, Some(3));
+    vault.lost_for(n, &[[1; 16], [2; 16]]).unwrap();
+    vault.unmended(n).unwrap();
+    let found = &vault.damaged().unwrap()[0];
+    assert!(found.unmended);
+    assert_eq!(found.lost, vec![[1; 16], [2; 16]]);
+    assert!(
+        vault.whole_again().unwrap().lost.is_empty(),
+        "still damaged"
+    );
+}
+
+#[test]
+fn copies_recorded_lost_for_a_pack_are_named_once_it_reads_whole_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let (x, _, n, whole) = given_pack(&mut vault);
+    damage(dir.path(), n, 10);
+    assert!(read(&vault, &x).is_err());
+    vault.lost_for(n, &[id_of(&x)]).unwrap();
+
+    // Put back whole as a crash after `mend`'s rename leaves it: found
+    // damaged still, but reading as given.
+    std::fs::write(pack_path(dir.path(), n), &whole).unwrap();
+    assert_eq!(vault.damaged().unwrap().len(), 1);
+    assert!(vault.reads_as_given(n).unwrap());
+    vault.whole_now(n).unwrap();
+    assert!(vault.damaged().unwrap().is_empty());
+    let again = vault.whole_again().unwrap();
+    assert_eq!(again.lost, vec![(id_of(&x), n)]);
+    vault.found_again(&again.lost).unwrap();
+    assert_eq!(vault.whole_again().unwrap(), Default::default());
+}
+
+#[test]
+fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let (x, y, n, _) = given_pack(&mut vault);
+    let path = pack_path(dir.path(), n);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        // Run as root, which every permission lets through.
+        return;
+    }
+    let checking = vault.checking(&x).unwrap();
+    assert!(read(&vault, &x).is_err());
+    assert!(vault.pack(n).is_err());
+    assert!(vault.reads_whole_in(n, &checking).is_err());
+    assert!(vault.check_in_pack(n, &checking).is_err());
+    assert!(vault.reads_as_given(n).is_err());
+    let mut plan = vault.forgetting(&[(id_of(&y), y.clone())], false).unwrap();
+    plan.keep(&x).unwrap();
+    assert!(
+        vault.forget(plan, &[]).is_err(),
+        "forgetting is tried again"
+    );
+    assert!(vault.damaged().unwrap().is_empty());
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(vault.reads_whole_in(n, &checking).unwrap());
+    assert_eq!(read(&vault, &x).unwrap(), noise(150_000, 1));
 }
 
 #[test]
@@ -228,13 +292,46 @@ fn versions_let_go_that_only_a_damaged_pack_kept_go_once_it_is_mended() {
         [n]
     );
 
-    let relist = vault.mend(n, &whole).unwrap();
+    assert!(
+        vault.whole_again().unwrap().relist.is_empty(),
+        "still damaged"
+    );
+    vault.mend(n, &whole).unwrap();
+    let relist = vault.whole_again().unwrap().relist;
     assert_eq!(relist, vec![id_of(&y)]);
     vault.relisted(&relist).unwrap();
+    assert!(vault.whole_again().unwrap().relist.is_empty());
     let forgot = forget(&mut vault);
     assert!(forgot.damaged.is_empty());
     assert!(forgot.freed > MIB as u64, "{forgot:?}");
     assert_eq!(read(&vault, &x).unwrap(), noise(150_000, 1));
     // Listed again and forgotten, it is given no more.
     assert!(vault.mend(n, &whole).is_err());
+}
+
+#[test]
+fn a_pack_found_damaged_before_it_was_first_given_out_is_never_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let x = written(&mut vault, &key, &noise(150_000, 1));
+    let y = written(&mut vault, &key, &noise(3 * MIB, 2));
+    vault.close().unwrap();
+    let [n] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    // Damaged before its first hash is taken: that hash is the damage's.
+    damage(dir.path(), n, 10);
+    vault.pack(n).unwrap();
+    let checking = vault.checking(&x).unwrap();
+    assert!(!vault.reads_whole_in(n, &checking).unwrap());
+    assert!(vault.reads_as_given(n).unwrap());
+    assert_eq!(vault.damaged().unwrap()[0].pack, n);
+
+    let mut plan = vault.forgetting(&[(id_of(&y), y.clone())], false).unwrap();
+    plan.keep(&x).unwrap();
+    let forgot = vault.forget(plan, &[]).unwrap();
+    assert_eq!(forgot.damaged, vec![n]);
+    assert_eq!(vault.packs(&x).unwrap(), vec![n]);
+    assert_eq!(vault.damaged().unwrap()[0].pack, n);
 }

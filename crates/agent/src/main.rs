@@ -401,21 +401,26 @@ impl Agent {
         alerts.extend(retiring_alerts(library, stores, now_ms)?);
         // Only this Device reads its own Vault.
         if let Some(damaged) = library.health.vault_damaged() {
+            let mending = match damaged.unmended {
+                true => "no Store holds them whole to mend them from",
+                false => "they are mended once a Store holding them whole answers",
+            };
             alerts.push(Alert {
                 id: "vault_damaged".into(),
                 kind: AlertKind::VaultDamaged,
                 what: "Versions in this Device's Vault are damaged".into(),
                 since_ms: damaged.since_ms,
                 why: format!(
-                    "{} of its packs no longer read whole on this disk and no Store holds \
-                     them whole to mend them from; the Copies here of {} Versions are \
-                     recorded lost, and copied again from their other Copies where there \
-                     are any",
+                    "{} of its packs no longer read whole on this disk, and {mending}; the \
+                     Copies here of {} Versions are recorded lost meanwhile, and copied again \
+                     from their other Copies where there are any",
                     damaged.packs, damaged.lost
                 ),
                 store: Some(library.vault_store.to_string()),
                 data: AlertData {
                     lost: Some(damaged.lost),
+                    packs: Some(damaged.packs),
+                    unmended: Some(damaged.unmended),
                     ..AlertData::default()
                 },
             });

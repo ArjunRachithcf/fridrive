@@ -65,13 +65,13 @@ struct Inner {
     /// The old chunk wait, as the Vault keeps it, so `status` never waits
     /// on the Vault.
     old_chunk_wait: Mutex<Option<fridrive_protocol::OldChunkWait>>,
-    /// The Vault's damaged packs no Store held whole, as the Mover last
+    /// The Vault's damaged packs that cost Copies here, as the Mover last
     /// found them, so `status` never waits on the Vault.
     vault_damaged: Mutex<Option<VaultDamaged>>,
 }
 
-/// The packs of this Device's Vault found damaged that no Store held whole
-/// to mend them from, and the Copies here they cost (#201): an Alert.
+/// The packs of this Device's Vault found damaged and not mended, and the
+/// Copies here they cost (#201): an Alert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VaultDamaged {
     /// When the first of them was found damaged, in ms since the epoch.
@@ -79,6 +79,9 @@ pub struct VaultDamaged {
     pub packs: u64,
     /// How many Versions' Copies in the Vault were recorded lost for them.
     pub lost: u64,
+    /// Whether every one was found held whole nowhere, so it is not
+    /// mended; otherwise a Store that could not answer yet may hold one.
+    pub unmended: bool,
 }
 
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]

@@ -178,14 +178,17 @@
 //!
 //! A pack of this Vault found damaged on this disk, by a read, a put, a
 //! check or a forget, is mended (`mend`, ADR 0029): every Store this
-//! Device reaches is asked for it, and a copy with the hash it was first
-//! given out with is written back in place, so its Versions read whole
-//! again, and the Versions let go that only it kept are let go again.
-//! When every Store answered and none holds it whole, as when its damage
-//! came before it was first given out (#202), the Copies in this Vault of
-//! the Versions that no longer read whole from it are recorded lost, so
-//! the Planner copies them again from elsewhere, and `fri status` shows an
-//! Alert while it stays damaged.
+//! Device reaches is asked for it, disks first, and a copy with the hash
+//! it was first given out with is written back in place, so its Versions
+//! read whole again. Until then the Copies in this Vault of the Versions
+//! that no longer read whole from it are recorded lost, so the Planner
+//! copies them again from elsewhere, and `fri status` shows an Alert;
+//! once it reads whole again they are recorded again, and the Versions
+//! let go that only it kept are let go again. When every Store answered
+//! and none holds it whole, as when its damage came before it was first
+//! given out (#202), it is not asked about again. Only damage marks a
+//! pack, never a read that failed for a passing reason, and a pack is read
+//! again before anything is done with it.
 //!
 //! # The pack being filled
 //!
@@ -335,6 +338,9 @@ const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
 /// Each time it fails again, as on a full disk, the wait doubles, up to
 /// `RETRY` (see [`catalog_backoff`]).
 const CATALOG_RETRY: Duration = Duration::from_secs(1);
+/// The longest wait between tries to mend a damaged pack of the Vault
+/// while a Store cannot answer.
+const MEND_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 /// Where when each Proton Store was last checked is kept, in the home, in
@@ -514,6 +520,7 @@ pub fn start(
             leftovers: None,
             wait_was: None,
             mend_at: None,
+            mend_wait: None,
         }
     };
     let mut mover = fresh();
@@ -1301,8 +1308,18 @@ struct Mover {
     /// once.
     wait_was: Option<Option<u32>>,
     /// When to try again to mend the Vault's damaged packs, after a try
-    /// that could not tell whether a Store holds one whole (`mend`).
+    /// that could not tell whether a Store holds one whole (`mend`), and
+    /// how long the last wait was.
     mend_at: Option<Instant>,
+    mend_wait: Option<Duration>,
+}
+
+/// What a try to mend a damaged pack of the Vault did.
+enum Mend {
+    /// Mended, found whole after all, or what it costs recorded for good.
+    Done,
+    /// A Store or a read could not answer: tried again later.
+    Wait,
 }
 
 impl Mover {
@@ -1831,33 +1848,41 @@ impl Mover {
     }
 
     /// Whether a damaged pack of the Vault waits to be mended, and its
-    /// time has come.
+    /// time has come, or what waited on one mended waits to be done.
     fn mend_due(&self) -> bool {
         let due = self.mend_at.is_none_or(|at| at <= Instant::now());
-        due && (lock(&self.shared.vault).damaged())
-            .is_ok_and(|damaged| damaged.iter().any(|d| d.lost.is_none()))
+        let vault = lock(&self.shared.vault);
+        (due && (vault.damaged()).is_ok_and(|damaged| damaged.iter().any(|d| !d.unmended)))
+            || (vault.whole_again()).is_ok_and(|w| !w.relist.is_empty() || !w.lost.is_empty())
     }
 
-    /// Mends each pack of the Vault found damaged (#201) from a Store
-    /// holding it whole: one with the hash the pack was first given out
-    /// with (`Vault::given_hash`), which every Store it was put in was
+    /// Mends each pack of the Vault found damaged (#201, ADR 0029) from a
+    /// Store holding it whole: one with the hash the pack was first given
+    /// out with (`Vault::given_hash`), which every Store it was put in was
     /// given, so the Versions in it read whole again and it is given out
-    /// again. The Versions let go that only it kept meanwhile are let go
-    /// again, so their space comes back.
+    /// again. Disks are asked first, and Stores left out for failing are
+    /// not asked.
     ///
-    /// When no Store holds it whole, the Copies here of the Versions that
-    /// no longer read whole from it are recorded lost, so the Planner
-    /// copies them again from their other Copies, and `fri status` shows
-    /// an Alert while the pack stays damaged. That is so too for a pack
-    /// never given out, whose damage nothing can tell from its bytes, and
-    /// for one whose damage came before it was first given out (#202), as
-    /// its first hash is then the damaged bytes': every Store holding it
-    /// holds the same damage. Each Store this Device reaches is asked; one
-    /// that cannot answer now, as a disk unplugged or Proton Drive out of
-    /// reach, leaves the pack to be tried again after `RETRY`. Returns
-    /// when to look again, if before the next change.
+    /// Until it is mended, the Copies here of the Versions that do not read
+    /// whole from it are recorded lost, so they count no more and the
+    /// Planner copies them again from their other Copies, and `fri status`
+    /// shows an Alert. Once every Store answered and none holds it whole,
+    /// or at once for a pack never given out, or one whose own bytes still
+    /// have the hash it was first given out with, as its damage came before
+    /// that (#202) and every Store holds the same damage, it is not asked
+    /// about again. A Store that cannot answer leaves it to be asked about
+    /// again after `RETRY`, then twice as long each time, up to an hour.
+    ///
+    /// A pack that reads whole after all, as after a read that failed for a
+    /// passing reason or a crash between `Vault::mend`'s rename and its
+    /// record, is found damaged no more. Once a pack is whole again, the
+    /// Versions let go that only it kept are let go again, and the Copies
+    /// recorded lost for it of the Versions that read whole are recorded
+    /// again. A read that fails for a passing reason decides nothing: it is
+    /// tried again. Returns when to look again, if before the next change.
     fn mend(&mut self) -> Option<Duration> {
         let shared = self.shared.clone();
+        let mut changed = self.whole_again();
         let damaged = match lock(&shared.vault).damaged() {
             Ok(damaged) => damaged,
             Err(e) => {
@@ -1865,175 +1890,334 @@ impl Mover {
                 return None;
             }
         };
-        // Only a pack that cost Copies here is an Alert: one whose damage
-        // no Version recorded here needs costs nothing.
-        let unmended: Vec<&fridrive_vault::Damaged> = damaged
-            .iter()
-            .filter(|d| d.lost.is_some_and(|n| n > 0))
-            .collect();
-        shared
-            .health
-            .set_vault_damaged((!unmended.is_empty()).then(|| crate::health::VaultDamaged {
-                since_ms: unmended.iter().map(|d| d.since_ms).min().unwrap_or(0),
-                packs: unmended.len() as u64,
-                lost: unmended.iter().filter_map(|d| d.lost).sum(),
-            }));
-        let due = self.mend_at.is_none_or(|at| at <= Instant::now());
+        self.say_damaged_vault(&damaged);
         let to_mend: Vec<&fridrive_vault::Damaged> =
-            damaged.iter().filter(|d| d.lost.is_none()).collect();
-        if to_mend.is_empty() || !due {
-            return self
-                .mend_at
-                .map(|at| at.saturating_duration_since(Instant::now()));
+            damaged.iter().filter(|d| !d.unmended).collect();
+        if to_mend.is_empty() {
+            self.mend_at = None;
+            self.mend_wait = None;
+            return changed.then_some(Duration::ZERO);
+        }
+        if self.mend_at.is_some_and(|at| at > Instant::now()) {
+            return [
+                changed.then_some(Duration::ZERO),
+                self.mend_at
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
         }
         self.mend_at = None;
         let stores = match shared.catalog.read(Stores) {
             Ok(stores) => stores,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read the Stores to mend the Vault: {e}");
-                self.mend_at = Some(Instant::now() + shared.retry);
-                return Some(shared.retry);
+                return Some(self.mend_later());
             }
         };
-        let reached: Vec<(StoreId, Reached)> = (stores.iter())
+        let (left_out, _) = shared.left_out();
+        let mut reached: Vec<(StoreId, Reached)> = (stores.iter())
+            .filter(|s| !left_out.contains(&s.store))
             .filter_map(|s| Some((s.store, Reached::of(&shared.library, s, shared.device)?)))
             .collect();
-        let mut changed = false;
+        // A disk answers in a moment; Proton Drive may take long.
+        reached.sort_by_key(|(_, store)| matches!(store, Reached::Proton(_)));
+        let all = (stores.iter())
+            .filter(|s| Reached::of(&shared.library, s, shared.device).is_some())
+            .count();
+        let mut waits = false;
         for d in to_mend {
-            match self.mend_one(d, &reached) {
-                Ok(Some(())) => changed = true,
-                Ok(None) => {
-                    self.mend_at = Some(Instant::now() + shared.retry);
-                }
+            match self.mend_one(d, &reached, reached.len() == all) {
+                Ok(Mend::Done) => changed = true,
+                Ok(Mend::Wait) => waits = true,
                 Err(e) => {
                     eprintln!(
                         "fridrive-agent: cannot mend pack {} in the Vault: {e}",
                         d.pack
                     );
-                    self.mend_at = Some(Instant::now() + shared.retry);
+                    waits = true;
                 }
             }
         }
-        if changed {
-            // What was mended, or recorded lost, shows at once.
-            return Some(Duration::ZERO);
-        }
-        self.mend_at
-            .map(|at| at.saturating_duration_since(Instant::now()))
+        let later = match waits {
+            true => Some(self.mend_later()),
+            false => {
+                self.mend_wait = None;
+                None
+            }
+        };
+        // What was mended, or recorded lost, shows at once.
+        [changed.then_some(Duration::ZERO), later]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    /// Mends damaged pack `d` from the first of `reached` holding it
-    /// whole, or records the Copies it cost lost when none does. `None`
-    /// when a Store could not answer, so neither can be done yet.
+    /// Puts the next try to mend off: `RETRY`, then twice as long after
+    /// each try that must wait again, up to an hour.
+    fn mend_later(&mut self) -> Duration {
+        let wait = (self.mend_wait)
+            .map_or(self.shared.retry, |w| w * 2)
+            .min(MEND_AT_MOST)
+            .max(self.shared.retry.min(MEND_AT_MOST));
+        self.mend_wait = Some(wait);
+        self.mend_at = Some(Instant::now() + wait);
+        wait
+    }
+
+    /// Tells `Health` of the Vault's damaged packs that cost Copies here,
+    /// for the Alert.
+    fn say_damaged_vault(&self, damaged: &[fridrive_vault::Damaged]) {
+        let costly: Vec<&fridrive_vault::Damaged> =
+            damaged.iter().filter(|d| !d.lost.is_empty()).collect();
+        let lost: HashSet<[u8; 16]> = costly.iter().flat_map(|d| d.lost.iter().copied()).collect();
+        self.shared
+            .health
+            .set_vault_damaged((!costly.is_empty()).then(|| crate::health::VaultDamaged {
+                since_ms: costly.iter().map(|d| d.since_ms).min().unwrap_or(0),
+                packs: costly.len() as u64,
+                lost: lost.len() as u64,
+                unmended: costly.iter().all(|d| d.unmended),
+            }));
+    }
+
+    /// Does what waited on packs whole again (`Vault::whole_again`): lets
+    /// go again the Versions let go that only they kept, and records again
+    /// the Copies recorded lost for them of the Versions that read whole
+    /// here now, as `held_again` does. Returns whether it did anything.
+    fn whole_again(&mut self) -> bool {
+        let shared = self.shared.clone();
+        let again = match lock(&shared.vault).whole_again() {
+            Ok(again) => again,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read what waited on the Vault's packs: {e}");
+                return false;
+            }
+        };
+        if !again.relist.is_empty() {
+            let ids: Vec<VersionId> = again.relist.iter().copied().map(VersionId).collect();
+            // Kept in the Vault until kept in the list.
+            if shared.let_go(&ids)
+                && let Err(e) = lock(&shared.vault).relisted(&again.relist)
+            {
+                eprintln!("fridrive-agent: cannot keep what the Vault let go again: {e}");
+            }
+            self.forget_at = None;
+        }
+        if again.lost.is_empty() {
+            return !again.relist.is_empty();
+        }
+        let vault_store = shared.here.vault_store;
+        let jobs = match shared.catalog.read(Jobs) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read the Jobs: {e}");
+                return !again.relist.is_empty();
+            }
+        };
+        let mut facts = Vec::new();
+        let mut back = 0;
+        for version in again.lost.iter().map(|(v, _)| VersionId(*v)) {
+            // One still damaged elsewhere stays lost, kept for that pack.
+            let Some(whole) = shared.whole(version) else {
+                continue;
+            };
+            if let Err(e) = lock(&shared.vault).held_again(version.0, &whole) {
+                eprintln!("fridrive-agent: cannot record Version {version} held again: {e}");
+                return !again.relist.is_empty();
+            }
+            facts.extend(
+                (jobs.iter())
+                    .filter(|j| {
+                        j.kind
+                            == JobKind::Copy {
+                                version,
+                                store: vault_store,
+                            }
+                    })
+                    .map(|j| Fact::JobEnded { job: j.job }),
+            );
+            facts.push(Fact::CopyAdded {
+                version,
+                store: vault_store,
+            });
+            back += 1;
+        }
+        if !facts.is_empty() {
+            let recorded = tokio::runtime::Handle::current()
+                .block_on(shared.catalog.record(Origin::Automatic, facts));
+            if let Err(e) = recorded {
+                eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
+                return !again.relist.is_empty();
+            }
+            eprintln!(
+                "fridrive-agent: the Copies here of {back} Versions recorded lost from a damaged \
+                 pack in the Vault read whole again, and are recorded again"
+            );
+        }
+        if let Err(e) = lock(&shared.vault).found_again(&again.lost) {
+            eprintln!("fridrive-agent: cannot keep what the Vault recorded again: {e}");
+        }
+        true
+    }
+
+    /// Mends damaged pack `d` from the first of `reached` holding it whole,
+    /// or finds it reads whole after all; otherwise records lost the Copies
+    /// here of the Versions that do not read whole from it, and, once
+    /// nothing can hold it whole, or `asked_all` of this Device's Stores
+    /// answered without it, keeps that it is not mended. `Wait` when it
+    /// must be tried again: a Store, or a read, could not answer.
     fn mend_one(
         &mut self,
         d: &fridrive_vault::Damaged,
         reached: &[(StoreId, Reached)],
-    ) -> Result<Option<()>, String> {
+        asked_all: bool,
+    ) -> Result<Mend, String> {
         let shared = self.shared.clone();
         let n = d.pack;
-        // Its own bytes still have the hash it was first given out with:
-        // damaged before that, so every Store was given the same damage.
-        let given = d.given.filter(|given| {
-            (lock(&shared.vault).pack(n)).map_or(true, |pack| pack.hash() != *given)
-        });
-        let mut answered = true;
-        if let Some(given) = given {
-            let name = lock(&shared.vault).pack_name(n);
-            let name = PackName::new(name.as_str()).map_err(|e| e.to_string())?;
-            for (id, store) in reached {
-                let bytes = match store.get(&name) {
-                    Ok(Some(bytes)) if *blake3::hash(&bytes).as_bytes() == given => bytes,
-                    Ok(_) => continue,
-                    Err(e) => {
-                        eprintln!(
-                            "fridrive-agent: cannot ask Store {id} for pack {n}, damaged in the \
-                             Vault: {e}"
-                        );
-                        answered = false;
-                        continue;
-                    }
-                };
-                let relist = lock(&shared.vault)
-                    .mend(n, &bytes)
+        let own_given = match d.given {
+            Some(_) => Some(
+                lock(&shared.vault)
+                    .reads_as_given(n)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        // Never given out, or damaged before it first was (#202): no copy
+        // anywhere can be told whole, or every Store holds the same bytes.
+        if own_given != Some(false) {
+            let Some(lost) = self.not_whole_in(n)? else {
+                return Ok(Mend::Wait);
+            };
+            if lost.is_empty() {
+                lock(&shared.vault)
+                    .whole_now(n)
                     .map_err(|e| e.to_string())?;
                 eprintln!(
-                    "fridrive-agent: pack {n} in the Vault was damaged; it is mended from Store {id}"
+                    "fridrive-agent: pack {n} in the Vault, found damaged, reads whole after all"
                 );
-                if !relist.is_empty() {
-                    let ids: Vec<VersionId> = relist.iter().copied().map(VersionId).collect();
-                    // Kept in the Vault until kept in the list.
-                    if shared.let_go(&ids)
-                        && let Err(e) = lock(&shared.vault).relisted(&relist)
-                    {
-                        eprintln!("fridrive-agent: cannot keep what the Vault let go again: {e}");
-                    }
-                    self.forget_at = None;
-                }
-                return Ok(Some(()));
+                return Ok(Mend::Done);
             }
+            self.record_lost(n, &lost)?;
+            lock(&shared.vault).unmended(n).map_err(|e| e.to_string())?;
+            eprintln!(
+                "fridrive-agent: pack {n} in the Vault was damaged before it was first given out, \
+                 or never was, so nothing holds it whole; the Copies here of the {} Versions that \
+                 no longer read whole from it are recorded lost, so they are copied again from \
+                 their other Copies",
+                lost.len()
+            );
+            return Ok(Mend::Done);
+        }
+        let given = d.given.expect("given out");
+        let name = lock(&shared.vault).pack_name(n);
+        let name = PackName::new(name.as_str()).map_err(|e| e.to_string())?;
+        let mut answered = asked_all;
+        for (id, store) in reached {
+            let bytes = match store.get(&name) {
+                Ok(Some(bytes)) if *blake3::hash(&bytes).as_bytes() == given => bytes,
+                Ok(_) => continue,
+                Err(e) => {
+                    eprintln!(
+                        "fridrive-agent: cannot ask Store {id} for pack {n}, damaged in the \
+                         Vault: {e}"
+                    );
+                    answered = false;
+                    continue;
+                }
+            };
+            lock(&shared.vault)
+                .mend(n, &bytes)
+                .map_err(|e| e.to_string())?;
+            eprintln!(
+                "fridrive-agent: pack {n} in the Vault was damaged; it is mended from Store {id}"
+            );
+            return Ok(Mend::Done);
+        }
+        // Not mended now: what it costs is recorded at once, and recorded
+        // again once it is mended.
+        let Some(lost) = self.not_whole_in(n)? else {
+            return Ok(Mend::Wait);
+        };
+        let new: Vec<VersionId> = (lost.iter())
+            .filter(|v| !d.lost.contains(&v.0))
+            .copied()
+            .collect();
+        if !new.is_empty() {
+            self.record_lost(n, &new)?;
+            eprintln!(
+                "fridrive-agent: pack {n} in the Vault is damaged and no Store answering holds it \
+                 whole; the Copies here of the {} Versions that no longer read whole from it are \
+                 recorded lost until it is mended",
+                new.len()
+            );
         }
         if !answered {
-            return Ok(None);
+            return Ok(Mend::Wait);
         }
-        let lost = self.lost_in(n)?;
-        lock(&shared.vault)
-            .unmended(n, lost.len() as u64)
-            .map_err(|e| e.to_string())?;
-        eprintln!(
-            "fridrive-agent: pack {n} in the Vault is damaged and no Store holds it whole; \
-             the Copies here of the {} Versions that no longer read whole from it are \
-             recorded lost, so they are copied again from their other Copies",
-            lost.len()
-        );
-        Ok(Some(()))
+        lock(&shared.vault).unmended(n).map_err(|e| e.to_string())?;
+        eprintln!("fridrive-agent: pack {n} in the Vault is damaged and no Store holds it whole");
+        Ok(Mend::Done)
     }
 
-    /// Records lost the Copies in this Vault of the Versions that do not
-    /// read whole from damaged pack `n`, and returns them.
-    fn lost_in(&self, n: u32) -> Result<Vec<VersionId>, String> {
+    /// The Versions whose Copies this Vault holds, as the Catalog records
+    /// them, that do not read whole from damaged pack `n`: a chunk of
+    /// theirs there does not decrypt. `None` when a read failed for a
+    /// passing reason, so nothing can be told now.
+    fn not_whole_in(&self, n: u32) -> Result<Option<Vec<VersionId>>, String> {
         let shared = &self.shared;
         let vault_store = shared.here.vault_store;
         let placements = shared.catalog.read(Placements).map_err(|e| e.to_string())?;
         let mut by_file: HashMap<FileId, Vec<VersionId>> = HashMap::new();
-        for p in placements
-            .iter()
-            .filter(|p| p.stores.contains(&vault_store))
-        {
+        for p in (placements.iter()).filter(|p| p.stores.contains(&vault_store)) {
             by_file.entry(p.file).or_default().push(p.version);
         }
         let mut lost = Vec::new();
         for (file, held) in by_file {
-            let versions = shared
-                .catalog
-                .read(Versions(file))
-                .map_err(|e| e.to_string())?;
+            let versions = (shared.catalog.read(Versions(file))).map_err(|e| e.to_string())?;
             for version in held {
                 let Ok(content) = vault_version(&versions, version) else {
                     continue;
                 };
                 // The Vault is let go between Versions, so saves go on.
                 let vault = lock(&shared.vault);
-                let whole = (vault.checking(&content))
-                    .and_then(|checking| vault.check_in_pack(n, &checking))
-                    .is_ok();
-                if !whole {
-                    lost.push(version);
+                let Ok(checking) = vault.checking(&content) else {
+                    continue;
+                };
+                match vault.reads_whole_in(n, &checking) {
+                    Ok(true) => {}
+                    Ok(false) => lost.push(version),
+                    Err(e) => {
+                        eprintln!(
+                            "fridrive-agent: cannot read pack {n} in the Vault to tell what it \
+                             holds whole; trying again: {e}"
+                        );
+                        return Ok(None);
+                    }
                 }
             }
         }
-        if !lost.is_empty() {
-            let facts = (lost.iter())
-                .map(|&version| Fact::CopyLost {
-                    version,
-                    store: vault_store,
-                })
-                .collect();
-            tokio::runtime::Handle::current()
-                .block_on(shared.catalog.record(Origin::Automatic, facts))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(lost)
+        Ok(Some(lost))
+    }
+
+    /// Records lost the Copies in this Vault of `lost`, kept in the Vault
+    /// first with damaged pack `n`, so they are recorded again once it
+    /// reads whole.
+    fn record_lost(&self, n: u32, lost: &[VersionId]) -> Result<(), String> {
+        let shared = &self.shared;
+        let ids: Vec<[u8; 16]> = lost.iter().map(|v| v.0).collect();
+        (lock(&shared.vault).lost_for(n, &ids)).map_err(|e| e.to_string())?;
+        let facts = (lost.iter())
+            .map(|&version| Fact::CopyLost {
+                version,
+                store: shared.here.vault_store,
+            })
+            .collect();
+        tokio::runtime::Handle::current()
+            .block_on(shared.catalog.record(Origin::Automatic, facts))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Records the kind of media of each local-disk Store this Device

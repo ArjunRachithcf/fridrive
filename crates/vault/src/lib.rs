@@ -541,9 +541,22 @@ pub struct Damaged {
     /// out, or first given out before the Vault kept hashes, so no copy
     /// can be told whole.
     pub given: Option<[u8; 32]>,
-    /// Once no whole copy was found to mend it from, how many Versions'
-    /// Copies here were recorded lost for it ([`Vault::unmended`]).
-    pub lost: Option<u64>,
+    /// Whether the caller found nothing holding it whole ([`Vault::unmended`]).
+    pub unmended: bool,
+    /// The Versions, by the caller's ids, whose Copies here were recorded
+    /// lost for it ([`Vault::lost_for`]).
+    pub lost: Vec<[u8; 16]>,
+}
+
+/// What waited on packs found damaged that no longer are, from
+/// [`Vault::whole_again`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WholeAgain {
+    /// Versions let go, by the caller's ids, that only such a pack kept.
+    pub relist: Vec<[u8; 16]>,
+    /// Versions, by the caller's ids, whose Copies here were recorded lost
+    /// for such a pack, with the pack.
+    pub lost: Vec<([u8; 16], u32)>,
 }
 
 /// What a pack to be rewritten was found to be.
@@ -852,15 +865,23 @@ impl Vault {
              -- whole (ADR 0027).
              CREATE TABLE IF NOT EXISTS pin_held (version BLOB PRIMARY KEY) WITHOUT ROWID;
              -- Own closed packs found damaged (#201): no longer the hash
-             -- they were first given out with, cut short or gone, or
-             -- holding a chunk that does not decrypt. Since when, in ms
-             -- since the epoch, and, once the caller found no whole copy
-             -- to mend one from, how many Versions' Copies here it lost.
+             -- they were first given out with, cut short, gone or on a bad
+             -- sector, or holding a chunk that does not decrypt. Since
+             -- when, in ms since the epoch, and whether the caller found
+             -- that nothing holds one whole to mend it from.
              CREATE TABLE IF NOT EXISTS damaged (
                  pack     INTEGER PRIMARY KEY,
                  since_ms INTEGER NOT NULL,
-                 lost     INTEGER
+                 unmended INTEGER NOT NULL DEFAULT 0
              );
+             -- Versions, by the caller's id, whose Copies here the caller
+             -- recorded lost as they did not read whole from a damaged
+             -- pack: recorded again once it reads whole (#201).
+             CREATE TABLE IF NOT EXISTS damage_lost (
+                 version BLOB NOT NULL,
+                 pack    INTEGER NOT NULL,
+                 PRIMARY KEY (version, pack)
+             ) WITHOUT ROWID;
              -- Versions let go, by the caller's id, some of whose chunks
              -- only a damaged pack kept, as `forget` leaves one as it is:
              -- let go again once it is mended (#201).
@@ -1308,7 +1329,7 @@ impl Vault {
         let read =
             File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut blob, offset as u64));
         if let Err(e) = read {
-            if cut_short_or_gone(&e) {
+            if is_damage(&e) {
                 self.found_damaged(n);
             }
             return Err(e.into());
@@ -1811,7 +1832,7 @@ impl Vault {
     }
 
     /// Says the caller listed `ids`, given by [`Vault::pin_held`] or
-    /// [`Vault::mend`], as let go again.
+    /// [`Vault::whole_again`], as let go again.
     pub fn relisted(&mut self, ids: &[[u8; 16]]) -> Result<()> {
         let tx = self.index.transaction()?;
         for id in ids {
@@ -1923,7 +1944,8 @@ impl Vault {
             drop(stmt);
             for (v, n) in held {
                 (self.index).execute(
-                    "INSERT OR IGNORE INTO damage_held (version, pack) VALUES (?1, ?2)",
+                    "INSERT OR IGNORE INTO damage_held (version, pack)
+                         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM damaged WHERE pack = ?2)",
                     params![v, n],
                 )?;
             }
@@ -2224,11 +2246,26 @@ impl Vault {
         if n < from {
             return Ok(Checked::Unknown);
         }
+        // Found damaged already, as one damaged before it was first given
+        // out, whose bytes still have that hash (#202): its damage never
+        // goes into a new pack, out of sight (#201).
+        let found: bool = self.index.query_row(
+            "SELECT EXISTS (SELECT 1 FROM damaged WHERE pack = ?1)",
+            [n],
+            |r| r.get(0),
+        )?;
+        if found {
+            return Ok(Checked::Damaged);
+        }
         let hash = self.kept_hash(n)?;
         let mut bytes = vec![0; self.pack_len(n)? as usize];
         let read = File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0));
-        if read.is_err() {
-            return Ok(Checked::Damaged);
+        match read {
+            Err(e) if is_damage(&e) => return Ok(Checked::Damaged),
+            // A passing failure, such as too many files open: forgetting
+            // fails, and is tried again.
+            Err(e) => return Err(e.into()),
+            Ok(()) => {}
         }
         let whole = match hash {
             Some(hash) => hash == *blake3::hash(&bytes).as_bytes(),
@@ -2324,7 +2361,7 @@ impl Vault {
             false => self.pack_path(n),
         };
         if let Err(e) = File::open(path).and_then(|f| f.read_exact_at(&mut bytes, 0)) {
-            if cut_short_or_gone(&e) {
+            if is_damage(&e) {
                 self.found_damaged(n);
             }
             return Err(e.into());
@@ -2390,7 +2427,7 @@ impl Vault {
     /// it stores it afresh.
     pub fn damaged(&self) -> Result<Vec<Damaged>> {
         let mut stmt = self.index.prepare(
-            "SELECT pack, since_ms, lost FROM damaged
+            "SELECT pack, since_ms, unmended FROM damaged
                  WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.pack = damaged.pack)
                  ORDER BY pack",
         )?;
@@ -2399,35 +2436,53 @@ impl Vault {
                 Ok((
                     r.get::<_, u32>(0)?,
                     r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, bool>(2)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut lost = self
+            .index
+            .prepare("SELECT version FROM damage_lost WHERE pack = ?1 ORDER BY version")?;
         let mut damaged = Vec::new();
-        for (pack, since_ms, lost) in rows {
+        for (pack, since_ms, unmended) in rows {
             damaged.push(Damaged {
                 pack,
                 since_ms: since_ms.max(0) as u64,
                 given: self.given_hash(pack)?,
-                lost: lost.map(|n| n.max(0) as u64),
+                unmended,
+                lost: lost
+                    .query_map([pack], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?,
             });
         }
         Ok(damaged)
     }
 
+    /// Whether own pack `n`, given out, still has the hash it was first
+    /// given out with: `false` when it does not, or is cut short, gone or
+    /// on a bad sector. A read that fails for a passing reason fails.
+    pub fn reads_as_given(&self, n: u32) -> Result<bool> {
+        let given = self
+            .given_hash(n)?
+            .ok_or_else(|| Error(format!("pack {n} has no hash it was first given out with")))?;
+        let mut bytes = vec![0; self.pack_len(n)? as usize];
+        match File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0)) {
+            Ok(()) => Ok(*blake3::hash(&bytes).as_bytes() == given),
+            Err(e) if is_damage(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Writes `bytes` back as own pack `n`, found damaged, in place: only
     /// when they are the pack it first gave out, by its length and the
     /// hash every Store was given ([`Vault::given_hash`]). They go to a
-    /// file beside it, synced, which then takes its name, so a crash
-    /// leaves the damaged pack or the whole one, never part of either.
-    /// The pack then reads whole and is given out again; its place in the
-    /// map never changed.
-    ///
-    /// Returns the Versions let go, by the caller's id, some of whose
-    /// chunks only this pack kept while it was damaged: to list as let go
-    /// again, so the space comes back, then to give to
-    /// [`Vault::relisted`].
-    pub fn mend(&mut self, n: u32, bytes: &[u8]) -> Result<Vec<[u8; 16]>> {
+    /// file beside it, synced, which then takes its name. Then the pack is
+    /// no longer found damaged ([`Vault::whole_again`]). A crash before
+    /// the rename leaves the damaged pack, to mend again; one after it
+    /// leaves the whole pack still found damaged, which the caller tells
+    /// by reading it ([`Vault::reads_as_given`]) and clears. The pack's
+    /// place in the map never changes.
+    pub fn mend(&mut self, n: u32, bytes: &[u8]) -> Result<()> {
         if self.is_transit(n)? || self.forgotten(n)? || self.filling() == Some(n) {
             return Err(Error(format!(
                 "pack {n} is not a closed pack of this Vault's own"
@@ -2457,25 +2512,82 @@ impl Vault {
             let _ = std::fs::remove_file(&mending);
             return Err(e.into());
         }
-        let tx = self.index.transaction()?;
-        tx.execute("DELETE FROM damaged WHERE pack = ?1", [n])?;
-        let held = tx
-            .prepare("SELECT version FROM damage_held WHERE pack = ?1")?
-            .query_map([n], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<[u8; 16]>>>()?;
-        tx.commit()?;
-        Ok(held)
+        self.whole_now(n)
     }
 
-    /// Keeps that no whole copy of damaged pack `n` was found to mend it
-    /// from, and that `versions` Versions' Copies here were recorded lost
-    /// for it: [`Vault::damaged`] says so from now on, and it is not
-    /// mended any more.
-    pub fn unmended(&mut self, n: u32, versions: u64) -> Result<()> {
-        self.index.execute(
-            "UPDATE damaged SET lost = ?2 WHERE pack = ?1",
-            params![n, versions as i64],
+    /// Says pack `n`, found damaged, reads whole after all: it has the hash
+    /// it was first given out with, as after a crash between `mend`'s
+    /// rename and its record, or, with none, every Version the caller
+    /// knows with a chunk in it reads whole, as after a read that failed
+    /// for a passing reason. It is no longer found damaged
+    /// ([`Vault::whole_again`]).
+    pub fn whole_now(&mut self, n: u32) -> Result<()> {
+        self.index
+            .execute("DELETE FROM damaged WHERE pack = ?1", [n])?;
+        Ok(())
+    }
+
+    /// Keeps that the caller found nothing holding damaged pack `n` whole
+    /// to mend it from: [`Vault::damaged`] says so from now on.
+    pub fn unmended(&mut self, n: u32) -> Result<()> {
+        self.index
+            .execute("UPDATE damaged SET unmended = 1 WHERE pack = ?1", [n])?;
+        Ok(())
+    }
+
+    /// Keeps that the caller records lost the Copies here of `versions`,
+    /// by its ids, as they do not read whole from damaged pack `n`: kept
+    /// before the caller records them, so a crash between the two still
+    /// shows them, and they are recorded again once the pack reads whole
+    /// ([`Vault::whole_again`]).
+    pub fn lost_for(&mut self, n: u32, versions: &[[u8; 16]]) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for v in versions {
+            tx.execute(
+                "INSERT OR IGNORE INTO damage_lost (version, pack) VALUES (?1, ?2)",
+                params![v, n],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What waited on a pack found damaged that no longer is, mended,
+    /// found whole after all, or forgotten: the Versions let go that only
+    /// it kept, to list as let go again and then give to
+    /// [`Vault::relisted`], and the Versions whose Copies here were
+    /// recorded lost for it, with the pack, to record again where they
+    /// read whole and then give to [`Vault::found_again`].
+    pub fn whole_again(&self) -> Result<WholeAgain> {
+        let mut relist = self.index.prepare(
+            "SELECT DISTINCT version FROM damage_held
+                 WHERE pack NOT IN (SELECT pack FROM damaged
+                     WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.pack = damaged.pack))",
         )?;
+        let relist = relist
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut lost = self.index.prepare(
+            "SELECT version, pack FROM damage_lost
+                 WHERE pack NOT IN (SELECT pack FROM damaged
+                     WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.pack = damaged.pack))",
+        )?;
+        let lost = lost
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(WholeAgain { relist, lost })
+    }
+
+    /// Says the caller dealt with `lost`, given by [`Vault::whole_again`].
+    pub fn found_again(&mut self, lost: &[([u8; 16], u32)]) -> Result<()> {
+        let tx = self.index.transaction()?;
+        for (v, n) in lost {
+            tx.execute(
+                "DELETE FROM damage_lost WHERE version = ?1 AND pack = ?2",
+                params![v, n],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2513,14 +2625,41 @@ impl Vault {
             true => self.transit_path(n),
             false => self.pack_path(n),
         };
-        // Opened only for a chunk to check, so a Version with none there
-        // is not refused for a pack gone.
-        let mut file: Option<std::io::Result<File>> = None;
+        let checked = self.check_in_file(n, &path, checking)?;
+        checked.ok_or_else(|| does_not_decrypt(n))
+    }
+
+    /// Whether every chunk of the Version held in own pack `n` decrypts
+    /// from its file, as [`Vault::check_in_pack`] checks it: `false` only
+    /// for damage, which keeps the pack found damaged. A read that fails
+    /// for a passing reason, such as too many files open, fails instead,
+    /// telling nothing.
+    pub fn reads_whole_in(&self, n: u32, checking: &Checking) -> Result<bool> {
+        if self.forgotten(n)? || self.is_transit(n)? {
+            return Err(Error(format!("pack {n} is not an own pack held here")));
+        }
+        Ok(self
+            .check_in_file(n, &self.pack_path(n), checking)?
+            .is_some())
+    }
+
+    /// [`Vault::check_chunks`] from the file at `path`, opened only for a
+    /// chunk to check, so a Version with none there is not refused for a
+    /// pack gone.
+    fn check_in_file(
+        &self,
+        n: u32,
+        path: &Path,
+        checking: &Checking,
+    ) -> Result<Option<Vec<[u8; 32]>>> {
+        let mut file: Option<File> = None;
         self.check_chunks(n, checking, |offset, blob| {
-            match file.get_or_insert_with(|| File::open(&path)) {
-                Ok(file) => file.read_exact_at(blob, offset).is_ok(),
-                Err(_) => false,
-            }
+            let file = match &mut file {
+                Some(file) => file,
+                None => file.insert(File::open(path)?),
+            };
+            file.read_exact_at(blob, offset)?;
+            Ok(true)
         })
     }
 
@@ -2528,16 +2667,20 @@ impl Vault {
     /// from `pack`, as [`Vault::pack`] gave it out, before it is put;
     /// returns their ids, and fails on the first that is damaged.
     pub fn check_given(&self, n: u32, pack: &Pack, checking: &Checking) -> Result<Vec<[u8; 32]>> {
-        self.check_chunks(n, checking, |offset, blob| {
-            (usize::try_from(offset).ok())
+        let checked = self.check_chunks(n, checking, |offset, blob| {
+            Ok((usize::try_from(offset).ok())
                 .and_then(|at| pack.bytes.get(at..at.checked_add(blob.len())?))
                 .map(|bytes| blob.copy_from_slice(bytes))
-                .is_some()
-        })
+                .is_some())
+        })?;
+        checked.ok_or_else(|| does_not_decrypt(n))
     }
 
     /// Checks each chunk of the Version held in pack `n`, read with `read`,
-    /// which fills a buffer from an offset in the pack. Found from the
+    /// which fills a buffer from an offset in the pack, `false` when the
+    /// pack is too short for it. Returns their ids, or `None` on the first
+    /// that is damaged, keeping the pack found damaged; fails, keeping
+    /// nothing, when a read fails for a passing reason. Found from the
     /// smaller side: each of the Version's chunks by its id when the pack
     /// holds more, else each of the pack's rows against the Version's ids,
     /// so a large Version checked in each of its many packs costs no more
@@ -2546,8 +2689,8 @@ impl Vault {
         &self,
         n: u32,
         checking: &Checking,
-        mut read: impl FnMut(u64, &mut [u8]) -> bool,
-    ) -> Result<Vec<[u8; 32]>> {
+        mut read: impl FnMut(u64, &mut [u8]) -> std::io::Result<bool>,
+    ) -> Result<Option<Vec<[u8; 32]>>> {
         let table = match self.is_transit(n)? {
             true => "transit",
             false => "chunks",
@@ -2583,20 +2726,22 @@ impl Vault {
         }
         let mut checked = Vec::new();
         for (id, offset, size) in rows {
-            let whole = (0..=MAX_STORED).contains(&size)
-                && u64::try_from(offset).is_ok_and(|at| {
-                    let mut blob = vec![0; size as usize];
-                    read(at, &mut blob) && opens(&checking.keys, &blob, &id, 0, size)
-                });
+            let mut whole = false;
+            if let (true, Ok(at)) = ((0..=MAX_STORED).contains(&size), u64::try_from(offset)) {
+                let mut blob = vec![0; size as usize];
+                match read(at, &mut blob) {
+                    Ok(read) => whole = read && opens(&checking.keys, &blob, &id, 0, size),
+                    Err(e) if is_damage(&e) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             if !whole {
                 self.found_damaged(n);
-                return Err(Error(format!(
-                    "pack {n} holds a chunk of this Version that does not decrypt"
-                )));
+                return Ok(None);
             }
             checked.push(id);
         }
-        Ok(checked)
+        Ok(Some(checked))
     }
 
     fn kept_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
@@ -3448,13 +3593,25 @@ fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &[u8]) -> Option<Vec<u8>
         .ok()
 }
 
-/// Whether reading a pack failed as one cut short or gone would: damage,
-/// not a passing failure such as too many files open.
-fn cut_short_or_gone(e: &std::io::Error) -> bool {
+/// The `EIO` of Linux and macOS: a read the disk could not make, as on a
+/// bad sector.
+const EIO: i32 = 5;
+
+/// Whether reading a pack failed as damage makes it fail: cut short, gone,
+/// or on a bad sector. Any other failure, such as too many files open, no
+/// memory, an interrupted call or a permission refused, is passing: the
+/// pack is not taken as damaged for it.
+fn is_damage(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
-    )
+    ) || e.raw_os_error() == Some(EIO)
+}
+
+fn does_not_decrypt(n: u32) -> Error {
+    Error(format!(
+        "pack {n} holds a chunk of this Version that does not decrypt"
+    ))
 }
 
 fn now_ms() -> u64 {

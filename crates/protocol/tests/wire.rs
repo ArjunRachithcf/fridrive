@@ -390,3 +390,37 @@ fn a_path_that_is_not_utf8_goes_as_its_bytes_beside_a_name_to_show() {
     let read: Restore = serde_json::from_str(once).unwrap();
     assert_eq!(read.file, PathBuf::from("/w/a"));
 }
+
+#[test]
+fn a_damaged_vault_alert_goes_as_its_kind_and_numbers_and_reads_without_them() {
+    let alert = fridrive_protocol::Alert {
+        id: "vault_damaged".into(),
+        kind: fridrive_protocol::AlertKind::VaultDamaged,
+        what: "Versions in this Device's Vault are damaged".into(),
+        since_ms: 1,
+        why: "why".into(),
+        store: Some("s".into()),
+        data: fridrive_protocol::AlertData {
+            lost: Some(3),
+            packs: Some(1),
+            unmended: Some(false),
+            ..Default::default()
+        },
+    };
+    let sent = serde_json::to_value(&alert).unwrap();
+    assert_eq!(sent["kind"], "vault_damaged");
+    assert_eq!(
+        sent["data"],
+        json!({"lost": 3, "packs": 1, "unmended": false})
+    );
+    assert_eq!(
+        serde_json::from_value::<fridrive_protocol::Alert>(sent).unwrap(),
+        alert
+    );
+    // As a client before #201 reads it, its numbers aside.
+    let older: fridrive_protocol::Alert = serde_json::from_value(json!({
+        "id": "x", "kind": "vault_damaged", "what": "w", "since_ms": 1, "why": "y",
+    }))
+    .unwrap();
+    assert_eq!(older.data, fridrive_protocol::AlertData::default());
+}
