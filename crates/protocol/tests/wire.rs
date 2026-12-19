@@ -355,6 +355,17 @@ fn a_path_that_is_not_utf8_goes_as_its_bytes_beside_a_name_to_show() {
     let read: fridrive_protocol::Recover = serde_json::from_value(sent).unwrap();
     assert_eq!(read.stores, recover.stores);
 
+    // Anything else is refused, saying what a path is.
+    for bad in [json!(null), json!(7), json!({"display": "x"})] {
+        let bad = json!({"file": bad, "at_ms": 1});
+        let refused = serde_json::from_value::<Restore>(bad).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("bytes") || refused.contains("a path"),
+            "{refused}"
+        );
+    }
+
     // Bytes that are not base64 are refused, not guessed at.
     let bad = json!({"file": {"display": "x", "bytes": "not base64!"}, "at_ms": 1});
     assert!(serde_json::from_value::<Restore>(bad).is_err());

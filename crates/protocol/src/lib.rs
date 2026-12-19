@@ -63,6 +63,7 @@ pub mod wire_path {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
+    use serde::de::{self, MapAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize)]
@@ -70,19 +71,6 @@ pub mod wire_path {
     enum Out<'a> {
         Text(&'a str),
         Bytes { display: String, bytes: String },
-    }
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum In {
-        Text(String),
-        Bytes {
-            // Read only to tell the form; the bytes are the path.
-            #[allow(dead_code)]
-            #[serde(default)]
-            display: String,
-            bytes: String,
-        },
     }
 
     fn out(path: &Path) -> Out<'_> {
@@ -98,13 +86,45 @@ pub mod wire_path {
         }
     }
 
-    fn read<E: serde::de::Error>(wire: In) -> Result<PathBuf, E> {
-        match wire {
-            In::Text(text) => Ok(PathBuf::from(text)),
-            In::Bytes { bytes, .. } => data_encoding::BASE64
+    /// A path read in either form.
+    struct In(PathBuf);
+
+    impl<'de> Deserialize<'de> for In {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<In, D::Error> {
+            d.deserialize_any(Wire).map(In)
+        }
+    }
+
+    struct Wire;
+
+    impl<'de> Visitor<'de> for Wire {
+        type Value = PathBuf;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str(
+                "a path: a string, or an object with the path's `bytes` in base64 \
+                 beside its `display`",
+            )
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<PathBuf, E> {
+            Ok(PathBuf::from(text))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PathBuf, A::Error> {
+            let mut bytes = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "bytes" => bytes = Some(map.next_value::<String>()?),
+                    // `display` is for showing; the bytes are the path.
+                    _ => drop(map.next_value::<de::IgnoredAny>()?),
+                }
+            }
+            let bytes = bytes.ok_or_else(|| de::Error::missing_field("bytes"))?;
+            data_encoding::BASE64
                 .decode(bytes.as_bytes())
                 .map(|raw| PathBuf::from(OsString::from_vec(raw)))
-                .map_err(|e| E::custom(format!("a path's bytes are not base64: {e}"))),
+                .map_err(|e| de::Error::custom(format!("a path's bytes are not base64: {e}")))
         }
     }
 
@@ -113,7 +133,7 @@ pub mod wire_path {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
-        read(In::deserialize(d)?)
+        In::deserialize(d).map(|In(path)| path)
     }
 
     /// For an `Option<PathBuf>`.
@@ -125,7 +145,7 @@ pub mod wire_path {
         }
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
-            Option::<In>::deserialize(d)?.map(read).transpose()
+            Ok(Option::<In>::deserialize(d)?.map(|In(path)| path))
         }
     }
 
@@ -138,7 +158,10 @@ pub mod wire_path {
         }
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
-            Vec::<In>::deserialize(d)?.into_iter().map(read).collect()
+            Ok(Vec::<In>::deserialize(d)?
+                .into_iter()
+                .map(|In(path)| path)
+                .collect())
         }
     }
 }
@@ -2695,8 +2718,12 @@ pub enum ClientError {
         agent: ProtocolRange,
         update: Update,
     },
-    /// The Agent did not answer a plain call within this long (`CALL_TIMEOUT`).
+    /// The Agent did not answer a plain call within this long
+    /// (`CALL_TIMEOUT`); the call may still complete.
     NoAnswer(std::time::Duration),
+    /// An earlier call on this connection was not answered in time, so it
+    /// takes no more calls; a new connection does.
+    Unanswered,
 }
 
 impl std::fmt::Display for ClientError {
@@ -2720,8 +2747,14 @@ impl std::fmt::Display for ClientError {
             ClientError::BadReply(why) => write!(f, "the Agent sent a reply we cannot read: {why}"),
             ClientError::NoAnswer(waited) => write!(
                 f,
-                "the FriDrive Agent did not answer within {} seconds; its log may say why",
+                "the FriDrive Agent did not answer within {} seconds: it may be busy with \
+                 a long call, such as a recovery, or stuck; what was asked may still be done",
                 waited.as_secs()
+            ),
+            ClientError::Unanswered => write!(
+                f,
+                "an earlier call to the FriDrive Agent was not answered in time, so this \
+                 connection takes no more; connect again"
             ),
         }
     }
@@ -2757,8 +2790,9 @@ pub struct Client {
 /// How long the `Client` waits for the reply to a plain call. Every call
 /// that can take long is an operation, which replies at once (ADR 0026,
 /// point 5) and is waited for without a limit; a plain call answered
-/// this late has gone wrong in the Agent, and the client says so rather
-/// than wait forever.
+/// this late is stuck in the Agent, or waits behind a long call holding
+/// the Library, such as `recover`, and the client says so rather than
+/// wait forever.
 pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The most events a `Client` keeps while calls wait; past it the oldest
@@ -2861,7 +2895,7 @@ impl Client {
     ) -> Result<T, ClientError> {
         if self.timed_out {
             wipe(&mut params);
-            return Err(ClientError::NoAnswer(self.timeout));
+            return Err(ClientError::Unanswered);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -2922,6 +2956,10 @@ impl Client {
 
     /// Reads the next message from the Agent.
     async fn incoming(&mut self) -> Result<Incoming, ClientError> {
+        // The line a call stopped waiting for may be part read.
+        if self.timed_out {
+            return Err(ClientError::Unanswered);
+        }
         let line = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
             Line::Text(line) => line,
             Line::Closed => {
@@ -3213,7 +3251,7 @@ impl Client {
             at_ms,
             version,
         };
-        self.call(
+        self.operation(
             method::RESTORE,
             serde_json::to_value(params).expect("serialises"),
         )
@@ -3305,7 +3343,7 @@ impl Client {
         let params = Join {
             ticket: ticket.to_owned(),
         };
-        self.call(
+        self.operation(
             method::JOIN,
             serde_json::to_value(params).expect("serialises"),
         )

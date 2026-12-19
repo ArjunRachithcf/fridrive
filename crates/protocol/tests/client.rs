@@ -405,6 +405,10 @@ async fn a_call_the_agent_never_answers_fails_after_the_timeout() {
     assert!(started.elapsed() >= timeout);
     assert!(matches!(
         client.devices().await,
-        Err(ClientError::NoAnswer(_))
+        Err(ClientError::Unanswered)
+    ));
+    assert!(matches!(
+        client.next_event().await,
+        Err(ClientError::Unanswered)
     ));
 }

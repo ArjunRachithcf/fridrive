@@ -3156,7 +3156,7 @@ fn operation(method: &str) -> Option<bool> {
         | method::ADD_PROTON_STORE
         | method::PROTON_SIGN_IN
         | method::JOIN_FINISH => Some(true),
-        method::ADD => Some(false),
+        method::ADD | method::RESTORE | method::JOIN => Some(false),
         _ => None,
     }
 }

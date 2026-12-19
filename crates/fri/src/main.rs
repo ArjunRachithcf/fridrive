@@ -202,9 +202,9 @@ fn main() {
             // Folders on disks, then --proton with at most one folder.
             let at = args.iter().position(|a| a == "--proton");
             let (folders, proton) = match at {
-                None => (&args[1..], None),
+                None => (&paths[1..], None),
                 Some(at) if args.len() - at <= 2 => (
-                    &args[1..at],
+                    &paths[1..at],
                     Some(args.get(at + 1).map_or(PROTON_FOLDER, String::as_str)),
                 ),
                 Some(_) => {
@@ -221,10 +221,10 @@ fn main() {
             ))
         }
         Some("store") if args.len() == 3 && args[1] == "add" => {
-            runtime.block_on(add_store(&args[2], false))
+            runtime.block_on(add_store(&paths[2], false))
         }
         Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
-            runtime.block_on(add_store(&args[3], true))
+            runtime.block_on(add_store(&paths[3], true))
         }
         Some("store") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_store(&args[2], false))
@@ -764,13 +764,13 @@ async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>
 /// folder `proton`. While the Proton Drive CLI is signed out, signs it
 /// in, then tries once more.
 async fn recover(
-    folders: &[String],
+    folders: &[PathBuf],
     proton: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let stores = folders
         .iter()
-        .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}")))
+        .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{}: {e}", f.display())))
         .collect::<Result<Vec<_>, _>>()?;
     let proton: Vec<String> = proton.into_iter().map(str::to_owned).collect();
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
@@ -995,9 +995,9 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn add_store(folder: &Path, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
-    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let store = agent.add_store(&folder, same_disk).await?;
     let entry = StoreEntry::LocalDisk {

@@ -138,6 +138,24 @@ async fn a_file_whose_name_is_not_utf8_is_listed_restored_and_fetched() {
     let got = agent.client().await.get(&file, &to).await.unwrap();
     assert_eq!(got.to, to);
     assert_eq!(std::fs::read(&to).unwrap(), b"first");
+
+    // A Store in a folder whose name is not UTF-8 is added and listed.
+    let store = home
+        .parent()
+        .unwrap()
+        .join(OsString::from_vec(b"st\xf8re".to_vec()));
+    std::fs::create_dir(&store).unwrap();
+    let added = agent
+        .client()
+        .await
+        .add_store(&store, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let local = fridrive_protocol::StoreEntry::LocalDisk { path: store };
+    assert_eq!(added.store.kind, local);
+    let status = agent.client().await.status().await.unwrap();
+    assert!(status.stores.iter().any(|s| s.kind == local), "{status:?}");
 }
 
 #[tokio::test]
