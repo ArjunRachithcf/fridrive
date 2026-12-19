@@ -143,3 +143,57 @@ fn restore_before_the_file_existed_or_at_a_bad_time_fails_clearly() {
     assert!(err.contains("cannot read the time"), "{err}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
 }
+
+/// A File whose name is not UTF-8, as an old Latin-1 name on Linux, is
+/// listed with U+FFFD in place of what is not, and restored by its name as
+/// the shell gives it (ADR 0026, point 17).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_is_not_utf8_is_listed_readably_and_restored() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let (home, folder) = (root.path().join("home"), root.path().join("watched"));
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join(OsString::from_vec(b"caf\xe9.txt".to_vec()));
+    std::fs::write(&file, "first").unwrap();
+    let _agent = watching(&home, &folder);
+
+    let listed = ok(fri(&home, &["files"]));
+    assert!(listed.contains("caf\u{FFFD}.txt"), "{listed}");
+    ok(fri(&home, &["status"]));
+
+    std::fs::write(&file, "second").unwrap();
+    let fri_os = |args: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_fri"))
+            .env("FRIDRIVE_HOME", &home)
+            .env("FRIDRIVE_LINKS", "direct")
+            .env("TZ", "UTC")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let times: Vec<String> = loop {
+        let listed = ok(fri_os(&["versions".as_ref(), file.as_os_str()]));
+        let times: Vec<String> = listed
+            .lines()
+            .skip(1)
+            .map(|line| line.trim_start()[..23].to_string())
+            .collect();
+        if times.len() == 2 {
+            break times;
+        }
+        assert!(Instant::now() < deadline, "{listed}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let said = ok(fri_os(&[
+        "restore".as_ref(),
+        file.as_os_str(),
+        "--at".as_ref(),
+        times[0].as_ref(),
+    ]));
+    assert!(said.contains("caf\u{FFFD}.txt"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+}

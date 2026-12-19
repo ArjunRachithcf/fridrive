@@ -217,10 +217,38 @@ impl Op {
     }
 }
 
-/// An event as a line for one connection, unnumbered.
+/// An event as a line for one connection, unnumbered. An operation's end
+/// that cannot be written ends it `INTERNAL` instead, as its client waits
+/// for it; any other such event is dropped.
 pub fn line(event: Event) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&Notification::pushed(Pushed { seq: 0, event }))
-        .expect("protocol types always serialise");
+    let operation = match &event {
+        Event::OperationEnded { operation, .. } => Some(operation.clone()),
+        _ => None,
+    };
+    let written = serde_json::to_vec(&Notification::pushed(Pushed { seq: 0, event }));
+    let mut line = match (written, operation) {
+        (Ok(line), _) => line,
+        (Err(e), Some(operation)) => {
+            let error = RpcError::new(
+                RpcError::INTERNAL,
+                format!("how the operation ended cannot be written: {e}"),
+            )
+            .because(Reason::Internal);
+            let ended = Event::OperationEnded {
+                operation,
+                result: None,
+                error: Some(error),
+            };
+            match serde_json::to_vec(&Notification::pushed(Pushed {
+                seq: 0,
+                event: ended,
+            })) {
+                Ok(line) => line,
+                Err(_) => return Vec::new(),
+            }
+        }
+        (Err(_), None) => return Vec::new(),
+    };
     line.push(b'\n');
     line
 }

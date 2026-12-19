@@ -894,6 +894,7 @@ dependencies = [
 name = "fridrive-protocol"
 version = "0.0.0"
 dependencies = [
+ "data-encoding",
  "serde",
  "serde_json",
  "tempfile",

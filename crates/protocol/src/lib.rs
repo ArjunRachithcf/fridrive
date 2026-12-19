@@ -50,6 +50,122 @@ pub const PAGE_MOST: u32 = 1000;
 /// however long its paths. A page holds one entry at least.
 pub const PAGE_BYTES: usize = MAX_LINE / 2;
 
+/// How a path goes on the wire (ADR 0026, point 17). A path that is UTF-8
+/// is a JSON string, as always. One that is not, as an old Latin-1 name on
+/// Linux, is `{"display": ..., "bytes": ...}`: `display` is the path with
+/// each byte that is not UTF-8 shown as U+FFFD, for showing only, and
+/// `bytes` the path's bytes in standard base64, padded, which is the path.
+/// Every call that takes a path takes either form back, so a client hands
+/// back the value it was given and acts on any File. Every protocol type
+/// that carries a path uses this, through `#[serde(with = ...)]`.
+pub mod wire_path {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Out<'a> {
+        Text(&'a str),
+        Bytes { display: String, bytes: String },
+    }
+
+    fn out(path: &Path) -> Out<'_> {
+        match path.to_str() {
+            Some(text) => Out::Text(text),
+            None => {
+                let raw = path.as_os_str().as_bytes();
+                Out::Bytes {
+                    display: String::from_utf8_lossy(raw).into_owned(),
+                    bytes: data_encoding::BASE64.encode(raw),
+                }
+            }
+        }
+    }
+
+    /// A path read in either form.
+    struct In(PathBuf);
+
+    impl<'de> Deserialize<'de> for In {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<In, D::Error> {
+            d.deserialize_any(Wire).map(In)
+        }
+    }
+
+    struct Wire;
+
+    impl<'de> Visitor<'de> for Wire {
+        type Value = PathBuf;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str(
+                "a path: a string, or an object with the path's `bytes` in base64 \
+                 beside its `display`",
+            )
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<PathBuf, E> {
+            Ok(PathBuf::from(text))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PathBuf, A::Error> {
+            let mut bytes = None;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "bytes" => bytes = Some(map.next_value::<String>()?),
+                    // `display` is for showing; the bytes are the path.
+                    _ => drop(map.next_value::<de::IgnoredAny>()?),
+                }
+            }
+            let bytes = bytes.ok_or_else(|| de::Error::missing_field("bytes"))?;
+            data_encoding::BASE64
+                .decode(bytes.as_bytes())
+                .map(|raw| PathBuf::from(OsString::from_vec(raw)))
+                .map_err(|e| de::Error::custom(format!("a path's bytes are not base64: {e}")))
+        }
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        out(path).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        In::deserialize(d).map(|In(path)| path)
+    }
+
+    /// For an `Option<PathBuf>`.
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+            path.as_deref().map(out).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+            Ok(Option::<In>::deserialize(d)?.map(|In(path)| path))
+        }
+    }
+
+    /// For a `Vec<PathBuf>`.
+    pub mod vec {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(paths.iter().map(|p| out(p)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+            Ok(Vec::<In>::deserialize(d)?
+                .into_iter()
+                .map(|In(path)| path)
+                .collect())
+        }
+    }
+}
+
 /// The folder where the Agent keeps everything it owns on this Device.
 /// `FRIDRIVE_HOME` overrides the platform default. Always absolute, so
 /// `fri` and the Agent find the same folder whatever their working directory.
@@ -703,6 +819,7 @@ pub struct SamePath {
     /// The question, named by the id of the File found second
     /// (`FileEntry::id`); `answer` takes it or the start of it.
     pub id: String,
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// The Device the File found second was found on, by its key.
     pub device: String,
@@ -753,6 +870,7 @@ pub enum SamePathAnswer {
 pub struct Answered {
     /// Where the File found second is now: its new name, or, joined, the
     /// path of the one File.
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// That File by its id (`FileEntry::id`): the File found second, or,
     /// joined, the one File, which is the File that was there first. Empty
@@ -810,6 +928,7 @@ pub struct FileEntry {
     /// ids.
     #[serde(default)]
     pub id: String,
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// Its newest Version's size, in bytes.
     pub size: u64,
@@ -826,16 +945,18 @@ pub struct FileEntry {
 /// more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetFile {
-    #[serde(default, skip_serializing_if = "is_empty_path")]
+    #[serde(default, skip_serializing_if = "is_empty_path", with = "wire_path")]
     pub file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(with = "wire_path")]
     pub to: PathBuf,
 }
 
 /// Result of the `get` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Got {
+    #[serde(with = "wire_path")]
     pub to: PathBuf,
     pub size: u64,
     /// The Device it was downloaded from, by its key; `None` when this
@@ -843,7 +964,11 @@ pub struct Got {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// The folder of the Store it was read from, when a Store gave it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
     pub store: Option<PathBuf>,
     /// This Device's Vault kept it as a last resort, and now keeps it for
     /// the person (`Fact::CopyGot`), which Devices running an older
@@ -867,6 +992,7 @@ pub struct Got {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recover {
     pub phrase: Vec<String>,
+    #[serde(with = "wire_path::vec")]
     pub stores: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proton: Vec<String>,
@@ -968,6 +1094,7 @@ pub struct Takeover {
 /// Adding the same folder again changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddStore {
+    #[serde(with = "wire_path")]
     pub folder: PathBuf,
     /// Accept a folder on the same disk as this Device's Vault. Its Copies
     /// count toward the Rule's Copies, though they are lost with that disk,
@@ -1048,7 +1175,10 @@ pub enum StoreEntry {
     /// A Device's Vault, in its Agent's home folder.
     Vault,
     /// A folder on a disk a Device reaches.
-    LocalDisk { path: PathBuf },
+    LocalDisk {
+        #[serde(with = "wire_path")]
+        path: PathBuf,
+    },
     /// A folder in Proton Drive, which a Device reaches through the Proton
     /// Drive CLI. Offsite.
     Proton { folder: String },
@@ -1316,7 +1446,7 @@ impl AlertData {
 /// `limit`, as `ListFiles` says; with neither, the whole history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsOf {
-    #[serde(default, skip_serializing_if = "is_empty_path")]
+    #[serde(default, skip_serializing_if = "is_empty_path", with = "wire_path")]
     pub file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -1337,6 +1467,7 @@ pub struct FileVersions {
     /// The File's id (`FileEntry::id`); empty from an Agent before ids.
     #[serde(default)]
     pub id: String,
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// When the File went to the Trash, if it is there; milliseconds since
     /// the Unix epoch.
@@ -1361,6 +1492,7 @@ pub struct VersionEntry {
     pub recorded_ms: u64,
     pub size: u64,
     /// Where the File was when this Version was made.
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
 }
 
@@ -1382,6 +1514,7 @@ pub struct VersionEntry {
 /// attributes or ACLs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
+    #[serde(with = "wire_path")]
     pub file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<u64>,
@@ -1392,6 +1525,7 @@ pub struct Restore {
 /// Result of the `restore` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restored {
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// The Version that was brought back, by its id; empty from an Agent
     /// before ids. The restored contents are a new Version, with an id of
@@ -1411,6 +1545,7 @@ pub struct Restored {
 /// from then on it records every saved change as a new Version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Add {
+    #[serde(with = "wire_path")]
     pub folder: PathBuf,
 }
 
@@ -1419,6 +1554,7 @@ pub struct Add {
 /// file still being written is counted once it is recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watched {
+    #[serde(with = "wire_path")]
     pub folder: PathBuf,
     pub files: u64,
 }
@@ -1688,7 +1824,11 @@ pub struct Problem {
     #[serde(default)]
     pub kind: ProblemKind,
     /// The watched folder, or the folder or File in one, it is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
     pub path: Option<PathBuf>,
     /// The Device it is about, by its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1877,9 +2017,15 @@ pub enum Next {
     /// (`remove_store` with `lost`).
     RemoveStoreLost { store: String },
     /// Download the File at this path (`get`), then try again.
-    Get { file: PathBuf },
+    Get {
+        #[serde(with = "wire_path")]
+        file: PathBuf,
+    },
     /// List the Versions of the File at this path (`versions`).
-    Versions { file: PathBuf },
+    Versions {
+        #[serde(with = "wire_path")]
+        file: PathBuf,
+    },
     /// Add a folder on an external disk as a Store (`add_store`): a
     /// Store, of the kind of media external disk.
     AddStore,
@@ -1994,6 +2140,7 @@ pub struct ShortFile {
     pub id: String,
     /// Where it is, or, once no longer at any path, where its newest
     /// Version was made.
+    #[serde(with = "wire_path")]
     pub path: PathBuf,
     /// Copies held.
     pub copies: u32,
@@ -2149,7 +2296,11 @@ pub struct ErrorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Next>,
     /// The path it is about, as its reason says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
     pub path: Option<PathBuf>,
     /// The Store it is about, by its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2567,6 +2718,12 @@ pub enum ClientError {
         agent: ProtocolRange,
         update: Update,
     },
+    /// The Agent did not answer a plain call within this long
+    /// (`CALL_TIMEOUT`); the call may still complete.
+    NoAnswer(std::time::Duration),
+    /// An earlier call on this connection was not answered in time, so it
+    /// takes no more calls; a new connection does.
+    Unanswered,
 }
 
 impl std::fmt::Display for ClientError {
@@ -2588,6 +2745,17 @@ impl std::fmt::Display for ClientError {
                 RpcError::wrong_protocol(*agent, ProtocolRange::OURS, *update).message
             ),
             ClientError::BadReply(why) => write!(f, "the Agent sent a reply we cannot read: {why}"),
+            ClientError::NoAnswer(waited) => write!(
+                f,
+                "the FriDrive Agent did not answer within {} seconds: it may be busy with \
+                 a long call, such as a recovery, or stuck; what was asked may still be done",
+                waited.as_secs()
+            ),
+            ClientError::Unanswered => write!(
+                f,
+                "an earlier call to the FriDrive Agent was not answered in time, so this \
+                 connection takes no more; connect again"
+            ),
         }
     }
 }
@@ -2612,7 +2780,20 @@ pub struct Client {
     operations: Option<bool>,
     /// The version of the protocol this connection speaks (`hello`).
     protocol: u32,
+    /// How long a plain call waits for its reply (`CALL_TIMEOUT`).
+    timeout: std::time::Duration,
+    /// A call was not answered in time: the connection may be part way
+    /// through a line, so it takes no more calls.
+    timed_out: bool,
 }
+
+/// How long the `Client` waits for the reply to a plain call. Every call
+/// that can take long is an operation, which replies at once (ADR 0026,
+/// point 5) and is waited for without a limit; a plain call answered
+/// this late is stuck in the Agent, or waits behind a long call holding
+/// the Library, such as `recover`, and the client says so rather than
+/// wait forever.
+pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The most events a `Client` keeps while calls wait; past it the oldest
 /// make way for one `Event::Missed`.
@@ -2645,6 +2826,8 @@ impl Client {
             ended: std::collections::HashMap::new(),
             operations: None,
             protocol: 0,
+            timeout: CALL_TIMEOUT,
+            timed_out: false,
         };
         let params = serde_json::to_value(HelloParams {
             protocols: Some(ProtocolRange::OURS),
@@ -2687,11 +2870,33 @@ impl Client {
         self.protocol
     }
 
+    /// How long each plain call waits for its reply from now on, in
+    /// place of `CALL_TIMEOUT`.
+    pub fn set_timeout(&mut self, timeout: std::time::Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Makes a plain call and waits for its reply, at most as long as
+    /// `set_timeout` says.
     pub async fn call<T: DeserializeOwned>(
         &mut self,
         method: &str,
         params: Value,
     ) -> Result<T, ClientError> {
+        let timeout = self.timeout;
+        self.call_within(method, params, Some(timeout)).await
+    }
+
+    async fn call_within<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        within: Option<std::time::Duration>,
+    ) -> Result<T, ClientError> {
+        if self.timed_out {
+            wipe(&mut params);
+            return Err(ClientError::Unanswered);
+        }
         let id = self.next_id;
         self.next_id += 1;
         let mut request = Request {
@@ -2715,11 +2920,23 @@ impl Client {
             .map_err(ClientError::Io)?;
 
         // Events that come first wait for `next_event`.
-        let response = loop {
-            match self.incoming().await? {
-                Incoming::Reply(response) => break response,
-                Incoming::Event(pushed) => self.keep(pushed),
+        let replied = async {
+            loop {
+                match self.incoming().await? {
+                    Incoming::Reply(response) => break Ok::<_, ClientError>(response),
+                    Incoming::Event(pushed) => self.keep(pushed),
+                }
             }
+        };
+        let response = match within {
+            None => replied.await?,
+            Some(within) => match tokio::time::timeout(within, replied).await {
+                Ok(replied) => replied?,
+                Err(_) => {
+                    self.timed_out = true;
+                    return Err(ClientError::NoAnswer(within));
+                }
+            },
         };
         // Replies may come out of order (ADR 0026); this client waits for
         // each, so another's is a fault. One with no id refuses a line the
@@ -2739,6 +2956,10 @@ impl Client {
 
     /// Reads the next message from the Agent.
     async fn incoming(&mut self) -> Result<Incoming, ClientError> {
+        // The line a call stopped waiting for may be part read.
+        if self.timed_out {
+            return Err(ClientError::Unanswered);
+        }
         let line = match read_line(&mut self.reader).await.map_err(ClientError::Io)? {
             Line::Text(line) => line,
             Line::Closed => {
@@ -2917,8 +3138,9 @@ impl Client {
                 return Err(e);
             }
         };
+        // A long call made plainly may take as long as it takes.
         if !knows {
-            return self.call(method, params).await;
+            return self.call_within(method, params, None).await;
         }
         let operation = self.start(method, params).await?;
         self.wait(&operation, |_, _, _| {}).await
@@ -3029,7 +3251,7 @@ impl Client {
             at_ms,
             version,
         };
-        self.call(
+        self.operation(
             method::RESTORE,
             serde_json::to_value(params).expect("serialises"),
         )
@@ -3121,7 +3343,7 @@ impl Client {
         let params = Join {
             ticket: ticket.to_owned(),
         };
-        self.call(
+        self.operation(
             method::JOIN,
             serde_json::to_value(params).expect("serialises"),
         )

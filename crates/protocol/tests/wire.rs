@@ -310,3 +310,63 @@ fn a_rule_is_sent_without_what_was_not_given_and_reads_from_an_older_agent() {
         }
     );
 }
+
+/// A path that is UTF-8 is a string, as always; one that is not is shown
+/// with U+FFFD and carried as its bytes in base64, and reads back as the
+/// same path, in either form, in every call that takes one (ADR 0026,
+/// point 17).
+#[test]
+fn a_path_that_is_not_utf8_goes_as_its_bytes_beside_a_name_to_show() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    let restore = |file: PathBuf| Restore {
+        file,
+        at_ms: Some(1),
+        version: None,
+    };
+    let plain = serde_json::to_value(restore("/w/caf\u{e9}.txt".into())).unwrap();
+    assert_eq!(plain["file"], "/w/caf\u{e9}.txt");
+
+    let latin1 = PathBuf::from(OsString::from_vec(b"/w/caf\xe9.txt".to_vec()));
+    let sent = serde_json::to_value(restore(latin1.clone())).unwrap();
+    assert_eq!(
+        sent["file"],
+        json!({"display": "/w/caf\u{FFFD}.txt", "bytes": "L3cvY2Fm6S50eHQ="})
+    );
+    let read: Restore = serde_json::from_value(sent).unwrap();
+    assert_eq!(read.file, latin1);
+
+    // Optional paths and lists of them go the same way.
+    let error: RpcError = serde_json::from_value(json!({
+        "code": -32602, "message": "m",
+        "data": {"path": {"display": "/w/caf\u{FFFD}.txt", "bytes": "L3cvY2Fm6S50eHQ="}},
+    }))
+    .unwrap();
+    assert_eq!(error.data.unwrap().path, Some(latin1.clone()));
+    let recover = fridrive_protocol::Recover {
+        phrase: Vec::new(),
+        stores: vec![latin1.clone(), "/w/plain".into()],
+        proton: Vec::new(),
+    };
+    let sent = serde_json::to_value(&recover).unwrap();
+    assert_eq!(sent["stores"][1], "/w/plain");
+    let read: fridrive_protocol::Recover = serde_json::from_value(sent).unwrap();
+    assert_eq!(read.stores, recover.stores);
+
+    // Anything else is refused, saying what a path is.
+    for bad in [json!(null), json!(7), json!({"display": "x"})] {
+        let bad = json!({"file": bad, "at_ms": 1});
+        let refused = serde_json::from_value::<Restore>(bad).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("bytes") || refused.contains("a path"),
+            "{refused}"
+        );
+    }
+
+    // Bytes that are not base64 are refused, not guessed at.
+    let bad = json!({"file": {"display": "x", "bytes": "not base64!"}, "at_ms": 1});
+    assert!(serde_json::from_value::<Restore>(bad).is_err());
+}

@@ -386,8 +386,10 @@ pub async fn forward(
             },
             Err(RecvError::Closed) => return,
         };
-        let mut line = serde_json::to_vec(&Notification::pushed(pushed))
-            .expect("protocol types always serialise");
+        // One that cannot be written is dropped; `status` still says it.
+        let Ok(mut line) = serde_json::to_vec(&Notification::pushed(pushed)) else {
+            continue;
+        };
         line.push(b'\n');
         if out.send(line).await.is_err() {
             return;

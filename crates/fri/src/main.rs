@@ -7,7 +7,7 @@
 //! the password.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
@@ -163,7 +163,13 @@ shorter (2026-12-04 14:30, 2026-12-04), or RFC 3339 (2026-12-04T13:30:05Z);
 a time covers all of its last unit, so 14:30 means up to 14:30:59.";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // A path given may be any bytes, as an old Latin-1 name on Linux:
+    // commands taking a File or folder read it from `paths`, as given.
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let args: Vec<String> = paths
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -196,9 +202,9 @@ fn main() {
             // Folders on disks, then --proton with at most one folder.
             let at = args.iter().position(|a| a == "--proton");
             let (folders, proton) = match at {
-                None => (&args[1..], None),
+                None => (&paths[1..], None),
                 Some(at) if args.len() - at <= 2 => (
-                    &args[1..at],
+                    &paths[1..at],
                     Some(args.get(at + 1).map_or(PROTON_FOLDER, String::as_str)),
                 ),
                 Some(_) => {
@@ -208,17 +214,17 @@ fn main() {
             };
             runtime.block_on(recover(folders, proton))
         }
-        Some("add") if args.len() == 2 => runtime.block_on(add(&args[1])),
+        Some("add") if args.len() == 2 => runtime.block_on(add(&paths[1])),
         Some("store") if (3..=4).contains(&args.len()) && args[1..3] == ["add", "--proton"] => {
             runtime.block_on(add_proton_store(
                 args.get(3).map_or(PROTON_FOLDER, String::as_str),
             ))
         }
         Some("store") if args.len() == 3 && args[1] == "add" => {
-            runtime.block_on(add_store(&args[2], false))
+            runtime.block_on(add_store(&paths[2], false))
         }
         Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
-            runtime.block_on(add_store(&args[3], true))
+            runtime.block_on(add_store(&paths[3], true))
         }
         Some("store") if args.len() == 3 && args[1] == "remove" => {
             runtime.block_on(remove_store(&args[2], false))
@@ -233,13 +239,13 @@ fn main() {
             runtime.block_on(files(args.get(1).map(String::as_str)))
         }
         Some("get") if args.len() == 2 || args.len() == 3 => {
-            runtime.block_on(get(&args[1], args.get(2).map(String::as_str)))
+            runtime.block_on(get(&paths[1], paths.get(2).map(PathBuf::as_path)))
         }
-        Some("versions") if args.len() == 2 => runtime.block_on(versions(&args[1])),
+        Some("versions") if args.len() == 2 => runtime.block_on(versions(&paths[1])),
         Some("review") if args.len() == 1 => runtime.block_on(review()),
         Some("review") if args.len() == 3 => runtime.block_on(answer(&args[1], &args[2])),
         Some("restore") if args.len() == 4 && args[2] == "--at" => {
-            runtime.block_on(restore(&args[1], &args[3]))
+            runtime.block_on(restore(&paths[1], &args[3]))
         }
         Some("service") if args.len() == 2 && args[1] == "install" => {
             runtime.block_on(service::install())
@@ -758,13 +764,13 @@ async fn answer(id: &str, answer: &str) -> Result<(), Box<dyn std::error::Error>
 /// folder `proton`. While the Proton Drive CLI is signed out, signs it
 /// in, then tries once more.
 async fn recover(
-    folders: &[String],
+    folders: &[PathBuf],
     proton: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
     let stores = folders
         .iter()
-        .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{f}: {e}")))
+        .map(|f| std::fs::canonicalize(f).map_err(|e| format!("{}: {e}", f.display())))
         .collect::<Result<Vec<_>, _>>()?;
     let proton: Vec<String> = proton.into_iter().map(str::to_owned).collect();
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
@@ -974,9 +980,9 @@ fn render_takeover(t: &fridrive_protocol::Takeover) -> String {
     out
 }
 
-async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
-    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     match agent.add(&folder).await? {
         Some(Watched { folder, files: 1 }) => println!("Watching {}: 1 File.", folder.display()),
@@ -989,9 +995,9 @@ async fn add(folder: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn add_store(folder: &str, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn add_store(folder: &Path, same_disk: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Resolved here: the Agent runs in another working directory.
-    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{folder}: {e}"))?;
+    let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let store = agent.add_store(&folder, same_disk).await?;
     let entry = StoreEntry::LocalDisk {
@@ -1429,15 +1435,15 @@ fn render_files(list: &FileList, text: Option<&str>) -> String {
     out
 }
 
-async fn get(file: &str, to: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+async fn get(file: &Path, to: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     // A Library path as `fri files` lists it, kept as given: it may be
     // another Device's.
-    let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+    let path = std::path::absolute(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let to = match to {
-        Some(to) => PathBuf::from(to),
+        Some(to) => to.to_owned(),
         None => PathBuf::from(
             path.file_name()
-                .ok_or_else(|| format!("{file} names no file"))?,
+                .ok_or_else(|| format!("{} names no file", file.display()))?,
         ),
     };
     // Resolved here: the Agent runs in another working directory.
@@ -1471,7 +1477,7 @@ fn render_got(got: &Got) -> String {
     out
 }
 
-async fn versions(file: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn versions(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = resolve(file)?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     print!("{}", render_versions(&agent.versions(&path).await?));
@@ -1501,7 +1507,7 @@ fn render_versions(file: &FileVersions) -> String {
     out
 }
 
-async fn restore(file: &str, at: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>> {
     let path = resolve(file)?;
     let at_ms = parse_time(at)?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
@@ -1523,8 +1529,8 @@ fn render_restored(r: &Restored) -> String {
 }
 
 /// `file` as the Agent knows it: see `fridrive_protocol::resolve`.
-fn resolve(file: &str) -> Result<PathBuf, String> {
-    let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+fn resolve(file: &Path) -> Result<PathBuf, String> {
+    let path = std::path::absolute(file).map_err(|e| format!("{}: {e}", file.display()))?;
     fridrive_protocol::resolve(&path)
 }
 
