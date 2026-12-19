@@ -514,13 +514,18 @@ pub struct Forgot {
     /// given out with: each is left as it is, never rewritten, as its
     /// damage would go into a new pack with a hash of its own.
     pub damaged: Vec<u32>,
+    /// The packs to rewrite that may have been given out before the Vault
+    /// kept hashes, so whether they are whole cannot be told: each is left
+    /// as it is, which costs space, never data.
+    pub unchecked: Vec<u32>,
 }
 
 /// What a pack to be rewritten was found to be.
 enum Checked {
     /// Its bytes, as they were given out, or as no Store has them yet.
     Whole(Vec<u8>),
-    /// It no longer has the hash it was first given out with.
+    /// It no longer has the hash it was first given out with, or cannot
+    /// be read whole.
     Damaged,
     /// It may have been given out before the Vault kept hashes, so
     /// whether it is whole cannot be told.
@@ -1816,8 +1821,8 @@ impl Vault {
         }
 
         let mut made: Vec<u32> = Vec::new();
-        let mut damaged: Vec<u32> = Vec::new();
-        let copied = self.copy_kept(&mut rewrite, &mut made, &mut damaged);
+        let (mut damaged, mut unchecked) = (Vec::new(), Vec::new());
+        let copied = self.copy_kept(&mut rewrite, &mut made, &mut damaged, &mut unchecked);
         let (added, hashes) = match copied {
             Ok(copied) => copied,
             Err(e) => {
@@ -1835,6 +1840,7 @@ impl Vault {
             return Ok(Forgot {
                 waiting,
                 damaged,
+                unchecked,
                 ..Forgot::default()
             });
         }
@@ -1912,6 +1918,7 @@ impl Vault {
             freed: freed.saturating_sub(new),
             waiting,
             damaged,
+            unchecked,
         })
     }
 
@@ -1923,13 +1930,15 @@ impl Vault {
     ///
     /// Only a pack shown whole is copied: one that no longer has the hash
     /// it was first given out with is taken out of `rewrite` and pushed to
-    /// `damaged`, and one whose hash cannot be told is taken out too, so
-    /// no damage ever goes into a new pack under a hash of its own.
+    /// `damaged`, and one whose hash cannot be told is taken out too and
+    /// pushed to `unchecked`, so no damage seen ever goes into a new pack
+    /// under a hash of its own.
     fn copy_kept(
         &mut self,
         rewrite: &mut Vec<Rewrite>,
         made: &mut Vec<u32>,
         damaged: &mut Vec<u32>,
+        unchecked: &mut Vec<u32>,
     ) -> Result<Copied> {
         let mut added = Vec::new();
         let mut hashes = Vec::new();
@@ -1942,7 +1951,10 @@ impl Vault {
                     damaged.push(n);
                     continue;
                 }
-                Checked::Unknown => continue,
+                Checked::Unknown => {
+                    unchecked.push(n);
+                    continue;
+                }
             };
             for &(id, _, offset, size) in &kept {
                 let blob = (usize::try_from(offset).ok())
@@ -1986,8 +1998,11 @@ impl Vault {
     }
 
     /// Reads closed pack `n` whole, to be rewritten, and checks it against
-    /// the hash it was first given out with. A pack not given out yet has
-    /// none, and no Store holds it.
+    /// the hash it was first given out with. One that cannot be read
+    /// whole, as one cut short, gone or on a bad sector, is damaged too:
+    /// left as it is, so it never keeps every other pack from giving its
+    /// space back. A pack not given out yet has no hash, so its bytes are
+    /// taken as they are (#202).
     fn checked_pack(&self, n: u32) -> Result<Checked> {
         let from: u32 = self
             .index
@@ -1996,11 +2011,9 @@ impl Vault {
             return Ok(Checked::Unknown);
         }
         let mut bytes = vec![0; self.pack_len(n)? as usize];
-        match File::open(self.pack_path(n))?.read_exact_at(&mut bytes, 0) {
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Ok(Checked::Damaged);
-            }
-            read => read?,
+        let read = File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0));
+        if read.is_err() {
+            return Ok(Checked::Damaged);
         }
         Ok(match self.kept_hash(n)? {
             Some(kept) if kept != *blake3::hash(&bytes).as_bytes() => Checked::Damaged,
