@@ -450,6 +450,13 @@ type Tail = Option<(u32, i64)>;
 /// A stored chunk's place: id, pack, offset, length.
 type Placed = ([u8; 32], u32, i64, i64);
 
+/// A pack to rewrite: its number, the chunks it keeps, in order, and the
+/// ids of those that go.
+type Rewrite = (u32, Vec<Placed>, Vec<[u8; 32]>);
+
+/// Where each chunk copied went, and each new pack's hash.
+type Copied = (Vec<Placed>, Vec<(u32, [u8; 32])>);
+
 pub struct Vault {
     /// Random, made when the Vault is; part of every pack's name.
     id: [u8; 16],
@@ -496,13 +503,33 @@ pub enum ForgetCrash {
 }
 
 /// What [`Vault::forget`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Forgot {
     /// Bytes given back on this disk.
     pub freed: u64,
     /// Whether chunks no Version kept needs were held back as they are
     /// being read: forgetting again once the read ends frees them.
     pub waiting: bool,
+    /// The packs to rewrite that no longer have the hash they were first
+    /// given out with: each is left as it is, never rewritten, as its
+    /// damage would go into a new pack with a hash of its own.
+    pub damaged: Vec<u32>,
+    /// The packs to rewrite that may have been given out before the Vault
+    /// kept hashes, so whether they are whole cannot be told: each is left
+    /// as it is, which costs space, never data.
+    pub unchecked: Vec<u32>,
+}
+
+/// What a pack to be rewritten was found to be.
+enum Checked {
+    /// Its bytes, as they were given out, or as no Store has them yet.
+    Whole(Vec<u8>),
+    /// It no longer has the hash it was first given out with, or cannot
+    /// be read whole.
+    Damaged,
+    /// It may have been given out before the Vault kept hashes, so
+    /// whether it is whole cannot be told.
+    Unknown,
 }
 
 /// What [`Vault::forget`] is to forget, made by [`Vault::forgetting`]:
@@ -1751,7 +1778,7 @@ impl Vault {
         let filling = self.filling();
         let mut waiting = false;
         let mut whole = Vec::new();
-        let mut rewrite: Vec<(u32, Vec<Placed>)> = Vec::new();
+        let mut rewrite: Vec<Rewrite> = Vec::new();
         // The chunks that go, whose counts then go with them.
         let mut going: Vec<[u8; 32]> = Vec::new();
         for (n, rows) in by_pack {
@@ -1783,18 +1810,21 @@ impl Vault {
                 whole.push(n);
                 going.extend(unused_ids);
             } else if Some(n) != filling && !holds_busy && unused * 2 >= total {
-                rewrite.push((n, kept));
-                going.extend(unused_ids);
+                rewrite.push((n, kept, unused_ids));
             }
         }
         if whole.is_empty() && rewrite.is_empty() {
-            return Ok(Forgot { freed: 0, waiting });
+            return Ok(Forgot {
+                waiting,
+                ..Forgot::default()
+            });
         }
 
         let mut made: Vec<u32> = Vec::new();
-        let copied = self.copy_kept(&rewrite, &mut made);
-        let added = match copied {
-            Ok(added) => added,
+        let (mut damaged, mut unchecked) = (Vec::new(), Vec::new());
+        let copied = self.copy_kept(&mut rewrite, &mut made, &mut damaged, &mut unchecked);
+        let (added, hashes) = match copied {
+            Ok(copied) => copied,
             Err(e) => {
                 for n in &made {
                     let _ = std::fs::remove_file(self.pack_path(*n));
@@ -1803,11 +1833,22 @@ impl Vault {
                 return Err(e);
             }
         };
+        for (_, _, unused_ids) in &mut rewrite {
+            going.append(unused_ids);
+        }
+        if whole.is_empty() && rewrite.is_empty() {
+            return Ok(Forgot {
+                waiting,
+                damaged,
+                unchecked,
+                ..Forgot::default()
+            });
+        }
         if self.crash == Some(ForgetCrash::BeforeCommit) {
             panic!("the process dies before the rewrite is recorded");
         }
         let old: Vec<u32> = (whole.iter().copied())
-            .chain(rewrite.iter().map(|(n, _)| *n))
+            .chain(rewrite.iter().map(|(n, _, _)| *n))
             .collect();
         let tx = self.index.transaction()?;
         for n in &old {
@@ -1830,6 +1871,14 @@ impl Vault {
             tx.execute("DELETE FROM let_go WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM pinned WHERE id = ?1", [id])?;
             tx.execute("DELETE FROM discarded WHERE id = ?1", [id])?;
+        }
+        // Taken over the bytes copied from packs shown whole, so damage to
+        // a new pack before it is first given out is refused too.
+        for (n, hash) in &hashes {
+            tx.execute(
+                "INSERT OR REPLACE INTO hashes (pack, hash) VALUES (?1, ?2)",
+                params![n, hash],
+            )?;
         }
         for n in &made {
             tx.execute("INSERT INTO rewritten (pack) VALUES (?1)", [n])?;
@@ -1868,34 +1917,57 @@ impl Vault {
         Ok(Forgot {
             freed: freed.saturating_sub(new),
             waiting,
+            damaged,
+            unchecked,
         })
     }
 
     /// Copies the `kept` chunks of each pack of `rewrite`, as they are,
     /// into new packs of at most [`PACK_LIMIT`], each recorded as being
     /// written before it is made and pushed to `made`. Returns where each
-    /// chunk went; the packs are on disk, synced, once it returns.
+    /// chunk went, and each new pack's hash; the packs are on disk,
+    /// synced, once it returns.
+    ///
+    /// Only a pack shown whole is copied: one that no longer has the hash
+    /// it was first given out with is taken out of `rewrite` and pushed to
+    /// `damaged`, and one whose hash cannot be told is taken out too and
+    /// pushed to `unchecked`, so no damage seen ever goes into a new pack
+    /// under a hash of its own.
     fn copy_kept(
         &mut self,
-        rewrite: &[(u32, Vec<Placed>)],
+        rewrite: &mut Vec<Rewrite>,
         made: &mut Vec<u32>,
-    ) -> Result<Vec<Placed>> {
+        damaged: &mut Vec<u32>,
+        unchecked: &mut Vec<u32>,
+    ) -> Result<Copied> {
         let mut added = Vec::new();
-        let mut out: Option<(u32, File, i64)> = None;
-        for (n, kept) in rewrite {
-            let from = File::open(self.pack_path(*n))?;
-            for &(id, _, offset, size) in kept {
-                if !(0..=MAX_STORED).contains(&size) || offset < 0 {
-                    return Err(corrupt("an index entry points outside its pack"));
+        let mut hashes = Vec::new();
+        let mut out: Option<(u32, File, i64, blake3::Hasher)> = None;
+        let mut copied = Vec::new();
+        for (n, kept, unused) in std::mem::take(rewrite) {
+            let bytes = match self.checked_pack(n)? {
+                Checked::Whole(bytes) => bytes,
+                Checked::Damaged => {
+                    damaged.push(n);
+                    continue;
                 }
-                let mut blob = vec![0; size as usize];
-                from.read_exact_at(&mut blob, offset as u64)?;
+                Checked::Unknown => {
+                    unchecked.push(n);
+                    continue;
+                }
+            };
+            for &(id, _, offset, size) in &kept {
+                let blob = (usize::try_from(offset).ok())
+                    .filter(|_| (0..=MAX_STORED).contains(&size))
+                    .and_then(|at| bytes.get(at..at + size as usize))
+                    .ok_or_else(|| corrupt("an index entry points outside its pack"))?;
                 if out
                     .as_ref()
-                    .is_none_or(|(_, _, end)| end + size > PACK_LIMIT_I64)
+                    .is_none_or(|(_, _, end, _)| end + size > PACK_LIMIT_I64)
                 {
-                    if let Some((_, full, _)) = out.take() {
+                    if let Some((done, full, _, hasher)) = out.take() {
                         full.sync_all()?;
+                        hashes.push((done, *hasher.finalize().as_bytes()));
                     }
                     let n = self.new_pack_number()?;
                     self.index
@@ -1906,19 +1978,47 @@ impl Vault {
                         .write(true)
                         .truncate(true)
                         .open(self.pack_path(n))?;
-                    out = Some((n, file, 0));
+                    out = Some((n, file, 0, blake3::Hasher::new()));
                 }
-                let (to, file, end) = out.as_mut().expect("opened above");
-                file.write_all_at(&blob, *end as u64)?;
+                let (to, file, end, hasher) = out.as_mut().expect("opened above");
+                file.write_all_at(blob, *end as u64)?;
+                hasher.update(blob);
                 added.push((id, *to, *end, size));
                 *end += size;
             }
+            copied.push((n, kept, unused));
         }
-        if let Some((_, last, _)) = out {
+        *rewrite = copied;
+        if let Some((n, last, _, hasher)) = out {
             last.sync_all()?;
+            hashes.push((n, *hasher.finalize().as_bytes()));
         }
         File::open(&self.packs)?.sync_all()?;
-        Ok(added)
+        Ok((added, hashes))
+    }
+
+    /// Reads closed pack `n` whole, to be rewritten, and checks it against
+    /// the hash it was first given out with. One that cannot be read
+    /// whole, as one cut short, gone or on a bad sector, is damaged too:
+    /// left as it is, so it never keeps every other pack from giving its
+    /// space back. A pack not given out yet has no hash, so its bytes are
+    /// taken as they are (#202).
+    fn checked_pack(&self, n: u32) -> Result<Checked> {
+        let from: u32 = self
+            .index
+            .query_row("SELECT pack FROM hashed_from", [], |r| r.get(0))?;
+        if n < from {
+            return Ok(Checked::Unknown);
+        }
+        let mut bytes = vec![0; self.pack_len(n)? as usize];
+        let read = File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0));
+        if read.is_err() {
+            return Ok(Checked::Damaged);
+        }
+        Ok(match self.kept_hash(n)? {
+            Some(kept) if kept != *blake3::hash(&bytes).as_bytes() => Checked::Damaged,
+            _ => Checked::Whole(bytes),
+        })
     }
 
     /// Counts the writes since the Vault opened that may have given a
@@ -1977,7 +2077,8 @@ impl Vault {
     ///
     /// The pack's hash is kept the first time it is given out, and a pack
     /// that no longer has it is refused, so damage on this disk is never
-    /// handed to a Store or another Device.
+    /// handed to a Store or another Device. A pack `forget` made has its
+    /// hash from the bytes it copied, taken as they were written.
     pub fn pack(&self, n: u32) -> Result<Pack> {
         if self.tail.is_some_and(|(last, _)| last == n) && !self.tail_closed {
             return Err(Error(format!(
@@ -2015,9 +2116,11 @@ impl Vault {
     }
 
     /// The hash pack `n` had when `pack` first gave it out, which every
-    /// Store it was put in was given, without reading the pack. `None`
-    /// when it has not been given out yet, or was first given out before
-    /// the Vault kept hashes, so its first hash is not known.
+    /// Store it was put in was given, without reading the pack; for a pack
+    /// `forget` made, the hash it was written with, which it is first
+    /// given out with too. `None` when it has not been given out yet, or
+    /// was first given out before the Vault kept hashes, so its first hash
+    /// is not known.
     pub fn given_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {
         let from: u32 = self
             .index

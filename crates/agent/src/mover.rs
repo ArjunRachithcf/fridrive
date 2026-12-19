@@ -1573,6 +1573,7 @@ impl Mover {
                         forgotten.forgot.freed
                     );
                 }
+                say_damaged(&forgotten.forgot);
             }
             Err(e) => {
                 // Said once: the same failure, as a Version that cannot be
@@ -1705,6 +1706,7 @@ impl Mover {
                      as crashes and torn reads leave",
                     forgot.freed
                 );
+                say_damaged(&forgot);
             }
             Ok(None) => {}
             Err(e) => {
@@ -3329,6 +3331,27 @@ fn due(at: Option<Instant>, every: Duration) -> Duration {
 /// The local-disk Store `id` of `library`, in the folder `path`.
 pub(crate) fn local_disk(library: &str, id: StoreId, path: PathBuf) -> LocalDisk {
     LocalDisk::open(path, &marker(library, id))
+}
+
+/// Says in the log each pack `forgot` found changed since it was first
+/// given out, or could not read whole, which the Vault keeps as it is
+/// rather than rewrite: its damage never goes into a new pack, and Stores
+/// keep their copies. Each pack it could not check is said too.
+fn say_damaged(forgot: &fridrive_vault::Forgot) {
+    for n in &forgot.damaged {
+        eprintln!(
+            "fridrive-agent: pack {n} in the Vault has changed since it was first given out, \
+             or cannot be read whole, so it is kept as it is and not rewritten; Stores keep \
+             their copies of it"
+        );
+    }
+    for n in &forgot.unchecked {
+        eprintln!(
+            "fridrive-agent: pack {n} in the Vault may have been given out before the Vault \
+             kept hashes, so whether it is whole cannot be told; it is kept as it is and not \
+             rewritten, which costs space"
+        );
+    }
 }
 
 /// What the Vault needs to find the packs of `version`, one of `versions`.
