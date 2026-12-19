@@ -1352,15 +1352,36 @@ enum Schedule {
     Later(Duration),
 }
 
-/// When to look at the Vault's damaged packs, `pending` saying whether
-/// anything waits and `new` whether a pack is among it the last try did not
-/// look at, given the try put off until `mend_at`: once nothing waits, the
-/// wait is dropped, so a wait gone by never makes every round look again.
-fn mend_schedule(mend_at: Option<Instant>, now: Instant, pending: bool, new: bool) -> Schedule {
-    match mend_at {
-        _ if !pending => Schedule::Idle,
-        Some(at) if at > now && !new => Schedule::Later(at - now),
-        _ => Schedule::Now,
+/// What waits on the Vault's damaged packs (`Mover::mend_pending`).
+struct Pending {
+    damaged: Vec<fridrive_vault::Damaged>,
+    pending: bool,
+    new: bool,
+    recheck: Option<Instant>,
+}
+
+/// When to look at the Vault's damaged packs: `pending` says whether
+/// anything but a pack left unmended waits, `new` whether a pack is among it
+/// the last try did not look at, `mend_at` until when the last try put the
+/// next off, and `recheck` when the packs left unmended are read again, if
+/// there are any. Now once either is due; otherwise after the sooner of
+/// the two still to come, never at once, so no wait gone by makes every
+/// round look again.
+fn mend_schedule(
+    mend_at: Option<Instant>,
+    recheck: Option<Instant>,
+    now: Instant,
+    pending: bool,
+    new: bool,
+) -> Schedule {
+    let backoff_due = pending && (new || mend_at.is_none_or(|at| at <= now));
+    if backoff_due || recheck.is_some_and(|at| at <= now) {
+        return Schedule::Now;
+    }
+    let waits = [mend_at.filter(|_| pending), recheck];
+    match waits.into_iter().flatten().min() {
+        Some(at) => Schedule::Later(at - now),
+        None => Schedule::Idle,
     }
 }
 
@@ -1657,7 +1678,8 @@ impl Mover {
             Ok(Some(forgotten)) => {
                 self.forget_failed = None;
                 shared.forgotten(&forgotten.done.iter().map(|v| v.0).collect());
-                self.forget_at = (forgotten.forgot.waiting).then(|| Instant::now() + shared.retry);
+                let again = forgotten.forgot.waiting || !forgotten.forgot.unread.is_empty();
+                self.forget_at = again.then(|| Instant::now() + shared.retry);
                 if forgotten.forgot.freed > 0 {
                     eprintln!(
                         "fridrive-agent: the Vault gave back {} bytes of Versions this Device \
@@ -1889,26 +1911,33 @@ impl Mover {
         changed | self.record_media(&stores) | self.retire_unseen(&stores) | self.mend_due()
     }
 
-    /// What waits on the Vault's damaged packs now, and whether a pack is
-    /// among it that the last try did not look at.
-    fn mend_pending(&self) -> Option<(Vec<fridrive_vault::Damaged>, bool, bool)> {
+    /// The Vault's damaged packs; whether anything but a pack left
+    /// unmended waits; whether a pack is among it that the last try did not
+    /// look at; and when the packs left unmended are read again, if there
+    /// are any (now, if never yet this run).
+    fn mend_pending(&self, now: Instant) -> Option<Pending> {
         let vault = lock(&self.shared.vault);
         let damaged = vault.damaged().ok()?;
         let again = vault.whole_again().ok()?;
         drop(vault);
-        let recheck = self.recheck_at.is_none_or(|at| at <= Instant::now());
-        let to_mend: Vec<fridrive_vault::Damaged> = (damaged.into_iter())
-            .filter(|d| !d.unmended || recheck)
-            .collect();
-        let pending = !to_mend.is_empty() || !again.relist.is_empty() || !again.lost.is_empty();
-        let new = to_mend.iter().any(|d| !self.mend_tried.contains(&d.pack));
-        Some((to_mend, pending, new))
+        let waiting = || damaged.iter().filter(|d| !d.unmended);
+        let pending =
+            waiting().next().is_some() || !again.relist.is_empty() || !again.lost.is_empty();
+        let new = waiting().any(|d| !self.mend_tried.contains(&d.pack));
+        let recheck = (damaged.iter().any(|d| d.unmended)).then(|| self.recheck_at.unwrap_or(now));
+        Some(Pending {
+            damaged,
+            pending,
+            new,
+            recheck,
+        })
     }
 
     /// Whether the Vault's damaged packs are to be looked at now.
     fn mend_due(&self) -> bool {
-        self.mend_pending().is_some_and(|(_, pending, new)| {
-            mend_schedule(self.mend_at, Instant::now(), pending, new) == Schedule::Now
+        let now = Instant::now();
+        self.mend_pending(now).is_some_and(|p| {
+            mend_schedule(self.mend_at, p.recheck, now, p.pending, p.new) == Schedule::Now
         })
     }
 
@@ -1940,34 +1969,37 @@ impl Mover {
     /// again, if before the next change.
     fn mend(&mut self) -> Option<Duration> {
         let shared = self.shared.clone();
-        let Some((to_mend, pending, new)) = self.mend_pending() else {
+        let now = Instant::now();
+        let Some(Pending {
+            damaged,
+            pending,
+            new,
+            recheck,
+        }) = self.mend_pending(now)
+        else {
             eprintln!("fridrive-agent: cannot read the Vault's damaged packs");
             return Some(self.mend_later());
         };
-        if let Ok(damaged) = lock(&shared.vault).damaged() {
-            self.say_damaged_vault(&damaged);
+        self.say_damaged_vault(&damaged);
+        if !pending {
+            self.mend_at = None;
+            self.mend_wait = None;
         }
-        let now = Instant::now();
-        match mend_schedule(self.mend_at, now, pending, new) {
-            Schedule::Idle => {
-                self.mend_at = None;
-                self.mend_wait = None;
-                return self.recheck_wait();
-            }
-            Schedule::Later(wait) => {
-                return [Some(wait), self.recheck_wait()]
-                    .into_iter()
-                    .flatten()
-                    .min();
-            }
+        match mend_schedule(self.mend_at, recheck, now, pending, new) {
+            Schedule::Idle => return None,
+            Schedule::Later(wait) => return Some(wait),
             Schedule::Now => {}
         }
+        let recheck_due = recheck.is_some_and(|at| at <= now);
+        if recheck_due {
+            self.recheck_at = Some(now + self.recheck_every);
+        }
+        let to_mend: Vec<&fridrive_vault::Damaged> = (damaged.iter())
+            .filter(|d| !d.unmended || recheck_due)
+            .collect();
         self.mend_at = None;
         let mut held = None;
         let (mut progress, mut waits) = self.whole_again();
-        if to_mend.iter().any(|d| d.unmended) {
-            self.recheck_at = Some(now + self.recheck_every);
-        }
         self.mend_tried = to_mend.iter().map(|d| d.pack).collect();
         let stores = match shared.catalog.read(Stores) {
             Ok(stores) => stores,
@@ -1991,7 +2023,7 @@ impl Mover {
             all,
             failed: HashSet::new(),
         };
-        for d in &to_mend {
+        for &d in &to_mend {
             match self.mend_one(d, &mut asking, &mut held) {
                 Ok(Mend::Done) => progress = true,
                 Ok(Mend::Unchanged) => {}
@@ -2024,15 +2056,18 @@ impl Mover {
     }
 
     /// How long until the packs left unmended are read again, if any are.
-    fn recheck_wait(&self) -> Option<Duration> {
+    /// A pack left unmended in this try is read again after a full wait.
+    fn recheck_wait(&mut self) -> Option<Duration> {
         let unmended = (lock(&self.shared.vault).damaged())
             .is_ok_and(|damaged| damaged.iter().any(|d| d.unmended));
-        unmended
-            .then(|| {
-                self.recheck_at
-                    .map(|at| at.saturating_duration_since(Instant::now()))
-            })
-            .flatten()
+        if !unmended {
+            return None;
+        }
+        let every = self.recheck_every;
+        let at = *self
+            .recheck_at
+            .get_or_insert_with(|| Instant::now() + every);
+        Some(at.saturating_duration_since(Instant::now()))
     }
 
     /// Puts the next try to mend off: `RETRY`, then twice as long after
@@ -2251,18 +2286,12 @@ impl Mover {
                 );
                 return Ok(Mend::Done);
             }
-            let new: Vec<VersionId> = (lost.iter())
-                .filter(|v| !d.lost.contains(&v.0))
-                .copied()
-                .collect();
-            if !new.is_empty() {
-                self.record_lost(n, &new)?;
-            }
+            let recorded = self.record_lost(n, &lost, held)?;
             if d.unmended {
-                return Ok(if new.is_empty() {
-                    Mend::Unchanged
-                } else {
+                return Ok(if recorded {
                     Mend::Done
+                } else {
+                    Mend::Unchanged
                 });
             }
             (lock(&shared.vault).unmended(n)).map_err(|e| e.to_string())?;
@@ -2326,27 +2355,23 @@ impl Mover {
         let Some(lost) = self.not_whole_in(n, &d.lost, held)? else {
             return Ok(Mend::Wait);
         };
-        let new: Vec<VersionId> = (lost.iter())
-            .filter(|v| !d.lost.contains(&v.0))
-            .copied()
-            .collect();
-        if !new.is_empty() {
-            self.record_lost(n, &new)?;
+        let new = lost.iter().filter(|v| !d.lost.contains(&v.0)).count();
+        let recorded = self.record_lost(n, &lost, held)?;
+        if new > 0 {
             eprintln!(
                 "fridrive-agent: pack {n} in the Vault is damaged and not mended yet; the Copies \
-                 here of the {} Versions that no longer read whole from it are recorded lost \
-                 until it is",
-                new.len()
+                 here of the {new} Versions that no longer read whole from it are recorded lost \
+                 until it is"
             );
         }
         if !answered {
             return Ok(Mend::Wait);
         }
         if d.unmended {
-            return Ok(if new.is_empty() {
-                Mend::Unchanged
-            } else {
+            return Ok(if recorded {
                 Mend::Done
+            } else {
+                Mend::Unchanged
             });
         }
         (lock(&shared.vault).unmended(n)).map_err(|e| e.to_string())?;
@@ -2369,11 +2394,11 @@ impl Mover {
         if held.is_none() {
             *held = Some(self.held_in_vault()?);
         }
-        let mut versions: Vec<(VersionId, fridrive_vault::Version)> =
-            held.as_ref().expect("read above").clone();
+        let held = held.as_ref().expect("read above");
+        let mut extra: Vec<(VersionId, fridrive_vault::Version)> = Vec::new();
         for id in also {
             let version = VersionId(*id);
-            if versions.iter().any(|(v, _)| *v == version) {
+            if held.iter().any(|(v, _)| *v == version) {
                 continue;
             }
             let recorded = shared
@@ -2381,11 +2406,11 @@ impl Mover {
                 .read(VersionById(version))
                 .map_err(|e| e.to_string())?;
             if let Some(content) = recorded.and_then(|r| serde_json::from_slice(&r.content).ok()) {
-                versions.push((version, content));
+                extra.push((version, content));
             }
         }
         let mut lost = Vec::new();
-        for (version, content) in &versions {
+        for (version, content) in held.iter().chain(&extra) {
             // The Vault is let go between Versions, so saves go on.
             let vault = lock(&shared.vault);
             let Ok(checking) = vault.checking(content) else {
@@ -2427,14 +2452,36 @@ impl Mover {
         Ok(held)
     }
 
-    /// Records lost the Copies in this Vault of `lost`, kept in the Vault
-    /// first with damaged pack `n`, so they are recorded again once it
-    /// reads whole.
-    fn record_lost(&self, n: u32, lost: &[VersionId]) -> Result<(), String> {
+    /// Keeps `lost` in the Vault with damaged pack `n`, so they are
+    /// recorded again once it reads whole, then records lost the Copies of
+    /// those the Catalog still records in this Vault, as `held` says, and
+    /// takes them out of it. Each one, every time: a record that failed, or
+    /// a crash after the Vault kept them, is so made at the next try.
+    /// Returns whether any was recorded.
+    fn record_lost(
+        &self,
+        n: u32,
+        lost: &[VersionId],
+        held: &mut Option<Vec<(VersionId, fridrive_vault::Version)>>,
+    ) -> Result<bool, String> {
         let shared = &self.shared;
         let ids: Vec<[u8; 16]> = lost.iter().map(|v| v.0).collect();
         (lock(&shared.vault).lost_for(n, &ids)).map_err(|e| e.to_string())?;
-        let facts = (lost.iter())
+        let held = held.get_or_insert_with(Vec::new);
+        let counted: Vec<VersionId> = (lost.iter())
+            .filter(|v| held.iter().any(|(h, _)| h == *v))
+            .copied()
+            .collect();
+        if counted.is_empty() {
+            return Ok(false);
+        }
+        // A crash here, for tests (debug builds only): the Vault keeps
+        // them, the Catalog does not hear of them.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("FRIDRIVE_TEST_LOSS_UNRECORDED").is_some() {
+            return Err("the loss is not recorded, as FRIDRIVE_TEST_LOSS_UNRECORDED asks".into());
+        }
+        let facts = (counted.iter())
             .map(|&version| Fact::CopyLost {
                 version,
                 store: shared.here.vault_store,
@@ -2442,8 +2489,9 @@ impl Mover {
             .collect();
         tokio::runtime::Handle::current()
             .block_on(shared.catalog.record(Origin::Automatic, facts))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        held.retain(|(h, _)| !counted.contains(h));
+        Ok(true)
     }
 
     /// Records the kind of media of each local-disk Store this Device
@@ -4266,18 +4314,67 @@ mod tests {
         let now = Instant::now();
         let past = now - Duration::from_secs(5);
         let soon = now + Duration::from_secs(5);
-        // Nothing waits: the wait is dropped, however it stands.
-        assert_eq!(mend_schedule(Some(past), now, false, false), Schedule::Idle);
-        assert_eq!(mend_schedule(Some(soon), now, false, true), Schedule::Idle);
-        assert_eq!(mend_schedule(None, now, false, false), Schedule::Idle);
-        // Something waits: now once the wait is over, or there was none.
-        assert_eq!(mend_schedule(Some(past), now, true, false), Schedule::Now);
-        assert_eq!(mend_schedule(None, now, true, false), Schedule::Now);
+        let s = Duration::from_secs;
+        // Nothing waits: no wait, however the last one stands.
         assert_eq!(
-            mend_schedule(Some(soon), now, true, false),
-            Schedule::Later(Duration::from_secs(5))
+            mend_schedule(Some(past), None, now, false, false),
+            Schedule::Idle
+        );
+        assert_eq!(
+            mend_schedule(Some(soon), None, now, false, true),
+            Schedule::Idle
+        );
+        assert_eq!(mend_schedule(None, None, now, false, false), Schedule::Idle);
+        // Something waits: now once the wait is over, or there was none.
+        assert_eq!(
+            mend_schedule(Some(past), None, now, true, false),
+            Schedule::Now
+        );
+        assert_eq!(mend_schedule(None, None, now, true, false), Schedule::Now);
+        assert_eq!(
+            mend_schedule(Some(soon), None, now, true, false),
+            Schedule::Later(s(5))
         );
         // A pack newly found damaged does not wait for the backoff.
-        assert_eq!(mend_schedule(Some(soon), now, true, true), Schedule::Now);
+        assert_eq!(
+            mend_schedule(Some(soon), None, now, true, true),
+            Schedule::Now
+        );
+    }
+
+    #[test]
+    fn packs_left_unmended_are_read_again_on_time_and_never_shorten_a_wait_to_nothing() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(5);
+        let soon = now + Duration::from_secs(5);
+        let later = now + Duration::from_secs(50);
+        let s = Duration::from_secs;
+        // Due, whatever the backoff of the packs still waiting.
+        assert_eq!(
+            mend_schedule(Some(later), Some(past), now, true, false),
+            Schedule::Now
+        );
+        assert_eq!(
+            mend_schedule(None, Some(past), now, false, false),
+            Schedule::Now
+        );
+        // Not due: the sooner of the two, never nothing.
+        assert_eq!(
+            mend_schedule(Some(later), Some(soon), now, true, false),
+            Schedule::Later(s(5))
+        );
+        assert_eq!(
+            mend_schedule(Some(soon), Some(later), now, true, false),
+            Schedule::Later(s(5))
+        );
+        assert_eq!(
+            mend_schedule(None, Some(later), now, false, false),
+            Schedule::Later(s(50))
+        );
+        // A backoff left from packs no longer waiting counts for nothing.
+        assert_eq!(
+            mend_schedule(Some(soon), Some(later), now, false, false),
+            Schedule::Later(s(50))
+        );
     }
 }

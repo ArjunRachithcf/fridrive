@@ -933,3 +933,38 @@ async fn a_version_damaged_in_two_packs_mended_one_after_the_other_gets_its_copy
     client.get(&file, &out.join("second")).await.unwrap();
     assert_eq!(std::fs::read(out.join("second")).unwrap(), content);
 }
+
+#[tokio::test]
+async fn a_loss_the_vault_kept_but_the_catalog_never_heard_of_is_recorded_at_the_next_try() {
+    let (_root, home, watched, disk) = dirs();
+    let contents = {
+        let mut envs = MENDING.to_vec();
+        envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", "1"));
+        let agent = start_with(&home, &envs).await;
+        let mut client = agent.client().await;
+        let (contents, in_vault, whole) =
+            three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+        unplug(&disk);
+        damage_under_every_version(&in_vault, &whole);
+        let out = home.with_file_name("out");
+        assert!(client.get(&contents[0].0, &out).await.is_err());
+        // Kept in the Vault, so shown, but never recorded, as if the
+        // Agent died between the two.
+        assert_eq!(vault_damaged_alert(&mut client).await.data.lost, Some(3));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(copies(&home), vec![2, 2, 2]);
+        contents
+    };
+    assert_eq!(contents.len(), 3);
+
+    // The next try records it, though the Vault knew of it already.
+    let agent = start_with(&home, &MENDING).await;
+    copies_are(&home, &[1, 1, 1]).await;
+    assert_eq!(
+        vault_damaged_alert(&mut agent.client().await)
+            .await
+            .data
+            .lost,
+        Some(3)
+    );
+}

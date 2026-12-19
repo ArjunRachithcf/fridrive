@@ -530,8 +530,9 @@ pub struct Forgot {
     pub unchecked: Vec<u32>,
     /// The packs to rewrite that could not be read now for a passing
     /// reason, such as too many files open or a permission refused: each
-    /// is left as it is this time, which costs space, never data, and
-    /// found damaged for nothing (#201).
+    /// is left as it is this time, and found damaged for nothing (#201).
+    /// The caller keeps the Versions it let go listed, and forgets again
+    /// later, so the space comes back once the pack reads.
     pub unread: Vec<u32>,
 }
 
