@@ -3172,7 +3172,12 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
         .collect();
 
     // A and B still run, yet the Library is recovered on a new Device.
-    let r = start(&dirs.home.with_file_name("recovered"), &dirs.cli).await;
+    let hold = dirs.account.join("hold-join-finish");
+    let r_env = [(
+        "FRIDRIVE_TEST_JOIN_FINISH_WAIT_FILE",
+        hold.to_str().unwrap(),
+    )];
+    let r = start_with(&dirs.home.with_file_name("recovered"), &dirs.cli, &r_env).await;
     let mut r_client = r.client().await;
     let recovered = r_client
         .recover_from(&phrase, &[], &[FOLDER.to_owned(), OTHER_FOLDER.to_owned()])
@@ -3231,7 +3236,9 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
     assert!(r_client.status().await.unwrap().takeover.is_some());
     // R waits for the approval as an operation, which no cancel stops: A
-    // gives up its Stores as it approves, before R hears of it.
+    // gives up its Stores as it approves, before R hears of it. A cancel
+    // says so even before the call itself runs (#195).
+    std::fs::write(&hold, b"").unwrap();
     let operation = r_client
         .start(
             fridrive_protocol::method::JOIN_FINISH,
@@ -3240,6 +3247,7 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
         .await
         .unwrap();
     assert!(!r_client.cancel(&operation).await.unwrap());
+    std::fs::remove_file(&hold).unwrap();
     // A says which of its Stores it gives up.
     let approved = a_client.approve(&takeover.code, None).await.unwrap();
     assert_eq!(approved.device, r_id);

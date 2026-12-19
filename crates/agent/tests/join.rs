@@ -777,6 +777,88 @@ async fn one_of_two_clients_waiting_on_a_join_cancelling_drops_it_for_both() {
     );
 }
 
+/// A `join_finish` cancelled straight after `start` stops, even before
+/// the call itself runs: `start` replies only once it follows the request
+/// to join (#195).
+#[tokio::test]
+async fn a_join_finish_cancelled_before_it_runs_still_drops_the_request() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hold = tempfile::tempdir().unwrap();
+    let held = hold.path().join("join-finish");
+    let a = first_device(a_home.path()).await;
+    let b = start_with(
+        b_home.path(),
+        &[(
+            "FRIDRIVE_TEST_JOIN_FINISH_WAIT_FILE",
+            held.to_str().unwrap(),
+        )],
+    )
+    .await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b_client.join(&ticket).await.unwrap().code;
+
+    std::fs::write(&held, b"").unwrap();
+    let operation = b_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    assert!(b_client.cancel(&operation).await.unwrap());
+    std::fs::remove_file(&held).unwrap();
+    let ended = b_client.wait::<serde_json::Value>(&operation, |_, _, _| {});
+    let error = rpc_error(ended.await.unwrap_err());
+    assert_eq!(error.reason(), Reason::Cancelled, "{}", error.message);
+    assert!(a_client.approve(&code, None).await.is_err());
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+}
+
+/// A `start join_finish` while a `join` is under way is answered at once,
+/// and its connection reads on: a cancel meanwhile says it will not stop,
+/// and once the request is out the operation follows it (#195).
+#[tokio::test]
+async fn a_join_finish_started_while_a_join_is_under_way_holds_up_nothing() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hold = tempfile::tempdir().unwrap();
+    let held = hold.path().join("join");
+    let a = first_device(a_home.path()).await;
+    let b = start_with(
+        b_home.path(),
+        &[("FRIDRIVE_TEST_JOIN_WAIT_FILE", held.to_str().unwrap())],
+    )
+    .await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+
+    std::fs::write(&held, b"").unwrap();
+    let mut joining = b.client().await;
+    let join = tokio::spawn(async move { joining.join(&ticket).await.unwrap().code });
+    let waiting = hold.path().join("join.waiting");
+    wait_until("the join is under way", async || waiting.exists()).await;
+
+    let mut b_client = b.client().await;
+    b_client.set_timeout(Duration::from_secs(5));
+    let operation = b_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    assert!(!b_client.cancel(&operation).await.unwrap());
+    assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
+    std::fs::remove_file(&held).unwrap();
+
+    let code = join.await.unwrap();
+    a_client.approve(&code, None).await.unwrap();
+    let ended = b_client.wait::<serde_json::Value>(&operation, |_, _, _| {});
+    ended.await.unwrap();
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+}
+
 /// A `join` refused before it asks anything leaves the outcome of the
 /// request before it listed, and `join_finish` still says how it ended.
 #[tokio::test]

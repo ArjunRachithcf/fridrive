@@ -116,6 +116,11 @@ impl Gate {
         }
     }
 
+    /// The gate a cancel goes to instead, once handed one.
+    pub fn handed(&self) -> Option<Arc<Gate>> {
+        self.state().handed.clone()
+    }
+
     /// Ends once the call is cancelled.
     pub async fn cancelled(&self) {
         loop {
@@ -361,6 +366,17 @@ mod tests {
 
         let (outer, inner) = (Gate::new(), Gate::new());
         outer.hand_to(inner.clone());
+        assert!(outer.cancel());
+        assert!(inner.is_cancelled());
+    }
+
+    #[test]
+    fn a_committed_gate_handed_to_a_running_one_passes_a_cancel_on() {
+        let (outer, inner) = (Gate::new(), Gate::new());
+        outer.commit().unwrap();
+        assert!(!outer.cancel(), "not handed on yet, it does not stop");
+        outer.hand_to(inner.clone());
+        assert!(!inner.is_cancelled());
         assert!(outer.cancel());
         assert!(inner.is_cancelled());
     }
