@@ -361,6 +361,63 @@ async fn a_damaged_pack_is_kept_when_this_devices_own_is_damaged_too() {
 }
 
 #[tokio::test]
+async fn a_pack_damaged_in_the_vault_before_it_is_first_put_is_never_given_out() {
+    let (_root, home, watched, disk) = dirs();
+    {
+        let agent = start(&home).await;
+        let mut client = agent.client().await;
+        client.init().await.unwrap();
+        std::fs::write(watched.join("tax.pdf"), noise(100_000, 1)).unwrap();
+        client.add(&watched).await.unwrap();
+        every_version_has(&home, 1, 1).await;
+    }
+    // Damaged on this disk while its pack waits to be put, as by a power
+    // cut on a disk without a journal.
+    let [in_vault] = &files(&home.join("vault/packs"), ".pack")
+        .into_keys()
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one pack in the Vault")
+    };
+    let in_vault = home.join("vault/packs").join(in_vault);
+    let mut damaged = std::fs::read(&in_vault).unwrap();
+    damaged[10] ^= 0xff;
+    std::fs::write(&in_vault, &damaged).unwrap();
+
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    // Many tries later, the Store has not been given it, and no Copy
+    // counts on it.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(files(&disk, ".pack").is_empty());
+    assert_eq!(copies(&home), vec![1]);
+
+    // A Version saved now, in a pack of its own, is copied all the same.
+    std::fs::write(watched.join("photo.jpg"), noise(100_000, 2)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut now = copies(&home);
+        now.sort();
+        if now == [1, 2] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Copies are still {now:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(files(&disk, ".pack").len(), 1);
+    store_packs_are_whole(&home, &disk, false);
+}
+
+#[tokio::test]
 async fn a_pack_cut_short_in_a_store_is_noticed_and_put_back() {
     a_damaged_pack_is_put_back(|bytes| bytes.truncate(bytes.len() / 2)).await;
 }

@@ -138,6 +138,13 @@
 //!   it over. Each check reads at most one pack from each Store, so a
 //!   Store that is slow or costly to read (Proton) is never read whole.
 //!
+//! A pack can be damaged on this disk before it is first given out too, as
+//! it waits to be closed or put. The first time a pack is put, the Vault
+//! decrypts the chunks it holds of the Versions being put before it keeps
+//! the pack's hash (`for_first_put`); a pack with one that does not
+//! decrypt is refused, its Jobs passed over for a while and said in the
+//! log, so it is never given out as whole (#202).
+//!
 //! A damaged pack is deleted, so its Copies are recorded as lost as if it
 //! had gone, and the Planner has it put again from the Vault. Only a pack
 //! a recorded Copy needs is ever deleted: a Copy is recorded only once a
@@ -2876,7 +2883,11 @@ impl Worker {
         for &n in batch {
             // Not held while the Store writes, so the Vault takes new
             // Versions meanwhile.
-            let pack = lock(&self.shared.vault).pack(n).map_err(|e| e.to_string());
+            let pack = self.for_first_put(group, n).and_then(|versions| {
+                lock(&self.shared.vault)
+                    .pack(n, &versions)
+                    .map_err(|e| e.to_string())
+            });
             match pack.and_then(|pack| {
                 let name = PackName::of(&pack).map_err(|e| e.to_string())?;
                 Ok((name, pack))
@@ -2909,6 +2920,34 @@ impl Worker {
             Some(e) => Err(Failed::Store(e)),
             None => Ok(true),
         }
+    }
+
+    /// The Versions of `group`'s Jobs that need pack `n`, when it has not
+    /// been given out yet: the Vault decrypts their chunks in it before it
+    /// keeps its first hash, and refuses it if one does not decrypt, so
+    /// damage on this disk before then is never given out as whole (#202).
+    /// None are needed once it has been given out.
+    fn for_first_put(
+        &self,
+        group: &[(Lease, Vec<u32>)],
+        n: u32,
+    ) -> Result<Vec<fridrive_vault::Version>, String> {
+        if lock(&self.shared.vault)
+            .given_hash(n)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let mut versions = Vec::new();
+        for (lease, _) in group.iter().filter(|(_, packs)| packs.contains(&n)) {
+            let JobKind::Copy { version, .. } = lease.job.kind;
+            let recorded = (self.shared.catalog.read(VersionById(version)))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "the Catalog has no such Version".to_owned())?;
+            versions.push(serde_json::from_slice(&recorded.content).map_err(|e| e.to_string())?);
+        }
+        Ok(versions)
     }
 
     /// Leaves the Jobs of `group` that need pack `n` out, as it could not
@@ -3219,8 +3258,8 @@ impl Worker {
             }
         }
         // Refused when it no longer has the hash it was first given out
-        // with; kept now when it had none.
-        lock(&vault).pack(n).map_err(|e| e.to_string())?;
+        // with; kept now when it had none, every chunk checked above.
+        lock(&vault).pack(n, &[]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3264,7 +3303,7 @@ impl Worker {
         let vault = &self.shared.vault;
         let given = match lock(vault).given_hash(*n) {
             Ok(Some(given)) => Ok(given),
-            Ok(None) => lock(vault).pack(*n).map(|pack| pack.hash()),
+            Ok(None) => lock(vault).pack(*n, &[]).map(|pack| pack.hash()),
             Err(e) => Err(e),
         };
         match given {

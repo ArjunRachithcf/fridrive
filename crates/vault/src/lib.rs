@@ -522,7 +522,7 @@ pub struct Forgot {
 
 /// What a pack to be rewritten was found to be.
 enum Checked {
-    /// Its bytes, as they were given out, or as no Store has them yet.
+    /// Its bytes, as they were given out.
     Whole(Vec<u8>),
     /// It no longer has the hash it was first given out with, or cannot
     /// be read whole.
@@ -530,6 +530,9 @@ enum Checked {
     /// It may have been given out before the Vault kept hashes, so
     /// whether it is whole cannot be told.
     Unknown,
+    /// It has not been given out yet, so it has no hash to check its
+    /// bytes against.
+    NotGiven,
 }
 
 /// What [`Vault::forget`] is to forget, made by [`Vault::forgetting`]:
@@ -1955,6 +1958,9 @@ impl Vault {
                     unchecked.push(n);
                     continue;
                 }
+                // Left until a later forget, once it has been given out
+                // checked: it costs space meanwhile, never data (#202).
+                Checked::NotGiven => continue,
             };
             for &(id, _, offset, size) in &kept {
                 let blob = (usize::try_from(offset).ok())
@@ -2001,8 +2007,8 @@ impl Vault {
     /// the hash it was first given out with. One that cannot be read
     /// whole, as one cut short, gone or on a bad sector, is damaged too:
     /// left as it is, so it never keeps every other pack from giving its
-    /// space back. A pack not given out yet has no hash, so its bytes are
-    /// taken as they are (#202).
+    /// space back. A pack not given out yet has no hash to check its bytes
+    /// against, so it is left as it is too (#202).
     fn checked_pack(&self, n: u32) -> Result<Checked> {
         let from: u32 = self
             .index
@@ -2010,14 +2016,17 @@ impl Vault {
         if n < from {
             return Ok(Checked::Unknown);
         }
+        let Some(kept) = self.kept_hash(n)? else {
+            return Ok(Checked::NotGiven);
+        };
         let mut bytes = vec![0; self.pack_len(n)? as usize];
         let read = File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0));
         if read.is_err() {
             return Ok(Checked::Damaged);
         }
-        Ok(match self.kept_hash(n)? {
-            Some(kept) if kept != *blake3::hash(&bytes).as_bytes() => Checked::Damaged,
-            _ => Checked::Whole(bytes),
+        Ok(match kept == *blake3::hash(&bytes).as_bytes() {
+            true => Checked::Whole(bytes),
+            false => Checked::Damaged,
         })
     }
 
@@ -2079,7 +2088,14 @@ impl Vault {
     /// that no longer has it is refused, so damage on this disk is never
     /// handed to a Store or another Device. A pack `forget` made has its
     /// hash from the bytes it copied, taken as they were written.
-    pub fn pack(&self, n: u32) -> Result<Pack> {
+    ///
+    /// `versions` are the Versions it is given out for. The first time,
+    /// before its hash is kept, each of their chunks in it is decrypted
+    /// from the very bytes given out, and the pack is refused if one does
+    /// not decrypt, so damage on this disk before it was first given out
+    /// is not sealed in under a hash of its own (#202). Chunks of other
+    /// Versions in it are not checked.
+    pub fn pack(&self, n: u32, versions: &[Version]) -> Result<Pack> {
         if self.tail.is_some_and(|(last, _)| last == n) && !self.tail_closed {
             return Err(Error(format!(
                 "pack {n} is still being filled; close it first"
@@ -2106,6 +2122,7 @@ impl Vault {
             }
             Some(_) => {}
             None => {
+                self.check_given(n, &pack.bytes, versions)?;
                 self.index.execute(
                     "INSERT OR IGNORE INTO hashes (pack, hash) VALUES (?1, ?2)",
                     params![n, pack.hash()],
@@ -2155,6 +2172,42 @@ impl Vault {
             checked.push(*id);
         }
         Ok(checked)
+    }
+
+    /// Decrypts each chunk of `versions` that pack `n` holds from `bytes`,
+    /// the pack as it is to be given out; fails on the first that does
+    /// not decrypt, or does not match its id.
+    fn check_given(&self, n: u32, bytes: &[u8], versions: &[Version]) -> Result<()> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.index.prepare_cached(
+            "SELECT id, offset, len FROM chunks WHERE pack = ?1
+             UNION ALL SELECT id, offset, len FROM transit WHERE pack = ?1",
+        )?;
+        let here: HashMap<[u8; 32], (i64, i64)> = stmt
+            .query_map([n], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        for version in versions {
+            let keys = self.checked_keys(version)?;
+            for id in &version.chunks {
+                let Some(&(offset, size)) = here.get(id) else {
+                    continue;
+                };
+                let whole = (usize::try_from(offset).ok())
+                    .filter(|_| (0..=MAX_STORED).contains(&size))
+                    .and_then(|at| bytes.get(at..at + size as usize))
+                    .and_then(|blob| unseal(&keys.seal, blob, id))
+                    .is_some_and(|data| blake3::keyed_hash(&keys.id, &data) == *id);
+                if !whole {
+                    return Err(Error(format!(
+                        "pack {n} holds a chunk that does not decrypt: it was damaged on \
+                         this disk before it was first given out, so it is not given out"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn kept_hash(&self, n: u32) -> Result<Option<[u8; 32]>> {

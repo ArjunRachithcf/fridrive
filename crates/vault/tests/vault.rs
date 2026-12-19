@@ -376,7 +376,7 @@ fn packs_given_out_are_encrypted_at_most_16_mb_and_a_large_version_is_alone() {
         all.extend(packs);
     }
     for n in all {
-        let pack = vault.pack(n).unwrap();
+        let pack = vault.pack(n, &[]).unwrap();
         let bytes = pack.bytes();
         assert!(!bytes.is_empty() && bytes.len() as u64 <= fridrive_vault::PACK_LIMIT);
         assert!(
@@ -400,19 +400,23 @@ fn the_pack_being_filled_is_given_out_only_once_closed() {
         panic!("a small Version fits in one pack")
     };
     assert_eq!(vault.filling(), Some(n));
-    let err = vault.pack(n).unwrap_err().to_string();
+    let err = vault.pack(n, &[]).unwrap_err().to_string();
     assert!(err.contains("still being filled"), "{err}");
 
     vault.close().unwrap();
     assert_eq!(vault.filling(), None);
-    let pack = vault.pack(n).unwrap();
+    let pack = vault.pack(n, &[]).unwrap();
     let other = vault.new_file_key().unwrap();
     let second = vault.write(&other, noise(100_000, 2).as_slice()).unwrap();
     assert!(
         !vault.packs(&second).unwrap().contains(&n),
         "joined a closed pack"
     );
-    assert_eq!(vault.pack(n).unwrap(), pack, "a closed pack never changes");
+    assert_eq!(
+        vault.pack(n, &[]).unwrap(),
+        pack,
+        "a closed pack never changes"
+    );
     assert_eq!(pack.hash(), *blake3::hash(pack.bytes()).as_bytes());
 
     // Still closed after a restart.
@@ -421,7 +425,7 @@ fn the_pack_being_filled_is_given_out_only_once_closed() {
     vault.close().unwrap();
     let third = vault.write(&other, noise(50_000, 3).as_slice()).unwrap();
     assert!(!vault.packs(&third).unwrap().contains(&n));
-    assert_eq!(vault.pack(n).unwrap(), pack);
+    assert_eq!(vault.pack(n, &[]).unwrap(), pack);
 }
 
 #[test]
@@ -432,7 +436,7 @@ fn pack_names_differ_between_vaults_and_last_across_restarts() {
         let version = vault.write(&key, b"same".as_slice()).unwrap();
         vault.close().unwrap();
         let n = vault.packs(&version).unwrap()[0];
-        vault.pack(n).unwrap().name().to_owned()
+        vault.pack(n, &[]).unwrap().name().to_owned()
     };
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let first = name(a.path());
@@ -440,7 +444,7 @@ fn pack_names_differ_between_vaults_and_last_across_restarts() {
     assert_ne!(first, name(b.path()), "two Vaults, two Devices");
 
     let vault = Vault::open(a.path(), &LIBRARY_KEY).unwrap();
-    assert_eq!(vault.pack(1).unwrap().name(), first);
+    assert_eq!(vault.pack(1, &[]).unwrap().name(), first);
     // Known without reading the pack.
     assert_eq!(vault.pack_name(1), first);
 }
@@ -478,19 +482,85 @@ fn a_pack_changed_since_it_was_first_given_out_is_refused() {
     let n = vault.packs(&version).unwrap()[0];
     assert_eq!(vault.given_hash(n).unwrap(), None, "not given out yet");
 
-    let pack = vault.pack(n).unwrap();
+    let pack = vault.pack(n, &[]).unwrap();
     assert_eq!(vault.given_hash(n).unwrap(), Some(pack.hash()));
 
     let path = dir.path().join("packs").join(format!("{n:08}.pack"));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[10] ^= 0xff;
     std::fs::write(&path, &bytes).unwrap();
-    let err = vault.pack(n).unwrap_err().to_string();
+    let err = vault.pack(n, &[]).unwrap_err().to_string();
     assert!(
         err.contains("changed since it was first given out"),
         "{err}"
     );
     assert_eq!(vault.given_hash(n).unwrap(), Some(pack.hash()));
+}
+
+/// Flips the byte at `offset` of `path`.
+fn damage(path: &Path, offset: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[offset] ^= 0xff;
+    std::fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn a_pack_damaged_before_it_is_first_given_out_is_refused_for_its_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let damaged = vault.write(&key, noise(100_000, 80).as_slice()).unwrap();
+    let other = vault.new_file_key().unwrap();
+    let whole = vault.write(&other, noise(100_000, 81).as_slice()).unwrap();
+    vault.close().unwrap();
+    let [n] = vault.packs(&damaged).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(vault.packs(&whole).unwrap(), vec![n], "they share a pack");
+    // The first Version's chunks come first in the pack.
+    damage(&dir.path().join("packs").join(format!("{n:08}.pack")), 10);
+
+    let err = (vault.pack(n, &[whole.clone(), damaged.clone()]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("before it was first given out"), "{err}");
+    assert_eq!(
+        vault.given_hash(n).unwrap(),
+        None,
+        "no hash kept from damage"
+    );
+    // Refused again, every time it is given out for that Version.
+    assert!(vault.pack(n, std::slice::from_ref(&damaged)).is_err());
+    assert_eq!(vault.given_hash(n).unwrap(), None);
+}
+
+#[test]
+fn a_transit_pack_damaged_before_it_is_first_given_out_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let key = vault.new_file_key().unwrap();
+    let content = noise(100_000, 82);
+    // Held in an own pack too, whole, so only the transit pack's own
+    // bytes tell.
+    let own = vault.write(&key, content.as_slice()).unwrap();
+    vault.close().unwrap();
+    let written = vault.write_transit([(&key, content.as_slice())]).unwrap();
+    let [(fetched, transit)] = &written[..] else {
+        panic!("one Version written")
+    };
+    assert_eq!(fetched, &own);
+    let [n] = transit[..] else {
+        panic!("one transit pack")
+    };
+    damage(&dir.path().join("transit").join(format!("{n:08}.pack")), 10);
+
+    let err = (vault.pack(n, std::slice::from_ref(fetched)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("before it was first given out"), "{err}");
+    assert_eq!(vault.given_hash(n).unwrap(), None);
+    let own_pack = vault.packs(&own).unwrap()[0];
+    assert!(vault.pack(own_pack, std::slice::from_ref(&own)).is_ok());
 }
 
 #[test]
@@ -523,7 +593,11 @@ fn read_through_map(vault: &Vault, version: &Version) -> Vec<u8> {
         |name| {
             let n: u32 = name.rsplit_once('-').unwrap().1.parse().unwrap();
             Ok(Some(
-                vault.pack(n).map_err(|e| e.to_string())?.bytes().to_vec(),
+                vault
+                    .pack(n, &[])
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .to_vec(),
             ))
         },
         &mut out,
@@ -654,7 +728,7 @@ fn dropping_a_transit_pack_keeps_its_map_entries_and_frees_its_bytes() {
         .map(|&n| vault.pack_len(n).unwrap())
         .collect();
     let hashes: Vec<_> = (transit.iter())
-        .map(|&n| vault.pack(n).unwrap().hash())
+        .map(|&n| vault.pack(n, &[]).unwrap().hash())
         .collect();
     let before = stored_bytes(dir.path());
 
@@ -669,7 +743,7 @@ fn dropping_a_transit_pack_keeps_its_map_entries_and_frees_its_bytes() {
     for (i, &n) in transit.iter().enumerate() {
         assert_eq!(vault.pack_len(n).unwrap(), lens[i]);
         assert_eq!(vault.given_hash(n).unwrap(), Some(hashes[i]));
-        assert!(vault.pack(n).is_err(), "pack {n} is gone");
+        assert!(vault.pack(n, &[]).is_err(), "pack {n} is gone");
     }
 
     // A transit pack left over when the Vault last closed is gone once it
@@ -737,7 +811,7 @@ fn the_length_of_the_pack_being_filled_is_refused_until_it_closes() {
 
     vault.close().unwrap();
     let len = vault.pack_len(n).unwrap();
-    assert_eq!(len, vault.pack(n).unwrap().bytes().len() as u64);
+    assert_eq!(len, vault.pack(n, &[]).unwrap().bytes().len() as u64);
 }
 
 #[test]

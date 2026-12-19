@@ -26,7 +26,7 @@ fn pack_of(vault: &mut Vault, content: &[u8]) -> Pack {
     let key = vault.new_file_key().unwrap();
     let version = vault.write(&key, content).unwrap();
     vault.close().unwrap();
-    vault.pack(vault.packs(&version).unwrap()[0]).unwrap()
+    vault.pack(vault.packs(&version).unwrap()[0], &[]).unwrap()
 }
 
 /// Two closed packs as the Vault gives them out: a small one and the first
