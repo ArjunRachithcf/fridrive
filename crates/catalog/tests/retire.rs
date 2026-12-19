@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, Jobs, KeptInVaults,
     LibraryId, MergeReport, OpBatch, Origin, Placements, RetiredStores, StoreId, StoreKind, Stores,
-    VersionId,
+    VersionId, Waiting,
 };
 
 /// A Copy kept in a Vault as a last resort is released once the Rule is
@@ -173,6 +173,7 @@ async fn setup(device: &Device) -> Setup {
     )
     .await
     .unwrap();
+    map_waiting(&device.catalog).await;
     Setup {
         vault,
         disk,
@@ -328,4 +329,20 @@ async fn a_retirement_is_an_op_kind_of_its_own() {
     let mut expected = vec![21];
     expected.extend_from_slice(&s.disk.0);
     assert_eq!(body, expected);
+}
+
+/// Records that every Copy waiting in `catalog` holds its Catalog Copy
+/// (#197), as the Device reaching their Stores does after a put.
+async fn map_waiting(catalog: &Catalog) {
+    let mut by_store: Vec<(StoreId, Vec<(VersionId, u64)>)> = Vec::new();
+    for w in catalog.read(Waiting).unwrap() {
+        match by_store.iter_mut().find(|(s, _)| *s == w.store) {
+            Some((_, copies)) => copies.push((w.version, w.recorded_ms)),
+            None => by_store.push((w.store, vec![(w.version, w.recorded_ms)])),
+        }
+    }
+    let facts = (by_store.into_iter())
+        .map(|(store, copies)| Fact::CopiesMapped { store, copies })
+        .collect();
+    catalog.record(Origin::User, facts).await.unwrap();
 }

@@ -387,7 +387,7 @@ pub(crate) async fn fetch_for_transit(
     let current = here.catalog.read(Devices).map_err(|e| fail(&e))?;
     let stores = here.catalog.read(Stores).map_err(|e| fail(&e))?;
     let worth = (stores.iter())
-        .filter(|s| placement.stores.contains(&s.store))
+        .filter(|s| placement.stores.contains(&s.store) || placement.unmapped.contains(&s.store))
         .any(|s| match &s.kind {
             StoreKind::Vault { device, .. } => {
                 current.contains(device) && !unreached.contains(device)
@@ -659,8 +659,10 @@ async fn read_from_stores(
     why: &mut Vec<String>,
 ) -> Result<Option<PathBuf>, GetError> {
     let stores = (here.catalog.read(Stores)).map_err(|e| GetError::Failed(e.to_string()))?;
+    // One waiting for its Catalog Copy too: it reads while its map is
+    // there (#197).
     let holders = (stores.into_iter())
-        .filter(|s| placement.stores.contains(&s.store))
+        .filter(|s| placement.stores.contains(&s.store) || placement.unmapped.contains(&s.store))
         .filter_map(|s| match s.kind {
             StoreKind::LocalDisk { device, path } if near && device == here.device => {
                 let store = local_disk(&here.library, s.store, path.clone());

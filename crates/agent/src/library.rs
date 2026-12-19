@@ -172,6 +172,14 @@ impl Library {
         let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
         let id = library.to_string();
         let retries = Arc::new(Retries::new(mover::retry()));
+        let copies = Arc::new(catalog_copies::CatalogCopies::new(
+            catalog.clone(),
+            vault.clone(),
+            device,
+            library_key,
+            health.clone(),
+            retries.clone(),
+        ));
         mover::start(
             home,
             get::Here {
@@ -187,19 +195,11 @@ impl Library {
             folders.clone(),
             health.clone(),
             retries.clone(),
+            copies.clone(),
             woke.subscribe(),
             stop.subscribe(),
         );
-        catalog_copies::start(
-            catalog.clone(),
-            vault.clone(),
-            device,
-            id.clone(),
-            library_key,
-            health.clone(),
-            retries.clone(),
-            stop.subscribe(),
-        );
+        catalog_copies::start(copies, id.clone(), stop.subscribe());
         mailbox::start(
             home,
             catalog.clone(),

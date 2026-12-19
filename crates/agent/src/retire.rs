@@ -77,9 +77,14 @@ impl Retiring {
 }
 
 /// How many Versions of `placements` have their only Copy in `store`:
-/// retiring it leaves them none.
+/// retiring it leaves them none that counts. A Copy waiting for its
+/// Catalog Copy (`Placement::unmapped`, #197) is one in `store`, but none
+/// elsewhere.
 pub(crate) fn only_copies(placements: &[Placement], store: StoreId) -> u64 {
-    (placements.iter()).filter(|p| p.stores == [store]).count() as u64
+    (placements.iter())
+        .filter(|p| p.stores.iter().chain(&p.unmapped).any(|&s| s == store))
+        .filter(|p| p.stores.iter().all(|&s| s == store))
+        .count() as u64
 }
 
 #[cfg(test)]
@@ -150,6 +155,7 @@ mod tests {
             file: fridrive_catalog::FileId::new(),
             version: fridrive_catalog::VersionId::new(),
             stores,
+            unmapped: vec![],
         };
         assert_eq!(
             retiring().due(Some(0), Some(30 * DAY), 90 * DAY),

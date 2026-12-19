@@ -447,6 +447,21 @@ pub enum Fact {
     /// own, so a FriDrive from before it holds it back as unreadable and
     /// keeps counting the Copy as kept, which loses nothing.
     CopyGot { version: VersionId, store: StoreId },
+    /// The Store holds a Catalog Copy, put by the Device that records
+    /// this and reaches the Store, with the record of each Copy of
+    /// `copies` there and a map of its packs, so the Store is read without
+    /// the Device that put it (#197): those Copies count from now on. Each
+    /// is named by its Version and when it was recorded held there, and
+    /// one recorded again since, as after it was lost and put again, is
+    /// left as it is, as is one not held or already counted. A Copy in a
+    /// Store that is not a Vault counts toward the Rule, and lets a
+    /// Vault's Copy kept as a last resort go, only once this is recorded
+    /// after it (`Placement::unmapped` until then). A Vault, a Store the
+    /// Catalog does not know or one another Device reaches is an error.
+    CopiesMapped {
+        store: StoreId,
+        copies: Vec<(VersionId, u64)>,
+    },
     /// A Job is wanted (ADR 0006). Recording it again changes nothing; its
     /// id with another kind, or an unknown Version or Store, is an error.
     JobWanted { job: JobId, kind: JobKind },
@@ -1343,9 +1358,15 @@ pub struct Placements;
 pub struct Placement {
     pub file: FileId,
     pub version: VersionId,
-    /// The Stores holding a Copy, in the order each Store's Copy was first
-    /// recorded; a Copy lost is left out.
+    /// The Stores holding a Copy that counts, in the order each Store's
+    /// Copy was first recorded; a Copy lost is left out.
     pub stores: Vec<StoreId>,
+    /// The Stores holding a Copy that does not count yet, as its Store
+    /// may not hold the Catalog Copy that reads it without the Device
+    /// that put it (`Fact::CopiesMapped`, #197). It can be read there all
+    /// the same while that Device is there, and the Planner plans it as
+    /// held, so it is not put again elsewhere meanwhile.
+    pub unmapped: Vec<StoreId>,
 }
 
 impl Query for Placements {}
@@ -1354,7 +1375,7 @@ impl sealed::Run for Placements {
     type Output = Vec<Placement>;
     fn run(&self, db: &Connection) -> Result<Vec<Placement>> {
         let mut stmt = db.prepare(
-            "SELECT versions.file, versions.id, copies.store FROM versions
+            "SELECT versions.file, versions.id, copies.store, copies.mapped FROM versions
              LEFT JOIN copies ON copies.version = versions.id AND copies.held = 1
              ORDER BY versions.seq, copies.rowid",
         )?;
@@ -1363,22 +1384,64 @@ impl sealed::Run for Placements {
                 FileId(r.get(0)?),
                 VersionId(r.get(1)?),
                 r.get::<_, Option<[u8; 16]>>(2)?.map(StoreId),
+                r.get::<_, Option<bool>>(3)?.unwrap_or(true),
             ))
         })?;
         let mut placements: Vec<Placement> = Vec::new();
         for row in rows {
-            let (file, version, store) = row?;
+            let (file, version, store, mapped) = row?;
             if placements.last().is_none_or(|p| p.version != version) {
                 placements.push(Placement {
                     file,
                     version,
                     stores: Vec::new(),
+                    unmapped: Vec::new(),
                 });
             }
             let last = placements.last_mut().expect("pushed above");
-            last.stores.extend(store);
+            match mapped {
+                true => last.stores.extend(store),
+                false => last.unmapped.extend(store),
+            }
         }
         Ok(placements)
+    }
+}
+
+/// Every Copy that waits for its Store's Catalog Copy
+/// (`Placement::unmapped`), in the order recorded.
+pub struct Waiting;
+
+/// A Copy that waits for its Store's Catalog Copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingCopy {
+    pub version: VersionId,
+    pub store: StoreId,
+    /// When it was recorded held there: what `Fact::CopiesMapped` names it
+    /// by, and since when it waits.
+    pub recorded_ms: u64,
+    /// The Device that recorded it.
+    pub recorded_by: Option<DeviceId>,
+}
+
+impl Query for Waiting {}
+
+impl sealed::Run for Waiting {
+    type Output = Vec<WaitingCopy>;
+    fn run(&self, db: &Connection) -> Result<Vec<WaitingCopy>> {
+        let mut stmt = db.prepare(
+            "SELECT version, store, recorded_ms, recorded_by FROM copies
+             WHERE mapped = 0 AND held = 1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WaitingCopy {
+                version: VersionId(r.get(0)?),
+                store: StoreId(r.get(1)?),
+                recorded_ms: r.get::<_, i64>(2)? as u64,
+                recorded_by: r.get::<_, Option<[u8; 32]>>(3)?.map(DeviceId),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -1810,6 +1873,9 @@ impl Catalog {
                  kept INTEGER NOT NULL DEFAULT 0,
                  -- The Device whose change set `held` last.
                  recorded_by BLOB,
+                 -- 0 while a Copy in a Store that is not a Vault waits
+                 -- for its Catalog Copy there (`CopiesMapped`, #197).
+                 mapped INTEGER NOT NULL DEFAULT 1,
                  PRIMARY KEY (version, store)
              );
              CREATE TABLE IF NOT EXISTS library (
@@ -1998,6 +2064,27 @@ impl Catalog {
             )?;
             tx.commit()?;
         }
+        // A Catalog made before a Copy waited for its Catalog Copy
+        // (#197): the tables are built again from the log, as above, so
+        // every Device counts the same Copies.
+        let has_mapped: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('copies') WHERE name = 'mapped'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_mapped {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN mapped INTEGER NOT NULL DEFAULT 1;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // For `Waiting`, which every planning round reads.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS copies_waiting ON copies (store) WHERE mapped = 0",
+            [],
+        )?;
         // For `KeptInVaults`, which every planning round reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_kept ON copies (store) WHERE kept = 1",

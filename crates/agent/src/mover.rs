@@ -40,6 +40,12 @@
 //! them. A pack only some of the Jobs cannot have put sends only those
 //! Jobs elsewhere; the others' Copies are recorded.
 //!
+//! A Copy recorded in a Store counts only once the Store holds a Catalog
+//! Copy with its record and the Vault's map of its packs, so the Store can
+//! be read without this Device (#197, see `catalog_copies`). A worker puts
+//! one once its Jobs are done, and after every `PUTS_PER_CATALOG_COPY`
+//! puts while more wait, so a long upload adds one now and then.
+//!
 //! # A Store that fails
 //!
 //! A Store that fails, such as a disk that is not connected or Proton Drive
@@ -228,7 +234,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fridrive_catalog::{
     Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
     LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, Removed, StoreId,
-    StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
+    StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions, Waiting,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_protocol::{Pinned, PinnedWhy};
@@ -237,6 +243,7 @@ use fridrive_vault::Vault;
 use tokio::sync::{Notify, watch};
 
 use crate::backoff::Retries;
+use crate::catalog_copies::CatalogCopies;
 use crate::folders::Folders;
 use crate::forget::{self, ThisDevice};
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
@@ -254,6 +261,17 @@ const PACK_WAIT: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// The most Jobs a worker takes on at once.
 const JOBS_AT_ONCE: usize = 32;
+/// How many puts of packs a worker makes before it puts a Catalog Copy in
+/// its Store, so their Copies count (#197), when it has more Jobs to do;
+/// it puts one too once its Jobs are done. A put is at most a few packs
+/// (`Reached::batch`), so on Proton Drive one Catalog Copy, at least
+/// 64 KB, goes with up to about a GB of packs.
+const PUTS_PER_CATALOG_COPY: usize = 16;
+/// How long a Copy waits for its Store's Catalog Copy before it is planned
+/// as not held (#197), as long as a Job waits before it is stuck: every
+/// Device decides it alike, from when the Copy was recorded.
+/// `FRIDRIVE_COPY_WAIT_MS` overrides it.
+const COPY_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
@@ -301,6 +319,10 @@ const CHECKED: &str = "checked-stores.json";
 /// kept there, as this Device has no whole copy to put back, and never
 /// again taken as holding a Version.
 const DAMAGED: &str = "damaged-packs.json";
+/// Where when this Device first saw each Copy wait for its Store's
+/// Catalog Copy is kept, in the home (#197): lost, a Copy waits its day
+/// again from the next start.
+const WAITING_SEEN: &str = "waiting-copies.json";
 /// Where the Versions this Device let go of in its Vault, and the Vault
 /// has not forgotten yet, are kept, in the home (ADR 0025). Lost, it costs
 /// space, never data.
@@ -393,13 +415,16 @@ pub(crate) fn ms_from_env(var: &str, default: Duration) -> Duration {
 /// and trying every Store again when `woke` says the Device woke from
 /// sleep. Keeps which pack each Store's checks read last
 /// in `home`. `folders` says which Files are at home here, whose Copies in
-/// this Vault are never released.
+/// this Vault are never released; `copies` puts the Catalog Copies that
+/// let the Copies put count.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     home: &Path,
     here: Here,
     folders: Folders,
     health: Arc<Health>,
     retries: Arc<Retries>,
+    copies: Arc<CatalogCopies>,
     mut woke: watch::Receiver<()>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -421,6 +446,10 @@ pub fn start(
         check_every: ms_from_env("FRIDRIVE_CHECK_MS", CHECK),
         proton_check_every: ms_from_env("FRIDRIVE_PROTON_CHECK_MS", PROTON_CHECK),
         retries,
+        copies,
+        copy_wait: ms_from_env("FRIDRIVE_COPY_WAIT_MS", COPY_WAIT),
+        waiting_seen: Mutex::new(read_json(&home.join(WAITING_SEEN))),
+        waiting_seen_path: home.join(WAITING_SEEN),
         state: Mutex::new(State::default()),
         turns: Mutex::new(read_turns(&turns_path)),
         turns_path,
@@ -566,7 +595,18 @@ pub fn start(
 
 /// What the Planner reads, as this Device sees it. A Copy in this Vault of
 /// a File in `at_home`, at home here, is no last resort (ADR 0017); when
-/// which are is not known, none in this Vault is.
+/// which are is not known, none in this Vault is. A Copy that has waited
+/// `copy_wait` or more for its Store's Catalog Copy is planned as not held
+/// (#197): its Store may never take one, and the Device that put it may be
+/// gone, so another Copy is put, by its Store's Device again or elsewhere.
+/// So is one in a Store this Device leaves out for refusing its Catalog
+/// Copies. It has waited since it was recorded, or since this Device first
+/// saw it wait (`seen`, kept at `seen_path` across restarts), whichever is
+/// later: a Catalog built again by the update makes Copies recorded long
+/// before wait, and they wait their day from then, while the Keeper's
+/// first round lets them count. Also returns how long until the next
+/// waiting Copy has waited that long.
+#[allow(clippy::too_many_arguments)]
 fn snapshot(
     catalog: &Catalog,
     health: &Health,
@@ -575,7 +615,8 @@ fn snapshot(
     stuck: Vec<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
     at_home: Option<&HashSet<FileId>>,
-) -> fridrive_catalog::Result<Snapshot> {
+    (copy_wait, seen, seen_path): (Duration, &Mutex<WaitingSeen>, &Path),
+) -> fridrive_catalog::Result<(Snapshot, Option<Duration>)> {
     // Several reads, not one: a write between them makes the plan stale, and
     // that write wakes the Planner again. A move to a Store that is gone
     // fails, and a Copy recorded twice changes nothing.
@@ -586,7 +627,55 @@ fn snapshot(
         .collect();
     passed_over.sort();
     passed_over.dedup();
-    let placements = catalog.read(Placements)?;
+    let mut placements = catalog.read(Placements)?;
+    let now = now_ms();
+    let wait = copy_wait.as_millis() as u64;
+    let mut too_long = HashSet::new();
+    let mut waits: Option<Duration> = None;
+    let waiting = catalog.read(Waiting)?;
+    let mut seen = lock(seen);
+    let key =
+        |w: &fridrive_catalog::WaitingCopy| format!("{} {} {}", w.version, w.store, w.recorded_ms);
+    let current: HashSet<String> = waiting.iter().map(key).collect();
+    let before = seen.len();
+    seen.retain(|copy, _| current.contains(copy));
+    let mut changed = seen.len() != before;
+    for w in waiting {
+        let first = *seen.entry(key(&w)).or_insert_with(|| {
+            changed = true;
+            now
+        });
+        // In a Store this Device leaves out for refusing Catalog Copies,
+        // it may never count: put again elsewhere now.
+        if health.catalog_refusing(w.store) {
+            too_long.insert((w.version, w.store));
+            continue;
+        }
+        match (w.recorded_ms.max(first) + wait)
+            .checked_sub(now)
+            .filter(|&left| left > 0)
+        {
+            None => {
+                too_long.insert((w.version, w.store));
+            }
+            Some(left) => {
+                let left = Duration::from_millis(left);
+                waits = Some(waits.map_or(left, |w| w.min(left)));
+            }
+        }
+    }
+    // Kept across restarts, so a Device off every night still sees a Copy
+    // wait its whole day.
+    if changed {
+        write_json(seen_path, &*seen);
+    }
+    drop(seen);
+    if !too_long.is_empty() {
+        for p in &mut placements {
+            let version = p.version;
+            p.unmapped.retain(|&s| !too_long.contains(&(version, s)));
+        }
+    }
     let mine = (stores.iter())
         .find(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
         .map(|s| s.store);
@@ -597,7 +686,7 @@ fn snapshot(
     let kept = (catalog.read(KeptInVaults)?.into_iter())
         .filter(|(version, store)| Some(*store) != mine || !home.contains(version))
         .collect();
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         device,
         rule: catalog.read(LibraryRule)?,
         stores,
@@ -608,8 +697,14 @@ fn snapshot(
         passed_over,
         stuck,
         kept,
-    })
+    };
+    Ok((snapshot, waits))
 }
+
+/// When this Device first saw each Copy wait for its Catalog Copy, by
+/// Version, Store and when it was recorded, in milliseconds since the Unix
+/// epoch (`snapshot`).
+type WaitingSeen = HashMap<String, u64>;
 
 /// What the planning side and the workers share.
 struct Shared {
@@ -629,6 +724,15 @@ struct Shared {
     health: Arc<Health>,
     /// How long each Store that failed is left out.
     retries: Arc<Retries>,
+    /// Puts the Catalog Copy that lets the Copies put count.
+    copies: Arc<CatalogCopies>,
+    /// How long a Copy waits for its Store's Catalog Copy before it is
+    /// planned as not held (`snapshot`).
+    copy_wait: Duration,
+    /// When this Agent first saw each Copy wait, by Version, Store and
+    /// when it was recorded (`snapshot`).
+    waiting_seen: Mutex<WaitingSeen>,
+    waiting_seen_path: PathBuf,
     retry: Duration,
     check_every: Duration,
     proton_check_every: Duration,
@@ -801,13 +905,23 @@ impl Shared {
 
     /// The Stores left out of the plan for now, and those left out for
     /// one Version. A Store found unusable stays out until it is usable,
-    /// however long that takes and whatever wakes the Mover.
+    /// however long that takes and whatever wakes the Mover, and so does
+    /// one that refused the last two Catalog Copies, whose Copies would not
+    /// count (#197), until it takes one: the Catalog Copies' own tries, which
+    /// wait longer each time it refuses again, tell.
     fn left_out(&self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
         let retry = self.retry;
+        // Read before the state is held, as `wake_workers` holds the
+        // workers and then the state.
+        let workers: Vec<StoreId> = lock(&self.workers).keys().copied().collect();
+        let refusing: Vec<StoreId> = (workers.into_iter())
+            .filter(|&s| self.health.catalog_refusing(s))
+            .collect();
         let mut state = lock(&self.state);
         state.refused.retain(|_, at| at.elapsed() < retry);
         (
             (self.retries.out().into_iter())
+                .chain(refusing)
                 .chain(state.unusable.iter().copied())
                 .collect::<HashSet<_>>()
                 .into_iter()
@@ -997,6 +1111,7 @@ impl Shared {
                 fetch_after: None,
                 transit: HashMap::new(),
                 transit_packs: HashSet::new(),
+                puts_uncounted: 0,
             };
             tokio::runtime::Handle::current().spawn(work(worker, woken, self.stop.clone()));
             workers.insert(record.store, wake);
@@ -1193,7 +1308,7 @@ impl Mover {
             // Store working through a backlog.
             let progress = self.shared.catalog.read(JobProgress)?;
             let (stuck, sticking) = self.shared.health.stuck(&jobs, &progress);
-            let snapshot = snapshot(
+            let (snapshot, waits) = snapshot(
                 &self.shared.catalog,
                 &self.shared.health,
                 self.shared.device,
@@ -1201,7 +1316,14 @@ impl Mover {
                 stuck,
                 &heard,
                 at_home.as_ref(),
+                (
+                    self.shared.copy_wait,
+                    &self.shared.waiting_seen,
+                    &self.shared.waiting_seen_path,
+                ),
             )?;
+            // So may a Copy wait too long for its Catalog Copy.
+            let sticking = [sticking, waits].into_iter().flatten().min();
             Ok((jobs, snapshot, heard, sticking))
         });
         let again = match read {
@@ -2076,6 +2198,9 @@ struct Worker {
     transit: HashMap<JobId, Vec<u32>>,
     /// Every transit pack this worker made whose file is still there.
     transit_packs: HashSet<u32>,
+    /// The puts of packs whose Copies were recorded since the Store last
+    /// took a Catalog Copy from this worker: they count once it does.
+    puts_uncounted: usize,
 }
 
 /// Runs `worker` until the Agent stops or this Device no longer reaches
@@ -2169,10 +2294,14 @@ impl Worker {
             Ok(Some(lease)) => lease,
             Ok(None) if self.skipped.is_empty() && fetch_now => {
                 self.catalog_waited = None;
+                self.count_puts(&store);
                 return Next::After(check_due);
             }
             // Looked at again once what was passed over may be tried.
-            Ok(None) => return Next::After(shared.retry.min(check_due)),
+            Ok(None) => {
+                self.count_puts(&store);
+                return Next::After(shared.retry.min(check_due));
+            }
             Err(e) => {
                 self.say(format!("cannot claim a Job for Store {}: {e}", self.store));
                 return Next::After(self.catalog_wait());
@@ -2224,6 +2353,7 @@ impl Worker {
                 shared.reached(self.store);
                 self.said = None;
                 self.catalog_waited = None;
+                self.put_counted(&store);
                 Next::Again
             }
             // Nothing was put: nothing shows the Store works.
@@ -2388,6 +2518,7 @@ impl Worker {
                 shared.reached(self.store);
                 self.said = None;
                 self.catalog_waited = None;
+                self.put_counted(store);
                 Next::Again
             }
             Ok(false) | Err(Failed::Lost) => Next::Again,
@@ -2562,6 +2693,32 @@ impl Worker {
             .filter(|n| !self.put.contains_key(n))
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// Counts a put whose Copies were recorded: every
+    /// `PUTS_PER_CATALOG_COPY` of them, the Store is given a Catalog Copy
+    /// so they count.
+    fn put_counted(&mut self, store: &Reached) {
+        self.puts_uncounted += 1;
+        if self.puts_uncounted >= PUTS_PER_CATALOG_COPY {
+            self.count_puts(store);
+        }
+    }
+
+    /// Gives the Store a Catalog Copy holding the Copies this worker
+    /// recorded there, so they count (#197), if any wait for one. One that
+    /// fails is tried again at the next put, or by the Keeper's round.
+    fn count_puts(&mut self, store: &Reached) {
+        if self.puts_uncounted == 0 {
+            return;
+        }
+        let copies = self.shared.copies.clone();
+        let given = (copies.now())
+            .map_err(crate::catalog_copies::Failed::Catalog)
+            .and_then(|now| copies.give(self.store, store, &now, &mut None, true));
+        if given.is_ok() {
+            self.puts_uncounted = 0;
+        }
     }
 
     /// Logs `why`, unless it was the last thing logged.
@@ -2866,9 +3023,11 @@ impl Worker {
             }
         };
         shared.listed(record.store, &self.skipped);
+        // Those waiting for their Catalog Copy too: one put again now
+        // counts once it is there.
         let copies: Vec<&Placement> = placements
             .iter()
-            .filter(|p| p.stores.contains(&record.store))
+            .filter(|p| p.stores.contains(&record.store) || p.unmapped.contains(&record.store))
             .collect();
         if copies.is_empty() {
             return Ok((lost, true));

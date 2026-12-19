@@ -55,7 +55,7 @@ use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
     JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
     RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
-    Versions,
+    Versions, Waiting,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -344,8 +344,8 @@ impl Agent {
         .map_err(internal)
     }
 
-    /// The Alerts, the most pressing first: this Device's Stores failing
-    /// or unreached for long, and the Rule when the Stores cannot meet it,
+    /// The Alerts, the most pressing first: this Device's Stores failing,
+    /// refusing its Catalog Copy, or unreached for long, and the Rule when the Stores cannot meet it,
     /// whose `unmeetable` is given.
     fn alerts(
         &self,
@@ -375,6 +375,28 @@ impl Agent {
                 })
             })
             .collect();
+        // Only this Device puts its Catalog Copy in its own Stores.
+        alerts.extend(
+            (stores.iter())
+                .filter(|s| s.kind.device() == library.device)
+                .filter(|s| !matches!(s.kind, StoreKind::Vault { .. }))
+                .filter_map(|s| {
+                    let (since_ms, why) = library.health.catalog_alert(s.store)?;
+                    Some(Alert {
+                        id: format!("catalog_copy_failing:{}", s.store),
+                        kind: AlertKind::CatalogCopyFailing,
+                        what: format!("The Catalog cannot be put in {}", store_name(&s.kind)),
+                        since_ms,
+                        why: format!(
+                            "{why}. The Copies put there since do not count until it is, \
+                             and the Library cannot be recovered from it with the changes \
+                             since"
+                        ),
+                        store: Some(s.store.to_string()),
+                        data: AlertData::default(),
+                    })
+                }),
+        );
         alerts.extend(retiring_alerts(library, stores, now_ms)?);
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
         match (rule, unmeetable) {
@@ -408,6 +430,7 @@ impl Agent {
         mut own_disk: impl FnMut(&StoreRecord) -> bool,
     ) -> Result<Vec<StoreStatus>, fridrive_catalog::Error> {
         let last_copies = library.catalog.read(LastCopies)?;
+        let waiting = library.catalog.read(Waiting)?;
         Ok(stores
             .into_iter()
             .map(|s| {
@@ -427,6 +450,7 @@ impl Agent {
                 StoreStatus {
                     id: s.store.to_string(),
                     copies_to_put: to_put.len() as u64,
+                    copies_waiting: waiting.iter().filter(|w| w.store == s.store).count() as u64,
                     putting: to_put
                         .iter()
                         .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
@@ -1880,7 +1904,7 @@ impl Agent {
             }));
         }
         let copies_lost = (placements.iter())
-            .filter(|p| p.stores.contains(&record.store))
+            .filter(|p| p.stores.contains(&record.store) || p.unmapped.contains(&record.store))
             .count() as u64;
         library
             .catalog

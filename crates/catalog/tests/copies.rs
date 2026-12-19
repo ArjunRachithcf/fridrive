@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_catalog::{
     AllVersions, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, HeldIn, LastCopies,
     LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind,
-    StoreRecord, Stores, VersionId, VersionIds,
+    StoreRecord, Stores, VersionId, VersionIds, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -43,6 +43,15 @@ fn vault() -> StoreKind {
 fn disk(path: &str) -> StoreKind {
     StoreKind::LocalDisk {
         device: ME,
+        path: PathBuf::from(path),
+    }
+}
+
+/// A disk Store the Device of `catalog` reaches, so it records the
+/// Catalog Copies it puts there (`Fact::CopiesMapped`).
+fn own_disk(_catalog: &Catalog, path: &str) -> StoreKind {
+    StoreKind::LocalDisk {
+        device: DeviceKey::from_bytes(&[7; 32]).device(),
         path: PathBuf::from(path),
     }
 }
@@ -228,7 +237,7 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
             },
             Fact::StoreAdded {
                 store: disk_store,
-                kind: disk("/media/backup"),
+                kind: own_disk(&catalog, "/media/backup"),
             },
             Fact::RuleSet {
                 min_copies: 2,
@@ -248,7 +257,8 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
         Placement {
             file,
             version,
-            stores: vec![]
+            stores: vec![],
+            unmapped: vec![],
         }
     );
     assert_eq!(
@@ -269,8 +279,18 @@ async fn only_copies_in_a_store_count_toward_the_rule() {
         1
     );
 
+    // Not before the disk holds the Catalog Copy that reads it (#197).
     record(&catalog, vec![copy(disk_store)]).await.unwrap();
+    assert_eq!(placement().stores, vec![vault_store]);
+    assert_eq!(placement().unmapped, vec![disk_store]);
+    assert_eq!(
+        rule.missing(&placement(), &catalog.read(Stores).unwrap()),
+        1
+    );
+
+    map_waiting(&catalog).await;
     assert_eq!(placement().stores, vec![vault_store, disk_store]);
+    assert!(placement().unmapped.is_empty());
     assert_eq!(
         rule.missing(&placement(), &catalog.read(Stores).unwrap()),
         0
@@ -387,7 +407,7 @@ async fn a_moved_store_keeps_its_copies() {
         catalog.read(Stores).unwrap()[0].kind,
         disk("/run/media/me/BACKUP1")
     );
-    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+    assert_eq!(catalog.read(Placements).unwrap()[0].unmapped, vec![store]);
 
     // Not onto another Store's folder, and only a local disk moves.
     assert!(
@@ -469,7 +489,7 @@ async fn a_store_reached_by_another_device_keeps_its_copies() {
             path: PathBuf::from("/media/backup")
         }
     );
-    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+    assert_eq!(catalog.read(Placements).unwrap()[0].unmapped, vec![store]);
 
     // Another Device takes it in the same way.
     let other = Catalog::open(
@@ -567,7 +587,7 @@ async fn a_proton_store_reached_by_another_device_keeps_its_copies() {
     let stores = catalog.read(Stores).unwrap();
     let reached_now = stores.iter().find(|s| s.store == store).unwrap();
     assert_eq!(reached_now.kind, proton(new, "/my-files/FriDrive"));
-    assert_eq!(catalog.read(Placements).unwrap()[0].stores, vec![store]);
+    assert_eq!(catalog.read(Placements).unwrap()[0].unmapped, vec![store]);
 
     // Another Device takes it in the same way.
     let other = Catalog::open(
@@ -638,7 +658,7 @@ async fn a_lost_copy_no_longer_counts() {
             },
             Fact::StoreAdded {
                 store: disk_store,
-                kind: disk("/media/backup"),
+                kind: own_disk(&catalog, "/media/backup"),
             },
             Fact::RuleSet {
                 min_copies: 2,
@@ -654,6 +674,7 @@ async fn a_lost_copy_no_longer_counts() {
     record(&catalog, vec![copy(vault_store), copy(disk_store)])
         .await
         .unwrap();
+    map_waiting(&catalog).await;
 
     let lost = Fact::CopyLost {
         version,
@@ -677,8 +698,13 @@ async fn a_lost_copy_no_longer_counts() {
         vec![vault_store]
     );
 
-    // Copied again, it counts again.
+    // Copied again, it counts again once its Catalog Copy is there.
     record(&catalog, vec![copy(disk_store)]).await.unwrap();
+    assert_eq!(
+        catalog.read(Placements).unwrap()[0].unmapped,
+        vec![disk_store]
+    );
+    map_waiting(&catalog).await;
     assert_eq!(
         catalog.read(Placements).unwrap()[0].stores,
         vec![vault_store, disk_store]
@@ -996,4 +1022,20 @@ async fn held_in_tells_which_versions_a_store_holds_a_copy_of() {
     }))
     .unwrap();
     assert_eq!(held, HashSet::from([kept]));
+}
+
+/// Records that every Copy waiting in `catalog` holds its Catalog Copy
+/// (#197), as the Device reaching their Stores does after a put.
+async fn map_waiting(catalog: &Catalog) {
+    let mut by_store: Vec<(StoreId, Vec<(VersionId, u64)>)> = Vec::new();
+    for w in catalog.read(Waiting).unwrap() {
+        match by_store.iter_mut().find(|(s, _)| *s == w.store) {
+            Some((_, copies)) => copies.push((w.version, w.recorded_ms)),
+            None => by_store.push((w.store, vec![(w.version, w.recorded_ms)])),
+        }
+    }
+    let facts = (by_store.into_iter())
+        .map(|(store, copies)| Fact::CopiesMapped { store, copies })
+        .collect();
+    catalog.record(Origin::User, facts).await.unwrap();
 }

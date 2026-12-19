@@ -70,6 +70,12 @@ impl Retries {
         self.again.send_replace(());
     }
 
+    /// Wakes all that plan with the Stores, as when one is left out for
+    /// another reason than its waits, such as refusing Catalog Copies.
+    pub(crate) fn wake(&self) {
+        self.again.send_replace(());
+    }
+
     /// Changes each time a Store left out may be tried now.
     pub(crate) fn tried_again(&self) -> watch::Receiver<()> {
         self.again.subscribe()

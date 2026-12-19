@@ -8,7 +8,7 @@ use std::time::Duration;
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs,
     KeptInVaults, LibraryId, LibraryRule, Origin, Placements, Rule, StoreId, StoreKind, Stores,
-    VersionId,
+    VersionId, Waiting, WaitingCopy,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -191,6 +191,8 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     ])
     .await
     .unwrap();
+    // The disk holds the Catalog Copy that reads it (#197).
+    map_waiting(&a.catalog).await;
     let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(
         rule,
@@ -212,6 +214,7 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     }])
     .await
     .unwrap();
+    map_waiting(&a.catalog).await;
     assert!(!rule.lacks_offsite(&placement(), &stores));
     assert_eq!(rule.missing(&placement(), &stores), 0);
 
@@ -225,6 +228,219 @@ async fn a_rule_can_ask_for_an_offsite_copy() {
     .unwrap();
     let rule = a.catalog.read(LibraryRule).unwrap().unwrap();
     assert_eq!(rule.offsite, 0);
+}
+
+/// The Copies waiting in `device`'s Catalog, by Version and Store.
+fn waiting(device: &Device) -> Vec<(VersionId, StoreId)> {
+    (device.catalog.read(Waiting).unwrap().into_iter())
+        .map(|w| (w.version, w.store))
+        .collect()
+}
+
+/// `CopiesMapped` for every Copy waiting in `device`'s Catalog in `store`,
+/// as it names them now.
+fn mapped(device: &Device, store: StoreId) -> Fact {
+    let copies = (device.catalog.read(Waiting).unwrap().into_iter())
+        .filter(|w| w.store == store)
+        .map(|w| (w.version, w.recorded_ms))
+        .collect();
+    Fact::CopiesMapped { store, copies }
+}
+
+/// A Copy in a Store counts on every Device once the Device that reaches
+/// the Store says the Store holds the Catalog Copy that reads it (#197),
+/// and only that Device can say so.
+#[tokio::test]
+async fn a_copy_in_a_store_counts_once_its_catalog_copy_is_there() {
+    let (a, b) = two().await;
+    let (version, proton, _) = copy_job(&a).await;
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    send(&a, &b).await;
+    for device in [&a, &b] {
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![]);
+        assert_eq!(placement.unmapped, vec![proton]);
+        assert_eq!(waiting(device), vec![(version, proton)]);
+    }
+    let recorded_ms = a.catalog.read(Waiting).unwrap()[0].recorded_ms;
+    assert_eq!(
+        a.catalog.read(Waiting).unwrap(),
+        vec![WaitingCopy {
+            version,
+            store: proton,
+            recorded_ms,
+            recorded_by: Some(id(1)),
+        }]
+    );
+    // B does not reach the Store, so cannot say what it holds.
+    assert!(b.record(vec![mapped(&b, proton)]).await.is_err());
+
+    a.record(vec![mapped(&a, proton)]).await.unwrap();
+    send(&a, &b).await;
+    for device in [&a, &b] {
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![proton]);
+        assert_eq!(placement.unmapped, vec![]);
+        assert_eq!(waiting(device), vec![]);
+    }
+
+    // Lost and put again, it waits for a Catalog Copy again.
+    a.at(2_000);
+    a.record(vec![Fact::CopyLost {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    a.at(3_000);
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    assert_eq!(waiting(&a), vec![(version, proton)]);
+}
+
+/// A Catalog Copy put while its Copy was lost and put again names the
+/// Copy as it was when read: the Copy put again, whose map it may lack,
+/// still waits.
+#[tokio::test]
+async fn a_catalog_copy_read_before_a_copy_was_put_again_does_not_count_it() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, _) = copy_job(&a).await;
+    let copy = Fact::CopyAdded {
+        version,
+        store: proton,
+    };
+    a.record(vec![copy.clone()]).await.unwrap();
+    let read = mapped(&a, proton);
+    a.at(2_000);
+    let lost = Fact::CopyLost {
+        version,
+        store: proton,
+    };
+    a.record(vec![lost]).await.unwrap();
+    a.at(3_000);
+    a.record(vec![copy]).await.unwrap();
+    a.record(vec![read]).await.unwrap();
+    assert_eq!(waiting(&a), vec![(version, proton)]);
+}
+
+/// A Store reached by another Device now, as a disk moved to it or a
+/// recovered Device taking over a Proton Store (ADR 0023): the Device
+/// reaching it now counts the Copies the other recorded there (#197).
+#[tokio::test]
+async fn the_device_reaching_a_store_now_counts_the_copies_another_recorded_there() {
+    let (a, b) = two().await;
+    let (version, proton, _) = copy_job(&a).await;
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    send(&a, &b).await;
+    b.at(2_000);
+    b.record(vec![Fact::ProtonReached {
+        store: proton,
+        device: id(2),
+        folder: "/my-files/FriDrive".into(),
+    }])
+    .await
+    .unwrap();
+    send(&b, &a).await;
+    // A reaches it no more.
+    assert!(a.record(vec![mapped(&a, proton)]).await.is_err());
+
+    b.record(vec![mapped(&b, proton)]).await.unwrap();
+    send(&b, &a).await;
+    for device in [&a, &b] {
+        assert_eq!(waiting(device), vec![]);
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![proton]);
+    }
+}
+
+/// Another Device's loss of the Copy, merged after the Copy was counted
+/// but stamped between, leaves it lost on every Device.
+#[tokio::test]
+async fn a_loss_merged_out_of_order_between_a_copy_and_its_count_leaves_it_lost() {
+    let (a, b) = two().await;
+    let (version, proton, _) = copy_job(&a).await;
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    send(&a, &b).await;
+    b.at(2_000);
+    b.record(vec![Fact::CopyLost {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    a.at(3_000);
+    a.record(vec![mapped(&a, proton)]).await.unwrap();
+    send(&a, &b).await;
+    send(&b, &a).await;
+    for device in [&a, &b] {
+        let placement = device.catalog.read(Placements).unwrap().remove(0);
+        assert_eq!(placement.stores, vec![]);
+        assert_eq!(placement.unmapped, vec![]);
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_made_before_copies_waited_for_their_catalog_copy_makes_them_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        let catalog = Catalog::open(
+            Db::File(path.clone()),
+            LIBRARY,
+            DeviceKey::from_bytes(&[1; 32]),
+            clock.clone(),
+        )
+        .unwrap();
+        Device { catalog, clock }
+    };
+    let a = open();
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, _) = copy_job(&a).await;
+    a.record(vec![Fact::CopyAdded {
+        version,
+        store: proton,
+    }])
+    .await
+    .unwrap();
+    drop(a);
+    // As a Catalog made before Copies waited, where the Copy counted.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX copies_waiting; ALTER TABLE copies DROP COLUMN mapped")
+        .unwrap();
+    drop(db);
+
+    // Built again from the log, as on every Device: the Copy waits until
+    // the Device reaching its Store puts its Catalog Copy there.
+    let again = open();
+    assert_eq!(waiting(&again), vec![(version, proton)]);
+    again.record(vec![mapped(&again, proton)]).await.unwrap();
+    let placement = again.catalog.read(Placements).unwrap().remove(0);
+    assert_eq!(placement.stores, vec![proton]);
 }
 
 #[tokio::test]
@@ -284,7 +500,11 @@ async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
         .unwrap();
     assert!(still_held);
     assert_eq!(a.catalog.read(Jobs).unwrap(), vec![]);
-    assert_eq!(a.catalog.read(Placements).unwrap()[0].stores, vec![proton]);
+    // Counted once Proton holds the Catalog Copy that reads it (#197).
+    assert_eq!(
+        a.catalog.read(Placements).unwrap()[0].unmapped,
+        vec![proton]
+    );
     // An ended Job is claimed by no one again.
     assert_eq!(a.catalog.claim(|_| true, LEASE).await.unwrap(), None);
 }
@@ -833,4 +1053,20 @@ async fn a_copy_got_is_an_op_kind_of_its_own() {
     expected.extend_from_slice(&version.0);
     expected.extend_from_slice(&vault.0);
     assert_eq!(&bytes[at + 8..at + 8 + len], expected);
+}
+
+/// Records that every Copy waiting in `catalog` holds its Catalog Copy
+/// (#197), as the Device reaching their Stores does after a put.
+async fn map_waiting(catalog: &Catalog) {
+    let mut by_store: Vec<(StoreId, Vec<(VersionId, u64)>)> = Vec::new();
+    for w in catalog.read(Waiting).unwrap() {
+        match by_store.iter_mut().find(|(s, _)| *s == w.store) {
+            Some((_, copies)) => copies.push((w.version, w.recorded_ms)),
+            None => by_store.push((w.store, vec![(w.version, w.recorded_ms)])),
+        }
+    }
+    let facts = (by_store.into_iter())
+        .map(|(store, copies)| Fact::CopiesMapped { store, copies })
+        .collect();
+    catalog.record(Origin::User, facts).await.unwrap();
 }
