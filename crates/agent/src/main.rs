@@ -3148,7 +3148,8 @@ fn too_many_calls() -> RpcError {
 }
 
 /// The calls `start` runs as operations (ADR 0026), and whether each can
-/// stop: a folder added is watched from the moment it is asked.
+/// stop: a folder added is watched from the moment it is asked, and a
+/// restore, a join or an approval goes on once asked.
 fn operation(method: &str) -> Option<bool> {
     match method {
         method::GET
@@ -3156,7 +3157,7 @@ fn operation(method: &str) -> Option<bool> {
         | method::ADD_PROTON_STORE
         | method::PROTON_SIGN_IN
         | method::JOIN_FINISH => Some(true),
-        method::ADD | method::RESTORE | method::JOIN => Some(false),
+        method::ADD | method::RESTORE | method::JOIN | method::APPROVE => Some(false),
         _ => None,
     }
 }
@@ -3402,10 +3403,14 @@ fn cancel(calls: &Calls, params: Value) -> Result<Value, RpcError> {
 /// One JSON-RPC 2.0 request: its id (none for a notification, which gets
 /// no reply), method and parameters; or the reply refusing it.
 fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Box<Response>> {
-    let mut message: Value = serde_json::from_slice(line).map_err(|e| {
+    let not_json = |e: serde_json::Error| {
         let error = rpc_error(RpcError::PARSE_ERROR, Reason::NotJson, e.to_string());
         Box::new(Response::err(Value::Null, error))
-    })?;
+    };
+    // A `Value` keeps the last of a key given twice; which one a call acts
+    // on must not hang on that, as for a path's `bytes` (ADR 0026).
+    serde_json::from_slice::<KeysOnce>(line).map_err(not_json)?;
+    let mut message: Value = serde_json::from_slice(line).map_err(not_json)?;
     // Taken out, so the message keeps no copy of what `handle` wipes.
     let params = message.get_mut("params").map(Value::take);
     let id = message.get("id").cloned();
@@ -3424,6 +3429,60 @@ fn request(line: &[u8]) -> Result<(Option<Value>, String, Value), Box<Response>>
         return Err(Box::new(Response::err(id.unwrap_or(Value::Null), error)));
     };
     Ok((id, method.to_owned(), params.unwrap_or(Value::Null)))
+}
+
+/// JSON with no key given twice in one object, read for that alone.
+struct KeysOnce;
+
+impl<'de> serde::Deserialize<'de> for KeysOnce {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<KeysOnce, D::Error> {
+        d.deserialize_any(KeysOnce)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KeysOnce {
+    type Value = KeysOnce;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON with no key given twice in one object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<KeysOnce, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!(
+                    "the key `{key}` is given twice in one object"
+                )));
+            }
+            map.next_value::<KeysOnce>()?;
+        }
+        Ok(KeysOnce)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<KeysOnce, A::Error> {
+        while seq.next_element::<KeysOnce>()?.is_some() {}
+        Ok(KeysOnce)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
+    fn visit_unit<E>(self) -> Result<KeysOnce, E> {
+        Ok(KeysOnce)
+    }
 }
 
 /// Every error the Agent sends names its reason (ADR 0026).

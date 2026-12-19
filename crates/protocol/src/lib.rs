@@ -111,13 +111,22 @@ pub mod wire_path {
             Ok(PathBuf::from(text))
         }
 
+        /// Only `bytes` and `display`, each once: a path is acted on, so
+        /// what it is never depends on which of two keys came last, nor
+        /// on a key this side cannot read.
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PathBuf, A::Error> {
-            let mut bytes = None;
+            let (mut bytes, mut display) = (None, false);
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
+                    "bytes" if bytes.is_some() => return Err(de::Error::duplicate_field("bytes")),
                     "bytes" => bytes = Some(map.next_value::<String>()?),
-                    // `display` is for showing; the bytes are the path.
-                    _ => drop(map.next_value::<de::IgnoredAny>()?),
+                    "display" if display => return Err(de::Error::duplicate_field("display")),
+                    // For showing; the bytes are the path.
+                    "display" => {
+                        map.next_value::<String>()?;
+                        display = true;
+                    }
+                    other => return Err(de::Error::unknown_field(other, &["bytes", "display"])),
                 }
             }
             let bytes = bytes.ok_or_else(|| de::Error::missing_field("bytes"))?;
@@ -3123,9 +3132,12 @@ impl Client {
     }
 
     /// `method` as an operation, waited for; made as a plain call to an
-    /// Agent from before operations, which knows no `start`. Which it is
-    /// is asked first, so `recover`'s Recovery phrase never goes to an
-    /// Agent that would drop it unwiped.
+    /// Agent from before operations, which knows no `start`, or from
+    /// before `method` was one, which refuses to start it
+    /// (`Reason::NotAnOperation`), as one not restarted since `fri` was
+    /// updated does for `restore`, `join` and `approve`. Whether it runs
+    /// operations is asked first, so `recover`'s Recovery phrase never goes
+    /// to an Agent that would drop it unwiped.
     async fn operation<T: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -3142,8 +3154,21 @@ impl Client {
         if !knows {
             return self.call_within(method, params, None).await;
         }
-        let operation = self.start(method, params).await?;
-        self.wait(&operation, |_, _, _| {}).await
+        // Kept for the plain call, and wiped if none is made.
+        let mut kept = params.clone();
+        match self.start(method, params).await {
+            Ok(operation) => {
+                wipe(&mut kept);
+                self.wait(&operation, |_, _, _| {}).await
+            }
+            Err(ClientError::Rpc(e)) if e.reason() == Reason::NotAnOperation => {
+                self.call_within(method, kept, None).await
+            }
+            Err(e) => {
+                wipe(&mut kept);
+                Err(e)
+            }
+        }
     }
 
     /// Whether the Agent runs operations: one from before knows no
@@ -3380,7 +3405,8 @@ impl Client {
             code: code.to_owned(),
             replacing: replacing.map(str::to_owned),
         };
-        self.call(
+        // It waits for the Device joining to take the Library.
+        self.operation(
             method::APPROVE,
             serde_json::to_value(params).expect("serialises"),
         )

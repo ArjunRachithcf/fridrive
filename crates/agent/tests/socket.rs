@@ -182,6 +182,32 @@ async fn json_rpc_errors_follow_the_spec() {
     assert!(replies[2]["result"].is_object());
 }
 
+/// A key given twice in one object is refused, wherever it is, as JSON
+/// leaves open which counts: a path's `bytes` above all (ADR 0026,
+/// point 17).
+#[tokio::test]
+async fn a_key_given_twice_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = start(home.path()).await;
+    let replies = raw(
+        &agent.socket,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"versions\",\"params\":\
+          {\"file\":{\"display\":\"a\",\"bytes\":\"L3cvYQ==\",\"bytes\":\"L3cvYg==\"}}}\n\
+          {\"jsonrpc\":\"2.0\",\"id\":2,\"id\":3,\"method\":\"status\"}\n\
+          {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"status\"}\n",
+        3,
+    )
+    .await;
+    for refused in &replies[..2] {
+        assert_eq!(refused["error"]["code"], RpcError::PARSE_ERROR, "{refused}");
+        assert_eq!(refused["error"]["data"]["reason"], "not_json");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("given twice"), "{message}");
+    }
+    assert_eq!(replies[2]["id"], 4);
+    assert!(replies[2]["result"].is_object());
+}
+
 #[tokio::test]
 async fn an_overlong_request_is_refused() {
     let home = tempfile::tempdir().unwrap();

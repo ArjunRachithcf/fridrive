@@ -412,3 +412,70 @@ async fn a_call_the_agent_never_answers_fails_after_the_timeout() {
         Err(ClientError::Unanswered)
     ));
 }
+
+/// An Agent not restarted since `fri` was updated runs operations, but
+/// not `restore`, `join` or `approve`, which it refuses to start
+/// (`not_an_operation`): each is then made as a plain call, with the same
+/// parameters, waited for past the plain calls' limit, as it may take long.
+#[tokio::test]
+async fn a_call_the_agent_cannot_start_is_made_plainly_without_a_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (sent, plain) = std::sync::mpsc::channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let id = request["id"].clone();
+            let refused = |code: i64, reason: &str| {
+                let error = json!({"code": code, "message": "no", "data": {"reason": reason}});
+                json!({"jsonrpc": "2.0", "id": id, "error": error})
+            };
+            let reply = match request["method"].as_str().unwrap() {
+                "hello" => json!({"jsonrpc": "2.0", "id": id,
+                    "result": {"protocol": PROTOCOL_VERSION}}),
+                "cancel" => refused(-32004, "no_such_operation"),
+                "start" => refused(-32602, "not_an_operation"),
+                method => {
+                    sent.send((method.to_owned(), request["params"].clone()))
+                        .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    let result = match method {
+                        "restore" => json!({"path": "/w/a.txt", "from_ms": 1,
+                            "put_back": false, "already_newest": false}),
+                        "join" => json!({"code": "123-456"}),
+                        "approve" => json!({"device": "ab"}),
+                        other => panic!("the client called {other}"),
+                    };
+                    json!({"jsonrpc": "2.0", "id": id, "result": result})
+                }
+            };
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut client = Client::connect(&socket).await.unwrap();
+    client.set_timeout(std::time::Duration::from_millis(200));
+
+    let restored = client.restore(Path::new("/w/a.txt"), 1).await.unwrap();
+    assert_eq!(restored.from_ms, 1);
+    assert_eq!(
+        plain.recv().unwrap(),
+        ("restore".into(), json!({"file": "/w/a.txt", "at_ms": 1}))
+    );
+    assert_eq!(client.join("fri123").await.unwrap().code, "123-456");
+    assert_eq!(
+        plain.recv().unwrap(),
+        ("join".into(), json!({"ticket": "fri123"}))
+    );
+    assert_eq!(client.approve("123456", None).await.unwrap().device, "ab");
+    assert_eq!(
+        plain.recv().unwrap(),
+        ("approve".into(), json!({"code": "123456"}))
+    );
+}
