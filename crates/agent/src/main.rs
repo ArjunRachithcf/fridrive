@@ -1447,6 +1447,35 @@ impl Agent {
         }))
     }
 
+    /// The request to join out, with its gate and its wait, and `op`
+    /// stopping by that gate from now on; one that ended already, or none
+    /// out, ends `op` at once, which so no longer stops.
+    async fn hand_join(
+        &self,
+        op: &Op,
+    ) -> Option<(u64, Arc<operations::Gate>, tokio::task::AbortHandle)> {
+        let joining = self.joining.lock().await;
+        let Some(j) = joining.as_ref() else {
+            let _ = op.gate.commit();
+            return None;
+        };
+        if self.joins.outcome(j.id).is_none() {
+            op.gate.hand_to(j.gate.clone());
+        } else {
+            let _ = op.gate.commit();
+        }
+        Some((j.id, j.gate.clone(), j.waiting.abort_handle()))
+    }
+
+    /// Settles what a cancel of the operation `op`, started as `method`,
+    /// does, where that is not settled when it is made: `start` replies
+    /// only after, so a `cancel` sent at once is answered truly (#195).
+    async fn settle(&self, method: &str, op: &Op) {
+        if method == method::JOIN_FINISH {
+            self.hand_join(op).await;
+        }
+    }
+
     /// Waits for the request `join` made last to be approved and the
     /// Library to be on this Device, or the takeover done; once it ended,
     /// says how again, so a client that went away meanwhile learns it.
@@ -1456,22 +1485,18 @@ impl Agent {
     /// again, and nothing is made. Once the Library is being made here it
     /// goes on.
     async fn join_finish(&self, op: &Op) -> Result<Value, RpcError> {
-        let (id, gate, waiting) = match self.joining.lock().await.as_ref() {
-            Some(j) => (j.id, j.gate.clone(), j.waiting.abort_handle()),
-            None => {
-                return Err(rpc_error(
-                    RpcError::JOIN_FAILED,
-                    Reason::NoJoinRequestOut,
-                    "no request to join is out",
-                )
-                .next(Next::Join {
-                    through: Vec::new(),
-                }));
-            }
+        let Some((id, gate, waiting)) = self.hand_join(op).await else {
+            return Err(rpc_error(
+                RpcError::JOIN_FAILED,
+                Reason::NoJoinRequestOut,
+                "no request to join is out",
+            )
+            .next(Next::Join {
+                through: Vec::new(),
+            }));
         };
         let mut changed = self.joins.changes();
         if self.joins.outcome(id).is_none() {
-            op.gate.hand_to(gate.clone());
             op.tell(Step::WaitingForApproval, None, None);
         }
         loop {
@@ -3386,6 +3411,7 @@ async fn start(
         ));
     };
     let (key, operation, op) = calls.start(out.clone(), stoppable);
+    agent.settle(&method, &op).await;
     if let Some(id) = id {
         let started = to_value(fridrive_protocol::Started {
             operation: operation.clone(),
