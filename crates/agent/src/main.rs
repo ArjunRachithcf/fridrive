@@ -170,7 +170,7 @@ impl Agent {
     async fn status(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let Some(library) = library.as_ref() else {
-            return Ok(to_value(Status {
+            return to_value(Status {
                 protocol: PROTOCOL_VERSION,
                 devices: 0,
                 files: 0,
@@ -196,7 +196,7 @@ impl Agent {
                 joins_out: self.joins.list(),
                 events_seq: self.events_seq.load(Ordering::SeqCst),
                 events_run: self.events_run.clone(),
-            }));
+            });
         };
         let questions = library.catalog.read(ReviewQueue).map_err(internal)?.len() as u64;
         let summary = library.catalog.read(Summary).map_err(internal)?;
@@ -235,7 +235,7 @@ impl Agent {
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
             .map_err(internal)?;
-        Ok(to_value(Status {
+        to_value(Status {
             alerts,
             questions,
             protocol: PROTOCOL_VERSION,
@@ -268,7 +268,7 @@ impl Agent {
             // Read with the Library held, as events are sent (`events`).
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
-        }))
+        })
     }
 
     /// Every Store, as `status` lists them (ADR 0026, point 16).
@@ -276,12 +276,12 @@ impl Agent {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
-        Ok(to_value(StoreList {
+        to_value(StoreList {
             stores: self.stores_now(library, stores, now_ms())?,
             // Taken with the Library held, as `status` takes it.
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
-        }))
+        })
     }
 
     /// The Alerts, as `status` lists them (ADR 0026, point 16).
@@ -296,11 +296,11 @@ impl Agent {
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms())
             .map_err(internal)?;
-        Ok(to_value(AlertList {
+        to_value(AlertList {
             alerts,
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
-        }))
+        })
     }
 
     /// A page of the Files short of the Rule, in the order `status` lists
@@ -321,12 +321,12 @@ impl Agent {
             current: &current,
         };
         let (_, page) = short_of_rule(library, of, take, after.as_deref())?;
-        Ok(to_value(ShortFiles {
+        to_value(ShortFiles {
             files: page.items,
             next: page.next,
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
-        }))
+        })
     }
 
     /// `stores`, as `status` lists them.
@@ -485,7 +485,7 @@ impl Agent {
         };
         let reply = to_value(&init);
         zeroize::Zeroize::zeroize(&mut init.recovery_phrase);
-        Ok(reply)
+        reply
     }
 
     /// Watches a folder and records its Files. It never stops on a cancel
@@ -534,7 +534,7 @@ impl Agent {
             .iter()
             .filter(|f| f.path.starts_with(&folder))
             .count() as u64;
-        Ok(to_value(Watched { folder, files }))
+        to_value(Watched { folder, files })
     }
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {
@@ -611,13 +611,13 @@ impl Agent {
             },
             |v| v.id.clone(),
         )?;
-        Ok(to_value(FileVersions {
+        to_value(FileVersions {
             id: catalog.read(Joined(file)).map_err(internal)?.to_string(),
             path,
             trashed_ms: record.trashed_ms,
             versions: page.items,
             next: page.next,
-        }))
+        })
     }
 
     async fn restore(&self, params: Value) -> Result<Value, RpcError> {
@@ -640,7 +640,7 @@ impl Agent {
         // Not held while restoring, so other calls are answered.
         let folders = self.folders().await?;
         match folders.restore(file, pick).await {
-            Ok(restored) => Ok(to_value(restored)),
+            Ok(restored) => to_value(restored),
             Err(RestoreError::Refused(error)) => Err(error),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
         }
@@ -836,12 +836,12 @@ impl Agent {
             .map_err(internal)?
             .pop()
             .ok_or_else(|| internal("the Store added is not recorded"))?;
-        Ok(to_value(StoreAdded {
+        to_value(StoreAdded {
             store,
             rule: rule.map(rule_of),
             unmeetable,
             already_there,
-        }))
+        })
     }
 
     /// Adds a folder in Proton Drive as a Store this Device reaches. The
@@ -1001,9 +1001,9 @@ impl Agent {
             )
             .await
             .map_err(internal)?;
-        Ok(to_value(RuleSet {
+        to_value(RuleSet {
             older_fridrive_holds_back: !rule.older_fridrive_reads(),
-        }))
+        })
     }
 
     /// Keeps how long after the Catalog is shown whole the Vault waits
@@ -1052,15 +1052,15 @@ impl Agent {
         library.health.set_old_chunk_wait(wait);
         // The Mover tries again with it now.
         library.try_stores_now();
-        Ok(to_value(wait))
+        to_value(wait)
     }
 
     async fn invite(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        Ok(to_value(Invite {
+        to_value(Invite {
             ticket: library.links.invite().await.map_err(internal)?,
-        }))
+        })
     }
 
     /// Asks another Device to let this one join its Library; replies with
@@ -1093,11 +1093,11 @@ impl Agent {
         if let Some(asked) = asked {
             let code = asked.code.clone();
             *joining = Some(asked.waiting);
-            return Ok(to_value(JoinCode {
+            return to_value(JoinCode {
                 code,
                 replaces: None,
                 recovered: true,
-            }));
+            });
         }
         let device_key = library::random_key().map_err(internal)?;
         let new = DeviceKey::from_bytes(&device_key).device();
@@ -1293,11 +1293,11 @@ impl Agent {
             gate,
             takeover: false,
         });
-        Ok(to_value(JoinCode {
+        to_value(JoinCode {
             code,
             replaces: replaces.map(|d| d.to_string()),
             recovered: false,
-        }))
+        })
     }
 
     /// When this Device holds a recovered Library whose takeover waits for
@@ -1491,7 +1491,7 @@ impl Agent {
                     .await
                     .map_err(internal)?
                 {
-                    return Ok(to_value(Approved {
+                    return to_value(Approved {
                         device: library.device.to_string(),
                         replaced: None,
                         taken_over: taken_over.stores,
@@ -1499,7 +1499,7 @@ impl Agent {
                         confirmed: true,
                         gives_up: Vec::new(),
                         gives_up_stores: Vec::new(),
-                    }));
+                    });
                 }
                 if let Some(pending) = library.pending_takeover().map_err(internal)?
                     && pending.typed
@@ -1548,7 +1548,7 @@ impl Agent {
                         _ => None,
                     })
                     .collect();
-                Ok(to_value(Approved {
+                to_value(Approved {
                     device: approved.device.to_string(),
                     replaced: approved.replaced.map(|d| d.to_string()),
                     taken_over: Vec::new(),
@@ -1558,7 +1558,7 @@ impl Agent {
                         .map(|s| format!("{} in Proton Drive", s.folder))
                         .collect(),
                     gives_up_stores: gives_up,
-                }))
+                })
             }
             Err(link::Refusal::NotFound) => Err(rpc_error(
                 RpcError::NOT_FOUND,
@@ -1619,10 +1619,10 @@ impl Agent {
                 format!("{}.{}", pages::bytes_cursor(path), f.id)
             },
         )?;
-        Ok(to_value(FileList {
+        to_value(FileList {
             files: page.items,
             next: page.next,
-        }))
+        })
     }
 
     async fn get(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
@@ -1647,7 +1647,7 @@ impl Agent {
             }
         };
         match get::get(here, which, to, op).await {
-            Ok(got) => Ok(to_value(got)),
+            Ok(got) => to_value(got),
             Err(get::GetError::Refused(error)) => Err(error),
             Err(get::GetError::Stopped) => Err(operations::cancelled()),
             Err(get::GetError::Unreachable(why)) => {
@@ -1759,7 +1759,7 @@ impl Agent {
         let recovered = library.insert(recovered);
         self.library_set.notify_one();
         let summary = recovered.catalog.read(Summary).map_err(internal)?;
-        Ok(to_value(Recovered {
+        to_value(Recovered {
             files: summary.files,
             versions: summary.versions,
             warnings: (read.warnings.iter().chain(&notes.left_out))
@@ -1767,18 +1767,18 @@ impl Agent {
                 .collect(),
             left_out: read.warnings.into_iter().chain(notes.left_out).collect(),
             takeover: notes.takeover,
-        }))
+        })
     }
 
     async fn devices(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        Ok(to_value(DeviceList {
+        to_value(DeviceList {
             devices: device_entries(library).map_err(internal)?,
             // Taken with the Library held, as `status` takes it.
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
-        }))
+        })
     }
 
     /// Removes the Device named by its key or the start of it.
@@ -1800,9 +1800,9 @@ impl Agent {
             .record(Origin::User, facts)
             .await
             .map_err(internal)?;
-        Ok(to_value(DeviceRemoved {
+        to_value(DeviceRemoved {
             device: removed.to_string(),
-        }))
+        })
     }
 
     /// Names the Device named by its key or the start of it anew.
@@ -1821,7 +1821,7 @@ impl Agent {
             .find(|e| e.device == device.to_string())
             // Removed meanwhile by a sync: as if it was never there.
             .ok_or_else(|| no_such_device(&device.to_string()))?;
-        Ok(to_value(entry))
+        to_value(entry)
     }
 
     /// Retires the Store named as `status` shows it, or by the start of
@@ -1916,11 +1916,11 @@ impl Agent {
             )
             .await
             .map_err(internal)?;
-        Ok(to_value(StoreRemoved {
+        to_value(StoreRemoved {
             store,
             copies_lost,
             versions_lost,
-        }))
+        })
     }
 
     async fn review(&self, params: Value) -> Result<Value, RpcError> {
@@ -1980,10 +1980,10 @@ impl Agent {
             },
             |q| format!("{}.{}", q.asked_ms, q.id),
         )?;
-        Ok(to_value(Review {
+        to_value(Review {
             questions: page.items,
             next: page.next,
-        }))
+        })
     }
 
     /// Answers the question whose id starts with the digits given.
@@ -2027,7 +2027,7 @@ impl Agent {
             .and_then(|record| record.path)
             .ok_or_else(|| internal("the File answered about is at no path"))?;
         let file = catalog.read(Joined(file)).map_err(internal)?.to_string();
-        Ok(to_value(Answered { path, file }))
+        to_value(Answered { path, file })
     }
 
     async fn here(&self) -> Result<get::Here, RpcError> {
@@ -2876,10 +2876,10 @@ fn hello(params: Value) -> Result<Value, RpcError> {
     }
     let ours = ProtocolRange::OURS;
     match ours.newest_shared(client) {
-        Ok(protocol) => Ok(to_value(Hello {
+        Ok(protocol) => to_value(Hello {
             protocol,
             protocols: Some(ours),
-        })),
+        }),
         Err(update) => Err(RpcError::wrong_protocol(ours, client, update)),
     }
 }
@@ -3008,8 +3008,10 @@ fn internal(why: impl std::fmt::Display) -> RpcError {
     rpc_error(RpcError::INTERNAL, Reason::Internal, why.to_string())
 }
 
-fn to_value(value: impl serde::Serialize) -> Value {
-    serde_json::to_value(value).expect("protocol types always serialise")
+/// A reply as JSON. One that cannot be written is answered `INTERNAL`
+/// rather than left unanswered.
+fn to_value(value: impl serde::Serialize) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|e| internal(format!("the reply cannot be written: {e}")))
 }
 
 fn main() {
@@ -3219,7 +3221,7 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
                             let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
                             tokio::spawn(async move {
                                 let (key, op) = calls.plain();
-                                let mut result = agent.handle(&method, params, &op).await;
+                                let mut result = answer_call(agent, method, params, op).await;
                                 calls.end(key);
                                 drop(permit);
                                 match (id, &mut result) {
@@ -3272,12 +3274,41 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
 /// The line for `reply`; what it held is wiped, as `init`'s holds the
 /// Recovery phrase. The writer wipes the line once written.
 fn reply_line(mut reply: Response) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&reply).expect("a response always serialises");
+    let mut line = serde_json::to_vec(&reply).unwrap_or_else(|e| {
+        let error = internal(format!("the reply cannot be written: {e}"));
+        let refused = Response::err(reply.id.clone(), error);
+        serde_json::to_vec(&refused).unwrap_or_default()
+    });
     if let Some(result) = reply.result.as_mut() {
         fridrive_protocol::wipe(result);
     }
     line.push(b'\n');
     line
+}
+
+/// Runs one call on a task of its own. A call that panics is answered
+/// `INTERNAL`, so its client never waits for a reply that cannot come.
+async fn answer_call(
+    agent: Arc<Agent>,
+    method: String,
+    params: Value,
+    op: Op,
+) -> Result<Value, RpcError> {
+    let task = tokio::spawn(async move {
+        // For a test of a call that panics (debug builds only).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("FRIDRIVE_TEST_PANIC_METHOD").is_some_and(|m| m == method.as_str()) {
+            panic!("`{method}` panics, as FRIDRIVE_TEST_PANIC_METHOD asks");
+        }
+        agent.handle(&method, params, &op).await
+    });
+    task.await.unwrap_or_else(|e| {
+        Err(internal(if e.is_panic() {
+            "the Agent failed while answering this call; its log says where"
+        } else {
+            "the Agent stopped this call"
+        }))
+    })
 }
 
 fn response(id: Value, result: Result<Value, RpcError>) -> Response {
@@ -3331,11 +3362,7 @@ async fn start(
         let started = to_value(fridrive_protocol::Started {
             operation: operation.clone(),
         });
-        if out
-            .send(reply_line(Response::ok(id, started)))
-            .await
-            .is_err()
-        {
+        if out.send(reply_line(response(id, started))).await.is_err() {
             calls.end(key);
             fridrive_protocol::wipe(&mut inner);
             return None;
@@ -3343,7 +3370,7 @@ async fn start(
     }
     let (agent, calls, out) = (agent.clone(), calls.clone(), out.clone());
     tokio::spawn(async move {
-        let result = agent.handle(&method, inner, &op).await;
+        let result = answer_call(agent, method, inner, op).await;
         calls.end(key);
         drop(permit);
         let (result, error) = match result {
@@ -3363,7 +3390,7 @@ async fn start(
 fn cancel(calls: &Calls, params: Value) -> Result<Value, RpcError> {
     let fridrive_protocol::CancelOperation { operation } = parse(params)?;
     match calls.cancel(&operation) {
-        Some(stopping) => Ok(to_value(fridrive_protocol::Cancelled { stopping })),
+        Some(stopping) => to_value(fridrive_protocol::Cancelled { stopping }),
         None => Err(rpc_error(
             RpcError::NOT_FOUND,
             Reason::NoSuchOperation,

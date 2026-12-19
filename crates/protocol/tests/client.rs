@@ -369,3 +369,42 @@ async fn a_short_file_given_twice_while_paging_is_kept_once_as_given_later() {
         .collect();
     assert_eq!(got, [("b", 1), ("c", 1), ("a", 2)]);
 }
+
+/// A plain call the Agent never answers fails once the timeout passes,
+/// rather than waiting forever, and the connection takes no more calls.
+#[tokio::test]
+async fn a_call_the_agent_never_answers_fails_after_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        // `hello` is answered; nothing after it is.
+        while let Ok(Some(line)) = lines.next_line().await {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            if request["method"] == "hello" {
+                let result = json!({"protocol": PROTOCOL_VERSION});
+                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let mut client = Client::connect(&socket).await.unwrap();
+    let timeout = std::time::Duration::from_millis(200);
+    client.set_timeout(timeout);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        client.status().await,
+        Err(ClientError::NoAnswer(waited)) if waited == timeout
+    ));
+    assert!(started.elapsed() >= timeout);
+    assert!(matches!(
+        client.devices().await,
+        Err(ClientError::NoAnswer(_))
+    ));
+}
