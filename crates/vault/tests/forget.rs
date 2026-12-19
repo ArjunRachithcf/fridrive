@@ -246,6 +246,79 @@ fn a_pack_mostly_unused_is_rewritten_and_the_old_one_still_reads_from_a_store() 
     assert_eq!(read(&vault, &z), noise(100_000, 6));
 }
 
+/// Flips the byte at `offset` of pack `n` on this disk.
+fn damage(dir: &Path, n: u32, offset: u64) {
+    let path = dir.join("packs").join(format!("{n:08}.pack"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[offset as usize] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+}
+
+#[test]
+fn a_pack_damaged_since_it_was_given_out_is_never_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let small = noise(150_000, 4);
+    let x = written(&mut vault, &small);
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    vault.close().unwrap();
+    let [old] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(vault.packs(&y).unwrap(), vec![old], "X and Y share a pack");
+    let store = store_of(&vault, [old]);
+    let given = vault.given_hash(old).unwrap();
+    // X's chunks come first in the pack.
+    damage(dir.path(), old, 10);
+    assert!(vault.pack(old).is_err(), "damage is never given out");
+
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        std::slice::from_ref(&x),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(forgot.damaged, vec![old]);
+    assert_eq!(forgot.freed, 0);
+    // Left as it is: still refused, still checked against its first hash,
+    // and the Store's copy still reads X whole.
+    assert_eq!(vault.packs(&x).unwrap(), vec![old]);
+    assert!(!vault.forgotten(old).unwrap());
+    let err = vault.pack(old).unwrap_err().to_string();
+    assert!(err.contains("changed since"), "{err}");
+    assert_eq!(vault.given_hash(old).unwrap(), given);
+    assert_eq!(read_from(&store, &vault.map().unwrap(), &x), small);
+    assert_eq!(packs(dir.path()).len(), 1, "no new pack was made");
+}
+
+#[test]
+fn a_rewritten_pack_damaged_before_it_is_given_out_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let x = written(&mut vault, &noise(150_000, 4));
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    vault.close().unwrap();
+    let old = vault.packs(&x).unwrap()[0];
+    let hash = vault.pack(old).unwrap().hash();
+
+    forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        std::slice::from_ref(&x),
+        &[],
+    )
+    .unwrap();
+    let [new] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_ne!(new, old);
+    assert_eq!(vault.given_hash(old).unwrap(), Some(hash));
+    damage(dir.path(), new, 10);
+    let err = vault.pack(new).unwrap_err().to_string();
+    assert!(err.contains("changed since"), "{err}");
+}
+
 #[test]
 fn a_pack_mostly_needed_is_left_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
