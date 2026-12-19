@@ -580,7 +580,7 @@ async fn a_vault_pack_unreadable_for_a_passing_reason_costs_no_copy() {
         three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
     std::fs::set_permissions(&in_vault, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&in_vault).is_ok() {
-        // Run as root, which every permission lets through.
+        eprintln!("skipped: run as root, which every permission lets through");
         return;
     }
     let out = home.with_file_name("out");
@@ -824,4 +824,112 @@ fn library_id(home: &Path) -> LibraryId {
     let key = std::fs::read(home.join("keys/library.key")).unwrap();
     let derived = blake3::derive_key("fridrive 2026 library id", &key);
     LibraryId(derived[..16].try_into().unwrap())
+}
+
+/// The packs of the Vault, by number, oldest first.
+fn vault_packs(home: &Path) -> Vec<PathBuf> {
+    let mut packs: Vec<PathBuf> = files(&home.join("vault/packs"), ".pack")
+        .into_keys()
+        .map(|name| home.join("vault/packs").join(name))
+        .collect();
+    packs.sort();
+    packs
+}
+
+#[tokio::test]
+async fn a_pack_never_given_out_gone_for_a_while_gets_its_copies_back_once_it_is_there() {
+    let (_root, home, watched, _disk) = dirs();
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_MEND_RECHECK_MS", "500"));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    // Larger than a pack: packs of its own, closed, and no Store to give
+    // them to.
+    let file = watched.join("film.mov");
+    let content = noise(20_000_000, 7);
+    std::fs::write(&file, &content).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 1).await;
+    let packs = vault_packs(&home);
+    assert_eq!(packs.len(), 2, "{packs:?}");
+
+    // Its folder is away a moment, as a home not mounted yet: read then,
+    // the pack is gone, and nothing else holds it.
+    let away = packs[0].with_extension("away");
+    std::fs::rename(&packs[0], &away).unwrap();
+    let out = home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(client.get(&file, &out.join("first")).await.is_err());
+    copies_are(&home, &[0]).await;
+    let alert = vault_damaged_alert(&mut client).await;
+    assert_eq!(alert.data.unmended, Some(true));
+
+    // Back, it is read again, found whole, and its Copy recorded again.
+    std::fs::rename(&away, &packs[0]).unwrap();
+    copies_are(&home, &[1]).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = client.status().await.unwrap();
+        if !(status.alerts.iter()).any(|a| a.kind == AlertKind::VaultDamaged) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", status.alerts);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.get(&file, &out.join("second")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("second")).unwrap(), content);
+}
+
+#[tokio::test]
+async fn a_version_damaged_in_two_packs_mended_one_after_the_other_gets_its_copy_back() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    let file = watched.join("film.mov");
+    let content = noise(20_000_000, 8);
+    std::fs::write(&file, &content).unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 1).await;
+    client.add_store(&disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    every_version_has(&home, 1, 2).await;
+    let packs = vault_packs(&home);
+    assert_eq!(packs.len(), 2, "{packs:?}");
+    let wholes: Vec<Vec<u8>> = packs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+    // Both damaged while the Store is away: a read finds the first, and
+    // the Copy here is recorded lost for it.
+    let away = unplug(&disk);
+    for (pack, whole) in packs.iter().zip(&wholes) {
+        let mut damaged = whole.clone();
+        damaged[10] ^= 0xff;
+        std::fs::write(pack, &damaged).unwrap();
+    }
+    let out = home.with_file_name("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(client.get(&file, &out.join("first")).await.is_err());
+    copies_are(&home, &[1]).await;
+    vault_damaged_alert(&mut client).await;
+
+    // Back: the first is mended, the second is found as the Copy is read
+    // to be recorded again, and mended after it; only then is the Copy
+    // recorded again.
+    std::fs::remove_dir(&disk).unwrap();
+    std::fs::rename(&away, &disk).unwrap();
+    copies_are(&home, &[2]).await;
+    for (pack, whole) in packs.iter().zip(&wholes) {
+        assert_eq!(&std::fs::read(pack).unwrap(), whole);
+    }
+    no_vault_alert(&client.status().await.unwrap());
+    client.get(&file, &out.join("second")).await.unwrap();
+    assert_eq!(std::fs::read(out.join("second")).unwrap(), content);
 }

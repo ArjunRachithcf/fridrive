@@ -197,12 +197,12 @@ impl Health {
         self.0.changed.send_replace(());
     }
 
-    /// The Vault's damaged packs no Store held whole, if there are any.
+    /// The Vault's damaged packs that cost Copies here, if there are any.
     pub fn vault_damaged(&self) -> Option<VaultDamaged> {
         *lock(&self.0.vault_damaged)
     }
 
-    /// Says which of the Vault's damaged packs no Store held whole, if any.
+    /// Says which of the Vault's damaged packs cost Copies here, if any.
     pub fn set_vault_damaged(&self, damaged: Option<VaultDamaged>) {
         let mut kept = lock(&self.0.vault_damaged);
         if *kept != damaged {

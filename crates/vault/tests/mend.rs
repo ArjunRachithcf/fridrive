@@ -185,7 +185,7 @@ fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
     let path = pack_path(dir.path(), n);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&path).is_ok() {
-        // Run as root, which every permission lets through.
+        eprintln!("skipped: run as root, which every permission lets through");
         return;
     }
     let checking = vault.checking(&x).unwrap();
@@ -196,10 +196,9 @@ fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
     assert!(vault.reads_as_given(n).is_err());
     let mut plan = vault.forgetting(&[(id_of(&y), y.clone())], false).unwrap();
     plan.keep(&x).unwrap();
-    assert!(
-        vault.forget(plan, &[]).is_err(),
-        "forgetting is tried again"
-    );
+    let forgot = vault.forget(plan, &[]).unwrap();
+    assert_eq!(forgot.unread, vec![n], "left as it is this time");
+    assert!(forgot.damaged.is_empty());
     assert!(vault.damaged().unwrap().is_empty());
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();

@@ -528,6 +528,11 @@ pub struct Forgot {
     /// kept hashes, so whether they are whole cannot be told: each is left
     /// as it is, which costs space, never data.
     pub unchecked: Vec<u32>,
+    /// The packs to rewrite that could not be read now for a passing
+    /// reason, such as too many files open or a permission refused: each
+    /// is left as it is this time, which costs space, never data, and
+    /// found damaged for nothing (#201).
+    pub unread: Vec<u32>,
 }
 
 /// An own pack found damaged, from [`Vault::damaged`].
@@ -559,6 +564,14 @@ pub struct WholeAgain {
     pub lost: Vec<([u8; 16], u32)>,
 }
 
+/// The packs `copy_kept` left as they are, by why.
+#[derive(Default)]
+struct Left {
+    damaged: Vec<u32>,
+    unchecked: Vec<u32>,
+    unread: Vec<u32>,
+}
+
 /// What a pack to be rewritten was found to be.
 enum Checked {
     /// Its bytes, as they were given out, or, not given out yet, with
@@ -571,6 +584,8 @@ enum Checked {
     /// It may have been given out before the Vault kept hashes, so
     /// whether it is whole cannot be told.
     Unknown,
+    /// It could not be read now, for a passing reason.
+    Unread,
 }
 
 /// What [`Vault::forget`] is to forget, made by [`Vault::forgetting`]:
@@ -2018,8 +2033,13 @@ impl Vault {
         }
 
         let mut made: Vec<u32> = Vec::new();
-        let (mut damaged, mut unchecked) = (Vec::new(), Vec::new());
-        let copied = self.copy_kept(&mut rewrite, &mut made, &mut damaged, &mut unchecked, keys);
+        let mut left = Left::default();
+        let copied = self.copy_kept(&mut rewrite, &mut made, &mut left, keys);
+        let Left {
+            damaged,
+            unchecked,
+            unread,
+        } = left;
         let (added, hashes) = match copied {
             Ok(copied) => copied,
             Err(e) => {
@@ -2038,6 +2058,7 @@ impl Vault {
                 waiting,
                 damaged,
                 unchecked,
+                unread,
                 ..Forgot::default()
             });
         }
@@ -2117,6 +2138,7 @@ impl Vault {
             waiting,
             damaged,
             unchecked,
+            unread,
         })
     }
 
@@ -2128,15 +2150,15 @@ impl Vault {
     ///
     /// Only a pack shown whole is copied: one that no longer has the hash
     /// it was first given out with is taken out of `rewrite` and pushed to
-    /// `damaged`, and one whose hash cannot be told is taken out too and
-    /// pushed to `unchecked`, so no damage seen ever goes into a new pack
-    /// under a hash of its own.
+    /// `left.damaged`, and one whose hash cannot be told is taken out too
+    /// and pushed to `left.unchecked`, so no damage seen ever goes into a
+    /// new pack under a hash of its own; one that cannot be read now is
+    /// taken out and pushed to `left.unread`.
     fn copy_kept(
         &mut self,
         rewrite: &mut Vec<Rewrite>,
         made: &mut Vec<u32>,
-        damaged: &mut Vec<u32>,
-        unchecked: &mut Vec<u32>,
+        left: &mut Left,
         keys: &HashMap<[u8; 32], FileKey>,
     ) -> Result<Copied> {
         let mut added = Vec::new();
@@ -2148,11 +2170,15 @@ impl Vault {
                 Checked::Whole(bytes) => bytes,
                 Checked::Damaged => {
                     self.found_damaged(n);
-                    damaged.push(n);
+                    left.damaged.push(n);
                     continue;
                 }
                 Checked::Unknown => {
-                    unchecked.push(n);
+                    left.unchecked.push(n);
+                    continue;
+                }
+                Checked::Unread => {
+                    left.unread.push(n);
                     continue;
                 }
             };
@@ -2229,7 +2255,9 @@ impl Vault {
     /// the hash it was first given out with. One that cannot be read
     /// whole, as one cut short, gone or on a bad sector, is damaged too:
     /// left as it is, so it never keeps every other pack from giving its
-    /// space back. A pack not given out yet has no hash, so each chunk of
+    /// space back; one that cannot be read now for a passing reason is
+    /// left as it is this time, found damaged for nothing. One found
+    /// damaged already is never rewritten. A pack not given out yet has no hash, so each chunk of
     /// `kept` with its File key in `keys` is decrypted from its bytes
     /// instead, and no damage a Version could need goes into a new pack
     /// under a hash of its own (#202); [`Vault::checkable`] has made sure
@@ -2262,9 +2290,9 @@ impl Vault {
         let read = File::open(self.pack_path(n)).and_then(|f| f.read_exact_at(&mut bytes, 0));
         match read {
             Err(e) if is_damage(&e) => return Ok(Checked::Damaged),
-            // A passing failure, such as too many files open: forgetting
-            // fails, and is tried again.
-            Err(e) => return Err(e.into()),
+            // A passing failure, such as too many files open: left as it
+            // is this time, keeping no other pack from giving space back.
+            Err(_) => return Ok(Checked::Unread),
             Ok(()) => {}
         }
         let whole = match hash {

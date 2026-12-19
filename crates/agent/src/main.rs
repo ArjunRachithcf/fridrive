@@ -346,7 +346,7 @@ impl Agent {
 
     /// The Alerts, the most pressing first: this Device's Stores failing,
     /// refusing its Catalog Copy, or unreached for long, its Vault damaged
-    /// where no Store held it whole, and the Rule when the Stores cannot
+    /// and not mended, and the Rule when the Stores cannot
     /// meet it, whose `unmeetable` is given.
     fn alerts(
         &self,

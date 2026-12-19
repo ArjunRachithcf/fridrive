@@ -1371,7 +1371,7 @@ pub enum FailingKind {
 /// Copy that reads its Copies, a Store not reached for long, a Rule
 /// the Library's Stores cannot meet, one Alert however many Files it
 /// leaves short (ADR 0022, P5), or Versions damaged in this Device's
-/// Vault that no Store held whole (#201). A client shows it from `kind`, `store`
+/// Vault and not mended (#201). A client shows it from `kind`, `store`
 /// and `data`; `what` and `why` say it in English for one that does not
 /// know the kind, and name no command to run (ADR 0026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
