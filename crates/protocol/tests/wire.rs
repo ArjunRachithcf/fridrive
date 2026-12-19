@@ -369,4 +369,24 @@ fn a_path_that_is_not_utf8_goes_as_its_bytes_beside_a_name_to_show() {
     // Bytes that are not base64 are refused, not guessed at.
     let bad = json!({"file": {"display": "x", "bytes": "not base64!"}, "at_ms": 1});
     assert!(serde_json::from_value::<Restore>(bad).is_err());
+
+    // The object holds `bytes` and `display` alone, each once: which path
+    // is acted on never hangs on which key came last, nor on a key this
+    // side cannot read.
+    let other = r#"{"file": {"display": "x", "bytes": "L3cvYQ==", "path": "/w/b"}, "at_ms": 1}"#;
+    let refused = serde_json::from_str::<Restore>(other).unwrap_err();
+    assert!(
+        refused.to_string().contains("unknown field `path`"),
+        "{refused}"
+    );
+    for twice in [
+        r#"{"file": {"display": "x", "bytes": "L3cvYQ==", "bytes": "L3cvYg=="}, "at_ms": 1}"#,
+        r#"{"file": {"display": "x", "display": "y", "bytes": "L3cvYQ=="}, "at_ms": 1}"#,
+    ] {
+        let refused = serde_json::from_str::<Restore>(twice).unwrap_err();
+        assert!(refused.to_string().contains("duplicate field"), "{refused}");
+    }
+    let once = r#"{"file": {"bytes": "L3cvYQ==", "display": "/w/a"}, "at_ms": 1}"#;
+    let read: Restore = serde_json::from_str(once).unwrap();
+    assert_eq!(read.file, PathBuf::from("/w/a"));
 }

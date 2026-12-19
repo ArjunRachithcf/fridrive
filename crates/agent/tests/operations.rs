@@ -302,6 +302,52 @@ async fn a_folder_being_added_is_not_stopped_but_its_operation_still_ends() {
     assert_eq!(watched.files, 1);
 }
 
+/// A started `restore` never stops: `cancel` says `stopping: false`, and
+/// the client going away does not stop it, so the Version is brought back
+/// all the same (ADR 0026, point 5).
+#[tokio::test]
+async fn a_started_restore_goes_on_past_a_cancel_and_its_client_closing() {
+    let dirs = dirs();
+    let agent = start(&dirs).await;
+    let file = dirs.watched.join("tax.pdf");
+    let first = agent.client().await.versions(&file).await.unwrap();
+    std::fs::write(&file, b"the amended return").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent
+        .client()
+        .await
+        .versions(&file)
+        .await
+        .unwrap()
+        .versions
+        .len()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "the edit was never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    {
+        let mut client = agent.client().await;
+        let version = &first.versions[0].id;
+        let operation = client
+            .start(method::RESTORE, json!({"file": file, "version": version}))
+            .await
+            .unwrap();
+        match client.cancel(&operation).await {
+            Ok(stopping) => assert!(!stopping),
+            // It may well be over already.
+            Err(e) => assert_eq!(rpc(e).reason(), Reason::NoSuchOperation),
+        }
+        // Dropped here: the connection closes with the restore running.
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&file).unwrap() != b"the return" {
+        assert!(Instant::now() < deadline, "the restore stopped");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn only_long_calls_are_started() {
     let dirs = dirs();

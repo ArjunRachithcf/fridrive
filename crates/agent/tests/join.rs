@@ -1606,3 +1606,49 @@ async fn a_device_claiming_to_replace_itself_is_refused() {
     .expect("the request is refused at once, never held for approval");
     assert_eq!(answer, Err(4));
 }
+
+/// `join` and `approve` started as operations never stop: `cancel` says
+/// `stopping: false`, and the client going away stops neither, so the
+/// Device joins all the same (ADR 0026, point 5).
+#[tokio::test]
+async fn a_started_join_and_approval_go_on_past_a_cancel_and_their_clients_close() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = first_device(a_home.path()).await;
+    let b = start(b_home.path()).await;
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+
+    // Cancelled, then left: the connection closes with the call running.
+    async fn cancelled_and_left(agent: &RunningAgent, method: &str, params: serde_json::Value) {
+        let mut client = agent.client().await;
+        let operation = client.start(method, params).await.unwrap();
+        match client.cancel(&operation).await {
+            Ok(stopping) => assert!(!stopping, "{method} said it would stop"),
+            // It may well be over already.
+            Err(e) => assert_eq!(rpc_error(e).reason(), Reason::NoSuchOperation),
+        }
+    }
+    cancelled_and_left(&b, "join", serde_json::json!({"ticket": ticket})).await;
+    let mut b_client = b.client().await;
+    let mut code = String::new();
+    wait_until("B asks to join", async || {
+        let status = b_client.status().await.unwrap();
+        match &status.joins_out[..] {
+            [asked] if asked.state == JoinState::Waiting => {
+                code = asked.code.clone();
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+
+    cancelled_and_left(&a, "approve", serde_json::json!({"code": code})).await;
+    wait_until("B holds the Library", async || {
+        b_client.status().await.unwrap().health == Health::Ok
+    })
+    .await;
+    wait_until("A lists B", async || {
+        a.client().await.status().await.unwrap().devices == 2
+    })
+    .await;
+}
