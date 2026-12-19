@@ -138,6 +138,21 @@
 //!   it over. Each check reads at most one pack from each Store, so a
 //!   Store that is slow or costly to read (Proton) is never read whole.
 //!
+//! A pack can be damaged on this disk too, before it is first given out,
+//! as it waits to be closed or put, and its first hash is then taken from
+//! the damaged bytes. So each Version is checked in every pack it needs
+//! before its Copy is recorded (#202): decrypted from the very bytes put
+//! (`given_whole`), or, for a pack an earlier Job put, from the pack's own
+//! file (`decrypts`), as a pack changes only by damage. A Version held
+//! damaged gets no Copy there, its Job is passed over for a while, and the
+//! log says so once a run; the other Versions in an own pack are copied.
+//! A transit pack holding one, or a chunk no Version checked covers, as
+//! of a Version whose lease was lost, is not put at all: it is dropped,
+//! and every Version in it downloaded again into a new one, so a transit
+//! pack in a Store holds every Version put with it whole. A Copy found there from
+//! before (`put_before`) is so checked too: through its own packs, read
+//! here, and its transit packs, put only whole.
+//!
 //! A damaged pack is deleted, so its Copies are recorded as lost as if it
 //! had gone, and the Planner has it put again from the Vault. Only a pack
 //! a recorded Copy needs is ever deleted: a Copy is recorded only once a
@@ -1110,6 +1125,7 @@ impl Shared {
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
+                refused: HashSet::new(),
                 transit_packs: HashSet::new(),
                 puts_uncounted: 0,
             };
@@ -2198,6 +2214,9 @@ struct Worker {
     fetch_after: Option<Instant>,
     /// The transit packs each fetch Job of this worker's has, until it ends.
     transit: HashMap<JobId, Vec<u32>>,
+    /// The Versions found damaged in this Vault and said so, so each is
+    /// said once a run.
+    refused: HashSet<VersionId>,
     /// Every transit pack this worker made whose file is still there.
     transit_packs: HashSet<u32>,
     /// The puts of packs whose Copies were recorded since the Store last
@@ -2583,6 +2602,7 @@ impl Worker {
             );
         }
         let mut whole: HashMap<u32, bool> = HashMap::new();
+        let mut relied: Vec<u32> = Vec::new();
         for packs in places {
             let mut found = false;
             for n in packs {
@@ -2600,6 +2620,9 @@ impl Worker {
                 };
                 if ok {
                     found = true;
+                    if !relied.contains(&n) {
+                        relied.push(n);
+                    }
                     break;
                 }
             }
@@ -2607,7 +2630,18 @@ impl Worker {
                 return false;
             }
         }
-        true
+        // An own pack is checked as any Copy put from it is (#202); a
+        // transit pack went out only once every Version put with it
+        // decrypted from the very bytes put. One damaged here sends the
+        // Version to be downloaded again.
+        let Ok(checking) = lock(&self.shared.vault).checking(&stored) else {
+            return false;
+        };
+        relied.iter().all(|&n| {
+            // The Vault is let go between packs, so saves go on.
+            let vault = lock(&self.shared.vault);
+            vault.is_transit(n).unwrap_or(false) || vault.check_in_pack(n, &checking).is_ok()
+        })
     }
 
     /// Downloads `version` and writes it into `transit`, with room for it
@@ -2788,6 +2822,39 @@ impl Worker {
         mut group: Vec<(Lease, Vec<u32>)>,
     ) -> Result<bool, Failed> {
         let catalog = self.shared.catalog.clone();
+        // Each Version, read once, to check it in the packs it needs.
+        let mut versions: HashMap<JobId, fridrive_vault::Checking> = HashMap::new();
+        let mut known = Vec::new();
+        for (lease, packs) in group {
+            if packs.is_empty() {
+                known.push((lease, packs));
+                continue;
+            }
+            let JobKind::Copy { version, .. } = lease.job.kind;
+            let recorded =
+                (catalog.read(VersionById(version))).map_err(|e| Failed::Catalog(e.to_string()))?;
+            let checking = recorded.map(|r| {
+                let stored: fridrive_vault::Version =
+                    serde_json::from_slice(&r.content).map_err(|e| e.to_string())?;
+                lock(&self.shared.vault)
+                    .checking(&stored)
+                    .map_err(|e| e.to_string())
+            });
+            match checking {
+                Some(Ok(checking)) => {
+                    versions.insert(lease.job.job, checking);
+                    known.push((lease, packs));
+                }
+                Some(Err(e)) => self.skip(&lease, &e),
+                None => self.skip(&lease, "the Catalog has no such Version"),
+            }
+        }
+        group = known;
+        if group.is_empty() {
+            return Ok(false);
+        }
+        // The packs each Job's Version was checked in as they were put.
+        let mut checked: HashSet<(JobId, u32)> = HashSet::new();
         let mut todo: Vec<u32> = Vec::new();
         // Packs an earlier put sent: the Store may have lost them since, so
         // it is listed before a Copy counts on them.
@@ -2807,7 +2874,7 @@ impl Worker {
             while !todo.is_empty() {
                 let batch: Vec<u32> = todo.drain(..store.batch().min(todo.len())).collect();
                 self.renew(&mut group)?;
-                answered |= self.put_batch(store, &mut group, &batch)?;
+                answered |= self.put_batch(store, &mut group, &batch, &versions, &mut checked)?;
                 if group.is_empty() {
                     return Ok(answered);
                 }
@@ -2828,8 +2895,21 @@ impl Worker {
             }
         }
         let handle = tokio::runtime::Handle::current();
-        for (lease, _) in group {
+        for (lease, packs) in group {
             let JobKind::Copy { version, store } = lease.job.kind;
+            // Only a Version that reads whole from the packs given out
+            // counts there (#202): those put by an earlier Job are checked
+            // now.
+            let earlier: Vec<u32> = (packs.iter().copied())
+                .filter(|&n| !checked.contains(&(lease.job.job, n)))
+                .collect();
+            if let Some(checking) = versions.get(&lease.job.job)
+                && let Err((n, e)) = self.decrypts(checking, &earlier)
+            {
+                let transit = lock(&self.shared.vault).is_transit(n).unwrap_or(false);
+                self.refuse(&lease, n, transit, &e);
+                continue;
+            }
             // Recorded even when another Device took the Job meanwhile:
             // the Copy is there all the same.
             handle
@@ -2837,6 +2917,101 @@ impl Worker {
                 .map_err(|e| Failed::Catalog(e.to_string()))?;
         }
         Ok(true)
+    }
+
+    /// Whether every chunk of `stored` in each of the Vault's packs
+    /// `packs` decrypts from that pack's own file, read after an earlier
+    /// put of it: a pack changes only by damage, so one that decrypts now
+    /// did when it was given out. Fails with the first pack that does not.
+    fn decrypts(
+        &self,
+        checking: &fridrive_vault::Checking,
+        packs: &[u32],
+    ) -> Result<(), (u32, String)> {
+        for &n in packs {
+            // The Vault is let go between packs, so saves go on.
+            let checked = lock(&self.shared.vault).check_in_pack(n, checking);
+            checked.map_err(|e| (n, e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Passes over `lease`'s Job until `RETRY` has passed, as its Version
+    /// does not read whole from pack `n` in this Vault, damaged on this
+    /// disk: it gets no Copy from it. A `transit` pack is dropped, and the
+    /// Version downloaded again into a new one. Said once a run for each
+    /// Version, however often it is tried again.
+    fn refuse(&mut self, lease: &Lease, n: u32, transit: bool, why: &str) {
+        let JobKind::Copy { version, .. } = lease.job.kind;
+        self.skipped.insert(lease.job.job, Instant::now());
+        if transit {
+            self.transit.remove(&lease.job.job);
+        }
+        if self.refused.insert(version) {
+            let then = match transit {
+                true => "it is downloaded again into a new one",
+                false => "it gets no Copy there from this Device",
+            };
+            eprintln!(
+                "fridrive-agent: Version {version} does not read whole from pack {n} in this \
+                 Vault, damaged on this disk, so it is not copied to Store {}; {then}: {why}",
+                self.store
+            );
+        }
+    }
+
+    /// Checks pack `n`, as `pack` gave it out, for each Job of `group`
+    /// needing it, before it is put (#202). The Jobs whose Version does not
+    /// read whole from it are left out of `group`; for a transit pack,
+    /// every Job needing it is, as their Versions are downloaded again,
+    /// and so when a chunk in it is of no Version checked, as one whose
+    /// lease was lost after it was written there: a transit pack goes out
+    /// only with every chunk in it checked. Returns whether a Job left
+    /// still needs it put.
+    fn given_whole(
+        &mut self,
+        group: &mut Vec<(Lease, Vec<u32>)>,
+        n: u32,
+        pack: &fridrive_vault::Pack,
+        versions: &HashMap<JobId, fridrive_vault::Checking>,
+        checked: &mut HashSet<(JobId, u32)>,
+    ) -> bool {
+        let mut failed: HashMap<JobId, String> = HashMap::new();
+        let mut covered: HashSet<[u8; 32]> = HashSet::new();
+        for (lease, _) in group.iter().filter(|(_, packs)| packs.contains(&n)) {
+            let job = lease.job.job;
+            let Some(checking) = versions.get(&job) else {
+                continue;
+            };
+            // The Vault is let go between Versions, so saves go on.
+            match lock(&self.shared.vault).check_given(n, pack, checking) {
+                Ok(ids) => {
+                    covered.extend(ids);
+                    checked.insert((job, n));
+                }
+                Err(e) => {
+                    failed.insert(job, e.to_string());
+                }
+            }
+        }
+        let transit = lock(&self.shared.vault).is_transit(n).unwrap_or(false);
+        let unchecked = transit
+            && (lock(&self.shared.vault).chunks_in(n))
+                .map_or(true, |ids| ids.iter().any(|id| !covered.contains(id)));
+        if failed.is_empty() && !unchecked {
+            return true;
+        }
+        let (out, rest): (Vec<_>, Vec<_>) = group.drain(..).partition(|(lease, packs)| {
+            packs.contains(&n) && (transit || failed.contains_key(&lease.job.job))
+        });
+        *group = rest;
+        for (lease, _) in out {
+            let why = (failed.get(&lease.job.job).cloned()).unwrap_or_else(|| {
+                "another Version in it does not read whole, or was not checked".to_owned()
+            });
+            self.refuse(&lease, n, transit, &why);
+        }
+        group.iter().any(|(_, packs)| packs.contains(&n))
     }
 
     /// Renews each lease of `group` that would not outlast a put, leaving
@@ -2871,12 +3046,20 @@ impl Worker {
         store: &Reached,
         group: &mut Vec<(Lease, Vec<u32>)>,
         batch: &[u32],
+        versions: &HashMap<JobId, fridrive_vault::Checking>,
+        checked: &mut HashSet<(JobId, u32)>,
     ) -> Result<bool, Failed> {
         let (mut names, mut packs) = (Vec::new(), Vec::new());
         for &n in batch {
             // Not held while the Store writes, so the Vault takes new
             // Versions meanwhile.
             let pack = lock(&self.shared.vault).pack(n).map_err(|e| e.to_string());
+            // Checked as it goes out, so a Version damaged on this disk
+            // before the pack was first given out gets no Copy (#202).
+            let pack = match pack {
+                Ok(pack) if !self.given_whole(group, n, &pack, versions, checked) => continue,
+                pack => pack,
+            };
             match pack.and_then(|pack| {
                 let name = PackName::of(&pack).map_err(|e| e.to_string())?;
                 Ok((name, pack))
@@ -3206,8 +3389,9 @@ impl Worker {
                     .map_err(|e| e.to_string())?;
                 let version = vault_version(&versions, placement.version)?;
                 // The Vault is let go between Versions, so saves go on.
-                let ids = lock(&vault)
-                    .check_in_pack(n, &version)
+                let vault = lock(&vault);
+                let ids = (vault.checking(&version))
+                    .and_then(|checking| vault.check_in_pack(n, &checking))
                     .map_err(|e| e.to_string())?;
                 checked.extend(ids);
             }
@@ -3334,15 +3518,16 @@ pub(crate) fn local_disk(library: &str, id: StoreId, path: PathBuf) -> LocalDisk
 }
 
 /// Says in the log each pack `forgot` found changed since it was first
-/// given out, or could not read whole, which the Vault keeps as it is
+/// given out, could not read whole, or, not given out yet, holding a
+/// chunk that does not decrypt, which the Vault keeps as it is
 /// rather than rewrite: its damage never goes into a new pack, and Stores
 /// keep their copies. Each pack it could not check is said too.
 fn say_damaged(forgot: &fridrive_vault::Forgot) {
     for n in &forgot.damaged {
         eprintln!(
             "fridrive-agent: pack {n} in the Vault has changed since it was first given out, \
-             or cannot be read whole, so it is kept as it is and not rewritten; Stores keep \
-             their copies of it"
+             cannot be read whole, or, not given out yet, holds a chunk that does not \
+             decrypt, so it is kept as it is and not rewritten; Stores keep their copies of it"
         );
     }
     for n in &forgot.unchecked {

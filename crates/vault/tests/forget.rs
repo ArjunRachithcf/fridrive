@@ -398,6 +398,132 @@ fn a_pack_from_before_the_vault_kept_hashes_is_never_rewritten() {
 }
 
 #[test]
+fn a_pack_not_given_out_yet_is_rewritten_once_its_kept_chunks_decrypt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let x = written(&mut vault, &noise(150_000, 4));
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    let z = written(&mut vault, &noise(100_000, 6));
+    vault.close().unwrap();
+    let [old] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(
+        vault.packs(&z).unwrap(),
+        vec![old],
+        "X, Y and Z share a pack"
+    );
+    assert_eq!(vault.given_hash(old).unwrap(), None, "never given out");
+
+    // Each let go once, as the Mover does, the others named as kept.
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        &[x.clone(), z.clone()],
+        &[],
+    )
+    .unwrap();
+    assert!(forgot.freed > 2_000_000, "freed {}", forgot.freed);
+    assert!(forgot.damaged.is_empty());
+    assert!(vault.forgotten(old).unwrap());
+    let [new] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(read(&vault, &x), noise(150_000, 4));
+    assert_eq!(read(&vault, &z), noise(100_000, 6));
+    // Its hash was kept from the bytes copied, all of them checked.
+    assert!(vault.given_hash(new).unwrap().is_some());
+
+    assert!(pack_bytes(dir.path()) < 300_000);
+    assert_eq!(read(&vault, &x), noise(150_000, 4));
+}
+
+#[test]
+fn chunks_of_a_version_let_go_earlier_keep_no_pack_not_given_out_from_being_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let x = written(&mut vault, &noise(150_000, 4));
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    let z = written(&mut vault, &noise(100_000, 6));
+    vault.close().unwrap();
+
+    // Z let go first: too little of the pack to rewrite it, so its chunks
+    // stay, and no Version named later holds them.
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&z),
+        &[x.clone(), y.clone()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(forgot.freed, 0);
+    // Then Y: Z's chunks have no File key in hand, but no Version but
+    // those let go can need them, so they check nothing a Version needs.
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        std::slice::from_ref(&x),
+        &[],
+    )
+    .unwrap();
+    assert!(forgot.freed > 2_000_000, "freed {}", forgot.freed);
+    assert_eq!(read(&vault, &x), noise(150_000, 4));
+}
+
+#[test]
+fn a_pack_not_given_out_yet_whose_kept_chunk_is_damaged_is_never_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let x = written(&mut vault, &noise(150_000, 4));
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    vault.close().unwrap();
+    let [old] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    // X's chunks come first in the pack.
+    damage(dir.path(), old, 10);
+
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        std::slice::from_ref(&x),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(forgot.damaged, vec![old]);
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(vault.packs(&x).unwrap(), vec![old]);
+    assert!(!vault.forgotten(old).unwrap());
+    assert_eq!(packs(dir.path()).len(), 1, "no new pack was made");
+    assert_eq!(vault.given_hash(old).unwrap(), None);
+}
+
+#[test]
+fn damage_only_in_chunks_that_go_never_keeps_a_pack_not_given_out_from_being_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let x = written(&mut vault, &noise(150_000, 4));
+    let y = written(&mut vault, &noise(3 * MIB, 5));
+    vault.close().unwrap();
+    let [old] = vault.packs(&x).unwrap()[..] else {
+        panic!("one pack")
+    };
+    // In Y's chunks, past X's.
+    damage(dir.path(), old, 2 * MIB as u64);
+
+    let forgot = forget(
+        &mut vault,
+        std::slice::from_ref(&y),
+        std::slice::from_ref(&x),
+        &[],
+    )
+    .unwrap();
+    assert!(forgot.damaged.is_empty());
+    assert!(forgot.freed > 2_000_000, "freed {}", forgot.freed);
+    assert_eq!(read(&vault, &x), noise(150_000, 4));
+}
+
+#[test]
 fn a_rewritten_pack_damaged_before_it_is_given_out_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
@@ -771,6 +897,9 @@ fn only_versions_let_go_are_forgotten_whatever_else_is_kept() {
     let b = written(&mut vault, &noise(3 * MIB, 24));
     let c = written(&mut vault, &noise(100_000, 25));
     vault.close().unwrap();
+    // Given out, so its hash checks the pack: B and C, not named, give no
+    // File key to check it by (#202).
+    vault.pack(vault.packs(&a).unwrap()[0]).unwrap();
 
     // Nothing let go: nothing goes, though nothing is named to keep, as
     // when another Device recorded this Vault's Copies lost.
@@ -1457,6 +1586,59 @@ fn leftovers_go_only_while_the_catalogs_word_counts_and_never_a_chunk_named() {
     assert!(freed >= 2 * MIB as u64, "freed {freed}");
     assert_eq!(read(&vault, &v1), first);
     assert_eq!(read(&vault, &v2), second);
+}
+
+/// A pinned Vault, then a Version K and a torn read discarded after it,
+/// sharing one pack never given out, the Vault opened again and the
+/// Catalog shown whole: K, its pack and the Versions to name.
+fn leftovers_beside_a_version(dir: &Path, seed: u64) -> (Vault, Version, u32, Vec<Version>) {
+    let (mut vault, [(v1, _), (v2, _)]) = pinned_versions(dir, seed);
+    let k = written(&mut vault, &noise(150_000, seed + 1));
+    let key = vault.new_file_key().unwrap();
+    let torn = vault
+        .write(&key, noise(3 * MIB, seed + 2).as_slice())
+        .unwrap();
+    vault.discard(&torn).unwrap();
+    vault.close().unwrap();
+    let [n] = vault.packs(&k).unwrap()[..] else {
+        panic!("one pack")
+    };
+    assert_eq!(vault.packs(&torn).unwrap(), vec![n], "they share a pack");
+    drop(vault);
+    let mut vault = Vault::open(dir, &LIBRARY_KEY).unwrap();
+    vault.shown_whole(b"heads", 1).unwrap();
+    assert_eq!(vault.given_hash(n).unwrap(), None, "never given out");
+    (vault, k.clone(), n, vec![v1, v2, k])
+}
+
+#[test]
+fn leftovers_in_a_pack_not_given_out_yet_go_once_the_chunks_kept_decrypt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, k, n, named) = leftovers_beside_a_version(dir.path(), 90);
+    let mut naming = vault.leftovers().unwrap();
+    for version in &named {
+        naming.name(version);
+    }
+    let forgot = vault.forget_leftovers(naming, &[]).unwrap();
+    assert!(forgot.freed >= 2 * MIB as u64, "freed {}", forgot.freed);
+    assert!(vault.forgotten(n).unwrap());
+    assert_eq!(read(&vault, &k), noise(150_000, 91));
+}
+
+#[test]
+fn leftovers_in_a_pack_not_given_out_yet_stay_while_a_chunk_kept_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, k, n, named) = leftovers_beside_a_version(dir.path(), 92);
+    // K's chunks come first in the pack.
+    damage(dir.path(), n, 10);
+    let mut naming = vault.leftovers().unwrap();
+    for version in &named {
+        naming.name(version);
+    }
+    let forgot = vault.forget_leftovers(naming, &[]).unwrap();
+    assert_eq!(forgot.damaged, vec![n]);
+    assert_eq!(forgot.freed, 0);
+    assert_eq!(vault.packs(&k).unwrap(), vec![n]);
 }
 
 #[test]
