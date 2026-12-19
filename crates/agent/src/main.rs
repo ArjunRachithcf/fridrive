@@ -345,8 +345,9 @@ impl Agent {
     }
 
     /// The Alerts, the most pressing first: this Device's Stores failing,
-    /// refusing its Catalog Copy, or unreached for long, and the Rule when the Stores cannot meet it,
-    /// whose `unmeetable` is given.
+    /// refusing its Catalog Copy, or unreached for long, its Vault damaged
+    /// where no Store held it whole, and the Rule when the Stores cannot
+    /// meet it, whose `unmeetable` is given.
     fn alerts(
         &self,
         library: &Library,
@@ -398,6 +399,27 @@ impl Agent {
                 }),
         );
         alerts.extend(retiring_alerts(library, stores, now_ms)?);
+        // Only this Device reads its own Vault.
+        if let Some(damaged) = library.health.vault_damaged() {
+            alerts.push(Alert {
+                id: "vault_damaged".into(),
+                kind: AlertKind::VaultDamaged,
+                what: "Versions in this Device's Vault are damaged".into(),
+                since_ms: damaged.since_ms,
+                why: format!(
+                    "{} of its packs no longer read whole on this disk and no Store holds \
+                     them whole to mend them from; the Copies here of {} Versions are \
+                     recorded lost, and copied again from their other Copies where there \
+                     are any",
+                    damaged.packs, damaged.lost
+                ),
+                store: Some(library.vault_store.to_string()),
+                data: AlertData {
+                    lost: Some(damaged.lost),
+                    ..AlertData::default()
+                },
+            });
+        }
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
         match (rule, unmeetable) {
             (Some(rule), Some(have)) => alerts.push(Alert {

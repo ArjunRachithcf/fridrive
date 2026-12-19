@@ -1368,9 +1368,10 @@ pub enum FailingKind {
 /// Something the user is told at once, as data is at risk: for now, a
 /// Store this Device uses that has failed for over a day, so the Copies
 /// that should go there have not, a Store there that refuses the Catalog
-/// Copy that reads its Copies, a Store not reached for long, or a Rule
+/// Copy that reads its Copies, a Store not reached for long, a Rule
 /// the Library's Stores cannot meet, one Alert however many Files it
-/// leaves short (ADR 0022, P5). A client shows it from `kind`, `store`
+/// leaves short (ADR 0022, P5), or Versions damaged in this Device's
+/// Vault that no Store held whole (#201). A client shows it from `kind`, `store`
 /// and `data`; `what` and `why` say it in English for one that does not
 /// know the kind, and name no command to run (ADR 0026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1418,6 +1419,13 @@ pub enum AlertKind {
     /// answered. The Copies put there since do not count yet, and the
     /// Library cannot be recovered from it with the changes since.
     CatalogCopyFailing,
+    /// Packs of this Device's Vault, `Alert::store`, are damaged on its
+    /// disk and no Store held them whole to mend them from, since
+    /// `since_ms`: the Copies there of `AlertData::lost` Versions that no
+    /// longer read whole are recorded lost, and copied again from their
+    /// other Copies where there are any (#201). A pack a Store holds whole
+    /// is mended without an Alert.
+    VaultDamaged,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]
@@ -1440,6 +1448,10 @@ pub struct AlertData {
     /// `RuleUnmeetable`: what the Stores give, and what they need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeetable: Option<Unmeetable>,
+    /// `VaultDamaged`: how many Versions' Copies in the Vault were
+    /// recorded lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u64>,
 }
 
 impl AlertData {
