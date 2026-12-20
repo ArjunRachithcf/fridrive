@@ -108,7 +108,8 @@ impl SignedOp {
         position(self.hlc, self.device, self.seq)
     }
 
-    pub(crate) fn device(&self) -> DeviceId {
+    /// The Device that made it.
+    pub fn device(&self) -> DeviceId {
         self.device
     }
 

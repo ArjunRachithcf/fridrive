@@ -313,8 +313,10 @@ impl Mailbox {
         } in found
         {
             let from = letter.from;
+            let made_by = letter.ops.0.iter().map(|op| op.device()).collect();
             match self.exchange.take(&self.catalog, letter).await {
                 Ok(report) => {
+                    self.links.merged(made_by, &report);
                     if report.forged > 0 || !report.held_back.is_empty() {
                         eprintln!(
                             "fridrive-agent: changes from Device {from} not taken in: {report:?}"

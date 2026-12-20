@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_protocol::{Client, FailingKind, Rule, Status, SyncStatus, socket_path};
+use fridrive_protocol::{Client, FailingKind, HeldBack, Rule, Status, SyncStatus, socket_path};
 
 struct RunningAgent {
     child: Child,
@@ -851,4 +851,51 @@ async fn a_device_joining_writes_letters_only_to_the_device_it_joined_through() 
     }
     let status = c.status().await;
     assert!(status.syncs.iter().any(|d| d.catching_up), "{status:?}");
+}
+
+/// Changes a letter brings and the Catalog holds back are shown held back
+/// in `status` and `devices`, until a sync brings them and they are taken
+/// in.
+#[tokio::test]
+async fn changes_a_letter_brings_and_held_back_are_shown_until_taken_in() {
+    let s = shared().await;
+    let root = s.account.parent().unwrap();
+    let (a_clock, b_clock) = (root.join("a-clock"), root.join("b-clock"));
+    std::fs::write(&a_clock, "0").unwrap();
+    std::fs::write(&b_clock, "0").unwrap();
+    let clock = |file: &Path| file.to_str().unwrap().to_owned();
+    let b_env = [("FRIDRIVE_TEST_CLOCK_FILE", &*clock(&b_clock))];
+    let (a_agent, b_agent) = s.two_devices_with(&b_env).await;
+    s.cut(&a_agent, &b_agent).await;
+    // A starts again with its clock two hours ahead: B holds back the
+    // changes it makes from then on.
+    drop(a_agent);
+    std::fs::write(&a_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
+    let a_env = [("FRIDRIVE_TEST_CLOCK_FILE", &*clock(&a_clock))];
+    let a_agent = s.start_with(&s.a.home, &a_env).await;
+    let ahead = s.a.watched.join("ahead.txt");
+    std::fs::write(&ahead, b"made two hours ahead").unwrap();
+    answer(a_agent.client().await.add(&s.a.watched))
+        .await
+        .unwrap();
+    wait_until("B shows A's changes held back", async || {
+        other(&b_agent.status().await).held_back == Some(HeldBack::Ahead)
+    })
+    .await;
+    let devices = answer(b_agent.client().await.devices()).await.unwrap();
+    let a_entry = (devices.devices.iter()).find(|d| !d.this).unwrap();
+    assert_eq!(
+        a_entry.sync.as_ref().unwrap().held_back,
+        Some(HeldBack::Ahead)
+    );
+    assert!(!files_on(&b_agent).await.contains(&ahead));
+
+    // Once B's clock agrees and they sync, B takes them in.
+    std::fs::write(&b_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
+    s.mend_links();
+    wait_until("B takes in A's changes", async || {
+        other(&b_agent.status().await).held_back.is_none()
+            && files_on(&b_agent).await.contains(&ahead)
+    })
+    .await;
 }

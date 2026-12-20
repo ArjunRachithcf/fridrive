@@ -3,9 +3,9 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, JoinAsking, JoinState,
-    LeftOutKind, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored, RpcError, Rule,
-    SetRule, ShortFile, Status, StopKind, VersionsOf,
+    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, HeldBack, JoinAsking,
+    JoinState, LeftOutKind, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored,
+    RpcError, Rule, SetRule, ShortFile, Status, StopKind, SyncStatus, VersionsOf,
 };
 use serde_json::json;
 
@@ -28,6 +28,12 @@ fn kinds_and_steps_from_a_newer_agent_read_as_other() {
         serde_json::from_value(json!({"since_ms": 1, "kind": "melted", "why": "it melted"}))
             .unwrap();
     assert_eq!(failing.kind, FailingKind::Other);
+
+    let sync: SyncStatus =
+        serde_json::from_value(json!({"device": "ab", "held_back": "for_a_new_reason"})).unwrap();
+    assert_eq!(sync.held_back, Some(HeldBack::Other));
+    let sync: SyncStatus = serde_json::from_value(json!({"device": "ab"})).unwrap();
+    assert_eq!(sync.held_back, None);
 
     let recovered: Recovered = serde_json::from_value(json!({
         "files": 0, "versions": 0, "warnings": ["new"],

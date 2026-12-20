@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned,
-    PinnedWhy, Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule, SamePathAnswer,
-    SetRule, ShortFile, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable,
-    Watched, home, proton_cli, socket_path,
+    HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION,
+    PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule,
+    SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind, StoreAdded, StoreEntry,
+    StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -672,6 +672,9 @@ fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
             out.push_str(&format!("  sync:   {}", synced(sync)));
             out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
             out.push('\n');
+            if let Some(held) = held_back(sync) {
+                out.push_str(&format!("          {held}\n"));
+            }
         }
         if let Some(ms) = d.last_heard_ms {
             out.push_str(&format!("  heard:  last heard of {}\n", shown_time(ms)));
@@ -682,6 +685,30 @@ fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
 
 /// How syncing with another Device goes, as `fri status` and `fri devices`
 /// say it.
+/// That this Device holds back another's changes, and what to do, as
+/// `fri status` and `fri devices` say it.
+fn held_back(sync: &fridrive_protocol::SyncStatus) -> Option<String> {
+    let why = match sync.held_back? {
+        HeldBack::Unreadable => {
+            ", as this version of FriDrive cannot read them: update FriDrive here"
+        }
+        HeldBack::Reused => {
+            ", as it numbered two different changes the same, its Catalog restored from \
+             a backup perhaps: it stops, and must join again as a new Device (`fri join` \
+             there)"
+        }
+        HeldBack::Ahead => {
+            ", as they are dated more than an hour ahead of this Device's clock: set the \
+             clock right, here or there"
+        }
+        HeldBack::Other => ": update FriDrive here to see why",
+    };
+    Some(format!(
+        "changes from Device {} are held back{why}",
+        short(&sync.device)
+    ))
+}
+
 fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
     match sync.last_sync_ms {
         _ if sync.catching_up => "catching up with it; until then what this shows \
@@ -1628,6 +1655,9 @@ fn render(status: &Status) -> String {
         out.push_str(&format!("  Device {}: {synced}", short(&sync.device)));
         out.push_str(&failing("cannot reach it", sync.failing.as_ref()));
         out.push('\n');
+        if let Some(held) = held_back(sync) {
+            out.push_str(&format!("    {held}\n"));
+        }
     }
     out.push_str(&format!(
         "Files:    {}\nVersions: {}\nHealth:   {health}\n",
