@@ -2492,6 +2492,7 @@ impl Catalog {
             self.changed.send_replace(());
         }
         Ok(MergeReport {
+            taken_from: fresh.iter().map(|op| op.device()).collect(),
             added: fresh.len(),
             rewound,
             held_back,

@@ -970,7 +970,7 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
     let (a_clock, b_clock) = (root.join("a-clock"), root.join("b-clock"));
     std::fs::write(&a_clock, "0").unwrap();
     std::fs::write(&b_clock, "0").unwrap();
-    let _a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &a_clock)]);
+    let a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &a_clock)]);
     let _b_agent = start_with(&b, &[("FRIDRIVE_TEST_CLOCK_FILE", &b_clock)]);
     assert!(common::init(&a).status.success());
     join_through(&a, &b);
@@ -994,12 +994,24 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
         )),
         "{devices}"
     );
+    // A's later changes, and the rounds that leave out the ones held back,
+    // keep them shown held back.
+    rules(&a, &["--copies", "3"]);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        let status = text(fri(&b, &["status"]).stdout);
+        assert!(status.contains(&held), "{status}");
+    }
 
-    // Once B's clock agrees, it takes them in, and says nothing more.
+    // Once B's clock agrees, it takes them in, and says nothing more. A
+    // sends them again at once when it starts again, rather than after the
+    // minute it leaves them out for.
     std::fs::write(&b_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
+    drop(a_agent);
+    let _a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &a_clock)]);
     status_until(&b, "B never takes in A's changes", |s| {
         !s.contains("held back")
     });
     let rule = text(fri(&b, &["rules"]).stdout);
-    assert!(rule.contains("1 Cop"), "{rule}");
+    assert!(rule.contains("at least 3 Copies"), "{rule}");
 }

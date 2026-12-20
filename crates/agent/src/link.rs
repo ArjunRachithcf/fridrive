@@ -101,7 +101,7 @@
 //! file `FRIDRIVE_TEST_NO_LINKS_FILE` names exists, this Device reaches no
 //! other one (debug builds only).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -1052,11 +1052,11 @@ impl Links {
         }
     }
 
-    /// Changes made by the Devices `from` came another way, as in a
-    /// mailbox letter, and were taken in as `report` says: `status` shows
-    /// which of them are held back (`Health::merged`).
-    pub fn merged(&self, from: BTreeSet<DeviceId>, report: &MergeReport) {
-        self.health.merged(from, report);
+    /// Changes came another way, as in a mailbox letter, and were taken
+    /// in as `report` says: `status` shows which Devices' changes are held
+    /// back (`Health::merged`).
+    pub fn merged(&self, report: &MergeReport) {
+        self.health.merged(report);
     }
 
     /// A sync with `device` went through, in which it said it holds `holds`.
@@ -1460,9 +1460,8 @@ impl Links {
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
         let moved = sent_new || ours.lacks(&heard) > 0;
-        let from = heard.0.iter().map(|op| op.device()).collect();
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
-        self.health.merged(from, &report);
+        self.health.merged(&report);
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
             .then(|| format!("{:?} {}", report.held_back, report.forged));

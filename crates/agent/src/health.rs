@@ -26,7 +26,7 @@
 //! not write it at every sync.
 //! A stop loses at most that much of when the last syncs were.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -237,17 +237,16 @@ impl Health {
         lock(&self.0.held_back).get(&device).copied()
     }
 
-    /// A batch of changes made by the Devices `from` was taken in, as
-    /// `report` says: each Device whose changes it held back is shown so,
-    /// and each other of `from` no longer is, as its changes in the batch
-    /// were taken in. A Device not approved here is left out: its changes
-    /// wait for its approval, which comes with the changes of the Device
-    /// that approved it.
-    pub fn merged(&self, from: BTreeSet<DeviceId>, report: &MergeReport) {
+    /// A batch of changes was taken in, as `report` says: each Device
+    /// whose changes it held back is shown so, and each other whose
+    /// changes it took in no longer is. A Device not approved here is
+    /// left out: its changes wait for its approval, which comes with the
+    /// changes of the Device that approved it.
+    pub fn merged(&self, report: &MergeReport) {
         let mut kept = lock(&self.0.held_back);
         let before = kept.clone();
-        for device in from {
-            kept.remove(&device);
+        for device in &report.taken_from {
+            kept.remove(device);
         }
         for held in &report.held_back {
             let reason = match held.reason {
