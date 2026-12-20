@@ -242,6 +242,11 @@ impl Health {
     /// changes it took in no longer is. A Device not approved here is
     /// left out: its changes wait for its approval, which comes with the
     /// changes of the Device that approved it.
+    ///
+    /// This Device, and Devices removed since, may stay in the map for the
+    /// run: `status` lists neither. Two merges at once may tell this out of
+    /// order, as when a clock passes the hour's limit between them; the
+    /// next sync or letter that brings the Device's changes says it again.
     pub fn merged(&self, report: &MergeReport) {
         let mut kept = lock(&self.0.held_back);
         let before = kept.clone();

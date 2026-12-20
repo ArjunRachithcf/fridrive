@@ -683,25 +683,27 @@ fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
     out
 }
 
-/// How syncing with another Device goes, as `fri status` and `fri devices`
-/// say it.
 /// That this Device holds back another's changes, and what to do, as
 /// `fri status` and `fri devices` say it.
 fn held_back(sync: &fridrive_protocol::SyncStatus) -> Option<String> {
     let why = match sync.held_back? {
         HeldBack::Unreadable => {
-            ", as this version of FriDrive cannot read them: update FriDrive here"
+            ", as this version of FriDrive cannot read them: update FriDrive here".to_owned()
         }
-        HeldBack::Reused => {
-            ", as it numbered two different changes the same, its Catalog restored from \
-             a backup perhaps: it stops, and must join again as a new Device (`fri join` \
-             there)"
-        }
-        HeldBack::Ahead => {
-            ", as they are dated more than an hour ahead of this Device's clock: set the \
-             clock right, here or there"
-        }
-        HeldBack::Other => ": update FriDrive here to see why",
+        HeldBack::Reused => format!(
+            ", as it numbered two different changes the same, as when its Catalog is \
+             restored from a backup: it must join again as a new Device. Run `fri invite` \
+             here and `fri join <ticket>` there, then `fri approve <code> --replacing {}` \
+             here",
+            sync.device
+        ),
+        HeldBack::Ahead => ", as they are dated more than an hour ahead of this Device's \
+                            clock: check the clock on both Devices. If this one is behind, \
+                            set it right; if that one was ahead, set it right too, and the \
+                            changes it already made are taken in once this clock reaches \
+                            their time"
+            .to_owned(),
+        HeldBack::Other => ": update FriDrive here to see why".to_owned(),
     };
     Some(format!(
         "changes from Device {} are held back{why}",
@@ -709,6 +711,8 @@ fn held_back(sync: &fridrive_protocol::SyncStatus) -> Option<String> {
     ))
 }
 
+/// How syncing with another Device goes, as `fri status` and `fri devices`
+/// say it.
 fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
     match sync.last_sync_ms {
         _ if sync.catching_up => "catching up with it; until then what this shows \

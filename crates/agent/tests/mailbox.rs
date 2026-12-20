@@ -890,6 +890,16 @@ async fn changes_a_letter_brings_and_held_back_are_shown_until_taken_in() {
     );
     assert!(!files_on(&b_agent).await.contains(&ahead));
 
+    // B keeps it for the run only, but started again while apart it is
+    // sent A's changes again in the next letters, and shows it again.
+    drop(b_agent);
+    let b_agent = s.start_with(&s.b.home, &b_env).await;
+    wait_until(
+        "B, started again, shows A's changes held back",
+        async || other(&b_agent.status().await).held_back == Some(HeldBack::Ahead),
+    )
+    .await;
+
     // Once B's clock agrees and they sync, B takes them in.
     std::fs::write(&b_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
     s.mend_links();

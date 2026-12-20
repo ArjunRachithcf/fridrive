@@ -982,7 +982,9 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
     rules(&a, &["--copies", "1"]);
     let held = format!(
         "\n    changes from Device {a_key} are held back, as they are dated more than an \
-         hour ahead of this Device's clock: set the clock right, here or there\n"
+         hour ahead of this Device's clock: check the clock on both Devices. If this one \
+         is behind, set it right; if that one was ahead, set it right too, and the \
+         changes it already made are taken in once this clock reaches their time\n"
     );
     status_until(&b, "B never says it holds back A's changes", |s| {
         s.contains(&held)
