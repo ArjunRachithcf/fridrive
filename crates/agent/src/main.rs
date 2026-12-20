@@ -1103,6 +1103,7 @@ impl Agent {
     async fn join(&self, params: Value) -> Result<Value, RpcError> {
         let Join { ticket } = parse(params)?;
         let mut joining = self.joining.lock().await;
+        wait_for_test("FRIDRIVE_TEST_JOIN_WAIT_FILE").await;
         // The request still out is dropped, but a takeover wait (#175). It
         // stays the one `join_finish` names until a new request is out, so
         // a `join` that fails first leaves it, and how it ended, as it was.
@@ -1447,6 +1448,46 @@ impl Agent {
         }))
     }
 
+    /// `op` stops by the gate of the request to join `j` from now on,
+    /// while that waits, and no longer stops once it ended. One cancelled whose request a new `join` replaced
+    /// since `settle` handed `op` to it ends `op` as cancelled, as said.
+    fn hand_over(&self, j: &Joining, op: &Op) -> Result<(), RpcError> {
+        if let Some(before) = op.gate.handed()
+            && !Arc::ptr_eq(&before, &j.gate)
+            && before.is_cancelled()
+        {
+            return Err(operations::cancelled());
+        }
+        if self.joins.outcome(j.id).is_none() {
+            op.gate.hand_to(j.gate.clone());
+        } else if op.gate.handed().is_some() {
+            // Ended already, so `op` ends at once with how: a cancel no
+            // longer goes to the request it followed before.
+            let ended = operations::Gate::new();
+            let _ = ended.commit();
+            op.gate.hand_to(ended);
+        }
+        Ok(())
+    }
+
+    /// Settles, before `start` replies, what a cancel of the operation
+    /// `op` started as `method` says, so one sent at once is answered
+    /// truly (#195). Never waits, so the connection reads on: while a
+    /// `join` is under way `join_finish` does not stop, until it follows
+    /// the request that `join` makes. With no request out, or one ended,
+    /// it ends at once, and does not stop either.
+    fn settle(&self, method: &str, op: &Op) {
+        if method != method::JOIN_FINISH {
+            return;
+        }
+        let _ = op.gate.commit();
+        if let Ok(joining) = self.joining.try_lock()
+            && let Some(j) = joining.as_ref()
+        {
+            let _ = self.hand_over(j, op);
+        }
+    }
+
     /// Waits for the request `join` made last to be approved and the
     /// Library to be on this Device, or the takeover done; once it ended,
     /// says how again, so a client that went away meanwhile learns it.
@@ -1456,8 +1497,12 @@ impl Agent {
     /// again, and nothing is made. Once the Library is being made here it
     /// goes on.
     async fn join_finish(&self, op: &Op) -> Result<Value, RpcError> {
+        wait_for_test("FRIDRIVE_TEST_JOIN_FINISH_WAIT_FILE").await;
         let (id, gate, waiting) = match self.joining.lock().await.as_ref() {
-            Some(j) => (j.id, j.gate.clone(), j.waiting.abort_handle()),
+            Some(j) => {
+                self.hand_over(j, op)?;
+                (j.id, j.gate.clone(), j.waiting.abort_handle())
+            }
             None => {
                 return Err(rpc_error(
                     RpcError::JOIN_FAILED,
@@ -1471,7 +1516,6 @@ impl Agent {
         };
         let mut changed = self.joins.changes();
         if self.joins.outcome(id).is_none() {
-            op.gate.hand_to(gate.clone());
             op.tell(Step::WaitingForApproval, None, None);
         }
         loop {
@@ -3174,6 +3218,26 @@ fn too_many_calls() -> RpcError {
     )
 }
 
+/// For a test of when a call waits: while the file the environment
+/// variable `var` names exists, the call waits here, having made
+/// `<file>.waiting` to say so (debug builds only).
+async fn wait_for_test(var: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(file) = std::env::var_os(var) {
+        let file = PathBuf::from(file);
+        if file.exists() {
+            let mut waiting = file.clone().into_os_string();
+            waiting.push(".waiting");
+            let _ = std::fs::write(waiting, b"");
+        }
+        while file.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = var;
+}
+
 /// The calls `start` runs as operations (ADR 0026), and whether each can
 /// stop: a folder added is watched from the moment it is asked, and a
 /// restore, a join or an approval goes on once asked.
@@ -3386,6 +3450,7 @@ async fn start(
         ));
     };
     let (key, operation, op) = calls.start(out.clone(), stoppable);
+    agent.settle(&method, &op);
     if let Some(id) = id {
         let started = to_value(fridrive_protocol::Started {
             operation: operation.clone(),
