@@ -816,6 +816,56 @@ async fn a_join_finish_cancelled_before_it_runs_still_drops_the_request() {
     assert_eq!(b_client.status().await.unwrap().health, Health::NoLibrary);
 }
 
+/// A `join_finish` whose cancel was answered `true` ends cancelled even
+/// when a new `join` replaced its request before the call ran: it does
+/// not follow the new request, which stays out (#195).
+#[tokio::test]
+async fn a_join_finish_cancelled_then_replaced_ends_cancelled_and_leaves_the_new_request() {
+    let (a_home, b_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hold = tempfile::tempdir().unwrap();
+    let held = hold.path().join("join-finish");
+    let a = first_device(a_home.path()).await;
+    let b = start_with(
+        b_home.path(),
+        &[(
+            "FRIDRIVE_TEST_JOIN_FINISH_WAIT_FILE",
+            held.to_str().unwrap(),
+        )],
+    )
+    .await;
+    let mut a_client = a.client().await;
+    let mut b_client = b.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    b_client.join(&ticket).await.unwrap();
+
+    std::fs::write(&held, b"").unwrap();
+    let operation = b_client
+        .start(
+            fridrive_protocol::method::JOIN_FINISH,
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    assert!(b_client.cancel(&operation).await.unwrap());
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = b.client().await.join(&ticket).await.unwrap().code;
+    std::fs::remove_file(&held).unwrap();
+
+    let ended = b_client.wait::<serde_json::Value>(&operation, |_, _, _| {});
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+    let error = rpc_error(ended.expect("it followed the new request").unwrap_err());
+    assert_eq!(error.reason(), Reason::Cancelled, "{}", error.message);
+    let status = b_client.status().await.unwrap();
+    assert!(
+        (status.joins_out.iter()).any(|j| j.state == JoinState::Waiting && j.code == code),
+        "{:?}",
+        status.joins_out
+    );
+    a_client.approve(&code, None).await.unwrap();
+    b_client.join_finish().await.unwrap();
+    assert_eq!(a_client.status().await.unwrap().devices, 2);
+}
+
 /// A `start join_finish` while a `join` is under way is answered at once,
 /// and its connection reads on: a cancel meanwhile says it will not stop,
 /// and once the request is out the operation follows it (#195).

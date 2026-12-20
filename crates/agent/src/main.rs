@@ -1449,7 +1449,7 @@ impl Agent {
     }
 
     /// `op` stops by the gate of the request to join `j` from now on,
-    /// while that waits. One cancelled whose request a new `join` replaced
+    /// while that waits, and no longer stops once it ended. One cancelled whose request a new `join` replaced
     /// since `settle` handed `op` to it ends `op` as cancelled, as said.
     fn hand_over(&self, j: &Joining, op: &Op) -> Result<(), RpcError> {
         if let Some(before) = op.gate.handed()
@@ -1460,6 +1460,12 @@ impl Agent {
         }
         if self.joins.outcome(j.id).is_none() {
             op.gate.hand_to(j.gate.clone());
+        } else if op.gate.handed().is_some() {
+            // Ended already, so `op` ends at once with how: a cancel no
+            // longer goes to the request it followed before.
+            let ended = operations::Gate::new();
+            let _ = ended.commit();
+            op.gate.hand_to(ended);
         }
         Ok(())
     }
