@@ -1482,9 +1482,12 @@ fn a_pinned_chunk_a_version_written_since_put_stays_while_that_version_is_not_le
     vault.close().unwrap();
     vault.shown_whole(b"heads", 1).unwrap();
 
-    let forgot = forget_shown_whole(&mut vault, &[v1.clone(), v2], &[]);
+    forget_shown_whole(&mut vault, &[v1.clone(), v2], &[]);
     assert_eq!(read(&vault, &again), first);
-    assert!(forgot.freed < 3 * MIB as u64);
+    // The packs still hold the first's chunks. What the second held alone
+    // may go: the random File key may cut no chunk in the contents, so the
+    // second shares none with the first (#207).
+    assert!(pack_bytes(dir.path()) >= first.len() as u64);
     // Let go too, its put is answered, but the Catalog keeps the first.
     let mut plan = vault.forgetting(&[([9; 16], again)], true).unwrap();
     plan.keep(&v1).unwrap();
