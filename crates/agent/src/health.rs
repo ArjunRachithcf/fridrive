@@ -9,6 +9,10 @@
 //! which a put of Copies failed), a Device's
 //! by the next sync this Device asks for and gets.
 //!
+//! Which Devices' changes this Catalog holds back, and why, is kept for
+//! the run only (`Health::merged`), as the next sync or letter that
+//! brings them says it again.
+//!
 //! A Store failing for over `ALERT_AFTER` (a day) is an Alert: `fri status`
 //! shows it apart, as Copies that should go there have not for that long.
 //! So is a Store there that has not taken a Catalog Copy for over
@@ -28,8 +32,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fridrive_catalog::{DeviceId, StoreId};
-use fridrive_protocol::{Failing, FailingKind};
+use fridrive_catalog::{DeviceId, MergeReport, Reason, StoreId};
+use fridrive_protocol::{Failing, FailingKind, HeldBack};
 use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
@@ -68,6 +72,10 @@ struct Inner {
     /// The Vault's damaged packs that cost Copies here, as the Mover last
     /// found them, so `status` never waits on the Vault.
     vault_damaged: Mutex<Option<VaultDamaged>>,
+    /// The Devices whose changes this Catalog holds back, and why, as the
+    /// syncs and mailbox letters that brought them last found: for this
+    /// run only, so an update that can read them starts clean.
+    held_back: Mutex<BTreeMap<DeviceId, HeldBack>>,
 }
 
 /// The packs of this Device's Vault found damaged and not mended, and the
@@ -178,6 +186,7 @@ impl Health {
             pinned: Mutex::new(None),
             old_chunk_wait: Mutex::new(None),
             vault_damaged: Mutex::new(None),
+            held_back: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -218,6 +227,42 @@ impl Health {
         let mut kept = lock(&self.0.pinned);
         if *kept != pinned {
             *kept = pinned;
+            drop(kept);
+            self.0.changed.send_replace(());
+        }
+    }
+
+    /// Why this Catalog holds back the changes of `device`, if it does.
+    pub fn held_back(&self, device: DeviceId) -> Option<HeldBack> {
+        lock(&self.0.held_back).get(&device).copied()
+    }
+
+    /// A batch of changes was taken in, as `report` says: each Device
+    /// whose changes it held back is shown so, and each other whose
+    /// changes it took in no longer is. A Device not approved here is
+    /// left out: its changes wait for its approval, which comes with the
+    /// changes of the Device that approved it.
+    ///
+    /// This Device, and Devices removed since, may stay in the map for the
+    /// run: `status` lists neither. Two merges at once may tell this out of
+    /// order, as when a clock passes the hour's limit between them; the
+    /// next sync or letter that brings the Device's changes says it again.
+    pub fn merged(&self, report: &MergeReport) {
+        let mut kept = lock(&self.0.held_back);
+        let before = kept.clone();
+        for device in &report.taken_from {
+            kept.remove(device);
+        }
+        for held in &report.held_back {
+            let reason = match held.reason {
+                Reason::Unreadable => HeldBack::Unreadable,
+                Reason::Reused => HeldBack::Reused,
+                Reason::Ahead => HeldBack::Ahead,
+                Reason::NotApproved => continue,
+            };
+            kept.insert(held.device, reason);
+        }
+        if *kept != before {
             drop(kept);
             self.0.changed.send_replace(());
         }

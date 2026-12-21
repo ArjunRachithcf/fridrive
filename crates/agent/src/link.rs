@@ -110,8 +110,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileId, Frontier, Heads, LastSent, OpBatch, Origin, Removed,
-    StoreId, VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileId, Frontier, Heads, LastSent, MergeReport, OpBatch,
+    Origin, Removed, StoreId, VersionId, Versions,
 };
 use fridrive_vault::Vault;
 use iroh::Watcher;
@@ -1052,6 +1052,13 @@ impl Links {
         }
     }
 
+    /// Changes came another way, as in a mailbox letter, and were taken
+    /// in as `report` says: `status` shows which Devices' changes are held
+    /// back (`Health::merged`).
+    pub fn merged(&self, report: &MergeReport) {
+        self.health.merged(report);
+    }
+
     /// A sync with `device` went through, in which it said it holds `holds`.
     fn went_through(&self, device: DeviceId, holds: Frontier) {
         (self.shared.level.lock().expect("never poisoned")).insert(device, holds);
@@ -1454,6 +1461,7 @@ impl Links {
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
         let moved = sent_new || ours.lacks(&heard) > 0;
         let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
+        self.health.merged(&report);
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
             .then(|| format!("{:?} {}", report.held_back, report.forged));

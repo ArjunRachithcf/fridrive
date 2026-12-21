@@ -924,6 +924,10 @@ async fn a_device_reusing_its_change_numbers_is_refused() {
     let rolled_back = again.catalog.ops_after(&Default::default()).unwrap();
     let report = a.catalog.merge(rolled_back).await.unwrap();
     assert_eq!(report.held_back, held_back(&again, Reason::Reused));
+    assert!(
+        !report.taken_from.contains(&again.key.device()),
+        "{report:?}"
+    );
     assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 2);
 }
 
@@ -947,10 +951,35 @@ async fn a_change_stamped_far_ahead_waits_for_the_clock() {
     let report = send(b, a).await;
     assert_eq!(report.added, 1, "only B's approval of A");
     assert_eq!(report.held_back, held_back(b, Reason::Ahead));
+    // B's changes were taken in up to the one held back: B is in both.
+    assert_eq!(report.taken_from, [b.key.device()].into());
     assert_eq!(a.catalog.read(LibraryRule).unwrap(), None);
+    // A batch of only B's later changes, without the one held back, takes
+    // none in and holds none back: they follow a change not received.
+    let held = b.catalog.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    b.catalog
+        .record(
+            Origin::User,
+            vec![Fact::RuleSet {
+                min_copies: 5,
+                media: 1,
+                offsite: 0,
+            }],
+        )
+        .await
+        .unwrap();
+    let mut later = b.catalog.ops_after(&a.catalog.frontier().unwrap()).unwrap();
+    later.0.retain(|op| !held.0.contains(op));
+    assert_eq!(later.0.len(), 1);
+    let report = a.catalog.merge(later).await.unwrap();
+    assert_eq!((report.held_back, report.taken_from), (vec![], [].into()));
     a.clock.0.store(year, Ordering::SeqCst);
-    assert_eq!(send(b, a).await.added, 1);
-    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 4);
+    let report = send(b, a).await;
+    assert_eq!(
+        (report.added, report.taken_from),
+        (2, [b.key.device()].into())
+    );
+    assert_eq!(a.catalog.read(LibraryRule).unwrap().unwrap().min_copies, 5);
 }
 
 #[tokio::test]

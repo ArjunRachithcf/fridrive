@@ -315,6 +315,7 @@ impl Mailbox {
             let from = letter.from;
             match self.exchange.take(&self.catalog, letter).await {
                 Ok(report) => {
+                    self.links.merged(&report);
                     if report.forged > 0 || !report.held_back.is_empty() {
                         eprintln!(
                             "fridrive-agent: changes from Device {from} not taken in: {report:?}"

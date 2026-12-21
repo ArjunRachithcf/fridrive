@@ -530,6 +530,8 @@ pub(crate) async fn show_whole(
     for store in &read {
         for bytes in copies.read(store)? {
             let ops = OpBatch::from_bytes(&bytes).map_err(fail)?;
+            // Not told to `Health`: what a Copy holds back, a sync or a
+            // letter brings again and tells.
             catalog.merge(ops).await.map_err(fail)?;
         }
     }

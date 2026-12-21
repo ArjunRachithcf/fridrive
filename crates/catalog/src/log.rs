@@ -403,6 +403,9 @@ pub struct MergeReport {
     /// this Library: the Catalog that sent the batch is to blame, not that
     /// Device.
     pub forged: usize,
+    /// The Devices some of whose ops in the batch were new here and taken
+    /// in.
+    pub taken_from: BTreeSet<DeviceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

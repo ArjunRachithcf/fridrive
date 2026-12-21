@@ -2716,6 +2716,7 @@ fn syncs(library: &Library, devices: Vec<DeviceId>) -> Vec<SyncStatus> {
                 last_sync_ms,
                 failing,
                 catching_up: joining == Some(device),
+                held_back: library.health.held_back(device),
             }
         })
         .collect()

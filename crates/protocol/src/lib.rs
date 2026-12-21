@@ -1319,6 +1319,32 @@ pub struct SyncStatus {
     /// may be out of date, such as a Device removed since still listed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub catching_up: bool,
+    /// Why this Device holds back the other's changes, from the first it
+    /// could not take in; the ones before were taken in. Set once a sync
+    /// or a mailbox letter brings one that is held back, and kept while
+    /// the Agent runs, until one brings them and they are taken in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<HeldBack>,
+}
+
+/// Why this Device holds back another Device's changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldBack {
+    /// A change cannot be read by this Device's FriDrive, as one a newer
+    /// FriDrive made: they are taken in once this Device is updated.
+    Unreadable,
+    /// The other Device numbered two different changes the same, as when
+    /// its Catalog was rolled back while its key survived: they stay held
+    /// back until it joins again as a new Device (ADR 0010).
+    Reused,
+    /// A change is dated more than an hour ahead of this Device's clock:
+    /// they are taken in once the clocks agree.
+    Ahead,
+    /// A reason this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// Something that has not worked since a time.

@@ -961,3 +961,59 @@ fn status_says_versions_let_go_take_space_until_every_other_device_syncs_and_the
     let shown = fri(&a, &["old-chunks"]);
     assert!(text(shown.stdout).starts_with("Old chunks are freed 1 day after"));
 }
+
+#[test]
+fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    let (a_clock, b_clock) = (root.join("a-clock"), root.join("b-clock"));
+    std::fs::write(&a_clock, "0").unwrap();
+    std::fs::write(&b_clock, "0").unwrap();
+    let a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &a_clock)]);
+    let _b_agent = start_with(&b, &[("FRIDRIVE_TEST_CLOCK_FILE", &b_clock)]);
+    assert!(common::init(&a).status.success());
+    join_through(&a, &b);
+    let a_key = device_of(&a);
+    status_until(&b, "B never syncs with A", |s| s.contains("last synced"));
+
+    // A's clock runs two hours ahead, so B holds back its next change.
+    std::fs::write(&a_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
+    rules(&a, &["--copies", "1"]);
+    let held = format!(
+        "\n    changes from Device {a_key} are held back, as they are dated more than an \
+         hour ahead of this Device's clock: check the clock on both Devices. If this one \
+         is behind, set it right; if that one was ahead, set it right too, and the \
+         changes it already made are taken in once this clock reaches their time\n"
+    );
+    status_until(&b, "B never says it holds back A's changes", |s| {
+        s.contains(&held)
+    });
+    let devices = text(fri(&b, &["devices"]).stdout);
+    assert!(
+        devices.contains(&format!(
+            "\n          changes from Device {a_key} are held back, as they are dated"
+        )),
+        "{devices}"
+    );
+    // A's later changes, and the rounds that leave out the ones held back,
+    // keep them shown held back.
+    rules(&a, &["--copies", "3"]);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        let status = text(fri(&b, &["status"]).stdout);
+        assert!(status.contains(&held), "{status}");
+    }
+
+    // Once B's clock agrees, it takes them in, and says nothing more. A
+    // sends them again at once when it starts again, rather than after the
+    // minute it leaves them out for.
+    std::fs::write(&b_clock, (2 * 60 * 60 * 1000).to_string()).unwrap();
+    drop(a_agent);
+    let _a_agent = start_with(&a, &[("FRIDRIVE_TEST_CLOCK_FILE", &a_clock)]);
+    status_until(&b, "B never takes in A's changes", |s| {
+        !s.contains("held back")
+    });
+    let rule = text(fri(&b, &["rules"]).stdout);
+    assert!(rule.contains("at least 3 Copies"), "{rule}");
+}
