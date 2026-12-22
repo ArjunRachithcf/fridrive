@@ -442,7 +442,11 @@ fn open_index(path: &Path) -> Result<Connection, String> {
     let index = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     index
         .execute_batch(
-            "-- volume: the id of the volume the folder was on when added.
+            "-- On disk once committed, even on macOS (#220).
+             PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;
+             -- volume: the id of the volume the folder was on when added.
              CREATE TABLE IF NOT EXISTS folders (path BLOB PRIMARY KEY, volume BLOB);
              -- What each File looked like on disk when last looked at.
              -- dev and ino are cleared once its path is seen gone; volume,
