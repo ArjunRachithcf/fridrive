@@ -14,12 +14,12 @@ use fridrive_protocol::{
     Answered, Approve, Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList,
     FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join,
     JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next, OldChunkWait,
-    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, Reason, Recover, Recovered,
-    Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage,
-    RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile, ShortFiles,
-    ShortFilesPage, Status, Step, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus,
-    SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched,
-    home, method, read_line, socket_path,
+    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover,
+    Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review,
+    ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
+    ShortFiles, ShortFilesPage, Status, Step, StoreAdded, StoreEntry, StoreList, StoreRemoved,
+    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
+    Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -1853,9 +1853,13 @@ impl Agent {
         })
     }
 
-    /// Removes the Device named by its key or the start of it.
+    /// Removes the Device named by its key or the start of it, at least
+    /// `REMOVAL_START` characters long, as nothing undoes it (#223).
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveDevice { device } = parse(params)?;
+        if device.trim().chars().count() < REMOVAL_START {
+            return Err(too_short("a Device's key"));
+        }
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let removed = named_device(library, &device)?;
@@ -1914,10 +1918,15 @@ impl Agent {
                     StoreKind::Proton { folder, .. } => folder == given,
                     StoreKind::Vault { .. } => false,
                 };
-                place || (id.len() >= 4 && s.store.to_string().starts_with(&id))
+                place || (id.len() >= REMOVAL_START && s.store.to_string().starts_with(&id))
             })
             .collect();
         let record = match matching[..] {
+            [] if !id.is_empty()
+                && (stores.iter()).any(|s| s.store.to_string().starts_with(&id)) =>
+            {
+                return Err(too_short("a Store's id"));
+            }
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
@@ -2637,6 +2646,17 @@ fn named_device(library: &Library, given: &str) -> Result<DeviceId, RpcError> {
         )
         .candidates(matching.iter().map(DeviceId::to_string).collect())),
     }
+}
+
+/// The start of a key or id given to remove something by is too short.
+fn too_short(what: &str) -> RpcError {
+    invalid(
+        Reason::TooShort,
+        format!(
+            "give at least {REMOVAL_START} characters of {what} to remove it, as \
+             removing is for good"
+        ),
+    )
 }
 
 fn no_such_device(given: &str) -> RpcError {

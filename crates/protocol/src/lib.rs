@@ -35,6 +35,12 @@ pub const HELLO_WITHOUT_RANGE: u32 = 11;
 /// so a service manager can tell it from a crash and not restart it.
 pub const EXIT_ALREADY_RUNNING: i32 = 3;
 
+/// The fewest characters of a Device's key, or of a Store's id, that
+/// `remove_device` and `remove_store` take as the start of it: as many as
+/// a client shows of either, so a typo or a short start that happens to
+/// fit one does not remove the wrong one for good (#223).
+pub const REMOVAL_START: usize = 8;
+
 /// The longest request or reply line either side accepts.
 pub const MAX_LINE: usize = 1 << 20;
 
@@ -735,8 +741,11 @@ pub struct DeviceEntry {
 
 /// Parameters of the `remove_device` call: remove a Device from the
 /// Library for good, named by its whole key, as `devices` lists it, or
-/// for a person typing, the start of it, refused as `Reason::Ambiguous`
-/// when it fits more than one; a whole key always names one. Its changes
+/// for a person typing, the start of it, at least `REMOVAL_START`
+/// characters long (`Reason::TooShort` otherwise), refused as
+/// `Reason::Ambiguous` when it fits more than one; a whole key always
+/// names one. A client asks the person before it sends this, naming the
+/// Device to remove, as nothing undoes it. Its changes
 /// made before still count; none made after does, on any Device, and its
 /// Vault's Copies no longer count toward the Rule. It cannot sync with
 /// the other Devices again; it can come back only by joining as a new
@@ -771,13 +780,15 @@ pub struct DeviceRemoved {
 /// Parameters of the `remove_store` call: retire a Store that is gone for
 /// good, such as a disk lost or broken (ADR 0024). `store` names it as
 /// `status` shows it, a folder on a disk or a folder in Proton Drive, or by
-/// its id or the start of it. Its Copies no longer count: each is recorded
+/// its id or the start of it, at least `REMOVAL_START` characters long
+/// (`Reason::TooShort` when a shorter one starts some Store's id). Its Copies no longer count: each is recorded
 /// lost, and the Copies the Rule still needs are made in other Stores, or
 /// kept in a Vault as a last resort. Nothing in it is deleted, and the
 /// place can be a Store again only as a new one. A Device's Vault is not a
 /// Store to retire: its Device is removed instead. When a Version has its
 /// only Copy there, it is refused unless `lost` says those Versions are
-/// lost with it.
+/// lost with it; a client asks the person before it sends `lost`, saying
+/// how many Versions are lost (`Reason::OnlyCopies` tells it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveStore {
     pub store: String,
@@ -2499,6 +2510,9 @@ pub enum Reason {
     BadName,
     /// What was given fits more than one: `candidates`.
     Ambiguous,
+    /// The start of a Device's key or a Store's id given to remove it is
+    /// shorter than `REMOVAL_START` characters (`INVALID_PARAMS`).
+    TooShort,
     /// No Store of the Library fits what was given (`NOT_FOUND`).
     NoSuchStore,
     /// A Vault is not retired; its Device is removed instead: `store`,

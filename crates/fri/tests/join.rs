@@ -47,10 +47,15 @@ impl Drop for Running {
 }
 
 fn start(home: &Path) -> Running {
+    start_with(home, &[])
+}
+
+fn start_with(home: &Path, env: &[(&str, &str)]) -> Running {
     let agent = Running(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
     );
@@ -381,4 +386,101 @@ fn fri_join_against_an_agent_without_events_says_where_the_rule_shows() {
         "{stdout}"
     );
     assert_eq!(text(out.stderr), "");
+}
+
+/// The whole key of the Device other than `home`'s own, as `fri devices`
+/// on `home` lists it, once it is listed.
+fn other_device(home: &Path) -> Option<String> {
+    let listed = text(fri(home, &["devices"]).stdout);
+    let mut this = false;
+    for line in listed.lines() {
+        if !line.starts_with(' ') {
+            this = line.ends_with("(this Device)");
+        } else if let Some(key) = line.strip_prefix("  key:    ")
+            && !this
+        {
+            return Some(key.to_owned());
+        }
+    }
+    None
+}
+
+/// Removing a Device, or retiring a Store with the only Copy of a Version,
+/// is for good: `fri` names what goes and asks for a yes, takes no start of
+/// a key shorter than it shows, and with no terminal to ask at goes ahead
+/// only with --yes (#223).
+#[test]
+fn removing_a_device_or_a_stores_only_copies_asks_for_a_yes() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, watched, disk] = ["a", "b", "watched", "disk"].map(|n| root.join(n));
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"first").unwrap();
+    let wait = [("FRIDRIVE_PACK_WAIT_MS", "0")];
+    let (_a_agent, _b_agent) = (start_with(&a, &wait), start_with(&b, &wait));
+    join(&a, &b);
+    // A keeps the Version's Copies in its Vault and on its disk.
+    let disk = disk.to_str().unwrap();
+    for args in [
+        &["store", "add", "--same-disk", disk][..],
+        &["rules", "--copies", "2"],
+        &["add", watched.to_str().unwrap()],
+    ] {
+        let out = fri(&a, args);
+        assert!(out.status.success(), "{}", text(out.stderr));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = text(fri(&b, &["status"]).stdout);
+        let on_disk = (status.lines()).find(|l| l.trim_start().starts_with(&format!("{disk} ")));
+        if status.contains("(met)")
+            && status.contains("Versions: 1\n")
+            && on_disk.is_some_and(|l| l.contains("last Copy"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B never saw both Copies: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let a_key = other_device(&b).expect("A listed on B");
+
+    let out = fri(&b, &["devices", "remove", &a_key[..7]]);
+    assert!(!out.status.success());
+    let why = text(out.stderr);
+    assert!(why.contains("at least 8 characters"), "{why}");
+    let out = fri_command(&b, &["devices", "remove", &a_key[..8]])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let why = text(out.stderr);
+    assert!(why.contains(&format!("(key {})", &a_key[..8])), "{why}");
+    assert!(why.contains("not a terminal"), "{why}");
+    assert!(why.contains("--yes"), "{why}");
+    assert_eq!(other_device(&b).as_deref(), Some(a_key.as_str()));
+    let out = fri(&b, &["devices", "remove", "--yes", &a_key[..8]]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    assert!(text(out.stdout).contains(&format!("Removed Device {a_key}")));
+    assert_eq!(other_device(&b), None);
+
+    // A's Vault is gone with it: the disk holds the Version's only Copy.
+    let out = fri_command(&b, &["store", "remove", "--lost", disk])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let why = text(out.stderr);
+    assert!(why.contains("loses 1 Versions for good"), "{why}");
+    assert!(why.contains("not a terminal"), "{why}");
+    let out = fri(&b, &["store", "remove", "--lost", "--yes", disk]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    assert!(
+        said.contains("1 Versions had their only Copy there"),
+        "{said}"
+    );
 }

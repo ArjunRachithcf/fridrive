@@ -185,6 +185,14 @@ async fn a_store_removed_is_retired_and_its_copies_made_again_elsewhere() {
         .find(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .unwrap()
         .store;
+    // The start of an id shorter than `fri` shows is refused, as retiring
+    // is for good (#223).
+    let Err(ClientError::Rpc(short)) = client.remove_store(&vault.to_string()[..7], true).await
+    else {
+        panic!("a short start of an id retired a Store");
+    };
+    assert_eq!(short.code, RpcError::INVALID_PARAMS);
+    assert_eq!(short.reason(), Reason::TooShort);
     let Err(ClientError::Rpc(refused)) = client.remove_store(&vault.to_string()[..8], false).await
     else {
         panic!("the Vault was retired");
