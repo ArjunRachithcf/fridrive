@@ -2841,18 +2841,22 @@ fn unmeetable(rule: fridrive_catalog::Rule, current: &[StoreRecord]) -> Option<U
     })
 }
 
-/// The steps that each add one of `need` (ADR 0026, point 14).
+/// The steps that each add one of `need` (ADR 0026, point 14). The
+/// Agent never makes a `Need` or `Media` it does not know, so `Other`
+/// has none.
 fn ways(need: &Need) -> Vec<Next> {
     let adding = |media: &Media| match media {
-        Media::DeviceDisk => Next::Invite,
-        Media::ExternalDisk => Next::AddStore,
-        Media::Cloud => Next::AddProtonStore,
+        Media::DeviceDisk => Some(Next::Invite),
+        Media::ExternalDisk => Some(Next::AddStore),
+        Media::Cloud => Some(Next::AddProtonStore),
+        Media::Other => None,
     };
     match need {
         // Proton Drive is the one offsite kind of Store there is.
         Need::Offsite(_) => vec![Next::AddProtonStore],
-        Need::Media { of, .. } => of.iter().map(adding).collect(),
+        Need::Media { of, .. } => of.iter().filter_map(adding).collect(),
         Need::Stores(_) => vec![Next::AddStore, Next::AddProtonStore, Next::Invite],
+        Need::Other => Vec::new(),
     }
 }
 

@@ -467,20 +467,34 @@ fn status_lists_the_first_files_short_and_fri_rules_lists_them_all() {
 }
 
 /// An Agent from before `short_files` (ADR 0026, point 16), at the same
-/// protocol version: `status` lists 2 of 3 Files short, and it answers
-/// any other call as an unknown method.
+/// protocol version: `status` lists 2 of 3 Files short.
 fn agent_before_short_files(home: &Path) {
+    use serde_json::json;
+    let short =
+        |name: &str| json!({"path": format!("/w/{name}"), "copies": 1, "media": 1, "offsite": 0});
+    fake_agent(
+        home,
+        json!({
+            "health": "ok",
+            "rule": {"min_copies": 2, "media": 1, "offsite": 0},
+            "files_short": 3, "short": [short("a"), short("b")],
+        }),
+    );
+}
+
+/// An Agent at this protocol version whose `status` replies with
+/// `fields`, beside 1 Device and 3 Files of 3 Versions, and that answers
+/// any other call as an unknown method.
+fn fake_agent(home: &Path, fields: serde_json::Value) {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     let listener = std::os::unix::net::UnixListener::bind(home.join("agent.sock")).unwrap();
     let protocol = fridrive_protocol::PROTOCOL_VERSION;
-    let short =
-        |name: &str| json!({"path": format!("/w/{name}"), "copies": 1, "media": 1, "offsite": 0});
-    let status = json!({
-        "protocol": protocol, "devices": 1, "files": 3, "versions": 3, "health": "ok",
-        "rule": {"min_copies": 2, "media": 1, "offsite": 0},
-        "files_short": 3, "short": [short("a"), short("b")],
-    });
+    let mut status = json!({"protocol": protocol, "devices": 1, "files": 3, "versions": 3});
+    status
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
@@ -519,6 +533,46 @@ fn fri_rules_against_an_agent_before_short_files_lists_what_status_does() {
          /w/a: 1 of 2 Copies\n  \
          /w/b: 1 of 2 Copies\n  \
          and 1 more, which this Agent can list once it is updated\n"
+    );
+}
+
+#[test]
+fn a_store_kind_media_need_or_health_from_a_newer_agent_is_shown_as_not_known() {
+    let home = tempfile::tempdir().unwrap();
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "melting",
+            "rule": {"min_copies": 3, "media": 3, "offsite": 0},
+            "stores": [
+                {"id": "a1b2c3d4e5f6", "kind": "tape", "reel": 7, "media": "tape"},
+                {"id": "f6e5d4c3b2a1", "kind": "vault", "media": "device_disk"},
+            ],
+            "unmeetable": {"stores": 2, "media": ["device_disk", "tape"], "offsite": 0,
+                           "needs": [{"devices": 1}, {"stores": 1}],
+                           "ways": [[], [{"step": "add_store"}]]},
+        }),
+    );
+    let out = fri(home.path(), &["status"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let shown = text(out.stdout);
+    assert!(
+        shown.contains("Health:   not known to this `fri`: update FriDrive here to see it\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "  Store a1b2c3d4 of a kind this `fri` does not know (unknown media): no Copies yet\n"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("of 2 kinds of media (Device disk, unknown media); the Rule asks for 3"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  Add an external disk: fri store add <folder>\n"),
+        "{shown}"
     );
 }
 

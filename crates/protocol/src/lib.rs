@@ -1202,6 +1202,9 @@ pub enum StoreEntry {
     /// A folder in Proton Drive, which a Device reaches through the Proton
     /// Drive CLI. Offsite.
     Proton { folder: String },
+    /// A kind this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 /// A Store and how it is doing, as `status` lists it.
@@ -1264,6 +1267,9 @@ pub enum Media {
     ExternalDisk,
     /// A cloud provider's storage.
     Cloud,
+    /// A kind this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 /// What the Stores of every current Device, unplugged and asleep ones
@@ -1295,8 +1301,12 @@ pub struct Unmeetable {
 }
 
 /// One thing a Library still needs for its Stores to meet the Rule.
+///
+/// Each carries a count, so one a client does not know comes as
+/// `{"new_need": 1}`, which `#[serde(other)]` cannot read: it is read
+/// here instead, and anything that is not a known Need reads as `Other`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Need {
     /// This many more offsite Stores.
     Offsite(u32),
@@ -1305,6 +1315,22 @@ pub enum Need {
     Media { more: u32, of: Vec<Media> },
     /// This many more Stores, of any kind.
     Stores(u32),
+    /// A Need this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
+}
+
+impl Serialize for Need {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Need::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Need {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        Ok(Need::deserialize(value).unwrap_or(Need::Other))
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2267,6 +2293,9 @@ pub enum Health {
     /// restored from a backup or another Device removed it; see
     /// `Status::stopped`. It records nothing until it joins again.
     Stopped,
+    /// A health this client does not know, from a newer Agent.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
