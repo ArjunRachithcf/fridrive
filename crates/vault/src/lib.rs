@@ -495,6 +495,8 @@ pub struct Vault {
     /// Chunks of Versions being read with `chunks`, with how many reads
     /// hold each: `forget` keeps them.
     reading: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    /// See [`Vault::doubt`].
+    doubted: Mutex<HashSet<[u8; 16]>>,
     /// Where `forget` dies, for crash tests.
     crash: Option<ForgetCrash>,
 }
@@ -984,6 +986,7 @@ impl Vault {
             unsettled: HashMap::new(),
             uncounted: HashMap::new(),
             reading: Arc::new(Mutex::new(HashMap::new())),
+            doubted: Mutex::new(HashSet::new()),
             crash: None,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
@@ -2580,6 +2583,37 @@ impl Vault {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Says a use of Version `id` held here failed, as a read or a put to
+    /// a Store: kept in [`Vault::doubted`] until [`Vault::judged`], or the
+    /// Vault is opened again, so the caller looks whether its Copy here is
+    /// lost. Not kept while no pack is found damaged, or it is kept lost
+    /// for each one that is ([`Vault::lost_for`]): nothing new can be told.
+    pub fn doubt(&self, id: [u8; 16]) -> Result<()> {
+        let new: bool = self.index.query_row(
+            "SELECT EXISTS (SELECT 1 FROM damaged
+                 WHERE EXISTS (SELECT 1 FROM chunks WHERE chunks.pack = damaged.pack)
+                     AND NOT EXISTS (SELECT 1 FROM damage_lost
+                         WHERE version = ?1 AND damage_lost.pack = damaged.pack))",
+            [id],
+            |r| r.get(0),
+        )?;
+        if new {
+            lock(&self.doubted).insert(id);
+        }
+        Ok(())
+    }
+
+    /// The Versions [`Vault::doubt`] keeps, by the caller's ids.
+    pub fn doubted(&self) -> Vec<[u8; 16]> {
+        lock(&self.doubted).iter().copied().collect()
+    }
+
+    /// Says the caller told whether each of `ids`, given by
+    /// [`Vault::doubted`], reads whole.
+    pub fn judged(&self, ids: &[[u8; 16]]) {
+        lock(&self.doubted).retain(|id| !ids.contains(id));
     }
 
     /// What waited on a pack found damaged that no longer is, mended,

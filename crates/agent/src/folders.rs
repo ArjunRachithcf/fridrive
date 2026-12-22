@@ -1904,7 +1904,8 @@ impl Source {
             }));
         }
 
-        let stat = self.write_back(&path, &chosen.content, &root, on_disk)?;
+        let stat = (self.write_back(&path, &chosen.content, &root, on_disk))
+            .inspect_err(|_| crate::mover::doubt(&lock(&self.vault), chosen.version))?;
         let mut facts = Vec::new();
         if trashed {
             facts.push(Fact::FilePutBack { file });
