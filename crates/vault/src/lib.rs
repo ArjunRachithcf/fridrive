@@ -807,6 +807,7 @@ impl Vault {
         index.execute_batch(
             "PRAGMA synchronous = FULL;
              PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;
              CREATE TABLE IF NOT EXISTS chunks (
                  id     BLOB PRIMARY KEY,
                  pack   INTEGER NOT NULL,

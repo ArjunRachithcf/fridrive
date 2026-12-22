@@ -30,6 +30,7 @@ mod about;
 mod backoff;
 mod catalog_copies;
 mod disk;
+mod durable;
 mod events;
 mod exchange;
 mod folders;

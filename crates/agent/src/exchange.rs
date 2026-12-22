@@ -184,16 +184,13 @@ impl Exchange {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         self.last_run = now.max(self.last_run + 1);
-        if let Some(path) = &self.kept {
-            let aside = path.with_extension("new");
-            let kept = std::fs::write(&aside, self.last_run.to_string())
-                .and_then(|()| std::fs::rename(&aside, path));
-            if let Err(e) = kept {
-                eprintln!(
-                    "fridrive-agent: cannot keep the mailbox's run in {}: {e}",
-                    path.display()
-                );
-            }
+        if let Some(path) = &self.kept
+            && let Err(e) = crate::durable::write(path, self.last_run.to_string().as_bytes())
+        {
+            eprintln!(
+                "fridrive-agent: cannot keep the mailbox's run in {}: {e}",
+                path.display()
+            );
         }
         self.last_run
     }

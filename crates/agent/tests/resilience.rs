@@ -853,3 +853,45 @@ async fn a_disk_back_after_a_failed_put_is_filled_soon_whatever_it_waited_for() 
         plugged.elapsed()
     );
 }
+
+/// What a crash or a power cut could leave of a state file written in
+/// place: nothing, or its start (#220).
+const TORN: [&[u8]; 2] = [b"", b"{\"stores\": {\"0"];
+
+#[tokio::test]
+async fn a_torn_health_file_does_not_keep_the_agent_from_starting() {
+    for torn in TORN {
+        let d = dirs();
+        let agent = start(&d.home, 60_000).await;
+        let mut client = agent.client().await;
+        client.init().await.unwrap();
+        client.add_store(&d.disk, true).await.unwrap();
+        drop(client);
+        drop(agent);
+
+        std::fs::write(d.home.join("health.json"), torn).unwrap();
+        let agent = start(&d.home, 60_000).await;
+        let status = agent.status().await;
+        assert_eq!(store_in(&status, &d.disk).failing, None);
+    }
+}
+
+#[tokio::test]
+async fn a_torn_takeover_does_not_keep_the_agent_from_starting_nor_goes_unsaid() {
+    for torn in [&b""[..], b"{\"code\":\"123"] {
+        let d = dirs();
+        let agent = start(&d.home, 60_000).await;
+        agent.client().await.init().await.unwrap();
+        drop(agent);
+
+        // A takeover cut short is neither dropped nor taken as none: the
+        // Agent starts, keeps the file, and says it cannot read it.
+        let file = d.home.join("takeover");
+        std::fs::write(&file, torn).unwrap();
+        let agent = start(&d.home, 60_000).await;
+        let error = agent.client().await.status().await.unwrap_err();
+        assert!(error.to_string().contains("takeover"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), torn);
+        agent.client().await.add_store(&d.disk, true).await.unwrap();
+    }
+}

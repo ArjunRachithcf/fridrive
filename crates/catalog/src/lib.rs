@@ -1806,6 +1806,11 @@ impl Catalog {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             -- A commit acknowledged is on disk, even after a power cut:
+             -- on macOS only a full fsync flushes the disk's cache (#220).
+             PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;
              PRAGMA foreign_keys = ON;
              -- The rewind log's triggers give every write a statement
              -- journal; in a temp file it halves the speed of a merge. No

@@ -39,8 +39,7 @@
 //! The keys sit in files readable only by the user for now; moving them to
 //! the system keychain is a later ticket.
 
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -420,7 +419,8 @@ impl Library {
             .create(&keys)
             .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
         let founding_mark = home.join(FOUNDING);
-        std::fs::write(&founding_mark, b"")
+        // Synced, so no power cut leaves keys without it.
+        crate::durable::write(&founding_mark, b"")
             .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
         let mut notes = Notes::default();
@@ -433,7 +433,7 @@ impl Library {
             if let Founding::Joined { .. } | Founding::Recovered { .. } = founding {
                 // The Recovery phrase is the one the Library already has.
                 let path = keys.join(PHRASE_SHOWN);
-                std::fs::write(&path, b"")
+                crate::durable::write(&path, b"")
                     .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             }
             let _ = std::fs::remove_file(&aside);
@@ -514,7 +514,11 @@ impl Library {
             }
             drop(catalog); // closes SQLite cleanly before the rename
             std::fs::rename(&aside, catalog_path(home))
-                .map_err(|e| format!("cannot finish creating the Library: {e}"))
+                .map_err(|e| format!("cannot finish creating the Library: {e}"))?;
+            // In place, the Library is made: a folder not synced is said,
+            // and never undoes it.
+            crate::durable::sync_folder_or_say(&catalog_path(home));
+            Ok(())
         }
         .await;
         if let Err(e) = built {
@@ -550,7 +554,9 @@ impl Library {
     /// Records that the user has seen the Recovery phrase.
     pub fn confirm_phrase(&self) -> Result<(), String> {
         let path = keys_dir(&self.home).join(PHRASE_SHOWN);
-        std::fs::write(&path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))
+        // Synced: once confirmed, the phrase is never given out again.
+        crate::durable::write(&path, b"")
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// The takeover of a recovered Library still waiting for its code, if
@@ -731,15 +737,7 @@ const APPROVED: &str = "approved";
 pub fn confirm_approved(home: &Path) -> Result<(), String> {
     let keys = keys_dir(home);
     let path = keys.join(APPROVED);
-    let aside = keys.join("approved.new");
-    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::File::create(&aside)
-        .and_then(|file| file.sync_all())
-        .map_err(failed)?;
-    std::fs::rename(&aside, &path).map_err(failed)?;
-    std::fs::File::open(&keys)
-        .and_then(|dir| dir.sync_all())
-        .map_err(failed)
+    crate::durable::write(&path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// How long `close` waits for the Library's tasks to let go.
@@ -1181,6 +1179,10 @@ fn forget(home: &Path) {
         home.join(crate::link::JOINING),
         home.join(takeover::FILE),
     ] {
+        // With what `durable::write` may have left beside it.
+        let mut beside = file.clone().into_os_string();
+        beside.push(".new");
+        let _ = std::fs::remove_file(beside);
         let _ = std::fs::remove_file(file);
     }
 }
@@ -1222,17 +1224,7 @@ pub fn random_key() -> Result<[u8; 32], String> {
 }
 
 fn write_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut f| {
-            f.write_all(key)?;
-            f.sync_all()
-        })
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::durable::write(path, key).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32], String> {

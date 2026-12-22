@@ -442,7 +442,17 @@ fn open_index(path: &Path) -> Result<Connection, String> {
     let index = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     index
         .execute_batch(
-            "-- volume: the id of the volume the folder was on when added.
+            "-- What a look notes is not synced at each commit, as the
+             -- Catalog is: in WAL it is never torn, only its last notes
+             -- may be lost to a power cut, and the next look finds those
+             -- Files again by path, inode or contents (see Identity). A
+             -- checkpoint syncs fully, even on macOS (#220). A folder
+             -- added is synced before it is answered (`add`).
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;
+             -- volume: the id of the volume the folder was on when added.
              CREATE TABLE IF NOT EXISTS folders (path BLOB PRIMARY KEY, volume BLOB);
              -- What each File looked like on disk when last looked at.
              -- dev and ino are cleared once its path is seen gone; volume,
@@ -893,12 +903,17 @@ impl Source {
     fn add(&mut self, folder: PathBuf) -> Result<(), String> {
         // Adding a folder again accepts the volume it is on now.
         let volume = volume_of(&folder);
-        self.index
-            .execute(
+        // Synced before `fri add` is answered, unlike what a look notes.
+        let synced = (self.index.execute_batch("PRAGMA synchronous = FULL")).and_then(|()| {
+            self.index.execute(
                 "INSERT INTO folders (path, volume) VALUES (?1, ?2)
-                 ON CONFLICT (path) DO UPDATE SET volume = excluded.volume",
+                     ON CONFLICT (path) DO UPDATE SET volume = excluded.volume",
                 params![folder.as_os_str().as_bytes(), volume],
             )
+        });
+        let normal = self.index.execute_batch("PRAGMA synchronous = NORMAL");
+        synced
+            .and(normal)
             .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
         match volume {
             Some(volume) => self.folder_volumes.insert(folder.clone(), volume),

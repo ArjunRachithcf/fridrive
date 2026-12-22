@@ -1191,18 +1191,10 @@ impl Shared {
     /// written.
     fn keep_let_go(&self, let_go: &HashSet<[u8; 16]>) -> bool {
         let path = &self.let_go_path;
-        let partial = path.with_extension("partial");
         let written = serde_json::to_vec(let_go)
             .map_err(std::io::Error::other)
-            .and_then(|json| {
-                let mut file = std::fs::File::create(&partial)?;
-                std::io::Write::write_all(&mut file, &json)?;
-                file.sync_all()?;
-                std::fs::rename(&partial, path)?;
-                std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
-            });
+            .and_then(|json| crate::durable::write(path, &json));
         if let Err(e) = written {
-            let _ = std::fs::remove_file(&partial);
             eprintln!(
                 "fridrive-agent: cannot keep {}: {e}; the space of Versions let go may not \
                  come back after a restart",
@@ -4268,13 +4260,8 @@ fn read_checks(path: &Path) -> HashMap<String, u64> {
 
 /// Writes `value` to `path` as JSON, whole or not at all.
 fn write_json(path: &Path, value: &impl serde::Serialize) {
-    let Ok(json) = serde_json::to_vec(value) else {
-        return;
-    };
-    let partial = path.with_extension("partial");
-    let written = std::fs::write(&partial, json).and_then(|()| std::fs::rename(&partial, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
+    if let Ok(json) = serde_json::to_vec(value) {
+        let _ = crate::durable::write(path, &json);
     }
 }
 

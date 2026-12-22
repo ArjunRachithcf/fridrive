@@ -102,7 +102,6 @@
 //! other one (debug builds only).
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use std::path::{Path, PathBuf};
@@ -190,15 +189,7 @@ pub fn mark_joining(home: &Path, by: DeviceId) -> Result<(), String> {
     let mut mark = by.0.to_vec();
     mark.extend_from_slice(&now_ms().to_le_bytes());
     let path = home.join(JOINING);
-    let aside = home.join("joining.new");
-    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let mut file = std::fs::File::create(&aside).map_err(failed)?;
-    file.write_all(&mark).map_err(failed)?;
-    file.sync_all().map_err(failed)?;
-    std::fs::rename(&aside, &path).map_err(failed)?;
-    std::fs::File::open(home)
-        .and_then(|dir| dir.sync_all())
-        .map_err(failed)
+    crate::durable::write(&path, &mark).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// A mark `mark_joining` left in `home`, if any.
@@ -392,7 +383,7 @@ async fn bind(
             Some(v6) => format!("{v4} {v6}"),
             None => v4.to_string(),
         };
-        if let Err(e) = std::fs::write(file, ports) {
+        if let Err(e) = crate::durable::write(file, ports.as_bytes()) {
             eprintln!(
                 "fridrive-agent: cannot keep this Device's ports in {}: {e}",
                 file.display()
@@ -824,17 +815,7 @@ impl Addresses {
         known.insert(device, addr);
         let all: Vec<&EndpointAddr> = known.values().collect();
         let json = serde_json::to_vec(&all).expect("addresses serialise");
-        let aside = self.path.with_extension("json.new");
-        // Synced before and after it is put in place, like the joining
-        // mark, so a power cut never leaves an empty book in its place.
-        let written = std::fs::File::create(&aside)
-            .and_then(|mut f| f.write_all(&json).and_then(|()| f.sync_all()))
-            .and_then(|()| std::fs::rename(&aside, &self.path))
-            .and_then(|()| match self.path.parent() {
-                Some(dir) => std::fs::File::open(dir).and_then(|d| d.sync_all()),
-                None => Ok(()),
-            });
-        if let Err(e) = written {
+        if let Err(e) = crate::durable::write(&self.path, &json) {
             eprintln!(
                 "fridrive-agent: cannot keep Devices' addresses in {}: {e}",
                 self.path.display()

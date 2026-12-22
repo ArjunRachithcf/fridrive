@@ -27,7 +27,6 @@
 //! A stop loses at most that much of when the last syncs were.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -581,14 +580,7 @@ impl Inner {
     fn write(&self) {
         let _one_at_a_time = lock(&self.writing);
         let json = serde_json::to_vec(&*lock(&self.kept)).expect("health serialises");
-        let aside = self.path.with_extension("json.new");
-        let written = std::fs::File::create(&aside)
-            .and_then(|mut f| {
-                f.write_all(&json)?;
-                f.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&aside, &self.path));
-        if let Err(e) = written {
+        if let Err(e) = crate::durable::write(&self.path, &json) {
             eprintln!("fridrive-agent: cannot write {}: {e}", self.path.display());
         }
     }
