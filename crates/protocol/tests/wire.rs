@@ -3,9 +3,10 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, HeldBack, JoinAsking,
-    JoinState, LeftOutKind, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored,
-    RpcError, Rule, SetRule, ShortFile, Status, StopKind, SyncStatus, VersionsOf,
+    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health, HeldBack, JoinAsking,
+    JoinState, LeftOutKind, Media, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored,
+    RpcError, Rule, SetRule, ShortFile, Status, StopKind, StoreEntry, StoreRemoved, SyncStatus,
+    VersionsOf,
 };
 use serde_json::json;
 
@@ -49,6 +50,68 @@ fn kinds_and_steps_from_a_newer_agent_read_as_other() {
     .unwrap();
     assert_eq!(error.next_step(), Some(&Next::Other));
     assert_eq!(error.reason(), Reason::Other);
+}
+
+#[test]
+fn a_status_with_a_store_kind_media_need_or_health_a_client_does_not_know_still_reads() {
+    let status: Status = serde_json::from_value(json!({
+        "protocol": 11, "devices": 1, "files": 0, "versions": 0, "health": "melting",
+        "stores": [
+            {"id": "s1", "kind": "tape", "reel": 7, "media": "tape", "offsite": true},
+            {"id": "s2", "kind": "vault", "media": "device_disk"},
+        ],
+        "unmeetable": {"stores": 2, "media": ["device_disk", "tape"], "offsite": 1,
+                       "needs": [{"devices": 2}, "calm", {"offsite": 1},
+                                 {"media": {"more": 1, "of": ["tape", "cloud"]}}]},
+    }))
+    .unwrap();
+    assert_eq!(status.health, Health::Other);
+    let (tape, vault) = (&status.stores[0], &status.stores[1]);
+    assert_eq!(
+        (&tape.id, &tape.kind, tape.media),
+        (&"s1".to_owned(), &StoreEntry::Other, Media::Other)
+    );
+    assert!(tape.offsite);
+    assert_eq!(
+        (&vault.kind, vault.media),
+        (&StoreEntry::Vault, Media::DeviceDisk)
+    );
+    let unmeetable = status.unmeetable.unwrap();
+    assert_eq!(unmeetable.media, [Media::DeviceDisk, Media::Other]);
+    assert_eq!(
+        unmeetable.needs,
+        [
+            Need::Other,
+            Need::Other,
+            Need::Offsite(1),
+            Need::Media {
+                more: 1,
+                of: vec![Media::Other, Media::Cloud]
+            },
+        ]
+    );
+
+    let removed: StoreRemoved = serde_json::from_value(json!({
+        "store": {"kind": "tape", "reel": 7}, "copies_lost": 0, "versions_lost": 0,
+    }))
+    .unwrap();
+    assert_eq!(removed.store, StoreEntry::Other);
+}
+
+#[test]
+fn needs_are_sent_as_before() {
+    let needs = [
+        Need::Offsite(1),
+        Need::Media {
+            more: 2,
+            of: vec![Media::Cloud],
+        },
+        Need::Stores(3),
+    ];
+    assert_eq!(
+        serde_json::to_value(needs).unwrap(),
+        json!([{"offsite": 1}, {"media": {"more": 2, "of": ["cloud"]}}, {"stores": 3}])
+    );
 }
 
 #[test]

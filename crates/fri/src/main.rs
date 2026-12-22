@@ -1153,6 +1153,7 @@ fn store_named(store: &StoreStatus) -> String {
         StoreEntry::LocalDisk { path } => path.display().to_string(),
         StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
         StoreEntry::Vault => "Vault".to_owned(),
+        StoreEntry::Other => "a Store of a kind this `fri` does not know".to_owned(),
     };
     let device = store
         .device
@@ -1225,6 +1226,7 @@ async fn remove_store(
         StoreEntry::LocalDisk { path } => path.display().to_string(),
         StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
         StoreEntry::Vault => "Vault".to_owned(),
+        StoreEntry::Other => "a Store of a kind this `fri` does not know".to_owned(),
     };
     let mut out = format!(
         "Retired the Store {store}: its {} Copies no longer count, and those the Rule \
@@ -1324,6 +1326,9 @@ fn render_needs(rule: Option<Rule>, unmeetable: Option<&Unmeetable>) -> String {
             Need::Media { more, .. } => format!("{more} more kinds of media"),
             Need::Stores(1) => "another Store".to_owned(),
             Need::Stores(n) => format!("{n} more Stores"),
+            Need::Other => {
+                "something this `fri` does not know (update FriDrive here to see what)".to_owned()
+            }
         };
         // None from an Agent before `Unmeetable::ways`.
         let how: Vec<&str> = (have.ways.get(i).into_iter().flatten())
@@ -1783,7 +1788,7 @@ fn next_step(alert: &Alert, status: &Status) -> String {
         .and_then(|s| match &s.kind {
             StoreEntry::LocalDisk { path } => Some(path.display().to_string()),
             StoreEntry::Proton { folder } => Some(folder.clone()),
-            StoreEntry::Vault => None,
+            StoreEntry::Vault | StoreEntry::Other => None,
         });
     match (alert.kind, store) {
         (AlertKind::RuleUnmeetable, _) => "; `fri rules` says what to add".into(),
@@ -1806,6 +1811,7 @@ fn render(status: &Status) -> String {
         Health::Ok => "ok",
         Health::Incomplete => "some Files or folders are not being recorded",
         Health::Stopped => "stopped: this Device records nothing",
+        Health::Other => "not known to this `fri`: update FriDrive here to see it",
     };
     let mut out = format!("Devices:  {}\n", status.devices);
     for sync in &status.syncs {
@@ -2007,6 +2013,13 @@ fn render_store(out: &mut String, store: &StoreStatus) {
         (StoreEntry::Vault, Some(_)) => ("Vault".to_owned(), ""),
         (StoreEntry::LocalDisk { path }, _) => (path.display().to_string(), "local disk, "),
         (StoreEntry::Proton { folder }, _) => (folder.clone(), "Proton Drive, "),
+        (StoreEntry::Other, _) => (
+            format!(
+                "Store {} of a kind this `fri` does not know",
+                short(&store.id)
+            ),
+            "",
+        ),
     };
     let media = media_name(store.media);
     let offsite = if store.offsite { ", offsite" } else { "" };
@@ -2045,6 +2058,7 @@ fn media_name(media: Media) -> &'static str {
         Media::DeviceDisk => "Device disk",
         Media::ExternalDisk => "external disk",
         Media::Cloud => "cloud",
+        Media::Other => "unknown media",
     }
 }
 
