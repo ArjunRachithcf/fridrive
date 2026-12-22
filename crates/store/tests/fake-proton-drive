@@ -55,6 +55,11 @@ for a in "$@"; do
   [ "$a" = --json ] || args+=("$a")
 done
 set -- "${args[@]}"
+# An `auth login` asked to end notes it, from before it is logged in
+# calls: a test cancels as soon as it sees the call there.
+if [ "$*" = "auth login" ]; then
+  trap 'echo "auth login" >> "$root/ended"; exit 143' TERM
+fi
 echo "$*" >> "$root/calls"
 
 # The local path of the remote path $1, or `Node not found` naming its
@@ -90,7 +95,6 @@ if [ "$*" = "auth login" ]; then
   echo "Sign in in your browser. Keep the terminal open. Waiting for authentication to complete..."
   echo "Open following URL manually (can be on another device) if browser did not open automatically:"
   echo "https://account.proton.me/fake-sign-in?request=$$"
-  trap 'echo "auth login" >> "$root/ended"; exit 143' TERM
   wait_while "$root/sign-in-waits"
   if [ -e "$root/sign-in-refused" ]; then
     echo "Error: Authentication failed" >&2
