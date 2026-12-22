@@ -9,8 +9,6 @@
 //! Typed back, it is kept while a Device it counted lost may still
 //! approve this one with it (`Pending::typed`).
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use fridrive_catalog::{DeviceId, StoreId};
@@ -133,21 +131,12 @@ pub fn waiting(home: &Path) -> Option<Vec<StoreId>> {
     }
 }
 
-/// Keeps `pending` in `home`, synced to disk.
+/// Keeps `pending` in `home`, whole and synced to disk: a power cut
+/// leaves the takeover as it was or as written, never lost.
 pub(crate) fn write(home: &Path, pending: &Pending) -> Result<(), String> {
     let path = path(home);
     let json = serde_json::to_vec(pending).expect("serialises");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| {
-            f.write_all(&json)?;
-            f.sync_all()
-        })
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::durable::write(&path, &json).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Ends the takeover waiting in `home`.

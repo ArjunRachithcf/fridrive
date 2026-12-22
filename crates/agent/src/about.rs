@@ -152,10 +152,7 @@ impl Told {
             .map(|(device, about)| (device.to_string(), about))
             .collect();
         let json = serde_json::to_vec(&all).expect("serialises");
-        let aside = self.path.with_extension("json.new");
-        let written =
-            std::fs::write(&aside, json).and_then(|()| std::fs::rename(&aside, &self.path));
-        if let Err(e) = written {
+        if let Err(e) = crate::durable::write(&self.path, &json) {
             eprintln!(
                 "fridrive-agent: cannot keep what Devices told in {}: {e}",
                 self.path.display()
