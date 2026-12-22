@@ -419,7 +419,8 @@ impl Library {
             .create(&keys)
             .map_err(|e| format!("cannot create {}: {e}", keys.display()))?;
         let founding_mark = home.join(FOUNDING);
-        std::fs::write(&founding_mark, b"")
+        // Synced, so no power cut leaves keys without it.
+        crate::durable::write(&founding_mark, b"")
             .map_err(|e| format!("cannot write {}: {e}", founding_mark.display()))?;
         let aside = home.join("library.sqlite.new");
         let mut notes = Notes::default();
@@ -432,7 +433,7 @@ impl Library {
             if let Founding::Joined { .. } | Founding::Recovered { .. } = founding {
                 // The Recovery phrase is the one the Library already has.
                 let path = keys.join(PHRASE_SHOWN);
-                std::fs::write(&path, b"")
+                crate::durable::write(&path, b"")
                     .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             }
             let _ = std::fs::remove_file(&aside);
@@ -512,10 +513,12 @@ impl Library {
                 }
             }
             drop(catalog); // closes SQLite cleanly before the rename
-            // Kept once in place, before the founding mark goes.
             std::fs::rename(&aside, catalog_path(home))
-                .and_then(|()| crate::durable::sync_folder(&catalog_path(home)))
-                .map_err(|e| format!("cannot finish creating the Library: {e}"))
+                .map_err(|e| format!("cannot finish creating the Library: {e}"))?;
+            // In place, the Library is made: a folder not synced is said,
+            // and never undoes it.
+            crate::durable::sync_folder_or_say(&catalog_path(home));
+            Ok(())
         }
         .await;
         if let Err(e) = built {
@@ -551,7 +554,9 @@ impl Library {
     /// Records that the user has seen the Recovery phrase.
     pub fn confirm_phrase(&self) -> Result<(), String> {
         let path = keys_dir(&self.home).join(PHRASE_SHOWN);
-        std::fs::write(&path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))
+        // Synced: once confirmed, the phrase is never given out again.
+        crate::durable::write(&path, b"")
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// The takeover of a recovered Library still waiting for its code, if
@@ -1174,6 +1179,10 @@ fn forget(home: &Path) {
         home.join(crate::link::JOINING),
         home.join(takeover::FILE),
     ] {
+        // With what `durable::write` may have left beside it.
+        let mut beside = file.clone().into_os_string();
+        beside.push(".new");
+        let _ = std::fs::remove_file(beside);
         let _ = std::fs::remove_file(file);
     }
 }
