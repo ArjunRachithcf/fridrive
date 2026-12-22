@@ -475,6 +475,10 @@ fn removing_a_device_or_a_stores_only_copies_asks_for_a_yes() {
     assert!(!out.status.success());
     let why = text(out.stderr);
     assert!(why.contains("loses 1 Versions for good"), "{why}");
+    assert!(
+        why.contains(&format!("{disk} (of Device {}", &a_key[..8])),
+        "{why}"
+    );
     assert!(why.contains("not a terminal"), "{why}");
     let out = fri(&b, &["store", "remove", "--lost", "--yes", disk]);
     assert!(out.status.success(), "{}", text(out.stderr));

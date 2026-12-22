@@ -18,9 +18,9 @@ A FriDrive from before it cannot read op kind 21, so it holds back that op and e
 
 Retiring deletes nothing: the packs stay in the place. The place can be a Store again only as a new Store; adding it while it holds the retired Store's marker is refused, saying to delete the marker file (`fridrive-store`) or choose another folder.
 
-### By the user: `fri store remove [--lost] <store>`
+### By the user: `fri store remove [--lost [--yes]] <store>`
 
-The Store is named as `fri status` shows it (a folder on a disk, a Proton folder) or by its id; a name that fits several Stores (the same folder on two Devices) is refused, listing their ids. It is refused when a Version has its only Copy there, since retiring it then loses that Version for the Library; `--lost` retires it anyway, for a Store that really is gone. An id is taken by its start only from 8 characters, as many as `fri` shows (`too_short` for a shorter start of some Store's id), and with `--lost` `fri` first asks without it, so the refusal tells how many Versions are lost, then names them and asks for a yes before retiring the Store by its whole id; `--yes` skips the question, and without it `fri` refuses when its standard input is not a terminal (#223). It answers how many Copies were lost, and what the Rule still needs if the Stores left cannot meet it (P5).
+The Store is named as `fri status` shows it (a folder on a disk, a Proton folder) or by its id; a name that fits several Stores (the same folder on two Devices) is refused, listing their ids. It is refused when a Version has its only Copy there, since retiring it then loses that Version for the Library; `--lost` retires it anyway, for a Store that really is gone. An id is taken by its start only from 8 characters, as many as `fri` shows (`too_short` for a shorter start of some Store's id), and with `--lost` `fri` first asks without it, so the refusal tells how many Versions are lost, then says that count and names the Store found, by its place and its Device, and asks for a yes before retiring it by its whole id; `--yes` skips the question, and without it `fri` refuses when its standard input or error is not a terminal (#223). It answers how many Copies were lost, and what the Rule still needs if the Stores left cannot meet it (P5).
 
 ### On its own: unseen for 90 days, after 30 days of Alert
 
