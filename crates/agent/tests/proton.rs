@@ -540,14 +540,14 @@ async fn proton_out_of_reach_is_shown_failing_and_filled_once_back() {
 }
 
 #[tokio::test]
-async fn a_proton_upload_reported_done_but_not_there_records_no_copy() {
+async fn a_proton_upload_cut_short_records_no_copy_and_is_put_again() {
     let dirs = dirs();
     let agent = start(&dirs.home, &dirs.cli).await;
     let mut client = agent.client().await;
     client.init().await.unwrap();
     client.add_proton_store(FOLDER).await.unwrap();
-    // Each pack's upload says it moved, and leaves nothing.
-    std::fs::write(dirs.account.join("lost"), b"").unwrap();
+    // Each pack's upload says it moved, and leaves it a byte short.
+    std::fs::write(dirs.account.join("short"), b"").unwrap();
     client
         .set_rule(Rule {
             min_copies: 2,
@@ -561,7 +561,7 @@ async fn a_proton_upload_reported_done_but_not_there_records_no_copy() {
 
     let status = status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
     let why = &proton_of(&status).failing.as_ref().unwrap().why;
-    assert!(why.contains("no finished upload"), "{why}");
+    assert!(why.contains("trash"), "{why}");
     assert!(
         uploads(&dirs).iter().any(|&n| n > 0),
         "{:?}",
@@ -569,7 +569,8 @@ async fn a_proton_upload_reported_done_but_not_there_records_no_copy() {
     );
     assert_eq!(copies(&dirs.home), vec![1]);
 
-    std::fs::remove_file(dirs.account.join("lost")).unwrap();
+    // The short file went to the trash, so the pack is put again whole.
+    std::fs::remove_file(dirs.account.join("short")).unwrap();
     every_version_has(&dirs.home, 1, 2).await;
     status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
 }

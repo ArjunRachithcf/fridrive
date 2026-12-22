@@ -636,27 +636,51 @@ fn a_proton_upload_reported_done_but_not_there_whole_never_counts_as_put() {
     let (one, _, _dirs) = twins();
     let before = calls(&account).len();
 
-    // Cut short: each pack of the upload fails, one listing checks them all.
+    // Cut short: each pack of the upload fails, each checked by a look at
+    // its own file, not a listing of the folder, and goes to the trash.
     std::fs::write(account.path().join("short"), b"").unwrap();
     let put = store.put_all(&[small.clone(), large.clone()]);
     for put in &put {
         assert!(
-            matches!(put, Err(Error::Failed(why)) if why.contains("bytes")),
+            matches!(put, Err(Error::Failed(why)) if why.contains("trash")),
             "{put:?}"
         );
     }
-    let listings = calls(&account)[before..]
-        .iter()
-        .filter(|c| c.starts_with("filesystem list"))
+    let ran = &calls(&account)[before..];
+    assert_eq!(
+        ran.iter()
+            .filter(|c| c.starts_with("filesystem list"))
+            .count(),
+        0,
+        "{ran:?}"
+    );
+    assert_eq!(
+        ran.iter()
+            .filter(|c| c.starts_with("filesystem info"))
+            .count(),
+        2,
+        "{ran:?}"
+    );
+    assert_eq!(names(&store), vec![]);
+    let trashed = std::fs::read_dir(account.path().join("trash"))
+        .unwrap()
         .count();
-    assert_eq!(listings, 1);
-    std::fs::remove_file(account.path().join("short")).unwrap();
+    assert_eq!(trashed, 2);
 
-    // Gone: likewise.
+    // Put again once uploads arrive whole, they are there.
+    std::fs::remove_file(account.path().join("short")).unwrap();
+    let put = store.put_all(&[small.clone(), large.clone()]);
+    assert!(put.iter().all(Result::is_ok), "{put:?}");
+    for pack in [&small, &large] {
+        let name = PackName::of(pack).unwrap();
+        assert_eq!(store.get(&name).unwrap().as_deref(), Some(pack.bytes()));
+    }
+
+    // Never finished: it fails, with nothing to trash, and is put again.
     std::fs::write(account.path().join("lost"), b"").unwrap();
     let err = store.put(&one).unwrap_err();
     assert!(
-        matches!(&err, Error::Failed(why) if why.contains("no finished upload")),
+        matches!(&err, Error::Failed(why) if why.contains("no file")),
         "{err}"
     );
     std::fs::remove_file(account.path().join("lost")).unwrap();

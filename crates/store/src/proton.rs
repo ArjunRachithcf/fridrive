@@ -15,8 +15,7 @@
 //!
 //! Every call starts the CLI, which takes seconds, so a Proton Store is
 //! slow by nature: each call is one CLI run, and `put` costs one upload
-//! and one listing that checks the pack arrived at its length, unless a
-//! pack of that name is there already. `put_all` sends several
+//! and one look at the file it left. `put_all` sends several
 //! packs in one upload, which the CLI carries out side by side (three 4 MB
 //! files took about as long as one with cli-drive 0.9.0), so the Mover
 //! sends a few packs in one run rather than one run each.
@@ -192,57 +191,57 @@ impl ProtonDrive {
         }
     }
 
-    /// Whether the file `file_name` in the folder, found there by an
-    /// upload, is the very pack `pack`: its upload finished, and its length
-    /// and SHA-1, which Proton keeps with it, are the pack's.
-    fn holds(&self, file_name: &str, pack: &Pack) -> Result<bool> {
-        let path = self.path_of(file_name);
-        let node = self
-            .info(&path)?
-            .ok_or_else(|| Error::Failed(format!("{path} was there, then was not")))?;
+    /// Whether the file `file_name` in the folder is the very pack `pack`:
+    /// its upload finished, and its length and SHA-1, which Proton keeps
+    /// with it, are the pack's; `None` when there is no such file.
+    fn holds(&self, file_name: &str, pack: &Pack) -> Result<Option<bool>> {
+        let Some(node) = self.info(&self.path_of(file_name))? else {
+            return Ok(None);
+        };
         let revision = &node["activeRevision"];
-        Ok(revision["state"] == "active"
-            && revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
-            && revision["claimedDigests"]["sha1"].as_str()
-                == Some(
-                    sha1_smol::Sha1::from(pack.bytes())
-                        .digest()
-                        .to_string()
-                        .as_str(),
-                ))
+        Ok(Some(
+            revision["state"] == "active"
+                && revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
+                && revision["claimedDigests"]["sha1"].as_str()
+                    == Some(
+                        sha1_smol::Sha1::from(pack.bytes())
+                            .digest()
+                            .to_string()
+                            .as_str(),
+                    ),
+        ))
     }
 
-    /// Whether each of `packs`, all new to the folder by an upload that
-    /// said so, is there, from one listing of the folder: a file of its
-    /// name whose finished upload has the pack's length. The CLI's report
-    /// only counts files (its byte count is one total), so without this a
-    /// pack it took for moved but Proton never finished, or finished
-    /// short, would be counted as a Copy. Not read back, which would cost
-    /// each pack's bytes again. The length, like the SHA-1 Proton keeps,
-    /// is what the CLI declared from the file it read, so it shows that
-    /// Proton finished an upload of the whole file, not that every byte
+    /// Whether the pack `pack`, new to the folder by an upload that said
+    /// so, is there: `holds`, one `info` for it, whose cost does not grow
+    /// with the folder as a listing's does. The CLI's report only counts
+    /// files (its byte count is one total), so without this a pack it took
+    /// for moved but Proton never finished would be counted as a Copy. Not
+    /// read back, which would cost the pack's bytes again: the length and
+    /// SHA-1 are what the CLI declared from the file it read, so they show
+    /// that Proton finished an upload of this pack, not that every byte
     /// arrived intact.
-    fn uploaded(&self, files: &[(PackName, String, PathBuf)], packs: &[Pack]) -> Vec<Result<()>> {
-        let listed = match self.list() {
-            Ok(listed) => listed,
-            Err(e) => return packs.iter().map(|_| Err(e.clone())).collect(),
+    ///
+    /// A file there that is not the pack came from this very upload, so it
+    /// is moved to the trash (ADR 0013) and the pack put again next time;
+    /// left there, every later put would skip it and meet `Differs`.
+    fn uploaded(&self, name: &PackName, file_name: &str, pack: &Pack) -> Result<()> {
+        let fail = |what: &str| {
+            Error::Failed(format!(
+                "Proton Drive {}: {file_name} was uploaded, but {what}",
+                self.folder
+            ))
         };
-        (files.iter().zip(packs))
-            .map(|((name, file_name, _), pack)| {
-                let len = pack.bytes().len() as u64;
-                match listed.iter().find(|l| l.name == *name) {
-                    Some(l) if l.len == len => Ok(()),
-                    found => Err(Error::Failed(format!(
-                        "Proton Drive {}: {file_name} was uploaded as {len} bytes, but {}",
-                        self.folder,
-                        match found {
-                            Some(l) => format!("Proton holds {} bytes", l.len),
-                            None => "Proton holds no finished upload of it".to_owned(),
-                        }
-                    ))),
-                }
-            })
-            .collect()
+        match self.holds(file_name, pack)? {
+            Some(true) => Ok(()),
+            Some(false) => {
+                self.delete(name)?;
+                Err(fail(
+                    "Proton holds no finished upload of it whole; moved to the trash to put again",
+                ))
+            }
+            None => Err(fail("Proton holds no file of its name")),
+        }
     }
 
     /// The file `name` in the folder, or `None` when there is none.
@@ -373,16 +372,18 @@ impl Store for ProtonDrive {
     /// `Differs`, so only the Versions that need that pack go to another
     /// Store for a while, and the Store itself is not taken as failing. An
     /// upload killed midway leaves nothing under the name with the CLI
-    /// checked (cli-drive 0.9.0), so this is not expected.
+    /// checked (cli-drive 0.9.0), so this is not expected. A file this
+    /// put's own upload left that is not the pack fails the put instead,
+    /// and goes to the trash (`uploaded`).
     fn put(&self, pack: &Pack) -> Result<()> {
         self.put_all(std::slice::from_ref(pack))
             .pop()
             .expect("one result per pack")
     }
 
-    /// One upload for all of `packs`; then one listing to check that the
-    /// new ones are there at their length, or, when some were there
-    /// already, a look at each, as `put` takes one that was there.
+    /// One upload for all of `packs`; then a look at each, as `uploaded`
+    /// checks a new one, or, when some were there already, as `put` takes
+    /// one that was there.
     fn put_all(&self, packs: &[Pack]) -> Vec<Result<()>> {
         if packs.is_empty() {
             return Vec::new();
@@ -407,12 +408,18 @@ impl Store for ProtonDrive {
         }
         let locals: Vec<&Path> = files.iter().map(|(_, _, file)| file.as_path()).collect();
         match self.upload(&locals) {
-            Ok(0) => self.uploaded(&files, packs),
+            Ok(0) => (files.iter().zip(packs))
+                .map(|((name, file_name, _), pack)| self.uploaded(name, file_name, pack))
+                .collect(),
             Ok(_) => (files.iter().zip(packs))
                 .map(
                     |((name, file_name, _), pack)| match self.holds(file_name, pack)? {
-                        true => Ok(()),
-                        false => Err(different(name)),
+                        Some(true) => Ok(()),
+                        Some(false) => Err(different(name)),
+                        None => Err(Error::Failed(format!(
+                            "{} was there, then was not",
+                            self.path_of(file_name)
+                        ))),
                     },
                 )
                 .collect(),
