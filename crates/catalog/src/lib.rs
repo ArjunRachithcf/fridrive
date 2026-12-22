@@ -1460,26 +1460,29 @@ impl sealed::Run for Jobs {
                AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
              ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let claim = match (
-                r.get::<_, Option<[u8; 32]>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-            ) {
-                (Some(holder), Some(until)) => Some((DeviceId(holder), until as u64)),
-                _ => None,
-            };
-            Ok(Job {
-                job: JobId(r.get(0)?),
-                kind: JobKind::Copy {
-                    version: VersionId(r.get(1)?),
-                    store: StoreId(r.get(2)?),
-                },
-                wanted_ms: r.get::<_, i64>(3)? as u64,
-                claim,
-            })
-        })?;
+        let rows = stmt.query_map([], job_of)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// The Job a row of `jobs` read as `Jobs` reads it.
+fn job_of(r: &rusqlite::Row) -> rusqlite::Result<Job> {
+    let claim = match (
+        r.get::<_, Option<[u8; 32]>>(4)?,
+        r.get::<_, Option<i64>>(5)?,
+    ) {
+        (Some(holder), Some(until)) => Some((DeviceId(holder), until as u64)),
+        _ => None,
+    };
+    Ok(Job {
+        job: JobId(r.get(0)?),
+        kind: JobKind::Copy {
+            version: VersionId(r.get(1)?),
+            store: StoreId(r.get(2)?),
+        },
+        wanted_ms: r.get::<_, i64>(3)? as u64,
+        claim,
+    })
 }
 
 /// Every Copy a Vault holds as a last resort (ADR 0022), by Version and
@@ -2100,6 +2103,11 @@ impl Catalog {
             "CREATE INDEX IF NOT EXISTS jobs_by_store ON jobs (store, ended, wanted_ms)",
             [],
         )?;
+        // For `claim`, which reads a Store's open Jobs in the order wanted.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS jobs_open ON jobs (store) WHERE ended = 0",
+            [],
+        )?;
         // For `LastCopies`, which `fri status` reads.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS copies_by_store ON copies (store, held, recorded_ms)",
@@ -2505,15 +2513,18 @@ impl Catalog {
         })
     }
 
-    /// Claims the first Job, in the order they were wanted, that `pick`
-    /// takes and no other Device holds now, for `lease`: until then no
-    /// other Device claims it, and after that any may. A Job this Device
-    /// held already is claimed again, as when the Agent restarted midway.
-    /// Two Devices that claim one Job at once, before their claims reach
-    /// each other, both do it; the claim newer by clock holds it, and the
-    /// other learns so at `renew`. Every Job is safe to do twice (ADR 0006).
+    /// Claims the first Job into `store`, in the order they were wanted,
+    /// that `pick` takes and no other Device holds now, for `lease`: until
+    /// then no other Device claims it, and after that any may. A Job this
+    /// Device held already is claimed again, as when the Agent restarted
+    /// midway. Two Devices that claim one Job at once, before their claims
+    /// reach each other, both do it; the claim newer by clock holds it, and
+    /// the other learns so at `renew`. Every Job is safe to do twice (ADR
+    /// 0006). The Jobs are read only as far as the one claimed, so a claim
+    /// takes as long however many Jobs are open or ended before it.
     pub async fn claim(
         &self,
+        store: StoreId,
         pick: impl Fn(&Job) -> bool,
         lease: Duration,
     ) -> Result<Option<Lease>> {
@@ -2524,7 +2535,19 @@ impl Catalog {
             Some((holder, until)) => holder == me || until <= now,
             None => true,
         };
-        let Some(mut job) = self.read(Jobs)?.into_iter().find(|j| free(j) && pick(j)) else {
+        let found = {
+            let db = self.lock();
+            let mut stmt = db.prepare(
+                "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
+                 WHERE store = ?1 AND ended = 0
+                   AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
+                 ORDER BY rowid",
+            )?;
+            let mut rows = stmt.query_map([store.0], job_of)?;
+            rows.find(|j| j.as_ref().map_or(true, |j| free(j) && pick(j)))
+                .transpose()?
+        };
+        let Some(mut job) = found else {
             return Ok(None);
         };
         // Held here for more than half the lease still, as when taken up
@@ -2578,11 +2601,14 @@ impl Catalog {
 
     /// Whether this Device holds the Job `job`, which has not ended.
     fn holds(&self, job: JobId) -> Result<bool> {
-        let me = self.key.device();
-        Ok(self
-            .read(Jobs)?
-            .iter()
-            .any(|j| j.job == job && j.claim.is_some_and(|(holder, _)| holder == me)))
+        let held = self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs
+             WHERE id = ?1 AND ended = 0 AND holder = ?2 AND until_ms IS NOT NULL
+               AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL))",
+            rusqlite::params![job.0, self.key.device().0],
+            |r| r.get(0),
+        )?;
+        Ok(held)
     }
 
     /// Every write from now on, as a coalesced stream.

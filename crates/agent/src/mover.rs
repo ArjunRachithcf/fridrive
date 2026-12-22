@@ -2754,7 +2754,10 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
         }
     }
     let done = async {
-        let claimed = shared.catalog.claim(|j| j.job == job, KEEP_LEASE).await;
+        let claimed = shared
+            .catalog
+            .claim(vault, |j| j.job == job, KEEP_LEASE)
+            .await;
         // Ended since it was read: woken again by the next round.
         let Some(lease) = claimed.map_err(|e| e.to_string())? else {
             return Ok(false);
@@ -2981,11 +2984,11 @@ impl Worker {
                 && !taken.contains(&job.job)
         };
         let skipped: HashSet<JobId> = self.skipped.keys().copied().collect();
-        let claimed = tokio::runtime::Handle::current().block_on(
-            shared
-                .catalog
-                .claim(|job| pick(job, &skipped, fetch_now), LEASE),
-        );
+        let claimed = tokio::runtime::Handle::current().block_on(shared.catalog.claim(
+            here,
+            |job| pick(job, &skipped, fetch_now),
+            LEASE,
+        ));
         let lease = match claimed {
             Ok(Some(lease)) => lease,
             Ok(None) if self.skipped.is_empty() && fetch_now => {
@@ -3037,8 +3040,11 @@ impl Worker {
             let taken: HashSet<JobId> = (group.iter().map(|(l, _)| l.job.job))
                 .chain(self.skipped.keys().copied())
                 .collect();
-            let claimed = tokio::runtime::Handle::current()
-                .block_on(shared.catalog.claim(|job| pick(job, &taken, false), LEASE));
+            let claimed = tokio::runtime::Handle::current().block_on(shared.catalog.claim(
+                here,
+                |job| pick(job, &taken, false),
+                LEASE,
+            ));
             next = claimed.ok().flatten();
         }
         if group.is_empty() {
@@ -3114,7 +3120,11 @@ impl Worker {
             let taken: HashSet<JobId> = (leases.iter().map(|l| l.job.job))
                 .chain(self.skipped.keys().copied())
                 .collect();
-            match handle.block_on(shared.catalog.claim(|job| more(job, &taken), LEASE)) {
+            match handle.block_on(
+                shared
+                    .catalog
+                    .claim(self.store, |job| more(job, &taken), LEASE),
+            ) {
                 Ok(Some(lease)) => leases.push(lease),
                 _ => break,
             }
