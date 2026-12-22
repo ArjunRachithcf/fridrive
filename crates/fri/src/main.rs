@@ -1184,8 +1184,11 @@ async fn remove_store(
         .and_then(|p| p.to_str())
         .unwrap_or(named);
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    // The Store retired as the user named it, or by its id once found.
-    let mut retired = named.to_owned();
+    // The short id of the Store retired: the Agent's once it gave one,
+    // else what the user typed when it reads as an id, not a folder.
+    let looks_like_id =
+        !named.is_empty() && named.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let mut retired = looks_like_id.then(|| short(named).to_owned());
     // Asked first without `lost`: only a Store holding the only Copy of a
     // Version needs it, and the refusal says how many are lost.
     let result = match agent.remove_store(named, false).await {
@@ -1196,18 +1199,20 @@ async fn remove_store(
             // reaches it.
             let stores = agent.status().await?.stores;
             let found = (stores.iter()).find(|s| Some(&s.id) == data.store.as_ref());
-            let named = &found.map_or_else(|| format!("the Store {named}"), store_named);
+            let asked = found.map_or_else(|| format!("the Store {named}"), store_named);
             confirmed(
                 &format!(
-                    "Retire {named} for good? {versions} Versions have their only Copy \
+                    "Retire {asked} for good? {versions} Versions have their only Copy \
                      there and are lost with it."
                 ),
-                &format!("retiring {named} loses {versions} Versions for good"),
+                &format!("retiring {asked} loses {versions} Versions for good"),
                 yes,
             )?;
             // By its whole id, so the Store asked about is the one retired.
-            let store = data.store.unwrap_or(retired);
-            retired = short(&store).to_owned();
+            if let Some(id) = &data.store {
+                retired = Some(short(id).to_owned());
+            }
+            let store = data.store.unwrap_or_else(|| named.to_owned());
             agent.remove_store(&store, true).await
         }
         result => result,
@@ -1232,7 +1237,10 @@ async fn remove_store(
         StoreEntry::LocalDisk { path } => format!("the Store {}", path.display()),
         StoreEntry::Proton { folder } => format!("the Store {folder} in Proton Drive"),
         StoreEntry::Vault => "the Store Vault".to_owned(),
-        StoreEntry::Other => format!("Store {retired} of a kind this `fri` does not know"),
+        StoreEntry::Other => match &retired {
+            Some(id) => format!("Store {id} of a kind this `fri` does not know"),
+            None => format!("the Store {named}, of a kind this `fri` does not know"),
+        },
     };
     let mut out = format!(
         "Retired {store}: its {} Copies no longer count, and those the Rule \

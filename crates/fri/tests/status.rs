@@ -651,7 +651,49 @@ fn fri_store_remove_names_a_store_of_a_kind_it_does_not_know_by_its_id() {
         ),
         "{said}"
     );
-    assert!(!said.contains("the Store"), "{said}");
+    assert!(!said.contains("Store a Store"), "{said}");
+}
+
+#[test]
+fn fri_store_remove_shortens_only_an_id_for_a_store_of_a_kind_it_does_not_know() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let removed = json!({"result": {"store": {"kind": "tape", "reel": 7}, "copies_lost": 4}});
+    // Without the Store's id, as an older Agent might refuse.
+    let only_copies = json!({"error": {"code": -32000, "message": "the Store holds the only Copy of 2 Versions",
+                                       "data": {"reason": "only_copies", "versions": 2}}});
+    fake_agent_answering(
+        home.path(),
+        json!({"health": "ok"}),
+        json!({"remove_store": [removed, removed, only_copies, removed]}),
+    );
+    let retired = |args: &[&str]| {
+        let out = fri(home.path(), args);
+        assert!(out.status.success(), "{}", text(out.stderr));
+        text(out.stdout)
+    };
+
+    let said = retired(&["store", "remove", "/mnt/tapes/reel7"]);
+    assert!(
+        said.starts_with(
+            "Retired the Store /mnt/tapes/reel7, of a kind this `fri` does not know: its 4 \
+             Copies"
+        ),
+        "{said}"
+    );
+    let said = retired(&["store", "remove", "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"]);
+    assert!(
+        said.starts_with("Retired Store a1b2c3d4 of a kind this `fri` does not know: its 4 Copies"),
+        "{said}"
+    );
+    let said = retired(&["store", "remove", "--lost", "--yes", "/mnt/tapes/reel7"]);
+    assert!(
+        said.starts_with(
+            "Retired the Store /mnt/tapes/reel7, of a kind this `fri` does not know: its 4 \
+             Copies"
+        ),
+        "{said}"
+    );
 }
 
 #[test]
