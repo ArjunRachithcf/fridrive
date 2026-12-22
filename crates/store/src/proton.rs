@@ -15,7 +15,8 @@
 //!
 //! Every call starts the CLI, which takes seconds, so a Proton Store is
 //! slow by nature: each call is one CLI run, and `put` costs one upload
-//! unless a pack of that name is there already. `put_all` sends several
+//! and one listing that checks the pack arrived at its length, unless a
+//! pack of that name is there already. `put_all` sends several
 //! packs in one upload, which the CLI carries out side by side (three 4 MB
 //! files took about as long as one with cli-drive 0.9.0), so the Mover
 //! sends a few packs in one run rather than one run each.
@@ -211,6 +212,39 @@ impl ProtonDrive {
                 ))
     }
 
+    /// Whether each of `packs`, all new to the folder by an upload that
+    /// said so, is there, from one listing of the folder: a file of its
+    /// name whose finished upload has the pack's length. The CLI's report
+    /// only counts files (its byte count is one total), so without this a
+    /// pack it took for moved but Proton never finished, or finished
+    /// short, would be counted as a Copy. Not read back, which would cost
+    /// each pack's bytes again. The length, like the SHA-1 Proton keeps,
+    /// is what the CLI declared from the file it read, so it shows that
+    /// Proton finished an upload of the whole file, not that every byte
+    /// arrived intact.
+    fn uploaded(&self, files: &[(PackName, String, PathBuf)], packs: &[Pack]) -> Vec<Result<()>> {
+        let listed = match self.list() {
+            Ok(listed) => listed,
+            Err(e) => return packs.iter().map(|_| Err(e.clone())).collect(),
+        };
+        (files.iter().zip(packs))
+            .map(|((name, file_name, _), pack)| {
+                let len = pack.bytes().len() as u64;
+                match listed.iter().find(|l| l.name == *name) {
+                    Some(l) if l.len == len => Ok(()),
+                    found => Err(Error::Failed(format!(
+                        "Proton Drive {}: {file_name} was uploaded as {len} bytes, but {}",
+                        self.folder,
+                        match found {
+                            Some(l) => format!("Proton holds {} bytes", l.len),
+                            None => "Proton holds no finished upload of it".to_owned(),
+                        }
+                    ))),
+                }
+            })
+            .collect()
+    }
+
     /// The file `name` in the folder, or `None` when there is none.
     fn download(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let tmp = Scratch::new()?;
@@ -346,7 +380,8 @@ impl Store for ProtonDrive {
             .expect("one result per pack")
     }
 
-    /// One upload for all of `packs`; then, only when some were there
+    /// One upload for all of `packs`; then one listing to check that the
+    /// new ones are there at their length, or, when some were there
     /// already, a look at each, as `put` takes one that was there.
     fn put_all(&self, packs: &[Pack]) -> Vec<Result<()>> {
         if packs.is_empty() {
@@ -372,7 +407,7 @@ impl Store for ProtonDrive {
         }
         let locals: Vec<&Path> = files.iter().map(|(_, _, file)| file.as_path()).collect();
         match self.upload(&locals) {
-            Ok(0) => packs.iter().map(|_| Ok(())).collect(),
+            Ok(0) => self.uploaded(&files, packs),
             Ok(_) => (files.iter().zip(packs))
                 .map(
                     |((name, file_name, _), pack)| match self.holds(file_name, pack)? {

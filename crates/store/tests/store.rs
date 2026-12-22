@@ -628,6 +628,43 @@ fn a_proton_upload_reported_in_a_way_not_understood_never_counts_as_put() {
 }
 
 #[test]
+fn a_proton_upload_reported_done_but_not_there_whole_never_counts_as_put() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, large) = packs(vault.path());
+    let (one, _, _dirs) = twins();
+    let before = calls(&account).len();
+
+    // Cut short: each pack of the upload fails, one listing checks them all.
+    std::fs::write(account.path().join("short"), b"").unwrap();
+    let put = store.put_all(&[small.clone(), large.clone()]);
+    for put in &put {
+        assert!(
+            matches!(put, Err(Error::Failed(why)) if why.contains("bytes")),
+            "{put:?}"
+        );
+    }
+    let listings = calls(&account)[before..]
+        .iter()
+        .filter(|c| c.starts_with("filesystem list"))
+        .count();
+    assert_eq!(listings, 1);
+    std::fs::remove_file(account.path().join("short")).unwrap();
+
+    // Gone: likewise.
+    std::fs::write(account.path().join("lost"), b"").unwrap();
+    let err = store.put(&one).unwrap_err();
+    assert!(
+        matches!(&err, Error::Failed(why) if why.contains("no finished upload")),
+        "{err}"
+    );
+    std::fs::remove_file(account.path().join("lost")).unwrap();
+    store.put(&one).unwrap();
+    assert_eq!(store.list().unwrap().len(), 3);
+}
+
+#[test]
 fn a_proton_file_with_no_finished_upload_is_never_taken_for_the_pack() {
     let (account, cli) = proton_account(true);
     let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
