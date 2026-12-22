@@ -648,8 +648,8 @@ fn snapshot(
     catalog: &Catalog,
     health: &Health,
     device: DeviceId,
-    (unreachable, refused): (Vec<StoreId>, Vec<(VersionId, StoreId)>),
-    stuck: Vec<(VersionId, StoreId)>,
+    (unreachable, refused): (Vec<StoreId>, HashSet<(VersionId, StoreId)>),
+    stuck: HashSet<(VersionId, StoreId)>,
     heard: &BTreeMap<DeviceId, u64>,
     at_home: Option<&HashSet<FileId>>,
     (copy_wait, seen, seen_path): (Duration, &Mutex<WaitingSeen>, &Path),
@@ -946,7 +946,7 @@ impl Shared {
     /// one that refused the last two Catalog Copies, whose Copies would not
     /// count (#197), until it takes one: the Catalog Copies' own tries, which
     /// wait longer each time it refuses again, tell.
-    fn left_out(&self) -> (Vec<StoreId>, Vec<(VersionId, StoreId)>) {
+    fn left_out(&self) -> (Vec<StoreId>, HashSet<(VersionId, StoreId)>) {
         let retry = self.retry;
         // Read before the state is held, as `wake_workers` holds the
         // workers and then the state.
@@ -1416,7 +1416,7 @@ impl Mover {
                 &self.shared.health,
                 self.shared.device,
                 left_out,
-                stuck,
+                stuck.into_iter().collect(),
                 &heard,
                 at_home.as_ref(),
                 (

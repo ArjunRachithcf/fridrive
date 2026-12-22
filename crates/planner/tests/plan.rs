@@ -51,10 +51,10 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         stores: stores.iter().map(|&s| s.clone()).collect(),
         placements: placements.to_vec(),
         unreachable: Vec::new(),
-        refused: Vec::new(),
+        refused: HashSet::new(),
         removed: Vec::new(),
         passed_over: Vec::new(),
-        stuck: Vec::new(),
+        stuck: HashSet::new(),
         kept: HashSet::new(),
     }
 }
@@ -174,7 +174,7 @@ fn a_store_that_refused_a_version_is_skipped_for_that_version_alone() {
     let (a, b) = (disk(ME, "/media/a"), disk(ME, "/media/b"));
     let (refused, fine) = (held_by(&[&vault]), held_by(&[&vault]));
     let mut snapshot = snapshot(2, &[&vault, &a, &b], &[refused.clone(), fine.clone()]);
-    snapshot.refused = vec![(refused.version, a.store)];
+    snapshot.refused = HashSet::from([(refused.version, a.store)]);
 
     assert_eq!(plan(&snapshot), vec![to(&refused, &b), to(&fine, &a)]);
 }
@@ -368,10 +368,10 @@ fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
                     stores: stores.clone(),
                     placements: vec![placement.clone()],
                     unreachable: away.iter().map(|s| s.store).collect(),
-                    refused: Vec::new(),
+                    refused: HashSet::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
-                    stuck: Vec::new(),
+                    stuck: HashSet::new(),
                     kept: HashSet::new(),
                 };
                 let moves = plan(&snapshot);
@@ -769,7 +769,7 @@ fn a_store_ranked_first_whose_copy_waited_a_day_does_not_hold_up_the_next() {
     // takes the Copy, and B's move stays, so its Job is not ended and
     // wanted again.
     let stuck = |mut s: Snapshot| {
-        s.stuck = vec![(held.version, b_disk.store)];
+        s.stuck = HashSet::from([(held.version, b_disk.store)]);
         s
     };
     assert_eq!(plan(&stuck(rule(C))), vec![fetched(&held, &c_proton)]);
@@ -811,11 +811,11 @@ fn a_store_of_the_device_holding_the_version_whose_copy_waited_a_day_is_passed_o
 
     let mut c = seen_from(C, ruled(2, 1, 0, &stores, &held));
     assert_eq!(plan(&c), vec![], "A places it itself");
-    c.stuck = vec![(held.version, a_disk.store)];
+    c.stuck = HashSet::from([(held.version, a_disk.store)]);
     assert_eq!(plan(&c), vec![fetched(&held, &c_proton)]);
     // A, whose disk is reached again, keeps its own move too.
     let mut a = seen_from(A, ruled(2, 1, 0, &stores, &held));
-    a.stuck = vec![(held.version, a_disk.store)];
+    a.stuck = HashSet::from([(held.version, a_disk.store)]);
     assert_eq!(plan(&a), vec![to(&held, &a_disk)]);
 }
 
@@ -841,11 +841,11 @@ fn a_vault_keeps_a_copy_when_the_only_store_that_could_take_it_waited_a_day() {
     let stores = [&a_vault, &b_vault, &b_disk, &c_vault];
 
     let mut c = seen_from(C, ruled(2, 1, 0, &stores, &held));
-    c.stuck = vec![(held.version, b_disk.store)];
+    c.stuck = HashSet::from([(held.version, b_disk.store)]);
     // B's Vault ranks first and is not stuck: C waits for it.
     assert_eq!(plan(&c), vec![]);
     let mut b = seen_from(B, ruled(2, 1, 0, &stores, &held));
-    b.stuck = vec![(held.version, b_disk.store)];
+    b.stuck = HashSet::from([(held.version, b_disk.store)]);
     assert_eq!(
         plan(&b),
         vec![fetched(&held, &b_disk), fetched(&held, &b_vault)]
@@ -899,7 +899,7 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         stores: stores.clone(),
                         placements: vec![placement.clone()],
                         unreachable: away.iter().map(|s| s.store).collect(),
-                        refused: Vec::new(),
+                        refused: HashSet::new(),
                         removed: Vec::new(),
                         passed_over: Vec::new(),
                         stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
@@ -1103,7 +1103,7 @@ fn a_vault_whose_copy_waited_a_day_does_not_hold_up_the_next() {
 
     let stuck = |device| {
         let mut s = seen_from(device, ruled(2, 1, 0, &stores, &held));
-        s.stuck = vec![(held.version, b_vault.store)];
+        s.stuck = HashSet::from([(held.version, b_vault.store)]);
         s
     };
     assert_eq!(plan(&stuck(C)), vec![fetched(&held, &c_vault)]);
@@ -1190,7 +1190,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     stores: stores.clone(),
                     placements: vec![placement.clone()],
                     unreachable: Vec::new(),
-                    refused: Vec::new(),
+                    refused: HashSet::new(),
                     removed: Vec::new(),
                     passed_over: Vec::new(),
                     stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
@@ -1216,7 +1216,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     .into_iter()
                     .map(|d| {
                         let mut s = snapshot(d);
-                        s.stuck = Vec::new();
+                        s.stuck = HashSet::new();
                         plan(&s).len()
                     })
                     .sum();
@@ -1451,10 +1451,10 @@ impl World {
             stores: self.stores.clone(),
             placements: vec![self.placement.clone()],
             unreachable: Vec::new(),
-            refused: Vec::new(),
+            refused: HashSet::new(),
             removed: self.removed.clone(),
             passed_over: Vec::new(),
-            stuck: Vec::new(),
+            stuck: HashSet::new(),
             kept: self.kept.clone(),
         }
     }

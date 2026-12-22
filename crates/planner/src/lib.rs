@@ -58,7 +58,7 @@ pub struct Snapshot {
     pub unreachable: Vec<StoreId>,
     /// Stores that lately held a different pack under a name a Version
     /// needs; that Version goes to the next Store instead.
-    pub refused: Vec<(VersionId, StoreId)>,
+    pub refused: HashSet<(VersionId, StoreId)>,
     /// Devices removed from the Library (`Removed`): their Vaults give no
     /// Version, and their Stores are no Device's to fill.
     pub removed: Vec<DeviceId>,
@@ -76,7 +76,7 @@ pub struct Snapshot {
     /// Version, nor a last-resort Copy (ADR 0022, P4), and keeps its own
     /// move; unless every Device whose Vault holds the Version is passed
     /// over, when no Store could fetch it either.
-    pub stuck: Vec<(VersionId, StoreId)>,
+    pub stuck: HashSet<(VersionId, StoreId)>,
     /// Copies kept in Vaults as a last resort, by Version and Vault: those
     /// recorded while a Copy Job into that Vault was open (`KeptInVaults`).
     /// A Copy in this Device's Vault of a File at home here (one a folder
