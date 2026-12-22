@@ -689,6 +689,32 @@ fn a_proton_upload_reported_done_but_not_there_whole_never_counts_as_put() {
 }
 
 #[test]
+fn a_fresh_proton_upload_that_cannot_be_told_apart_fails_and_is_never_trashed() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, _) = packs(vault.path());
+    // No finished upload shown, as from a CLI that reports otherwise.
+    std::fs::write(account.path().join("draft"), b"").unwrap();
+    let err = store.put(&small).unwrap_err();
+    assert!(
+        matches!(&err, Error::Failed(why) if why.contains("no finished upload")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(account.path().join("trash"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // Put again, the upload skips the file and meets it as before.
+    let name = PackName::of(&small).unwrap();
+    assert!(matches!(store.put(&small), Err(Error::Differs(n)) if n == name));
+    std::fs::remove_file(account.path().join("draft")).unwrap();
+    store.put(&small).unwrap();
+}
+
+#[test]
 fn a_proton_file_with_no_finished_upload_is_never_taken_for_the_pack() {
     let (account, cli) = proton_account(true);
     let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();

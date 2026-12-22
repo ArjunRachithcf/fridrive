@@ -191,25 +191,27 @@ impl ProtonDrive {
         }
     }
 
-    /// Whether the file `file_name` in the folder is the very pack `pack`:
-    /// its upload finished, and its length and SHA-1, which Proton keeps
-    /// with it, are the pack's; `None` when there is no such file.
-    fn holds(&self, file_name: &str, pack: &Pack) -> Result<Option<bool>> {
+    /// What the file `file_name` in the folder is to the pack `pack`, by
+    /// the length and SHA-1 Proton keeps with its finished upload; `None`
+    /// when there is no such file.
+    fn holds(&self, file_name: &str, pack: &Pack) -> Result<Option<Held>> {
         let Some(node) = self.info(&self.path_of(file_name))? else {
             return Ok(None);
         };
         let revision = &node["activeRevision"];
-        Ok(Some(
-            revision["state"] == "active"
-                && revision["claimedSize"].as_u64() == Some(pack.bytes().len() as u64)
-                && revision["claimedDigests"]["sha1"].as_str()
-                    == Some(
-                        sha1_smol::Sha1::from(pack.bytes())
-                            .digest()
-                            .to_string()
-                            .as_str(),
-                    ),
-        ))
+        if revision["state"] != "active" {
+            return Ok(Some(Held::Unsure));
+        }
+        let len = revision["claimedSize"].as_u64();
+        let sha1 = revision["claimedDigests"]["sha1"].as_str();
+        let own_len = pack.bytes().len() as u64;
+        let own_sha1 = sha1_smol::Sha1::from(pack.bytes()).digest().to_string();
+        Ok(Some(match (len, sha1) {
+            (Some(len), Some(sha1)) if len == own_len && sha1 == own_sha1 => Held::Same,
+            (Some(len), _) if len != own_len => Held::Other,
+            (_, Some(sha1)) if sha1 != own_sha1 => Held::Other,
+            _ => Held::Unsure,
+        }))
     }
 
     /// Whether the pack `pack`, new to the folder by an upload that said
@@ -222,9 +224,12 @@ impl ProtonDrive {
     /// that Proton finished an upload of this pack, not that every byte
     /// arrived intact.
     ///
-    /// A file there that is not the pack came from this very upload, so it
-    /// is moved to the trash (ADR 0013) and the pack put again next time;
-    /// left there, every later put would skip it and meet `Differs`.
+    /// A file there whose finished upload has another length or SHA-1 came
+    /// from this very upload, so it is moved to the trash (ADR 0013) and
+    /// the pack put again next time; left there, every later put would
+    /// skip it and meet `Differs`. One that cannot be told apart, as with
+    /// no finished upload or a field missing, is left: a CLI that reports
+    /// otherwise must never have each upload trashed and made again.
     fn uploaded(&self, name: &PackName, file_name: &str, pack: &Pack) -> Result<()> {
         let fail = |what: &str| {
             Error::Failed(format!(
@@ -233,13 +238,14 @@ impl ProtonDrive {
             ))
         };
         match self.holds(file_name, pack)? {
-            Some(true) => Ok(()),
-            Some(false) => {
+            Some(Held::Same) => Ok(()),
+            Some(Held::Other) => {
                 self.delete(name)?;
                 Err(fail(
-                    "Proton holds no finished upload of it whole; moved to the trash to put again",
+                    "Proton holds another length or SHA-1 for it; moved to the trash to put again",
                 ))
             }
+            Some(Held::Unsure) => Err(fail("Proton shows no finished upload of it whole")),
             None => Err(fail("Proton holds no file of its name")),
         }
     }
@@ -414,8 +420,8 @@ impl Store for ProtonDrive {
             Ok(_) => (files.iter().zip(packs))
                 .map(
                     |((name, file_name, _), pack)| match self.holds(file_name, pack)? {
-                        Some(true) => Ok(()),
-                        Some(false) => Err(different(name)),
+                        Some(Held::Same) => Ok(()),
+                        Some(Held::Other | Held::Unsure) => Err(different(name)),
                         None => Err(Error::Failed(format!(
                             "{} was there, then was not",
                             self.path_of(file_name)
@@ -481,6 +487,16 @@ impl Store for ProtonDrive {
         }
         Ok(listed)
     }
+}
+
+/// What a file in the folder is to a pack, by what Proton keeps with it.
+enum Held {
+    /// Its finished upload has the pack's length and SHA-1.
+    Same,
+    /// Its finished upload has another length or SHA-1.
+    Other,
+    /// No finished upload, or what tells it apart is missing.
+    Unsure,
 }
 
 /// How a run of the CLI failed.
