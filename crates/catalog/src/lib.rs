@@ -1465,6 +1465,14 @@ impl sealed::Run for Jobs {
     }
 }
 
+/// A Store's open Jobs, of a Store not retired, in the order wanted, as
+/// `Catalog::claim` reads them: through `jobs_open`, so only as far as the
+/// one it takes.
+const CLAIMABLE: &str = "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
+     WHERE store = ?1 AND ended = 0
+       AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
+     ORDER BY rowid";
+
 /// The Job a row of `jobs` read as `Jobs` reads it.
 fn job_of(r: &rusqlite::Row) -> rusqlite::Result<Job> {
     let claim = match (
@@ -2520,8 +2528,11 @@ impl Catalog {
     /// midway. Two Devices that claim one Job at once, before their claims
     /// reach each other, both do it; the claim newer by clock holds it, and
     /// the other learns so at `renew`. Every Job is safe to do twice (ADR
-    /// 0006). The Jobs are read only as far as the one claimed, so a claim
-    /// takes as long however many Jobs are open or ended before it.
+    /// 0006). The Store's open Jobs are read only as far as the one
+    /// claimed, so ended Jobs and other Stores' Jobs cost a claim nothing;
+    /// each Job of the Store that `pick` refuses or another Device holds is
+    /// still read. `pick` runs while the Catalog is held, so it must not
+    /// call the Catalog.
     pub async fn claim(
         &self,
         store: StoreId,
@@ -2537,12 +2548,7 @@ impl Catalog {
         };
         let found = {
             let db = self.lock();
-            let mut stmt = db.prepare(
-                "SELECT id, version, store, wanted_ms, holder, until_ms FROM jobs
-                 WHERE store = ?1 AND ended = 0
-                   AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL)
-                 ORDER BY rowid",
-            )?;
+            let mut stmt = db.prepare(CLAIMABLE)?;
             let mut rows = stmt.query_map([store.0], job_of)?;
             rows.find(|j| j.as_ref().map_or(true, |j| free(j) && pick(j)))
                 .transpose()?
@@ -2651,6 +2657,26 @@ mod tests {
     }
 
     /// Logs `facts` in `catalog` as its own, unchecked and unapplied.
+    /// A claim reads a Store's open Jobs through `jobs_open`, in its
+    /// order, so it stops at the one it takes: no scan of every Job, and
+    /// no sort of them first.
+    #[test]
+    fn a_claim_reads_only_its_stores_open_jobs_in_order() {
+        let catalog = open(1);
+        let db = catalog.lock();
+        let mut stmt = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLAIMABLE}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([[0u8; 16]], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("USING INDEX jobs_open"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
     fn craft(catalog: &Catalog, facts: Vec<Fact>) {
         let db = catalog.lock();
         let mut log = log::Writer::new(&db, catalog.library, &catalog.key).unwrap();

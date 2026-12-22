@@ -22,13 +22,13 @@ impl Clock for ManualClock {
     }
 }
 
-/// A Library on disk with `versions` Versions and a Copy Job of each into
+/// A Library with `versions` Versions and a Copy Job of each into
 /// each of two Proton Stores, wanted in turn.
-async fn library(dir: &std::path::Path, versions: usize) -> (Catalog, [StoreId; 2]) {
+async fn library(versions: usize) -> (Catalog, [StoreId; 2]) {
     let clock = Arc::new(ManualClock(AtomicU64::new(1)));
     let key = DeviceKey::from_bytes(&[1; 32]);
     let device = key.device();
-    let catalog = Catalog::open(Db::File(dir.join("catalog.db")), LIBRARY, key, clock).unwrap();
+    let catalog = Catalog::open(Db::Memory, LIBRARY, key, clock).unwrap();
     let (file, stores) = (FileId::new(), [StoreId::new(), StoreId::new()]);
     let mut facts = vec![
         Fact::DeviceApproved { device },
@@ -71,47 +71,56 @@ async fn library(dir: &std::path::Path, versions: usize) -> (Catalog, [StoreId; 
     (catalog, stores)
 }
 
-/// Times claiming and finishing `jobs` Jobs of the second Store, as its
-/// worker does while the first Store is out of reach, its Jobs all open
-/// ahead of them, with `versions` Versions.
-async fn time(versions: usize, jobs: u32) -> Duration {
-    let dir = tempfile::tempdir().unwrap();
-    let (catalog, [_, store]) = library(dir.path(), versions).await;
-    let start = Instant::now();
-    for _ in 0..jobs {
-        let lease = catalog
-            .claim(store, |_| true, LEASE)
-            .await
-            .unwrap()
-            .unwrap();
-        let JobKind::Copy { version, store: to } = lease.job.kind;
-        assert_eq!(to, store);
-        let copy = Fact::CopyAdded { version, store };
-        assert!(catalog.finish(lease, vec![copy]).await.unwrap());
+/// The time a Job of the second Store takes to claim and finish, the best
+/// of `batches` batches of `jobs`, as its worker does while the first
+/// Store is out of reach, its Jobs all open ahead of them. In memory, so
+/// no write waits for the disk.
+async fn time(catalog: &Catalog, store: StoreId, batches: u32, jobs: u32) -> Duration {
+    let mut best = Duration::MAX;
+    for _ in 0..batches {
+        let start = Instant::now();
+        for _ in 0..jobs {
+            let lease = catalog
+                .claim(store, |_| true, LEASE)
+                .await
+                .unwrap()
+                .unwrap();
+            let JobKind::Copy { version, store: to } = lease.job.kind;
+            assert_eq!(to, store);
+            let copy = Fact::CopyAdded { version, store };
+            assert!(catalog.finish(lease, vec![copy]).await.unwrap());
+        }
+        best = best.min(start.elapsed() / jobs);
     }
-    start.elapsed() / jobs
+    best
 }
 
-/// Catches claims reading every open Job coming back, fast enough for
-/// every run: a Job took 60 ms to claim and finish with 10,000 Versions in
-/// a debug build (9 ms in release, see the benchmark below); now about
-/// 1 ms. The bound leaves a slow CI runner room.
+/// Catches claims reading every open Job coming back, against the same
+/// claims in a small Library on the same machine, so a slow or busy
+/// runner slows both: with 10,000 Versions a Job took about 50 times as
+/// long as with 100 before the fix, and about as long after.
 #[tokio::test]
-async fn a_large_backlog_claims_its_jobs_quickly() {
-    let took = time(10_000, 50).await;
-    assert!(took < Duration::from_millis(20), "took {took:?} a Job");
+async fn a_large_backlog_claims_its_jobs_as_quickly_as_a_small_one() {
+    let (small, [_, in_small]) = library(100).await;
+    let (large, [_, in_large]) = library(10_000).await;
+    let small = time(&small, in_small, 3, 20).await;
+    let large = time(&large, in_large, 3, 20).await;
+    assert!(
+        large < small * 10,
+        "a Job took {large:?} with 10,000 Versions, {small:?} with 100"
+    );
 }
 
 /// Prints how long claiming and finishing a Job takes with 10,000, 50,000
 /// and 100,000 Versions, each with a Job open in the Store out of reach
-/// ahead: 9 ms, 48 ms and 94 ms a Job in release before the fix, about
-/// 0.5 ms each after. Run with `cargo test --release -p fridrive-catalog
-/// --test claim_speed -- --ignored --nocapture`.
+/// ahead. Run with `cargo test --release -p fridrive-catalog --test
+/// claim_speed -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "a benchmark: the test above catches the quadratic case"]
 async fn benchmark_claiming_jobs() {
     for versions in [10_000, 50_000, 100_000] {
-        let took = time(versions, 200).await;
+        let (catalog, [_, store]) = library(versions).await;
+        let took = time(&catalog, store, 1, 200).await;
         eprintln!("claimed and finished a Job of {versions} in {took:?}");
     }
 }

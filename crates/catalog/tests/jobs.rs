@@ -524,6 +524,59 @@ async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
     );
 }
 
+/// A claim takes a Store's Jobs in the order they were wanted, and none of
+/// a retired Store, which no longer wants them.
+#[tokio::test]
+async fn a_claim_takes_the_job_wanted_first_and_none_of_a_retired_store() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, first) = copy_job(&a).await;
+    let second = JobId::new();
+    a.record(vec![Fact::JobWanted {
+        job: second,
+        kind: JobKind::Copy {
+            version,
+            store: proton,
+        },
+    }])
+    .await
+    .unwrap();
+
+    let lease = a.catalog.claim(proton, |_| true, LEASE).await.unwrap();
+    assert_eq!(lease.unwrap().job.job, first);
+    let lease = a.catalog.claim(proton, |j| j.job != first, LEASE).await;
+    assert_eq!(lease.unwrap().unwrap().job.job, second);
+
+    a.record(vec![Fact::StoreRetired { store: proton }])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.catalog.claim(proton, |_| true, LEASE).await.unwrap(),
+        None
+    );
+}
+
+/// A Job whose Store was retired since it was claimed is held no more:
+/// it is neither renewed nor finished as held.
+#[tokio::test]
+async fn a_job_of_a_store_retired_since_it_was_claimed_is_held_no_more() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (_, proton, _) = copy_job(&a).await;
+    let mut lease = (a.catalog.claim(proton, |_| true, LEASE).await)
+        .unwrap()
+        .unwrap();
+    a.record(vec![Fact::StoreRetired { store: proton }])
+        .await
+        .unwrap();
+    assert!(!a.catalog.renew(&mut lease, LEASE).await.unwrap());
+    assert!(!a.catalog.finish(lease, vec![]).await.unwrap());
+}
+
 #[tokio::test]
 async fn a_job_held_elsewhere_waits_until_its_lease_lapses() {
     let (a, b) = two().await;
