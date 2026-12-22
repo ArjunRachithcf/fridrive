@@ -49,7 +49,7 @@ async fn a_retired_stores_copy_never_counts_toward_releasing_a_kept_copy() {
     };
     let lease = (a
         .catalog
-        .claim(into_vault, std::time::Duration::from_secs(60)))
+        .claim(s.vault, into_vault, std::time::Duration::from_secs(60)))
     .await
     .unwrap()
     .unwrap();

@@ -464,17 +464,29 @@ async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
         }]
     );
 
-    // Only a Job `pick` takes is claimed.
-    let none = a.catalog.claim(|_| false, LEASE).await.unwrap();
+    // Only a Job into the Store named, that `pick` takes, is claimed.
+    let elsewhere = a.catalog.claim(StoreId::new(), |_| true, LEASE).await;
+    assert_eq!(elsewhere.unwrap(), None);
+    let none = a.catalog.claim(proton, |_| false, LEASE).await.unwrap();
     assert_eq!(none, None);
-    let mut lease = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let mut lease = a
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(lease.job.job, job);
     assert_eq!(lease.until_ms, 61_000);
     // Claimed again soon after, as when taken up again after a failure: the
     // same lease, and nothing new to sync.
     let frontier = a.catalog.frontier().unwrap();
     a.at(20_000);
-    let again = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let again = a
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(again.until_ms, 61_000);
     assert_eq!(a.catalog.frontier().unwrap(), frontier);
     a.at(1_000);
@@ -506,23 +518,92 @@ async fn a_job_is_claimed_renewed_and_finished_with_its_results() {
         vec![proton]
     );
     // An ended Job is claimed by no one again.
-    assert_eq!(a.catalog.claim(|_| true, LEASE).await.unwrap(), None);
+    assert_eq!(
+        a.catalog.claim(proton, |_| true, LEASE).await.unwrap(),
+        None
+    );
+}
+
+/// A claim takes a Store's Jobs in the order they were wanted, and none of
+/// a retired Store, which no longer wants them.
+#[tokio::test]
+async fn a_claim_takes_the_job_wanted_first_and_none_of_a_retired_store() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, proton, first) = copy_job(&a).await;
+    let second = JobId::new();
+    a.record(vec![Fact::JobWanted {
+        job: second,
+        kind: JobKind::Copy {
+            version,
+            store: proton,
+        },
+    }])
+    .await
+    .unwrap();
+
+    let lease = a.catalog.claim(proton, |_| true, LEASE).await.unwrap();
+    assert_eq!(lease.unwrap().job.job, first);
+    let lease = a.catalog.claim(proton, |j| j.job != first, LEASE).await;
+    assert_eq!(lease.unwrap().unwrap().job.job, second);
+
+    a.record(vec![Fact::StoreRetired { store: proton }])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.catalog.claim(proton, |_| true, LEASE).await.unwrap(),
+        None
+    );
+}
+
+/// A Job whose Store was retired since it was claimed is held no more:
+/// it is neither renewed nor finished as held.
+#[tokio::test]
+async fn a_job_of_a_store_retired_since_it_was_claimed_is_held_no_more() {
+    let a = device(1);
+    a.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (_, proton, _) = copy_job(&a).await;
+    let mut lease = (a.catalog.claim(proton, |_| true, LEASE).await)
+        .unwrap()
+        .unwrap();
+    a.record(vec![Fact::StoreRetired { store: proton }])
+        .await
+        .unwrap();
+    assert!(!a.catalog.renew(&mut lease, LEASE).await.unwrap());
+    assert!(!a.catalog.finish(lease, vec![]).await.unwrap());
 }
 
 #[tokio::test]
 async fn a_job_held_elsewhere_waits_until_its_lease_lapses() {
     let (a, b) = two().await;
-    let (_, _, job) = copy_job(&a).await;
+    let (_, proton, job) = copy_job(&a).await;
     send(&a, &b).await;
 
-    let mut by_a = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let mut by_a = a
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     send(&a, &b).await;
     // Held by A until 61 s.
-    assert_eq!(b.catalog.claim(|_| true, LEASE).await.unwrap(), None);
+    assert_eq!(
+        b.catalog.claim(proton, |_| true, LEASE).await.unwrap(),
+        None
+    );
 
     // A disappears; once its lease lapses, B takes the Job.
     b.at(61_000);
-    let by_b = b.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let by_b = b
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(by_b.job.job, job);
     assert_eq!(by_b.until_ms, 121_000);
 
@@ -543,12 +624,22 @@ async fn a_job_held_elsewhere_waits_until_its_lease_lapses() {
 #[tokio::test]
 async fn of_two_claims_made_at_once_the_newer_holds_the_job_everywhere() {
     let (a, b) = two().await;
-    copy_job(&a).await;
+    let (_, proton, _) = copy_job(&a).await;
     send(&a, &b).await;
     a.at(5_000);
     b.at(6_000);
-    let mut by_a = a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
-    let mut by_b = b.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    let mut by_a = a
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut by_b = b
+        .catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     send(&a, &b).await;
     send(&b, &a).await;
     for device in [&a, &b] {
@@ -658,7 +749,11 @@ async fn a_job_is_stuck_once_it_and_its_stores_progress_on_the_jobs_ahead_are_a_
     // Claimed and tried again, as on a full Store its Device keeps trying:
     // claims are not progress.
     a.at(DAY / 4);
-    a.catalog.claim(|_| true, LEASE).await.unwrap().unwrap();
+    a.catalog
+        .claim(proton, |_| true, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stuck_at(&a, first), 1_000 + DAY);
     // Nor is a Copy recorded there with no Job, as each Version saved into
     // a Device's own Vault.
@@ -683,7 +778,7 @@ async fn a_job_is_stuck_once_it_and_its_stores_progress_on_the_jobs_ahead_are_a_
     a.at(DAY - 10);
     let lease = a
         .catalog
-        .claim(|j| j.job == second, LEASE)
+        .claim(proton, |j| j.job == second, LEASE)
         .await
         .unwrap()
         .unwrap();
@@ -734,7 +829,7 @@ async fn a_copy_is_kept_in_a_vault_only_when_recorded_while_a_copy_job_into_it_w
     };
     let finish = async |d: &Device, store: StoreId| {
         let pick = |j: &Job| j.kind == JobKind::Copy { version, store };
-        let lease = d.catalog.claim(pick, LEASE).await.unwrap().unwrap();
+        let lease = d.catalog.claim(store, pick, LEASE).await.unwrap().unwrap();
         d.catalog.finish(lease, vec![copy(store)]).await.unwrap();
     };
 
@@ -782,7 +877,7 @@ async fn a_copy_is_kept_in_a_vault_only_when_recorded_while_a_copy_job_into_it_w
                 store: vault,
             }
     };
-    let lease = a.catalog.claim(pick, LEASE).await.unwrap().unwrap();
+    let lease = a.catalog.claim(vault, pick, LEASE).await.unwrap().unwrap();
     a.record(vec![Fact::JobEnded { job: lease.job.job }, copy(vault)])
         .await
         .unwrap();
@@ -831,7 +926,7 @@ async fn a_catalog_made_before_kept_copies_were_told_apart_finds_them_again() {
     ])
     .await
     .unwrap();
-    let lease = (a.catalog.claim(|j| j.kind == kind, LEASE).await)
+    let lease = (a.catalog.claim(vault, |j| j.kind == kind, LEASE).await)
         .unwrap()
         .unwrap();
     let copy = Fact::CopyAdded {
@@ -882,7 +977,7 @@ async fn kept_by_job(d: &Device, version: VersionId, vault: StoreId) {
     }])
     .await
     .unwrap();
-    let lease = (d.catalog.claim(|j| j.kind == kind, LEASE).await)
+    let lease = (d.catalog.claim(vault, |j| j.kind == kind, LEASE).await)
         .unwrap()
         .unwrap();
     let copy = Fact::CopyAdded {
