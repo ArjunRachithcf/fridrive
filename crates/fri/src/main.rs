@@ -1147,19 +1147,22 @@ fn said_yes(answer: &mut impl std::io::BufRead) -> std::io::Result<bool> {
 }
 
 /// A Store, by its place and the Device that reaches it, as a question
-/// names it.
+/// names it: `the Store <place> (…)`, or `Store <id> of a kind…`.
 fn store_named(store: &StoreStatus) -> String {
-    let place = match &store.kind {
-        StoreEntry::LocalDisk { path } => path.display().to_string(),
-        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
-        StoreEntry::Vault => "Vault".to_owned(),
-        StoreEntry::Other => "a Store of a kind this `fri` does not know".to_owned(),
-    };
     let device = store
         .device
         .as_deref()
         .map_or("this Device".to_owned(), |d| format!("Device {}", short(d)));
-    format!("{place} (of {device}, id {})", short(&store.id))
+    let id = short(&store.id);
+    let place = match &store.kind {
+        StoreEntry::LocalDisk { path } => path.display().to_string(),
+        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
+        StoreEntry::Vault => "Vault".to_owned(),
+        StoreEntry::Other => {
+            return format!("Store {id} of a kind this `fri` does not know (of {device})");
+        }
+    };
+    format!("the Store {place} (of {device}, id {id})")
 }
 
 /// Retires the Store `named` (ADR 0024); with `lost`, once the person said
@@ -1181,6 +1184,11 @@ async fn remove_store(
         .and_then(|p| p.to_str())
         .unwrap_or(named);
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    // The short id of the Store retired: the Agent's once it gave one,
+    // else what the user typed when it reads as an id, not a folder.
+    let looks_like_id =
+        !named.is_empty() && named.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let mut retired = looks_like_id.then(|| short(named).to_owned());
     // Asked first without `lost`: only a Store holding the only Copy of a
     // Version needs it, and the refusal says how many are lost.
     let result = match agent.remove_store(named, false).await {
@@ -1191,16 +1199,19 @@ async fn remove_store(
             // reaches it.
             let stores = agent.status().await?.stores;
             let found = (stores.iter()).find(|s| Some(&s.id) == data.store.as_ref());
-            let named = &found.map_or_else(|| named.to_owned(), store_named);
+            let asked = found.map_or_else(|| format!("the Store {named}"), store_named);
             confirmed(
                 &format!(
-                    "Retire the Store {named} for good? {versions} Versions have their only \
-                     Copy there and are lost with it."
+                    "Retire {asked} for good? {versions} Versions have their only Copy \
+                     there and are lost with it."
                 ),
-                &format!("retiring the Store {named} loses {versions} Versions for good"),
+                &format!("retiring {asked} loses {versions} Versions for good"),
                 yes,
             )?;
             // By its whole id, so the Store asked about is the one retired.
+            if let Some(id) = &data.store {
+                retired = Some(short(id).to_owned());
+            }
             let store = data.store.unwrap_or_else(|| named.to_owned());
             agent.remove_store(&store, true).await
         }
@@ -1223,13 +1234,16 @@ async fn remove_store(
         result => result?,
     };
     let store = match &removed.store {
-        StoreEntry::LocalDisk { path } => path.display().to_string(),
-        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
-        StoreEntry::Vault => "Vault".to_owned(),
-        StoreEntry::Other => "a Store of a kind this `fri` does not know".to_owned(),
+        StoreEntry::LocalDisk { path } => format!("the Store {}", path.display()),
+        StoreEntry::Proton { folder } => format!("the Store {folder} in Proton Drive"),
+        StoreEntry::Vault => "the Store Vault".to_owned(),
+        StoreEntry::Other => match &retired {
+            Some(id) => format!("Store {id} of a kind this `fri` does not know"),
+            None => format!("the Store {named}, of a kind this `fri` does not know"),
+        },
     };
     let mut out = format!(
-        "Retired the Store {store}: its {} Copies no longer count, and those the Rule \
+        "Retired {store}: its {} Copies no longer count, and those the Rule \
          needs are made again in other Stores, or kept in a Device's Vault as a last \
          resort. Nothing in it was deleted.\n",
         removed.copies_lost
@@ -2153,6 +2167,12 @@ fn render_unmeetable(out: &mut String, rule: Rule, have: &Unmeetable) {
             "  The Library has {} offsite {stores}; the Rule asks for {}.\n",
             have.offsite, rule.offsite
         ));
+    }
+    if have.needs.contains(&Need::Other) {
+        out.push_str(
+            "  The Rule also needs something this `fri` does not know: update FriDrive here \
+             to see what\n",
+        );
     }
     // What would add each need, each command once.
     let mut said: Vec<&str> = Vec::new();

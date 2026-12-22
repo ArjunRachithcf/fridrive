@@ -486,6 +486,13 @@ fn agent_before_short_files(home: &Path) {
 /// `fields`, beside 1 Device and 3 Files of 3 Versions, and that answers
 /// any other call as an unknown method.
 fn fake_agent(home: &Path, fields: serde_json::Value) {
+    fake_agent_answering(home, fields, serde_json::json!({}));
+}
+
+/// `fake_agent`, that answers each call named in `answers` with the
+/// replies listed for it, `{"result": …}` or `{"error": …}`, one a call
+/// in turn.
+fn fake_agent_answering(home: &Path, fields: serde_json::Value, answers: serde_json::Value) {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
     let listener = std::os::unix::net::UnixListener::bind(home.join("agent.sock")).unwrap();
@@ -495,16 +502,29 @@ fn fake_agent(home: &Path, fields: serde_json::Value) {
         .as_object_mut()
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(answers));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let stream = stream.unwrap();
             let status = status.clone();
+            let answers = answers.clone();
             std::thread::spawn(move || {
                 let mut out = stream.try_clone().unwrap();
                 for line in BufReader::new(stream).lines() {
                     let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
                     let id = request["id"].clone();
-                    let reply = match request["method"].as_str().unwrap() {
+                    let method = request["method"].as_str().unwrap();
+                    let answer = (answers.lock().unwrap().get_mut(method))
+                        .and_then(Value::as_array_mut)
+                        .filter(|a| !a.is_empty())
+                        .map(|a| a.remove(0));
+                    if let Some(Value::Object(mut answer)) = answer {
+                        answer.insert("jsonrpc".into(), json!("2.0"));
+                        answer.insert("id".into(), id);
+                        writeln!(out, "{}", Value::Object(answer)).unwrap();
+                        continue;
+                    }
+                    let reply = match method {
                         "hello" => {
                             json!({"jsonrpc": "2.0", "id": id, "result": {"protocol": protocol}})
                         }
@@ -571,8 +591,108 @@ fn a_store_kind_media_need_or_health_from_a_newer_agent_is_shown_as_not_known() 
         "{shown}"
     );
     assert!(
+        shown.contains(
+            "  The Rule also needs something this `fri` does not know: update FriDrive here \
+             to see what\n"
+        ),
+        "{shown}"
+    );
+    assert!(
         shown.contains("  Add an external disk: fri store add <folder>\n"),
         "{shown}"
+    );
+}
+
+#[test]
+fn fri_store_remove_names_a_store_of_a_kind_it_does_not_know_by_its_id() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let only_copies = json!({"code": -32000, "message": "the Store holds the only Copy of 2 Versions",
+                             "data": {"reason": "only_copies", "store": "a1b2c3d4e5f6", "versions": 2}});
+    let removed = json!({"result": {"store": {"kind": "tape", "reel": 7}, "copies_lost": 4,
+                                    "versions_lost": 2}});
+    fake_agent_answering(
+        home.path(),
+        json!({
+            "health": "ok",
+            "stores": [{"id": "a1b2c3d4e5f6", "kind": "tape", "reel": 7, "media": "tape",
+                        "device": "0123456789abcdef"}],
+        }),
+        json!({"remove_store": [{"error": only_copies}, {"error": only_copies}, removed]}),
+    );
+
+    // Asked with no terminal, the refusal names it as `status` does.
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", home.path())
+        .args(["store", "remove", "--lost", "a1b2c3d4"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let why = text(out.stderr);
+    assert!(
+        why.contains(
+            "retiring Store a1b2c3d4 of a kind this `fri` does not know (of Device 01234567) \
+             loses 2 Versions for good"
+        ),
+        "{why}"
+    );
+
+    let out = fri(
+        home.path(),
+        &["store", "remove", "--lost", "--yes", "a1b2c3d4"],
+    );
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let said = text(out.stdout);
+    assert!(
+        said.starts_with(
+            "Retired Store a1b2c3d4 of a kind this `fri` does not know: its 4 Copies no longer \
+             count"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("Store a Store"), "{said}");
+}
+
+#[test]
+fn fri_store_remove_shortens_only_an_id_for_a_store_of_a_kind_it_does_not_know() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let removed = json!({"result": {"store": {"kind": "tape", "reel": 7}, "copies_lost": 4}});
+    // Without the Store's id, as an older Agent might refuse.
+    let only_copies = json!({"error": {"code": -32000, "message": "the Store holds the only Copy of 2 Versions",
+                                       "data": {"reason": "only_copies", "versions": 2}}});
+    fake_agent_answering(
+        home.path(),
+        json!({"health": "ok"}),
+        json!({"remove_store": [removed, removed, only_copies, removed]}),
+    );
+    let retired = |args: &[&str]| {
+        let out = fri(home.path(), args);
+        assert!(out.status.success(), "{}", text(out.stderr));
+        text(out.stdout)
+    };
+
+    let said = retired(&["store", "remove", "/mnt/tapes/reel7"]);
+    assert!(
+        said.starts_with(
+            "Retired the Store /mnt/tapes/reel7, of a kind this `fri` does not know: its 4 \
+             Copies"
+        ),
+        "{said}"
+    );
+    let said = retired(&["store", "remove", "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"]);
+    assert!(
+        said.starts_with("Retired Store a1b2c3d4 of a kind this `fri` does not know: its 4 Copies"),
+        "{said}"
+    );
+    let said = retired(&["store", "remove", "--lost", "--yes", "/mnt/tapes/reel7"]);
+    assert!(
+        said.starts_with(
+            "Retired the Store /mnt/tapes/reel7, of a kind this `fri` does not know: its 4 \
+             Copies"
+        ),
+        "{said}"
     );
 }
 
