@@ -259,7 +259,12 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
                 if op_now.gate.is_cancelled() {
                     return Err(other("cancelled"));
                 }
-                let chunk = chunks.next(&lock(&vault)).map_err(other)?;
+                let locked = lock(&vault);
+                let chunk = chunks
+                    .next(&locked)
+                    .inspect_err(|_| crate::mover::doubt(&locked, newest.version))
+                    .map_err(other)?;
+                drop(locked);
                 let Some(chunk) = chunk else { break };
                 std::io::Write::write_all(&mut out, &chunk)?;
                 written += chunk.len() as u64;

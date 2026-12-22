@@ -177,6 +177,32 @@ fn copies_recorded_lost_for_a_pack_are_named_once_it_reads_whole_again() {
 }
 
 #[test]
+fn a_version_is_doubted_only_while_a_damaged_pack_may_newly_cost_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let (x, y, n, whole) = given_pack(&mut vault);
+    vault.doubt(id_of(&y)).unwrap();
+    assert!(vault.take_doubted().is_empty(), "no pack is damaged");
+
+    damage(dir.path(), n, 10);
+    assert!(read(&vault, &x).is_err());
+    vault.lost_for(n, &[id_of(&x)]).unwrap();
+    vault.unmended(n).unwrap();
+    vault.doubt(id_of(&x)).unwrap();
+    assert!(vault.take_doubted().is_empty(), "known lost for it already");
+
+    // As one recorded since: kept once, until taken.
+    vault.doubt(id_of(&y)).unwrap();
+    vault.doubt(id_of(&y)).unwrap();
+    assert_eq!(vault.take_doubted(), vec![id_of(&y)]);
+    assert!(vault.take_doubted().is_empty());
+
+    vault.mend(n, &whole).unwrap();
+    vault.doubt(id_of(&y)).unwrap();
+    assert!(vault.take_doubted().is_empty(), "mended");
+}
+
+#[test]
 fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

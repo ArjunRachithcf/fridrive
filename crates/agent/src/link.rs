@@ -2206,7 +2206,9 @@ impl Serving {
             let vault = self.vault.clone();
             let (chunk, back) = tokio::task::spawn_blocking(move || {
                 let locked = vault.lock().unwrap_or_else(|p| p.into_inner());
-                let chunk = chunks.next(&locked).map_err(|e| e.to_string());
+                let chunk = (chunks.next(&locked))
+                    .inspect_err(|_| crate::mover::doubt(&locked, version))
+                    .map_err(|e| e.to_string());
                 drop(locked);
                 (chunk, chunks)
             })
