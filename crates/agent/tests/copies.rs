@@ -459,6 +459,8 @@ async fn a_pack_damaged_in_the_vault_is_mended_from_a_store_and_its_versions_rea
             Instant::now() < deadline,
             "the Vault's pack was never mended"
         );
+        // Mended first: the failed read costs no Copy meanwhile.
+        assert_eq!(copies(&home), vec![2, 2, 2]);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     every_version_reads_whole(&mut client, &contents, &out).await;
@@ -1108,54 +1110,90 @@ async fn an_unmended_pack_unreadable_for_a_passing_reason_costs_no_more_copies()
     client.get(&contents[2].0, &out).await.unwrap();
 }
 
-/// A Version whose content in the Catalog cannot be read can be read from
-/// no pack, so while one is damaged its Copy here does not count; nor does
-/// it keep the pack, whole again, found damaged. Its Copy is recorded
-/// again once its content can be read.
+/// The first two Versions are damaged in an unmended pack; the first reads
+/// whole again, as after a read that failed for a moment, while the second
+/// keeps the pack damaged: the first's Copy is recorded again all the same.
 #[tokio::test]
-async fn a_version_whose_content_cannot_be_read_is_lost_with_a_damaged_pack() {
+async fn a_copy_lost_for_a_pack_still_damaged_is_recorded_again_once_it_reads_whole() {
+    let (_root, home, watched, disk) = dirs();
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_MEND_RECHECK_MS", "500"));
+    let (agent, contents, in_vault, whole) = an_unmended_pack(&home, &watched, &disk, &envs).await;
+    let mut client = agent.client().await;
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    copies_are(&home, &[1, 1, 2]).await;
+    vault_alert_is(&mut client, 2).await;
+
+    std::fs::write(&in_vault, flipped(&whole, &[150_000])).unwrap();
+    copies_are(&home, &[1, 2, 2]).await;
+    vault_alert_is(&mut client, 1).await;
+    let out = home.with_file_name("out");
+    client.get(&contents[0].0, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), contents[0].1);
+}
+
+#[tokio::test]
+async fn a_copy_a_restore_finds_not_to_read_whole_from_an_unmended_pack_is_lost_at_once() {
+    let (_root, home, watched, disk) = dirs();
+    let (agent, contents, in_vault, whole) =
+        an_unmended_pack(&home, &watched, &disk, &MENDING).await;
+    let mut client = agent.client().await;
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    std::fs::remove_file(&contents[1].0).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(client.restore(&contents[1].0, now_ms).await.is_err());
+    copies_are(&home, &[1, 1, 2]).await;
+    vault_alert_is(&mut client, 2).await;
+}
+
+#[tokio::test]
+async fn a_copy_another_device_cannot_download_from_an_unmended_pack_is_lost_at_once() {
+    let (_root, home, watched, disk) = dirs();
+    let (agent, contents, in_vault, whole) =
+        an_unmended_pack(&home, &watched, &disk, &MENDING).await;
+    let mut client = agent.client().await;
+    client.confirm_phrase().await.unwrap();
+    let other = start(&home.with_file_name("other-home")).await;
+    let mut theirs = other.client().await;
+    let ticket = client.invite().await.unwrap().ticket;
+    let code = theirs.join(&ticket).await.unwrap().code;
+    client.approve(&code, None).await.unwrap();
+    theirs.join_finish().await.unwrap();
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+
+    // Tried until the other Device knows of the File and asks for it.
+    let out = home.with_file_name("out");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while vault_damaged_alert(&mut client).await.data.lost != Some(2) {
+        assert!(Instant::now() < deadline, "the loss was never found");
+        assert!(theirs.get(&contents[1].0, &out).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Content that cannot be read says nothing of a damaged pack (ADR 0029).
+#[tokio::test]
+async fn a_damaged_pack_costs_no_copy_of_a_version_whose_content_cannot_be_read() {
     let (_root, home, watched, disk) = dirs();
     let (agent, _, in_vault, whole) = an_unmended_pack(&home, &watched, &disk, &MENDING).await;
     drop(agent);
-    let set_content = |content: Option<Vec<u8>>| {
-        let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
-        let last = "seq = (SELECT MAX(seq) FROM versions)";
-        let was: Vec<u8> = db
-            .query_row(
-                &format!("SELECT content FROM versions WHERE {last}"),
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        db.execute(
-            &format!("UPDATE versions SET content = ?1 WHERE {last}"),
-            [content.unwrap_or_else(|| b"of a later FriDrive".to_vec())],
-        )
-        .unwrap();
-        was
-    };
-    let content = set_content(None);
+    // No interface makes such content, so it is written into the test's own
+    // Catalog, with its Agent stopped.
+    let db = rusqlite::Connection::open(home.join("library.sqlite")).unwrap();
+    db.execute(
+        "UPDATE versions SET content = ?1 WHERE seq = (SELECT MAX(seq) FROM versions)",
+        [b"of a later FriDrive".to_vec()],
+    )
+    .unwrap();
+    drop(db);
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+
+    // The pack is read again as the Agent starts: the second Version is
+    // lost by its damage, the third is passed over.
     let agent = start_with(&home, &MENDING).await;
-    vault_alert_is(&mut agent.client().await, 2).await;
     copies_are(&home, &[1, 1, 2]).await;
-    drop(agent);
-
-    std::fs::write(&in_vault, &whole).unwrap();
-    let agent = start_with(&home, &MENDING).await;
-    copies_are(&home, &[1, 2, 2]).await;
-    let mut client = agent.client().await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while (client.status().await.unwrap().alerts.iter()).any(|a| a.kind == AlertKind::VaultDamaged)
-    {
-        assert!(Instant::now() < deadline, "the Alert never ended");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    copies_are(&home, &[1, 2, 2]).await;
-    drop(client);
-    drop(agent);
-
-    set_content(Some(content));
-    let _agent = start_with(&home, &MENDING).await;
-    copies_are(&home, &[2, 2, 2]).await;
+    vault_alert_is(&mut agent.client().await, 2).await;
 }

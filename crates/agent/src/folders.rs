@@ -1904,8 +1904,7 @@ impl Source {
             }));
         }
 
-        let stat = (self.write_back(&path, &chosen.content, &root, on_disk))
-            .inspect_err(|_| crate::mover::doubt(&lock(&self.vault), chosen.version))?;
+        let stat = self.write_back(&path, chosen, &root, on_disk)?;
         let mut facts = Vec::new();
         if trashed {
             facts.push(Fact::FilePutBack { file });
@@ -1985,11 +1984,11 @@ impl Source {
     fn write_back(
         &self,
         path: &Path,
-        content: &[u8],
+        chosen: &fridrive_catalog::Version,
         root: &Path,
         expected: Option<Stat>,
     ) -> Result<Stat, RestoreError> {
-        let version: fridrive_vault::Version = serde_json::from_slice(content)
+        let version: fridrive_vault::Version = serde_json::from_slice(&chosen.content)
             .map_err(|e| format!("a Version of {} cannot be read: {e}", path.display()))?;
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(format!("{} is not a file's path", path.display()).into());
@@ -2018,9 +2017,11 @@ impl Source {
         let written = (|| {
             let failed = |e: std::io::Error| RestoreError::from(e.to_string());
             let mut out = std::fs::File::create(&temp).map_err(failed)?;
-            lock(&self.vault)
-                .read(&version, &mut out)
+            let vault = lock(&self.vault);
+            (vault.read(&version, &mut out))
+                .inspect_err(|_| crate::mover::doubt(&vault, chosen.version))
                 .map_err(|e| RestoreError::from(e.to_string()))?;
+            drop(vault);
             if let Ok(meta) = std::fs::metadata(path) {
                 out.set_permissions(meta.permissions()).map_err(failed)?;
             }

@@ -182,25 +182,24 @@ fn a_version_is_doubted_only_while_a_damaged_pack_may_newly_cost_it() {
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
     let (x, y, n, whole) = given_pack(&mut vault);
     vault.doubt(id_of(&y)).unwrap();
-    assert!(vault.doubted().is_empty(), "no pack is damaged");
+    assert!(vault.take_doubted().is_empty(), "no pack is damaged");
 
     damage(dir.path(), n, 10);
     assert!(read(&vault, &x).is_err());
     vault.lost_for(n, &[id_of(&x)]).unwrap();
     vault.unmended(n).unwrap();
     vault.doubt(id_of(&x)).unwrap();
-    assert!(vault.doubted().is_empty(), "known lost for it already");
+    assert!(vault.take_doubted().is_empty(), "known lost for it already");
 
-    // As one recorded since, kept until the caller told.
+    // As one recorded since: kept once, until taken.
     vault.doubt(id_of(&y)).unwrap();
     vault.doubt(id_of(&y)).unwrap();
-    assert_eq!(vault.doubted(), vec![id_of(&y)]);
-    vault.judged(&[id_of(&y)]);
-    assert!(vault.doubted().is_empty());
+    assert_eq!(vault.take_doubted(), vec![id_of(&y)]);
+    assert!(vault.take_doubted().is_empty());
 
     vault.mend(n, &whole).unwrap();
     vault.doubt(id_of(&y)).unwrap();
-    assert!(vault.doubted().is_empty(), "mended");
+    assert!(vault.take_doubted().is_empty(), "mended");
 }
 
 #[test]

@@ -188,9 +188,9 @@
 //! and none holds it whole, as when its damage came before it was first
 //! given out (#202), it is not asked about again. Only damage marks a
 //! pack, never a read that failed for a passing reason, and a pack is read
-//! again before anything is done with it.
-//! A Version a use of fails later, from a pack looked at already, is read
-//! again soon after, and its Copy recorded lost then (`lose_doubted`, #210).
+//! again before anything is done with it. A Version a use of fails later,
+//! from a pack looked at already, is read again at the next look at the
+//! disks, and its Copy recorded lost then (`lose_doubted`, #210).
 //!
 //! # The pack being filled
 //!
@@ -263,7 +263,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileId, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
+    Catalog, DeviceId, Fact, FileId, HeldIn, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
     LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, Removed, StoreId,
     StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions, Waiting,
 };
@@ -524,7 +524,6 @@ pub fn start(
             mend_at: None,
             mend_wait: None,
             mend_tried: HashSet::new(),
-            doubt_at: None,
             recheck_at: None,
             recheck_every: ms_from_env("FRIDRIVE_MEND_RECHECK_MS", MEND_AT_MOST),
         }
@@ -1313,33 +1312,17 @@ struct Mover {
     /// The damaged packs the last try looked at: one not among them is
     /// looked at at once, whatever the wait.
     mend_tried: HashSet<u32>,
-    /// When to look again at the Versions a use of failed
-    /// (`lose_doubted`), after a try that could not tell.
-    doubt_at: Option<Instant>,
     /// When the packs left unmended are read again, and how often.
     recheck_at: Option<Instant>,
     recheck_every: Duration,
 }
 
-/// A Version whose Copy this Vault holds, as the Catalog records it; `None`
-/// when its content cannot be read.
-type Held = (VersionId, Option<fridrive_vault::Version>);
-
-/// The Versions that cost their Copies here for a damaged pack
-/// (`Mover::not_whole_in`).
-struct NotWhole {
-    /// Those with a chunk in it that does not decrypt.
+/// What reading the Versions of a damaged pack told (`Mover::not_whole_in`).
+struct Told {
+    /// Those that do not read whole from it.
     lost: Vec<VersionId>,
-    /// Those whose content in the Catalog cannot be read, so nothing can
-    /// read them from this Vault, nor tell whether they need the pack.
-    unreadable: Vec<VersionId>,
-}
-
-impl NotWhole {
-    /// All of them: each is recorded lost.
-    fn all(&self) -> Vec<VersionId> {
-        [&self.lost[..], &self.unreadable].concat()
-    }
+    /// Those kept lost for it that do.
+    again: Vec<VersionId>,
 }
 
 /// What a try to mend a damaged pack of the Vault did.
@@ -1480,9 +1463,8 @@ impl Mover {
                 // So may a Job become stuck (`sticking`). Mended first, so
                 // the Versions it lets go again are forgotten now.
                 let mend = self.mend();
-                let doubted = self.lose_doubted();
                 let forget = self.forget();
-                [again, passing, sticking, forget, mend, doubted]
+                [again, passing, sticking, forget, mend]
                     .into_iter()
                     .flatten()
                     .min()
@@ -1928,7 +1910,11 @@ impl Mover {
         self.shared.health.keep_stores(&ids);
         // A pack found damaged by a read, as `fri get` or another Device's
         // download makes, is mended without waiting for a change.
-        changed | self.record_media(&stores) | self.retire_unseen(&stores) | self.mend_due()
+        changed
+            | self.record_media(&stores)
+            | self.retire_unseen(&stores)
+            | self.lose_doubted()
+            | self.mend_due()
     }
 
     /// The Vault's damaged packs; whether anything but a pack left
@@ -1953,14 +1939,9 @@ impl Mover {
         })
     }
 
-    /// Whether the Vault's damaged packs, or the Versions a use of failed,
-    /// are to be looked at now.
+    /// Whether the Vault's damaged packs are to be looked at now.
     fn mend_due(&self) -> bool {
         let now = Instant::now();
-        let doubted = !lock(&self.shared.vault).doubted().is_empty();
-        if doubted && self.doubt_at.is_none_or(|at| at <= now) {
-            return true;
-        }
         self.mend_pending(now).is_some_and(|p| {
             mend_schedule(self.mend_at, p.recheck, now, p.pending, p.new) == Schedule::Now
         })
@@ -2048,8 +2029,9 @@ impl Mover {
             all,
             failed: HashSet::new(),
         };
+        let mut back = Vec::new();
         for &d in &to_mend {
-            match self.mend_one(d, &mut asking, &mut held) {
+            match self.mend_one(d, &mut asking, &mut held, &mut back) {
                 Ok(Mend::Done) => progress = true,
                 Ok(Mend::Unchanged) => {}
                 Ok(Mend::Wait) => waits = true,
@@ -2062,6 +2044,9 @@ impl Mover {
                 }
             }
         }
+        let (recorded, wait) = self.record_again(&back);
+        progress |= recorded;
+        waits |= wait;
         let later = match waits {
             true => Some(self.mend_later()),
             false => {
@@ -2085,56 +2070,73 @@ impl Mover {
     /// before (#210), as one recorded after the last try to mend that pack,
     /// or damaged since: else it would count until the next try, up to an
     /// hour. Judged by reading it again, so a use that failed for a passing
-    /// reason costs nothing. Run after `mend`, which tries a pack newly
-    /// found damaged first, so a Copy a Store mends at once is never
-    /// recorded lost. Returns when to look again, if before the next change:
-    /// after `RETRY` when it could not be told.
-    fn lose_doubted(&mut self) -> Option<Duration> {
-        let doubted = lock(&self.shared.vault).doubted();
+    /// reason costs nothing; one that cannot be told now is read again at
+    /// the next look. Returns whether any was recorded.
+    fn lose_doubted(&self) -> bool {
+        let doubted = lock(&self.shared.vault).take_doubted();
         if doubted.is_empty() {
-            self.doubt_at = None;
-            return None;
+            return false;
         }
-        let now = Instant::now();
-        if let Some(at) = self.doubt_at.filter(|at| *at > now) {
-            return Some(at - now);
+        let (recorded, told) = self.judge_doubted(&doubted).unwrap_or_else(|e| {
+            eprintln!("fridrive-agent: cannot tell which Versions the Vault holds whole: {e}");
+            (false, false)
+        });
+        if !told {
+            let vault = lock(&self.shared.vault);
+            doubted.iter().for_each(|id| doubt(&vault, VersionId(*id)));
         }
-        self.doubt_at = None;
-        match self.judge_doubted(&doubted) {
-            Ok(Some(recorded)) => {
-                lock(&self.shared.vault).judged(&doubted);
-                // What was recorded lost shows at once.
-                return recorded.then_some(Duration::ZERO);
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("fridrive-agent: cannot tell what the Vault holds whole: {e}"),
-        }
-        self.doubt_at = Some(now + self.shared.retry);
-        Some(self.shared.retry)
+        recorded
     }
 
-    /// Records lost the Copies here of those of `doubted` that do not read
-    /// whole from a damaged pack. Returns whether any was recorded, or
-    /// `None` when it cannot be told now: a read failed for a passing
-    /// reason, or a pack was found damaged since the last try to mend.
-    fn judge_doubted(&self, doubted: &[[u8; 16]]) -> Result<Option<bool>, String> {
-        let damaged = (lock(&self.shared.vault).damaged()).map_err(|e| e.to_string())?;
-        let mut held = Some(self.held_in_vault()?);
-        let suspects: Vec<Held> = (held.iter().flatten())
-            .filter(|(v, _)| doubted.contains(&v.0))
-            .cloned()
-            .collect();
-        let mut recorded = false;
-        for d in &damaged {
-            if !d.unmended && !self.mend_tried.contains(&d.pack) {
-                return Ok(None);
-            }
-            let Some(found) = self.not_whole_of(d.pack, &suspects)? else {
-                return Ok(None);
-            };
-            recorded |= self.record_lost(d.pack, &found.all(), &mut held)?;
+    /// `lose_doubted` for `doubted`: whether any Copy was recorded lost, and
+    /// whether each was told. None is while a pack newly found damaged waits
+    /// for `mend`, so a Copy a Store mends at once is not recorded lost.
+    fn judge_doubted(&self, doubted: &[[u8; 16]]) -> Result<(bool, bool), String> {
+        let shared = &self.shared;
+        let damaged = (lock(&shared.vault).damaged()).map_err(|e| e.to_string())?;
+        if (damaged.iter()).any(|d| !d.unmended && !self.mend_tried.contains(&d.pack)) {
+            return Ok((false, false));
         }
-        Ok(Some(recorded))
+        let mut told = true;
+        let mut lost: Vec<(u32, VersionId)> = Vec::new();
+        let mut suspects = Vec::new();
+        for &id in doubted {
+            let version = VersionId(id);
+            let recorded = (shared.catalog.read(VersionById(version)))
+                .map_err(|e| e.to_string())?
+                .and_then(|r| serde_json::from_slice::<fridrive_vault::Version>(&r.content).ok());
+            let Some(content) = recorded else { continue };
+            for d in damaged.iter().filter(|d| !d.lost.contains(&id)) {
+                // The Vault is let go between packs, so saves go on.
+                let vault = lock(&shared.vault);
+                let Ok(checking) = vault.checking(&content) else {
+                    break;
+                };
+                match vault.reads_whole_in(d.pack, &checking) {
+                    Ok(true) => {}
+                    Ok(false) => lost.push((d.pack, version)),
+                    Err(_) => told = false,
+                }
+            }
+            suspects.push((version, content));
+        }
+        if lost.is_empty() {
+            return Ok((false, told));
+        }
+        let counted = shared.catalog.read(HeldIn {
+            store: shared.here.vault_store,
+            versions: lost.iter().map(|(_, v)| *v).collect(),
+        });
+        let counted = counted.map_err(|e| e.to_string())?;
+        suspects.retain(|(v, _)| counted.contains(v));
+        let mut held = Some(suspects);
+        let mut recorded = false;
+        for (n, version) in lost {
+            if counted.contains(&version) {
+                recorded |= self.record_lost(n, &[version], &mut held)?;
+            }
+        }
+        Ok((recorded, told))
     }
 
     /// How long until the packs left unmended are read again, if any are.
@@ -2214,9 +2216,19 @@ impl Mover {
                 false => waits = true,
             }
         }
-        if again.lost.is_empty() {
-            return (progress, waits);
+        let (recorded, wait) = self.record_again(&again.lost);
+        (progress | recorded, waits | wait)
+    }
+
+    /// Records again the Copies of `lost`, each kept with a pack it now
+    /// reads whole from, or that is no longer found damaged, as
+    /// `whole_again` says. Returns as it does.
+    fn record_again(&self, lost: &[([u8; 16], u32)]) -> (bool, bool) {
+        if lost.is_empty() {
+            return (false, false);
         }
+        let shared = self.shared.clone();
+        let (mut progress, mut waits) = (false, false);
         let vault_store = shared.here.vault_store;
         let jobs = match shared.catalog.read(Jobs) {
             Ok(jobs) => jobs,
@@ -2228,7 +2240,7 @@ impl Mover {
         let mut facts = Vec::new();
         let mut done = Vec::new();
         let mut back = 0;
-        for &(id, pack) in &again.lost {
+        for &(id, pack) in lost {
             let version = VersionId(id);
             let recorded = match shared.catalog.read(VersionById(version)) {
                 Ok(Some(recorded)) => recorded,
@@ -2333,12 +2345,16 @@ impl Mover {
     /// once nothing can hold it whole, or every Store answered without it,
     /// keeps that it is not mended. A pack left unmended is read again,
     /// and asked of the disks again. `Wait` when it must be tried again: a Store, a read or the
-    /// write of the mended pack could not be made.
+    /// write of the mended pack could not be made. Adds to `back` each
+    /// Version kept lost for a pack still damaged that reads whole from it
+    /// again, as after a read that failed for a moment, or once its chunks
+    /// there were stored afresh: its Copy is recorded again.
     fn mend_one(
         &mut self,
         d: &fridrive_vault::Damaged,
         asking: &mut Asking,
-        held: &mut Option<Vec<Held>>,
+        held: &mut Option<Vec<(VersionId, fridrive_vault::Version)>>,
+        back: &mut Vec<([u8; 16], u32)>,
     ) -> Result<Mend, String> {
         let shared = self.shared.clone();
         let n = d.pack;
@@ -2358,20 +2374,18 @@ impl Mover {
         // anywhere can be told whole, or every Store holds the same bytes.
         // Read again, it may read whole after all.
         if own_given != Some(false) {
-            let Some(found) = self.not_whole_in(n, &d.lost, held)? else {
+            let Some(Told { lost, again }) = self.not_whole_in(n, &d.lost, held)? else {
                 return Ok(Mend::Wait);
             };
-            let lost = found.all();
-            let recorded = self.record_lost(n, &lost, held)?;
-            // One whose content cannot be read never keeps the pack found
-            // damaged, and with it the Copies of the others lost.
-            if found.lost.is_empty() {
+            if lost.is_empty() {
                 (lock(&shared.vault).whole_now(n)).map_err(|e| e.to_string())?;
                 eprintln!(
                     "fridrive-agent: pack {n} in the Vault, found damaged, reads whole after all"
                 );
                 return Ok(Mend::Done);
             }
+            back.extend(again.iter().map(|v| (v.0, n)));
+            let recorded = self.record_lost(n, &lost, held)?;
             if d.unmended {
                 return Ok(if recorded {
                     Mend::Done
@@ -2437,10 +2451,10 @@ impl Mover {
         }
         // Not mended now: what it costs is recorded at once, and recorded
         // again once it is mended.
-        let Some(found) = self.not_whole_in(n, &d.lost, held)? else {
+        let Some(Told { lost, again }) = self.not_whole_in(n, &d.lost, held)? else {
             return Ok(Mend::Wait);
         };
-        let lost = found.all();
+        back.extend(again.iter().map(|v| (v.0, n)));
         let new = lost.iter().filter(|v| !d.lost.contains(&v.0)).count();
         let recorded = self.record_lost(n, &lost, held)?;
         if new > 0 {
@@ -2467,19 +2481,23 @@ impl Mover {
 
     /// Of the Versions whose Copies this Vault holds, as the Catalog
     /// records them, read once a try into `held`, and of `also`, those that
-    /// do not read whole from damaged pack `n` (`not_whole_of`).
+    /// do not read whole from damaged pack `n`: a chunk of theirs there
+    /// does not decrypt; and those of `also` that do. One whose content in
+    /// the Catalog cannot be read is in neither: nothing tells whether it
+    /// needs the pack (ADR 0029). `None` when a read failed for a passing
+    /// reason, so nothing can be told now.
     fn not_whole_in(
         &self,
         n: u32,
         also: &[[u8; 16]],
-        held: &mut Option<Vec<Held>>,
-    ) -> Result<Option<NotWhole>, String> {
+        held: &mut Option<Vec<(VersionId, fridrive_vault::Version)>>,
+    ) -> Result<Option<Told>, String> {
         let shared = &self.shared;
         if held.is_none() {
             *held = Some(self.held_in_vault()?);
         }
         let held = held.as_ref().expect("read above");
-        let mut extra: Vec<Held> = Vec::new();
+        let mut extra: Vec<(VersionId, fridrive_vault::Version)> = Vec::new();
         for id in also {
             let version = VersionId(*id);
             if held.iter().any(|(v, _)| *v == version) {
@@ -2489,31 +2507,19 @@ impl Mover {
                 .catalog
                 .read(VersionById(version))
                 .map_err(|e| e.to_string())?;
-            if let Some(recorded) = recorded {
-                extra.push((version, serde_json::from_slice(&recorded.content).ok()));
+            if let Some(content) = recorded.and_then(|r| serde_json::from_slice(&r.content).ok()) {
+                extra.push((version, content));
             }
         }
-        self.not_whole_of(n, held.iter().chain(&extra))
-    }
-
-    /// Which of `versions` do not read whole from damaged pack `n`: a chunk
-    /// of theirs there does not decrypt, or their content in the Catalog
-    /// cannot be read. `None` when a read failed for a passing reason, so
-    /// nothing can be told now.
-    fn not_whole_of<'v>(
-        &self,
-        n: u32,
-        versions: impl IntoIterator<Item = &'v Held>,
-    ) -> Result<Option<NotWhole>, String> {
-        let (mut lost, mut unreadable) = (Vec::new(), Vec::new());
-        for (version, content) in versions {
+        let (mut lost, mut again) = (Vec::new(), Vec::new());
+        for (version, content) in held.iter().chain(&extra) {
             // The Vault is let go between Versions, so saves go on.
-            let vault = lock(&self.shared.vault);
-            let Some(checking) = content.as_ref().and_then(|c| vault.checking(c).ok()) else {
-                unreadable.push(*version);
+            let vault = lock(&shared.vault);
+            let Ok(checking) = vault.checking(content) else {
                 continue;
             };
             match vault.reads_whole_in(n, &checking) {
+                Ok(true) if also.contains(&version.0) => again.push(*version),
                 Ok(true) => {}
                 Ok(false) => lost.push(*version),
                 Err(e) => {
@@ -2525,11 +2531,11 @@ impl Mover {
                 }
             }
         }
-        Ok(Some(NotWhole { lost, unreadable }))
+        Ok(Some(Told { lost, again }))
     }
 
     /// Every Version whose Copy this Vault holds, as the Catalog records it.
-    fn held_in_vault(&self) -> Result<Vec<Held>, String> {
+    fn held_in_vault(&self) -> Result<Vec<(VersionId, fridrive_vault::Version)>, String> {
         let shared = &self.shared;
         let vault_store = shared.here.vault_store;
         let placements = shared.catalog.read(Placements).map_err(|e| e.to_string())?;
@@ -2541,9 +2547,8 @@ impl Mover {
         for (file, ids) in by_file {
             let versions = (shared.catalog.read(Versions(file))).map_err(|e| e.to_string())?;
             for version in ids {
-                // Gone from the Catalog between the two reads: not held.
-                if versions.iter().any(|v| v.version == version) {
-                    held.push((version, vault_version(&versions, version).ok()));
+                if let Ok(content) = vault_version(&versions, version) {
+                    held.push((version, content));
                 }
             }
         }
@@ -2560,7 +2565,7 @@ impl Mover {
         &self,
         n: u32,
         lost: &[VersionId],
-        held: &mut Option<Vec<Held>>,
+        held: &mut Option<Vec<(VersionId, fridrive_vault::Version)>>,
     ) -> Result<bool, String> {
         let shared = &self.shared;
         let ids: Vec<[u8; 16]> = lost.iter().map(|v| v.0).collect();
@@ -4189,7 +4194,6 @@ impl Worker {
                 let vault = lock(&vault);
                 let ids = (vault.checking(&version))
                     .and_then(|checking| vault.check_in_pack(n, &checking))
-                    .inspect_err(|_| doubt(&vault, placement.version))
                     .map_err(|e| e.to_string())?;
                 checked.extend(ids);
             }

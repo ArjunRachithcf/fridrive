@@ -2586,9 +2586,8 @@ impl Vault {
     }
 
     /// Says a use of Version `id` held here failed, as a read or a put to
-    /// a Store: kept in [`Vault::doubted`] until [`Vault::judged`], or the
-    /// Vault is opened again, so the caller looks whether its Copy here is
-    /// lost. Not kept while no pack is found damaged, or it is kept lost
+    /// a Store: kept for [`Vault::take_doubted`], until the Vault is opened
+    /// again, so the caller looks whether its Copy here is lost. Not kept while no pack is found damaged, or it is kept lost
     /// for each one that is ([`Vault::lost_for`]): nothing new can be told.
     pub fn doubt(&self, id: [u8; 16]) -> Result<()> {
         let new: bool = self.index.query_row(
@@ -2605,15 +2604,10 @@ impl Vault {
         Ok(())
     }
 
-    /// The Versions [`Vault::doubt`] keeps, by the caller's ids.
-    pub fn doubted(&self) -> Vec<[u8; 16]> {
-        lock(&self.doubted).iter().copied().collect()
-    }
-
-    /// Says the caller told whether each of `ids`, given by
-    /// [`Vault::doubted`], reads whole.
-    pub fn judged(&self, ids: &[[u8; 16]]) {
-        lock(&self.doubted).retain(|id| !ids.contains(id));
+    /// The Versions [`Vault::doubt`] kept, by the caller's ids, kept no
+    /// more: one the caller cannot tell now it doubts again.
+    pub fn take_doubted(&self) -> Vec<[u8; 16]> {
+        lock(&self.doubted).drain().collect()
     }
 
     /// What waited on a pack found damaged that no longer is, mended,
