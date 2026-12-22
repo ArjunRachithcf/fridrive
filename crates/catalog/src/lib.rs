@@ -2656,7 +2656,6 @@ mod tests {
         Catalog::open(Db::Memory, LIBRARY, key, Arc::new(Fixed)).unwrap()
     }
 
-    /// Logs `facts` in `catalog` as its own, unchecked and unapplied.
     /// A claim reads a Store's open Jobs through `jobs_open`, in its
     /// order, so it stops at the one it takes: no scan of every Job, and
     /// no sort of them first.
@@ -2677,6 +2676,7 @@ mod tests {
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
+    /// Logs `facts` in `catalog` as its own, unchecked and unapplied.
     fn craft(catalog: &Catalog, facts: Vec<Fact>) {
         let db = catalog.lock();
         let mut log = log::Writer::new(&db, catalog.library, &catalog.key).unwrap();
