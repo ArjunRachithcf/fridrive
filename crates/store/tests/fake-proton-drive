@@ -19,10 +19,19 @@
 #   hold-after uploads of packs, not Catalog Copies' (catalog-*), wait while
 #              it is there once their files are in place, so a test can
 #              stop FriDrive between a put and what it records after
+#   then-offline  once an upload of packs is done and a file looked at
+#              (`info`, as the put's check does), the account goes offline
+#              (above) at the next upload, as a network lost just after a
+#              put
 #   hang       listings wait while it is there, as on a network that
 #              stalls
 #   hang-download  downloads wait while it is there, likewise
 #   draft      files show no finished upload (no active revision)
+#   short      an upload of a pack, not a Catalog Copy's (catalog-*),
+#              leaves its file a byte short and reports it moved, as an
+#              upload cut short that the CLI took for done
+#   lost       an upload of a pack, not a Catalog Copy's, leaves no file
+#              and reports it moved, as one Proton never finished
 #   odd        an upload exits 0 with a report FriDrive cannot read, as
 #              a later CLI might give
 #   full       an upload fails each file it would add, as when the
@@ -92,6 +101,10 @@ if [ "$*" = "auth login" ]; then
   exit 0
 fi
 [ -e "$root/signed-in" ] || { echo "You need to login first" >&2; exit 1; }
+if [ "${1:-} ${2:-}" = "filesystem upload" ] && [ -e "$root/checked" ]; then
+  rm "$root/checked"
+  touch "$root/offline"
+fi
 [ -e "$root/offline" ] && { echo "Error: fetch failed (offline)" >&2; exit 1; }
 
 # The SHA-1 of each file named, one a line, in one run for them all.
@@ -165,6 +178,7 @@ case "$1 $2" in
     echo "]"
     ;;
   "filesystem info")
+    [ -e "$root/uploaded" ] && mv "$root/uploaded" "$root/checked"
     f=$(resolve "$3") || exit 1
     nodes "$f"
     echo
@@ -213,11 +227,21 @@ case "$1 $2" in
       esac
       wait_while "$root/hold"
       tmp="$root/uploading.$$"
-      cp "$local_file" "$tmp" && mv "$tmp" "$target"
       moved=$((moved + 1))
       case "$(basename "$local_file")" in
-        catalog-*) ;;
-        *.pack) wait_while "$root/hold-after" ;;
+        catalog-*) cp "$local_file" "$tmp" && mv "$tmp" "$target" ;;
+        *.pack)
+          if [ -e "$root/lost" ]; then
+            :
+          elif [ -e "$root/short" ]; then
+            head -c $(($(wc -c < "$local_file") - 1)) "$local_file" > "$tmp" && mv "$tmp" "$target"
+          else
+            cp "$local_file" "$tmp" && mv "$tmp" "$target"
+          fi
+          wait_while "$root/hold-after"
+          [ -e "$root/then-offline" ] && touch "$root/uploaded"
+          ;;
+        *) cp "$local_file" "$tmp" && mv "$tmp" "$target" ;;
       esac
     done
     transfer $moved $skipped $failed

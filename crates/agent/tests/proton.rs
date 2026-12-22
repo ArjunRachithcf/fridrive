@@ -540,6 +540,42 @@ async fn proton_out_of_reach_is_shown_failing_and_filled_once_back() {
 }
 
 #[tokio::test]
+async fn a_proton_upload_cut_short_records_no_copy_and_is_put_again() {
+    let dirs = dirs();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    // Each pack's upload says it moved, and leaves it a byte short.
+    std::fs::write(dirs.account.join("short"), b"").unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+
+    let status = status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    let why = &proton_of(&status).failing.as_ref().unwrap().why;
+    assert!(why.contains("trash"), "{why}");
+    assert!(
+        uploads(&dirs).iter().any(|&n| n > 0),
+        "{:?}",
+        uploads(&dirs)
+    );
+    assert_eq!(copies(&dirs.home), vec![1]);
+
+    // The short file went to the trash, so the pack is put again whole.
+    std::fs::remove_file(dirs.account.join("short")).unwrap();
+    every_version_has(&dirs.home, 1, 2).await;
+    status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
+}
+
+#[tokio::test]
 async fn a_stalled_proton_check_holds_up_neither_planning_nor_the_disks() {
     let dirs = dirs();
     let agent = start_with(
@@ -1802,12 +1838,10 @@ async fn a_restart_does_not_start_again_the_time_a_copy_waits() {
         .unwrap();
     // Proton takes the packs, then cannot be reached before the Catalog
     // Copy: the Copy waits, and the disk is not asked meanwhile.
-    std::fs::write(dirs.account.join("hold-after"), b"").unwrap();
+    std::fs::write(dirs.account.join("then-offline"), b"").unwrap();
     std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
     client.add(&dirs.watched).await.unwrap();
     holds_a_pack(&dirs.proton()).await;
-    std::fs::write(dirs.account.join("offline"), b"").unwrap();
-    std::fs::remove_file(dirs.account.join("hold-after")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while counted_and_waiting(&dirs.home).1.is_empty() {
         assert!(Instant::now() < deadline, "the Copy was never recorded");
