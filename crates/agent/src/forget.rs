@@ -239,9 +239,10 @@ pub(crate) fn finish(here: &ThisDevice, read: Read) -> Result<Option<Forgotten>,
     }
     let forgot = (vault.forget(plan, &busy_versions)).map_err(|e| e.to_string())?;
     drop(vault);
-    // Forgotten, unless a read held some back, or a pack could not be
-    // read now (#201): they wait for the next try.
-    if !forgot.waiting && forgot.unread.is_empty() {
+    // Forgotten, unless a read held some back, or a pack that could not be
+    // read now holds chunks of theirs (#201): they wait for the next try.
+    if !forgot.waiting {
+        still.retain(|v| !forgot.unread_let_go.contains(&v.0));
         again.extend(still);
     }
     Ok(Some(Forgotten {

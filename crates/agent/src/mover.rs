@@ -252,9 +252,11 @@
 //! (`crate::forget`), and the Vault itself keeps what a write not recorded
 //! yet stored, and what is being read, as by another Device downloading
 //! over the Link; when a read held something back, it forgets again after
-//! `RETRY`. A pack it forgot stays where Stores hold it, and
-//! still counts there through the map; one such found damaged is kept, as
-//! a transit pack is, and its Versions are put again from this Vault.
+//! `RETRY`, and when a pack could not be read, after `RETRY` too, then twice
+//! as long each time, up to an hour. A pack it forgot stays where Stores
+//! hold it, and still counts there through the map; one such found damaged
+//! is kept, as a transit pack is, and its Versions are put again from this
+//! Vault.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
@@ -341,7 +343,7 @@ const RENEW_BELOW: Duration = Duration::from_secs(31 * 60);
 /// `RETRY` (see [`catalog_backoff`]).
 const CATALOG_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between tries to mend a damaged pack of the Vault
-/// while a Store cannot answer.
+/// while a Store cannot answer, or to forget from one that cannot be read.
 const MEND_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
@@ -514,6 +516,9 @@ pub fn start(
             failed: Vec::new(),
             catalog_waited: None,
             forget_at: None,
+            forget_wait: None,
+            forget_tried: HashSet::new(),
+            forget_said: fridrive_vault::Forgot::default(),
             forget_failed: None,
             show_at: None,
             show_failed: None,
@@ -524,6 +529,7 @@ pub fn start(
             mend_at: None,
             mend_wait: None,
             mend_tried: HashSet::new(),
+            mend_again: HashSet::new(),
             recheck_at: None,
             recheck_every: ms_from_env("FRIDRIVE_MEND_RECHECK_MS", MEND_AT_MOST),
         }
@@ -1283,9 +1289,15 @@ struct Mover {
     /// How long the last round waited after the Catalog failed, while it
     /// keeps failing.
     catalog_waited: Option<Duration>,
-    /// When the Vault forgets again, as a read held some chunks back or it
-    /// failed.
+    /// When the Vault forgets again, as a read held some chunks back, a
+    /// pack could not be read, or it failed.
     forget_at: Option<Instant>,
+    /// How long the last wait was, while a pack cannot be read; the
+    /// list of Versions let go at the last try, so one let go since does not
+    /// wait for that; and what the last try found, so each pack is said once.
+    forget_wait: Option<Duration>,
+    forget_tried: HashSet<[u8; 16]>,
+    forget_said: fridrive_vault::Forgot,
     /// The last reason the Vault could not forget, said once.
     forget_failed: Option<String>,
     /// When to try showing the Catalog whole again, so pinned chunks may
@@ -1312,6 +1324,10 @@ struct Mover {
     /// The damaged packs the last try looked at: one not among them is
     /// looked at at once, whatever the wait.
     mend_tried: HashSet<u32>,
+    /// The packs whose last try failed, as when a loss could not be
+    /// recorded: one left unmended too is tried again after the wait, not
+    /// only when it is read again.
+    mend_again: HashSet<u32>,
     /// When the packs left unmended are read again, and how often.
     recheck_at: Option<Instant>,
     recheck_every: Duration,
@@ -1666,7 +1682,9 @@ impl Mover {
             }
             let_go = lock(&shared.let_go).clone();
         }
-        let due = self.forget_at.is_none_or(|at| at <= Instant::now());
+        let new =
+            self.forget_wait.is_some() && let_go.iter().any(|v| !self.forget_tried.contains(v));
+        let due = new || self.forget_at.is_none_or(|at| at <= Instant::now());
         if let_go.is_empty() || !due {
             return [self.forget_at, showing]
                 .into_iter()
@@ -1675,13 +1693,19 @@ impl Mover {
                 .map(|at| at.saturating_duration_since(Instant::now()));
         }
         let ids: HashSet<VersionId> = let_go.iter().map(|id| VersionId(*id)).collect();
+        self.forget_tried = let_go;
         match forget::forget(&here, &ids) {
             Ok(None) => {}
             Ok(Some(forgotten)) => {
                 self.forget_failed = None;
                 shared.forgotten(&forgotten.done.iter().map(|v| v.0).collect());
-                let again = forgotten.forgot.waiting || !forgotten.forgot.unread.is_empty();
-                self.forget_at = again.then(|| Instant::now() + shared.retry);
+                let unread = !forgotten.forgot.unread.is_empty();
+                let wait = match forgotten.forgot.waiting {
+                    true => Some(shared.retry),
+                    false => unread.then(|| backoff(self.forget_wait, shared.retry)),
+                };
+                self.forget_wait = wait.filter(|_| unread);
+                self.forget_at = wait.map(|wait| Instant::now() + wait);
                 if forgotten.forgot.freed > 0 {
                     eprintln!(
                         "fridrive-agent: the Vault gave back {} bytes of Versions this Device \
@@ -1689,7 +1713,8 @@ impl Mover {
                         forgotten.forgot.freed
                     );
                 }
-                say_damaged(&forgotten.forgot);
+                say_damaged(&forgotten.forgot, &self.forget_said);
+                self.forget_said = forgotten.forgot;
             }
             Err(e) => {
                 // Said once: the same failure, as a Version that cannot be
@@ -1822,7 +1847,7 @@ impl Mover {
                      as crashes and torn reads leave",
                     forgot.freed
                 );
-                say_damaged(&forgot);
+                say_damaged(&forgot, &fridrive_vault::Forgot::default());
             }
             Ok(None) => {}
             Err(e) => {
@@ -1918,15 +1943,17 @@ impl Mover {
     }
 
     /// The Vault's damaged packs; whether anything but a pack left
-    /// unmended waits; whether a pack is among it that the last try did not
-    /// look at; and when the packs left unmended are read again, if there
-    /// are any (now, if never yet this run).
+    /// unmended, whose last try did not fail, waits; whether a pack is among
+    /// it that the last try did not look at; and when the packs left
+    /// unmended are read again, if there are any (now, if never yet this
+    /// run).
     fn mend_pending(&self, now: Instant) -> Option<Pending> {
         let vault = lock(&self.shared.vault);
         let damaged = vault.damaged().ok()?;
         let again = vault.whole_again().ok()?;
         drop(vault);
-        let waiting = || damaged.iter().filter(|d| !d.unmended);
+        let waiting =
+            || (damaged.iter()).filter(|d| !d.unmended || self.mend_again.contains(&d.pack));
         let pending =
             waiting().next().is_some() || !again.relist.is_empty() || !again.lost.is_empty();
         let new = waiting().any(|d| !self.mend_tried.contains(&d.pack));
@@ -2001,7 +2028,7 @@ impl Mover {
             self.recheck_at = Some(now + self.recheck_every);
         }
         let to_mend: Vec<&fridrive_vault::Damaged> = (damaged.iter())
-            .filter(|d| !d.unmended || recheck_due)
+            .filter(|d| !d.unmended || recheck_due || self.mend_again.contains(&d.pack))
             .collect();
         self.mend_at = None;
         let mut held = None;
@@ -2032,14 +2059,17 @@ impl Mover {
         let mut back = Vec::new();
         for &d in &to_mend {
             match self.mend_one(d, &mut asking, &mut held, &mut back) {
-                Ok(Mend::Done) => progress = true,
-                Ok(Mend::Unchanged) => {}
+                Ok(done @ (Mend::Done | Mend::Unchanged)) => {
+                    self.mend_again.remove(&d.pack);
+                    progress |= matches!(done, Mend::Done);
+                }
                 Ok(Mend::Wait) => waits = true,
                 Err(e) => {
                     eprintln!(
                         "fridrive-agent: cannot mend pack {} in the Vault: {e}",
                         d.pack
                     );
+                    self.mend_again.insert(d.pack);
                     waits = true;
                 }
             }
@@ -2072,7 +2102,7 @@ impl Mover {
     /// hour. Judged by reading it again, so a use that failed for a passing
     /// reason costs nothing; one that cannot be told now is read again at
     /// the next look. Returns whether any was recorded.
-    fn lose_doubted(&self) -> bool {
+    fn lose_doubted(&mut self) -> bool {
         let doubted = lock(&self.shared.vault).take_doubted();
         if doubted.is_empty() {
             return false;
@@ -2091,8 +2121,10 @@ impl Mover {
     /// `lose_doubted` for `doubted`: whether any Copy was recorded lost, and
     /// whether each was told. None is while a pack newly found damaged waits
     /// for `mend`, so a Copy a Store mends at once is not recorded lost.
-    fn judge_doubted(&self, doubted: &[[u8; 16]]) -> Result<(bool, bool), String> {
-        let shared = &self.shared;
+    /// When a loss cannot be recorded, `mend` tries its pack again at once:
+    /// kept with the pack in the Vault, it is doubted no more.
+    fn judge_doubted(&mut self, doubted: &[[u8; 16]]) -> Result<(bool, bool), String> {
+        let shared = self.shared.clone();
         let damaged = (lock(&shared.vault).damaged()).map_err(|e| e.to_string())?;
         if (damaged.iter()).any(|d| !d.unmended && !self.mend_tried.contains(&d.pack)) {
             return Ok((false, false));
@@ -2129,11 +2161,13 @@ impl Mover {
         });
         let counted = counted.map_err(|e| e.to_string())?;
         suspects.retain(|(v, _)| counted.contains(v));
-        let mut held = Some(suspects);
         let mut recorded = false;
         for (n, version) in lost {
             if counted.contains(&version) {
-                recorded |= self.record_lost(n, &[version], &mut held)?;
+                recorded |= (self.record_lost(n, &[version], &mut suspects)).inspect_err(|_| {
+                    self.mend_again.insert(n);
+                    self.mend_tried.remove(&n);
+                })?;
             }
         }
         Ok((recorded, told))
@@ -2157,10 +2191,7 @@ impl Mover {
     /// Puts the next try to mend off: `RETRY`, then twice as long after
     /// each try that must wait again, up to an hour.
     fn mend_later(&mut self) -> Duration {
-        let wait = (self.mend_wait)
-            .map_or(self.shared.retry, |w| w * 2)
-            .min(MEND_AT_MOST)
-            .max(self.shared.retry.min(MEND_AT_MOST));
+        let wait = backoff(self.mend_wait, self.shared.retry);
         self.mend_wait = Some(wait);
         self.mend_at = Some(Instant::now() + wait);
         wait
@@ -2385,7 +2416,7 @@ impl Mover {
                 return Ok(Mend::Done);
             }
             back.extend(again.iter().map(|v| (v.0, n)));
-            let recorded = self.record_lost(n, &lost, held)?;
+            let recorded = self.record_lost(n, &lost, held.as_mut().expect("read above"))?;
             if d.unmended {
                 return Ok(if recorded {
                     Mend::Done
@@ -2456,7 +2487,7 @@ impl Mover {
         };
         back.extend(again.iter().map(|v| (v.0, n)));
         let new = lost.iter().filter(|v| !d.lost.contains(&v.0)).count();
-        let recorded = self.record_lost(n, &lost, held)?;
+        let recorded = self.record_lost(n, &lost, held.as_mut().expect("read above"))?;
         if new > 0 {
             eprintln!(
                 "fridrive-agent: pack {n} in the Vault is damaged and not mended yet; the Copies \
@@ -2565,12 +2596,11 @@ impl Mover {
         &self,
         n: u32,
         lost: &[VersionId],
-        held: &mut Option<Vec<(VersionId, fridrive_vault::Version)>>,
+        held: &mut Vec<(VersionId, fridrive_vault::Version)>,
     ) -> Result<bool, String> {
         let shared = &self.shared;
         let ids: Vec<[u8; 16]> = lost.iter().map(|v| v.0).collect();
         (lock(&shared.vault).lost_for(n, &ids)).map_err(|e| e.to_string())?;
-        let held = held.get_or_insert_with(Vec::new);
         let counted: Vec<VersionId> = (lost.iter())
             .filter(|v| held.iter().any(|(h, _)| h == *v))
             .copied()
@@ -2578,10 +2608,12 @@ impl Mover {
         if counted.is_empty() {
             return Ok(false);
         }
-        // A crash here, for tests (debug builds only): the Vault keeps
-        // them, the Catalog does not hear of them.
+        // A failed write here, for tests (debug builds only), while the
+        // file named exists: the Vault keeps them, the Catalog does not
+        // hear of them.
         #[cfg(debug_assertions)]
-        if std::env::var_os("FRIDRIVE_TEST_LOSS_UNRECORDED").is_some() {
+        if std::env::var_os("FRIDRIVE_TEST_LOSS_UNRECORDED").is_some_and(|f| Path::new(&f).exists())
+        {
             return Err("the loss is not recorded, as FRIDRIVE_TEST_LOSS_UNRECORDED asks".into());
         }
         let facts = (counted.iter())
@@ -4300,8 +4332,13 @@ impl Worker {
     }
 }
 
-/// How long until something done every `every`, last done `at`, is due
-/// again; zero when it is, or was never done.
+/// The wait before a damaged pack is mended, or one that cannot be read
+/// forgotten from, again, given the last one while it keeps failing:
+/// `retry`, then twice the last, up to `MEND_AT_MOST`.
+fn backoff(last: Option<Duration>, retry: Duration) -> Duration {
+    last.map_or(retry, |last| last * 2).min(MEND_AT_MOST)
+}
+
 /// The wait after the Catalog failed, given the last one while it keeps
 /// failing: `CATALOG_RETRY`, then twice the last, up to `retry`. A Catalog
 /// busy a moment is soon written; one that stays unwritable, as on a full
@@ -4310,6 +4347,8 @@ fn catalog_backoff(last: Option<Duration>, retry: Duration) -> Duration {
     last.map_or(CATALOG_RETRY, |last| last * 2).min(retry)
 }
 
+/// How long until something done every `every`, last done `at`, is due
+/// again; zero when it is, or was never done.
 fn due(at: Option<Instant>, every: Duration) -> Duration {
     at.map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()))
 }
@@ -4323,22 +4362,23 @@ pub(crate) fn local_disk(library: &str, id: StoreId, path: PathBuf) -> LocalDisk
 /// given out, could not read whole, or, not given out yet, holding a
 /// chunk that does not decrypt, which the Vault keeps as it is
 /// rather than rewrite: its damage never goes into a new pack, and Stores
-/// keep their copies. Each pack it could not check is said too.
-fn say_damaged(forgot: &fridrive_vault::Forgot) {
-    for n in &forgot.damaged {
+/// keep their copies. Each pack it could not check or read now is said too.
+/// One `said`, what the try before found, names alike is not said again.
+fn say_damaged(forgot: &fridrive_vault::Forgot, said: &fridrive_vault::Forgot) {
+    for n in forgot.damaged.iter().filter(|n| !said.damaged.contains(n)) {
         eprintln!(
             "fridrive-agent: pack {n} in the Vault has changed since it was first given out, \
              cannot be read whole, or, not given out yet, holds a chunk that does not \
              decrypt, so it is kept as it is and not rewritten; Stores keep their copies of it"
         );
     }
-    for n in &forgot.unread {
+    for n in forgot.unread.iter().filter(|n| !said.unread.contains(n)) {
         eprintln!(
             "fridrive-agent: pack {n} in the Vault cannot be read now, so it is left as it is \
-             this time and tried again at the next forget"
+             and tried again later"
         );
     }
-    for n in &forgot.unchecked {
+    for n in (forgot.unchecked.iter()).filter(|n| !said.unchecked.contains(n)) {
         eprintln!(
             "fridrive-agent: pack {n} in the Vault may have been given out before the Vault \
              kept hashes, so whether it is whole cannot be told; it is kept as it is and not \
@@ -4431,6 +4471,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pack_that_stays_as_it_is_is_tried_less_and_less_often_up_to_an_hour() {
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        let mut last = None;
+        let waits: Vec<Duration> = (0..8)
+            .map(|_| *last.insert(backoff(last, minutes(1))))
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60].map(minutes));
+    }
 
     #[test]
     fn a_wait_gone_by_with_nothing_damaged_never_makes_every_round_look_again() {

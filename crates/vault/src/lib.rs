@@ -533,9 +533,11 @@ pub struct Forgot {
     /// The packs to rewrite that could not be read now for a passing
     /// reason, such as too many files open or a permission refused: each
     /// is left as it is this time, and found damaged for nothing (#201).
-    /// The caller keeps the Versions it let go listed, and forgets again
-    /// later, so the space comes back once the pack reads.
     pub unread: Vec<u32>,
+    /// The Versions let go, by the caller's ids, with a chunk in a pack of
+    /// `unread`: the caller keeps them listed, and forgets them again
+    /// later, so the space comes back once the pack reads (#215).
+    pub unread_let_go: Vec<[u8; 16]>,
 }
 
 /// An own pack found damaged, from [`Vault::damaged`].
@@ -1945,32 +1947,45 @@ impl Vault {
                     .execute("INSERT OR IGNORE INTO pin_held (version) VALUES (?1)", [v])?;
             }
         }
-        let forgot = self.drop_unused(&dropped, &needed, &busy_chunks, by_pack, whole, &keys)?;
+        let mut forgot =
+            self.drop_unused(&dropped, &needed, &busy_chunks, by_pack, whole, &keys)?;
+        let unread = self.let_go_in(&let_go, &forgot.unread)?;
+        let unread: BTreeSet<[u8; 16]> = unread.into_iter().map(|(v, _)| v).collect();
+        forgot.unread_let_go = unread.into_iter().collect();
         // Kept only by a pack left as it is, damaged, they are let go
         // again once it is mended (#201); this lost, it costs space,
         // never data.
-        if !forgot.damaged.is_empty() {
-            let damaged: HashSet<u32> = forgot.damaged.iter().copied().collect();
-            let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
-            let mut held = BTreeSet::new();
-            for (v, version) in &let_go {
-                for id in distinct(&version.chunks) {
-                    let n: Option<u32> = stmt.query_row([id], |r| r.get(0)).optional()?;
-                    if let Some(n) = n.filter(|n| damaged.contains(n)) {
-                        held.insert((*v, n));
-                    }
-                }
-            }
-            drop(stmt);
-            for (v, n) in held {
-                (self.index).execute(
-                    "INSERT OR IGNORE INTO damage_held (version, pack)
-                         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM damaged WHERE pack = ?2)",
-                    params![v, n],
-                )?;
-            }
+        for (v, n) in self.let_go_in(&let_go, &forgot.damaged)? {
+            (self.index).execute(
+                "INSERT OR IGNORE INTO damage_held (version, pack)
+                     SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM damaged WHERE pack = ?2)",
+                params![v, n],
+            )?;
         }
         Ok(forgot)
+    }
+
+    /// Each Version of `let_go` with a chunk in one of `packs`, with that
+    /// pack.
+    fn let_go_in(
+        &self,
+        let_go: &HashMap<[u8; 16], Version>,
+        packs: &[u32],
+    ) -> Result<BTreeSet<([u8; 16], u32)>> {
+        let mut held = BTreeSet::new();
+        if packs.is_empty() {
+            return Ok(held);
+        }
+        let mut stmt = (self.index).prepare_cached("SELECT pack FROM chunks WHERE id = ?1")?;
+        for (v, version) in let_go {
+            for id in distinct(&version.chunks) {
+                let n: Option<u32> = stmt.query_row([id], |r| r.get(0)).optional()?;
+                if let Some(n) = n.filter(|n| packs.contains(n)) {
+                    held.insert((*v, n));
+                }
+            }
+        }
+        Ok(held)
     }
 
     /// Drops the chunks of `dropped` that `needed` lacks, that no write
@@ -2144,6 +2159,7 @@ impl Vault {
             damaged,
             unchecked,
             unread,
+            ..Forgot::default()
         })
     }
 

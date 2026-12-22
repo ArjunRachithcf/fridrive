@@ -220,10 +220,17 @@ fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
     assert!(vault.reads_whole_in(n, &checking).is_err());
     assert!(vault.check_in_pack(n, &checking).is_err());
     assert!(vault.reads_as_given(n).is_err());
-    let mut plan = vault.forgetting(&[(id_of(&y), y.clone())], false).unwrap();
+    // Z, let go too, has a pack of its own, which goes without being read.
+    let key = vault.new_file_key().unwrap();
+    let z = written(&mut vault, &key, &noise(150_000, 9));
+    vault.close().unwrap();
+    let let_go = [(id_of(&y), y.clone()), (id_of(&z), z.clone())];
+    let mut plan = vault.forgetting(&let_go, false).unwrap();
     plan.keep(&x).unwrap();
     let forgot = vault.forget(plan, &[]).unwrap();
     assert_eq!(forgot.unread, vec![n], "left as it is this time");
+    assert_eq!(forgot.unread_let_go, vec![id_of(&y)]);
+    assert!(forgot.freed >= 150_000, "{forgot:?}");
     assert!(forgot.damaged.is_empty());
     assert!(vault.damaged().unwrap().is_empty());
 

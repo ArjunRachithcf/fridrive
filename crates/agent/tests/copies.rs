@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, Placements, SystemClock};
+use fridrive_catalog::{
+    Catalog, Db, DeviceKey, Fact, LibraryId, Origin, Placements, SystemClock, VersionId, Versions,
+};
 use fridrive_protocol::{Alert, AlertKind, Client, Rule, socket_path};
 
 struct RunningAgent {
@@ -31,6 +33,11 @@ async fn start(home: &Path) -> RunningAgent {
 
 /// Starts an Agent as `start` does, with `envs` set besides.
 async fn start_with(home: &Path, envs: &[(&str, &str)]) -> RunningAgent {
+    start_logging(home, envs, Stdio::inherit()).await
+}
+
+/// Starts an Agent as `start_with` does, its log going to `log`.
+async fn start_logging(home: &Path, envs: &[(&str, &str)], log: Stdio) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
@@ -38,6 +45,7 @@ async fn start_with(home: &Path, envs: &[(&str, &str)]) -> RunningAgent {
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CHECK_MS", "100")
             .envs(envs.iter().copied())
+            .stderr(log)
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -936,12 +944,14 @@ async fn a_version_damaged_in_two_packs_mended_one_after_the_other_gets_its_copy
     assert_eq!(std::fs::read(out.join("second")).unwrap(), content);
 }
 
+/// The Agent's hook that keeps losses unrecorded is in debug builds only.
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
 #[tokio::test]
 async fn a_loss_the_vault_kept_but_the_catalog_never_heard_of_is_recorded_at_the_next_try() {
     let (_root, home, watched, disk) = dirs();
     let contents = {
         let mut envs = MENDING.to_vec();
-        envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", "1"));
+        envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
         let agent = start_with(&home, &envs).await;
         let mut client = agent.client().await;
         let (contents, in_vault, whole) =
@@ -1039,6 +1049,137 @@ async fn a_copy_found_by_a_read_not_to_read_whole_from_an_unmended_pack_is_lost_
     vault_alert_is(&mut client, 2).await;
     client.get(&contents[2].0, &out).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), contents[2].1);
+}
+
+/// The pack is read again on its own only an hour later here, so only the
+/// wait after a failed write can tell (#215).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_loss_for_an_unmended_pack_that_cannot_be_recorded_is_recorded_soon_after() {
+    let (_root, home, watched, disk) = dirs();
+    let failing = home.with_file_name("failing");
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", failing.to_str().unwrap()));
+    let (agent, contents, in_vault, whole) = an_unmended_pack(&home, &watched, &disk, &envs).await;
+    let mut client = agent.client().await;
+    std::fs::write(&failing, b"").unwrap();
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    let out = home.with_file_name("out");
+    assert!(client.get(&contents[1].0, &out).await.is_err());
+    // Kept in the Vault, and tried again and again, but not recorded.
+    vault_alert_is(&mut client, 2).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    copies_are(&home, &[1, 2, 2]).await;
+
+    std::fs::remove_file(&failing).unwrap();
+    copies_are(&home, &[1, 1, 2]).await;
+}
+
+/// Lets two of the three Versions of a pack that cannot be read go, and a
+/// fourth in a pack of its own, as a release does, with the Agent stopped:
+/// only the two stay listed, the pack is said once however often it is
+/// tried, and their space comes back once it reads (#215).
+#[tokio::test]
+async fn a_pack_that_stays_unreadable_keeps_only_its_own_versions_let_go_and_is_said_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, watched, disk) = dirs();
+    let (contents, in_vault) = {
+        let agent = start(&home).await;
+        let mut client = agent.client().await;
+        let (contents, in_vault, _) =
+            three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+        std::fs::write(watched.join("4.pdf"), noise(100_000, 4)).unwrap();
+        every_version_has(&home, 4, 2).await;
+        (contents, in_vault)
+    };
+    let mode =
+        |mode| std::fs::set_permissions(&in_vault, std::fs::Permissions::from_mode(mode)).unwrap();
+    let [first, fourth] = &vault_packs(&home)[..] else {
+        panic!("two packs in the Vault")
+    };
+    assert_eq!(first, &in_vault);
+    mode(0o000);
+    if std::fs::File::open(&in_vault).is_ok() {
+        eprintln!("skipped: run as root, which every permission lets through");
+        return;
+    }
+    let let_go = let_go_but(&home, "3.pdf").await;
+    assert_eq!(let_go.len(), 3);
+
+    let log = home.with_file_name("log");
+    let agent = start_logging(
+        &home,
+        &[("FRIDRIVE_RETRY_MS", "100")],
+        std::fs::File::create(&log).unwrap().into(),
+    )
+    .await;
+    listed_are(&home, 2).await;
+    assert!(in_vault.exists() && !fourth.exists(), "the fourth's went");
+    // Tried again after 0.1, 0.3, 0.7 and 1.5 s.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(said.matches("cannot be read now").count(), 1, "{said}");
+    listed_are(&home, 2).await;
+
+    mode(0o644);
+    listed_are(&home, 0).await;
+    assert!(!in_vault.exists(), "rewritten");
+    let out = home.with_file_name("out");
+    let mut client = agent.client().await;
+    client.get(&contents[2].0, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), contents[2].1);
+}
+
+/// Has the Device of `home`, its Agent stopped, let go in its Vault of
+/// every Version but that of the File named `kept`: listed in
+/// `let-go.json`, then recorded gone, as a release does.
+async fn let_go_but(home: &Path, kept: &str) -> Vec<VersionId> {
+    let key = std::fs::read(home.join("keys/device.key")).unwrap();
+    let catalog = Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        library_id(home),
+        DeviceKey::from_bytes(&key.try_into().unwrap()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let stores = catalog.read(fridrive_catalog::Stores).unwrap();
+    let vault = (stores.iter())
+        .find(|s| matches!(s.kind, fridrive_catalog::StoreKind::Vault { .. }))
+        .unwrap()
+        .store;
+    let placements = catalog.read(Placements).unwrap();
+    let let_go: Vec<VersionId> = (placements.iter())
+        .filter(|p| {
+            !catalog.read(Versions(p.file)).unwrap()[0]
+                .path
+                .ends_with(kept)
+        })
+        .map(|p| p.version)
+        .collect();
+    let ids: Vec<[u8; 16]> = let_go.iter().map(|v| v.0).collect();
+    std::fs::write(home.join("let-go.json"), serde_json::to_vec(&ids).unwrap()).unwrap();
+    let gone = (let_go.iter())
+        .map(|&version| Fact::CopyLost {
+            version,
+            store: vault,
+        })
+        .collect();
+    catalog.record(Origin::Automatic, gone).await.unwrap();
+    let_go
+}
+
+/// Waits until `n` Versions are listed as let go.
+async fn listed_are(home: &Path, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let json = std::fs::read(home.join("let-go.json")).unwrap();
+        let listed: Vec<[u8; 16]> = serde_json::from_slice(&json).unwrap();
+        if listed.len() == n {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still {} listed", listed.len());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
