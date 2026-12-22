@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
     HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION,
-    PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, Reason, Restored, Review, RpcError, Rule,
-    SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind, StoreAdded, StoreEntry,
-    StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason, Restored, Review,
+    RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind, StoreAdded,
+    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -57,11 +57,14 @@ commands:
                  give a Device, named by its key or the start of it, a new
                  name, shown on every Device; until then it goes by its
                  host name
-  devices remove <device>
-                 remove a Device, named by its key or the start of it, from
-                 the Library for good, as when it was lost or its key was
-                 copied: nothing it does after counts, on any Device, and it
-                 can come back only by joining again as a new Device
+  devices remove [--yes] <device>
+                 remove a Device, named by its key or at least its first 8
+                 characters, from the Library for good, as when it was lost
+                 or its key was copied: nothing it does after counts, on
+                 any Device, and it can come back only by joining again as
+                 a new Device. It names the Device and asks for a yes
+                 first; --yes removes it without asking, as standard input
+                 that is not a terminal needs
   recover [<store folder>...] [--proton [<folder>]]
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
@@ -91,14 +94,17 @@ commands:
                  there, through the official Proton Drive CLI
                  (`proton-drive`). When it is signed out, its sign-in opens
                  in your browser; FriDrive never sees your password
-  store remove [--lost] <store>
+  store remove [--lost [--yes]] <store>
                  retire a Store gone for good, such as a lost or broken
                  disk, named by its folder as `fri status` shows it or by
-                 its id: its Copies no longer count, and those the Rule
-                 needs are made again in other Stores, or kept in a
-                 Device's Vault as a last resort. Nothing in it is deleted.
-                 --lost retires it even when it holds the only Copy of a
-                 Version, which is then lost. A Store this Device has not
+                 its id or at least its first 8 characters: its Copies no
+                 longer count, and those the Rule needs are made again in
+                 other Stores, or kept in a Device's Vault as a last
+                 resort. Nothing in it is deleted. --lost retires it even
+                 when it holds the only Copy of a Version, which is then
+                 lost, once a yes is given to how many are lost; --yes
+                 retires it without asking, as standard input that is not
+                 a terminal needs. A Store this Device has not
                  reached for 90 days is retired on its own, after `fri
                  status` warned of it for 30 days, unless it holds such a
                  Copy
@@ -192,9 +198,16 @@ fn main() {
         }
         Some("refuse") if args.len() == 2 => runtime.block_on(refuse(&args[1])),
         Some("devices") if args.len() == 1 => runtime.block_on(devices()),
-        Some("devices") if args.len() == 3 && args[1] == "remove" => {
-            runtime.block_on(remove_device(&args[2]))
-        }
+        Some("devices") if args.len() >= 3 && args[1] == "remove" => match &args[2..] {
+            [device] => runtime.block_on(remove_device(device, false)),
+            [yes, device] | [device, yes] if yes == "--yes" => {
+                runtime.block_on(remove_device(device, true))
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        },
         Some("devices") if args.len() >= 4 && args[1] == "rename" => {
             runtime.block_on(rename_device(&args[2], &args[3..].join(" ")))
         }
@@ -226,11 +239,19 @@ fn main() {
         Some("store") if args.len() == 4 && args[1] == "add" && args[2] == "--same-disk" => {
             runtime.block_on(add_store(&paths[3], true))
         }
-        Some("store") if args.len() == 3 && args[1] == "remove" => {
-            runtime.block_on(remove_store(&args[2], false))
-        }
-        Some("store") if args.len() == 4 && args[1] == "remove" && args[2] == "--lost" => {
-            runtime.block_on(remove_store(&args[3], true))
+        // --lost and --yes in any order, then the Store.
+        Some("store")
+            if (3..=5).contains(&args.len())
+                && args[1] == "remove"
+                && (args[2..args.len() - 1].iter()).all(|a| a == "--lost" || a == "--yes") =>
+        {
+            let flags = &args[2..args.len() - 1];
+            let has = |flag: &str| flags.iter().any(|a| a == flag);
+            runtime.block_on(remove_store(
+                &args[args.len() - 1],
+                has("--lost"),
+                has("--yes"),
+            ))
         }
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("old-chunks") if args.len() <= 2 => runtime.block_on(old_chunks(args.get(1))),
@@ -651,17 +672,29 @@ async fn rename_device(device: &str, name: &str) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// A Device's platform, as a person reads it.
+fn platform_shown(platform: &str) -> &str {
+    match platform {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+/// The name `fri devices` lists a Device under: its own, or its platform
+/// and the start of its key.
+fn device_name(d: &fridrive_protocol::DeviceEntry) -> String {
+    let platform = d.platform.as_deref().map(platform_shown);
+    (d.name.clone())
+        .unwrap_or_else(|| format!("{} {}", platform.unwrap_or("Device"), short(&d.device)))
+}
+
 /// Each Device, as `fri devices` lists it.
 fn render_devices(devices: &[fridrive_protocol::DeviceEntry]) -> String {
     let mut out = String::new();
     for d in devices {
-        let platform = d.platform.as_deref().map(|p| match p {
-            "macos" => "macOS",
-            "linux" => "Linux",
-            other => other,
-        });
-        let name = (d.name.clone())
-            .unwrap_or_else(|| format!("{} {}", platform.unwrap_or("Device"), short(&d.device)));
+        let platform = d.platform.as_deref().map(platform_shown);
+        let name = device_name(d);
         let this = if d.this { " (this Device)" } else { "" };
         out.push_str(&format!("{name}{this}\n  key:    {}\n", d.device));
         if let Some(platform) = platform {
@@ -723,9 +756,54 @@ fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
     }
 }
 
-async fn remove_device(device: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Removes the Device named, once the person said yes to it by name, as
+/// nothing undoes it (#223).
+async fn remove_device(device: &str, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let removed = agent.remove_device(device).await?;
+    let given = device.trim().to_lowercase();
+    // Refused here too, so no Agent from before #223 removes one unasked;
+    // otherwise the Device asked about is the one removed, by its whole key.
+    if given.chars().count() < REMOVAL_START {
+        return Err(format!(
+            "give at least {REMOVAL_START} characters of the Device's key to remove it, \
+             as removing is for good; `fri devices` lists them"
+        )
+        .into());
+    }
+    let devices = agent.devices().await?.devices;
+    let fits: Vec<_> = (devices.iter())
+        .filter(|d| d.device.starts_with(&given))
+        .collect();
+    let device = match fits[..] {
+        [] => {
+            return Err(format!(
+                "no Device in the Library is or starts with {device:?}; `fri devices` lists them"
+            )
+            .into());
+        }
+        // This Device is the Agent's to refuse.
+        [d] if d.this => d.device.clone(),
+        [d] => {
+            let named = format!("Device {} (key {})", device_name(d), short(&d.device));
+            confirmed(
+                &format!(
+                    "Remove {named} from the Library for good? Nothing it does from then on \
+                     counts, its Vault's Copies are counted lost, and it can come back only \
+                     by joining again as a new Device."
+                ),
+                &format!("removing {named} is for good"),
+                yes,
+            )?;
+            d.device.clone()
+        }
+        _ => {
+            return Err(format!(
+                "more than one Device starts with {device:?}; give more of its key"
+            )
+            .into());
+        }
+    };
+    let removed = agent.remove_device(&device).await?;
     println!(
         "Removed Device {} from the Library for good: nothing it does from now on \
          counts, its Vault's Copies are counted lost, and it can come back only by \
@@ -1037,8 +1115,59 @@ async fn add_store(folder: &Path, same_disk: bool) -> Result<(), Box<dyn std::er
     added(&mut agent, &folder.display().to_string(), store, entry).await
 }
 
-/// Retires the Store `named` (ADR 0024).
-async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// Asks the person at the terminal to say yes to `question`, unless `yes`
+/// already did; with no terminal to ask at, refuses, saying what `doing`
+/// is. Nothing is done unless it returns `Ok`.
+fn confirmed(question: &str, doing: &str, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::IsTerminal;
+    if yes {
+        return Ok(());
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return Err(format!(
+            "{doing}, so it asks for a yes, and standard input or error is not a terminal \
+             to ask at; nothing was done. Add --yes to go ahead without asking"
+        )
+        .into());
+    }
+    eprint!("{question}\nType yes to go ahead: ");
+    std::io::stderr().flush()?;
+    match said_yes(&mut std::io::stdin().lock())? {
+        true => Ok(()),
+        false => Err("not a yes; nothing was done".into()),
+    }
+}
+
+/// Whether the line read from `answer` is `yes`, whatever its case; an
+/// end of input is no yes.
+fn said_yes(answer: &mut impl std::io::BufRead) -> std::io::Result<bool> {
+    let mut line = String::new();
+    answer.read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("yes"))
+}
+
+/// A Store, by its place and the Device that reaches it, as a question
+/// names it.
+fn store_named(store: &StoreStatus) -> String {
+    let place = match &store.kind {
+        StoreEntry::LocalDisk { path } => path.display().to_string(),
+        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
+        StoreEntry::Vault => "Vault".to_owned(),
+    };
+    let device = store
+        .device
+        .as_deref()
+        .map_or("this Device".to_owned(), |d| format!("Device {}", short(d)));
+    format!("{place} (of {device}, id {})", short(&store.id))
+}
+
+/// Retires the Store `named` (ADR 0024); with `lost`, once the person said
+/// yes to the Versions lost with it (#223).
+async fn remove_store(
+    named: &str,
+    lost: bool,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // A relative folder that is there is resolved here, as the Agent runs
     // in another working directory. A whole path is sent as given, so the
     // Agent compares it with disk folders and Proton folders alike, and
@@ -1051,7 +1180,32 @@ async fn remove_store(named: &str, lost: bool) -> Result<(), Box<dyn std::error:
         .and_then(|p| p.to_str())
         .unwrap_or(named);
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    let removed = match agent.remove_store(named, lost).await {
+    // Asked first without `lost`: only a Store holding the only Copy of a
+    // Version needs it, and the refusal says how many are lost.
+    let result = match agent.remove_store(named, false).await {
+        Err(ClientError::Rpc(e)) if lost && e.reason() == Reason::OnlyCopies => {
+            let data = e.data.unwrap_or_default();
+            let versions = data.versions.unwrap_or_default();
+            // Named as the Agent found it: its place and the Device that
+            // reaches it.
+            let stores = agent.status().await?.stores;
+            let found = (stores.iter()).find(|s| Some(&s.id) == data.store.as_ref());
+            let named = &found.map_or_else(|| named.to_owned(), store_named);
+            confirmed(
+                &format!(
+                    "Retire the Store {named} for good? {versions} Versions have their only \
+                     Copy there and are lost with it."
+                ),
+                &format!("retiring the Store {named} loses {versions} Versions for good"),
+                yes,
+            )?;
+            // By its whole id, so the Store asked about is the one retired.
+            let store = data.store.unwrap_or_else(|| named.to_owned());
+            agent.remove_store(&store, true).await
+        }
+        result => result,
+    };
+    let removed = match result {
         // Worded with the name the user gave.
         Err(ClientError::Rpc(e)) if matches!(e.next_step(), Some(Next::RemoveStoreLost { .. })) => {
             return Err(format!(
@@ -2029,5 +2183,23 @@ fn failing(what: &str, failing: Option<&Failing>) -> String {
     match failing {
         Some(f) => format!("; {what} since {}: {}", shown_time(f.since_ms), f.why),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::said_yes;
+
+    #[test]
+    fn only_yes_is_a_yes() {
+        for (typed, yes) in [
+            (&b"yes\n"[..], true),
+            (b"  YES \n", true),
+            (b"y\n", false),
+            (b"no\n", false),
+            (b"", false),
+        ] {
+            assert_eq!(said_yes(&mut &typed[..]).unwrap(), yes, "{typed:?}");
+        }
     }
 }

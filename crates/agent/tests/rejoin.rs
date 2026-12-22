@@ -326,8 +326,18 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
 
     let mine = rpc_code(a_client.remove_device(&a_id[..8]).await.unwrap_err());
     assert_eq!(mine, RpcError::INVALID_PARAMS);
-    let unknown = rpc_code(a_client.remove_device("zz").await.unwrap_err());
+    let unknown = rpc_code(a_client.remove_device("zzzzzzzz").await.unwrap_err());
     assert_eq!(unknown, RpcError::NOT_FOUND);
+    // A start shorter than `fri` shows is refused, even one that fits only
+    // B, as removing is for good (#223).
+    let error = a_client.remove_device(&b_id[..7]).await.unwrap_err();
+    let ClientError::Rpc(error) = error else {
+        panic!("expected a refusal, got {error:?}");
+    };
+    assert_eq!(error.code, RpcError::INVALID_PARAMS);
+    assert_eq!(error.reason(), Reason::TooShort);
+    assert!(!error.message.contains("fri "), "{}", error.message);
+    assert_eq!(status(&a).await.devices, 2);
     let error = a_client.remove_device(&a_id[..8]).await.unwrap_err();
     let ClientError::Rpc(error) = error else {
         panic!("expected a refusal, got {error:?}");
