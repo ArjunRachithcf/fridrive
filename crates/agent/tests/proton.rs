@@ -12,8 +12,8 @@ use fridrive_catalog::{
     Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    Client, ClientError, FailingKind, LeftOutKind, Next, Reason, RpcError, Rule, Status,
-    StoreEntry, StoreStatus, Takeover, method, socket_path,
+    Client, ClientError, FailingKind, Health, LeftOutKind, Next, ProblemKind, Reason, RpcError,
+    Rule, Status, StoreEntry, StoreStatus, Takeover, method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -3920,38 +3920,201 @@ async fn a_recovered_device_releases_no_kept_copy_while_its_takeover_waits() {
     held_by(&r_home, &[proton]).await;
 }
 
+/// What a damaged takeover file is left as.
+const TORN: &[u8] = b"{\"code\":\"123";
+
+/// `recovered_from_lost_a`, with a Copy in R's Vault that the Rule needs
+/// no more if A's Vault and Store count, R's `takeover` torn, and a disk
+/// added to R. Returns R, its home, the takeover file and A's key.
+async fn torn_with_a_copy_to_release(dirs: &Dirs) -> (RunningAgent, PathBuf, PathBuf, String) {
+    let (r, r_home, _, a_id) = recovered_from_lost_a(dirs, TWO_COPIES).await;
+    let mut r_client = r.client().await;
+    let three = Rule {
+        min_copies: 3,
+        ..TWO_COPIES
+    };
+    r_client.set_rule(three).await.unwrap();
+    every_version_has(&r_home, 1, 3).await;
+    let file = r_home.join("takeover");
+    std::fs::write(&file, TORN).unwrap();
+    r_client.set_rule(TWO_COPIES).await.unwrap();
+    r_client.add_store(&dirs.disk, true).await.unwrap();
+    (r, r_home, file, a_id)
+}
+
+/// Adds a File on R and waits until it has its second Copy, on R's disk:
+/// the Mover has planned since, and with it released what it would.
+async fn planned_since(dirs: &Dirs, r: &RunningAgent, r_home: &Path, name: &str) {
+    let watched = dirs.home.with_file_name(name);
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::write(watched.join(name), noise(20_000, name.len() as u64 + 20)).unwrap();
+    let before = holders(r_home).len();
+    r.client().await.add(&watched).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let held = holders(r_home);
+        if held.len() > before && held[before..].iter().all(|h| h.len() == 2) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never planned: {held:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_takeover_that_cannot_be_read_is_gone_on_without_once_the_lost_device_is_removed() {
     let dirs = dirs();
-    let (r, r_home, _, a_id) = recovered_from_lost_a(&dirs, TWO_COPIES).await;
+    let (r, r_home, file, a_id) = torn_with_a_copy_to_release(&dirs).await;
     let mut r_client = r.client().await;
-    r_client
-        .set_rule(Rule {
-            min_copies: 3,
-            ..TWO_COPIES
-        })
-        .await
-        .unwrap();
-    every_version_has(&r_home, 1, 3).await;
-    let file = r_home.join("takeover");
-    std::fs::write(&file, b"{\"code\":\"123").unwrap();
     // While it cannot be read, no Copy is released, as while it waits.
-    r_client.set_rule(TWO_COPIES).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    planned_since(&dirs, &r, &r_home, "one").await;
     assert_eq!(holders(&r_home)[0].len(), 3);
+
+    let lost = vault_of(&r_home, &a_id);
+    assert!(holders(&r_home)[0].contains(&lost));
 
     // As `fri status` says to: A, gone, is removed, its Store is added
     // again, and only then the file is moved away.
     r_client.remove_device(&a_id).await.unwrap();
     r_client.add_proton_store(FOLDER).await.unwrap();
-    assert!(file.exists());
+    assert_eq!(std::fs::read(&file).unwrap(), TORN);
     std::fs::rename(&file, r_home.join("away")).unwrap();
     let status = r_client.status().await.unwrap();
     assert!(status.why_incomplete.is_empty(), "{status:#?}");
     assert_eq!(proton_of(&status).device, None, "{status:#?}");
-    // R's Vault keeps the Copy that A's no longer counts for.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(holders(&r_home)[0].len(), 2);
+    // Two Copies are left that A's Vault is none of.
+    planned_since(&dirs, &r, &r_home, "three").await;
+    let held = holders(&r_home)[0].clone();
+    assert!(held.len() >= 2 && !held.contains(&lost), "{held:?}");
+}
+
+/// Why `fri status` says to move the file away last.
+#[tokio::test]
+async fn a_takeover_file_moved_away_before_the_lost_device_is_removed_lets_a_copy_go() {
+    let dirs = dirs();
+    let (r, r_home, file, _) = torn_with_a_copy_to_release(&dirs).await;
+    std::fs::rename(&file, r_home.join("away")).unwrap();
+    planned_since(&dirs, &r, &r_home, "one").await;
+    let vault = vault_of(&r_home, &this_device(&mut r.client().await).await);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while holders(&r_home)[0].contains(&vault) {
+        assert!(Instant::now() < deadline, "R's Copy was never released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The Store that is the Vault of `device`, in the Catalog in `home`.
+fn vault_of(home: &Path, device: &str) -> StoreId {
+    let stores = catalog(home).read(Stores).unwrap();
+    (stores.iter())
+        .find(|s| {
+            matches!(s.kind, StoreKind::Vault { .. }) && s.kind.device().to_string() == device
+        })
+        .unwrap()
+        .store
+}
+
+/// A runs, reaching its Proton Store; C is lost; the Library is recovered
+/// on R from that Store. Returns A, C's key, R's home, R and the takeover.
+async fn recovered_while_a_runs(
+    dirs: &Dirs,
+) -> (RunningAgent, String, PathBuf, RunningAgent, Takeover) {
+    let (a_home, a, c) = two_devices(dirs, &[]).await;
+    let mut a_client = a.client().await;
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    let c_id = this_device(&mut c.client().await).await;
+    // C's File passes into A's Store, so A's Catalog Copy there holds C.
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 6)).unwrap();
+    c.client().await.add(&dirs.watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [2] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(c);
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r_home = dirs.home.with_file_name("recovered");
+    let r = start(&r_home, &dirs.cli).await;
+    let takeover = (r.client().await)
+        .recover_from(&phrase, &[], &[FOLDER.to_owned()])
+        .await
+        .unwrap()
+        .takeover
+        .expect("a takeover waiting");
+    (a, c_id, r_home, r, takeover)
+}
+
+#[tokio::test]
+async fn a_running_device_approves_a_recovered_one_whose_takeover_cannot_be_read() {
+    let dirs = dirs();
+    let (a, c_id, r_home, r, _) = recovered_while_a_runs(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    let r_id = this_device(&mut r_client).await;
+    let file = r_home.join("takeover");
+    std::fs::write(&file, TORN).unwrap();
+
+    // R asks with a new code; asked again meanwhile, it names that one.
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = r_client.join(&ticket).await.unwrap();
+    assert!(asked.recovered);
+    let again = rpc_error(r_client.join(&ticket).await.unwrap_err());
+    let code = asked.code.clone();
+    assert_eq!(again.next_step(), Some(&Next::Approve { code }));
+    // A approves it and keeps its own Store.
+    let approved = a_client.approve(&asked.code, None).await.unwrap();
+    assert_eq!(approved.device, r_id);
+    assert!(approved.gives_up.is_empty(), "{:?}", approved.gives_up);
+    r_client.join_finish().await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), TORN);
+    let status = r_client.status().await.unwrap();
+    assert_eq!(
+        status.why_incomplete[0].kind,
+        ProblemKind::TakeoverUnreadable
+    );
+
+    // C, gone, is removed, and A learns it from R: the two are level.
+    r_client.remove_device(&c_id).await.unwrap();
+    std::fs::rename(&file, r_home.join("away")).unwrap();
+    let on_a = status_until(&mut a_client, |s| {
+        s.devices == 2 && s.syncs.iter().any(|s| s.device == r_id)
+    })
+    .await;
+    assert_eq!(proton_of(&on_a).device, None, "{on_a:#?}");
+    let on_r = r_client.status().await.unwrap();
+    assert_eq!(on_r.health, Health::Ok, "{on_r:#?}");
+    assert_eq!(on_r.devices, 2);
+    assert!(proton_of(&on_r).device.is_some(), "{on_r:#?}");
+}
+
+#[tokio::test]
+async fn a_takeover_damaged_after_it_was_asked_with_still_takes_over_what_was_given_up() {
+    let dirs = dirs();
+    let (a, _, r_home, r, takeover) = recovered_while_a_runs(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    let r_id = this_device(&mut r_client).await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    r_client.join(&ticket).await.unwrap();
+    let file = r_home.join("takeover");
+    std::fs::write(&file, TORN).unwrap();
+
+    let approved = a_client.approve(&takeover.code, None).await.unwrap();
+    assert_eq!(approved.gives_up.len(), 1, "{:?}", approved.gives_up);
+    r_client.join_finish().await.unwrap();
+    let status = r_client.status().await.unwrap();
+    assert_eq!(proton_of(&status).device, None, "{status:#?}");
+    status_until(&mut a_client, |s| {
+        proton_of(s).device.as_deref() == Some(r_id.as_str())
+    })
+    .await;
+    assert_eq!(std::fs::read(&file).unwrap(), TORN);
 }
 
 /// Waits until the fake CLI has been asked to download a file.

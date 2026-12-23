@@ -529,6 +529,16 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     agent.join_finish().await?;
     if asked.recovered {
+        // It asked without its takeover, which cannot be read, so what the
+        // other Device gave up, if anything, is not known here.
+        let status = agent.status().await?;
+        if (status.why_incomplete.iter()).any(|p| p.kind == ProblemKind::TakeoverUnreadable) {
+            println!(
+                "Approved. The two Devices sync from now on; `fri status` shows what is left \
+                 to do."
+            );
+            return Ok(());
+        }
         println!(
             "Approved. This Device keeps Copies in that Device's Stores it recovered \
              from; `fri status` shows any other Store still waiting for the code."
@@ -1995,15 +2005,21 @@ fn render_problem(problem: &Problem) -> String {
             short(by)
         ),
         (ProblemKind::TakeoverUnreadable, Some(file), _) => format!(
-            "{0} cannot be read. It says what this Device, once recovered, waits to take over; \
-             until it is gone, this Device releases no Copy and writes to no other Device's \
-             Store. To go on without it:\n    \
-             1. run `fri devices`, and `fri devices remove <device>` for each Device there \
-             that is gone for good, but none that still runs;\n    \
-             2. run `fri store add --proton <folder>` for each Proton Drive folder a removed \
-             Device reached;\n    \
-             3. only then move the file away. Moved before, Copies on Devices that are gone \
-             still count, and this Device may release one still needed.",
+            "{0} cannot be read. It holds what this recovered Device waited for before it \
+             takes over other Devices' Stores. While the file is there, this Device frees no \
+             Copy from its Vault and writes to no other Device's Store. Leave it there until \
+             every other Device is dealt with:\n    \
+             1. For each Device that still runs but does not sync with this one, as \
+             `fri devices` shows: run `fri invite` there, `fri join <ticket>` here, then the \
+             `fri approve` command it shows, there.\n    \
+             2. For each Device gone for good: `fri devices remove <device>`. This cannot be \
+             undone. Never remove a Device that still runs: it may not learn of it, and would \
+             keep writing to its Stores.\n    \
+             3. For each Store a removed Device reached that you still have: \
+             `fri store add --proton <folder>`, or `fri store add <folder>` for a disk.\n    \
+             4. Only then move the file away. If it is moved earlier, Copies on Devices that \
+             are gone still count, so this Device may free one still needed, and a Device \
+             left out of step 1 cannot approve this one until the file is put back.",
             file.display()
         ),
         _ => problem.what.clone(),

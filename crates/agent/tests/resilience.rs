@@ -917,7 +917,6 @@ async fn a_torn_takeover_does_not_keep_the_agent_from_starting_nor_goes_unsaid()
         let refused = client.approve("123-456", None).await.unwrap_err();
         assert_eq!(reason(refused), unreadable);
         let ticket = client.invite().await.unwrap().ticket;
-        assert_eq!(reason(client.join(&ticket).await.unwrap_err()), unreadable);
         // A joining Device is approved as ever.
         let b = start(&d.home.with_file_name("b"), 60_000).await;
         let mut b_client = b.client().await;

@@ -1050,8 +1050,6 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A watched folder gone missing is said with the command that adds it
-/// again, though the Agent names none (ADR 0026).
 #[test]
 fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
     let home = tempfile::tempdir().unwrap();
@@ -1070,6 +1068,8 @@ fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
         "{shown}"
     );
     let steps = [
+        "Leave it there",
+        "fri join <ticket>",
         "fri devices remove",
         "fri store add --proton",
         "move the file",
@@ -1083,6 +1083,20 @@ fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
     assert!(err.contains("`fri status` says what to do"), "{err}");
 }
 
+#[test]
+fn fri_join_with_a_takeover_that_cannot_be_read_says_what_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    let (_a_agent, _b_agent) = (start(&a), start(&b));
+    assert!(common::init(&a).status.success());
+    join_through(&a, &b);
+    std::fs::write(b.join("takeover"), b"{").unwrap();
+    let said = join_through(&a, &b);
+    assert!(said.contains("shows what is left to do"), "{said}");
+}
+
+/// A watched folder gone missing is said with the command that adds it
+/// again, though the Agent names none (ADR 0026).
 #[test]
 fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
     let root = tempfile::tempdir().unwrap();

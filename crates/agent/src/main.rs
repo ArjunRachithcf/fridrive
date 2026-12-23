@@ -1,7 +1,7 @@
 //! The FriDrive Agent: the one program on a Device that owns all state.
 //! Every client talks to it over the local socket (ADR 0002).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -84,8 +84,8 @@ struct Agent {
     /// Told when a Library is put in `library`, so `events` follows it.
     library_set: Arc<tokio::sync::Notify>,
     /// The Devices this recovered one waits on to approve its takeover,
-    /// waited for or not (`Agent::ask_approval`).
-    asked: Arc<std::sync::Mutex<HashSet<DeviceId>>>,
+    /// waited for or not (`Agent::ask_approval`), with the code asked with.
+    asked: Arc<std::sync::Mutex<HashMap<DeviceId, String>>>,
     /// The requests to join this Device made, and how they ended
     /// (`Status::joins_out`).
     joins: Arc<joins::Joins>,
@@ -94,8 +94,8 @@ struct Agent {
     phrase_check: std::sync::Mutex<Vec<u32>>,
 }
 
-/// Keeps `1` in the set `0` while held.
-struct Asked(Arc<std::sync::Mutex<HashSet<DeviceId>>>, DeviceId);
+/// Keeps `1` in the map `0` while held.
+struct Asked(Arc<std::sync::Mutex<HashMap<DeviceId, String>>>, DeviceId);
 
 impl Drop for Asked {
     fn drop(&mut self) {
@@ -242,9 +242,9 @@ impl Agent {
                     path: Some(takeover::path(&self.home)),
                     device: None,
                     what: format!(
-                        "{why}; it says what this Device, once recovered, waits to take over, \
-                         so while it is there unread this Device releases no Copy and writes \
-                         to no other Device's Store"
+                        "{why}; it holds what this recovered Device waited for before it \
+                         takes over other Devices' Stores, so while it is there this Device \
+                         releases no Copy from its Vault and writes to no other Device's Store"
                     ),
                 };
                 problems.insert(0, problem);
@@ -1355,6 +1355,10 @@ impl Agent {
     /// Stores waiting, or once typed back those taken over. Returns the code, with the task
     /// that waits for the approval and then takes the Stores over (ADR
     /// 0023). `None` on any other Device.
+    ///
+    /// When the takeover cannot be read (#225), its code and Stores are not
+    /// known, so it asks with a new code, naming no Store: the Device asked
+    /// approves this one and keeps its Stores, and the two sync.
     async fn ask_approval(
         &self,
         ticket: &str,
@@ -1372,10 +1376,10 @@ impl Agent {
             {
                 return Ok(None);
             }
-            let Some(pending) =
-                (library.pending_takeover()).map_err(|why| takeover_unreadable(&self.home, why))?
-            else {
-                return Ok(None);
+            let pending = match library.pending_takeover() {
+                Ok(Some(pending)) => pending,
+                Ok(None) => return Ok(None),
+                Err(_) => takeover::Pending::new(&[], &[]).map_err(internal)?,
             };
             let links = library.links.clone();
             (links, pending, library.library_key, library.device)
@@ -1384,7 +1388,8 @@ impl Agent {
         // there: approving that one takes the Stores over.
         if let Ok(to) = link::ticket_addr(ticket) {
             let to = DeviceId(*to.id.as_bytes());
-            if (self.asked.lock().unwrap_or_else(|e| e.into_inner())).contains(&to) {
+            let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = asked.get(&to).cloned() {
                 return Err(rpc_error(
                     RpcError::JOIN_FAILED,
                     Reason::AlreadyAsked,
@@ -1392,9 +1397,7 @@ impl Agent {
                      still waits there, or was just approved; approve it there",
                 )
                 .device(to)
-                .next(Next::Approve {
-                    code: pending.shown(),
-                }));
+                .next(Next::Approve { code }));
             }
         }
         let to = link::ticket_addr(ticket).map_err(join_failed)?;
@@ -1423,8 +1426,9 @@ impl Agent {
         self.asked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(by);
+            .insert(by, pending.shown());
         let held = Asked(self.asked.clone(), by);
+        let code = pending.shown();
         let work = async move {
             let _held = held;
             let to = asked.to.clone();
@@ -1445,8 +1449,11 @@ impl Agent {
                 let library = (slot.as_ref())
                     .filter(|l| l.device == device)
                     .ok_or_else(|| not_done("this Device's Library changed meanwhile".into()))?;
-                (library.take_over(Confirm::ApprovedBy(by)).await)
-                    .map_err(|e| not_done(e.to_string()))?;
+                let confirm = Confirm::ApprovedBy {
+                    by,
+                    asked: &pending,
+                };
+                (library.take_over(confirm).await).map_err(|e| not_done(e.to_string()))?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -1460,7 +1467,7 @@ impl Agent {
             joins.ended(id, work.await.map_err(join_ended));
         });
         Ok(Some(AskedApproval {
-            code: pending.shown(),
+            code,
             waiting: Joining {
                 id,
                 waiting,
@@ -1662,13 +1669,15 @@ impl Agent {
                 let none = format!("no Device is asking to join with the code {code}");
                 Err(match unreadable {
                     None => rpc_error(RpcError::NOT_FOUND, Reason::NoSuchJoinRequest, none),
-                    Some(why) => takeover_unreadable(
-                        &self.home,
+                    Some(why) => rpc_error(
+                        RpcError::JOIN_FAILED,
+                        Reason::TakeoverUnreadable,
                         format!(
                             "{none}, and whether it is the code of this Device's own recovery \
                              cannot be told: {why}"
                         ),
-                    ),
+                    )
+                    .path(takeover::path(&self.home)),
                 })
             }
             Err(link::Refusal::Failed(why)) => Err(join_failed(why)),
@@ -3133,11 +3142,6 @@ fn no_library() -> RpcError {
         Reason::NoLibrary,
         "there is no Library on this Device yet",
     )
-}
-
-/// What needs the takeover in `home`, which cannot be read, is refused.
-fn takeover_unreadable(home: &Path, why: String) -> RpcError {
-    rpc_error(RpcError::JOIN_FAILED, Reason::TakeoverUnreadable, why).path(takeover::path(home))
 }
 
 fn internal(why: impl std::fmt::Display) -> RpcError {

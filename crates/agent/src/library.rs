@@ -607,8 +607,11 @@ impl Library {
     ///
     /// What one confirmation takes over is recorded in one change.
     pub async fn take_over(&self, confirm: Confirm<'_>) -> Result<Option<Takeover>, String> {
-        let Some(mut pending) = takeover::read(&self.home)? else {
-            return Ok(None);
+        let (mut pending, readable) = match (takeover::read(&self.home), confirm) {
+            (Ok(Some(pending)), _) => (pending, true),
+            (Ok(None), _) => return Ok(None),
+            (Err(_), Confirm::ApprovedBy { asked, .. }) => (asked.clone(), false),
+            (Err(why), Confirm::Typed(_)) => return Err(why),
         };
         if let Confirm::Typed(typed) = confirm
             && (pending.typed || !pending.matches(typed))
@@ -631,7 +634,7 @@ impl Library {
             .filter(|(store, _)| match (reacher(*store), confirm) {
                 (None, _) => false,
                 (Some(_), Confirm::Typed(_)) => true,
-                (Some(device), Confirm::ApprovedBy(by)) => device == by,
+                (Some(device), Confirm::ApprovedBy { by, .. }) => device == by,
             })
             .collect();
         let said = waiting_in(
@@ -661,14 +664,14 @@ impl Library {
                     .map(|(s, f)| (s.to_string(), f.clone()))
                     .collect();
             }
-            Confirm::ApprovedBy(by) => {
+            Confirm::ApprovedBy { by, .. } => {
                 if !pending.approved.contains(&by.to_string()) {
                     pending.approved.push(by.to_string());
                 }
             }
         }
         // Once typed back, the Stores are kept as they are, to ask with.
-        if let Confirm::ApprovedBy(by) = confirm
+        if let Confirm::ApprovedBy { by, .. } = confirm
             && !pending.typed
         {
             let left: Vec<(String, String)> = (pending.stores.iter())
@@ -682,6 +685,10 @@ impl Library {
         }
         if !facts.is_empty() {
             (self.catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
+        }
+        // Never written over while it cannot be read (#225).
+        if !readable {
+            return Ok(Some(said));
         }
         // Kept after an approval, even with no Store left, until typed
         // back: only then are the other Vaults counted lost. Kept after
@@ -701,8 +708,11 @@ impl Library {
 pub enum Confirm<'a> {
     /// Typed back on this Device.
     Typed(&'a str),
-    /// This Device was approved with it by that Device, still running.
-    ApprovedBy(DeviceId),
+    /// This Device was approved with it by the Device `by`, still running,
+    /// having `asked` with that takeover. Those Stores are taken over even
+    /// if the file cannot be read by now, which is then left as it is: `by`
+    /// gave them up as it approved.
+    ApprovedBy { by: DeviceId, asked: &'a Pending },
 }
 
 /// The Facts counting the Copies in the Vaults of the Devices `lost` lost:

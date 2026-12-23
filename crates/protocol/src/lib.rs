@@ -539,7 +539,9 @@ pub struct JoinCode {
     /// for its code (`Takeover`): it asks the other Device to approve it
     /// with that code, and takes the Stores over once it does. Also when
     /// the code was typed back while a Device it took as lost may still
-    /// run: that Device may still approve it with the same code.
+    /// run: that Device may still approve it with the same code. And when
+    /// the takeover cannot be read (`ProblemKind::TakeoverUnreadable`): it
+    /// then asks with a new code, and the other Device keeps its Stores.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovered: bool,
 }
@@ -1959,12 +1961,18 @@ pub enum ProblemKind {
     RemovedBy,
     /// The Agent's file `Problem::path`, which says what a recovered Device
     /// waits to take over (`Takeover`), cannot be read, so
-    /// `Status::takeover` is none. Until it is gone this Device releases no
-    /// Copy and writes to no other Device's Store. The Agent never removes
-    /// it. The user removes each Device that is gone (`remove_device`), adds
-    /// the Proton Drive Stores it reached again (`add_proton_store`), and
-    /// only then moves the file away; moved before, Copies on Devices that
-    /// are gone would count.
+    /// `Status::takeover` is none. While it is there this Device releases
+    /// no Copy and writes to no other Device's Store. The Agent never
+    /// removes it. The user, in this order:
+    /// - has each Device that still runs but does not sync with this one
+    ///   approve it (`invite` there, `join` here, `approve` there);
+    /// - removes each Device gone for good (`remove_device`), never one that
+    ///   still runs, which may not learn of it;
+    /// - adds the Stores a removed Device reached (`add_proton_store`,
+    ///   `add_store`);
+    /// - only then moves the file away. Moved before, a Device not yet asked
+    ///   can no longer approve this one, until the file is put back, and
+    ///   Copies on Devices that are gone count.
     TakeoverUnreadable,
     /// A kind this client does not know, from a newer Agent.
     #[default]
@@ -2604,9 +2612,9 @@ pub enum Reason {
     NoJoinRequestOut,
     /// The code was already typed back here (`JOIN_FAILED`).
     AlreadyTypedBack,
-    /// What this recovered Device waits to take over cannot be read from
-    /// its file, `path`, and the call may need it (`JOIN_FAILED`); see
-    /// `ProblemKind::TakeoverUnreadable`.
+    /// No Device asks to join with the code given to `approve`, and whether
+    /// it is this recovered Device's own cannot be told, as its file, `path`,
+    /// cannot be read (`JOIN_FAILED`); see `ProblemKind::TakeoverUnreadable`.
     TakeoverUnreadable,
     /// This recovered Device's request to the Device named is still
     /// waiting there, to be approved with its code (`JOIN_FAILED`).
