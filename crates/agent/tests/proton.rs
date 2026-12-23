@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceKey, Fact, Jobs, KeptInVaults, LibraryId, LibraryRule, OpBatch, Origin,
-    Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
+    Placements, RetiredStores, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
     AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, Next, ProblemKind, Reason,
@@ -4892,6 +4892,58 @@ async fn an_agent_stopped_while_a_client_waits_on_proton_stops_at_once_and_makes
         let left = std::fs::read_dir(dirs.home.join("proton-transfers")).unwrap();
         assert_eq!(left.count(), 0, "{method}");
     }
+}
+
+#[tokio::test]
+async fn an_agent_stopped_during_the_last_look_before_retiring_a_store_does_not_retire_it() {
+    let dirs = dirs();
+    let log = dirs.home.with_file_name("log");
+    let agent = started(
+        &dirs.home,
+        command(&dirs.home, &dirs.cli)
+            .envs([
+                ("FRIDRIVE_REACH_MS", "100"),
+                ("FRIDRIVE_RETIRE_MS", "5000"),
+                ("FRIDRIVE_RETIRE_NOTICE_MS", "5000"),
+            ])
+            .stderr(std::fs::File::create(&log).unwrap()),
+    )
+    .await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    given_to_proton(&mut client, &dirs, 1).await;
+
+    // Out of reach until it is about to be retired, then there again, but
+    // so slow that no call ends.
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    std::fs::write(dirs.watched.join("new.pdf"), b"new").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    status_until(&mut client, |s| {
+        s.alerts.iter().any(|a| a.kind == AlertKind::StoreRetiring)
+    })
+    .await;
+    let slow = ["hold", "hang", "hang-download"];
+    for held in slow {
+        std::fs::write(dirs.account.join(held), b"").unwrap();
+    }
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    let before = calls(&dirs).len();
+    until("the last look", || {
+        (calls(&dirs)[before..].iter())
+            .any(|c| c.starts_with("filesystem download") && c.contains("/fridrive-store "))
+    })
+    .await;
+    agent.stop(false).await;
+    let retired = catalog(&dirs.home).read(RetiredStores).unwrap();
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(retired.is_empty(), "{said}");
+
+    // The next Agent reaches it, and goes on with it.
+    for held in slow {
+        std::fs::remove_file(dirs.account.join(held)).unwrap();
+    }
+    let _agent = start(&dirs.home, &dirs.cli).await;
+    every_version_has(&dirs.home, 2, 2).await;
 }
 
 #[tokio::test]

@@ -306,6 +306,8 @@ impl CatalogCopies {
             Err(Failed::Store(e)) => {
                 let why = e.to_string();
                 match store.reach() {
+                    // The Agent stops: whether it is there is not known.
+                    Err(fridrive_store::Error::Stopped) => {}
                     Err(gone) => {
                         self.health.store_failed(id, &gone);
                         lock(&self.failed).unreached.insert(id, gone.to_string());

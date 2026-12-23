@@ -1584,7 +1584,8 @@ impl Try {
             let n = get.pack;
             if damaged.iter().any(|d| d.pack == n) {
                 match get.answer.try_recv() {
-                    Err(oneshot::error::TryRecvError::Empty) => return true,
+                    // Closed as the Agent stops, which is no answer either.
+                    Err(_) => return true,
                     Ok(Ok(Found::Whole(bytes))) => {
                         whole.insert(n, (id, bytes));
                     }
@@ -1604,9 +1605,6 @@ impl Try {
                             asks.failed(id);
                             again.retain(|(store, _)| *store != id);
                         }
-                    }
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        failed.insert(id);
                     }
                 }
             }
@@ -2382,7 +2380,8 @@ impl Mover {
                 return false;
             }
             match answer.try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => return true,
+                // Closed as the Agent stops, which is no answer either.
+                Err(_) => return true,
                 Ok(Ok(listed)) => {
                     let vault = lock(&shared.vault);
                     let before = look.len();
@@ -2408,9 +2407,6 @@ impl Mover {
                     );
                     asks.failed(id);
                 }
-                // Ended as the Agent stops, which is no failure: the time
-                // kept before it was asked stands.
-                Err(oneshot::error::TryRecvError::Closed) => {}
             }
             false
         });
@@ -3303,9 +3299,14 @@ impl Mover {
             // was stopped is not known to be back until it is. After the
             // only-Copy check, so a Store kept for that is not asked again
             // at every look, which for Proton is a call over the network.
-            if store.reach().is_ok() {
-                health.store_seen(id);
-                continue;
+            match store.reach() {
+                Ok(()) => {
+                    health.store_seen(id);
+                    continue;
+                }
+                // The Agent stops: no answer, so the next one asks.
+                Err(fridrive_store::Error::Stopped) => continue,
+                Err(_) => {}
             }
             let recorded = tokio::runtime::Handle::current().block_on(
                 (shared.catalog).record(Origin::Automatic, vec![Fact::StoreRetired { store: id }]),

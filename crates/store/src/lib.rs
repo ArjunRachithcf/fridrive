@@ -446,12 +446,14 @@ impl Store for LocalDisk {
     /// while no put runs, so no partial file in use is removed, whatever
     /// the disk's clock says.
     ///
-    /// The folder is held open throughout, each file is looked at in it,
+    /// The folder is held open throughout, each pack is looked at in it,
     /// and its marker is read in it last. So a file that is gone was
     /// deleted meanwhile, as an old Catalog Copy is, and is left out, while
     /// a disk that went away, or an empty mountpoint opened in its place,
     /// fails the listing instead of making it empty or short: a folder held
     /// open never becomes another one, and FriDrive never deletes a marker.
+    /// What a file system leaves out itself, as FAT on Linux may for a part
+    /// of the folder it cannot read, is not found out.
     fn list(&self) -> Result<Vec<Listed>> {
         use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat};
         let io = |e: rustix::io::Errno| self.io(e.into());

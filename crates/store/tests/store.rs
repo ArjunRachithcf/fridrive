@@ -764,6 +764,33 @@ fn a_proton_call_told_to_stop_ends_alone_and_tells_nothing_of_the_store() {
 }
 
 #[test]
+fn a_proton_call_whose_cli_a_signal_ended_just_before_the_stop_counts_as_stopped() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    for how in ["signal", "exit"] {
+        std::fs::write(account.path().join("ended-by"), how).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = store.stopped_by(stop.clone());
+        let before = (calls(&account).iter())
+            .filter(|c| c.starts_with("filesystem list"))
+            .count();
+        let ending = std::thread::spawn(move || stopped.list().err());
+        called(&account, "filesystem list", before + 1);
+        // Told to stop a moment later, unless the call gave up before.
+        let since = Instant::now();
+        while !ending.is_finished() && since.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let ended = ending.join().unwrap();
+        assert!(matches!(ended, Some(Error::Stopped)), "{how}: {ended:?}");
+
+        // Not told to, it is a failure as any other.
+        assert!(matches!(store.list(), Err(Error::Failed(_))), "{how}");
+    }
+}
+
+#[test]
 fn a_proton_upload_reported_in_a_way_not_understood_never_counts_as_put() {
     let (account, cli) = proton_account(true);
     let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();

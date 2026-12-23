@@ -47,7 +47,9 @@ const META_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long after the CLI was ended by a signal FriDrive may be told to
 /// stop for that call to count as stopped.
-const TOLD_TOO: Duration = Duration::from_millis(100);
+const TOLD_TOO: Duration = Duration::from_secs(1);
+/// What a program that handles SIGINT or SIGTERM exits with by custom.
+const ENDED: [i32; 2] = [130, 143];
 
 /// The Proton Drive CLI, and how it is run.
 #[derive(Clone)]
@@ -368,8 +370,11 @@ impl ProtonDrive {
         }
         // A service manager, or Ctrl-C in a terminal, ends the CLI as it
         // ends FriDrive, which may be told a moment later.
-        if status.signal().is_some() && !stopped() {
-            std::thread::sleep(TOLD_TOO);
+        if status.signal().is_some() || status.code().is_some_and(|c| ENDED.contains(&c)) {
+            let ended = Instant::now();
+            while !stopped() && ended.elapsed() < TOLD_TOO {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if stopped() {
             return Err(Cli::Stopped);
