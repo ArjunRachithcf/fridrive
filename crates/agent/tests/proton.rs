@@ -3920,6 +3920,40 @@ async fn a_recovered_device_releases_no_kept_copy_while_its_takeover_waits() {
     held_by(&r_home, &[proton]).await;
 }
 
+#[tokio::test]
+async fn a_takeover_that_cannot_be_read_is_gone_on_without_once_the_lost_device_is_removed() {
+    let dirs = dirs();
+    let (r, r_home, _, a_id) = recovered_from_lost_a(&dirs, TWO_COPIES).await;
+    let mut r_client = r.client().await;
+    r_client
+        .set_rule(Rule {
+            min_copies: 3,
+            ..TWO_COPIES
+        })
+        .await
+        .unwrap();
+    every_version_has(&r_home, 1, 3).await;
+    let file = r_home.join("takeover");
+    std::fs::write(&file, b"{\"code\":\"123").unwrap();
+    // While it cannot be read, no Copy is released, as while it waits.
+    r_client.set_rule(TWO_COPIES).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(holders(&r_home)[0].len(), 3);
+
+    // As `fri status` says to: A, gone, is removed, its Store is added
+    // again, and only then the file is moved away.
+    r_client.remove_device(&a_id).await.unwrap();
+    r_client.add_proton_store(FOLDER).await.unwrap();
+    assert!(file.exists());
+    std::fs::rename(&file, r_home.join("away")).unwrap();
+    let status = r_client.status().await.unwrap();
+    assert!(status.why_incomplete.is_empty(), "{status:#?}");
+    assert_eq!(proton_of(&status).device, None, "{status:#?}");
+    // R's Vault keeps the Copy that A's no longer counts for.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(holders(&r_home)[0].len(), 2);
+}
+
 /// Waits until the fake CLI has been asked to download a file.
 async fn downloading(dirs: &Dirs) {
     let deadline = Instant::now() + Duration::from_secs(30);

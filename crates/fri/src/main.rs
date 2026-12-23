@@ -297,6 +297,7 @@ fn render_error(e: &RpcError) -> String {
         (None, Reason::SameDisk, Some(path)) => {
             format!(": `fri store add --same-disk {}`", path.display())
         }
+        (None, Reason::TakeoverUnreadable, _) => "; `fri status` says what to do".into(),
         (None, _, _) if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
         (None, _, _) => String::new(),
     };
@@ -1823,6 +1824,13 @@ fn render(status: &Status) -> String {
     let health = match status.health {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
         Health::Ok => "ok",
+        Health::Incomplete
+            if (status.why_incomplete.iter())
+                .all(|p| p.kind == ProblemKind::TakeoverUnreadable)
+                && !status.why_incomplete.is_empty() =>
+        {
+            "a file of the Agent cannot be read"
+        }
         Health::Incomplete => "some Files or folders are not being recorded",
         Health::Stopped => "stopped: this Device records nothing",
         Health::Other => "not known to this `fri`: update FriDrive here to see it",
@@ -1985,6 +1993,18 @@ fn render_problem(problem: &Problem) -> String {
             "Device {} says this Device was removed from the Library; if so, it stops once \
              it sees the removal, and joins again with `fri join`",
             short(by)
+        ),
+        (ProblemKind::TakeoverUnreadable, Some(file), _) => format!(
+            "{0} cannot be read. It says what this Device, once recovered, waits to take over; \
+             until it is gone, this Device releases no Copy and writes to no other Device's \
+             Store. To go on without it:\n    \
+             1. run `fri devices`, and `fri devices remove <device>` for each Device there \
+             that is gone for good, but none that still runs;\n    \
+             2. run `fri store add --proton <folder>` for each Proton Drive folder a removed \
+             Device reached;\n    \
+             3. only then move the file away. Moved before, Copies on Devices that are gone \
+             still count, and this Device may release one still needed.",
+            file.display()
         ),
         _ => problem.what.clone(),
     }

@@ -58,6 +58,15 @@ impl Pending {
         })
     }
 
+    /// Whether the code, and each Store and Device, is one.
+    fn whole(&self) -> bool {
+        self.code.len() == 6
+            && self.code.bytes().all(|b| b.is_ascii_digit())
+            && self.stores().len() == self.stores.len()
+            && self.lost().len() == self.lost.len()
+            && self.approved().len() == self.approved.len()
+    }
+
     /// The Devices taken as lost at recovery.
     pub fn lost(&self) -> Vec<DeviceId> {
         devices(&self.lost)
@@ -99,17 +108,20 @@ fn devices(keys: &[String]) -> Vec<DeviceId> {
 
 pub(crate) const FILE: &str = "takeover";
 
-fn path(home: &Path) -> PathBuf {
+pub(crate) fn path(home: &Path) -> PathBuf {
     home.join(FILE)
 }
 
-/// The takeover waiting in `home`, if any.
+/// The takeover waiting in `home`, if any. One damaged so that its code,
+/// a Store or a Device is none is not read in part.
 pub fn read(home: &Path) -> Result<Option<Pending>, String> {
     let path = path(home);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("cannot read {}: {e}", path.display())),
+        Ok(bytes) => match serde_json::from_slice::<Pending>(&bytes) {
+            Ok(pending) if pending.whole() => Ok(Some(pending)),
+            Ok(_) => Err(format!("cannot read {}: it is damaged", path.display())),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }

@@ -1053,6 +1053,37 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A watched folder gone missing is said with the command that adds it
 /// again, though the Agent names none (ADR 0026).
 #[test]
+fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    assert!(common::init(home.path()).status.success());
+    let file = home.path().join("takeover");
+    std::fs::write(&file, b"{").unwrap();
+
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains("Health:   a file of the Agent cannot be read\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("  {} cannot be read. ", file.display())),
+        "{shown}"
+    );
+    let steps = [
+        "fri devices remove",
+        "fri store add --proton",
+        "move the file",
+    ];
+    let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
+    assert!(at.is_sorted(), "{shown}");
+
+    let refused = fri(home.path(), &["approve", "123-456"]);
+    assert!(!refused.status.success());
+    let err = text(refused.stderr);
+    assert!(err.contains("`fri status` says what to do"), "{err}");
+}
+
+#[test]
 fn a_missing_watched_folder_is_said_with_the_command_that_adds_it_again() {
     let root = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(root.path()).unwrap();

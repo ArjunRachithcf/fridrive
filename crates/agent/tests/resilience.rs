@@ -8,7 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_protocol::{
-    Client, FailingKind, Status, StoreEntry, StoreStatus, SyncStatus, socket_path,
+    Client, ClientError, FailingKind, Health, ProblemKind, Reason, Status, StoreEntry, StoreStatus,
+    SyncStatus, socket_path,
 };
 
 struct RunningAgent {
@@ -878,20 +879,57 @@ async fn a_torn_health_file_does_not_keep_the_agent_from_starting() {
 
 #[tokio::test]
 async fn a_torn_takeover_does_not_keep_the_agent_from_starting_nor_goes_unsaid() {
-    for torn in [&b""[..], b"{\"code\":\"123"] {
+    let reason = |e: ClientError| match e {
+        ClientError::Rpc(e) => (e.reason(), e.data.and_then(|d| d.path)),
+        e => panic!("{e}"),
+    };
+    // The last is whole JSON, but damaged: its code is none.
+    let damaged = b"{\"code\":\"12\",\"stores\":[]}";
+    for torn in [&b""[..], b"{\"code\":\"123", damaged] {
         let d = dirs();
         let agent = start(&d.home, 60_000).await;
-        agent.client().await.init().await.unwrap();
+        let mut client = agent.client().await;
+        client.init().await.unwrap();
+        client.confirm_phrase().await.unwrap();
+        drop(client);
         drop(agent);
 
         // A takeover cut short is neither dropped nor taken as none: the
-        // Agent starts, keeps the file, and says it cannot read it.
+        // Agent starts, keeps the file, and `status` answers, naming it.
         let file = d.home.join("takeover");
         std::fs::write(&file, torn).unwrap();
         let agent = start(&d.home, 60_000).await;
-        let error = agent.client().await.status().await.unwrap_err();
-        assert!(error.to_string().contains("takeover"), "{error}");
+        let mut client = agent.client().await;
+        let status = client.status().await.unwrap();
+        assert_eq!(status.takeover, None);
+        assert_eq!(status.health, Health::Incomplete);
+        let [problem] = &status.why_incomplete[..] else {
+            panic!("{status:#?}")
+        };
+        assert_eq!(problem.kind, ProblemKind::TakeoverUnreadable);
+        assert_eq!(problem.path.as_ref(), Some(&file));
+        assert!(!problem.what.contains("fri "), "{problem:?}");
+        client.add_store(&d.disk, true).await.unwrap();
+
+        // Only what may need the takeover is refused: a code no Device
+        // asks to join with may be the takeover's.
+        let unreadable = (Reason::TakeoverUnreadable, Some(file.clone()));
+        let refused = client.approve("123-456", None).await.unwrap_err();
+        assert_eq!(reason(refused), unreadable);
+        let ticket = client.invite().await.unwrap().ticket;
+        assert_eq!(reason(client.join(&ticket).await.unwrap_err()), unreadable);
+        // A joining Device is approved as ever.
+        let b = start(&d.home.with_file_name("b"), 60_000).await;
+        let mut b_client = b.client().await;
+        let code = b_client.join(&ticket).await.unwrap().code;
+        client.approve(&code, None).await.unwrap();
+        b_client.join_finish().await.unwrap();
+        assert_eq!(client.status().await.unwrap().devices, 2);
         assert_eq!(std::fs::read(&file).unwrap(), torn);
-        agent.client().await.add_store(&d.disk, true).await.unwrap();
+
+        // Moved away by the user, all is well again.
+        std::fs::rename(&file, file.with_file_name("away")).unwrap();
+        let status = client.status().await.unwrap();
+        assert_eq!(status.health, Health::Ok, "{status:#?}");
     }
 }

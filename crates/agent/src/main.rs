@@ -232,6 +232,25 @@ impl Agent {
                 ),
             });
         }
+        let takeover = match library.pending_takeover() {
+            Ok(pending) => library.takeover(pending).map_err(internal)?,
+            // Said, never taken as none, and the rest of `status` still
+            // answers (#225). First, as a client may show only the first few.
+            Err(why) => {
+                let problem = Problem {
+                    kind: ProblemKind::TakeoverUnreadable,
+                    path: Some(takeover::path(&self.home)),
+                    device: None,
+                    what: format!(
+                        "{why}; it says what this Device, once recovered, waits to take over, \
+                         so while it is there unread this Device releases no Copy and writes \
+                         to no other Device's Store"
+                    ),
+                };
+                problems.insert(0, problem);
+                None
+            }
+        };
         let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
@@ -261,7 +280,7 @@ impl Agent {
             why_incomplete: problems,
             stopped,
             why_stopped,
-            takeover: library.takeover().map_err(internal)?,
+            takeover,
             pinned: library.health.pinned(),
             old_chunk_wait: library.health.old_chunk_wait(),
             joins_asked: joins_asked(library).map_err(internal)?,
@@ -1353,7 +1372,9 @@ impl Agent {
             {
                 return Ok(None);
             }
-            let Some(pending) = library.pending_takeover().map_err(internal)? else {
+            let Some(pending) =
+                (library.pending_takeover()).map_err(|why| takeover_unreadable(&self.home, why))?
+            else {
                 return Ok(None);
             };
             let links = library.links.clone();
@@ -1553,40 +1574,45 @@ impl Agent {
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {
         let Approve { code, replacing } = parse(params)?;
+        // Why this Device's own takeover cannot be read, if so: the code may
+        // still be a joining Device's, which needs none of it (#225).
+        let mut unreadable = None;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() => {
-                if let Some(taken_over) = library
-                    .take_over(Confirm::Typed(&code))
-                    .await
-                    .map_err(internal)?
-                {
-                    return to_value(Approved {
-                        device: library.device.to_string(),
-                        replaced: None,
-                        taken_over: taken_over.stores,
-                        taken_over_stores: taken_over.waiting,
-                        confirmed: true,
-                        gives_up: Vec::new(),
-                        gives_up_stores: Vec::new(),
-                    });
-                }
-                if let Some(pending) = library.pending_takeover().map_err(internal)?
-                    && pending.typed
-                    && pending.matches(&code)
-                {
-                    return Err(rpc_error(
-                        RpcError::JOIN_FAILED,
-                        Reason::AlreadyTypedBack,
-                        "this code was already typed back here, so recovery is confirmed; \
-                         a Device of this Library still running approves this one with it \
-                         when this one asks it to join",
-                    )
-                    .next(Next::Join {
-                        through: Vec::new(),
-                    }));
+                match library.pending_takeover() {
+                    Ok(pending) => {
+                        if let Some(taken_over) = library
+                            .take_over(Confirm::Typed(&code))
+                            .await
+                            .map_err(internal)?
+                        {
+                            return to_value(Approved {
+                                device: library.device.to_string(),
+                                replaced: None,
+                                taken_over: taken_over.stores,
+                                taken_over_stores: taken_over.waiting,
+                                confirmed: true,
+                                gives_up: Vec::new(),
+                                gives_up_stores: Vec::new(),
+                            });
+                        }
+                        if pending.is_some_and(|p| p.typed && p.matches(&code)) {
+                            return Err(rpc_error(
+                                RpcError::JOIN_FAILED,
+                                Reason::AlreadyTypedBack,
+                                "this code was already typed back here, so recovery is \
+                                 confirmed; a Device of this Library still running approves \
+                                 this one with it when this one asks it to join",
+                            )
+                            .next(Next::Join {
+                                through: Vec::new(),
+                            }));
+                        }
+                    }
+                    Err(why) => unreadable = Some(why),
                 }
                 (
                     library.links.clone(),
@@ -1632,11 +1658,19 @@ impl Agent {
                     gives_up_stores: gives_up,
                 })
             }
-            Err(link::Refusal::NotFound) => Err(rpc_error(
-                RpcError::NOT_FOUND,
-                Reason::NoSuchJoinRequest,
-                format!("no Device is asking to join with the code {code}"),
-            )),
+            Err(link::Refusal::NotFound) => {
+                let none = format!("no Device is asking to join with the code {code}");
+                Err(match unreadable {
+                    None => rpc_error(RpcError::NOT_FOUND, Reason::NoSuchJoinRequest, none),
+                    Some(why) => takeover_unreadable(
+                        &self.home,
+                        format!(
+                            "{none}, and whether it is the code of this Device's own recovery \
+                             cannot be told: {why}"
+                        ),
+                    ),
+                })
+            }
             Err(link::Refusal::Failed(why)) => Err(join_failed(why)),
             Err(link::Refusal::ReplacesNone(why)) => {
                 Err(rpc_error(RpcError::JOIN_FAILED, Reason::ReplacesNone, why)
@@ -3099,6 +3133,11 @@ fn no_library() -> RpcError {
         Reason::NoLibrary,
         "there is no Library on this Device yet",
     )
+}
+
+/// What needs the takeover in `home`, which cannot be read, is refused.
+fn takeover_unreadable(home: &Path, why: String) -> RpcError {
+    rpc_error(RpcError::JOIN_FAILED, Reason::TakeoverUnreadable, why).path(takeover::path(home))
 }
 
 fn internal(why: impl std::fmt::Display) -> RpcError {

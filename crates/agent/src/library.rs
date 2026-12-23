@@ -563,8 +563,9 @@ impl Library {
     /// any (ADR 0023). One whose code was typed back waits no more.
     /// One left with no Store waiting and no Device unconfirmed, as once
     /// the last of them was removed or retired, is over, and ends here.
-    pub fn takeover(&self) -> Result<Option<Takeover>, String> {
-        let Some(pending) = takeover::read(&self.home)? else {
+    /// `pending` is what `pending_takeover` read.
+    pub fn takeover(&self, pending: Option<Pending>) -> Result<Option<Takeover>, String> {
+        let Some(pending) = pending else {
             return Ok(None);
         };
         // A Store retired since is left out of what waits (ADR 0024).
