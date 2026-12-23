@@ -1238,37 +1238,55 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
     assert!(rule.contains("at least 3 Copies"), "{rule}");
 }
 
-/// Said by an Agent only on a recovered Device whose takeover file was
-/// moved away too early, which `crates/agent/tests/proton.rs` covers.
+/// Said by an Agent only on a recovered Device another one refuses, which
+/// `crates/agent/tests/proton.rs` covers.
 #[test]
 fn a_device_not_approved_by_another_is_said_with_how_to_be_approved() {
-    let home = tempfile::tempdir().unwrap();
-    let by = "ab".repeat(32);
-    fake_agent(
-        home.path(),
-        serde_json::json!({
-            "health": "incomplete",
-            "problems": ["said by the Agent"],
-            "why_incomplete": [
-                {"kind": "not_approved_by", "device": by, "what": "said by the Agent"}
-            ],
-        }),
-    );
-    let shown = text(fri(home.path(), &["status"]).stdout);
-    assert!(
-        shown.contains("Health:   apart from another Device of the Library\n"),
-        "{shown}"
-    );
-    assert!(
-        shown.contains("Device abababab says this Device is not approved"),
-        "{shown}"
-    );
-    let steps = [
-        "put it back",
+    let shown = |path: Option<&str>| {
+        let home = tempfile::tempdir().unwrap();
+        let mut problem = serde_json::json!({
+            "kind": "not_approved_by", "device": "ab".repeat(32), "what": "said by the Agent"
+        });
+        if let Some(path) = path {
+            problem["path"] = path.into();
+        }
+        fake_agent(
+            home.path(),
+            serde_json::json!({
+                "health": "incomplete",
+                "problems": ["said by the Agent"],
+                "why_incomplete": [problem],
+            }),
+        );
+        text(fri(home.path(), &["status"]).stdout)
+    };
+    let in_order = |shown: &str, steps: &[&str]| {
+        let at: Vec<usize> = (steps.iter())
+            .map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")))
+            .collect();
+        assert!(at.is_sorted(), "{shown}");
+    };
+    let always = [
+        "Health:   apart from another Device of the Library\n",
+        "Device abababab says this Device is not approved",
+        "Do not remove Device abababab while it still runs",
+        "If it has itself stopped",
         "fri invite",
         "fri join <ticket>",
         "fri approve",
     ];
-    let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
-    assert!(at.is_sorted(), "{shown}");
+    let there = shown(None);
+    in_order(&there, &always);
+    assert!(!there.contains("put it back"), "{there}");
+
+    let missing = shown(Some("/agent/takeover"));
+    in_order(&missing, &always);
+    in_order(
+        &missing,
+        &[
+            "If /agent/takeover was moved away, put it back",
+            "stop the Agent, move its folder /agent aside",
+            "fri invite",
+        ],
+    );
 }

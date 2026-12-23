@@ -2006,14 +2006,32 @@ fn render_problem(problem: &Problem) -> String {
              it sees the removal, and joins again with `fri join`",
             short(by)
         ),
-        (ProblemKind::NotApprovedBy, _, Some(by)) => format!(
-            "Device {} says this Device is not approved in the Library, and no other Device \
-             approved it, so the two do not sync. If the file `takeover` was moved out of the \
-             Agent's folder here, put it back. Then run `fri invite` there, \
-             `fri join <ticket>` here, then the `fri approve` command it shows, there. A \
-             Device recovered from disks alone has no such file, and cannot be approved.",
-            short(by)
-        ),
+        (ProblemKind::NotApprovedBy, missing, Some(by)) => {
+            let by = short(by);
+            let mut out = format!(
+                "Device {by} says this Device is not approved in the Library, and no Device \
+                 it knows approved it, so the two do not sync. Do not remove Device {by} \
+                 while it still runs: it would not learn of it, and would keep writing to its \
+                 Stores. If it has itself stopped, do first what its own `fri status` says."
+            );
+            if let Some(file) = missing {
+                out.push_str(&format!(
+                    "\n    If {} was moved away, put it back. If it is lost, or this Device was \
+                     recovered from disks alone and never had it, Device {by} cannot approve \
+                     this one. Set this one up again as a new Device instead: stop the Agent, \
+                     move its folder {} aside, start the Agent, join as below, and add your \
+                     folders and Stores again. Keep the old folder, as only it holds what only \
+                     this Device recorded.",
+                    file.display(),
+                    file.parent().unwrap_or(file).display()
+                ));
+            }
+            out.push_str(
+                "\n    To be approved, run `fri invite` there, `fri join <ticket>` here, then \
+                 the `fri approve` command it shows, there.",
+            );
+            out
+        }
         (ProblemKind::TakeoverUnreadable, Some(file), _) => format!(
             "{0} cannot be read. It holds what this recovered Device waited for before it \
              takes over other Devices' Stores. While the file is there, this Device frees no \

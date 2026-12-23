@@ -4287,8 +4287,26 @@ async fn a_device_apart_from_a_running_one_says_so_once_nothing_waits_and_until_
     let status = r_client.status().await.unwrap();
     assert_eq!(status.health, Health::Incomplete);
     assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
-    let what = &status.why_incomplete[0].what;
-    assert!(!what.contains("fri "), "{what}");
+    let problem = &status.why_incomplete[0];
+    assert!(!problem.what.contains("fri "), "{problem:?}");
+    // `join` needs the file put back.
+    assert_eq!(problem.path.as_ref(), Some(&file));
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let error = rpc_error(r_client.join(&ticket).await.unwrap_err());
+    assert_eq!(error.code, RpcError::LIBRARY_EXISTS, "{}", error.message);
+
+    // N joins through R and so approves it, which A never hears.
+    let n = start(&dirs.home.with_file_name("n"), &dirs.cli).await;
+    let mut n_client = n.client().await;
+    let ticket = r_client.invite().await.unwrap().ticket;
+    let code = n_client.join(&ticket).await.unwrap().code;
+    let n_id = r_client.approve(&code, None).await.unwrap().device;
+    n_client.join_finish().await.unwrap();
+    let status = status_until(&mut r_client, |s| {
+        (s.syncs.iter()).any(|s| s.device == n_id && s.last_sync_ms.is_some())
+    })
+    .await;
+    assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
 
     // Put back, A can approve R, and R is apart no more.
     std::fs::rename(&away, &file).unwrap();
@@ -4298,9 +4316,31 @@ async fn a_device_apart_from_a_running_one_says_so_once_nothing_waits_and_until_
     r_client.join_finish().await.unwrap();
     r_client.remove_device(&c_id).await.unwrap();
     std::fs::rename(&file, &away).unwrap();
-    status_until(&mut a_client, |s| s.devices == 2).await;
-    let status = r_client.status().await.unwrap();
+    // A lists itself, R and N.
+    let on_a = |s: &Status| s.devices == 3 && s.syncs.iter().any(|s| s.device == n_id);
+    status_until(&mut a_client, on_a).await;
+    let status = status_until(&mut r_client, |s| s.why_incomplete.is_empty()).await;
     assert_eq!(status.health, Health::Ok, "{status:#?}");
+}
+
+#[tokio::test]
+async fn a_device_whose_code_was_typed_back_while_another_runs_says_so_until_it_is_approved() {
+    let dirs = dirs();
+    let (a, _, _, r, takeover) = recovered_while_a_runs(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    let a_id = this_device(&mut a_client).await;
+    turned_away(&mut r_client, &mut a_client).await;
+    r_client.approve(&takeover.code, None).await.unwrap();
+    let status = r_client.status().await.unwrap();
+    assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
+    // The file is there, so `join` works as it is.
+    assert_eq!(status.why_incomplete[0].path, None);
+
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = r_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    status_until(&mut r_client, |s| s.why_incomplete.is_empty()).await;
 }
 
 #[tokio::test]

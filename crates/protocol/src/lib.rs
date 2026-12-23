@@ -1920,7 +1920,7 @@ pub struct Problem {
     #[serde(default)]
     pub kind: ProblemKind,
     /// The watched folder, or the folder or File in one, it is about; or
-    /// the Agent's own file, for `TakeoverUnreadable`.
+    /// the Agent's own file, for `TakeoverUnreadable` and `NotApprovedBy`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1980,12 +1980,19 @@ pub enum ProblemKind {
     /// it needs.
     TakeoverUnreadable,
     /// `Problem::device` says this Device is not approved in the Library,
-    /// and no other Device approved it, so the two do not sync and nothing
-    /// will end that by itself: this Device recovered the Library, and that
-    /// one still runs. Not said while `Status::takeover` waits for its code
-    /// or cannot be read, which say what to do. That Device approves this
-    /// one (`invite` there, `join` here, `approve` there), which takes the
-    /// recovery's `takeover` file: put back first if it was moved away.
+    /// and no Device it knows approved it, so the two do not sync and
+    /// nothing will end that by itself: this Device recovered the Library,
+    /// and that one still runs. Not said while `Status::takeover` waits for
+    /// its code or cannot be read, which say what to do.
+    ///
+    /// Without `Problem::path`, that Device can approve this one now
+    /// (`invite` there, `join` here, `approve` there), once it has joined
+    /// again if it has itself stopped. With it, `join` is refused: the
+    /// recovery's file is not at that path. Moved away, it is put back
+    /// first. Lost, or never there as after a recovery from disks alone,
+    /// this Device is set up again as a new one, joining through that one.
+    /// That Device is never removed while it still runs: it would not learn
+    /// of it, and would keep writing to its Stores.
     NotApprovedBy,
     /// A kind this client does not know, from a newer Agent.
     #[default]

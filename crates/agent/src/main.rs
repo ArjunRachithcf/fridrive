@@ -237,21 +237,21 @@ impl Agent {
             Ok(pending) => {
                 let takeover = library.takeover(pending).map_err(internal)?;
                 // While it waits, that others do not know this Device yet
-                // is as it should be. Once another Device's approval of it
-                // is held here, the rest learn of it by syncing (#247).
-                if takeover.is_none()
-                    && stopped.is_none()
-                    && !library.never_approved().map_err(internal)?
-                    && !library.catalog.approved_by_another().map_err(internal)?
-                {
+                // is as it should be.
+                if takeover.is_none() && stopped.is_none() {
+                    let file = takeover::path(&self.home);
                     for by in library.links.not_approved_by() {
+                        // An approval may only be on its way there (#247).
+                        if !library.catalog.apart_from(by).map_err(internal)? {
+                            continue;
+                        }
                         problems.push(Problem {
                             kind: ProblemKind::NotApprovedBy,
-                            path: None,
+                            path: (!file.exists()).then(|| file.clone()),
                             device: Some(by.to_string()),
                             what: format!(
                                 "Device {} says this Device is not approved in the Library, \
-                                 and no other Device approved it, so the two do not sync",
+                                 and no Device it knows approved it, so the two do not sync",
                                 &by.to_string()[..8]
                             ),
                         });

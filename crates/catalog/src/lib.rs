@@ -2352,12 +2352,14 @@ impl Catalog {
         stopped(&db, &standing, self.key.device())
     }
 
-    /// Whether this Catalog holds another Device's approval of this one.
-    /// Without it, as on the Device that made the Library or one that
-    /// recovered it, no other Device learns of this one by syncing.
-    pub fn approved_by_another(&self) -> Result<bool> {
+    /// Whether this Device recovered the Library and `other` does not count
+    /// it approved, nor will by syncing with any Device: going by every
+    /// approval held here, none leads from `other` to this one. One by a
+    /// Device that joined through this one does not, unless `other` counts
+    /// that one approved.
+    pub fn apart_from(&self, other: DeviceId) -> Result<bool> {
         let grants = standing::grants(&self.lock())?;
-        Ok(standing::approved_by_another(&grants, self.key.device()))
+        Ok(standing::apart(&grants, self.key.device(), other))
     }
 
     /// What this Catalog holds of each Device's changes, for another
