@@ -28,6 +28,8 @@
 #   hang-download  downloads wait while it is there, likewise
 #   hang-pack  downloads of packs, not Catalog Copies' (catalog-*), wait
 #              while it is there
+#   cut-pack   downloads of packs, not Catalog Copies', leave a byte less
+#              than the file and report it moved, as one cut off
 #   draft      files show no finished upload (no active revision)
 #   short      an upload of a pack, not a Catalog Copy's (catalog-*),
 #              leaves its file a byte short and reports it moved, as an
@@ -262,6 +264,10 @@ case "$1 $2" in
     esac
     f=$(resolve "$5") || { transfer 0 0; exit 1; }
     cp "$f" "$6/"
+    case "$(basename "$f")" in
+      catalog-*) ;;
+      *.pack) [ -e "$root/cut-pack" ] && head -c $(($(wc -c < "$f") - 1)) "$f" > "$6/$(basename "$f")" ;;
+    esac
     transfer 1 0
     ;;
   "filesystem trash")

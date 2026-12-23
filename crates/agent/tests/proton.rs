@@ -4624,16 +4624,13 @@ async fn a_late_answer_from_proton_leaves_a_pack_whole_again_as_it_is() {
     pack.reads_whole(&mut client, &dirs).await;
 }
 
-/// A disk that holds the pack too comes back while Proton is asked, and
-/// another pack found damaged has both looked at.
 #[tokio::test]
-async fn a_pack_mended_from_a_disk_meanwhile_ends_its_download_from_proton() {
+async fn a_disk_plugged_in_while_proton_is_asked_mends_a_pack_and_ends_its_download() {
     let dirs = dirs();
     let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
     let mut client = agent.client().await;
     needing_proton(&mut client).await;
-    let first = given_to_proton(&mut client, &dirs, 1).await;
-    let second = given_to_proton(&mut client, &dirs, 2).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
     client.add_store(&dirs.disk, true).await.unwrap();
     client
         .set_rule(Rule {
@@ -4643,31 +4640,56 @@ async fn a_pack_mended_from_a_disk_meanwhile_ends_its_download_from_proton() {
         })
         .await
         .unwrap();
-    every_version_has(&dirs.home, 2, 3).await;
+    every_version_has(&dirs.home, 1, 3).await;
     let away = dirs.disk.with_extension("away");
     std::fs::rename(&dirs.disk, &away).unwrap();
-    let disk_failing = |s: &Status| {
+    status_until(&mut client, |s| {
         (s.stores.iter())
             .any(|s| matches!(s.kind, StoreEntry::LocalDisk { .. }) && s.failing.is_some())
-    };
-    status_until(&mut client, disk_failing).await;
+    })
+    .await;
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+    copies_are(&dirs.home, &[2]).await;
+
+    // Mended, and its Copy recorded again, with Proton still slow, and its
+    // download ended.
+    std::fs::rename(&away, &dirs.disk).unwrap();
+    copies_are(&dirs.home, &[3]).await;
+    assert!(pack.is_whole());
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+    let into = pack.downloads(&dirs).remove(0);
+    until("its download ended", || !into.exists()).await;
+    assert_eq!(pack.asked(&dirs), 1);
+    let_downloads_go(&dirs);
+}
+
+/// The second pack was looked at as the try began, so it is neither read
+/// here nor its Versions looked up again before its download starts.
+#[tokio::test]
+async fn a_pack_waiting_for_proton_is_asked_for_in_turn_without_being_read_again() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let first = given_to_proton(&mut client, &dirs, 1).await;
+    let second = given_to_proton(&mut client, &dirs, 2).await;
     hang_downloads(&dirs);
     first.damaged(&mut client, &dirs).await;
     until("Proton asked", || first.asked(&dirs) == 1).await;
-
-    std::fs::rename(&away, &dirs.disk).unwrap();
-    status_until(&mut client, |s| !disk_failing(s)).await;
     second.damaged(&mut client, &dirs).await;
-    // Both mended, and their Copies recorded again, with Proton still slow,
-    // and its download for the first ended.
-    copies_are(&dirs.home, &[3, 3]).await;
-    assert!(first.is_whole() && second.is_whole());
-    // The Alert ended before the Copies counted again.
-    assert_eq!(unmended(&client.status().await.unwrap()), None);
-    let into = first.downloads(&dirs).remove(0);
-    until("its download ended", || !into.exists()).await;
-    assert_eq!((first.asked(&dirs), second.asked(&dirs)), (1, 0));
+    copies_are(&dirs.home, &[1, 1]).await;
+    let unreadable = Mode::set(&second.in_vault, 0o000);
+    if std::fs::File::open(&second.in_vault).is_ok() {
+        eprintln!("skipped: run as root, which every permission lets through");
+        return;
+    }
     let_downloads_go(&dirs);
+    until("the second asked for", || second.asked(&dirs) == 1).await;
+    drop(unreadable);
+    copies_are(&dirs.home, &[2, 2]).await;
+    assert!(first.is_whole() && second.is_whole());
 }
 
 /// Its copy, told whole by its hash, is as good as before.
@@ -5010,7 +5032,7 @@ async fn planning_goes_on_while_proton_is_listed_for_an_unmended_pack() {
 }
 
 #[tokio::test]
-async fn a_listing_of_proton_that_fails_is_made_again_within_an_hour() {
+async fn a_listing_of_proton_that_fails_is_made_again_in_an_hour_then_less_and_less_often() {
     let dirs = dirs();
     let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
     let mut client = agent.client().await;
@@ -5027,12 +5049,174 @@ async fn a_listing_of_proton_that_fails_is_made_again_within_an_hour() {
     let marker = dirs.proton().join("fridrive-store");
     std::fs::rename(&marker, dirs.account.join("marker")).unwrap();
     a_day_later(&dirs.home, false);
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    listed_again_in(&dirs.home, DAY / 24).await;
+    drop(agent);
+    // Failing again and again, it waits twice as long each time.
+    a_day_later(&dirs.home, false);
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    listed_again_in(&dirs.home, DAY / 12).await;
+    drop(agent);
+    // Up to a day.
+    a_day_later(&dirs.home, false);
+    let mut kept = asks(&dirs.home);
+    for wait in kept["failing"].as_object_mut().unwrap().values_mut() {
+        *wait = (DAY - 1).into();
+    }
+    std::fs::write(dirs.home.join("asked-again.json"), kept.to_string()).unwrap();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    listed_again_in(&dirs.home, DAY).await;
+    drop(agent);
+
+    // Answered, it has failed no more.
+    std::fs::rename(dirs.account.join("marker"), &marker).unwrap();
+    a_day_later(&dirs.home, false);
     let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
-    until("listed again in an hour", || {
-        let next = listed_next(&dirs.home).unwrap();
-        next > now_ms() + DAY / 48 && next <= now_ms() + DAY / 24
+    until("no failure kept", || {
+        asks(&dirs.home)["failing"].as_object().unwrap().is_empty()
     })
     .await;
+    assert!(!pack.is_whole());
+}
+
+/// Waits until Proton is to be listed again `wait` from now, and no sooner
+/// than three quarters of it.
+async fn listed_again_in(home: &Path, wait: u64) {
+    until(&format!("listed again in {wait} ms"), || {
+        let next = listed_next(home).unwrap();
+        next > now_ms() + wait / 4 * 3 && next <= now_ms() + wait
+    })
+    .await;
+}
+
+/// Another mode for a file or folder until dropped, so a test that fails
+/// leaves nothing that cannot be deleted.
+struct Mode(PathBuf, std::fs::Permissions);
+
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Mode {
+        use std::os::unix::fs::PermissionsExt;
+        let before = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Mode(path.to_owned(), before)
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, self.1.clone());
+    }
+}
+
+/// Has Proton left without the pack a first time, so it is left unmended,
+/// then hold it again, a day later, with the Agent stopped.
+async fn unmended_then_there(dirs: &Dirs) -> Given {
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, dirs, 1).await;
+    std::fs::remove_file(&pack.in_proton).unwrap();
+    pack.damaged(&mut client, dirs).await;
+    status_until(&mut client, |s| unmended(s) == Some(true)).await;
+    until("the next ask kept", || listed_next(&dirs.home).is_some()).await;
+    drop(client);
+    drop(agent);
+    std::fs::write(&pack.in_proton, &pack.whole).unwrap();
+    a_day_later(&dirs.home, false);
+    pack
+}
+
+#[tokio::test]
+async fn a_download_cut_off_is_made_again_within_an_hour_not_a_day() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    std::fs::write(dirs.account.join("cut-pack"), b"").unwrap();
+    pack.damaged(&mut client, &dirs).await;
+    status_until(&mut client, |s| unmended(s) == Some(true)).await;
+    until("the wait kept", || {
+        damaged_wait(&dirs.home) == Some(DAY / 24)
+    })
+    .await;
+    listed_again_in(&dirs.home, DAY / 24).await;
+    drop(client);
+    drop(agent);
+
+    std::fs::remove_file(dirs.account.join("cut-pack")).unwrap();
+    a_day_later(&dirs.home, true);
+    let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    copies_are(&dirs.home, &[2]).await;
+    assert!(pack.is_whole());
+}
+
+#[tokio::test]
+async fn a_whole_copy_that_cannot_be_written_is_asked_for_again_within_an_hour() {
+    let dirs = dirs();
+    let pack = unmended_then_there(&dirs).await;
+    let folder = pack.in_vault.parent().unwrap().to_owned();
+    let before = pack.asked(&dirs);
+    hang_downloads(&dirs);
+    let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    until("asked again", || pack.asked(&dirs) > before).await;
+    let _read_only = Mode::set(&folder, 0o500);
+    if std::fs::write(folder.join("probe"), b"").is_ok() {
+        eprintln!("skipped: run as root, which every permission lets through");
+        return;
+    }
+    let_downloads_go(&dirs);
+    listed_again_in(&dirs.home, DAY / 24).await;
+    assert!(!pack.is_whole());
+}
+
+#[tokio::test]
+async fn a_pack_unreadable_as_its_listing_comes_is_asked_for_again_within_an_hour() {
+    let dirs = dirs();
+    let pack = unmended_then_there(&dirs).await;
+    std::fs::write(dirs.account.join("hang"), b"").unwrap();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    until("the listing begun", || {
+        listed_next(&dirs.home).unwrap() > now_ms()
+    })
+    .await;
+    let unreadable = Mode::set(&pack.in_vault, 0o000);
+    if std::fs::File::open(&pack.in_vault).is_ok() {
+        eprintln!("skipped: run as root, which every permission lets through");
+        return;
+    }
+    std::fs::remove_file(dirs.account.join("hang")).unwrap();
+    listed_again_in(&dirs.home, DAY / 24).await;
+    drop(unreadable);
+    drop(agent);
+
+    a_day_later(&dirs.home, false);
+    let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    copies_are(&dirs.home, &[2]).await;
+    assert!(pack.is_whole());
+}
+
+#[tokio::test]
+async fn a_store_left_out_as_its_listing_comes_is_listed_again_within_an_hour() {
+    let dirs = dirs();
+    let pack = unmended_then_there(&dirs).await;
+    std::fs::write(dirs.account.join("hang"), b"").unwrap();
+    // Left out for long once it fails.
+    let env = [MENDING[0], ("FRIDRIVE_RETRY_MS", "600000")];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    until("the listing begun", || {
+        listed_next(&dirs.home).unwrap() > now_ms()
+    })
+    .await;
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    std::fs::write(dirs.watched.join("2.pdf"), b"second").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    // The listing answers, while the Store is still left out.
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    std::fs::remove_file(dirs.account.join("hang")).unwrap();
+    listed_again_in(&dirs.home, DAY / 24).await;
     assert!(!pack.is_whole());
 }
 
