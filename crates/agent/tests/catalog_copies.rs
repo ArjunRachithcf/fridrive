@@ -69,7 +69,17 @@ async fn from_the_store(disk: &Path, key: &[u8; 32], founder: [u8; 32]) -> (Cata
         .await
         .unwrap();
     let mut maps = Vec::new();
-    for copy in catalog_copies(&store, key).unwrap().copies {
+    // Listed again when it fails: the Agent may delete an old Catalog Copy
+    // between its being listed and its length read.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let found = loop {
+        match catalog_copies(&store, key) {
+            Ok(found) => break found,
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    for copy in found.copies {
         let report = catalog
             .merge(OpBatch::from_bytes(&copy.catalog).unwrap())
             .await
