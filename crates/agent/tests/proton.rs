@@ -12,8 +12,8 @@ use fridrive_catalog::{
     Placements, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    Client, ClientError, FailingKind, Health, LeftOutKind, Next, ProblemKind, Reason, RpcError,
-    Rule, Status, StoreEntry, StoreStatus, Takeover, method, socket_path,
+    AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, Next, ProblemKind, Reason,
+    RpcError, Rule, Status, StoreEntry, StoreStatus, Takeover, method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -4368,4 +4368,392 @@ async fn a_device_whose_approval_has_not_reached_another_yet_is_not_said_to_be_a
     // R holds A's approval: C learns of it once it is back.
     let status = status_until(&mut r_client, |s| s.why_incomplete.is_empty()).await;
     assert_eq!(status.devices, 3);
+}
+
+/// The Agent's settings for the tests of a pack damaged in the Vault: what
+/// a read finds damaged is looked at soon.
+const MENDING: [(&str, &str); 1] = [("FRIDRIVE_REACH_MS", "100")];
+
+/// A pack of the Vault that Proton Drive holds too.
+struct Given {
+    /// The File in it, and its contents.
+    file: PathBuf,
+    content: Vec<u8>,
+    in_vault: PathBuf,
+    in_proton: PathBuf,
+    whole: Vec<u8>,
+}
+
+/// Has a Library with one Proton Store and a Rule that needs it.
+async fn needing_proton(client: &mut Client) {
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+}
+
+/// Saves File `n`, large enough for a pack of its own, and waits until
+/// Proton Drive holds its pack and all `n` Versions have two Copies.
+async fn given_to_proton(client: &mut Client, dirs: &Dirs, n: usize) -> Given {
+    let before = packs(&dirs.proton());
+    let file = dirs.watched.join(format!("{n}.pdf"));
+    let content = noise(100_000, n as u64);
+    std::fs::write(&file, &content).unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, n, 2).await;
+    let mut new = packs(&dirs.proton());
+    new.retain(|pack| !before.contains(pack));
+    let [(name, whole)] = &new[..] else {
+        panic!("one pack for one File")
+    };
+    let given = Given {
+        file,
+        content,
+        in_vault: (dirs.home.join("vault/packs")).join(name.split_once('-').unwrap().1),
+        in_proton: dirs.proton().join(name),
+        whole: whole.clone(),
+    };
+    assert_eq!(&std::fs::read(&given.in_vault).unwrap(), whole);
+    given
+}
+
+impl Given {
+    /// Damages the pack in the Vault, and has a read find it so.
+    async fn damaged(&self, client: &mut Client, dirs: &Dirs) {
+        let mut bytes = self.whole.clone();
+        bytes[1000] ^= 0xff;
+        std::fs::write(&self.in_vault, &bytes).unwrap();
+        let out = dirs.home.with_file_name("damaged");
+        assert!(client.get(&self.file, &out).await.is_err());
+    }
+
+    fn is_whole(&self) -> bool {
+        std::fs::read(&self.in_vault).unwrap() == self.whole
+    }
+
+    /// The temporary folder of each download of the pack from Proton Drive.
+    fn downloads(&self, dirs: &Dirs) -> Vec<PathBuf> {
+        let name = self.in_proton.file_name().unwrap().to_str().unwrap();
+        (std::fs::read_to_string(dirs.account.join("calls")).unwrap())
+            .lines()
+            .filter(|call| call.starts_with("filesystem download") && call.contains(name))
+            .map(|call| call.rsplit(' ').next().unwrap().into())
+            .collect()
+    }
+
+    /// How often Proton Drive was asked for the pack.
+    fn asked(&self, dirs: &Dirs) -> usize {
+        self.downloads(dirs).len()
+    }
+
+    async fn reads_whole(&self, client: &mut Client, dirs: &Dirs) {
+        let out = dirs.home.with_file_name("read");
+        client.get(&self.file, &out).await.unwrap();
+        assert!(std::fs::read(&out).unwrap() == self.content);
+        std::fs::remove_file(&out).unwrap();
+    }
+}
+
+/// Waits until `done`, which `what` says.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until the Copies of the Versions, sorted, are `want`.
+async fn copies_are(home: &Path, want: &[usize]) {
+    until(&format!("Copies {want:?}"), || {
+        let mut now = copies(home);
+        now.sort();
+        now == want
+    })
+    .await;
+}
+
+/// Whether the Alert of the damaged Vault says no Store holds its packs
+/// whole; `None` with no such Alert.
+fn unmended(status: &Status) -> Option<bool> {
+    (status.alerts.iter())
+        .find(|a| a.kind == AlertKind::VaultDamaged)
+        .map(|a| a.data.unmended.unwrap())
+}
+
+/// Makes downloads of packs from Proton Drive wait, as slow ones do.
+fn hang_downloads(dirs: &Dirs) {
+    std::fs::write(dirs.account.join("hang-pack"), b"").unwrap();
+}
+
+fn let_downloads_go(dirs: &Dirs) {
+    std::fs::remove_file(dirs.account.join("hang-pack")).unwrap();
+}
+
+#[tokio::test]
+async fn planning_goes_on_while_proton_is_asked_for_a_damaged_vault_pack() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+
+    // Versions saved meanwhile are planned for and put, one after another,
+    // over more rounds than one; the damaged one's Copy here counts no more,
+    // and Proton is asked once.
+    for n in 2..=4 {
+        std::fs::write(dirs.watched.join(format!("{n}.pdf")), noise(1000, n)).unwrap();
+        client.add(&dirs.watched).await.unwrap();
+        let mut want = vec![2; n as usize];
+        want[0] = 1;
+        copies_are(&dirs.home, &want).await;
+    }
+    let status = client.status().await.unwrap();
+    assert_eq!(unmended(&status), Some(false), "Proton has not answered");
+    assert_eq!(pack.asked(&dirs), 1);
+    assert!(!pack.is_whole());
+
+    let_downloads_go(&dirs);
+    copies_are(&dirs.home, &[2, 2, 2, 2]).await;
+    assert!(pack.is_whole());
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+    pack.reads_whole(&mut client, &dirs).await;
+    assert_eq!(pack.asked(&dirs), 1);
+}
+
+#[tokio::test]
+async fn a_pack_is_left_unmended_only_once_proton_answered_without_it() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    // Damaged there too, at the same length.
+    let mut bytes = pack.whole.clone();
+    bytes[2000] ^= 0xff;
+    std::fs::write(&pack.in_proton, &bytes).unwrap();
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+    status_until(&mut client, |s| unmended(s).is_some()).await;
+    // Rounds go by, and it stays open whether Proton holds it.
+    std::fs::write(dirs.watched.join("2.pdf"), b"second").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    copies_are(&dirs.home, &[1, 2]).await;
+    assert_eq!(unmended(&client.status().await.unwrap()), Some(false));
+
+    let_downloads_go(&dirs);
+    status_until(&mut client, |s| unmended(s) == Some(true)).await;
+    assert!(!pack.is_whole());
+    assert_eq!(copies(&dirs.home).iter().sum::<usize>(), 3);
+}
+
+#[tokio::test]
+async fn proton_is_asked_for_one_damaged_pack_at_a_time_until_each_is_mended() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let mut given = Vec::new();
+    for n in 1..=3 {
+        given.push(given_to_proton(&mut client, &dirs, n).await);
+    }
+    hang_downloads(&dirs);
+    for pack in &given {
+        pack.damaged(&mut client, &dirs).await;
+    }
+    // Each was looked at, as its Copy here is lost, and one asked for.
+    copies_are(&dirs.home, &[1, 1, 1]).await;
+    let asked = || given.iter().map(|p| p.asked(&dirs)).collect::<Vec<_>>();
+    until("Proton asked", || asked().iter().sum::<usize>() > 0).await;
+    assert_eq!(asked().iter().sum::<usize>(), 1, "{:?}", asked());
+
+    let_downloads_go(&dirs);
+    copies_are(&dirs.home, &[2, 2, 2]).await;
+    for pack in &given {
+        assert!(pack.is_whole());
+        pack.reads_whole(&mut client, &dirs).await;
+    }
+    assert_eq!(asked(), [1, 1, 1]);
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn a_late_answer_from_proton_leaves_a_pack_whole_again_as_it_is() {
+    use std::os::unix::fs::MetadataExt;
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+    copies_are(&dirs.home, &[1]).await;
+
+    // Whole again meanwhile: a mended pack would be another file.
+    std::fs::write(&pack.in_vault, &pack.whole).unwrap();
+    let file = std::fs::metadata(&pack.in_vault).unwrap().ino();
+    let_downloads_go(&dirs);
+    copies_are(&dirs.home, &[2]).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+    assert_eq!(std::fs::metadata(&pack.in_vault).unwrap().ino(), file);
+    pack.reads_whole(&mut client, &dirs).await;
+}
+
+/// A disk that holds the pack too comes back while Proton is asked, and
+/// another pack found damaged has both looked at.
+#[tokio::test]
+async fn a_pack_mended_from_a_disk_meanwhile_ends_its_download_from_proton() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let first = given_to_proton(&mut client, &dirs, 1).await;
+    let second = given_to_proton(&mut client, &dirs, 2).await;
+    client.add_store(&dirs.disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 3,
+            media: 1,
+            offsite: 1,
+        })
+        .await
+        .unwrap();
+    every_version_has(&dirs.home, 2, 3).await;
+    let away = dirs.disk.with_extension("away");
+    std::fs::rename(&dirs.disk, &away).unwrap();
+    let disk_failing = |s: &Status| {
+        (s.stores.iter())
+            .any(|s| matches!(s.kind, StoreEntry::LocalDisk { .. }) && s.failing.is_some())
+    };
+    status_until(&mut client, disk_failing).await;
+    hang_downloads(&dirs);
+    first.damaged(&mut client, &dirs).await;
+    until("Proton asked", || first.asked(&dirs) == 1).await;
+
+    std::fs::rename(&away, &dirs.disk).unwrap();
+    status_until(&mut client, |s| !disk_failing(s)).await;
+    second.damaged(&mut client, &dirs).await;
+    // Both mended, and their Copies recorded again, with Proton still slow,
+    // and its download for the first ended.
+    copies_are(&dirs.home, &[3, 3]).await;
+    assert!(first.is_whole() && second.is_whole());
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+    let into = first.downloads(&dirs).remove(0);
+    until("its download ended", || !into.exists()).await;
+    assert_eq!((first.asked(&dirs), second.asked(&dirs)), (1, 0));
+    let_downloads_go(&dirs);
+}
+
+/// Its copy, told whole by its hash, is as good as before.
+#[tokio::test]
+async fn a_pack_is_mended_from_a_proton_store_removed_while_it_was_asked() {
+    let dirs = dirs();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+    copies_are(&dirs.home, &[1]).await;
+    client.remove_store(FOLDER, true).await.unwrap();
+    copies_are(&dirs.home, &[0]).await;
+
+    let_downloads_go(&dirs);
+    copies_are(&dirs.home, &[1]).await;
+    assert!(pack.is_whole());
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
+    pack.reads_whole(&mut client, &dirs).await;
+    assert_eq!(pack.asked(&dirs), 1);
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_proton_is_asked_leaves_no_file_and_asks_again_once_started() {
+    let dirs = dirs();
+    let mut agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    hang_downloads(&dirs);
+    pack.damaged(&mut client, &dirs).await;
+    until("Proton asked", || pack.asked(&dirs) == 1).await;
+    copies_are(&dirs.home, &[1]).await;
+    let into = pack.downloads(&dirs).remove(0);
+    assert!(into.exists());
+
+    // It stops without waiting for the download.
+    let pid = libc::pid_t::try_from(agent.child.id()).unwrap();
+    // SAFETY: a signal to the child this test started and has not waited
+    // for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while agent.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the Agent never stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!into.exists());
+    assert!(!pack.is_whole());
+
+    let_downloads_go(&dirs);
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let mut client = agent.client().await;
+    copies_are(&dirs.home, &[2]).await;
+    assert!(pack.is_whole());
+    pack.reads_whole(&mut client, &dirs).await;
+}
+
+#[tokio::test]
+async fn a_download_from_proton_that_fails_is_tried_again_after_a_wait_twice_as_long() {
+    let dirs = dirs();
+    let retry = Duration::from_millis(1000);
+    let env = [MENDING[0], ("FRIDRIVE_RETRY_MS", "1000")];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let pack = given_to_proton(&mut client, &dirs, 1).await;
+    // A folder under the pack's name: its download leaves no file.
+    std::fs::remove_file(&pack.in_proton).unwrap();
+    std::fs::create_dir(&pack.in_proton).unwrap();
+    pack.damaged(&mut client, &dirs).await;
+    // When each download was last not there yet, and first seen: from the
+    // first of one to the second of the next is never less than the wait,
+    // however late this looks.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut before, mut seen) = (vec![Instant::now(); 3], Vec::new());
+    while seen.len() < 3 {
+        let now = Instant::now();
+        assert!(now < deadline, "asked only {} times", seen.len());
+        let asked = pack.asked(&dirs).min(3);
+        seen.resize(asked.max(seen.len()), Instant::now());
+        before[seen.len()..].fill(now);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen[1] - before[0] >= retry, "{:?}", seen[1] - before[0]);
+    assert!(
+        seen[2] - before[1] >= 2 * retry,
+        "{:?}",
+        seen[2] - before[1]
+    );
+    assert_eq!(unmended(&client.status().await.unwrap()), Some(false));
+
+    std::fs::remove_dir(&pack.in_proton).unwrap();
+    std::fs::write(&pack.in_proton, &pack.whole).unwrap();
+    copies_are(&dirs.home, &[2]).await;
+    assert!(pack.is_whole());
 }

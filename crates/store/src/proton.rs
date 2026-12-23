@@ -28,7 +28,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -50,6 +51,8 @@ pub struct ProtonDrive {
     cli: PathBuf,
     folder: String,
     id: String,
+    /// Ends every call once set.
+    stop: Arc<AtomicBool>,
 }
 
 impl ProtonDrive {
@@ -96,6 +99,19 @@ impl ProtonDrive {
             cli,
             folder: folder.to_owned(),
             id: id.to_owned(),
+            stop: Arc::default(),
+        }
+    }
+
+    /// The same Store, each of whose calls ends soon after `stop` is set:
+    /// the CLI is killed, its temporary files are removed and the call
+    /// fails.
+    pub fn stopped_by(&self, stop: Arc<AtomicBool>) -> ProtonDrive {
+        ProtonDrive {
+            cli: self.cli.clone(),
+            folder: self.folder.clone(),
+            id: self.id.clone(),
+            stop,
         }
     }
 
@@ -307,6 +323,11 @@ impl ProtonDrive {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
+                Ok(None) if self.stop.load(Ordering::Relaxed) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Cli::Failed("the call to Proton Drive was stopped".into()));
+                }
                 Ok(None) if Instant::now() < ends => std::thread::sleep(Duration::from_millis(20)),
                 Ok(None) => {
                     let _ = child.kill();

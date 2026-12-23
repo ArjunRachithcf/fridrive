@@ -26,6 +26,8 @@
 #   hang       listings wait while it is there, as on a network that
 #              stalls
 #   hang-download  downloads wait while it is there, likewise
+#   hang-pack  downloads of packs, not Catalog Copies' (catalog-*), wait
+#              while it is there
 #   draft      files show no finished upload (no active revision)
 #   short      an upload of a pack, not a Catalog Copy's (catalog-*),
 #              leaves its file a byte short and reports it moved, as an
@@ -254,6 +256,10 @@ case "$1 $2" in
     # download -f remove <path> <local folder>; what is not there is said
     # after a report that nothing moved, as the real CLI does.
     wait_while "$root/hang-download"
+    case "$(basename "$5")" in
+      catalog-*) ;;
+      *.pack) wait_while "$root/hang-pack" ;;
+    esac
     f=$(resolve "$5") || { transfer 0 0; exit 1; }
     cp "$f" "$6/"
     transfer 1 0
