@@ -4,6 +4,19 @@ FriDrive makes all of one person's devices act as one Library: it keeps enough e
 
 Early development. See [`docs/spec.md`](docs/spec.md) for the product spec and [`GLOSSARY.md`](GLOSSARY.md) for the vocabulary.
 
+## The app
+
+`app/` is the control centre, in Flutter 3.50, for Linux and Mac. It talks to the Agent running on the same Device and to nothing else.
+
+```sh
+cargo build -p fridrive-agent   # its tests run a real Agent
+cd app
+flutter test
+flutter run -d linux            # or macos
+```
+
+It bundles the fonts [Inter](https://github.com/rsms/inter) and [Space Grotesk](https://github.com/floriankarsten/space-grotesk) under the SIL Open Font License; the licences are in `app/fonts/`.
+
 ## Licence
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT licence](LICENSE-MIT) at your option.

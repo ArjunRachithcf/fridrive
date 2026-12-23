@@ -1,0 +1,178 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fridrive/agent/connection.dart';
+import 'package:fridrive/agent/failure.dart';
+import 'package:fridrive/agent/home.dart';
+import 'package:fridrive/agent/link.dart';
+import 'package:fridrive/agent/wire.dart';
+
+import 'fake_agent.dart' show shortFolder, until;
+
+/// The Agent built from this repository, which `cargo build -p
+/// fridrive-agent` makes; or the one `FRIDRIVE_AGENT` names.
+final _program = File(
+  Platform.environment['FRIDRIVE_AGENT'] ?? '../target/debug/fridrive-agent',
+).absolute.path;
+
+/// A real Agent on a temporary home. It gets no environment but what is
+/// here, with `HOME` in the same folder, so nothing of the person running
+/// the test is reached.
+class RealAgent {
+  RealAgent(this.folder) : home = '${folder.path}/home';
+  final Directory folder;
+  final String home;
+  Process? _process;
+
+  String get socket =>
+      socketPath({'FRIDRIVE_HOME': home}, macOS: Platform.isMacOS);
+
+  /// Starts it, and waits until it listens.
+  Future<void> start() async {
+    final process = _process = await Process.start(
+      _program,
+      [],
+      includeParentEnvironment: false,
+      environment: {
+        'FRIDRIVE_HOME': home,
+        'HOME': folder.path,
+        'PATH': '/usr/bin:/bin',
+        'FRIDRIVE_LINKS': 'direct',
+      },
+    );
+    process.stdout.drain<void>();
+    final said = StringBuffer();
+    await for (final line
+        in process.stderr
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .asBroadcastStream()) {
+      said.writeln(line);
+      if (line.contains('listening on')) return;
+    }
+    fail('the Agent did not start: $said');
+  }
+
+  Future<void> stop() async {
+    _process?.kill();
+    await _process?.exitCode;
+    _process = null;
+  }
+}
+
+/// The client against a real Agent (ADR 0007).
+void main() {
+  setUpAll(() {
+    if (!File(_program).existsSync()) {
+      fail('no Agent at $_program: run `cargo build -p fridrive-agent`');
+    }
+  });
+
+  Future<RealAgent> started() async {
+    final agent = RealAgent(shortFolder());
+    addTearDown(agent.stop);
+    await agent.start();
+    return agent;
+  }
+
+  Future<AgentConnection> connect(RealAgent agent) async {
+    final connection = await AgentConnection.connect(agent.socket);
+    addTearDown(connection.close);
+    return connection;
+  }
+
+  Future<RpcError> refusal(Future<Object?> call) async {
+    try {
+      await call;
+    } on Refused catch (e) {
+      return e.error;
+    }
+    fail('it was answered');
+  }
+
+  test(
+    'the link follows it from no Library to an Alert, and a restart',
+    () async {
+      final agent = await started();
+      final link = AgentLink(
+        agent.socket,
+        pace: const Pace(betweenReads: Duration(milliseconds: 50)),
+      );
+      addTearDown(link.dispose);
+      expect((await until<Live>(link)).status.health, Health.noLibrary);
+
+      // Only events tell the link of what another client does: it would read
+      // `status` unasked after a minute, longer than the test may take.
+      final other = await connect(agent);
+      await other.call('init');
+      final live = await until<Live>(link, (s) => s.status.alerts.isNotEmpty);
+      expect(live.status.health, Health.ok);
+      expect(live.status.alerts.single.what, contains('cannot meet the Rule'));
+
+      await agent.stop();
+      expect((await until<Down>(link)).why, isA<NotRunning>());
+      await agent.start();
+      expect((await until<Live>(link)).status.health, Health.ok);
+    },
+  );
+
+  test('its errors come with their reason and data', () async {
+    final connection = await connect(await started());
+    expect(connection.protocol, protocolVersion);
+    expect((await refusal(connection.call('files'))).reason, Reason.noLibrary);
+    expect(
+      (await refusal(connection.call('no_such_call'))).reason,
+      Reason.unknownMethod,
+    );
+    await connection.call('init');
+    final missing = await refusal(
+      connection.call('versions', {'file': '/no/such.txt'}),
+    );
+    expect(missing.reason, Reason.noSuchFile);
+    expect(missing.path!.json, '/no/such.txt');
+  });
+
+  test('calls made at once are each answered', () async {
+    final connection = await connect(await started());
+    await connection.call('init');
+    final replies = await Future.wait([
+      for (var i = 0; i < 20; i++)
+        connection.call(i.isEven ? 'stores' : 'alerts'),
+    ]);
+    for (final (i, reply) in replies.indexed) {
+      expect(reply, contains(i.isEven ? 'stores' : 'alerts'));
+    }
+  });
+
+  test(
+    'a File whose name is not UTF-8 is listed, and found by what was listed',
+    () async {
+      final agent = await started();
+      final watched = Directory('${agent.folder.path}/watched')..createSync();
+      final folder = watched.resolveSymbolicLinksSync();
+      final name = Uint8List.fromList([
+        ...utf8.encode('$folder/caf'),
+        0xe9,
+        ...utf8.encode('.txt'),
+      ]);
+      File.fromRawPath(name).writeAsStringSync('Lait');
+      final connection = await connect(agent);
+      await connection.call('init');
+      await connection.call('add', {'folder': folder});
+
+      final files = await connection.call('files') as Json;
+      final path = WirePath.fromJson(
+        ((files['files']! as List).single as Json)['path'],
+      );
+      expect(path.display, '$folder/caf�.txt');
+      expect(base64.decode((path.json as Json)['bytes']! as String), name);
+      final history =
+          await connection.call('versions', {'file': path.json}) as Json;
+      expect(history['versions'], hasLength(1));
+    },
+    // The Mac's disk refuses such a name.
+    testOn: 'linux',
+  );
+}
