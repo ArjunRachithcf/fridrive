@@ -1,0 +1,19 @@
+# The app is plain Flutter, and runs outside the macOS sandbox
+
+Status: Accepted, 2026-12-23 (#260), with the first slice of the control centre (#259).
+
+## Decision
+
+1. **The macOS app is not sandboxed.** The Agent's socket is in the user's home (`~/Library/Application Support/FriDrive`, or `FRIDRIVE_HOME`), which a sandboxed app cannot open: the sandbox gives it a home of its own. An app group container would be a place both reach, but needs a paid developer team's signature, which an app built here has not, and would move the Agent's home for every client. The socket is the user's own (mode 0600), so the app can do what `fri` can, no more. The price: no Mac App Store, which FriDrive does not aim for. Signing and notarising do not need the sandbox.
+
+2. **State is held with what Flutter has, no package.** `AgentLink`, a `ValueNotifier`, keeps the one connection and what the Agent last said; widgets listen to it. The Agent owns all state (ADR 0002), so the app has little: which section is shown, and what `status` said.
+
+3. **`app/lib` has three folders.** `agent/` is the Dart client (ADR 0007) and knows nothing of the interface; `look/` is the design as values and shapes, and knows nothing of the Agent; `window/` is the screens, and uses both.
+
+4. **The glass is drawn once, not blurred at every frame.** The backdrop never moves, so it and how it looks through glass are drawn small, once a theme. Where the system asks for high contrast or less transparency, surfaces are opaque. Flutter's engine does not tell an app the Mac's settings for motion, transparency and contrast, so the Runner does.
+
+## Consequences
+
+- `status.health` has no event (ADR 0026, point 1): a watched folder that goes missing is told by no push. The app reads `status` again at every event, at most every 5 seconds, and after a minute without any.
+- A test compares the names in the Dart client with the Rust source, so a reason or event added there fails the app's tests until the app knows it.
+- The bundle id is `org.fridrive.app`, beside the Agent's `org.fridrive.agent`. The program is `fridrive-app` on Linux, as `fridrive` is the command line's long name (spec).
