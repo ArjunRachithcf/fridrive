@@ -189,7 +189,10 @@
 //! once it reads whole again they are recorded again, and the Versions
 //! let go that only it kept are let go again. When every Store answered
 //! and none holds it whole, as when its damage came before it was first
-//! given out (#202), it is not asked about again. Only damage marks a
+//! given out (#202), it is left unmended: the disks are asked again every
+//! hour, and each Proton Store is listed once a day, off the planning side,
+//! and asked for the pack only when it lists it at its length (`Asks`,
+//! #214). Only damage marks a
 //! pack, never a read that failed for a passing reason, and a pack is read
 //! again before anything is done with it. A Version a use of fails later,
 //! from a pack looked at already, is read again at the next look at the
@@ -276,7 +279,7 @@ use fridrive_catalog::{
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_protocol::{Pinned, PinnedWhy};
 use fridrive_store::{
-    LocalDisk, PackMap, PackName, ProtonDrive, Store, catalog_copies, every_catalog_copy,
+    Listed, LocalDisk, PackMap, PackName, ProtonDrive, Store, catalog_copies, every_catalog_copy,
 };
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, oneshot, watch};
@@ -351,6 +354,10 @@ const CATALOG_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait between tries to mend a damaged pack of the Vault
 /// while a Store cannot answer, or to forget from one that cannot be read.
 const MEND_AT_MOST: Duration = Duration::from_secs(60 * 60);
+/// How long until a Proton Store is listed again for the packs left
+/// unmended, and until one it gave damaged is first downloaded again
+/// (`Asks`). `FRIDRIVE_ASK_AGAIN_MS` overrides it.
+const ASK_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// Where the pack each Store's checks read last is kept, in the home.
 const TURNS: &str = "checked-packs.json";
 /// Where when each Proton Store was last checked is kept, in the home, in
@@ -361,6 +368,10 @@ const CHECKED: &str = "checked-stores.json";
 /// kept there, as this Device has no whole copy to put back, and never
 /// again taken as holding a Version.
 const DAMAGED: &str = "damaged-packs.json";
+/// Where when each Proton Store is next asked about the Vault's damaged
+/// packs is kept, in the home (`Asks`), in milliseconds since the Unix
+/// epoch. Lost, each waits its day again.
+const ASKS: &str = "asked-again.json";
 /// Where when this Device first saw each Copy wait for its Store's
 /// Catalog Copy is kept, in the home (#197): lost, a Copy waits its day
 /// again from the next start.
@@ -537,6 +548,8 @@ pub fn start(
             mend_tried: HashSet::new(),
             mend_again: HashSet::new(),
             trying: Try::default(),
+            asks: Asks::read(&shared.home),
+            lists: HashMap::new(),
             recheck_at: None,
             recheck_every: ms_from_env("FRIDRIVE_MEND_RECHECK_MS", MEND_AT_MOST),
         }
@@ -1337,6 +1350,10 @@ struct Mover {
     mend_again: HashSet<u32>,
     /// The try to mend under way, while a Proton Store is being asked.
     trying: Try,
+    /// When each Proton Store is next asked about them.
+    asks: Asks,
+    /// The Proton Stores being listed for the packs left unmended.
+    lists: HashMap<StoreId, Answer<Vec<Listed>>>,
     /// When the packs left unmended are read again, and how often.
     recheck_at: Option<Instant>,
     recheck_every: Duration,
@@ -1387,8 +1404,133 @@ struct Try {
     failed: HashSet<StoreId>,
     /// The Proton Stores that answered without a whole copy, by pack.
     without: HashSet<(StoreId, u32)>,
+    /// The packs left unmended that a Proton Store lists again: asked of it
+    /// though they are.
+    again: HashSet<(StoreId, u32)>,
+    /// Whether more was looked at than the packs of `again`, so the wait of
+    /// the others begins anew once the try is over.
+    full: bool,
     /// Whether anything must be tried again after a wait.
     waits: bool,
+}
+
+/// When each Proton Store this Device reaches is next listed for the packs
+/// left unmended (#214), and when a pack it gave damaged may be downloaded
+/// from it again; kept in the home, in wall-clock time, so neither a
+/// restart nor sleep starts a wait again.
+struct Asks {
+    path: PathBuf,
+    every_ms: u64,
+    kept: KeptAsks,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct KeptAsks {
+    /// When each Store is next listed.
+    list_at: HashMap<String, u64>,
+    /// The packs each Store gave damaged, by Store and then pack.
+    damaged: HashMap<String, HashMap<u32, GivenDamaged>>,
+}
+
+/// A damaged copy of a pack in a Proton Store: until when it is not
+/// downloaded again, and how long that wait is, twice as long each time.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct GivenDamaged {
+    until: u64,
+    wait: u64,
+}
+
+impl Asks {
+    fn read(home: &Path) -> Asks {
+        let path = home.join(ASKS);
+        Asks {
+            kept: read_json(&path),
+            path,
+            every_ms: ms_from_env("FRIDRIVE_ASK_AGAIN_MS", ASK_AGAIN).as_millis() as u64,
+        }
+    }
+
+    fn write(&self) {
+        write_json(&self.path, &self.kept);
+    }
+
+    /// Forgets what no longer matters: the copies of packs not in `damaged`
+    /// any more, and the Stores not in `protons`. While any pack is
+    /// `unmended`, a Store not known yet is listed a whole wait from now. A
+    /// time further ahead than its wait, kept while the clock ran fast, is
+    /// taken as a whole wait from now.
+    fn keep(&mut self, damaged: &[fridrive_vault::Damaged], protons: &[StoreId], unmended: bool) {
+        let now = now_ms();
+        let before = serde_json::to_value(&self.kept).ok();
+        let ids: HashSet<String> = protons.iter().map(|id| id.to_string()).collect();
+        let KeptAsks {
+            list_at,
+            damaged: given,
+        } = &mut self.kept;
+        list_at.retain(|id, _| unmended && ids.contains(id));
+        if unmended {
+            for id in &ids {
+                let first = now + self.every_ms;
+                let at = list_at.entry(id.clone()).or_insert(first);
+                *at = first.min(*at);
+            }
+        }
+        given.retain(|id, packs| {
+            packs.retain(|n, _| damaged.iter().any(|d| d.pack == *n));
+            for g in packs.values_mut() {
+                g.until = g.until.min(now.saturating_add(g.wait));
+            }
+            ids.contains(id) && !packs.is_empty()
+        });
+        if serde_json::to_value(&self.kept).ok() != before {
+            self.write();
+        }
+    }
+
+    /// Whether Store `id` gave pack `n` damaged, too short a time ago to
+    /// download it again.
+    fn gave_damaged(&self, id: StoreId, n: u32) -> bool {
+        (self.kept.damaged.get(&id.to_string()))
+            .and_then(|packs| packs.get(&n))
+            .is_some_and(|g| g.until > now_ms())
+    }
+
+    /// Store `id` gave pack `n` damaged: it is not downloaded from it again
+    /// for a day, then twice as long each time.
+    fn given_damaged(&mut self, id: StoreId, n: u32) {
+        let packs = self.kept.damaged.entry(id.to_string()).or_default();
+        let wait = (packs.get(&n)).map_or(self.every_ms, |g| g.wait.saturating_mul(2));
+        let until = now_ms().saturating_add(wait);
+        packs.insert(n, GivenDamaged { until, wait });
+        self.write();
+    }
+
+    /// Store `id` is next listed `wait` from now.
+    fn list_in(&mut self, id: StoreId, wait_ms: u64) {
+        (self.kept.list_at).insert(id.to_string(), now_ms().saturating_add(wait_ms));
+        self.write();
+    }
+
+    /// Store `id`, being asked now, failed to answer: it is listed again in
+    /// an hour, not a day.
+    fn failed(&mut self, id: StoreId) {
+        self.list_in(id, self.every_ms.min(MEND_AT_MOST.as_millis() as u64));
+    }
+
+    /// The Stores due to be listed for the packs of `damaged` left unmended
+    /// that a copy of could be told whole, but for those not to be
+    /// downloaded from it yet.
+    fn due(&self, damaged: &[fridrive_vault::Damaged]) -> Vec<StoreId> {
+        let now = now_ms();
+        (self.kept.list_at.iter())
+            .filter(|(_, at)| **at <= now)
+            .filter_map(|(id, _)| id.parse().ok())
+            .filter(|&id| {
+                (damaged.iter())
+                    .any(|d| d.unmended && d.given.is_some() && !self.gave_damaged(id, d.pack))
+            })
+            .collect()
+    }
 }
 
 impl Try {
@@ -1396,23 +1538,33 @@ impl Try {
     /// and the whole copies among them. A download for a pack no longer in
     /// `damaged`, as one mended from a disk, found whole or forgotten
     /// meanwhile, is ended.
-    fn answers(&mut self, damaged: &[fridrive_vault::Damaged]) -> (VecDeque<u32>, Whole) {
+    fn answers(
+        &mut self,
+        damaged: &[fridrive_vault::Damaged],
+        asks: &mut Asks,
+    ) -> (VecDeque<u32>, Whole) {
         let (mut look, mut whole) = (VecDeque::new(), Whole::new());
-        let (failed, without) = (&mut self.failed, &mut self.without);
+        let (failed, without, again) = (&mut self.failed, &mut self.without, &self.again);
         self.gets.retain(|&id, get| {
             let n = get.pack;
             if damaged.iter().any(|d| d.pack == n) {
                 match get.answer.try_recv() {
                     Err(oneshot::error::TryRecvError::Empty) => return true,
-                    Ok(Ok(Some(bytes))) => {
+                    Ok(Ok(Found::Whole(bytes))) => {
                         whole.insert(n, (id, bytes));
                     }
-                    Ok(Ok(None)) => {
+                    Ok(Ok(found)) => {
                         without.insert((id, n));
+                        if matches!(found, Found::Damaged) {
+                            asks.given_damaged(id, n);
+                        }
                     }
                     Ok(Err(e)) => {
                         say_not_answered(id, n, &e);
                         failed.insert(id);
+                        if again.contains(&(id, n)) {
+                            asks.failed(id);
+                        }
                     }
                     Err(oneshot::error::TryRecvError::Closed) => {
                         failed.insert(id);
@@ -1442,8 +1594,11 @@ impl Try {
             self.queue.insert(n, id);
             return;
         }
-        let get = Get::start(shared.clone(), proton, n, name.clone(), given);
-        self.gets.insert(id, get);
+        let name = name.clone();
+        let answer = ask_off_thread(shared.clone(), proton, move |store| {
+            whole_copy(&store, &name, given)
+        });
+        self.gets.insert(id, Get { pack: n, answer });
     }
 
     /// Takes the first pack whose Store is asked for no other now.
@@ -1454,60 +1609,66 @@ impl Try {
     }
 }
 
-/// A download of damaged pack `pack` from a Proton Store, which may take
-/// up to its transfer timeout, off the planning side. Dropped, as when the
-/// Agent stops, it is ended, and leaves no temporary file.
+/// A download of damaged pack `pack` from a Proton Store.
 struct Get {
     pack: u32,
-    /// The pack's bytes when the Store holds it whole, or why it could not
-    /// answer.
-    answer: oneshot::Receiver<Result<Option<Vec<u8>>, String>>,
+    answer: Answer<Found>,
 }
 
-impl Get {
-    /// Starts it; the planning side is woken once the answer is there.
-    fn start(
-        shared: Arc<Shared>,
-        proton: &ProtonDrive,
-        pack: u32,
-        name: PackName,
-        given: [u8; 32],
-    ) -> Get {
-        /// Ends the download however its task ends: once the answer is
-        /// wanted no more, or as the runtime shuts down.
-        struct StopOnDrop(Arc<AtomicBool>);
-        impl Drop for StopOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
+/// What a Proton Store asked off the planning side answers, or why it could
+/// not. Dropped, as when the Agent stops, the call is ended, and leaves no
+/// temporary file.
+type Answer<T> = oneshot::Receiver<Result<T, String>>;
+
+/// Makes `call` to `proton`, which may take up to its transfer timeout, off
+/// the planning side, which is woken once the answer is there.
+fn ask_off_thread<T: Send + 'static>(
+    shared: Arc<Shared>,
+    proton: &ProtonDrive,
+    call: impl FnOnce(ProtonDrive) -> Result<T, String> + Send + 'static,
+) -> Answer<T> {
+    /// Ends the call however its task ends: once the answer is wanted no
+    /// more, or as the runtime shuts down.
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let store = proton.stopped_by(stop.clone());
-        let (mut tell, answer) = oneshot::channel();
-        tokio::runtime::Handle::current().spawn(async move {
-            let _stop = StopOnDrop(stop);
-            let got = tokio::task::spawn_blocking(move || whole_copy(&store, &name, given));
-            tokio::select! {
-                got = got => {
-                    let _ = tell.send(got.unwrap_or_else(|e| Err(e.to_string())));
-                    shared.replan.notify_one();
-                }
-                () = tell.closed() => {}
-            }
-        });
-        Get { pack, answer }
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    let store = proton.stopped_by(stop.clone());
+    let (mut tell, answer) = oneshot::channel();
+    tokio::runtime::Handle::current().spawn(async move {
+        let _stop = StopOnDrop(stop);
+        let got = tokio::task::spawn_blocking(move || call(store));
+        tokio::select! {
+            got = got => {
+                let _ = tell.send(got.unwrap_or_else(|e| Err(e.to_string())));
+                shared.replan.notify_one();
+            }
+            () = tell.closed() => {}
+        }
+    });
+    answer
 }
 
-/// The pack `name` as `store` holds it, if it has the hash `given` it was
-/// first given out with.
-fn whole_copy(
-    store: &impl Store,
-    name: &PackName,
-    given: [u8; 32],
-) -> Result<Option<Vec<u8>>, String> {
-    let bytes = store.get(name).map_err(|e| e.to_string())?;
-    Ok(bytes.filter(|b| *blake3::hash(b).as_bytes() == given))
+/// What a Store holds under a pack's name.
+enum Found {
+    /// The pack as it was first given out.
+    Whole(Vec<u8>),
+    /// Other bytes.
+    Damaged,
+    Nothing,
+}
+
+/// What `store` holds as the pack `name`, first given out with the hash
+/// `given`.
+fn whole_copy(store: &impl Store, name: &PackName, given: [u8; 32]) -> Result<Found, String> {
+    Ok(match store.get(name).map_err(|e| e.to_string())? {
+        Some(bytes) if *blake3::hash(&bytes).as_bytes() == given => Found::Whole(bytes),
+        Some(_) => Found::Damaged,
+        None => Found::Nothing,
+    })
 }
 
 fn say_not_answered(store: StoreId, n: u32, why: &str) {
@@ -2124,15 +2285,107 @@ impl Mover {
     /// Whether the Vault's damaged packs are to be looked at now.
     fn mend_due(&self) -> bool {
         let now = Instant::now();
-        (self.mend_pending(now)).is_some_and(|p| self.mend_when(&p, now) == Schedule::Now)
+        (self.mend_pending(now)).is_some_and(|p| {
+            self.mend_when(&p, now) == Schedule::Now || {
+                let (left_out, _) = self.shared.left_out();
+                (self.asks.due(&p.damaged).iter()).any(|id| !left_out.contains(id))
+            }
+        })
+    }
+
+    /// Lists each Proton Store due for it, off this thread, for the packs of
+    /// `damaged` left unmended (#214): one listing tells of them all. Takes
+    /// the listings that came, and returns the packs to ask for again: those
+    /// a Store lists at the length the Vault gave them out with, but for one
+    /// it gave damaged a short time ago (`Asks`).
+    fn ask_again(&mut self, damaged: &[fridrive_vault::Damaged]) -> Vec<u32> {
+        let shared = self.shared.clone();
+        let unmended: Vec<u32> = (damaged.iter())
+            .filter(|d| d.unmended && d.given.is_some())
+            .map(|d| d.pack)
+            .collect();
+        if damaged.is_empty() && self.asks.kept.damaged.is_empty() {
+            self.lists.clear();
+            if !self.asks.kept.list_at.is_empty() {
+                self.asks.keep(damaged, &[], false);
+            }
+            return Vec::new();
+        }
+        let stores = match shared.catalog.read(Stores) {
+            Ok(stores) => stores,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot read the Stores to mend the Vault: {e}");
+                return Vec::new();
+            }
+        };
+        let protons: HashMap<StoreId, ProtonDrive> = (stores.iter())
+            .filter_map(|s| match Reached::of(&shared.library, s, shared.device)? {
+                Reached::Proton(proton) => Some((s.store, proton)),
+                Reached::Disk(_) => None,
+            })
+            .collect();
+        let ids: Vec<StoreId> = protons.keys().copied().collect();
+        self.asks.keep(damaged, &ids, !unmended.is_empty());
+        let mut look = Vec::new();
+        let (asks, again) = (&mut self.asks, &mut self.trying.again);
+        self.lists.retain(|&id, answer| {
+            if unmended.is_empty() || !protons.contains_key(&id) {
+                return false;
+            }
+            match answer.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return true,
+                Ok(Ok(listed)) => {
+                    let vault = lock(&shared.vault);
+                    for &n in &unmended {
+                        let name = vault.pack_name(n);
+                        let there = listed.iter().any(|l| {
+                            l.name.as_str() == name
+                                && vault.pack_len(n).is_ok_and(|len| len == l.len)
+                        });
+                        if there && !asks.gave_damaged(id, n) {
+                            again.insert((id, n));
+                            look.push(n);
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "fridrive-agent: cannot list Store {id} for packs damaged in the Vault: \
+                         {e}"
+                    );
+                    asks.failed(id);
+                }
+                Err(oneshot::error::TryRecvError::Closed) => asks.failed(id),
+            }
+            false
+        });
+        let (left_out, _) = shared.left_out();
+        for id in self.asks.due(damaged) {
+            if left_out.contains(&id) || self.lists.contains_key(&id) {
+                continue;
+            }
+            let Some(proton) = protons.get(&id) else {
+                continue;
+            };
+            // Kept before it is asked, so an Agent started often does not
+            // ask at each start.
+            self.asks.list_in(id, self.asks.every_ms);
+            let answer = ask_off_thread(shared.clone(), proton, |store| {
+                store.list().map_err(|e| e.to_string())
+            });
+            self.lists.insert(id, answer);
+        }
+        look
     }
 
     /// When to look at the Vault's damaged packs, given what waits on them.
     /// While a Proton Store is being asked, the try goes on once it
     /// answers, and only a pack newly found damaged, or packs left unmended
-    /// due to be read again, are looked at before.
+    /// due to be read again, are looked at before. A try only for packs left
+    /// unmended (`ask_again`) holds up no other.
     fn mend_when(&self, p: &Pending, now: Instant) -> Schedule {
-        let pending = p.pending && (p.new || self.trying.gets.is_empty());
+        let going_on = self.trying.full && !self.trying.gets.is_empty();
+        let pending = p.pending && (p.new || !going_on);
         mend_schedule(self.mend_at, p.recheck, now, pending, p.new)
     }
 
@@ -2157,7 +2410,8 @@ impl Mover {
     /// have its first hash, as its damage came before that (#202), it is
     /// left unmended: then it is only read again, and asked of the disks
     /// again, at the first try of each run and every `recheck_every`, so
-    /// damage a passing failure seemed to show is undone. A try that must wait is made again after `RETRY`,
+    /// damage a passing failure seemed to show is undone, and Proton Drive
+    /// is asked again once it lists it (`ask_again`). A try that must wait is made again after `RETRY`,
     /// then twice as long each time, up to an hour; a pack newly found
     /// damaged is looked at at once.
     ///
@@ -2186,7 +2440,8 @@ impl Mover {
         }
         self.mend_tried
             .retain(|n| damaged.iter().any(|d| d.pack == *n));
-        let (mut look, whole) = self.trying.answers(&damaged);
+        let (mut look, whole) = self.trying.answers(&damaged, &mut self.asks);
+        look.extend(self.ask_again(&damaged));
         match when {
             Schedule::Now => {
                 let recheck_due = recheck.is_some_and(|at| at <= now);
@@ -2194,16 +2449,22 @@ impl Mover {
                     self.recheck_at = Some(now + self.recheck_every);
                 }
                 look = (damaged.iter())
-                    .filter(|d| !d.unmended || recheck_due || self.mend_again.contains(&d.pack))
+                    .filter(|d| {
+                        !d.unmended
+                            || recheck_due
+                            || self.mend_again.contains(&d.pack)
+                            || look.contains(&d.pack)
+                    })
                     .map(|d| d.pack)
                     .collect();
+                self.mend_at = None;
+                self.trying.full = true;
             }
             // Only the packs a Proton Store answered about.
             _ if !look.is_empty() => {}
             Schedule::Idle => return None,
             Schedule::Later(wait) => return Some(wait),
         }
-        self.mend_at = None;
         self.mend_tried.extend(&look);
         let stores = match shared.catalog.read(Stores) {
             Ok(stores) => stores,
@@ -2265,10 +2526,19 @@ impl Mover {
         self.trying.waits |= waits;
         let later = match self.trying.gets.is_empty() {
             false => None,
-            true if std::mem::take(&mut self.trying).waits => Some(self.mend_later()),
             true => {
-                self.mend_wait = None;
-                None
+                let tried = std::mem::take(&mut self.trying);
+                match tried.full {
+                    // The wait of the others goes on as it was.
+                    false if self.mend_at.is_some() || !tried.waits => {
+                        (self.mend_at).map(|at| at.saturating_duration_since(Instant::now()))
+                    }
+                    _ if tried.waits => Some(self.mend_later()),
+                    _ => {
+                        self.mend_wait = None;
+                        None
+                    }
+                }
             }
         };
         // What was mended, or recorded lost, shows at once.
@@ -2639,7 +2909,8 @@ impl Mover {
             }
             match store {
                 Reached::Disk(disk) => match whole_copy(disk, &name, given) {
-                    Ok(found) => whole = found.map(|bytes| (*id, bytes)),
+                    Ok(Found::Whole(bytes)) => whole = Some((*id, bytes)),
+                    Ok(Found::Damaged | Found::Nothing) => {}
                     Err(e) => {
                         say_not_answered(*id, n, &e);
                         self.trying.failed.insert(*id);
@@ -2648,10 +2919,12 @@ impl Mover {
                 },
                 // Left unmended once every Store answered without it, it is
                 // asked of the disks again when read again, as one may have
-                // answered while its folder was not there; never of Proton
-                // Drive, which would download a damaged copy again each time.
-                Reached::Proton(_) if d.unmended => {}
+                // answered while its folder was not there; of Proton Drive
+                // only when it lists the pack again (`ask_again`).
+                Reached::Proton(_) if d.unmended && !self.trying.again.contains(&(*id, n)) => {}
                 Reached::Proton(_) if self.trying.without.contains(&(*id, n)) => {}
+                // Asked not long ago, it gave a damaged copy.
+                Reached::Proton(_) if self.asks.gave_damaged(*id, n) => {}
                 Reached::Proton(proton) => {
                     self.trying.ask(&shared, (*id, proton), n, &name, given);
                     asked = true;
