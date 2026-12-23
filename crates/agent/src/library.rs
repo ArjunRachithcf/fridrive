@@ -591,7 +591,7 @@ impl Library {
     ///   runs: every Store waiting is taken over, and the Vaults of the
     ///   other Devices, but those that approved this one, are counted lost.
     /// - Approved by a Device still running, only the Stores that Device
-    ///   reaches are taken over, and no Vault is counted lost: it says
+    ///   reaches and was asked for are taken over, and no Vault is counted lost: it says
     ///   nothing of the others. The takeover still waits for the code, for
     ///   the other Stores and for the other Devices' Vaults, which count
     ///   until it is typed back, even once no Store is left.
@@ -634,7 +634,11 @@ impl Library {
             .filter(|(store, _)| match (reacher(*store), confirm) {
                 (None, _) => false,
                 (Some(_), Confirm::Typed(_)) => true,
-                (Some(device), Confirm::ApprovedBy { by, .. }) => device == by,
+                // Only what `by` was asked for, and so told it gives up:
+                // the file may hold more, if it could not be read then.
+                (Some(device), Confirm::ApprovedBy { by, asked }) => {
+                    device == by && asked.stores().iter().any(|(s, _)| s == store)
+                }
             })
             .collect();
         let said = waiting_in(
@@ -709,9 +713,10 @@ pub enum Confirm<'a> {
     /// Typed back on this Device.
     Typed(&'a str),
     /// This Device was approved with it by the Device `by`, still running,
-    /// having `asked` with that takeover. Those Stores are taken over even
-    /// if the file cannot be read by now, which is then left as it is: `by`
-    /// gave them up as it approved.
+    /// having `asked` with that takeover: only its Stores are taken over,
+    /// even if the file cannot be read by now, which is then left as it is.
+    /// `by` was told it gives them up, and stops reaching them once it takes
+    /// in that this Device does.
     ApprovedBy { by: DeviceId, asked: &'a Pending },
 }
 

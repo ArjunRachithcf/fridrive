@@ -232,8 +232,35 @@ impl Agent {
                 ),
             });
         }
+        let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
         let takeover = match library.pending_takeover() {
-            Ok(pending) => library.takeover(pending).map_err(internal)?,
+            Ok(pending) => {
+                let takeover = library.takeover(pending).map_err(internal)?;
+                // While it waits, that others do not know this Device yet
+                // is as it should be.
+                if takeover.is_none() && stopped.is_none() {
+                    let file = takeover::path(&self.home);
+                    for by in library.links.not_approved_by() {
+                        // An approval may only be on its way there (#247).
+                        if !library.catalog.apart_from(by).map_err(internal)? {
+                            continue;
+                        }
+                        problems.push(Problem {
+                            kind: ProblemKind::NotApprovedBy,
+                            path: (!file.exists()).then(|| file.clone()),
+                            device: Some(by.to_string()),
+                            what: format!(
+                                "Device {} says this Device is not approved in the Library, \
+                                 and no Device it knows approved it, so the two do not sync",
+                                &by.to_string()[..8]
+                            ),
+                        });
+                    }
+                }
+                takeover
+            }
+            // Joining again, all a stopped Device can do, moves it aside.
+            Err(_) if stopped.is_some() => None,
             // Said, never taken as none, and the rest of `status` still
             // answers (#225). First, as a client may show only the first few.
             Err(why) => {
@@ -251,7 +278,6 @@ impl Agent {
                 None
             }
         };
-        let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
             .map_err(internal)?;
@@ -1440,6 +1466,7 @@ impl Agent {
                 eprintln!("fridrive-agent: not approved by Device {by} for the takeover: {why}");
                 return Err(why);
             }
+            links.approved_now(by);
             {
                 let not_done = |e: String| {
                     eprintln!("fridrive-agent: takeover not done: {e}");

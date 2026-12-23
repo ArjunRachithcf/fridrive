@@ -80,6 +80,14 @@ pub(crate) fn grants(db: &Connection) -> Result<Vec<Grant>> {
     Ok(grants)
 }
 
+/// Whether `me` made or rebuilt the Library, so approved itself, and `other`
+/// would not count it approved even once it holds every one of `grants`.
+pub(crate) fn apart(grants: &[Grant], me: DeviceId, other: DeviceId) -> bool {
+    let founded =
+        (grants.iter()).any(|g| g.by == me && matches!(g.what, What::Approves(d) if d == me));
+    founded && !Standing::of(grants, other).approved.contains(&me)
+}
+
 /// Whose changes count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Standing {

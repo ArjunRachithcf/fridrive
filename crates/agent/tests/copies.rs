@@ -1245,8 +1245,10 @@ async fn an_unmended_pack_unreadable_for_a_passing_reason_costs_no_more_copies()
 
     // Readable again, and one of the two damaged: only that one is lost,
     // told by the look still waiting, with no other read of it.
-    mode(&in_vault, 0o644);
-    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    // Put in place at once: a look at it half written would lose every Copy.
+    let aside = home.with_file_name("damaged");
+    std::fs::write(&aside, flipped(&whole, &[10, 150_000])).unwrap();
+    std::fs::rename(&aside, &in_vault).unwrap();
     copies_are(&home, &[1, 1, 2]).await;
     client.get(&contents[2].0, &out).await.unwrap();
 }

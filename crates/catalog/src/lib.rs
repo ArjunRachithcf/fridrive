@@ -2352,6 +2352,16 @@ impl Catalog {
         stopped(&db, &standing, self.key.device())
     }
 
+    /// Whether this Device recovered the Library and `other` does not count
+    /// it approved, nor will by syncing with any Device: going by every
+    /// approval held here, none leads from `other` to this one. One by a
+    /// Device that joined through this one does not, unless `other` counts
+    /// that one approved.
+    pub fn apart_from(&self, other: DeviceId) -> Result<bool> {
+        let grants = standing::grants(&self.lock())?;
+        Ok(standing::apart(&grants, self.key.device(), other))
+    }
+
     /// What this Catalog holds of each Device's changes, for another
     /// Catalog's `ops_after`.
     pub fn frontier(&self) -> Result<Frontier> {
