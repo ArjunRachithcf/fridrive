@@ -41,7 +41,8 @@ commands:
                  recovered Device whose takeover waits for its code, or
                  whose code was typed back while a Device taken as lost
                  may still run, it asks that Device to approve it with
-                 that code instead
+                 that code instead; so does any other recovered Device
+                 that Device does not know, with a new code
   approve <code> [--replacing <device>]
                  let the Device asking to join with this code into the
                  Library; one joining in place of a Device that stopped is
@@ -529,19 +530,10 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     agent.join_finish().await?;
     if asked.recovered {
-        // It asked without its takeover, which cannot be read, so what the
-        // other Device gave up, if anything, is not known here.
-        let status = agent.status().await?;
-        if (status.why_incomplete.iter()).any(|p| p.kind == ProblemKind::TakeoverUnreadable) {
-            println!(
-                "Approved. The two Devices sync from now on; `fri status` shows what is left \
-                 to do."
-            );
-            return Ok(());
-        }
         println!(
-            "Approved. This Device keeps Copies in that Device's Stores it recovered \
-             from; `fri status` shows any other Store still waiting for the code."
+            "Approved. The two Devices sync from now on. That Device stops keeping Copies in \
+             the Stores it was shown to hand over, and this one goes on there; `fri status` \
+             shows each Store, and what is left to do, if anything."
         );
         return Ok(());
     }
@@ -637,6 +629,9 @@ async fn approve(code: &str, replacing: Option<&str>) -> Result<(), Box<dyn std:
             "It was recovered, and keeps Copies in {store} from now on; this Device stops \
              keeping Copies there."
         );
+    }
+    if (approved.gives_up_stores.iter()).any(|s| matches!(s.place, StoreEntry::LocalDisk { .. })) {
+        println!("Connect each of those disks to that Device from now on.");
     }
     if let Some(replaced) = approved.replaced {
         println!("It replaces Device {replaced}, which is removed from the Library.");
@@ -1041,10 +1036,22 @@ fn render_joins(status: &Status) -> String {
              `fri refuse {device}` turns it away\n"
         ));
         for store in &asking.gives_up {
-            out.push_str(&format!(
-                "  approving it hands over {} in Proton Drive\n",
-                store.folder
-            ));
+            let place = match &store.place {
+                StoreEntry::LocalDisk { path } => {
+                    format!(
+                        "the disk at {}, to connect there from now on",
+                        path.display()
+                    )
+                }
+                StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
+                StoreEntry::Vault | StoreEntry::Other => {
+                    format!(
+                        "Store {} of a kind this `fri` does not know",
+                        short(&store.store)
+                    )
+                }
+            };
+            out.push_str(&format!("  approving it hands over {place}\n"));
         }
     }
     for join in &status.joins_out {
@@ -2006,32 +2013,16 @@ fn render_problem(problem: &Problem) -> String {
              it sees the removal, and joins again with `fri join`",
             short(by)
         ),
-        (ProblemKind::NotApprovedBy, missing, Some(by)) => {
-            let by = short(by);
-            let mut out = format!(
-                "Device {by} says this Device is not approved in the Library, and no Device \
-                 it knows approved it, so the two do not sync. Do not remove Device {by} \
-                 while it still runs: it would not learn of it, and would keep writing to its \
-                 Stores. If it has itself stopped, do first what its own `fri status` says."
-            );
-            if let Some(file) = missing {
-                out.push_str(&format!(
-                    "\n    If {} was moved away, put it back. If it is lost, or this Device was \
-                     recovered from disks alone and never had it, Device {by} cannot approve \
-                     this one. Set this one up again as a new Device instead: stop the Agent, \
-                     move its folder {} aside, start the Agent, join as below, and add your \
-                     folders and Stores again. Keep the old folder, as only it holds what only \
-                     this Device recorded.",
-                    file.display(),
-                    file.parent().unwrap_or(file).display()
-                ));
-            }
-            out.push_str(
-                "\n    To be approved, run `fri invite` there, `fri join <ticket>` here, then \
-                 the `fri approve` command it shows, there.",
-            );
-            out
-        }
+        (ProblemKind::NotApprovedBy, _, Some(by)) => format!(
+            "Device {by} says this Device is not approved in the Library, and no Device it \
+             knows approved it, so the two do not sync. Run `fri invite` there, \
+             `fri join <ticket>` here, then the `fri approve` command it shows, there. That \
+             Device then stops keeping Copies in the Stores both reach, and this one goes \
+             on. If Device {by} has itself stopped, do first what its own `fri status` says. \
+             Do not remove Device {by} while it still runs: it would not learn of it, and \
+             would keep writing to its Stores.",
+            by = short(by)
+        ),
         (ProblemKind::TakeoverUnreadable, Some(file), _) => format!(
             "{0} cannot be read. It holds what this recovered Device waited for before it \
              takes over other Devices' Stores. While the file is there, this Device frees no \
@@ -2047,8 +2038,7 @@ fn render_problem(problem: &Problem) -> String {
              3. For each Store a removed Device reached that you still have: \
              `fri store add --proton <folder>`, or `fri store add <folder>` for a disk.\n    \
              4. Only then move the file away. If it is moved earlier, Copies on Devices that \
-             are gone still count, so this Device may free one still needed, and a Device \
-             left out of step 1 cannot approve this one until the file is put back.",
+             are gone still count, so this Device may free one still needed.",
             file.display()
         ),
         _ => problem.what.clone(),

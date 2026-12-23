@@ -541,7 +541,9 @@ pub struct JoinCode {
     /// the code was typed back while a Device it took as lost may still
     /// run: that Device may still approve it with the same code. And when
     /// the takeover cannot be read (`ProblemKind::TakeoverUnreadable`): it
-    /// then asks with a new code, and the other Device keeps its Stores.
+    /// then asks with a new code, for none of the Stores still waiting. So
+    /// it does without any takeover, as after a recovery from disks alone,
+    /// when the other Device does not count this one approved.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovered: bool,
 }
@@ -603,13 +605,15 @@ pub struct Approved {
     pub gives_up_stores: Vec<TakenStore>,
 }
 
-/// A Proton Store a recovered Device takes over (ADR 0023).
+/// A Store a recovered Device takes over (ADR 0023).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakenStore {
     /// The Store, by its id (`StoreStatus::id`).
     pub store: String,
-    /// Its folder in Proton Drive.
-    pub folder: String,
+    /// Where it is: a folder in Proton Drive, or one on a disk, as the
+    /// Device that gives it up reaches it.
+    #[serde(flatten)]
+    pub place: StoreEntry,
     /// The Device that reached it before, by its key, when that is not the
     /// Device asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1920,7 +1924,7 @@ pub struct Problem {
     #[serde(default)]
     pub kind: ProblemKind,
     /// The watched folder, or the folder or File in one, it is about; or
-    /// the Agent's own file, for `TakeoverUnreadable` and `NotApprovedBy`.
+    /// the Agent's own file, for `TakeoverUnreadable`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1972,9 +1976,8 @@ pub enum ProblemKind {
     ///   still runs, which may not learn of it;
     /// - adds the Stores a removed Device reached (`add_proton_store`,
     ///   `add_store`);
-    /// - only then moves the file away. Moved before, a Device not yet asked
-    ///   can no longer approve this one, until the file is put back, and
-    ///   Copies on Devices that are gone count.
+    /// - only then moves the file away: moved before, Copies on Devices that
+    ///   are gone count.
     ///
     /// Not said while this Device is stopped, as joining again is then all
     /// it needs.
@@ -1985,14 +1988,11 @@ pub enum ProblemKind {
     /// and that one still runs. Not said while `Status::takeover` waits for
     /// its code or cannot be read, which say what to do.
     ///
-    /// Without `Problem::path`, that Device can approve this one now
-    /// (`invite` there, `join` here, `approve` there), once it has joined
-    /// again if it has itself stopped. With it, `join` is refused: the
-    /// recovery's file is not at that path. Moved away, it is put back
-    /// first. Lost, or never there as after a recovery from disks alone,
-    /// this Device is set up again as a new one, joining through that one.
-    /// That Device is never removed while it still runs: it would not learn
-    /// of it, and would keep writing to its Stores.
+    /// That Device approves this one (`invite` there, `join` here, `approve`
+    /// there), once it has joined again if it has itself stopped. It gives
+    /// up the Stores both reach, which this one keeps. It is never removed
+    /// while it still runs: it would not learn of it, and would keep
+    /// writing to its Stores.
     NotApprovedBy,
     /// A kind this client does not know, from a newer Agent.
     #[default]

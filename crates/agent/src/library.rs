@@ -583,6 +583,18 @@ impl Library {
         takeover::read(&self.home)
     }
 
+    /// The Stores this Device reaches, besides its Vault. A Device that
+    /// approves this one after a recovery gives up those it reaches too,
+    /// as it takes in that this one does.
+    pub fn reached(&self) -> Result<Vec<StoreId>, String> {
+        let stores = self.catalog.read(Stores).map_err(|e| e.to_string())?;
+        Ok((stores.into_iter())
+            .filter(|s| s.kind.device() == self.device)
+            .filter(|s| !matches!(s.kind, StoreKind::Vault { .. }))
+            .map(|s| s.store)
+            .collect())
+    }
+
     /// Takes over Proton Stores waiting, once their code is confirmed
     /// (ADR 0023). Returns them in words; `None` when no takeover waits or
     /// a code typed is not its code.
@@ -1083,7 +1095,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
             match known.iter().find(|s| s.store == store).map(|s| &s.kind) {
                 Some(StoreKind::Proton { device, .. }) if *device != this => Some(TakenStore {
                     store: store.to_string(),
-                    folder,
+                    place: StoreEntry::Proton { folder },
                     device: Some(device.to_string()),
                 }),
                 _ => None,
@@ -1095,7 +1107,7 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
             let device = w.device.as_deref().unwrap_or_default();
             format!(
                 "{}, which Device {} reached",
-                Place::Proton(w.folder.clone()),
+                crate::place_named(&w.place),
                 &device[..8]
             )
         })

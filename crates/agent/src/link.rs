@@ -27,7 +27,8 @@
 //!   the new one for this Library; approving it also removes the old
 //!   Device. A recovered Device whose takeover waits for its code (ADR
 //!   0023), or whose code was typed back while a Device it took as lost
-//!   may still run, or whose takeover cannot be read, asks with `rcvr` instead, followed by that code and a proof,
+//!   may still run, or that has no takeover it can read while the Device
+//!   asked does not count it approved, asks with `rcvr` instead, followed by that code and a proof,
 //!   bound to the connection, that it holds the Library key; that code is
 //!   the one approved, and approving it records the Device approved and
 //!   tells it so (`in`), handing nothing over.

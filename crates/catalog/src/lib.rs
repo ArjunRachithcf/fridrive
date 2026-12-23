@@ -371,7 +371,9 @@ pub enum Fact {
     StoreAdded { store: StoreId, kind: StoreKind },
     /// A local-disk Store is now reached at `path`, as when a drive is
     /// mounted somewhere else; it keeps its Copies. `path` follows the
-    /// rules on `FileAt`. Another Store of the same Device at `path`, or a
+    /// rules on `FileAt`. Only the Device that reaches it moves it: one
+    /// signed by another Device changes nothing, as when a recovered Device
+    /// reaches it since. Another Store of the same Device at `path`, or a
     /// Store that is not a local disk, is an error.
     StoreMoved { store: StoreId, path: PathBuf },
     /// A local-disk Store is now reached by `device`, at `path`, as when a

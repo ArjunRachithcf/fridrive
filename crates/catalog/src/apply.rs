@@ -622,9 +622,13 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 params![store.0.as_slice(), name, device, path, vault, at],
             )?
         }
+        // Only the Device that reaches it knows where it is: a move by one
+        // that a recovered Device took the disk from since says nothing of
+        // it there (ADR 0023).
         Fact::StoreMoved { store, path } => db.execute(
-            "UPDATE stores SET path = ?2 WHERE id = ?1 AND kind = ?3 AND path != ?2",
-            params![store.0.as_slice(), bytes(path), LOCAL_DISK],
+            "UPDATE stores SET path = ?2
+             WHERE id = ?1 AND kind = ?3 AND path != ?2 AND device = ?4",
+            params![store.0.as_slice(), bytes(path), LOCAL_DISK, by.0],
         )?,
         // Only the Device that reaches it says so, so no other Device can
         // take a Store away from the one it is plugged into.
