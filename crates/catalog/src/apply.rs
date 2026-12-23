@@ -431,7 +431,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             let file = joined(db, *file)?;
             let n = match place(db, file)? {
                 None => 0,
-                Some(at) => put(db, file, at, bytes(path), *replaces)?,
+                Some(at) => put(db, file, at, bytes(path), *replaces, by)?,
             };
             return Ok(n > 0);
         }
@@ -472,16 +472,16 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     // two Files share a path only while a question waits.
                     for older in holders(db, path)? {
                         db.execute(
-                            "UPDATE files SET path = ?2 WHERE id = ?1",
+                            "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
                             params![older.0.as_slice(), free_name(db, path, "conflict")?],
                         )?;
                     }
                     db.execute(
-                        "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
-                        params![file.0.as_slice(), path, at],
+                        "INSERT INTO files (id, path, added_at_ms, held_by) VALUES (?1, ?2, ?3, ?4)",
+                        params![file.0.as_slice(), path, at, by.0.as_slice()],
                     )?
                 }
-                Some(at) => put(db, *file, at, path, None)?,
+                Some(at) => put(db, *file, at, path, None, by)?,
             }
         }
         Fact::FileAddedBeside { file, path, beside } => {
@@ -499,14 +499,14 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 // aside, so no two Files share a path unasked.
                 for older in holders(db, path)? {
                     db.execute(
-                        "UPDATE files SET path = ?2 WHERE id = ?1",
+                        "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
                         params![older.0.as_slice(), free_name(db, path, "conflict")?],
                     )?;
                 }
             }
             db.execute(
-                "INSERT INTO files (id, path, added_at_ms) VALUES (?1, ?2, ?3)",
-                params![file.0.as_slice(), path, at],
+                "INSERT INTO files (id, path, added_at_ms, held_by) VALUES (?1, ?2, ?3, ?4)",
+                params![file.0.as_slice(), path, at, by.0.as_slice()],
             )?;
             if ask {
                 db.execute(
@@ -546,7 +546,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     {
                         let short = &DeviceId(device).to_string()[..8];
                         db.execute(
-                            "UPDATE files SET path = ?2 WHERE id = ?1",
+                            "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
                             params![file.0.as_slice(), free_name(db, &at, short)?],
                         )?;
                     }
@@ -559,7 +559,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             let file = joined(db, *file)?;
             match place(db, file)? {
                 None => 0,
-                Some(at) => put(db, file, at, bytes(path), None)?,
+                Some(at) => put(db, file, at, bytes(path), None, by)?,
             }
         }
         Fact::VersionAdded {
@@ -574,7 +574,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if place(db, *file)?.is_none() {
                 return Ok(false);
             }
-            db.execute(
+            let added = db.execute(
                 "INSERT INTO versions
                      (id, file, path, content, size, modified_ms, recorded_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -588,7 +588,17 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     to_i64(*modified_ms, "modified time")?,
                     at
                 ],
-            )?
+            )?;
+            if added > 0 {
+                // Its newest Version is at its path on this Device, or not
+                // if `Answer::DifferentFiles` renamed it in the Library only.
+                db.execute(
+                    "UPDATE files SET held_by = CASE WHEN path = ?2 THEN ?3 END
+                     WHERE id = ?1 AND held_by IS NOT CASE WHEN path = ?2 THEN ?3 END",
+                    params![file.0.as_slice(), bytes(path), by.0.as_slice()],
+                )?;
+            }
+            added
         }
         Fact::FileTrashed { file } => {
             let file = joined(db, *file)?;
@@ -922,6 +932,7 @@ fn put(
     at: Option<Vec<u8>>,
     path: &[u8],
     replaces: Option<FileId>,
+    by: DeviceId,
 ) -> Result<usize> {
     if at.as_deref() == Some(path) {
         return Ok(0);
@@ -935,13 +946,14 @@ fn put(
             false => Some(free_name(db, path, "conflict")?),
         };
         db.execute(
-            "UPDATE files SET path = ?2 WHERE id = ?1",
+            "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
             params![other.0.as_slice(), to],
         )?;
     }
     Ok(db.execute(
-        "UPDATE files SET path = ?2 WHERE id = ?1",
-        params![file.0.as_slice(), path],
+        "UPDATE files SET path = ?2, held_by = CASE WHEN held_by = ?3 THEN held_by END
+         WHERE id = ?1",
+        params![file.0.as_slice(), path, by.0.as_slice()],
     )?)
 }
 
@@ -1015,14 +1027,15 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
     }
     db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
     // A File moved off its path meanwhile takes this one's, so the one
-    // File is still at a path.
+    // File is still at a path. Either Device may hold the newest Version.
     db.execute(
-        "UPDATE files SET path = (SELECT path FROM files WHERE id = ?2)
-         WHERE id = ?1 AND path IS NULL",
+        "UPDATE files SET path = coalesce(path, (SELECT path FROM files WHERE id = ?2)),
+             held_by = NULL
+         WHERE id = ?1",
         params![into.0.as_slice(), file.0.as_slice()],
     )?;
     db.execute(
-        "UPDATE files SET path = NULL WHERE id = ?1",
+        "UPDATE files SET path = NULL, held_by = NULL WHERE id = ?1",
         [file.0.as_slice()],
     )?;
     Ok(())

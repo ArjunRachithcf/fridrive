@@ -23,7 +23,10 @@
 //! another Device has at the same path, is not taken over (ADR 0011): a
 //! file with the same contents as its newest Version joins it, its Copy
 //! now in this Vault, and any other is a File of its own beside it, which
-//! the Review queue asks about. Otherwise a File follows its inode: a file
+//! the Review queue asks about. One this Device added at that path, moved
+//! there or saved there last, by the Catalog, was held here though its note
+//! was lost to a power cut: what is there is its next Version, unless it is
+//! by its inode another File, moved. Otherwise a File follows its inode: a file
 //! at a new path (or at one whose File was seen deleted) with the inode of
 //! a File whose old path is gone is that File, moved (and, if it was also
 //! edited, given a new Version). Within one burst of changes, moved Files
@@ -82,7 +85,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId, Versions,
+    Catalog, DeviceId, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId,
+    Versions,
 };
 use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError};
 use fridrive_vault::{FileKey, Vault};
@@ -251,6 +255,7 @@ impl Folders {
         catalog: Arc<Catalog>,
         vault: Arc<Mutex<Vault>>,
         vault_store: StoreId,
+        device: DeviceId,
     ) -> Result<Folders, String> {
         let home = std::fs::canonicalize(home)
             .map_err(|e| format!("cannot resolve {}: {e}", home.display()))?;
@@ -264,6 +269,7 @@ impl Folders {
             catalog,
             vault,
             vault_store,
+            device,
             added: added.clone(),
             index,
             events: tx.clone(),
@@ -444,8 +450,12 @@ fn open_index(path: &Path) -> Result<Connection, String> {
         .execute_batch(
             "-- What a look notes is not synced at each commit, as the
              -- Catalog is: in WAL it is never torn, only its last notes
-             -- may be lost to a power cut, and the next look finds those
-             -- Files again by path, inode or contents (see Identity). A
+             -- may be lost to a power cut. A File noted before is then
+             -- found again by its older note; one whose first note was lost
+             -- by the path the Catalog has it at, if this Device was the
+             -- last to change it (`held_unnoted`). One moved or deleted
+             -- before the next look is not found: at its new path it is a
+             -- new File, and the old one stays listed at the old path. A
              -- checkpoint syncs fully, even on macOS (#220). A folder
              -- added is synced before it is answered (`add`).
              PRAGMA journal_mode = WAL;
@@ -737,6 +747,8 @@ struct Source {
     vault: Arc<Mutex<Vault>>,
     /// The Store that is this Device's Vault.
     vault_store: StoreId,
+    /// This Device.
+    device: DeviceId,
     index: Connection,
     /// Where the watcher sends what it sees.
     events: Sender<Msg>,
@@ -1275,14 +1287,16 @@ impl Source {
         // Held only on another Device: found here, it joins that File or
         // is a File beside it.
         let elsewhere = match held {
-            Some(file) => self.seen(file)?.is_none(),
+            Some(file) => self.seen(file)?.is_none() && !self.held_unnoted(file)?,
             None => false,
         };
         // A path keeps the File it holds while that File is there; only a
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
+        // Whether a File held here is still there is unknown without its
+        // note, so a File known by its inode takes its path.
         let held_here = match held {
-            Some(file) => self.seen(file)?.is_none_or(|seen| seen.present),
+            Some(file) => self.seen(file)?.map_or(elsewhere, |seen| seen.present),
             None => false,
         };
         let moved_file = match held_here {
@@ -1304,6 +1318,8 @@ impl Source {
             Some(file) => self.seen(file)?,
             None => None,
         };
+        // Never seen here, or the note of it was lost.
+        let unnoted = file.is_some() && seen.is_none();
         // Seen gone, so maybe in the Trash; saved here again, it is back.
         if let (Some(file), Some(false)) = (file, seen.as_ref().map(|s| s.present)) {
             facts.push(Fact::FilePutBack { file });
@@ -1403,10 +1419,10 @@ impl Source {
         self.deferred.remove(path);
 
         let file = match file {
+            Some(file) if unnoted && last.as_ref() == Some(&stored) => {
+                return self.join(file, path, stat, facts, &written);
+            }
             Some(beside) if elsewhere => {
-                if last.as_ref() == Some(&stored) {
-                    return self.join(beside, path, stat, facts, &written);
-                }
                 let file = FileId::new();
                 facts.push(Fact::FileAddedBeside {
                     file,
@@ -1415,7 +1431,12 @@ impl Source {
                 });
                 file
             }
-            Some(file) => file,
+            Some(file) => {
+                if unnoted && self.trashed(file)? {
+                    facts.push(Fact::FilePutBack { file });
+                }
+                file
+            }
             None => {
                 let file = FileId::new();
                 facts.push(Fact::FileAdded {
@@ -1447,8 +1468,9 @@ impl Source {
     }
 
     /// Records that the file at `path`, whose contents are `file`'s newest
-    /// Version, is that File, which another Device holds: the Vault now
-    /// holds a Copy of it. No Version is added.
+    /// Version, is that File, which another Device holds, or this one did
+    /// before the note of it was lost: the Vault now holds a Copy of it. No
+    /// Version is added.
     fn join(
         &mut self,
         file: FileId,
@@ -1465,13 +1487,25 @@ impl Source {
             version: newest.version,
             store: self.vault_store,
         });
-        let trashed = self.catalog.read(Get(file)).map_err(fail)?;
-        if trashed.is_some_and(|record| record.trashed_ms.is_some()) {
+        if self.trashed(file)? {
             facts.push(Fact::FilePutBack { file });
         }
         self.record(facts)?;
         self.remember(file, path, stat)?;
         Ok(Settled::Yes)
+    }
+
+    fn trashed(&self, file: FileId) -> Result<bool, String> {
+        let record = self.catalog.read(Get(file)).map_err(|e| e.to_string())?;
+        Ok(record.is_some_and(|record| record.trashed_ms.is_some()))
+    }
+
+    /// Whether the Catalog shows that this Device held `file`, of which
+    /// `folders.sqlite` has no note, at its path with its newest Version: a
+    /// power cut lost the note (see `open_index`).
+    fn held_unnoted(&self, file: FileId) -> Result<bool, String> {
+        let record = self.catalog.read(Get(file)).map_err(|e| e.to_string())?;
+        Ok(record.is_some_and(|record| record.held_by == Some(self.device)))
     }
 
     /// The File at `path` on this Device: the one it last saw there, or
