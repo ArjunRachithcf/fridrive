@@ -721,30 +721,31 @@ async fn a_device_that_cannot_read_its_takeover_writes_letters_to_its_own_store_
             && other(&b_agent.status().await).last_sync_ms.is_some()
     })
     .await;
+    // Any written before their first sync are cleared away.
+    quiet(&s).await;
     let file = s.b.home.join("takeover");
     std::fs::write(&file, b"{").unwrap();
-    // A is off, so every letter is B's.
-    s.cut_links();
+    s.cut(&a_agent, &b_agent).await;
     drop(a_agent);
+    // A is off, so a letter that comes now is B's. One goes into every
+    // Store B uses, so one in its own shows that it left A's out.
     let own = || letters_in(&s.account.join("drive/my-files/Other"));
-    // A letter goes into every Store B uses, so one in its own shows that
-    // it left A's out.
+    let before = own();
+    let new = || own().into_iter().find(|name| !before.contains(name));
+    std::fs::write(s.b.watched.join("apart.txt"), b"written while apart").unwrap();
+    answer(b_client.add(&s.b.watched)).await.unwrap();
     wait_until("B wrote a letter in its own Store", async || {
-        !own().is_empty()
+        new().is_some()
     })
     .await;
-    std::fs::write(s.b.watched.join("apart.txt"), b"written while apart").unwrap();
-    let before = own();
-    answer(b_client.add(&s.b.watched)).await.unwrap();
-    wait_until("B wrote another", async || own() != before).await;
-    assert_eq!(s.in_store(), Vec::<String>::new());
+    let letter = new().unwrap();
+    let b_tag = split(&letter).1;
+    let in_as = || (s.in_store().iter()).any(|name| split(name).1 == b_tag);
+    assert!(!in_as(), "{:?}", s.in_store());
 
     std::fs::remove_file(&file).unwrap();
     std::fs::write(s.b.watched.join("later.txt"), b"written later").unwrap();
-    wait_until("B writes into A's Store too", async || {
-        !s.in_store().is_empty()
-    })
-    .await;
+    wait_until("B writes into A's Store too", async || in_as()).await;
 }
 
 /// The letters in the Store once A has placed every Copy and the letters
