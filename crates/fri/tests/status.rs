@@ -1093,7 +1093,7 @@ fn fri_join_with_a_takeover_that_cannot_be_read_says_what_is_left() {
     join_through(&a, &b);
     std::fs::write(b.join("takeover"), b"{").unwrap();
     let said = join_through(&a, &b);
-    assert!(said.contains("shows what is left to do"), "{said}");
+    assert!(said.contains("Approved. The two Devices sync"), "{said}");
 }
 
 /// A watched folder gone missing is said with the command that adds it
@@ -1242,51 +1242,67 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
 /// `crates/agent/tests/proton.rs` covers.
 #[test]
 fn a_device_not_approved_by_another_is_said_with_how_to_be_approved() {
-    let shown = |path: Option<&str>| {
-        let home = tempfile::tempdir().unwrap();
-        let mut problem = serde_json::json!({
-            "kind": "not_approved_by", "device": "ab".repeat(32), "what": "said by the Agent"
-        });
-        if let Some(path) = path {
-            problem["path"] = path.into();
-        }
-        fake_agent(
-            home.path(),
-            serde_json::json!({
-                "health": "incomplete",
-                "problems": ["said by the Agent"],
-                "why_incomplete": [problem],
-            }),
-        );
-        text(fri(home.path(), &["status"]).stdout)
-    };
-    let in_order = |shown: &str, steps: &[&str]| {
-        let at: Vec<usize> = (steps.iter())
-            .map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")))
-            .collect();
-        assert!(at.is_sorted(), "{shown}");
-    };
-    let always = [
+    let home = tempfile::tempdir().unwrap();
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "incomplete",
+            "problems": ["said by the Agent"],
+            "why_incomplete": [
+                {"kind": "not_approved_by", "device": "ab".repeat(32), "what": "said by the Agent"}
+            ],
+        }),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    let steps = [
         "Health:   apart from another Device of the Library\n",
         "Device abababab says this Device is not approved",
-        "Do not remove Device abababab while it still runs",
-        "If it has itself stopped",
         "fri invite",
         "fri join <ticket>",
         "fri approve",
+        "If Device abababab has itself stopped",
+        "Do not remove Device abababab while it still runs",
     ];
-    let there = shown(None);
-    in_order(&there, &always);
-    assert!(!there.contains("put it back"), "{there}");
+    let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
+    assert!(at.is_sorted(), "{shown}");
+}
 
-    let missing = shown(Some("/agent/takeover"));
-    in_order(&missing, &always);
-    in_order(
-        &missing,
-        &[
-            "If /agent/takeover was moved away, put it back",
-            "stop the Agent, move its folder /agent aside",
-            "fri invite",
-        ],
+/// A disk a recovered Device takes over is said before the approval and
+/// after, with what to do with it.
+#[test]
+fn a_disk_an_approval_hands_over_is_said_before_and_after() {
+    let home = tempfile::tempdir().unwrap();
+    let recovered = "ab".repeat(32);
+    let disk = serde_json::json!({"store": "s1", "kind": "local_disk", "path": "/mnt/d"});
+    fake_agent_answering(
+        home.path(),
+        serde_json::json!({
+            "health": "ok",
+            "joins_asked": [{
+                "device": recovered, "code": "123-456", "recovered": true,
+                "asked_ms": 0, "until_ms": 0, "gives_up": [disk],
+            }],
+        }),
+        serde_json::json!({"approve": [{"result": {
+            "device": recovered, "gives_up": ["/mnt/d"], "gives_up_stores": [disk],
+        }}]}),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains(
+            "  approving it hands over the disk at /mnt/d, to connect there from now on\n"
+        ),
+        "{shown}"
+    );
+    let approved = fri(home.path(), &["approve", "123-456"]);
+    assert!(approved.status.success(), "{}", text(approved.stderr));
+    let said = text(approved.stdout);
+    assert!(
+        said.contains("keeps Copies in /mnt/d from now on"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Connect each of those disks to that Device from now on.\n"),
+        "{said}"
     );
 }

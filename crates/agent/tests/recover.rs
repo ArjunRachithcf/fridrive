@@ -9,9 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, SystemClock,
+    Catalog, Db, DeviceKey, Fact, LibraryId, OpBatch, Origin, Placements, StoreId, StoreKind,
+    Stores, SystemClock,
 };
-use fridrive_protocol::{Client, ClientError, Health, RpcError, Rule, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Health, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
+};
 use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
 struct RunningAgent {
@@ -485,4 +488,242 @@ impl fridrive_catalog::Clock for Fixed {
 fn library_id(key: &[u8; 32]) -> LibraryId {
     let derived = blake3::derive_key("fridrive 2026 library id", key);
     LibraryId(derived[..16].try_into().unwrap())
+}
+
+/// Syncs, and tries a Store again, often.
+const OFTEN: [(&str, &str); 2] = [("FRIDRIVE_SYNC_MS", "200"), ("FRIDRIVE_RETRY_MS", "200")];
+
+const TWO_COPIES: Rule = Rule {
+    min_copies: 2,
+    media: 1,
+    offsite: 0,
+};
+
+async fn status_until(client: &mut Client, done: impl Fn(&Status) -> bool) -> Status {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = client.status().await.unwrap();
+        if done(&status) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "status is still {status:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The Store in the folder `disk`, as `status` lists it.
+fn disk_in<'a>(status: &'a Status, disk: &Path) -> Option<&'a StoreStatus> {
+    let there =
+        |s: &&StoreStatus| matches!(&s.kind, StoreEntry::LocalDisk { path } if path == disk);
+    status.stores.iter().find(there)
+}
+
+/// What the Catalog in `home` holds.
+fn catalog_in(home: &Path) -> Catalog {
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    Catalog::open(
+        Db::File(home.join("library.sqlite")),
+        library_id(&key),
+        DeviceKey::from_bytes(&[0; 32]),
+        Arc::new(SystemClock),
+    )
+    .unwrap()
+}
+
+/// The Stores holding each Version, sorted, by the Version's id.
+fn holders(home: &Path) -> Vec<(String, Vec<StoreId>)> {
+    let mut held: Vec<_> = (catalog_in(home).read(Placements).unwrap().into_iter())
+        .map(|mut p| {
+            p.stores.sort();
+            (p.version.to_string(), p.stores)
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// The Store that is the Vault of `device`, in the Catalog in `home`.
+fn vault_of(home: &Path, device: &str) -> StoreId {
+    let stores = catalog_in(home).read(Stores).unwrap();
+    (stores.iter())
+        .find(|s| {
+            matches!(s.kind, StoreKind::Vault { .. }) && s.kind.device().to_string() == device
+        })
+        .unwrap()
+        .store
+}
+
+async fn this_device(client: &mut Client) -> String {
+    let devices = client.devices().await.unwrap().devices;
+    devices.into_iter().find(|d| d.this).unwrap().device
+}
+
+/// A runs, with a File in its Vault and on `disk`, and the Library is
+/// recovered on R from that disk alone.
+struct FromDisk {
+    _root: tempfile::TempDir,
+    real: PathBuf,
+    disk: PathBuf,
+    watched: PathBuf,
+    a_home: PathBuf,
+    a: RunningAgent,
+    r_home: PathBuf,
+    r: RunningAgent,
+}
+
+async fn recovered_from_a_disk_while_a_runs() -> FromDisk {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, r_home, watched, disk] = ["a", "r", "watched", "disk"].map(|name| real.join(name));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let a = start_env(&a_home, &OFTEN).await;
+    let mut a_client = a.client().await;
+    let phrase = a_client.init().await.unwrap().recovery_phrase;
+    a_client.confirm_phrase().await.unwrap();
+    a_client.add_store(&disk, true).await.unwrap();
+    a_client.set_rule(TWO_COPIES).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"as filed".repeat(1000)).unwrap();
+    a_client.add(&watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while versions_in(&disk, &key, 2).await != 1 {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = start_env(&r_home, &OFTEN).await;
+    let mut r_client = r.client().await;
+    let recovered = r_client
+        .recover(&phrase, std::slice::from_ref(&disk))
+        .await
+        .unwrap();
+    // As when no other Device runs: no code, and nothing to do.
+    assert!(recovered.takeover.is_none() && recovered.warnings.is_empty());
+    let status = r_client.status().await.unwrap();
+    assert!(status.takeover.is_none());
+    assert_eq!(status.health, Health::Ok, "{status:#?}");
+    FromDisk {
+        _root: root,
+        real,
+        disk,
+        watched,
+        a_home,
+        a,
+        r_home,
+        r,
+    }
+}
+
+/// A approves R, shown that it gives up its Store on a disk at `at`.
+async fn a_approves_r(t: &FromDisk, at: &Path) {
+    let (mut a_client, mut r_client) = (t.a.client().await, t.r.client().await);
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = r_client.join(&ticket).await.unwrap();
+    assert!(asked.recovered);
+    let status = a_client.status().await.unwrap();
+    let id = &disk_in(&status, at).unwrap().id;
+    let asking = &status.joins_asked[0];
+    assert_eq!(asking.code, asked.code);
+    let there = StoreEntry::LocalDisk { path: at.into() };
+    let shown = |given: &[fridrive_protocol::TakenStore]| {
+        let [one] = given else { panic!("{given:?}") };
+        assert_eq!((&one.store, &one.place), (id, &there));
+    };
+    shown(&asking.gives_up);
+    let approved = a_client.approve(&asked.code, None).await.unwrap();
+    shown(&approved.gives_up_stores);
+    assert!(approved.gives_up[0].contains(at.to_str().unwrap()));
+    r_client.join_finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_running_device_approves_one_recovered_from_a_disk_which_keeps_it_and_both_end_level() {
+    let t = recovered_from_a_disk_while_a_runs().await;
+    let (mut a_client, mut r_client) = (t.a.client().await, t.r.client().await);
+    let a_id = this_device(&mut a_client).await;
+    let r_id = this_device(&mut r_client).await;
+    let a_vault = vault_of(&t.a_home, &a_id);
+    let r_vault = vault_of(&t.r_home, &r_id);
+    // R counts the Copy on the disk, never one in A's Vault, so no Copy of
+    // its own is let go for one it cannot tell is there.
+    let (tax, held) = holders(&t.r_home)[0].clone();
+    assert!(held.len() == 1 && !held.contains(&a_vault), "{held:?}");
+    let to = t.real.join("out");
+    r_client.get(&t.watched.join("tax.pdf"), &to).await.unwrap();
+    let before = holders(&t.r_home)[0].1.clone();
+    assert!(before.len() == 2 && before.contains(&r_vault), "{before:?}");
+    // Meanwhile A goes on putting Copies on the disk.
+    let later = t.watched.join("later.pdf");
+    std::fs::write(&later, b"written apart".repeat(1000)).unwrap();
+    status_until(&mut a_client, |s| s.files == 2 && s.files_short == 0).await;
+
+    a_approves_r(&t, &t.disk).await;
+
+    // One Device reaches the disk: R, on both.
+    let on_a = status_until(&mut a_client, |s| {
+        disk_in(s, &t.disk).is_some_and(|d| d.device.as_deref() == Some(r_id.as_str()))
+    })
+    .await;
+    assert_eq!(on_a.devices, 2);
+    let on_r = status_until(&mut r_client, |s| s.files == 2 && s.files_short == 0).await;
+    assert_eq!(disk_in(&on_r, &t.disk).unwrap().device, None);
+    assert_eq!(on_r.health, Health::Ok, "{on_r:#?}");
+    // Level: A's Vault counted again for what it holds, and no Copy gone.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (on_a, on_r) = (holders(&t.a_home), holders(&t.r_home));
+        let counted = on_r.iter().all(|(_, held)| held.contains(&a_vault));
+        if on_a == on_r && on_r.len() == 2 && counted {
+            let (_, after) = on_r.iter().find(|(version, _)| *version == tax).unwrap();
+            assert!(
+                before.iter().all(|store| after.contains(store)),
+                "{after:?}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "A: {on_a:?}\nR: {on_r:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // R reads from the disk what A put there while they were apart.
+    drop(t.a);
+    let to = t.real.join("later-out");
+    r_client.get(&later, &to).await.unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"written apart".repeat(1000));
+}
+
+/// The disk went back to A, where it is mounted elsewhere: what A told its
+/// user it gives up, R still reaches where R has it.
+#[tokio::test]
+async fn a_disk_moved_on_the_running_device_since_the_recovery_is_still_the_recovered_ones() {
+    let t = recovered_from_a_disk_while_a_runs().await;
+    let (mut a_client, mut r_client) = (t.a.client().await, t.r.client().await);
+    let r_id = this_device(&mut r_client).await;
+    let elsewhere = t.real.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    for from in names_in(&t.disk) {
+        std::fs::copy(&from, elsewhere.join(from.file_name().unwrap())).unwrap();
+    }
+    a_client.add_store(&elsewhere, true).await.unwrap();
+
+    a_approves_r(&t, &elsewhere).await;
+    // On both, R reaches it where R has it: A's move counts no more.
+    let there = |s: &Status, device: Option<&str>| {
+        disk_in(s, &t.disk).is_some_and(|d| d.device.as_deref() == device)
+            && disk_in(s, &elsewhere).is_none()
+    };
+    status_until(&mut a_client, |s| there(s, Some(&r_id))).await;
+    status_until(&mut r_client, |s| there(s, None)).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while holders(&t.a_home) != holders(&t.r_home) {
+        assert!(Instant::now() < deadline, "never level");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(there(&r_client.status().await.unwrap(), None));
 }

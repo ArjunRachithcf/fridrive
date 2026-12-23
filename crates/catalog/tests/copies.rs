@@ -381,11 +381,11 @@ async fn a_moved_store_keeps_its_copies() {
         vec![
             Fact::StoreAdded {
                 store,
-                kind: disk("/run/media/me/BACKUP"),
+                kind: own_disk(&catalog, "/run/media/me/BACKUP"),
             },
             Fact::StoreAdded {
                 store: other,
-                kind: disk("/run/media/me/OTHER"),
+                kind: own_disk(&catalog, "/run/media/me/OTHER"),
             },
         ],
     )
@@ -405,9 +405,25 @@ async fn a_moved_store_keeps_its_copies() {
         .unwrap();
     assert_eq!(
         catalog.read(Stores).unwrap()[0].kind,
-        disk("/run/media/me/BACKUP1")
+        own_disk(&catalog, "/run/media/me/BACKUP1")
     );
     assert_eq!(catalog.read(Placements).unwrap()[0].unmapped, vec![store]);
+
+    // A Device that does not reach a Store does not move it.
+    let theirs = Fact::StoreAdded {
+        store: StoreId::new(),
+        kind: disk("/theirs"),
+    };
+    record(&catalog, vec![theirs.clone()]).await.unwrap();
+    let Fact::StoreAdded { store: id, kind } = theirs else {
+        unreachable!()
+    };
+    let path = PathBuf::from("/mine");
+    record(&catalog, vec![Fact::StoreMoved { store: id, path }])
+        .await
+        .unwrap();
+    let stores = catalog.read(Stores).unwrap();
+    assert_eq!(stores.iter().find(|s| s.store == id).unwrap().kind, kind);
 
     // Not onto another Store's folder, and only a local disk moves.
     assert!(

@@ -3084,7 +3084,7 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
     let [waiting] = &takeover.waiting[..] else {
         panic!("{:?}", takeover.waiting)
     };
-    assert_eq!(waiting.folder, FOLDER);
+    assert_eq!(waiting.place, proton_folder());
     assert_eq!(Some(&waiting.store), left_out.store.as_ref());
     assert!(
         waiting
@@ -3149,6 +3149,13 @@ async fn a_new_device_recovers_from_the_offsite_store_alone_and_gets_a_version_p
     {
         assert!(Instant::now() < deadline, "no Catalog Copy of this Device");
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `FOLDER`, as a Store.
+fn proton_folder() -> StoreEntry {
+    StoreEntry::Proton {
+        folder: FOLDER.to_owned(),
     }
 }
 
@@ -3260,7 +3267,7 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
     let [gives_up] = &asking.gives_up[..] else {
         panic!("{:?}", asking.gives_up)
     };
-    assert_eq!(gives_up.folder, FOLDER);
+    assert_eq!(gives_up.place, proton_folder());
     let wrong = if takeover.code == "000-000" {
         "000-001"
     } else {
@@ -3290,8 +3297,8 @@ async fn a_device_still_running_approves_a_recovered_one_which_then_takes_only_i
         panic!("{:?}", approved.gives_up_stores)
     };
     assert_eq!(
-        (gives_up.folder.as_str(), &gives_up.device),
-        (FOLDER, &None)
+        (&gives_up.place, &gives_up.device),
+        (&proton_folder(), &None)
     );
     r_client
         .wait::<serde_json::Value>(&operation, |_, _, _| {})
@@ -4289,11 +4296,7 @@ async fn a_device_apart_from_a_running_one_says_so_once_nothing_waits_and_until_
     assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
     let problem = &status.why_incomplete[0];
     assert!(!problem.what.contains("fri "), "{problem:?}");
-    // `join` needs the file put back.
-    assert_eq!(problem.path.as_ref(), Some(&file));
-    let ticket = a_client.invite().await.unwrap().ticket;
-    let error = rpc_error(r_client.join(&ticket).await.unwrap_err());
-    assert_eq!(error.code, RpcError::LIBRARY_EXISTS, "{}", error.message);
+    assert_eq!(problem.path, None);
 
     // N joins through R and so approves it, which A never hears.
     let n = start(&dirs.home.with_file_name("n"), &dirs.cli).await;
@@ -4308,14 +4311,15 @@ async fn a_device_apart_from_a_running_one_says_so_once_nothing_waits_and_until_
     .await;
     assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
 
-    // Put back, A can approve R, and R is apart no more.
-    std::fs::rename(&away, &file).unwrap();
+    // A approves R all the same, keeping its Store, which R only read, and
+    // R is apart no more.
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = r_client.join(&ticket).await.unwrap().code;
-    a_client.approve(&code, None).await.unwrap();
+    let approved = a_client.approve(&code, None).await.unwrap();
+    assert!(approved.gives_up.is_empty(), "{:?}", approved.gives_up);
     r_client.join_finish().await.unwrap();
+    assert!(!file.exists());
     r_client.remove_device(&c_id).await.unwrap();
-    std::fs::rename(&file, &away).unwrap();
     // A lists itself, R and N.
     let on_a = |s: &Status| s.devices == 3 && s.syncs.iter().any(|s| s.device == n_id);
     status_until(&mut a_client, on_a).await;
@@ -4333,9 +4337,6 @@ async fn a_device_whose_code_was_typed_back_while_another_runs_says_so_until_it_
     r_client.approve(&takeover.code, None).await.unwrap();
     let status = r_client.status().await.unwrap();
     assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
-    // The file is there, so `join` works as it is.
-    assert_eq!(status.why_incomplete[0].path, None);
-
     let ticket = a_client.invite().await.unwrap().ticket;
     let code = r_client.join(&ticket).await.unwrap().code;
     a_client.approve(&code, None).await.unwrap();

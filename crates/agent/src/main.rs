@@ -239,7 +239,6 @@ impl Agent {
                 // While it waits, that others do not know this Device yet
                 // is as it should be.
                 if takeover.is_none() && stopped.is_none() {
-                    let file = takeover::path(&self.home);
                     for by in library.links.not_approved_by() {
                         // An approval may only be on its way there (#247).
                         if !library.catalog.apart_from(by).map_err(internal)? {
@@ -247,7 +246,7 @@ impl Agent {
                         }
                         problems.push(Problem {
                             kind: ProblemKind::NotApprovedBy,
-                            path: (!file.exists()).then(|| file.clone()),
+                            path: None,
                             device: Some(by.to_string()),
                             what: format!(
                                 "Device {} says this Device is not approved in the Library, \
@@ -1383,14 +1382,19 @@ impl Agent {
     /// 0023). `None` on any other Device.
     ///
     /// When the takeover cannot be read (#225), its code and Stores are not
-    /// known, so it asks with a new code, naming no Store: the Device asked
-    /// approves this one and keeps its Stores, and the two sync.
+    /// known, so it asks with a new code, for none of the Stores waiting.
+    /// So it does with no takeover at all, as after a recovery from disks
+    /// alone, when the Device asked does not count this one approved and no
+    /// sync will tell it (#249).
+    ///
+    /// The Stores this Device reaches already are named each time: the
+    /// Device asked gives up those it reaches too, and shows its user which.
     async fn ask_approval(
         &self,
         ticket: &str,
         keep: Option<u64>,
     ) -> Result<Option<AskedApproval>, RpcError> {
-        let (links, pending, library_key, device) = {
+        let (links, pending, mut stores, library_key, device) = {
             let library = self.library.lock().await;
             let Some(library) = library.as_ref() else {
                 return Ok(None);
@@ -1404,11 +1408,12 @@ impl Agent {
             }
             let pending = match library.pending_takeover() {
                 Ok(Some(pending)) => pending,
-                Ok(None) => return Ok(None),
-                Err(_) => takeover::Pending::new(&[], &[]).map_err(internal)?,
+                Ok(None) if !apart_from_asked(library, ticket)? => return Ok(None),
+                Ok(None) | Err(_) => takeover::Pending::new(&[], &[]).map_err(internal)?,
             };
+            let reached = library.reached().map_err(internal)?;
             let links = library.links.clone();
-            (links, pending, library.library_key, library.device)
+            (links, pending, reached, library.library_key, library.device)
         };
         // A wait for that Device's approval still runs, its request held
         // there: approving that one takes the Stores over.
@@ -1431,7 +1436,11 @@ impl Agent {
         self.joins.clear(keep);
         let id = self.joins.asked(DeviceId(*to.id.as_bytes()), None, true);
         let _gone = self.joins.guard(id, operations::cancelled());
-        let stores: Vec<_> = (pending.stores().into_iter()).map(|(s, _)| s).collect();
+        for (waiting, _) in pending.stores() {
+            if !stores.contains(&waiting) {
+                stores.push(waiting);
+            }
+        }
         let asked = match (links.ask_approval(ticket, &pending.code, &stores, &library_key)).await {
             Ok(asked) => asked,
             Err(why) => {
@@ -1480,7 +1489,7 @@ impl Agent {
                     by,
                     asked: &pending,
                 };
-                (library.take_over(confirm).await).map_err(|e| not_done(e.to_string()))?;
+                (library.take_over(confirm).await).map_err(not_done)?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -1662,33 +1671,21 @@ impl Agent {
             None => return Err(no_library()),
         };
         let (links, catalog, this) = links;
+        // Read before approving: the Device approved may sync at once, and
+        // this one then reaches the Stores it gave up no more.
+        let stores = catalog.read(Stores).map_err(internal)?;
         match links.approve(&code, replacing.as_deref()).await {
             Ok(approved) => {
-                // A recovered Device takes over the Stores it waits for
+                // A recovered Device takes over the Stores it asked for
                 // that this Device reaches: said, so the user sees it.
-                let stores = catalog.read(Stores).map_err(internal)?;
-                let gives_up: Vec<TakenStore> = (stores.iter())
-                    .filter(|s| approved.stores.contains(&s.store))
-                    .filter_map(|s| match &s.kind {
-                        StoreKind::Proton { device, folder } if *device == this => {
-                            Some(TakenStore {
-                                store: s.store.to_string(),
-                                folder: folder.clone(),
-                                device: None,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                let gives_up = given_up(&stores, &approved.stores, this);
                 to_value(Approved {
                     device: approved.device.to_string(),
                     replaced: approved.replaced.map(|d| d.to_string()),
                     taken_over: Vec::new(),
                     taken_over_stores: Vec::new(),
                     confirmed: false,
-                    gives_up: (gives_up.iter())
-                        .map(|s| format!("{} in Proton Drive", s.folder))
-                        .collect(),
+                    gives_up: (gives_up.iter()).map(|s| place_named(&s.place)).collect(),
                     gives_up_stores: gives_up,
                 })
             }
@@ -2680,23 +2677,56 @@ fn joins_asked(library: &Library) -> Result<Vec<JoinAsking>, fridrive_catalog::E
             code: a.code,
             recovered: a.recovered,
             // As `approve` says them once it gave them up.
-            gives_up: (stores.iter())
-                .filter(|s| a.stores.contains(&s.store))
-                .filter_map(|s| match &s.kind {
-                    StoreKind::Proton { device, folder } if *device == library.device => {
-                        Some(TakenStore {
-                            store: s.store.to_string(),
-                            folder: folder.clone(),
-                            device: None,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect(),
+            gives_up: given_up(&stores, &a.stores, library.device),
             asked_ms: a.asked_ms,
             until_ms: a.until_ms,
         })
         .collect())
+}
+
+/// Those of `stores` that `this` Device reaches and a recovered one `asked`
+/// for: approving that one gives them up to it (ADR 0023).
+fn given_up(stores: &[StoreRecord], asked: &[StoreId], this: DeviceId) -> Vec<TakenStore> {
+    (stores.iter())
+        .filter(|s| asked.contains(&s.store) && s.kind.device() == this)
+        .filter_map(|s| {
+            let place = match &s.kind {
+                StoreKind::Vault { .. } => return None,
+                StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path: path.clone() },
+                StoreKind::Proton { folder, .. } => StoreEntry::Proton {
+                    folder: folder.clone(),
+                },
+            };
+            Some(TakenStore {
+                store: s.store.to_string(),
+                place,
+                device: None,
+            })
+        })
+        .collect()
+}
+
+/// A Store a recovered Device takes over, in words.
+fn place_named(place: &StoreEntry) -> String {
+    match place {
+        StoreEntry::LocalDisk { path } => path.display().to_string(),
+        StoreEntry::Proton { folder } => format!("{folder} in Proton Drive"),
+        StoreEntry::Vault | StoreEntry::Other => "a Store".to_owned(),
+    }
+}
+
+/// Whether the Device that gave `ticket` is one of this Library that does
+/// not count this Device, which made or recovered it, approved, nor will by
+/// syncing.
+fn apart_from_asked(library: &Library, ticket: &str) -> Result<bool, RpcError> {
+    let Ok(to) = link::ticket_addr(ticket) else {
+        return Ok(false);
+    };
+    let to = DeviceId(*to.id.as_bytes());
+    let devices = library.catalog.read(Devices).map_err(internal)?;
+    Ok(to != library.device
+        && devices.contains(&to)
+        && library.catalog.apart_from(to).map_err(internal)?)
 }
 
 /// The Device of the Library named by its whole key, or the start of it,

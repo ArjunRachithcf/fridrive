@@ -27,7 +27,8 @@
 //!   the new one for this Library; approving it also removes the old
 //!   Device. A recovered Device whose takeover waits for its code (ADR
 //!   0023), or whose code was typed back while a Device it took as lost
-//!   may still run, or whose takeover cannot be read, asks with `rcvr` instead, followed by that code and a proof,
+//!   may still run, or that has no takeover it can read while the Device
+//!   asked does not count it approved, asks with `rcvr` instead, followed by that code and a proof,
 //!   bound to the connection, that it holds the Library key; that code is
 //!   the one approved, and approving it records the Device approved and
 //!   tells it so (`in`), handing nothing over.
@@ -442,9 +443,10 @@ enum Asks {
     },
 }
 
-/// The most Stores a recovered Device names when it asks to be approved:
-/// their count is one byte. One with more waiting does not ask.
-const MAX_WAITING_STORES: usize = 255;
+/// The most Stores a recovered Device names when it asks to be approved,
+/// those waiting and those it reaches: their count is one byte. One with
+/// more does not ask.
+const MAX_NAMED_STORES: usize = 255;
 
 /// Shows that the Device asking over `conn` with `code`, naming `stores`,
 /// holds the Library key `library_key`: bound to the connection, so it
@@ -1656,10 +1658,10 @@ impl Links {
                     .into(),
             );
         }
-        if stores.len() > MAX_WAITING_STORES {
+        if stores.len() > MAX_NAMED_STORES {
             return Err(format!(
-                "more than {MAX_WAITING_STORES} Stores wait for the code, too many to name \
-                 in one request; confirm the takeover by typing the code here"
+                "this Device reaches or waits for more than {MAX_NAMED_STORES} Stores, too \
+                 many to name in one request"
             ));
         }
         let conn = connect(&self.endpoint, to.clone(), JOIN_ALPN).await?;
@@ -1838,12 +1840,12 @@ impl Serving {
                     Asks::Join(Some(claim))
                 }
                 b"rcvr" => {
-                    // Its code's six digits, how many Stores wait, each
+                    // Its code's six digits, how many Stores it names, each
                     // Store's id, then the proof.
                     let mut head = [0; 7];
                     recv.read_exact(&mut head).await.ok()?;
                     let n = head[6] as usize;
-                    if n > MAX_WAITING_STORES || !head[..6].iter().all(u8::is_ascii_digit) {
+                    if n > MAX_NAMED_STORES || !head[..6].iter().all(u8::is_ascii_digit) {
                         return None;
                     }
                     let mut ids = vec![0; n * 16];
