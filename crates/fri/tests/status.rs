@@ -1266,3 +1266,43 @@ fn a_device_not_approved_by_another_is_said_with_how_to_be_approved() {
     let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
     assert!(at.is_sorted(), "{shown}");
 }
+
+/// A disk a recovered Device takes over is said before the approval and
+/// after, with what to do with it.
+#[test]
+fn a_disk_an_approval_hands_over_is_said_before_and_after() {
+    let home = tempfile::tempdir().unwrap();
+    let recovered = "ab".repeat(32);
+    let disk = serde_json::json!({"store": "s1", "kind": "local_disk", "path": "/mnt/d"});
+    fake_agent_answering(
+        home.path(),
+        serde_json::json!({
+            "health": "ok",
+            "joins_asked": [{
+                "device": recovered, "code": "123-456", "recovered": true,
+                "asked_ms": 0, "until_ms": 0, "gives_up": [disk],
+            }],
+        }),
+        serde_json::json!({"approve": [{"result": {
+            "device": recovered, "gives_up": ["/mnt/d"], "gives_up_stores": [disk],
+        }}]}),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains(
+            "  approving it hands over the disk at /mnt/d, to connect there from now on\n"
+        ),
+        "{shown}"
+    );
+    let approved = fri(home.path(), &["approve", "123-456"]);
+    assert!(approved.status.success(), "{}", text(approved.stderr));
+    let said = text(approved.stdout);
+    assert!(
+        said.contains("keeps Copies in /mnt/d from now on"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Connect each of those disks to that Device from now on.\n"),
+        "{said}"
+    );
+}

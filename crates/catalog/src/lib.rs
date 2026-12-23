@@ -2354,8 +2354,8 @@ impl Catalog {
         stopped(&db, &standing, self.key.device())
     }
 
-    /// Whether this Device recovered the Library and `other` does not count
-    /// it approved, nor will by syncing with any Device: going by every
+    /// Whether this Device made or recovered the Library and `other` does
+    /// not count it approved, nor will by syncing with any Device: going by every
     /// approval held here, none leads from `other` to this one. One by a
     /// Device that joined through this one does not, unless `other` counts
     /// that one approved.

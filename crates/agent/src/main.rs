@@ -2716,7 +2716,8 @@ fn place_named(place: &StoreEntry) -> String {
 }
 
 /// Whether the Device that gave `ticket` is one of this Library that does
-/// not count this recovered Device approved, nor will by syncing.
+/// not count this Device, which made or recovered it, approved, nor will by
+/// syncing.
 fn apart_from_asked(library: &Library, ticket: &str) -> Result<bool, RpcError> {
     let Ok(to) = link::ticket_addr(ticket) else {
         return Ok(false);
