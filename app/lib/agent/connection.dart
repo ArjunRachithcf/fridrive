@@ -114,15 +114,19 @@ class AgentConnection {
   }
 
   /// Asks for every event from now on.
-  Future<void> subscribe() => call('subscribe');
+  ///
+  /// It may wait behind a call that holds the Library, as [status] and
+  /// [devices] may.
+  Future<void> subscribe() => call('subscribe', null, callTimeout);
 
-  Future<Status> status() => _reads(call('status'), Status.fromJson);
+  Future<Status> status() =>
+      _reads(call('status', null, callTimeout), Status.fromJson);
 
   /// Every Device of the Library; none while there is no Library.
   Future<List<DeviceEntry>> devices() async {
     try {
       return await _reads(
-        call('devices'),
+        call('devices', null, callTimeout),
         (reply) => [
           for (final device in reply['devices']! as List)
             DeviceEntry.fromJson(device as Json),

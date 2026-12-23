@@ -180,7 +180,10 @@ void main() {
     agent.value = _down;
     await tester.pump();
     final status = find.bySemanticsLabel('State: FriDrive is not running');
-    expect(tester.getSemantics(status), isSemantics(isLiveRegion: true));
+    expect(status, findsOne);
+    expect(tester.takeAnnouncements().map((a) => a.message), [
+      'FriDrive is not running',
+    ]);
 
     tester.semantics.tap(find.semantics.byLabel('Search, not built yet'));
     await tester.pump();

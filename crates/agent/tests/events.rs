@@ -386,6 +386,25 @@ async fn a_subscriber_hears_a_watched_folder_go_missing_and_come_back() {
     assert_eq!(told[0].path.as_deref(), Some(watched.as_path()));
     assert_eq!(calls.status().await.unwrap().why_incomplete, told);
 
+    // Told once: not again at each look while nothing about it changes. The
+    // Rule changed twice makes two looks, each telling the Rule before the
+    // health.
+    for copies in [1, 2] {
+        let rule = Rule {
+            min_copies: copies,
+            media: 1,
+            offsite: 0,
+        };
+        calls.set_rule(rule).await.unwrap();
+        let again = heard(&mut events, |e| match e {
+            Event::HealthChanged { .. } => Some(true),
+            Event::RuleChanged { rule: Some(r), .. } if *r == rule => Some(false),
+            _ => None,
+        })
+        .await;
+        assert!(!again, "told again, though nothing changed");
+    }
+
     std::fs::rename(&away, &watched).unwrap();
     calls.add(&watched).await.unwrap();
     heard(&mut events, |e| match e {

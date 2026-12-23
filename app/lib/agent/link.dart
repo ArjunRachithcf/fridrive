@@ -69,7 +69,10 @@ class Pace {
   /// what the Agent says is shown.
   final Duration steady;
 
-  /// How long the Agent has to answer what the link asks.
+  /// How long the Agent has to answer before it is shown as not answering.
+  /// `status` may wait longer behind a call that holds the Library, or look
+  /// through a very large one: the link waits on, for [callTimeout], instead
+  /// of asking a busy Agent again.
   final Duration answer;
 
   Duration retry(int failed) =>
@@ -191,14 +194,33 @@ class AgentLink extends ValueNotifier<AgentState> {
       _wake?.call();
     }, onDone: () => _wake?.call());
 
-    await connection.subscribe();
-    for (final device in await connection.devices()) {
+    /// What [asked] gives, shown as [NoAnswer] once it takes [usual] longer
+    /// than it may.
+    Future<T> patiently<T>(
+      Future<T> asked, [
+      Duration usual = Duration.zero,
+    ]) async {
+      final late = Timer(pace.answer + usual, () {
+        if (!_disposed) value = Down(NoAnswer(pace.answer));
+      });
+      try {
+        return await asked;
+      } finally {
+        late.cancel();
+      }
+    }
+
+    await patiently(connection.subscribe());
+    for (final device in await patiently(connection.devices())) {
       if (device.name case final name?) names[device.key] = name;
     }
+    var took = Duration.zero;
     while (true) {
       stale = false;
       status = null;
-      status = await connection.status();
+      final asked = Stopwatch()..start();
+      status = await patiently(connection.status(), took);
+      took = asked.elapsed;
       _reads++;
       heard.forEach(take);
       heard.clear();

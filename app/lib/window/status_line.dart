@@ -77,9 +77,9 @@ StatusLine _down(AgentFailure why) => switch (why) {
     'No answer from FriDrive',
     'FriDrive does not answer now',
     [
-      'It may be busy with something long, or stuck. This window asks again '
-          'by itself.',
-      'If this goes on, restart this device.',
+      'It may be busy with something long, such as reading a large library. '
+          'This window goes on by itself once it answers.',
+      'Only if this lasts for hours, restart this device.',
     ],
   ),
   BadSocket() || Disconnected() || TooLong() || Refused() => StatusLine(
@@ -123,6 +123,7 @@ StatusLine _live(Live live, DateTime now) {
   final (short, tone) = switch (status) {
     _ when troubles > 0 => (counted(troubles, 'problem'), Tone.trouble),
     Status(joinsAsked: [_, ...]) => ('A device wants to join', Tone.asks),
+    Status(copiesUnsure: true) => ('Recovery to confirm', Tone.waiting),
     // Said wrong without what.
     Status(health: Health.incomplete) when waiting == 0 => (
       '1 problem',
@@ -136,7 +137,7 @@ StatusLine _live(Live live, DateTime now) {
       '${counted(waiting, 'thing')} waiting',
       Tone.waiting,
     ),
-    Status(takeoverCode: _?) => ('Recovery to confirm', Tone.asks),
+    Status(takeover: _?) => ('Recovery to confirm', Tone.asks),
     Status(questions: > 0) => (
       counted(status.questions, 'question'),
       Tone.asks,
@@ -181,24 +182,44 @@ StatusLine _stopped(Status status) {
   );
 }
 
+/// Whether changes to some Files are not recorded now.
+bool _keepsNotAll(Status status) => status.problems.any(
+  (problem) => switch (problem.kind) {
+    ProblemKind.watcherStopped ||
+    ProblemKind.cannotWatch ||
+    ProblemKind.folderMissing ||
+    ProblemKind.cannotList ||
+    ProblemKind.cannotRecord => true,
+    _ => false,
+  },
+);
+
 /// Whether every File has the Copies asked for: the facts, however much
 /// else is wrong.
 String _headline(Status status) {
+  final short = status.filesShort;
   if (status.ruleCatchingUp) return 'Catching up with your other devices';
-  if (status.files == 0) return 'No files yet';
+  if (status.files == 0 && short == 0) return 'No files yet';
   if (status.rule == null) return 'No number of copies is set';
-  return switch (status.files - status.filesShort) {
-    _ when status.filesShort == 0 => 'All your files have their copies',
-    > 0 =>
-      'All your files have their copies, but ${grouped(status.filesShort)}',
-    _ => 'Your files do not have all their copies yet',
-  };
+  if (status.copiesUnsure) return 'Your files may be short of copies';
+  final partly = _keepsNotAll(status);
+  if (short == 0) {
+    return partly
+        ? 'All files kept so far have their copies'
+        : 'All your files have their copies';
+  }
+  if (short >= status.files) {
+    return 'Your files do not have all their copies yet';
+  }
+  return partly
+      ? 'All but ${grouped(short)} of the files kept so far have their copies'
+      : 'All but ${grouped(short)} of your files have their copies';
 }
 
 List<String> _copies(Status status) => [
   if (status.ruleCatchingUp)
     'What this window shows may be out of date until then.'
-  else if (status.files == 0)
+  else if (status.files == 0 && status.filesShort == 0)
     'To keep the files of a folder, type “fri add” with the folder in a '
         'terminal.'
   else if (status.rule case final rule?)
@@ -206,6 +227,7 @@ List<String> _copies(Status status) => [
   else
     'To keep 2 copies of each file, type “fri rules --copies 2” in a '
         'terminal.',
+  if (_keepsNotAll(status)) 'Some changes are not kept now.',
 ];
 
 extension ToneColour on Palette {

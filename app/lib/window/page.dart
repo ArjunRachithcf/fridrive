@@ -94,6 +94,7 @@ class _Away extends StatelessWidget {
       excludeSemantics: true,
       child: PillBox(
         color: trouble ? palette.redSoft : palette.amberSoft,
+        height: 32,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
@@ -53,6 +55,8 @@ void main() {
       expect(find.text(text), findsOne, reason: text);
     }
     expect(find.text('6 copies to make', findRichText: true), findsOne);
+    // Not while a place is away.
+    expect(find.textContaining('within some minutes'), findsNothing);
     expect(find.text('2 questions', findRichText: true), findsOne);
     // The gravest place that is away stands at the top.
     expect(find.bySemanticsLabel('c cannot be used'), findsOne);
@@ -75,6 +79,41 @@ void main() {
     expect(find.text(files), findsNothing);
     final herd = tester.widget<Herd>(find.byType(Herd));
     expect((herd.home, herd.behind), (0, Palette.dark.red));
+  });
+
+  testWidgets('more Files short than counted leave no herd', (tester) async {
+    await tester.show(
+      live({
+        'files': 1,
+        'files_short': 2,
+        'short': [shortFile(1)],
+        'rule': {'min_copies': 2},
+      }),
+      reduceMotion: true,
+    );
+    expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
+    expect(find.text('2 waiting'), findsOne);
+    expect(find.textContaining('within some minutes'), findsOne);
+    expect(find.text(files), findsOne);
+  });
+
+  testWidgets('no File is said to be home while Copies may be gone', (
+    tester,
+  ) async {
+    await tester.show(
+      live({
+        'files': 9,
+        'rule': {'min_copies': 1},
+        'takeover': {
+          'code': '123-456',
+          'stores': <String>[],
+          'devices': ['aaaaaaaa1'],
+        },
+      }),
+      reduceMotion: true,
+    );
+    expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
+    expect(find.text('9 files'), findsNothing);
   });
 
   testWidgets('without a Library, or an Agent, nothing is claimed', (
@@ -105,8 +144,10 @@ void main() {
     final asked = <(String?, int)>[];
     var total = 120;
     var broken = false;
+    Completer<void>? hold;
     Future<ShortFiles> read({String? after, required int limit}) async {
       asked.add((after, limit));
+      await hold?.future;
       if (broken) throw const Disconnected('gone');
       final from = after == null ? 0 : int.parse(after);
       final to = (from + limit).clamp(0, total);
@@ -150,8 +191,21 @@ void main() {
     expect(asked, [(null, 100)]);
     expect(more, findsNothing);
 
-    broken = true;
+    // Read once more while the list is being read: so is the list, after.
+    final held = hold = Completer<void>();
+    asked.clear();
     agent.value = state(3);
+    await tester.pumpAndSettle();
+    agent.value = state(4);
+    await tester.pumpAndSettle();
+    expect(asked, hasLength(1));
+    hold = null;
+    held.complete();
+    await tester.pumpAndSettle();
+    expect(asked, hasLength(2));
+
+    broken = true;
+    agent.value = state(5);
     await tester.pumpAndSettle();
     expect(rows(), 70, reason: 'those read stay');
     expect(find.textContaining('did not give more'), findsOne);

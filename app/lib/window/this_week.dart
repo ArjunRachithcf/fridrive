@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/widgets.dart';
 
 import '../agent/failure.dart';
@@ -81,7 +84,10 @@ class _HerdCard extends StatelessWidget {
       _ => null,
     };
     final short = status?.filesShort ?? 0;
-    final home = (status?.files ?? 0) - short;
+    // The two counts can differ in which Files they take in.
+    final home = status == null || status.copiesUnsure
+        ? 0
+        : max(0, status.files - short);
     final behind = status?.unmeetable == null ? palette.amber : palette.red;
     return Glass(
       radius: Corner.mainCard,
@@ -195,15 +201,18 @@ class _Beside extends StatelessWidget {
 }
 
 class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.children});
+  const _Card({required this.title, this.inset = 18, required this.children});
   final String title;
+
+  /// Left and right of [children].
+  final double inset;
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) => Glass(
     quiet: true,
     radius: Corner.card,
-    padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+    padding: EdgeInsets.symmetric(vertical: 16, horizontal: inset),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -260,6 +269,7 @@ class _Notices extends StatelessWidget {
   @override
   Widget build(BuildContext context) => _Card(
     title: 'What to know and do',
+    inset: 16,
     children: [
       for (final notice in notices)
         _Item(tone: notice.tone, title: notice.title, details: notice.details),
@@ -353,13 +363,21 @@ class _Pill extends StatelessWidget {
 
 /// The rounded box of a pill or a button.
 class PillBox extends StatelessWidget {
-  const PillBox({super.key, required this.color, required this.child});
+  const PillBox({
+    super.key,
+    required this.color,
+    this.height = 36,
+    required this.child,
+  });
   final Color color;
+
+  /// The least it is high.
+  final double height;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Container(
-    constraints: const BoxConstraints(minHeight: 36),
+    constraints: BoxConstraints(minHeight: height),
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
     decoration: BoxDecoration(
       color: color,
@@ -402,6 +420,7 @@ class _WaitingState extends State<_Waiting> {
   Future<void> _load({bool again = false}) async {
     if (_reading) return;
     setState(() => _reading = true);
+    final since = widget.live.read;
     // One that moved later while the pages were read is kept as given last.
     final files = {
       if (!again)
@@ -434,6 +453,8 @@ class _WaitingState extends State<_Waiting> {
       _read = files.values.toList();
       _next = next;
     });
+    // `status` was read meanwhile, so these may be old already.
+    if (!failed && widget.live.read != since) unawaited(_load(again: true));
   }
 
   @override
@@ -448,10 +469,13 @@ class _WaitingState extends State<_Waiting> {
     return _Card(
       title: 'Files that wait for copies',
       children: [
-        Text(
-          'A file you just saved gets its copies within some minutes.',
-          style: Type.note.copyWith(color: palette.fg2),
-        ),
+        // Not so while a place is away.
+        if (!status.copiesUnsure &&
+            status.stores.every((s) => s.failing == null))
+          Text(
+            'A file you just saved gets its copies within some minutes.',
+            style: Type.note.copyWith(color: palette.fg2),
+          ),
         for (final file in files) _ShortRow(file, status.rule, names),
         if (_failed)
           Text(

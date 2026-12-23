@@ -488,7 +488,6 @@ class JoinAsking {
   JoinAsking.fromJson(Json json)
     : device = _need(json, 'device'),
       replaces = json['replaces'] as String?,
-      code = json['code'] as String? ?? '',
       recovered = json['recovered'] == true,
       handsOver = (json['gives_up'] as List? ?? const []).length,
       untilMs = json['until_ms'] as int? ?? 0;
@@ -497,14 +496,24 @@ class JoinAsking {
 
   /// The key of the Device it joins in place of.
   final String? replaces;
-
-  /// What the Device asking shows, if it is the one it says it is.
-  final String code;
   final bool recovered;
 
   /// How many Stores approving it hands over to it.
   final int handsOver;
   final int untilMs;
+}
+
+/// A recovered Device's takeover of other Devices' Stores, until confirmed.
+class Takeover {
+  Takeover.fromJson(Json json)
+    : code = _need(json, 'code'),
+      devices = [...(json['devices'] as List? ?? const []).cast<String>()];
+
+  final String code;
+
+  /// The keys of the Devices whose Vaults may be gone, though the Copies in
+  /// them still count.
+  final List<String> devices;
 }
 
 /// A Device as `devices` lists it, as far as the app shows it.
@@ -553,9 +562,9 @@ class Status {
       short = _list(_json, 'short', ShortFile.fromJson),
       questions = _json['questions'] as int? ?? 0,
       joinsAsked = _list(_json, 'joins_asked', JoinAsking.fromJson),
-      takeoverCode = switch (_json['takeover']) {
+      takeover = switch (_json['takeover']) {
         null => null,
-        final takeover => _need(takeover as Json, 'code'),
+        final takeover => Takeover.fromJson(takeover as Json),
       },
       eventsSeq = _json['events_seq'] as int? ?? 0;
 
@@ -594,8 +603,11 @@ class Status {
   final int questions;
   final List<JoinAsking> joinsAsked;
 
-  /// The code of a recovered Device's takeover that waits for it.
-  final String? takeoverCode;
+  /// With a recovered Device's takeover that waits for its code.
+  final Takeover? takeover;
+
+  /// Whether Files may have fewer Copies than counted.
+  bool get copiesUnsure => takeover?.devices.isNotEmpty ?? false;
 
   /// The [Pushed.seq] of the last event sent when this was read.
   final int eventsSeq;

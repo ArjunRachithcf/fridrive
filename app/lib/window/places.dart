@@ -73,7 +73,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
   final (tone, says) = switch (store.failing) {
     final failing? => (
       alerted ? Tone.trouble : Tone.waiting,
-      'Cannot be used; this began ${ago(failing.sinceMs, now)}. $last',
+      '${whyAway(failing)}; this began ${ago(failing.sinceMs, now)}. $last',
     ),
     null => (
       alerted

@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 
 import '../look/glass.dart';
@@ -168,35 +169,57 @@ class _Row extends StatelessWidget {
   }
 }
 
-class _Status extends StatelessWidget {
+class _Status extends StatefulWidget {
   const _Status(this.status, {required this.onPick});
 
   final StatusLine status;
   final VoidCallback onPick;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    // Read out when it changes, wherever the person is.
-    liveRegion: true,
-    container: true,
-    child: Pressable(
-      label: 'State: ${status.short}',
-      onPress: onPick,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-        child: Row(
-          children: [
-            StatusDot(status.tone),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                status.short,
-                style: Type.small.copyWith(color: Look.of(context).palette.fg3),
+  State<_Status> createState() => _StatusState();
+}
+
+class _StatusState extends State<_Status> {
+  @override
+  void didUpdateWidget(_Status old) {
+    super.didUpdateWidget(old);
+    // Read out when it changes, wherever the person is. Said outright, as
+    // Flutter's engine takes no live region on Linux.
+    if (widget.status.short != old.status.short) {
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        widget.status.short,
+        TextDirection.ltr,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = widget.status;
+    return Semantics(
+      container: true,
+      child: Pressable(
+        label: 'State: ${status.short}',
+        onPress: widget.onPick,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+          child: Row(
+            children: [
+              StatusDot(status.tone),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  status.short,
+                  style: Type.small.copyWith(
+                    color: Look.of(context).palette.fg3,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

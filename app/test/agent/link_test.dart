@@ -81,7 +81,8 @@ void main() {
       final live = await until<Live>(link, (s) => s.status.alerts.isNotEmpty);
       expect(live.status.alerts.map((a) => a.what), ['new']);
       // It says what changed itself: `status` is not read for it.
-      expect(live.read, 1);
+      await askingAWhile(() => link.shortFiles(limit: 1));
+      expect(agent.asked.where((a) => a['method'] == 'status'), hasLength(1));
     },
   );
 
@@ -143,6 +144,29 @@ void main() {
     );
     await until<Live>(link);
     expect((await until<Down>(link)).why, isA<NoAnswer>());
+  });
+
+  test('a busy Agent is waited for, not asked again', () async {
+    // Behind a long call, as while a Library is recovered, each of these
+    // waits.
+    for (final method in ['subscribe', 'status']) {
+      late Asked waiting;
+      final agent = await FakeAgent.start(
+        (asked) => asked.method == method ? waiting = asked : well(asked),
+      );
+      final link = linkTo(
+        agent.socket,
+        pace: quick(answer: const Duration(milliseconds: 100)),
+      );
+      expect((await until<Down>(link)).why, isA<NoAnswer>());
+      final own = await AgentConnection.connect(agent.socket);
+      addTearDown(own.close);
+      await askingAWhile(() => own.call('files'));
+      expect(agent.connections, 2, reason: 'the link’s one, and this one');
+      waiting.reply(method == 'status' ? statusReply() : null);
+      await until<Live>(link);
+      expect(agent.asked.where((a) => a['method'] == method), hasLength(1));
+    }
   });
 
   test('the Devices have their names, also a new one', () async {

@@ -61,7 +61,12 @@ void main() {
       ({'files': 1204, 'rule': _rule}, 'All your files have their copies'),
       (
         {'files': 1204, 'files_short': 12, 'rule': _rule},
-        'All your files have their copies, but 12',
+        'All but 12 of your files have their copies',
+      ),
+      // `files` can leave some out that `files_short` counts.
+      (
+        {'files': 0, 'files_short': 1, 'rule': _rule},
+        'Your files do not have all their copies yet',
       ),
       (
         {'files': 3, 'files_short': 3, 'rule': _rule},
@@ -75,6 +80,57 @@ void main() {
     ]) {
       test(headline, () => expect(line(live(status)).headline, headline));
     }
+
+    // True of what was recorded, which is not everything.
+    test('of the files kept so far, while some are not kept', () {
+      for (final (short, headline) in [
+        (0, 'All files kept so far have their copies'),
+        (2, 'All but 2 of the files kept so far have their copies'),
+      ]) {
+        final said = line(
+          live({
+            'health': 'incomplete',
+            'files': 9,
+            'files_short': short,
+            'rule': _rule,
+            'why_incomplete': [
+              {'kind': 'folder_missing', 'path': '/w', 'what': 'x'},
+            ],
+          }),
+        );
+        expect(said.headline, headline);
+        expect(said.details.last, 'Some changes are not kept now.');
+      }
+    });
+
+    test('and not while copies that count may be gone', () {
+      final status = {
+        'files': 9,
+        'rule': _rule,
+        'takeover': {
+          'code': '123-456',
+          'stores': <String>[],
+          'devices': [_studio],
+        },
+      };
+      final said = line(live(status, _names));
+      expect(said.headline, 'Your files may be short of copies');
+      expect((said.tone, said.short), (Tone.waiting, 'Recovery to confirm'));
+      expect(
+        said.notices.single.details.first,
+        'Copies on studio still count, though they may be gone. Your files '
+        'may have fewer copies than shown.',
+      );
+      // With no such Device, the recovery is only a question.
+      final sure = line(
+        live({
+          ...status,
+          'takeover': {'code': '123-456', 'stores': <String>[]},
+        }),
+      );
+      expect(sure.headline, 'All your files have their copies');
+      expect(sure.tone, Tone.asks);
+    });
 
     test('and how many each should have', () {
       expect(line(live({'files': 1, 'rule': _rule})).details, [
@@ -214,8 +270,67 @@ void main() {
     expect(alerted.tone, Tone.trouble);
     expect(
       alerted.title,
-      'FriDrive gives up on the disk at /media/b on 20 January 2027',
+      'FriDrive gives up on the disk at /media/b on 20 January 2027 at the '
+      'earliest',
     );
+  });
+
+  test('what would save a Store is said first, however grave it is', () {
+    for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
+      for (final (why, remedy) in [
+        ('signed_out', 'To sign in, type “fri store add --proton'),
+        ('unreachable', 'FriDrive tries again by itself'),
+        ('another_store', 'put the right folder back'),
+      ]) {
+        final status = {
+          'stores': [
+            {..._proton, 'failing': _failing(why, const Duration(days: 70))},
+          ],
+          'alerts': [
+            _alert(kind, store: 'p', data: {'only_copies': 7}),
+          ],
+        };
+        final said = words(notices(live(status), now).single);
+        expect(said, contains(remedy), reason: kind);
+        final lost = said.indexOf('gone for good');
+        if (lost >= 0) expect(said.indexOf(remedy), lessThan(lost));
+      }
+    }
+    final place = places(
+      live({
+        'stores': [
+          {..._proton, 'failing': _failing('signed_out')},
+        ],
+      }),
+      now,
+    ).single;
+    expect(place.says, startsWith('It is signed out; this began'));
+  });
+
+  test('a path with a space is quoted for the terminal', () {
+    final notice = said({
+      'health': 'incomplete',
+      'why_incomplete': [
+        {'kind': 'folder_missing', 'path': "/w/Ada's music", 'what': 'x'},
+      ],
+    }).single;
+    expect(words(notice), contains(r"“fri add '/w/Ada'\''s music'”"));
+  });
+
+  test('two folders in Proton Drive are told apart', () {
+    final shown = places(
+      live({
+        'stores': [
+          _proton,
+          {..._proton, 'id': 'q', 'folder': '/my-files/Second'},
+        ],
+      }),
+      now,
+    );
+    expect(shown.map((p) => p.name), [
+      'Proton Drive, /my-files/FriDrive',
+      'Proton Drive, /my-files/Second',
+    ]);
   });
 
   test('every kind is worded here, never with the Agent’s English', () {
@@ -300,7 +415,7 @@ void main() {
     ));
   });
 
-  test('a device asking is let in only after its code was compared', () {
+  test('a device asking is let in with the code read off it', () {
     final until = DateTime(2026, 12, 23, 14, 38).millisecondsSinceEpoch;
     final one = said({
       'joins_asked': [
@@ -309,10 +424,9 @@ void main() {
     }).single;
     expect(one.tone, Tone.asks);
     expect(one.details, [
-      'The new device must show the code 123-456. If it shows another, or you '
-          'are not setting one up, turn it away.',
-      'To let it in, type “fri approve 123-456” in a terminal here.',
-      'To turn it away, type “fri refuse bbbbbbbb”.',
+      'To let it in, type “fri approve CODE” in a terminal here, with the '
+          'code the new device shows in place of CODE.',
+      'If you are not setting one up, turn it away: “fri refuse bbbbbbbb”.',
       'It asks until 14:38.',
     ]);
     final two = said({
@@ -321,11 +435,19 @@ void main() {
         {'device': 'cccccccc3', 'code': '222-222'},
       ],
     });
-    expect(two.first.title, 'A device asks to join in place of studio');
-    expect(words(two.first), contains('--replacing aaaaaaaa'));
     for (final notice in two) {
       expect(notice.details.first, startsWith('More than one device asks'));
+      expect(words(notice), isNot(matches(RegExp(r'\d{3}-\d{3}'))));
     }
+    final replacing = two.first;
+    expect(replacing.title, 'A device asks to join in place of studio');
+    expect(
+      replacing.details[1],
+      'Letting it in removes studio from your library for good. This cannot '
+      'be undone.',
+    );
+    expect(replacing.details[2], contains('CODE --replacing aaaaaaaa”'));
+    expect(words(two.last), isNot(contains('for good')));
   });
 
   test('what to add for the copies asked for, or to ask for less', () {
@@ -406,7 +528,7 @@ void main() {
       (
         Tone.waiting,
         'b',
-        'Disk at /media/b. Cannot be used; this began 3 hours ago. Last copy '
+        'Disk at /media/b. It is not there; this began 3 hours ago. Last copy '
             '1 day ago.',
       ),
       (

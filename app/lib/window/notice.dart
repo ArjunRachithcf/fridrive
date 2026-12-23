@@ -87,6 +87,9 @@ class Names {
 
   String device(String key) => _live.names[key] ?? 'device ${shortKey(key)}';
 
+  bool get _severalProton =>
+      _live.status.stores.where((s) => s.kind == StoreKind.proton).length > 1;
+
   /// A Store in a sentence.
   String store(StoreStatus store) => switch ((store.kind, store.device)) {
     (StoreKind.vault, null) => 'this device',
@@ -94,6 +97,8 @@ class Names {
     (StoreKind.localDisk, null) => 'the disk at ${store.place}',
     (StoreKind.localDisk, final other?) =>
       'the disk at ${store.place} on ${device(other)}',
+    (StoreKind.proton, _) when _severalProton =>
+      'the folder ${store.place} in Proton Drive',
     (StoreKind.proton, _) => 'Proton Drive',
     (StoreKind.other, _) => 'a place this app does not know',
   };
@@ -104,6 +109,7 @@ class Names {
       store.place!
           .split('/')
           .lastWhere((part) => part.isNotEmpty, orElse: () => '/'),
+    StoreKind.proton when _severalProton => 'Proton Drive, ${store.place}',
     StoreKind.other => 'Another place',
     StoreKind.vault when store.device == null => 'This device',
     _ => this.store(store),
@@ -139,7 +145,7 @@ List<Notice> notices(Live live, DateTime now) {
       _alert(alert, status, names, now),
     for (final sync in status.syncs)
       if (sync.heldBack case final why?) _heldBack(sync.device, why, names),
-    if (status.takeoverCode case final code?) _takeover(code),
+    if (status.takeover case final takeover?) _takeover(takeover, names),
     for (final store in status.stores)
       if (store.failing case final failing?
           when !status.alerts.any((a) => a.store == store.id && _away(a.kind)))
@@ -197,9 +203,9 @@ List<Alert> _gravest(List<Alert> alerts) {
 Notice _join(JoinAsking asking, Names names, {required bool several}) {
   final key = shortKey(asking.device);
   final replaces = asking.replaces;
-  final approve = replaces == null
-      ? 'fri approve ${asking.code}'
-      : 'fri approve ${asking.code} --replacing ${shortKey(replaces)}';
+  final replacing = replaces == null
+      ? ''
+      : ' --replacing ${shortKey(replaces)}';
   return Notice(
     Tone.asks,
     switch ((asking.recovered, replaces)) {
@@ -212,29 +218,36 @@ Notice _join(JoinAsking asking, Names names, {required bool several}) {
       if (several)
         'More than one device asks now. Only let in one that you are setting '
             'up yourself.',
-      if (asking.code.isEmpty)
-        'Compare the code it shows before you let it in.'
-      else
-        'The new device must show the code ${asking.code}. If it shows '
-            'another, or you are not setting one up, turn it away.',
+      if (replaces != null)
+        'Letting it in removes ${names.device(replaces)} from your library '
+            'for good. This cannot be undone.',
       if (asking.handsOver > 0)
         'Letting it in hands ${counted(asking.handsOver, 'place')} with '
             'copies over to it.',
-      if (asking.code.isNotEmpty)
-        'To let it in, type “$approve” in a terminal here.',
-      'To turn it away, type “fri refuse $key”.',
+      // The code is not told here: read off the new device, it proves that
+      // this is the one asking.
+      'To let it in, type “fri approve CODE$replacing” in a terminal here, '
+          'with the code the new device shows in place of CODE.',
+      'If you are not setting one up, turn it away: “fri refuse $key”.',
       if (asking.untilMs > 0) 'It asks until ${_clock(asking.untilMs)}.',
     ],
   );
 }
 
-Notice _takeover(String code) =>
-    Notice(Tone.asks, 'The recovery waits for you to confirm it', [
-      'Until then this device only reads some of the places with your copies, '
-          'as your other devices may still run.',
-      'If none of them runs any more, type “fri approve $code” in a terminal '
-          'here. If one does, “fri status” says what to do there.',
-    ]);
+Notice _takeover(Takeover takeover, Names names) => Notice(
+  takeover.devices.isEmpty ? Tone.asks : Tone.waiting,
+  'The recovery waits for you to confirm it',
+  [
+    if (takeover.devices.isNotEmpty)
+      'Copies on ${takeover.devices.map(names.device).join(', ')} still '
+          'count, though they may be gone. Your files may have fewer copies '
+          'than shown.',
+    'Until then this device only reads some of the places with your copies, '
+        'as your other devices may still run.',
+    'If none of them runs any more, type “fri approve ${takeover.code}” in a '
+        'terminal here. If one does, “fri status” says what to do there.',
+  ],
+);
 
 Notice _heldBack(String key, HeldBack why, Names names) {
   final device = names.device(key);
@@ -261,6 +274,24 @@ Notice _heldBack(String key, HeldBack why, Names names) {
   );
 }
 
+/// [path] as a terminal takes it.
+String _typed(String? path) => switch (path) {
+  null => '',
+  _ when RegExp(r'^[\w./~+@%:,=-]+$').hasMatch(path) => path,
+  _ => "'${path.replaceAll("'", r"'\''")}'",
+};
+
+/// Why a Store cannot be used, in a few words.
+String whyAway(Failing failing) => switch (failing.kind) {
+  FailingKind.notThere => 'It is not there',
+  FailingKind.anotherStore => 'Another FriDrive folder is in its place',
+  FailingKind.takesNoWrites => 'FriDrive may not write there',
+  FailingKind.full => 'It is full',
+  FailingKind.signedOut => 'It is signed out',
+  FailingKind.unreachable => 'It cannot be reached',
+  FailingKind.other => 'It cannot be used',
+};
+
 /// What to do about a Store that cannot be used.
 String _remedy(Failing failing, StoreStatus store) {
   final disk = store.kind == StoreKind.localDisk;
@@ -279,7 +310,7 @@ String _remedy(Failing failing, StoreStatus store) {
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
       'Proton Drive is signed out. To sign in, type “fri store add --proton '
-          '${store.place}” in a terminal.',
+          '${_typed(store.place)}” in a terminal.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.other =>
@@ -292,6 +323,10 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
   final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
   final place = store == null ? 'a place with copies' : names.store(store);
   final folder = store?.place;
+  final remedy = switch (store?.failing) {
+    final failing? => _remedy(failing, store!),
+    null => null,
+  };
   final since = ago(alert.sinceMs, now);
   final (title, details) = switch (alert.kind) {
     AlertKind.vaultDamaged => (
@@ -311,30 +346,32 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
       'The only copy of ${counted(alert.onlyCopies ?? 0, 'saved version')} '
           'is on $place',
       [
-        'It was last reached $since. Connect it to keep them.',
+        'It was last reached $since. Once FriDrive reaches it again, they '
+            'are safe.',
+        remedy ?? 'Connect it to keep them.',
         if (folder != null)
-          'If it is gone for good, they are lost with it. To let FriDrive '
-              'forget it, type “fri store remove --lost $folder” in a '
-              'terminal.',
+          'Only if it is gone for good: they are lost with it, and “fri store '
+              'remove --lost ${_typed(folder)}” in a terminal makes FriDrive '
+              'forget it.',
       ],
     ),
     AlertKind.storeRetiring => (
       switch (alert.retireMs) {
-        final ms? => 'FriDrive gives up on $place on ${day(ms)}',
+        final ms? =>
+          'FriDrive gives up on $place on ${day(ms)} at the earliest',
         null => 'FriDrive soon gives up on $place',
       },
       [
-        'It was last reached $since. Connect it before then to keep it.',
-        'If it is gone for good, there is nothing to do: FriDrive makes the '
-            'copies you need again in other places.',
+        'It was last reached $since. If FriDrive reaches it before then, it '
+            'is kept.',
+        remedy ?? 'Connect it to keep it.',
+        'If it is gone for good, FriDrive makes its copies again in other '
+            'places, but only of what has another copy.',
       ],
     ),
     AlertKind.storeFailing => (
       'New copies cannot be put on $place',
-      [
-        'This began $since. The copies already there still count.',
-        if (store?.failing case final failing?) _remedy(failing, store!),
-      ],
+      ['This began $since. The copies already there still count.', ?remedy],
     ),
     AlertKind.catalogCopyFailing => (
       'New copies on $place do not count yet',
@@ -413,7 +450,7 @@ Notice _problem(Problem problem, Names names) {
       [
         'Its files are still in your library, but changes are not kept.',
         'If it is on a disk, connect it. Once the right folder is back, type '
-            '“fri add $path” in a terminal.',
+            '“fri add ${_typed(path)}” in a terminal.',
       ],
     ),
     ProblemKind.cannotList => (
