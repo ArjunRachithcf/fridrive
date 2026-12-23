@@ -553,7 +553,8 @@ async fn a_trashed_file_keeps_its_path_and_versions_until_put_back() {
         get(),
         FileRecord {
             path: Some(PathBuf::from("/docs/a.txt")),
-            trashed_ms: None
+            trashed_ms: None,
+            held_by: Some(DeviceKey::from_bytes(&[7; 32]).device()),
         }
     );
 

@@ -168,7 +168,7 @@ impl Library {
             stop.subscribe(),
         )
         .await?;
-        let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store)?;
+        let folders = Folders::start(home, catalog.clone(), vault.clone(), vault_store, device)?;
         let id = library.to_string();
         let retries = Arc::new(Retries::new(mover::retry()));
         let copies = Arc::new(catalog_copies::CatalogCopies::new(

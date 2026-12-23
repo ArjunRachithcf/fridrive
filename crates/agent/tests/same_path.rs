@@ -521,3 +521,121 @@ async fn the_review_queue_is_read_a_page_at_a_time() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Takes the note of `path` out of the `folders.sqlite` of a stopped Agent,
+/// as a power cut may: its last commits are not synced, while the Catalog's
+/// are (#226). Nothing an Agent does shows that loss, and no test can cut
+/// the power, so this one touches the file; its home is a throwaway one.
+fn lose_the_note_of(home: &Path, path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    let lost = index
+        .execute(
+            "DELETE FROM seen WHERE path = ?1",
+            [path.as_os_str().as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(lost, 1, "there was a note of {}", path.display());
+}
+
+/// The one Device's Agent, stopped, with `notes.txt` recorded.
+async fn stopped_with_notes(dirs: &Dirs) -> String {
+    let agent = library(dirs, b"first").await.pop().unwrap();
+    agent.files().await.remove(0).id
+}
+
+#[tokio::test]
+async fn a_new_file_whose_note_was_lost_goes_on_as_that_file_when_edited() {
+    let dirs = dirs(1);
+    let id = stopped_with_notes(&dirs).await;
+    lose_the_note_of(&dirs.homes[0], &notes(&dirs));
+    std::fs::write(notes(&dirs), b"first, then edited").unwrap();
+
+    let agent = start(&dirs.homes[0]).await;
+    agent.client().await.add(&dirs.watched).await.unwrap();
+    let status = agent.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (1, 2, 0));
+    assert_eq!(agent.files().await[0].id, id);
+    assert_eq!(versions_of(&agent, &notes(&dirs)).await, vec![5, 18]);
+}
+
+#[tokio::test]
+async fn a_new_file_renamed_before_its_note_was_lost_goes_on_as_that_file() {
+    let dirs = dirs(1);
+    let agent = library(&dirs, b"first").await.pop().unwrap();
+    let id = agent.files().await.remove(0).id;
+    let renamed = dirs.watched.join("renamed.txt");
+    std::fs::rename(notes(&dirs), &renamed).unwrap();
+    wait_until("the rename is recorded", async || {
+        agent.files().await[0].path == renamed
+            && agent.client().await.add(&dirs.watched).await.is_ok()
+    })
+    .await;
+    drop(agent);
+    lose_the_note_of(&dirs.homes[0], &renamed);
+    std::fs::write(&renamed, b"first, then edited").unwrap();
+
+    let agent = start(&dirs.homes[0]).await;
+    agent.client().await.add(&dirs.watched).await.unwrap();
+    let status = agent.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (1, 2, 0));
+    assert_eq!(agent.files().await[0].id, id);
+}
+
+#[tokio::test]
+async fn a_file_moved_onto_one_whose_note_was_lost_keeps_its_identity() {
+    let dirs = dirs(1);
+    let other = dirs.watched.join("other.txt");
+    std::fs::write(&other, b"another File").unwrap();
+    let agent = library(&dirs, b"first").await.pop().unwrap();
+    let files = agent.files().await;
+    let id_at = |path: &Path| files.iter().find(|f| f.path == path).unwrap().id.clone();
+    let (gone, moved) = (id_at(&notes(&dirs)), id_at(&other));
+    drop(agent);
+    // `notes.txt` was deleted while the Agent was off, and the other File
+    // is there now.
+    lose_the_note_of(&dirs.homes[0], &notes(&dirs));
+    std::fs::rename(&other, notes(&dirs)).unwrap();
+
+    let agent = start(&dirs.homes[0]).await;
+    agent.client().await.add(&dirs.watched).await.unwrap();
+    let files = agent.files().await;
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!((&files[0].id, &files[0].path), (&moved, &notes(&dirs)));
+    assert_eq!(agent.status().await.questions, 0);
+    // What was there keeps its Version.
+    let kept = agent.client().await.versions_by_id(&gone).await.unwrap();
+    assert_eq!(kept.versions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_whose_note_was_lost_still_asks_once_another_device_changed_it() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    // B has the same file, joins it and saves it.
+    b.client().await.add(&dirs.watched).await.unwrap();
+    std::fs::write(notes(&dirs), b"A's notes, changed by B").unwrap();
+    wait_until("B records its save", async || {
+        b.status().await.versions == 2
+    })
+    .await;
+    // A hears of it with its folder away, so it looks at nothing yet.
+    let away = dirs.watched.with_file_name("away");
+    std::fs::rename(&dirs.watched, &away).unwrap();
+    let a = start(&dirs.homes[0]).await;
+    wait_until("A has B's Version", async || a.status().await.versions == 2).await;
+    drop((a, b));
+
+    // A saved its own meanwhile, and the note of its File is lost.
+    lose_the_note_of(&dirs.homes[0], &notes(&dirs));
+    std::fs::rename(&away, &dirs.watched).unwrap();
+    std::fs::write(notes(&dirs), b"A's notes, changed by A as well").unwrap();
+    let a = start(&dirs.homes[0]).await;
+    a.client().await.add(&dirs.watched).await.unwrap();
+    let status = a.status().await;
+    assert_eq!((status.files, status.versions, status.questions), (2, 3, 1));
+    let question = a.client().await.review().await.unwrap().questions.remove(0);
+    assert_eq!((question.found.size, question.there_first.size), (31, 23));
+}

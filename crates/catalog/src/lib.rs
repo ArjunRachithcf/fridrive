@@ -960,6 +960,10 @@ pub struct FileRecord {
     pub path: Option<PathBuf>,
     /// When it went to the Trash, by the Catalog's clock, if it is there.
     pub trashed_ms: Option<u64>,
+    /// The Device sure to have held it at `path` with its newest Version:
+    /// the one that added it there or recorded that Version there, and
+    /// that made any move since. `None` when that is no one Device.
+    pub held_by: Option<DeviceId>,
 }
 
 impl Query for Get {}
@@ -969,7 +973,7 @@ impl sealed::Run for Get {
     fn run(&self, db: &Connection) -> Result<Option<FileRecord>> {
         Ok(db
             .query_row(
-                "SELECT files.path, trash.trashed_ms FROM files
+                "SELECT files.path, trash.trashed_ms, files.held_by FROM files
                  LEFT JOIN trash ON trash.file = files.id
                  WHERE files.id = ?1",
                 [joined(db, self.0)?.0.as_slice()],
@@ -979,6 +983,7 @@ impl sealed::Run for Get {
                             .get::<_, Option<Vec<u8>>>(0)?
                             .map(|b| PathBuf::from(OsString::from_vec(b))),
                         trashed_ms: r.get::<_, Option<i64>>(1)?.map(|ms| ms as u64),
+                        held_by: r.get::<_, Option<[u8; 32]>>(2)?.map(DeviceId),
                     })
                 },
             )
@@ -1836,7 +1841,8 @@ impl Catalog {
                  -- NULL once another File moved onto it. Two Files share a
                  -- path only while the Review queue asks about them.
                  path BLOB,
-                 added_at_ms INTEGER NOT NULL
+                 added_at_ms INTEGER NOT NULL,
+                 held_by BLOB            -- see `FileRecord::held_by`
              );
              CREATE TABLE IF NOT EXISTS versions (
                  seq INTEGER PRIMARY KEY,
@@ -2092,6 +2098,21 @@ impl Catalog {
             let tx = writing_unchecked(&conn)?;
             tx.execute_batch(
                 "ALTER TABLE copies ADD COLUMN mapped INTEGER NOT NULL DEFAULT 1;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // A Catalog made before it was kept which Device held a File at its
+        // path (#226): the tables are built again from the log, as above.
+        let has_held_by: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('files') WHERE name = 'held_by'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_held_by {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE files ADD COLUMN held_by BLOB;
                  DELETE FROM rewind_upto;",
             )?;
             tx.commit()?;

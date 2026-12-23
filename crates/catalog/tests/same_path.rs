@@ -518,7 +518,7 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
          DROP INDEX files_by_path_and_id;
          CREATE TABLE old_files (id BLOB PRIMARY KEY, path BLOB UNIQUE,
                                  added_at_ms INTEGER NOT NULL);
-         INSERT INTO old_files SELECT * FROM files;
+         INSERT INTO old_files SELECT id, path, added_at_ms FROM files;
          DROP TABLE files;
          ALTER TABLE old_files RENAME TO files;",
     )
@@ -717,4 +717,85 @@ async fn after_different_files_a_move_over_the_old_path_never_drops_the_file_the
         assert!(listed.contains(&f) && listed.contains(&g), "{listed:?}");
         assert_eq!(shared_paths(catalog), Vec::<PathBuf>::new());
     }
+}
+
+#[tokio::test]
+async fn a_file_is_held_at_its_path_by_the_device_that_last_put_it_there() {
+    let (a, b) = two().await;
+    let (f, g) = found_on_both(&a, &b).await;
+    send(&b, &a).await;
+    let held = |file| a.catalog.read(Get(file)).unwrap().unwrap().held_by;
+    let (a_id, b_id) = (Some(a.key.device()), Some(b.key.device()));
+    assert_eq!((held(f), held(g)), (a_id, b_id));
+
+    // B renames G in the Library alone: on its disk it is where it was,
+    // also when saved there again.
+    let different = Fact::Answered {
+        file: g,
+        answer: Answer::DifferentFiles,
+    };
+    let saved = version(g, NOTES, b"B, later", 300);
+    for fact in [different, saved] {
+        b.catalog.record(Origin::User, vec![fact]).await.unwrap();
+        send(&b, &a).await;
+        assert_eq!((held(f), held(g)), (a_id, None));
+    }
+
+    // Moved by the Device that holds it, it is still held there; moved or
+    // changed by another, no longer.
+    let moved = |path: &str| Fact::FileMoved {
+        file: f,
+        path: path.into(),
+    };
+    a.clock.0.store(6_000, Ordering::SeqCst);
+    a.catalog
+        .record(Origin::User, vec![moved("/home/u/a.txt")])
+        .await
+        .unwrap();
+    assert_eq!(held(f), a_id);
+    send(&a, &b).await;
+    b.clock.0.store(7_000, Ordering::SeqCst);
+    let by_b = version(f, "/home/u/a.txt", b"by B", 400);
+    b.catalog.record(Origin::User, vec![by_b]).await.unwrap();
+    send(&b, &a).await;
+    assert_eq!(held(f), b_id);
+    a.clock.0.store(8_000, Ordering::SeqCst);
+    a.catalog
+        .record(Origin::User, vec![moved("/home/u/b.txt")])
+        .await
+        .unwrap();
+    assert_eq!(held(f), None);
+}
+
+#[tokio::test]
+async fn a_catalog_made_before_it_kept_who_holds_a_file_learns_it_from_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let key = || DeviceKey::from_bytes(&[1; 32]);
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        Catalog::open(Db::File(path.clone()), LIBRARY, key(), clock).unwrap()
+    };
+    let file = FileId::new();
+    let added = Fact::FileAdded {
+        file,
+        path: NOTES.into(),
+    };
+    let catalog = open();
+    catalog
+        .record(
+            Origin::User,
+            vec![added, version(file, NOTES, b"mine", 100)],
+        )
+        .await
+        .unwrap();
+    drop(catalog);
+    // As a Catalog made before it kept that (a throwaway one).
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("ALTER TABLE files DROP COLUMN held_by", [])
+        .unwrap();
+    drop(db);
+
+    let record = open().read(Get(file)).unwrap().unwrap();
+    assert_eq!(record.held_by, Some(key().device()));
 }
