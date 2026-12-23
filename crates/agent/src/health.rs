@@ -619,7 +619,7 @@ fn kind_of(why: &fridrive_store::Error) -> FailingKind {
         Error::Unusable(Unusable::TakesNoWrites, _) => FailingKind::TakesNoWrites,
         Error::Unusable(Unusable::Full, _) => FailingKind::Full,
         Error::SignedOut => FailingKind::SignedOut,
-        Error::Differs(_) | Error::Failed(_) => FailingKind::Other,
+        Error::Differs(_) | Error::Stopped | Error::Failed(_) => FailingKind::Other,
     }
 }
 

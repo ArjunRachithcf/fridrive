@@ -80,7 +80,6 @@ use ed25519_dalek::Signer;
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Frontier, OpBatch, Removed, StoreId, StoreKind, Stores,
 };
-use fridrive_protocol::proton_cli;
 use fridrive_store::{Listed, PackName, ProtonDrive, Store, padded};
 use fridrive_vault::{Pack, SEALED_LIMIT};
 use tokio::sync::watch;
@@ -90,7 +89,7 @@ use crate::exchange::{Exchange, Letter};
 use crate::library::library_id;
 use crate::link::Links;
 use crate::mover::{ms_from_env, next_close};
-use crate::reached::marker;
+use crate::reached::{marker, proton_cli};
 
 /// How often letters are read and written while a Device is unreached.
 /// `FRIDRIVE_MAIL_MS` overrides it.

@@ -34,7 +34,7 @@ use fridrive_catalog::{
     Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId,
     Versions,
 };
-use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step, proton_cli};
+use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
 use fridrive_vault::Vault;
 
@@ -42,7 +42,7 @@ use crate::folders::GET_SUFFIX;
 use crate::link::Links;
 use crate::mover::local_disk;
 use crate::operations::{Op, Stopped};
-use crate::reached::{Reached, marker};
+use crate::reached::{Reached, marker, proton_cli};
 
 /// What `files` and `get` need from the Library.
 #[derive(Clone)]

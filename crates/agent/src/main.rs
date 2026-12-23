@@ -967,7 +967,7 @@ impl Agent {
             let library = library.as_ref().ok_or_else(no_library)?;
             return self.store_added(library, there.store, true);
         }
-        let cli = fridrive_protocol::proton_cli();
+        let cli = reached::proton_cli();
         let (library_id, recorded) = (id.clone(), stores.clone());
         op.tell(Step::ReachingStore, None, None);
         let op_now = op.clone();
@@ -3184,6 +3184,7 @@ fn store_error(e: fridrive_store::Error) -> RpcError {
         Error::Unusable(Unusable::NotThere, _) => Reason::StoreNotThere,
         Error::Unusable(Unusable::TakesNoWrites, _) => Reason::TakesNoWrites,
         Error::Unusable(Unusable::Full, _) => Reason::StoreFull,
+        Error::Stopped => return internal("the Agent stopped this call"),
         Error::Differs(_) | Error::Failed(_) => Reason::StoreUnusable,
     };
     invalid(reason, e.to_string())
@@ -3251,14 +3252,27 @@ fn main() {
     }
 }
 
-#[tokio::main]
-async fn run(home: PathBuf) -> Result<(), String> {
+/// Runs the Agent of `home` until it is asked to stop. Its Proton Drive
+/// calls end then; what else runs on a thread of its own is waited for,
+/// with the lock held until all of it is done, so no other Agent starts on
+/// this home while any of this one still runs.
+fn run(home: PathBuf) -> Result<(), String> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&home)
         .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let _lock = lock(&home)?;
+    reached::start_proton(&home);
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("cannot start: {e}"))?;
+    let ran = runtime.block_on(listen(home));
+    reached::stop_proton();
+    drop(runtime);
+    ran
+}
+
+/// Opens the Library and answers every client until asked to stop.
+async fn listen(home: PathBuf) -> Result<(), String> {
     let library = Library::open(&home).await?;
     let socket = socket_path(&home);
     let listener = bind(&socket)?;
