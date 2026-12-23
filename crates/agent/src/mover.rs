@@ -2251,6 +2251,11 @@ impl Mover {
                 }
             }
         }
+        // The Alert ends before the Copies count again, never after.
+        let damaged = lock(&shared.vault).damaged();
+        if let Ok(damaged) = damaged {
+            self.say_damaged_vault(&damaged);
+        }
         // Last, so what waited on a pack mended just now is done though the
         // try goes on.
         for (recorded, wait) in [self.whole_again(), self.record_again(&back)] {

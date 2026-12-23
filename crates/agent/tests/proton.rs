@@ -4525,7 +4525,8 @@ async fn planning_goes_on_while_proton_is_asked_for_a_damaged_vault_pack() {
     let_downloads_go(&dirs);
     copies_are(&dirs.home, &[2, 2, 2, 2]).await;
     assert!(pack.is_whole());
-    status_until(&mut client, |s| unmended(s).is_none()).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
     pack.reads_whole(&mut client, &dirs).await;
     assert_eq!(pack.asked(&dirs), 1);
 }
@@ -4584,7 +4585,8 @@ async fn proton_is_asked_for_one_damaged_pack_at_a_time_until_each_is_mended() {
         pack.reads_whole(&mut client, &dirs).await;
     }
     assert_eq!(asked(), [1, 1, 1]);
-    status_until(&mut client, |s| unmended(s).is_none()).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
 }
 
 #[tokio::test]
@@ -4605,7 +4607,8 @@ async fn a_late_answer_from_proton_leaves_a_pack_whole_again_as_it_is() {
     let file = std::fs::metadata(&pack.in_vault).unwrap().ino();
     let_downloads_go(&dirs);
     copies_are(&dirs.home, &[2]).await;
-    status_until(&mut client, |s| unmended(s).is_none()).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
     assert_eq!(std::fs::metadata(&pack.in_vault).unwrap().ino(), file);
     pack.reads_whole(&mut client, &dirs).await;
 }
@@ -4648,7 +4651,8 @@ async fn a_pack_mended_from_a_disk_meanwhile_ends_its_download_from_proton() {
     // and its download for the first ended.
     copies_are(&dirs.home, &[3, 3]).await;
     assert!(first.is_whole() && second.is_whole());
-    status_until(&mut client, |s| unmended(s).is_none()).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
     let into = first.downloads(&dirs).remove(0);
     until("its download ended", || !into.exists()).await;
     assert_eq!((first.asked(&dirs), second.asked(&dirs)), (1, 0));
@@ -4673,7 +4677,8 @@ async fn a_pack_is_mended_from_a_proton_store_removed_while_it_was_asked() {
     let_downloads_go(&dirs);
     copies_are(&dirs.home, &[1]).await;
     assert!(pack.is_whole());
-    status_until(&mut client, |s| unmended(s).is_none()).await;
+    // The Alert ended before the Copies counted again.
+    assert_eq!(unmended(&client.status().await.unwrap()), None);
     pack.reads_whole(&mut client, &dirs).await;
     assert_eq!(pack.asked(&dirs), 1);
 }
