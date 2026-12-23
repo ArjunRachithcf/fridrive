@@ -539,7 +539,9 @@ pub struct JoinCode {
     /// for its code (`Takeover`): it asks the other Device to approve it
     /// with that code, and takes the Stores over once it does. Also when
     /// the code was typed back while a Device it took as lost may still
-    /// run: that Device may still approve it with the same code.
+    /// run: that Device may still approve it with the same code. And when
+    /// the takeover cannot be read (`ProblemKind::TakeoverUnreadable`): it
+    /// then asks with a new code, and the other Device keeps its Stores.
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovered: bool,
 }
@@ -1911,12 +1913,14 @@ pub struct Status {
     pub events_run: String,
 }
 
-/// Something added that is not fully watched, as `status` lists it.
+/// Something added that is not fully watched, or another thing wrong on
+/// this Device, as `status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     #[serde(default)]
     pub kind: ProblemKind,
-    /// The watched folder, or the folder or File in one, it is about.
+    /// The watched folder, or the folder or File in one, it is about; or
+    /// the Agent's own file, for `TakeoverUnreadable`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1930,7 +1934,8 @@ pub struct Problem {
     pub what: String,
 }
 
-/// What is not fully watched. The next step follows from the kind.
+/// What is not fully watched, or else wrong. The next step follows from
+/// the kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemKind {
@@ -1954,6 +1959,21 @@ pub enum ProblemKind {
     /// so, it stops once it sees the removal, and can then join again as a
     /// new Device.
     RemovedBy,
+    /// The Agent's file `Problem::path`, which says what a recovered Device
+    /// waits to take over (`Takeover`), cannot be read, so
+    /// `Status::takeover` is none. While it is there this Device releases
+    /// no Copy and writes to no other Device's Store. The Agent never
+    /// removes it. The user, in this order:
+    /// - has each Device that still runs but does not sync with this one
+    ///   approve it (`invite` there, `join` here, `approve` there);
+    /// - removes each Device gone for good (`remove_device`), never one that
+    ///   still runs, which may not learn of it;
+    /// - adds the Stores a removed Device reached (`add_proton_store`,
+    ///   `add_store`);
+    /// - only then moves the file away. Moved before, a Device not yet asked
+    ///   can no longer approve this one, until the file is put back, and
+    ///   Copies on Devices that are gone count.
+    TakeoverUnreadable,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]
@@ -2287,7 +2307,8 @@ pub enum Health {
     /// No Library on this Device yet; the `init` call creates one.
     NoLibrary,
     Ok,
-    /// Something added is not fully watched; see `Status::problems`.
+    /// Something added is not fully watched, or something else is wrong;
+    /// see `Status::problems`.
     Incomplete,
     /// This Device stopped writing to the Library, as when its Catalog was
     /// restored from a backup or another Device removed it; see
@@ -2591,6 +2612,10 @@ pub enum Reason {
     NoJoinRequestOut,
     /// The code was already typed back here (`JOIN_FAILED`).
     AlreadyTypedBack,
+    /// No Device asks to join with the code given to `approve`, and whether
+    /// it is this recovered Device's own cannot be told, as its file, `path`,
+    /// cannot be read (`JOIN_FAILED`); see `ProblemKind::TakeoverUnreadable`.
+    TakeoverUnreadable,
     /// This recovered Device's request to the Device named is still
     /// waiting there, to be approved with its code (`JOIN_FAILED`).
     AlreadyAsked,

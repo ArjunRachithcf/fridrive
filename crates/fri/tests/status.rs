@@ -1050,6 +1050,51 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+#[test]
+fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
+    let home = tempfile::tempdir().unwrap();
+    let _agent = start(home.path());
+    assert!(common::init(home.path()).status.success());
+    let file = home.path().join("takeover");
+    std::fs::write(&file, b"{").unwrap();
+
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains("Health:   a file of the Agent cannot be read\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("  {} cannot be read. ", file.display())),
+        "{shown}"
+    );
+    let steps = [
+        "Leave it there",
+        "fri join <ticket>",
+        "fri devices remove",
+        "fri store add --proton",
+        "move the file",
+    ];
+    let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
+    assert!(at.is_sorted(), "{shown}");
+
+    let refused = fri(home.path(), &["approve", "123-456"]);
+    assert!(!refused.status.success());
+    let err = text(refused.stderr);
+    assert!(err.contains("`fri status` says what to do"), "{err}");
+}
+
+#[test]
+fn fri_join_with_a_takeover_that_cannot_be_read_says_what_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    let (_a_agent, _b_agent) = (start(&a), start(&b));
+    assert!(common::init(&a).status.success());
+    join_through(&a, &b);
+    std::fs::write(b.join("takeover"), b"{").unwrap();
+    let said = join_through(&a, &b);
+    assert!(said.contains("shows what is left to do"), "{said}");
+}
+
 /// A watched folder gone missing is said with the command that adds it
 /// again, though the Agent names none (ADR 0026).
 #[test]

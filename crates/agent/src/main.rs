@@ -1,7 +1,7 @@
 //! The FriDrive Agent: the one program on a Device that owns all state.
 //! Every client talks to it over the local socket (ADR 0002).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -84,8 +84,8 @@ struct Agent {
     /// Told when a Library is put in `library`, so `events` follows it.
     library_set: Arc<tokio::sync::Notify>,
     /// The Devices this recovered one waits on to approve its takeover,
-    /// waited for or not (`Agent::ask_approval`).
-    asked: Arc<std::sync::Mutex<HashSet<DeviceId>>>,
+    /// waited for or not (`Agent::ask_approval`), with the code asked with.
+    asked: Arc<std::sync::Mutex<HashMap<DeviceId, String>>>,
     /// The requests to join this Device made, and how they ended
     /// (`Status::joins_out`).
     joins: Arc<joins::Joins>,
@@ -94,8 +94,8 @@ struct Agent {
     phrase_check: std::sync::Mutex<Vec<u32>>,
 }
 
-/// Keeps `1` in the set `0` while held.
-struct Asked(Arc<std::sync::Mutex<HashSet<DeviceId>>>, DeviceId);
+/// Keeps `1` in the map `0` while held.
+struct Asked(Arc<std::sync::Mutex<HashMap<DeviceId, String>>>, DeviceId);
 
 impl Drop for Asked {
     fn drop(&mut self) {
@@ -232,6 +232,25 @@ impl Agent {
                 ),
             });
         }
+        let takeover = match library.pending_takeover() {
+            Ok(pending) => library.takeover(pending).map_err(internal)?,
+            // Said, never taken as none, and the rest of `status` still
+            // answers (#225). First, as a client may show only the first few.
+            Err(why) => {
+                let problem = Problem {
+                    kind: ProblemKind::TakeoverUnreadable,
+                    path: Some(takeover::path(&self.home)),
+                    device: None,
+                    what: format!(
+                        "{why}; it holds what this recovered Device waited for before it \
+                         takes over other Devices' Stores, so while it is there this Device \
+                         releases no Copy from its Vault and writes to no other Device's Store"
+                    ),
+                };
+                problems.insert(0, problem);
+                None
+            }
+        };
         let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
         let alerts = self
             .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
@@ -261,7 +280,7 @@ impl Agent {
             why_incomplete: problems,
             stopped,
             why_stopped,
-            takeover: library.takeover().map_err(internal)?,
+            takeover,
             pinned: library.health.pinned(),
             old_chunk_wait: library.health.old_chunk_wait(),
             joins_asked: joins_asked(library).map_err(internal)?,
@@ -1336,6 +1355,10 @@ impl Agent {
     /// Stores waiting, or once typed back those taken over. Returns the code, with the task
     /// that waits for the approval and then takes the Stores over (ADR
     /// 0023). `None` on any other Device.
+    ///
+    /// When the takeover cannot be read (#225), its code and Stores are not
+    /// known, so it asks with a new code, naming no Store: the Device asked
+    /// approves this one and keeps its Stores, and the two sync.
     async fn ask_approval(
         &self,
         ticket: &str,
@@ -1353,8 +1376,10 @@ impl Agent {
             {
                 return Ok(None);
             }
-            let Some(pending) = library.pending_takeover().map_err(internal)? else {
-                return Ok(None);
+            let pending = match library.pending_takeover() {
+                Ok(Some(pending)) => pending,
+                Ok(None) => return Ok(None),
+                Err(_) => takeover::Pending::new(&[], &[]).map_err(internal)?,
             };
             let links = library.links.clone();
             (links, pending, library.library_key, library.device)
@@ -1363,7 +1388,8 @@ impl Agent {
         // there: approving that one takes the Stores over.
         if let Ok(to) = link::ticket_addr(ticket) {
             let to = DeviceId(*to.id.as_bytes());
-            if (self.asked.lock().unwrap_or_else(|e| e.into_inner())).contains(&to) {
+            let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = asked.get(&to).cloned() {
                 return Err(rpc_error(
                     RpcError::JOIN_FAILED,
                     Reason::AlreadyAsked,
@@ -1371,9 +1397,7 @@ impl Agent {
                      still waits there, or was just approved; approve it there",
                 )
                 .device(to)
-                .next(Next::Approve {
-                    code: pending.shown(),
-                }));
+                .next(Next::Approve { code }));
             }
         }
         let to = link::ticket_addr(ticket).map_err(join_failed)?;
@@ -1402,8 +1426,9 @@ impl Agent {
         self.asked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(by);
+            .insert(by, pending.shown());
         let held = Asked(self.asked.clone(), by);
+        let code = pending.shown();
         let work = async move {
             let _held = held;
             let to = asked.to.clone();
@@ -1424,8 +1449,11 @@ impl Agent {
                 let library = (slot.as_ref())
                     .filter(|l| l.device == device)
                     .ok_or_else(|| not_done("this Device's Library changed meanwhile".into()))?;
-                (library.take_over(Confirm::ApprovedBy(by)).await)
-                    .map_err(|e| not_done(e.to_string()))?;
+                let confirm = Confirm::ApprovedBy {
+                    by,
+                    asked: &pending,
+                };
+                (library.take_over(confirm).await).map_err(|e| not_done(e.to_string()))?;
             }
             tokio::spawn(async move {
                 if let Err(e) = links.sync_with(to).await {
@@ -1439,7 +1467,7 @@ impl Agent {
             joins.ended(id, work.await.map_err(join_ended));
         });
         Ok(Some(AskedApproval {
-            code: pending.shown(),
+            code,
             waiting: Joining {
                 id,
                 waiting,
@@ -1553,40 +1581,45 @@ impl Agent {
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {
         let Approve { code, replacing } = parse(params)?;
+        // Why this Device's own takeover cannot be read, if so: the code may
+        // still be a joining Device's, which needs none of it (#225).
+        let mut unreadable = None;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() => {
-                if let Some(taken_over) = library
-                    .take_over(Confirm::Typed(&code))
-                    .await
-                    .map_err(internal)?
-                {
-                    return to_value(Approved {
-                        device: library.device.to_string(),
-                        replaced: None,
-                        taken_over: taken_over.stores,
-                        taken_over_stores: taken_over.waiting,
-                        confirmed: true,
-                        gives_up: Vec::new(),
-                        gives_up_stores: Vec::new(),
-                    });
-                }
-                if let Some(pending) = library.pending_takeover().map_err(internal)?
-                    && pending.typed
-                    && pending.matches(&code)
-                {
-                    return Err(rpc_error(
-                        RpcError::JOIN_FAILED,
-                        Reason::AlreadyTypedBack,
-                        "this code was already typed back here, so recovery is confirmed; \
-                         a Device of this Library still running approves this one with it \
-                         when this one asks it to join",
-                    )
-                    .next(Next::Join {
-                        through: Vec::new(),
-                    }));
+                match library.pending_takeover() {
+                    Ok(pending) => {
+                        if let Some(taken_over) = library
+                            .take_over(Confirm::Typed(&code))
+                            .await
+                            .map_err(internal)?
+                        {
+                            return to_value(Approved {
+                                device: library.device.to_string(),
+                                replaced: None,
+                                taken_over: taken_over.stores,
+                                taken_over_stores: taken_over.waiting,
+                                confirmed: true,
+                                gives_up: Vec::new(),
+                                gives_up_stores: Vec::new(),
+                            });
+                        }
+                        if pending.is_some_and(|p| p.typed && p.matches(&code)) {
+                            return Err(rpc_error(
+                                RpcError::JOIN_FAILED,
+                                Reason::AlreadyTypedBack,
+                                "this code was already typed back here, so recovery is \
+                                 confirmed; a Device of this Library still running approves \
+                                 this one with it when this one asks it to join",
+                            )
+                            .next(Next::Join {
+                                through: Vec::new(),
+                            }));
+                        }
+                    }
+                    Err(why) => unreadable = Some(why),
                 }
                 (
                     library.links.clone(),
@@ -1632,11 +1665,21 @@ impl Agent {
                     gives_up_stores: gives_up,
                 })
             }
-            Err(link::Refusal::NotFound) => Err(rpc_error(
-                RpcError::NOT_FOUND,
-                Reason::NoSuchJoinRequest,
-                format!("no Device is asking to join with the code {code}"),
-            )),
+            Err(link::Refusal::NotFound) => {
+                let none = format!("no Device is asking to join with the code {code}");
+                Err(match unreadable {
+                    None => rpc_error(RpcError::NOT_FOUND, Reason::NoSuchJoinRequest, none),
+                    Some(why) => rpc_error(
+                        RpcError::JOIN_FAILED,
+                        Reason::TakeoverUnreadable,
+                        format!(
+                            "{none}, and whether it is the code of this Device's own recovery \
+                             cannot be told: {why}"
+                        ),
+                    )
+                    .path(takeover::path(&self.home)),
+                })
+            }
             Err(link::Refusal::Failed(why)) => Err(join_failed(why)),
             Err(link::Refusal::ReplacesNone(why)) => {
                 Err(rpc_error(RpcError::JOIN_FAILED, Reason::ReplacesNone, why)
