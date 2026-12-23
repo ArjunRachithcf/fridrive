@@ -378,6 +378,17 @@ pub enum Event {
     DeviceChanged { device: DeviceEntry },
     /// The Device with this key is no longer in the Library: removed.
     DeviceGone { device: String },
+    /// `Status::health` changed, or what is wrong, all as `status` says it:
+    /// a watched folder went missing or came back, or this Device stopped.
+    HealthChanged {
+        health: Health,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        why_incomplete: Vec<Problem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why_stopped: Option<Stop>,
+    },
     /// How many questions wait in the Review queue changed.
     ReviewChanged { questions: u64 },
     /// A Device asks to join this Library, or what it asks changed: one

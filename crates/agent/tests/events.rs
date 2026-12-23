@@ -8,7 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    AlertKind, Client, Event, Need, Next, Rule, StoreEntry, StoreStatus, socket_path,
+    AlertKind, Client, Event, Health, Need, Next, ProblemKind, Rule, StoreEntry, StoreStatus,
+    socket_path,
 };
 
 struct RunningAgent {
@@ -353,4 +354,47 @@ async fn events_are_json_rpc_notifications_only_after_subscribe() {
     let next: serde_json::Value =
         serde_json::from_str(&quiet.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(next["id"], 3, "{next}");
+}
+
+/// A watched folder that goes missing, and one that is back, change no
+/// Alert, Store or Catalog: `health_changed` says so, whole, as `status`
+/// does (ADR 0026, point 18).
+#[tokio::test]
+async fn a_subscriber_hears_a_watched_folder_go_missing_and_come_back() {
+    let (_root, home, watched, _) = dirs();
+    let agent = start(&home, &[]).await;
+    let mut calls = agent.client().await;
+    calls.init().await.unwrap();
+    calls.add(&watched).await.unwrap();
+    let mut events = agent.subscribed().await;
+    let status = events.status().await.unwrap();
+    assert_eq!(status.health, Health::Ok);
+
+    let away = watched.with_file_name("away");
+    std::fs::rename(&watched, &away).unwrap();
+    let told = heard(&mut events, |e| match e {
+        Event::HealthChanged {
+            health: Health::Incomplete,
+            why_incomplete,
+            stopped: None,
+            why_stopped: None,
+        } => Some(why_incomplete.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(told[0].kind, ProblemKind::FolderMissing);
+    assert_eq!(told[0].path.as_deref(), Some(watched.as_path()));
+    assert_eq!(calls.status().await.unwrap().why_incomplete, told);
+
+    std::fs::rename(&away, &watched).unwrap();
+    calls.add(&watched).await.unwrap();
+    heard(&mut events, |e| match e {
+        Event::HealthChanged {
+            health: Health::Ok,
+            why_incomplete,
+            ..
+        } => Some(assert!(why_incomplete.is_empty())),
+        _ => None,
+    })
+    .await;
 }
