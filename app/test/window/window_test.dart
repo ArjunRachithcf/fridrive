@@ -1,12 +1,17 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
+import 'package:fridrive/look/key_scroll.dart';
 import 'package:fridrive/look/pressable.dart';
 import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
+import 'package:fridrive/window/page.dart';
 import 'package:fridrive/window/section.dart';
 
 import 'harness.dart';
@@ -55,12 +60,11 @@ void main() {
       expect(find.text('Connecting'), findsOne);
       agent.value = _down;
       await tester.pump();
-      expect(find.text('Agent not running'), findsOne);
-      expect(find.text('The Agent is not running'), findsOne);
+      expect(find.text('FriDrive is not running'), findsOne);
+      expect(find.text('FriDrive is not running on this device'), findsOne);
       agent.value = live();
       await tester.pumpAndSettle();
-      // In the navigation and on This week.
-      expect(find.text('No problems'), findsExactly(2));
+      expect(find.text('No problems'), findsOne);
     });
   }
 
@@ -92,7 +96,7 @@ void main() {
   });
 
   testWidgets('with reduced motion nothing moves', (tester) async {
-    await tester.show(_down, reduceMotion: true);
+    await tester.show(live({'files': 1}), reduceMotion: true);
     expect(tester.hasRunningAnimations, isFalse);
     final first = await tester.pixels();
     // The cow that leads is there from the first frame.
@@ -141,7 +145,7 @@ void main() {
       'This week',
       for (final section in Section.values.skip(1))
         '${section.label}, not built yet',
-      'Agent: No problems',
+      'State: No problems',
     ]);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
@@ -175,7 +179,7 @@ void main() {
 
     agent.value = _down;
     await tester.pump();
-    final status = find.bySemanticsLabel('Agent: The Agent is not running');
+    final status = find.bySemanticsLabel('State: FriDrive is not running');
     expect(tester.getSemantics(status), isSemantics(isLiveRegion: true));
 
     tester.semantics.tap(find.semantics.byLabel('Search, not built yet'));
@@ -184,24 +188,133 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('a small window and large text leave everything readable', (
-    tester,
-  ) async {
-    // Text that overflows fails the test.
-    await tester.show(
-      _down,
-      reduceMotion: true,
-      textScale: 2,
-      size: const Size(640, 480),
-    );
-    for (final section in Section.values) {
-      final row = find.text(section.label).first;
-      await tester.ensureVisible(row);
-      await tester.tap(row);
-      await tester.pump();
-      expect(title(section.label), findsOne);
+  for (final (size, textScale) in const [
+    (Size(640, 480), 1.0),
+    (Size(640, 480), 2.0),
+    (Size(900, 600), 1.5),
+    (Size(1280, 860), 2.0),
+  ]) {
+    testWidgets('at ${size.width} by ${size.height} and text times $textScale '
+        'every word is whole and reached by keyboard', (tester) async {
+      // Text that overflows fails the test.
+      final agent = await tester.show(
+        const Down(NotRunning('/tmp/agent.sock')),
+        reduceMotion: true,
+        textScale: textScale,
+        size: size,
+      );
+      Future<void> look(Section section, AgentState state) async {
+        agent.value = state;
+        await tester.ensureVisible(find.text(section.label).first);
+        await tester.tap(find.text(section.label).first);
+        await tester.pumpAndSettle();
+        for (final paragraph in tester.renderObjectList<RenderParagraph>(
+          find.byType(RichText),
+        )) {
+          if (paragraph.maxLines == 1) continue;
+          expect(
+            paragraph.size.width,
+            greaterThanOrEqualTo(
+              paragraph.getMinIntrinsicWidth(double.infinity),
+            ),
+            reason: 'a word of "${paragraph.text.toPlainText()}" is broken',
+          );
+        }
+      }
+
+      for (final section in Section.values) {
+        await look(section, agent.value);
+      }
+      await look(Section.week, live({'health': 'no_library'}));
+      await look(Section.week, live(everything));
+      // Beside the navigation only where the lines stay long enough to read.
+      expect(
+        tester.getSize(find.byType(SectionPage)).width,
+        greaterThanOrEqualTo(min(size.width, 360 * textScale)),
+      );
+      // The arrows move the focus into the page, or scroll it.
+      final page = find.byType(KeyScroll);
+      final scroll = tester.state<ScrollableState>(
+        find.descendant(of: page, matching: find.byType(Scrollable)).first,
+      );
+      final node = Focus.of(
+        tester.element(
+          find.descendant(of: page, matching: find.byType(CustomPaint)).first,
+        ),
+      );
+      Future<void> tabTo(bool Function() there) async {
+        for (var i = 0; !there(); i++) {
+          expect(i, lessThan(12), reason: 'Tab never got there');
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pump();
+        }
+      }
+
+      await tabTo(() => node.hasPrimaryFocus);
+      Future<double> press(LogicalKeyboardKey key) async {
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+        return scroll.position.pixels;
+      }
+
+      final top = await press(LogicalKeyboardKey.home);
+      expect(top, 0);
+      final line = await press(LogicalKeyboardKey.arrowDown);
+      expect(line, greaterThan(top));
+      expect(await press(LogicalKeyboardKey.pageDown), greaterThan(line));
+      final end = await press(LogicalKeyboardKey.end);
+      expect(end, scroll.position.maxScrollExtent);
+      expect(await press(LogicalKeyboardKey.pageUp), lessThan(end));
+
+      // Then what is on the page, which alone has the ring.
+      final more = Focus.of(tester.element(find.textContaining('Show more')));
+      await tabTo(() => more.hasPrimaryFocus);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.foregroundPainter is FocusRing,
+        ),
+        findsOne,
+      );
+      // Each round of Tab goes the same way, and what it reaches is seen.
+      Future<List<FocusNode>> round() async {
+        final reached = <FocusNode>[];
+        for (var i = 0; i < Section.values.length + 3; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          final at = FocusManager.instance.primaryFocus!;
+          expect(
+            (Offset.zero & size).expandToInclude(at.rect),
+            Offset.zero & size,
+          );
+          reached.add(at);
+        }
+        return reached;
+      }
+
+      final first = await round();
+      expect(first, containsAll([node, more]));
+      expect(await round(), first);
+    });
+  }
+
+  testWidgets('a page that fits is no stop for the keyboard', (tester) async {
+    await tester.show(live(), reduceMotion: true);
+    // The sections and the state, then the first section again.
+    for (var i = 0; i < Section.values.length + 2; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     }
-    await tester.ensureVisible(find.text('Agent not running'));
+    await tester.pump();
+    final ring = find.byWidgetPredicate(
+      (w) => w is CustomPaint && w.foregroundPainter is FocusRing,
+    );
+    expect(
+      tester
+          .widget<Pressable>(
+            find.ancestor(of: ring, matching: find.byType(Pressable)),
+          )
+          .label,
+      'This week',
+    );
   });
 
   testWidgets('on a Mac the Runner says to move and shine less', (

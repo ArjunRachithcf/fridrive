@@ -44,12 +44,14 @@ class FakeAgent {
   }
 
   /// Listens at [socket], or in a folder of its own. [answer] is told each
-  /// request; `hello` is answered unless [greets] is false. [onClosed] is told when a client
+  /// request; `hello` is answered unless [greets] is false, and
+  /// `devices` with [devices]. [onClosed] is told when a client
   /// is gone.
   static Future<FakeAgent> start(
     void Function(Asked asked) answer, {
     String? socket,
     bool greets = true,
+    List<Json> devices = const [],
     void Function()? onClosed,
   }) async {
     socket ??= '${shortFolder().path}/agent.sock';
@@ -60,6 +62,8 @@ class FakeAgent {
     final agent = FakeAgent._(socket, server, (asked) {
       if (greets && asked.method == 'hello') {
         asked.reply({'protocol': protocolVersion});
+      } else if (asked.method == 'devices') {
+        asked.reply({'devices': devices});
       } else {
         answer(asked);
       }

@@ -11,12 +11,16 @@ class Pressable extends StatefulWidget {
     required this.onPress,
     required this.child,
     this.selected,
+    this.radius = Corner.row,
   });
 
   /// What a screen reader says in place of what [child] shows.
   final String label;
   final VoidCallback onPress;
   final bool? selected;
+
+  /// Of [child]'s corners, which the ring follows.
+  final double radius;
   final Widget child;
 
   @override
@@ -26,6 +30,19 @@ class Pressable extends StatefulWidget {
 class _PressableState extends State<Pressable> {
   var _focused = false;
   var _pressed = false;
+
+  void _focus(bool shown) {
+    setState(() => _focused = shown);
+    if (!shown) return;
+    // Going round from the last to the first, and back, Flutter leaves it
+    // out of sight.
+    for (final policy in const [
+      ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+    ]) {
+      Scrollable.ensureVisible(context, alignmentPolicy: policy);
+    }
+  }
 
   void _press(bool pressed) => setState(() => _pressed = pressed);
 
@@ -38,7 +55,7 @@ class _PressableState extends State<Pressable> {
     excludeSemantics: true,
     child: FocusableActionDetector(
       mouseCursor: SystemMouseCursors.click,
-      onShowFocusHighlight: (shown) => setState(() => _focused = shown),
+      onShowFocusHighlight: _focus,
       actions: {
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) => widget.onPress(),
@@ -58,7 +75,10 @@ class _PressableState extends State<Pressable> {
           curve: Motion.curve,
           child: CustomPaint(
             foregroundPainter: _focused
-                ? FocusRing(Look.of(context).palette.accent)
+                ? FocusRing(
+                    Look.of(context).palette.accent,
+                    radius: widget.radius,
+                  )
                 : null,
             child: widget.child,
           ),
@@ -68,16 +88,19 @@ class _PressableState extends State<Pressable> {
   );
 }
 
-/// The ring around what has the focus: 2 wide, 2 away.
+/// The ring around what has the focus: 2 wide, 2 away, or just [inside] what
+/// fills the window.
 class FocusRing extends CustomPainter {
-  FocusRing(this.color);
+  FocusRing(this.color, {this.radius = Corner.row, this.inside = false});
   final Color color;
+  final double radius;
+  final bool inside;
 
   @override
   void paint(Canvas canvas, Size size) => canvas.drawRRect(
     RRect.fromRectAndRadius(
-      (Offset.zero & size).inflate(3),
-      const Radius.circular(Corner.row + 3),
+      (Offset.zero & size).inflate(inside ? -3 : 3),
+      Radius.circular(radius + 3),
     ),
     Paint()
       ..color = color

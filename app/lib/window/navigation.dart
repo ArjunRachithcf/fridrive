@@ -15,6 +15,7 @@ class Navigation extends StatelessWidget {
     required this.status,
     required this.onPick,
     required this.windowButtons,
+    required this.flows,
   });
 
   final Section section;
@@ -23,6 +24,10 @@ class Navigation extends StatelessWidget {
 
   /// Whether the window's own buttons lie on top, as on a Mac.
   final bool windowButtons;
+
+  /// Whether it is as high as what it holds, in a page that scrolls, and not
+  /// as high as the window.
+  final bool flows;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -34,37 +39,41 @@ class Navigation extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
       // Scrolls where large text leaves no room; the status then follows the
       // sections instead of lying at the bottom.
-      child: CustomScrollView(
-        slivers: [
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (windowButtons) const SizedBox(height: 12 + 18),
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6),
-                  child: _Wordmark(),
+      child: flows
+          ? _rows(const [])
+          : CustomScrollView(
+              slivers: [
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: _rows(const [Spacer()]),
                 ),
-                const SizedBox(height: 18),
-                for (final each in Section.values) ...[
-                  if (each == Section.devices) const SizedBox(height: 12),
-                  _Row(
-                    section: each,
-                    selected: each == section,
-                    onPick: () => onPick(each),
-                  ),
-                  const SizedBox(height: 1),
-                ],
-                const SizedBox(height: 18),
-                const Spacer(),
-                _Status(status, onPick: () => onPick(Section.week)),
               ],
             ),
-          ),
-        ],
-      ),
     ),
+  );
+
+  Widget _rows(List<Widget> space) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (windowButtons) const SizedBox(height: 12 + 18),
+      const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 6),
+        child: _Wordmark(),
+      ),
+      const SizedBox(height: 18),
+      for (final each in Section.values) ...[
+        if (each == Section.devices) const SizedBox(height: 12),
+        _Row(
+          section: each,
+          selected: each == section,
+          onPick: () => onPick(each),
+        ),
+        const SizedBox(height: 1),
+      ],
+      const SizedBox(height: 18),
+      ...space,
+      _Status(status, onPick: () => onPick(Section.week)),
+    ],
   );
 }
 
@@ -171,7 +180,7 @@ class _Status extends StatelessWidget {
     liveRegion: true,
     container: true,
     child: Pressable(
-      label: 'Agent: ${status.headline}',
+      label: 'State: ${status.short}',
       onPress: onPick,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),

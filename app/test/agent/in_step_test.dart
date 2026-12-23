@@ -41,6 +41,13 @@ void main() {
       ('Event', EventKind.values),
       ('Health', Health.values),
       ('Update', Update.values),
+      ('AlertKind', AlertKind.values),
+      ('ProblemKind', ProblemKind.values),
+      ('FailingKind', FailingKind.values),
+      ('HeldBack', HeldBack.values),
+      ('StopKind', StopKind.values),
+      ('StoreEntry', StoreKind.values),
+      ('Next', Next.values),
     ]) {
       expect(values.map(wireName).toSet(), named(type), reason: type);
     }

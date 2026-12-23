@@ -210,6 +210,7 @@ enum EventKind {
   storeChanged,
   syncChanged,
   ruleChanged,
+  healthChanged,
   deviceChanged,
   deviceGone,
   reviewChanged,
@@ -241,69 +242,417 @@ class Pushed {
 
 enum Health { noLibrary, ok, incomplete, stopped, other }
 
-/// Data at risk, in the Agent's own English words.
+/// Where a Store is; its name on the wire is the Store's `kind`.
+enum StoreKind { vault, localDisk, proton, other }
+
+/// Why a Store or another Device cannot be used.
+enum FailingKind {
+  notThere,
+  anotherStore,
+  takesNoWrites,
+  full,
+  signedOut,
+  unreachable,
+  other,
+}
+
+/// Why this Device holds back another's changes.
+enum HeldBack { unreadable, reused, ahead, other }
+
+enum AlertKind {
+  storeFailing,
+  storeRetiring,
+  storeUnreached,
+  ruleUnmeetable,
+  catalogCopyFailing,
+  vaultDamaged,
+  other,
+}
+
+enum ProblemKind {
+  watcherStopped,
+  cannotWatch,
+  folderMissing,
+  cannotList,
+  cannotRecord,
+  keepsChanging,
+  removedBy,
+  takeoverUnreadable,
+  notApprovedBy,
+  other,
+}
+
+enum StopKind { rolledBack, removed, notApproved, other }
+
+/// A step the person can take.
+enum Next {
+  join,
+  recover,
+  approve,
+  approveReplacing,
+  removeDevice,
+  removeStoreLost,
+  get,
+  versions,
+  addStore,
+  addProtonStore,
+  invite,
+  other;
+
+  static Next of(Json json) => _named(values, json['step'], other);
+}
+
+/// Something that has not worked since a time.
+class Failing {
+  Failing.fromJson(Json json)
+    : sinceMs = _need(json, 'since_ms'),
+      kind = _named(FailingKind.values, json['kind'], FailingKind.other),
+      why = _need(json, 'why');
+
+  final int sinceMs;
+  final FailingKind kind;
+
+  /// In English, for a [kind] this app does not know.
+  final String why;
+}
+
+Failing? _failing(Json json) => switch (json['failing']) {
+  null => null,
+  final failing => Failing.fromJson(failing as Json),
+};
+
+/// How many Copies every Version should have, and where.
+class Rule {
+  Rule.fromJson(Json json)
+    : copies = _need(json, 'min_copies'),
+      media = json['media'] as int? ?? 1,
+      offsite = json['offsite'] as int? ?? 0;
+
+  final int copies;
+  final int media;
+  final int offsite;
+}
+
+/// What the Stores lack for the Rule.
+class Unmeetable {
+  Unmeetable.fromJson(Json json)
+    : ways = {
+        for (final need in json['ways'] as List? ?? const [])
+          for (final next in need as List) Next.of(next as Json),
+      },
+      meetable = switch (json['meetable']) {
+        null => null,
+        final rule => Rule.fromJson(rule as Json),
+      };
+
+  /// The steps that add something needed, each once.
+  final Set<Next> ways;
+
+  /// The most the Stores can meet now.
+  final Rule? meetable;
+}
+
+/// Data at risk. [what] and [why] say it in English, for a [kind] this app
+/// does not know.
 class Alert {
   Alert.fromJson(Json json)
-    : what = _need(json, 'what'),
+    : kind = _named(AlertKind.values, json['kind'], AlertKind.other),
+      what = _need(json, 'what'),
+      sinceMs = _need(json, 'since_ms'),
       why = _need(json, 'why'),
-      store = json['store'] as String?;
+      store = json['store'] as String?,
+      _data = json['data'] as Json? ?? const {};
 
+  final AlertKind kind;
   final String what;
+  final int sinceMs;
   final String why;
 
   /// The id of the Store it is about.
   final String? store;
+  final Json _data;
+
+  int? get retireMs => _data['retire_ms'] as int?;
+  int? get onlyCopies => _data['only_copies'] as int?;
+  int? get lost => _data['lost'] as int?;
+  bool get unmended => _data['unmended'] == true;
 }
 
-/// A Store, as far as the status line shows it.
+/// Something not watched or recorded, or else wrong on this Device. [what]
+/// says it in English, for a [kind] this app does not know.
+class Problem {
+  Problem.fromJson(Json json)
+    : kind = _named(ProblemKind.values, json['kind'], ProblemKind.other),
+      path = switch (json['path']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      },
+      device = json['device'] as String?,
+      what = _need(json, 'what');
+
+  final ProblemKind kind;
+  final WirePath? path;
+
+  /// The key of the Device it is about.
+  final String? device;
+  final String what;
+}
+
 class StoreStatus {
   StoreStatus.fromJson(Json json)
     : id = _need(json, 'id'),
+      kind = _named(StoreKind.values, json['kind'], StoreKind.other),
       place = switch (json) {
         {'path': final path?} => WirePath.fromJson(path).display,
         {'folder': final String folder} => folder,
         _ => null,
       },
-      failing = switch (json['failing']) {
-        final Json failing => _need(failing, 'why'),
-        _ => null,
-      };
+      device = json['device'] as String?,
+      lastCopyMs = json['last_copy_ms'] as int?,
+      failing = _failing(json),
+      copiesToPut = json['copies_to_put'] as int? ?? 0;
 
   final String id;
+  final StoreKind kind;
 
   /// Its folder; none for a Vault, or a kind this app does not know.
   final String? place;
 
-  /// Why this Device cannot use it now, if it cannot.
-  final String? failing;
+  /// The key of the Device that reaches it, when that is not this one.
+  final String? device;
+  final int? lastCopyMs;
+
+  /// Since when this Device cannot use it, if it cannot.
+  final Failing? failing;
+
+  /// How many Copies wait to be put in it.
+  final int copiesToPut;
 }
+
+/// How syncing with another Device goes.
+class SyncStatus {
+  SyncStatus.fromJson(Json json)
+    : device = _need(json, 'device'),
+      lastSyncMs = json['last_sync_ms'] as int?,
+      failing = _failing(json),
+      catchingUp = json['catching_up'] == true,
+      heldBack = switch (json['held_back']) {
+        null => null,
+        final why => _named(HeldBack.values, why, HeldBack.other),
+      };
+
+  final String device;
+  final int? lastSyncMs;
+  final Failing? failing;
+  final bool catchingUp;
+  final HeldBack? heldBack;
+}
+
+/// A File short of the Rule: each count is the fewest a Version of it has.
+class ShortFile {
+  ShortFile.fromJson(Json json)
+    : id = _need(json, 'id'),
+      path = WirePath.fromJson(json['path']),
+      copies = _need(json, 'copies'),
+      media = _need(json, 'media'),
+      offsite = _need(json, 'offsite'),
+      waitsFor = switch (json['waits_for']) {
+        null => null,
+        final waits => _need(waits as Json, 'device'),
+      };
+
+  final String id;
+  final WirePath path;
+  final int copies;
+  final int media;
+  final int offsite;
+
+  /// The key of the Device it waits for, asleep or not reached.
+  final String? waitsFor;
+}
+
+/// A page of the Files short of the Rule.
+class ShortFiles {
+  ShortFiles.fromJson(Json json)
+    : files = _list(json, 'files', ShortFile.fromJson),
+      next = json['next'] as String?;
+
+  final List<ShortFile> files;
+
+  /// Where the next page starts, when more follow.
+  final String? next;
+}
+
+/// A Device asking to join this Library.
+class JoinAsking {
+  JoinAsking.fromJson(Json json)
+    : device = _need(json, 'device'),
+      replaces = json['replaces'] as String?,
+      code = json['code'] as String? ?? '',
+      recovered = json['recovered'] == true,
+      handsOver = (json['gives_up'] as List? ?? const []).length,
+      untilMs = json['until_ms'] as int? ?? 0;
+
+  final String device;
+
+  /// The key of the Device it joins in place of.
+  final String? replaces;
+
+  /// What the Device asking shows, if it is the one it says it is.
+  final String code;
+  final bool recovered;
+
+  /// How many Stores approving it hands over to it.
+  final int handsOver;
+  final int untilMs;
+}
+
+/// A Device as `devices` lists it, as far as the app shows it.
+class DeviceEntry {
+  DeviceEntry.fromJson(Json json)
+    : key = _need(json, 'device'),
+      name = json['name'] as String?;
+
+  final String key;
+  final String? name;
+}
+
+/// The start of a Device's key, enough to tell one's own apart, and to name
+/// it to `fri`.
+String shortKey(String key) => key.length > 8 ? key.substring(0, 8) : key;
 
 /// The reply to `status`, as far as the app shows it.
 class Status {
-  Status.fromJson(Json json)
-    : health = _named(Health.values, json['health'], Health.other),
-      alerts = _list(json, 'alerts', Alert.fromJson),
-      stores = _list(json, 'stores', StoreStatus.fromJson),
-      problems = [
-        for (final p in json['problems'] as List? ?? const []) p as String,
-      ],
-      stopped = json['stopped'] as String?,
-      filesShort = json['files_short'] as int? ?? 0,
-      eventsSeq = json['events_seq'] as int? ?? 0;
+  Status.fromJson(this._json)
+    : health = _named(Health.values, _json['health'], Health.other),
+      alerts = _list(_json, 'alerts', Alert.fromJson),
+      stores = _list(_json, 'stores', StoreStatus.fromJson),
+      syncs = _list(_json, 'syncs', SyncStatus.fromJson),
+      problems = _list(_json, 'why_incomplete', Problem.fromJson),
+      stopped = _json['stopped'] as String?,
+      stop = switch (_json['why_stopped']) {
+        null => null,
+        final Json why => (
+          _named(StopKind.values, why['kind'], StopKind.other),
+          Next.of(why['next']! as Json),
+        ),
+        _ => _wrong('why_stopped'),
+      },
+      devices = _need(_json, 'devices'),
+      files = _need(_json, 'files'),
+      rule = switch (_json['rule']) {
+        null => null,
+        final rule => Rule.fromJson(rule as Json),
+      },
+      ruleCatchingUp = _json['rule_catching_up'] == true,
+      unmeetable = switch (_json['unmeetable']) {
+        null => null,
+        final lacks => Unmeetable.fromJson(lacks as Json),
+      },
+      filesShort = _json['files_short'] as int? ?? 0,
+      short = _list(_json, 'short', ShortFile.fromJson),
+      questions = _json['questions'] as int? ?? 0,
+      joinsAsked = _list(_json, 'joins_asked', JoinAsking.fromJson),
+      takeoverCode = switch (_json['takeover']) {
+        null => null,
+        final takeover => _need(takeover as Json, 'code'),
+      },
+      eventsSeq = _json['events_seq'] as int? ?? 0;
+
+  final Json _json;
 
   final Health health;
   final List<Alert> alerts;
   final List<StoreStatus> stores;
 
-  /// With [Health.incomplete], what is wrong, one line each.
-  final List<String> problems;
+  /// Every other Device.
+  final List<SyncStatus> syncs;
 
-  /// With [Health.stopped], why this Device stopped writing.
+  /// With [Health.incomplete], what is wrong.
+  final List<Problem> problems;
+
+  /// With [Health.stopped], why this Device stopped writing: in English, and
+  /// as its kind with the step to take.
   final String? stopped;
+  final (StopKind, Next)? stop;
 
-  /// How many Files have a Version short of the Rule.
+  final int devices;
+  final int files;
+  final Rule? rule;
+
+  /// Whether [rule] may still be an older one.
+  final bool ruleCatchingUp;
+
+  /// Set when the Stores cannot meet the Rule, whatever is copied.
+  final Unmeetable? unmeetable;
+
+  /// How many Files have a Version short of the Rule, and the first of them.
   final int filesShort;
+  final List<ShortFile> short;
+
+  /// How many questions wait in the Review queue.
+  final int questions;
+  final List<JoinAsking> joinsAsked;
+
+  /// The code of a recovered Device's takeover that waits for it.
+  final String? takeoverCode;
 
   /// The [Pushed.seq] of the last event sent when this was read.
   final int eventsSeq;
+
+  /// This with what [event] says put in its place; the same for an event that
+  /// carries nothing of it.
+  Status after(Pushed event) {
+    final json = event.json;
+    Status put(Json changed) => Status.fromJson({..._json, ...changed});
+
+    /// The list [list] without the entry whose [id] is [gone], with [entry]
+    /// in its place, or at the end.
+    Status one(String list, String id, Object? gone, [Object? entry]) {
+      final entries = [...(_json[list] as List? ?? const [])];
+      final at = entries.indexWhere((e) => (e as Json)[id] == gone);
+      if (at >= 0) entries.removeAt(at);
+      if (entry != null) entries.insert(at < 0 ? entries.length : at, entry);
+      return put({list: entries});
+    }
+
+    return switch (event.kind) {
+      EventKind.alertRaised => one(
+        'alerts',
+        'id',
+        (json['alert']! as Json)['id'],
+        json['alert'],
+      ),
+      EventKind.alertCleared => one('alerts', 'id', json['id']),
+      EventKind.storeChanged => one(
+        'stores',
+        'id',
+        (json['store']! as Json)['id'],
+        json['store'],
+      ),
+      EventKind.syncChanged => one(
+        'syncs',
+        'device',
+        (json['sync']! as Json)['device'],
+        json['sync'],
+      ),
+      EventKind.joinAsked => one('joins_asked', 'device', json['device'], json),
+      EventKind.joinAskEnded => one('joins_asked', 'device', json['device']),
+      EventKind.reviewChanged => put({'questions': json['questions']}),
+      EventKind.ruleChanged => put({
+        for (final key in const ['rule', 'unmeetable', 'rule_catching_up'])
+          key: json[key],
+      }),
+      EventKind.healthChanged => put({
+        for (final key in const [
+          'health',
+          'why_incomplete',
+          'stopped',
+          'why_stopped',
+        ])
+          key: json[key],
+      }),
+      _ => this,
+    };
+  }
 }

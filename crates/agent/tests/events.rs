@@ -393,7 +393,10 @@ async fn a_subscriber_hears_a_watched_folder_go_missing_and_come_back() {
             health: Health::Ok,
             why_incomplete,
             ..
-        } => Some(assert!(why_incomplete.is_empty())),
+        } => {
+            assert!(why_incomplete.is_empty());
+            Some(())
+        }
         _ => None,
     })
     .await;

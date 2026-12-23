@@ -4,17 +4,26 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../look/glass.dart';
+import '../look/key_scroll.dart';
 import '../look/tokens.dart';
 import 'navigation.dart';
 import 'page.dart';
 import 'section.dart';
 import 'status_line.dart';
+import 'this_week.dart';
 
 /// The control centre in its window, showing [agent].
 class ControlCentre extends StatelessWidget {
-  const ControlCentre({super.key, required this.agent});
+  const ControlCentre({
+    super.key,
+    required this.agent,
+    required this.readShort,
+    this.clock = DateTime.now,
+  });
 
   final ValueListenable<AgentState> agent;
+  final ReadShort readShort;
+  final DateTime Function() clock;
 
   @override
   Widget build(BuildContext context) => WidgetsApp(
@@ -36,7 +45,7 @@ class ControlCentre extends StatelessWidget {
               // Holds the focus from the start, so the first Tab is heard.
               child: FocusScope(
                 autofocus: true,
-                child: Backdrop(child: _Window(agent)),
+                child: Backdrop(child: _Window(this)),
               ),
             ),
           );
@@ -105,8 +114,8 @@ class _MacDisplayState extends State<_MacDisplay> {
 }
 
 class _Window extends StatefulWidget {
-  const _Window(this.agent);
-  final ValueListenable<AgentState> agent;
+  const _Window(this.app);
+  final ControlCentre app;
 
   @override
   State<_Window> createState() => _WindowState();
@@ -117,29 +126,46 @@ class _WindowState extends State<_Window> {
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
-    valueListenable: widget.agent,
+    valueListenable: widget.app.agent,
     builder: (context, state, _) {
-      final status = StatusLine.of(state);
+      final now = widget.app.clock();
+      final line = StatusLine.of(state, now);
+      final page = SectionPage(
+        section: _section,
+        state: state,
+        line: line,
+        now: now,
+        readShort: widget.app.readShort,
+      );
+      Widget navigation({required bool flows}) => Padding(
+        padding: const EdgeInsets.all(10),
+        child: Navigation(
+          section: _section,
+          status: line,
+          onPick: (section) => setState(() => _section = section),
+          windowButtons: _isMac,
+          flows: flows,
+        ),
+      );
+      final text = MediaQuery.textScalerOf(context);
+      // Wider for larger text.
+      final width = text.scale(208).clamp(208, 340) + 20.0;
+      // As in the design, the page goes under the navigation where there is
+      // too little room beside it.
+      if (MediaQuery.sizeOf(context).width - width < text.scale(360)) {
+        return KeyScroll(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [navigation(flows: true), page],
+          ),
+        );
+      }
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.all(10),
-            child: SizedBox(
-              // Wider for larger text.
-              width: MediaQuery.textScalerOf(context)
-                  .scale(208)
-                  .clamp(208, 340),
-              child: Navigation(
-                section: _section,
-                status: status,
-                onPick: (section) => setState(() => _section = section),
-                windowButtons: _isMac,
-              ),
-            ),
-          ),
+          SizedBox(width: width, child: navigation(flows: false)),
           Expanded(
-            child: SectionPage(section: _section, status: status),
+            child: KeyScroll(key: ValueKey(_section), child: page),
           ),
         ],
       );

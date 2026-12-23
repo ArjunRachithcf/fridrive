@@ -19,6 +19,16 @@ double contrast(Color text, Color on) {
   return (max(a, b) + 0.05) / (min(a, b) + 0.05);
 }
 
+/// Each piece of [span], with the style it is drawn in.
+Iterable<(String, TextStyle)> _styled(InlineSpan span, TextStyle around) sync* {
+  final style = around.merge(span.style);
+  if (span is! TextSpan) return;
+  if (span.text case final text?) yield (text, style);
+  for (final child in span.children ?? const <InlineSpan>[]) {
+    yield* _styled(child, style);
+  }
+}
+
 /// Every text, icon and dot against the pixels it is drawn on: AA asks 4.5
 /// of text, and 3 of large text and of what is no text.
 void main() {
@@ -34,10 +44,13 @@ void main() {
           brightness: brightness,
           highContrast: highContrast,
           reduceMotion: true,
+          // High enough that nothing is scrolled out of sight.
+          size: const Size(1280, 1900),
         );
         var texts = 0;
         for (final (section, state) in [
           for (final section in Section.values) (section, live()),
+          (Section.week, live(everything)),
           (Section.week, const Down(NotRunning('/tmp/agent.sock'))),
           (Section.week, const Connecting()),
         ]) {
@@ -46,16 +59,18 @@ void main() {
           await tester.pumpAndSettle();
           final pixels = await tester.pixels();
 
-          void check(String what, Color color, Rect rect, double least) {
+          void check(String what, Color color, Element element, double least) {
+            final rect = tester.getRect(
+              find.byElementPredicate((e) => e == element),
+            );
             // Just beside it and at its corners, where nothing is drawn.
             for (final point in [
               rect.centerLeft - const Offset(2, 0),
               rect.topLeft - const Offset(1, 0),
               rect.bottomRight + const Offset(1, -1),
             ]) {
-              final found = contrast(color, pixels.at(point));
               expect(
-                found,
+                contrast(color, pixels.at(point)),
                 greaterThanOrEqualTo(least),
                 reason: '$what on ${section.label} at $point',
               );
@@ -63,38 +78,23 @@ void main() {
           }
 
           for (final element in find.byType(RichText).evaluate()) {
-            final span = (element.widget as RichText).text;
-            final style = span.style!;
-            final bold = (style.fontWeight?.value ?? 400) >= 700;
-            final large = style.fontSize! >= (bold ? 18.66 : 24);
-            check(
-              '"${span.toPlainText()}"',
-              style.color!,
-              tester.getRect(find.byElementPredicate((e) => e == element)),
-              large ? 3 : 4.5,
-            );
-            texts++;
+            final whole = (element.widget as RichText).text;
+            for (final (text, style) in _styled(whole, const TextStyle())) {
+              final bold = (style.fontWeight?.value ?? 400) >= 700;
+              final large = style.fontSize! >= (bold ? 18.66 : 24);
+              check('"$text"', style.color!, element, large ? 3 : 4.5);
+              texts++;
+            }
           }
           final palette = Look.of(tester.element(find.byType(Mark))).palette;
           for (final icon in find.byType(ShapeIcon).evaluate()) {
-            check(
-              'an icon',
-              palette.accent,
-              tester.getRect(find.byElementPredicate((e) => e == icon)),
-              3,
-            );
+            final color = (icon.widget as ShapeIcon).color ?? palette.accent;
+            check('an icon', color, icon, 3);
           }
-          final dot = tester.widget<StatusDot>(find.byType(StatusDot));
-          check(
-            'the dot',
-            switch (dot.tone) {
-              Tone.good => palette.green,
-              Tone.waiting => palette.fg3,
-              Tone.trouble => palette.red,
-            },
-            tester.getRect(find.byType(StatusDot)),
-            3,
-          );
+          for (final dot in find.byType(StatusDot).evaluate()) {
+            final tone = (dot.widget as StatusDot).tone;
+            check('the ${tone.name} dot', palette.of(tone), dot, 3);
+          }
         }
         expect(texts, greaterThan(100));
       });

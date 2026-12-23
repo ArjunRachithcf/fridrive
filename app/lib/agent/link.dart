@@ -21,8 +21,17 @@ class Connecting extends AgentState {
 
 /// Connected, and this is what the Agent says.
 class Live extends AgentState {
-  const Live(this.status);
+  const Live(this.status, {this.names = const {}, this.read = 0});
+
+  /// As last read, with every change told since.
   final Status status;
+
+  /// What the person calls each Device, by its key, where known.
+  final Map<String, String> names;
+
+  /// Counts the reads of [status]: what no event tells, such as the Files
+  /// short of the Rule, is read again when it changes.
+  final int read;
 }
 
 /// Not connected, and why. The link goes on trying.
@@ -38,7 +47,8 @@ class Pace {
     this.lastRetry = const Duration(seconds: 5),
     this.betweenReads = const Duration(seconds: 5),
     this.unasked = const Duration(minutes: 1),
-    this.call = callTimeout,
+    this.steady = const Duration(seconds: 5),
+    this.answer = const Duration(seconds: 15),
   });
 
   /// The wait before connecting again, doubled after each try that failed,
@@ -50,12 +60,17 @@ class Pace {
   /// look at every File short of the Rule.
   final Duration betweenReads;
 
-  /// How long `status` is trusted while no event comes: no event says that
-  /// its `health` changed.
+  /// How long `status` is trusted while no event asks for it to be read
+  /// again: time alone changes some of it, and an Agent that hangs says
+  /// nothing.
   final Duration unasked;
 
-  /// How long a call waits for its reply.
-  final Duration call;
+  /// How long a connection must last after one that ended sooner, before
+  /// what the Agent says is shown.
+  final Duration steady;
+
+  /// How long the Agent has to answer what the link asks.
+  final Duration answer;
 
   Duration retry(int failed) =>
       failed > 10 || firstRetry * pow(2, failed) > lastRetry
@@ -63,9 +78,9 @@ class Pace {
       : firstRetry * pow(2, failed);
 }
 
-/// Keeps a connection to the Agent at [socket], and [value] as `status` says
-/// it. It reads `status` again when an event tells of a change, and connects
-/// again when the Agent stops or restarts, until [dispose].
+/// Keeps a connection to the Agent at [socket], and [value] as the Agent says
+/// it. Most events carry what changed; `status` is read again for the rest.
+/// It connects again when the Agent stops or restarts, until [dispose].
 class AgentLink extends ValueNotifier<AgentState> {
   AgentLink(this.socket, {this.pace = const Pace()})
     : super(const Connecting()) {
@@ -77,9 +92,18 @@ class AgentLink extends ValueNotifier<AgentState> {
 
   AgentConnection? _connection;
   var _disposed = false;
+  var _reads = 0;
 
   /// Ends the wait under way, if any.
   void Function()? _wake;
+
+  /// A page of the Files short of the Rule, as
+  /// [AgentConnection.shortFiles] gives it.
+  Future<ShortFiles> shortFiles({String? after, required int limit}) async {
+    final connection = _connection;
+    if (connection == null) throw NotRunning(socket);
+    return connection.shortFiles(after: after, limit: limit);
+  }
 
   @override
   void dispose() {
@@ -91,20 +115,26 @@ class AgentLink extends ValueNotifier<AgentState> {
 
   Future<void> _run() async {
     var failed = 0;
+    // Whether the last connection made ended too soon to trust the next.
+    var unsteady = false;
     while (!_disposed) {
+      final lasted = Stopwatch();
       try {
         final connection = await AgentConnection.connect(
           socket,
-          timeout: pace.call,
+          timeout: pace.answer,
         );
         if (_disposed) return connection.close();
         _connection = connection;
-        await _follow(connection, () => failed = 0);
+        lasted.start();
+        await _follow(connection, unsteady: unsteady);
       } on AgentFailure catch (why) {
         if (_disposed) return;
+        if (lasted.isRunning) unsteady = lasted.elapsed < pace.steady;
+        if (lasted.isRunning && !unsteady) failed = 0;
         // An Agent that restarts closes the connection first: whether it
         // runs is known once connecting again worked or not.
-        value = why is Disconnected && value is Live
+        value = why is Disconnected && value is Live && !unsteady
             ? const Connecting()
             : Down(why);
       }
@@ -114,38 +144,82 @@ class AgentLink extends ValueNotifier<AgentState> {
 
   /// Follows the Agent until the connection fails, which it throws.
   Future<void> _follow(
-    AgentConnection connection,
-    void Function() worked,
-  ) async {
-    // The newest event heard, and whether some were missed.
-    var heard = 0;
+    AgentConnection connection, {
+    required bool unsteady,
+  }) async {
+    // What came while `status` was being read, which it may not show.
+    final heard = <Pushed>[];
+    final names = <String, String>{};
+    Status? status;
+    var shown = false;
     var stale = false;
+
+    void show() {
+      if (shown && !_disposed) {
+        value = Live(status!, names: {...names}, read: _reads);
+      }
+    }
+
+    void take(Pushed event) {
+      final now = status!;
+      try {
+        if (event.kind == EventKind.deviceChanged) {
+          // `status` names no Device.
+          final device = DeviceEntry.fromJson(event.json['device']! as Json);
+          if (device.name case final name?) names[device.key] = name;
+        } else if (event.seq != 0 && event.seq <= now.eventsSeq) {
+          // `status` shows it already, or something newer.
+        } else if (event.kind
+            case EventKind.catalogChanged || EventKind.missed) {
+          stale = true;
+        } else {
+          status = now.after(event);
+        }
+      } on Object {
+        // One this app cannot read: `status` says it whole, or fails.
+        stale = true;
+      }
+    }
+
     connection.events.listen((event) {
-      if (event.kind == EventKind.missed) stale = true;
-      heard = max(heard, event.seq);
+      if (status == null) {
+        heard.add(event);
+        return;
+      }
+      take(event);
+      show();
       _wake?.call();
     }, onDone: () => _wake?.call());
+
     await connection.subscribe();
+    for (final device in await connection.devices()) {
+      if (device.name case final name?) names[device.key] = name;
+    }
     while (true) {
       stale = false;
-      final status = await connection.status();
+      status = null;
+      status = await connection.status();
+      _reads++;
+      heard.forEach(take);
+      heard.clear();
+      Future<void> until(Duration time, [bool Function()? sooner]) async {
+        final since = Stopwatch()..start();
+        while (!connection.isClosed &&
+            !_disposed &&
+            since.elapsed < time &&
+            !(sooner?.call() ?? false)) {
+          await _wait(time - since.elapsed);
+        }
+      }
+
+      if (unsteady) await until(pace.steady);
+      if (connection.isClosed) throw await connection.closed;
       if (_disposed) return;
-      value = Live(status);
-      worked();
-      final read = Stopwatch()..start();
-      // Each event heard ends the wait; those `status` already shows do not
-      // count.
-      while (!connection.isClosed &&
-          !_disposed &&
-          !(stale || heard > status.eventsSeq) &&
-          read.elapsed < pace.unasked) {
-        await _wait(pace.unasked - read.elapsed);
-      }
-      while (!connection.isClosed &&
-          !_disposed &&
-          read.elapsed < pace.betweenReads) {
-        await _wait(pace.betweenReads - read.elapsed);
-      }
+      unsteady = false;
+      shown = true;
+      show();
+      await until(pace.betweenReads);
+      await until(pace.unasked - pace.betweenReads, () => stale);
     }
   }
 

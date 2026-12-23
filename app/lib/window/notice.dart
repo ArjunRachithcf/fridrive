@@ -1,0 +1,460 @@
+/// What the Agent says, in plain sentences: each thing a person may want to
+/// know or do, worded from its kind and data.
+library;
+
+import '../agent/link.dart';
+import '../agent/wire.dart';
+
+/// How much something matters. Only [trouble] is alarming: data is at risk,
+/// or something stays wrong until the person acts.
+enum Tone {
+  good,
+
+  /// Neither good nor bad, or not known yet.
+  quiet,
+
+  /// Not as it should be, but it may well settle by itself.
+  waiting,
+
+  /// A question to the person, which nothing waits on.
+  asks,
+  trouble,
+}
+
+class Notice {
+  const Notice(this.tone, this.title, this.details, {this.place});
+
+  final Tone tone;
+  final String title;
+
+  /// Why, and what to do.
+  final List<String> details;
+
+  /// The short name of the place it is about, if it cannot be used.
+  final String? place;
+}
+
+/// [count] of [one], as `1 file` or `1,204 files`.
+String counted(int count, String one) =>
+    '${grouped(count)} ${count == 1 ? one : '${one}s'}';
+
+/// [n] with its thousands apart.
+String grouped(int n) => '$n'.replaceAllMapped(
+  RegExp(r'\d(?=(\d{3})+$)'),
+  (digit) => '${digit[0]},',
+);
+
+const _months = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+String day(int ms) {
+  final date = DateTime.fromMillisecondsSinceEpoch(ms);
+  return '${date.day} ${_months[date.month - 1]} ${date.year}';
+}
+
+String _clock(int ms) {
+  final time = DateTime.fromMillisecondsSinceEpoch(ms);
+  return '${time.hour.toString().padLeft(2, '0')}:'
+      '${time.minute.toString().padLeft(2, '0')}';
+}
+
+/// How long ago [ms] was, as `5 minutes ago`, or its day when over a month.
+String ago(int ms, DateTime now) {
+  final past = now.difference(DateTime.fromMillisecondsSinceEpoch(ms));
+  if (past.inMinutes < 1) return 'just now';
+  if (past.inHours < 1) return '${counted(past.inMinutes, 'minute')} ago';
+  if (past.inDays < 1) return '${counted(past.inHours, 'hour')} ago';
+  if (past.inDays < 31) return '${counted(past.inDays, 'day')} ago';
+  return 'on ${day(ms)}';
+}
+
+/// What this window calls Devices and Stores.
+class Names {
+  const Names(this._live);
+  final Live _live;
+
+  String device(String key) => _live.names[key] ?? 'device ${shortKey(key)}';
+
+  /// A Store in a sentence.
+  String store(StoreStatus store) => switch ((store.kind, store.device)) {
+    (StoreKind.vault, null) => 'this device',
+    (StoreKind.vault, final other?) => device(other),
+    (StoreKind.localDisk, null) => 'the disk at ${store.place}',
+    (StoreKind.localDisk, final other?) =>
+      'the disk at ${store.place} on ${device(other)}',
+    (StoreKind.proton, _) => 'Proton Drive',
+    (StoreKind.other, _) => 'a place this app does not know',
+  };
+
+  /// A Store in a word or two.
+  String shortStore(StoreStatus store) => switch (store.kind) {
+    StoreKind.localDisk =>
+      store.place!
+          .split('/')
+          .lastWhere((part) => part.isNotEmpty, orElse: () => '/'),
+    StoreKind.other => 'Another place',
+    StoreKind.vault when store.device == null => 'This device',
+    _ => this.store(store),
+  };
+}
+
+/// Everything there is to say of [live], what matters most first:
+///
+/// 1. a Device asking to join, as someone waits there now and the request
+///    lapses in minutes;
+/// 2. what is wrong with keeping this Device's files at all, as no Copy can
+///    make up for a change never recorded;
+/// 3. the Alerts, data at risk: what is lost or damaged first, then what
+///    will be, then what is not copied;
+/// 4. Devices whose changes are held back, a recovery to confirm;
+/// 5. Stores away for less than a day, whose Copies still count;
+/// 6. questions, which nothing waits on.
+///
+/// Files short of the Rule are not here: they have a list of their own.
+List<Notice> notices(Live live, DateTime now) {
+  final status = live.status;
+  final names = Names(live);
+  final problems = [
+    for (final kind in ProblemKind.values)
+      for (final problem in status.problems)
+        if (problem.kind == kind) _problem(problem, names),
+  ];
+  return [
+    for (final asking in status.joinsAsked)
+      _join(asking, names, several: status.joinsAsked.length > 1),
+    ...problems.where((n) => n.tone == Tone.trouble),
+    for (final alert in _gravest(status.alerts))
+      _alert(alert, status, names, now),
+    for (final sync in status.syncs)
+      if (sync.heldBack case final why?) _heldBack(sync.device, why, names),
+    if (status.takeoverCode case final code?) _takeover(code),
+    for (final store in status.stores)
+      if (store.failing case final failing?
+          when !status.alerts.any((a) => a.store == store.id && _away(a.kind)))
+        Notice(Tone.waiting, 'FriDrive cannot use ${names.store(store)} now', [
+          'This began ${ago(failing.sinceMs, now)}. The copies already '
+              'there still count.',
+          _remedy(failing, store),
+        ], place: names.shortStore(store)),
+    ...problems.where((n) => n.tone != Tone.trouble),
+    if (status.questions > 0)
+      Notice(
+        Tone.asks,
+        status.questions == 1
+            ? '1 question for you'
+            : '${counted(status.questions, 'question')} for you',
+        [
+          'Two devices had different files under the same name. Both are kept '
+              'until you say whether they are one file, and nothing waits on '
+              'it.',
+          'To see and answer, type “fri review” in a terminal.',
+        ],
+      ),
+  ];
+}
+
+/// Whether an Alert of this kind says that its Store is not usable.
+bool _away(AlertKind kind) => switch (kind) {
+  AlertKind.storeFailing ||
+  AlertKind.storeRetiring ||
+  AlertKind.storeUnreached => true,
+  _ => false,
+};
+
+/// The Alerts by how grave they are, and only the gravest of those that say
+/// a Store cannot be used.
+List<Alert> _gravest(List<Alert> alerts) {
+  const order = [
+    AlertKind.vaultDamaged,
+    AlertKind.storeUnreached,
+    AlertKind.storeRetiring,
+    AlertKind.storeFailing,
+    AlertKind.catalogCopyFailing,
+    AlertKind.ruleUnmeetable,
+    AlertKind.other,
+  ];
+  final said = <String?>{};
+  return [
+    for (final kind in order)
+      for (final alert in alerts)
+        if (alert.kind == kind && (!_away(kind) || said.add(alert.store)))
+          alert,
+  ];
+}
+
+Notice _join(JoinAsking asking, Names names, {required bool several}) {
+  final key = shortKey(asking.device);
+  final replaces = asking.replaces;
+  final approve = replaces == null
+      ? 'fri approve ${asking.code}'
+      : 'fri approve ${asking.code} --replacing ${shortKey(replaces)}';
+  return Notice(
+    Tone.asks,
+    switch ((asking.recovered, replaces)) {
+      (true, _) => 'A device that recovered your library asks to be let in',
+      (_, null) => 'A device asks to join your library',
+      (_, final old?) =>
+        'A device asks to join in place of ${names.device(old)}',
+    },
+    [
+      if (several)
+        'More than one device asks now. Only let in one that you are setting '
+            'up yourself.',
+      if (asking.code.isEmpty)
+        'Compare the code it shows before you let it in.'
+      else
+        'The new device must show the code ${asking.code}. If it shows '
+            'another, or you are not setting one up, turn it away.',
+      if (asking.handsOver > 0)
+        'Letting it in hands ${counted(asking.handsOver, 'place')} with '
+            'copies over to it.',
+      if (asking.code.isNotEmpty)
+        'To let it in, type “$approve” in a terminal here.',
+      'To turn it away, type “fri refuse $key”.',
+      if (asking.untilMs > 0) 'It asks until ${_clock(asking.untilMs)}.',
+    ],
+  );
+}
+
+Notice _takeover(String code) =>
+    Notice(Tone.asks, 'The recovery waits for you to confirm it', [
+      'Until then this device only reads some of the places with your copies, '
+          'as your other devices may still run.',
+      'If none of them runs any more, type “fri approve $code” in a terminal '
+          'here. If one does, “fri status” says what to do there.',
+    ]);
+
+Notice _heldBack(String key, HeldBack why, Names names) {
+  final device = names.device(key);
+  return Notice(
+    Tone.trouble,
+    'Changes from $device are not taken in',
+    switch (why) {
+      HeldBack.unreadable => [
+        'It runs a newer FriDrive than this device. Update FriDrive here.',
+      ],
+      HeldBack.reused => [
+        'Its record of your files went back in time, as after restoring a '
+            'backup. It has to join again as a new device.',
+        'Type “fri invite” in a terminal here, and “fri join” with the ticket '
+            'it shows there. Then type “fri approve” with the code and '
+            '“--replacing ${shortKey(key)}” here.',
+      ],
+      HeldBack.ahead => [
+        'They are dated more than an hour ahead of this device. Check the '
+            'clock on both.',
+      ],
+      HeldBack.other => ['Update FriDrive here to see why.'],
+    },
+  );
+}
+
+/// What to do about a Store that cannot be used.
+String _remedy(Failing failing, StoreStatus store) {
+  final disk = store.kind == StoreKind.localDisk;
+  return switch (failing.kind) {
+    FailingKind.notThere when disk =>
+      'Connect the disk. FriDrive then copies what is missing by itself.',
+    FailingKind.notThere =>
+      'FriDrive’s folder is not there. If you moved or deleted it, put it '
+          'back.',
+    FailingKind.anotherStore =>
+      'Another FriDrive folder is in its place. Connect the right disk, or '
+          'put the right folder back.',
+    FailingKind.takesNoWrites =>
+      'FriDrive may not write there. Check that the disk is not read-only, '
+          'and that you may write to it.',
+    FailingKind.full => 'It is full. Free some space there.',
+    FailingKind.signedOut =>
+      'Proton Drive is signed out. To sign in, type “fri store add --proton '
+          '${store.place}” in a terminal.',
+    FailingKind.unreachable =>
+      'It cannot be reached. FriDrive tries again by itself.',
+    FailingKind.other =>
+      'FriDrive tries again by itself. It got this answer: '
+          '${failing.why}',
+  };
+}
+
+Notice _alert(Alert alert, Status status, Names names, DateTime now) {
+  final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
+  final place = store == null ? 'a place with copies' : names.store(store);
+  final folder = store?.place;
+  final since = ago(alert.sinceMs, now);
+  final (title, details) = switch (alert.kind) {
+    AlertKind.vaultDamaged => (
+      'Some copies on this device are damaged',
+      [
+        '${counted(alert.lost ?? 0, 'saved version')} can no longer be read '
+            'whole here. FriDrive copies again what has a whole copy '
+            'elsewhere.',
+        alert.unmended
+            ? 'No other place holds the damaged parts, so FriDrive cannot '
+                  'repair them. The disk of this device may be failing.'
+            : 'Connect your disks and wake your other devices: FriDrive '
+                  'repairs them from one that holds them.',
+      ],
+    ),
+    AlertKind.storeUnreached => (
+      'The only copy of ${counted(alert.onlyCopies ?? 0, 'saved version')} '
+          'is on $place',
+      [
+        'It was last reached $since. Connect it to keep them.',
+        if (folder != null)
+          'If it is gone for good, they are lost with it. To let FriDrive '
+              'forget it, type “fri store remove --lost $folder” in a '
+              'terminal.',
+      ],
+    ),
+    AlertKind.storeRetiring => (
+      switch (alert.retireMs) {
+        final ms? => 'FriDrive gives up on $place on ${day(ms)}',
+        null => 'FriDrive soon gives up on $place',
+      },
+      [
+        'It was last reached $since. Connect it before then to keep it.',
+        'If it is gone for good, there is nothing to do: FriDrive makes the '
+            'copies you need again in other places.',
+      ],
+    ),
+    AlertKind.storeFailing => (
+      'New copies cannot be put on $place',
+      [
+        'This began $since. The copies already there still count.',
+        if (store?.failing case final failing?) _remedy(failing, store!),
+      ],
+    ),
+    AlertKind.catalogCopyFailing => (
+      'New copies on $place do not count yet',
+      [
+        'FriDrive cannot write its list of files there; this began $since. '
+            'Without the list, those copies cannot be read if this device is '
+            'lost.',
+        'Check that there is room, and that FriDrive may write there.',
+      ],
+    ),
+    AlertKind.ruleUnmeetable => (
+      'Your files need more places for their copies',
+      [
+        if (status.rule case final rule?) ruleInWords(rule),
+        ..._ways(status.unmeetable),
+      ],
+    ),
+    AlertKind.other => (alert.what, ['${alert.why}.']),
+  };
+  return Notice(
+    Tone.trouble,
+    title,
+    details,
+    place: store != null && _away(alert.kind) ? names.shortStore(store) : null,
+  );
+}
+
+/// The Rule, as `Each file should have 2 copies, on 2 kinds of storage, 1 of
+/// them in another location.`
+String ruleInWords(Rule rule) =>
+    '${['Each file should have ${copies(rule.copies)}', if (rule.media > 1) 'on ${rule.media} kinds of storage', if (rule.offsite > 0) '${rule.offsite} of them in another location'].join(', ')}.';
+
+String copies(int count) => count == 1 ? '1 copy' : '${grouped(count)} copies';
+
+List<String> _ways(Unmeetable? lacks) => [
+  if (lacks != null) ...[
+    if (lacks.ways.contains(Next.addProtonStore))
+      'Proton Drive adds a place in another location: “fri store add '
+          '--proton” in a terminal.',
+    if (lacks.ways.contains(Next.addStore))
+      'An external disk adds one: “fri store add” with a folder on it.',
+    if (lacks.ways.contains(Next.invite))
+      'So does another device: “fri invite”.',
+    if (lacks.ways.isEmpty || lacks.ways.contains(Next.other))
+      'Update this app to see all that would help.',
+    if (lacks.meetable case final most?)
+      'Or ask for less: “fri rules --copies ${most.copies}'
+          '${most.media > 1 ? ' --media ${most.media}' : ''}'
+          '${most.offsite > 0 ? ' --offsite ${most.offsite}' : ''}”.',
+  ],
+];
+
+Notice _problem(Problem problem, Names names) {
+  final path = problem.path?.display;
+  final device = switch (problem.device) {
+    final key? => names.device(key),
+    null => 'another device',
+  };
+  final (title, details) = switch (problem.kind) {
+    ProblemKind.watcherStopped => (
+      'FriDrive no longer notices changes to your files',
+      ['Restart this device, so that it starts afresh.'],
+    ),
+    ProblemKind.cannotWatch => (
+      path == null
+          ? 'FriDrive cannot notice changes to your files'
+          : 'FriDrive cannot notice changes in $path',
+      [
+        'New changes are not kept meanwhile. FriDrive tries again by itself.',
+        if (path == null)
+          'Too many programs may be watching files: closing some can help.',
+      ],
+    ),
+    ProblemKind.folderMissing => (
+      'The folder $path is missing',
+      [
+        'Its files are still in your library, but changes are not kept.',
+        'If it is on a disk, connect it. Once the right folder is back, type '
+            '“fri add $path” in a terminal.',
+      ],
+    ),
+    ProblemKind.cannotList => (
+      'The folder $path cannot be opened',
+      ['Its files are not kept. Check that you may open it.'],
+    ),
+    ProblemKind.cannotRecord => (
+      'The file $path cannot be kept',
+      ['Check that you may open it, and that this device has room.'],
+    ),
+    ProblemKind.keepsChanging => (
+      '$path keeps changing',
+      ['FriDrive keeps it once it stays the same for a moment.'],
+    ),
+    ProblemKind.removedBy => (
+      'This device was removed from your library, says $device',
+      [
+        'If so, FriDrive stops here once it has seen that itself. This device '
+            'can then join again as a new one.',
+      ],
+    ),
+    ProblemKind.takeoverUnreadable => (
+      'A file of the recovery cannot be read',
+      [
+        if (path != null) 'Leave $path where it is for now.',
+        '“fri status” in a terminal says what to do, step by step.',
+      ],
+    ),
+    ProblemKind.notApprovedBy => (
+      'This device and $device do not share changes',
+      [
+        'Since this device recovered your library, $device does not know it. '
+            'Do not remove $device while it still runs.',
+        '“fri status” in a terminal says how to bring them together.',
+      ],
+    ),
+    ProblemKind.other => ('Something is wrong on this device', [problem.what]),
+  };
+  return Notice(
+    problem.kind == ProblemKind.keepsChanging ? Tone.waiting : Tone.trouble,
+    title,
+    details,
+  );
+}

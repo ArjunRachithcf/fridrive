@@ -149,18 +149,21 @@ class _BehindGlass extends InheritedWidget {
   bool updateShouldNotify(_BehindGlass old) => image != old.image;
 }
 
-/// A glass surface: the navigation, and the main card of a page. Under a
-/// [Backdrop] that fills the window.
+/// A glass surface: the navigation, and the main card of a page, or, when
+/// [quiet], one of the lighter cards under that. Under a [Backdrop] that
+/// fills the window.
 class Glass extends StatelessWidget {
   const Glass({
     super.key,
     required this.radius,
     required this.padding,
+    this.quiet = false,
     required this.child,
   });
 
   final double radius;
   final EdgeInsets padding;
+  final bool quiet;
   final Widget child;
 
   @override
@@ -171,6 +174,7 @@ class Glass extends StatelessWidget {
       context.dependOnInheritedWidgetOfExactType<_BehindGlass>()!.image,
       radius,
       MediaQuery.sizeOf(context),
+      quiet,
     ),
     // Inside the edge, which is 1 wide.
     child: Padding(padding: padding + const EdgeInsets.all(1), child: child),
@@ -184,6 +188,7 @@ class _GlassPainter extends CustomPainter {
     this.behind,
     this.radius,
     this.window,
+    this.quiet,
   );
 
   /// Where the surface is in the window is only known as it is painted.
@@ -192,6 +197,7 @@ class _GlassPainter extends CustomPainter {
   final ui.Image? behind;
   final double radius;
   final Size window;
+  final bool quiet;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -199,21 +205,7 @@ class _GlassPainter extends CustomPainter {
       Offset.zero & size,
       Radius.circular(radius),
     );
-    canvas.save();
-    // The shadow falls outside only, as the surface lets light through.
-    canvas.clipPath(
-      Path()
-        ..fillType = PathFillType.evenOdd
-        ..addRect((Offset.zero & size).inflate(120))
-        ..addRRect(shape),
-    );
-    canvas.drawRRect(
-      shape.shift(const Offset(0, 18)),
-      Paint()
-        ..color = palette.shadow
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 25),
-    );
-    canvas.restore();
+    if (!quiet) _shadow(canvas, shape);
 
     canvas.save();
     canvas.clipRRect(shape);
@@ -231,7 +223,7 @@ class _GlassPainter extends CustomPainter {
     } else {
       canvas.drawColor(palette.window, BlendMode.src);
     }
-    canvas.drawColor(palette.glass, BlendMode.srcOver);
+    canvas.drawColor(quiet ? palette.card : palette.glass, BlendMode.srcOver);
     // The light along the top edge: what is left of the shape without itself
     // one lower.
     canvas.drawPath(
@@ -251,10 +243,29 @@ class _GlassPainter extends CustomPainter {
     );
   }
 
+  void _shadow(Canvas canvas, RRect shape) {
+    canvas.save();
+    // The shadow falls outside only, as the surface lets light through.
+    canvas.clipPath(
+      Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(shape.outerRect.inflate(120))
+        ..addRRect(shape),
+    );
+    canvas.drawRRect(
+      shape.shift(const Offset(0, 18)),
+      Paint()
+        ..color = palette.shadow
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 25),
+    );
+    canvas.restore();
+  }
+
   @override
   bool shouldRepaint(_GlassPainter old) =>
       palette != old.palette ||
       behind != old.behind ||
       radius != old.radius ||
-      window != old.window;
+      window != old.window ||
+      quiet != old.quiet;
 }
