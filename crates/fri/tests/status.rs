@@ -1070,6 +1070,7 @@ fn a_takeover_file_that_cannot_be_read_is_said_with_what_to_do() {
     let steps = [
         "Leave it there",
         "fri join <ticket>",
+        "If that Device has itself stopped",
         "fri devices remove",
         "fri store add --proton",
         "move the file",
@@ -1235,4 +1236,39 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
     });
     let rule = text(fri(&b, &["rules"]).stdout);
     assert!(rule.contains("at least 3 Copies"), "{rule}");
+}
+
+/// Said by an Agent only on a recovered Device whose takeover file was
+/// moved away too early, which `crates/agent/tests/proton.rs` covers.
+#[test]
+fn a_device_not_approved_by_another_is_said_with_how_to_be_approved() {
+    let home = tempfile::tempdir().unwrap();
+    let by = "ab".repeat(32);
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "incomplete",
+            "problems": ["said by the Agent"],
+            "why_incomplete": [
+                {"kind": "not_approved_by", "device": by, "what": "said by the Agent"}
+            ],
+        }),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains("Health:   apart from another Device of the Library\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Device abababab says this Device is not approved"),
+        "{shown}"
+    );
+    let steps = [
+        "put it back",
+        "fri invite",
+        "fri join <ticket>",
+        "fri approve",
+    ];
+    let at = steps.map(|s| shown.find(s).unwrap_or_else(|| panic!("{s}: {shown}")));
+    assert!(at.is_sorted(), "{shown}");
 }

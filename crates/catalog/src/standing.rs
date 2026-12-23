@@ -80,6 +80,12 @@ pub(crate) fn grants(db: &Connection) -> Result<Vec<Grant>> {
     Ok(grants)
 }
 
+/// Whether `grants` hold an approval of `me` by another Device, whether or
+/// not it counts.
+pub(crate) fn approved_by_another(grants: &[Grant], me: DeviceId) -> bool {
+    (grants.iter()).any(|g| g.by != me && matches!(g.what, What::Approves(d) if d == me))
+}
+
 /// Whose changes count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Standing {

@@ -526,8 +526,9 @@ struct Shared {
     /// The last report of changes not taken in, per Device, so it is told
     /// once rather than at every sync.
     refused: Mutex<HashMap<DeviceId, String>>,
-    /// The Devices that last said this one was removed.
-    removed_by: Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// The Devices that last refused this one's sync as `REMOVED` or
+    /// `NOT_APPROVED`, and which it said, until a sync with them goes through.
+    said_out: Mutex<std::collections::BTreeMap<DeviceId, u32>>,
     /// The Devices that, at the last sync this one asked of them, said it
     /// is not approved in the Library, or was removed from it.
     refused_by: Mutex<std::collections::BTreeSet<DeviceId>>,
@@ -577,7 +578,7 @@ impl Default for Shared {
             syncing: Mutex::default(),
             asking: Mutex::default(),
             refused: Mutex::default(),
-            removed_by: Mutex::default(),
+            said_out: Mutex::default(),
             refused_by: Mutex::default(),
             answered: Mutex::default(),
             unreached: Mutex::default(),
@@ -988,8 +989,27 @@ impl Links {
     /// The Devices that, at their last sync with this one, said it was
     /// removed from the Library. Unsigned, so only shown, never acted on.
     pub fn removed_by(&self) -> Vec<DeviceId> {
-        let removed_by = self.shared.removed_by.lock().expect("never poisoned");
-        removed_by.iter().copied().collect()
+        self.said_out(REMOVED)
+    }
+
+    /// The Devices of the Library that, at their last sync with this one,
+    /// said it is not approved in it. Unsigned, so only shown.
+    pub fn not_approved_by(&self) -> Vec<DeviceId> {
+        let mut by = self.said_out(NOT_APPROVED);
+        by.retain(|d| self.current(*d));
+        by
+    }
+
+    fn said_out(&self, code: u32) -> Vec<DeviceId> {
+        let said_out = self.shared.said_out.lock().expect("never poisoned");
+        (said_out.iter().filter(|(_, said)| **said == code))
+            .map(|(device, _)| *device)
+            .collect()
+    }
+
+    /// `device` said it approved this one: what it said before is over.
+    pub fn approved_now(&self, device: DeviceId) {
+        (self.shared.said_out.lock().expect("never poisoned")).remove(&device);
     }
 
     /// The Devices whose last sync this Device asked for failed, and with
@@ -1350,24 +1370,23 @@ impl Links {
         // Taken before closing, which would make it this Device's own.
         let reason = conn.close_reason();
         conn.close(0u32.into(), b"done");
-        let removed = matches!(
-            &reason,
-            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-                if close.error_code == REMOVED.into()
-        );
-        let mut removed_by = self.shared.removed_by.lock().expect("never poisoned");
-        match removed {
-            true => removed_by.insert(device),
-            false => synced.is_ok() && removed_by.remove(&device),
+        let refused = match &reason {
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+                [NOT_APPROVED, REMOVED]
+                    .into_iter()
+                    .find(|code| close.error_code == (*code).into())
+            }
+            _ => None,
         };
-        drop(removed_by);
-        let refused = matches!(
-            &reason,
-            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-                if close.error_code == NOT_APPROVED.into() || close.error_code == REMOVED.into()
-        );
-        let mut refused_by = self.shared.refused_by.lock().expect("never poisoned");
+        let mut said_out = self.shared.said_out.lock().expect("never poisoned");
         match refused {
+            Some(code) => said_out.insert(device, code),
+            None if synced.is_ok() => said_out.remove(&device),
+            None => None,
+        };
+        drop(said_out);
+        let mut refused_by = self.shared.refused_by.lock().expect("never poisoned");
+        match refused.is_some() {
             true => refused_by.insert(device),
             false => refused_by.remove(&device),
         };

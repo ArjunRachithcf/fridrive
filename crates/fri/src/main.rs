@@ -1831,15 +1831,17 @@ fn next_step(alert: &Alert, status: &Status) -> String {
 }
 
 fn render(status: &Status) -> String {
+    let only = |kind| {
+        !status.why_incomplete.is_empty() && status.why_incomplete.iter().all(|p| p.kind == kind)
+    };
     let health = match status.health {
         Health::NoLibrary => "no Library on this Device yet (run `fri init`)",
         Health::Ok => "ok",
-        Health::Incomplete
-            if (status.why_incomplete.iter())
-                .all(|p| p.kind == ProblemKind::TakeoverUnreadable)
-                && !status.why_incomplete.is_empty() =>
-        {
+        Health::Incomplete if only(ProblemKind::TakeoverUnreadable) => {
             "a file of the Agent cannot be read"
+        }
+        Health::Incomplete if only(ProblemKind::NotApprovedBy) => {
+            "apart from another Device of the Library"
         }
         Health::Incomplete => "some Files or folders are not being recorded",
         Health::Stopped => "stopped: this Device records nothing",
@@ -2004,6 +2006,14 @@ fn render_problem(problem: &Problem) -> String {
              it sees the removal, and joins again with `fri join`",
             short(by)
         ),
+        (ProblemKind::NotApprovedBy, _, Some(by)) => format!(
+            "Device {} says this Device is not approved in the Library, and no other Device \
+             approved it, so the two do not sync. If the file `takeover` was moved out of the \
+             Agent's folder here, put it back. Then run `fri invite` there, \
+             `fri join <ticket>` here, then the `fri approve` command it shows, there. A \
+             Device recovered from disks alone has no such file, and cannot be approved.",
+            short(by)
+        ),
         (ProblemKind::TakeoverUnreadable, Some(file), _) => format!(
             "{0} cannot be read. It holds what this recovered Device waited for before it \
              takes over other Devices' Stores. While the file is there, this Device frees no \
@@ -2011,7 +2021,8 @@ fn render_problem(problem: &Problem) -> String {
              every other Device is dealt with:\n    \
              1. For each Device that still runs but does not sync with this one, as \
              `fri devices` shows: run `fri invite` there, `fri join <ticket>` here, then the \
-             `fri approve` command it shows, there.\n    \
+             `fri approve` command it shows, there. If that Device has itself stopped, do \
+             first what its own `fri status` says.\n    \
              2. For each Device gone for good: `fri devices remove <device>`. This cannot be \
              undone. Never remove a Device that still runs: it may not learn of it, and would \
              keep writing to its Stores.\n    \

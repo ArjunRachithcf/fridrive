@@ -1965,7 +1965,9 @@ pub enum ProblemKind {
     /// no Copy and writes to no other Device's Store. The Agent never
     /// removes it. The user, in this order:
     /// - has each Device that still runs but does not sync with this one
-    ///   approve it (`invite` there, `join` here, `approve` there);
+    ///   approve it (`invite` there, `join` here, `approve` there); one that
+    ///   has itself stopped (`Status::why_stopped`) cannot before it joined
+    ///   again;
     /// - removes each Device gone for good (`remove_device`), never one that
     ///   still runs, which may not learn of it;
     /// - adds the Stores a removed Device reached (`add_proton_store`,
@@ -1973,7 +1975,18 @@ pub enum ProblemKind {
     /// - only then moves the file away. Moved before, a Device not yet asked
     ///   can no longer approve this one, until the file is put back, and
     ///   Copies on Devices that are gone count.
+    ///
+    /// Not said while this Device is stopped, as joining again is then all
+    /// it needs.
     TakeoverUnreadable,
+    /// `Problem::device` says this Device is not approved in the Library,
+    /// and no other Device approved it, so the two do not sync and nothing
+    /// will end that by itself: this Device recovered the Library, and that
+    /// one still runs. Not said while `Status::takeover` waits for its code
+    /// or cannot be read, which say what to do. That Device approves this
+    /// one (`invite` there, `join` here, `approve` there), which takes the
+    /// recovery's `takeover` file: put back first if it was moved away.
+    NotApprovedBy,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]

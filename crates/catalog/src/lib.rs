@@ -2352,6 +2352,14 @@ impl Catalog {
         stopped(&db, &standing, self.key.device())
     }
 
+    /// Whether this Catalog holds another Device's approval of this one.
+    /// Without it, as on the Device that made the Library or one that
+    /// recovered it, no other Device learns of this one by syncing.
+    pub fn approved_by_another(&self) -> Result<bool> {
+        let grants = standing::grants(&self.lock())?;
+        Ok(standing::approved_by_another(&grants, self.key.device()))
+    }
+
     /// What this Catalog holds of each Device's changes, for another
     /// Catalog's `ops_after`.
     pub fn frontier(&self) -> Result<Frontier> {

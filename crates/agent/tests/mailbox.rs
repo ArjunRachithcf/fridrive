@@ -223,13 +223,7 @@ impl Shared {
 
     /// The names of the letters in the Store itself, not its trash.
     fn in_store(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(self.store())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.starts_with("mail-"))
-            .collect();
-        names.sort();
-        names
+        letters_in(&self.store())
     }
 
     /// How many letters are in the trash.
@@ -266,6 +260,17 @@ impl Shared {
         let failing = other(&a.status().await).failing.unwrap();
         assert_eq!(failing.kind, FailingKind::Unreachable);
     }
+}
+
+/// The names of the letters in the Store in `folder`.
+fn letters_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("mail-"))
+        .collect();
+    names.sort();
+    names
 }
 
 impl RunningAgent {
@@ -696,6 +701,48 @@ async fn cleared_once_the_store_works_again(a_writes: bool) {
     std::fs::remove_file(s.account.join("offline")).unwrap();
     wait_until("the writer cleared its letters away", async || {
         s.in_store().is_empty()
+    })
+    .await;
+}
+
+/// While B cannot read its `takeover` file, any other Device's Store may be
+/// one it has yet to take over (ADR 0023): it writes letters into its own
+/// Store only, and into A's too once the file is gone.
+#[tokio::test]
+async fn a_device_that_cannot_read_its_takeover_writes_letters_to_its_own_store_only() {
+    let s = shared().await;
+    let (a_agent, b_agent) = s.two_devices().await;
+    let mut b_client = b_agent.client().await;
+    answer(b_client.add_proton_store("/my-files/Other"))
+        .await
+        .unwrap();
+    wait_until("A and B have synced", async || {
+        other(&a_agent.status().await).last_sync_ms.is_some()
+            && other(&b_agent.status().await).last_sync_ms.is_some()
+    })
+    .await;
+    let file = s.b.home.join("takeover");
+    std::fs::write(&file, b"{").unwrap();
+    // A is off, so every letter is B's.
+    s.cut_links();
+    drop(a_agent);
+    let own = || letters_in(&s.account.join("drive/my-files/Other"));
+    // A letter goes into every Store B uses, so one in its own shows that
+    // it left A's out.
+    wait_until("B wrote a letter in its own Store", async || {
+        !own().is_empty()
+    })
+    .await;
+    std::fs::write(s.b.watched.join("apart.txt"), b"written while apart").unwrap();
+    let before = own();
+    answer(b_client.add(&s.b.watched)).await.unwrap();
+    wait_until("B wrote another", async || own() != before).await;
+    assert_eq!(s.in_store(), Vec::<String>::new());
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(s.b.watched.join("later.txt"), b"written later").unwrap();
+    wait_until("B writes into A's Store too", async || {
+        !s.in_store().is_empty()
     })
     .await;
 }

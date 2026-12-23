@@ -3753,6 +3753,10 @@ async fn a_recovered_device_rolled_back_after_its_code_was_typed_joins_again_in_
     let r = start(&r_home, &dirs.cli).await;
     let mut r_client = r.client().await;
     status_until(&mut r_client, |s| s.stopped.is_some()).await;
+    // Even a takeover it cannot read is not said: it only joins again.
+    std::fs::write(r_home.join("takeover"), TORN).unwrap();
+    let status = r_client.status().await.unwrap();
+    assert!(status.why_incomplete.is_empty(), "{status:#?}");
 
     // It joins again in its own place, not with the takeover's code.
     let ticket = a.client().await.invite().await.unwrap().ticket;
@@ -4019,10 +4023,18 @@ fn vault_of(home: &Path, device: &str) -> StoreId {
 async fn recovered_while_a_runs(
     dirs: &Dirs,
 ) -> (RunningAgent, String, PathBuf, RunningAgent, Takeover) {
+    let (a, c, r_home, r, takeover) = recovered_while_two_run(dirs).await;
+    let c_id = this_device(&mut c.client().await).await;
+    (a, c_id, r_home, r, takeover)
+}
+
+/// `recovered_while_a_runs`, with C still running, returned second.
+async fn recovered_while_two_run(
+    dirs: &Dirs,
+) -> (RunningAgent, RunningAgent, PathBuf, RunningAgent, Takeover) {
     let (a_home, a, c) = two_devices(dirs, &[]).await;
     let mut a_client = a.client().await;
     a_client.add_proton_store(FOLDER).await.unwrap();
-    let c_id = this_device(&mut c.client().await).await;
     // C's File passes into A's Store, so A's Catalog Copy there holds C.
     std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 6)).unwrap();
     c.client().await.add(&dirs.watched).await.unwrap();
@@ -4035,7 +4047,6 @@ async fn recovered_while_a_runs(
         assert!(Instant::now() < deadline, "A's Catalog Copy never came");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    drop(c);
     let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
         .unwrap()
         .words()
@@ -4049,7 +4060,7 @@ async fn recovered_while_a_runs(
         .unwrap()
         .takeover
         .expect("a takeover waiting");
-    (a, c_id, r_home, r, takeover)
+    (a, c, r_home, r, takeover)
 }
 
 #[tokio::test]
@@ -4092,6 +4103,37 @@ async fn a_running_device_approves_a_recovered_one_whose_takeover_cannot_be_read
     assert_eq!(on_r.health, Health::Ok, "{on_r:#?}");
     assert_eq!(on_r.devices, 2);
     assert!(proton_of(&on_r).device.is_some(), "{on_r:#?}");
+}
+
+#[tokio::test]
+async fn a_takeover_readable_again_before_the_approval_takes_no_store_the_approver_was_told_it_keeps()
+ {
+    let dirs = dirs();
+    let (a, c_id, r_home, r, takeover) = recovered_while_a_runs(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    let file = r_home.join("takeover");
+    let good = std::fs::read(&file).unwrap();
+    std::fs::write(&file, TORN).unwrap();
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let asked = r_client.join(&ticket).await.unwrap();
+    std::fs::write(&file, good).unwrap();
+    let approved = a_client.approve(&asked.code, None).await.unwrap();
+    assert!(approved.gives_up.is_empty(), "{:?}", approved.gives_up);
+    r_client.join_finish().await.unwrap();
+
+    // A keeps its Store: it waits no more, and the code typed back, for
+    // C's Vault, does not take it either.
+    let status = r_client.status().await.unwrap();
+    assert!(proton_of(&status).device.is_some(), "{status:#?}");
+    let waiting = status.takeover.expect("C still unconfirmed");
+    assert!(waiting.stores.is_empty(), "{:?}", waiting.stores);
+    assert_eq!(waiting.devices, std::slice::from_ref(&c_id));
+    let typed = r_client.approve(&takeover.code, None).await.unwrap();
+    assert!(typed.taken_over.is_empty(), "{:?}", typed.taken_over);
+    // A took in R's changes, the last of them C's removal.
+    r_client.remove_device(&c_id).await.unwrap();
+    let on_a = status_until(&mut a_client, |s| s.devices == 2).await;
+    assert_eq!(proton_of(&on_a).device, None, "{on_a:#?}");
 }
 
 #[tokio::test]
@@ -4203,4 +4245,86 @@ async fn a_recovery_cancelled_while_the_stores_are_read_changes_nothing() {
         client.status().await.unwrap().health,
         fridrive_protocol::Health::NoLibrary
     );
+}
+
+/// The Devices `status` says do not know this one as approved.
+fn not_approved_by(status: &Status) -> Vec<&str> {
+    (status.why_incomplete.iter())
+        .filter(|p| p.kind == ProblemKind::NotApprovedBy)
+        .map(|p| p.device.as_deref().unwrap())
+        .collect()
+}
+
+/// R asks the Device `by` runs to approve it, which turns it away; R then
+/// knows where that Device is, and that it refuses R's syncs.
+async fn turned_away(r_client: &mut Client, by: &mut Client) {
+    let r_id = this_device(r_client).await;
+    let ticket = by.invite().await.unwrap().ticket;
+    r_client.join(&ticket).await.unwrap();
+    by.refuse(&r_id).await.unwrap();
+    r_client.join_finish().await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_device_apart_from_a_running_one_says_so_once_nothing_waits_and_until_it_is_approved() {
+    let dirs = dirs();
+    let (a, c_id, r_home, r, _) = recovered_while_a_runs(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    let a_id = this_device(&mut a_client).await;
+    turned_away(&mut r_client, &mut a_client).await;
+    // Refused, but its takeover waits, as it should.
+    let status = r_client.status().await.unwrap();
+    assert!(status.takeover.is_some());
+    assert_eq!(status.health, Health::Ok, "{status:#?}");
+    // Nor is it said beside a takeover that cannot be read.
+    let (file, away) = (r_home.join("takeover"), r_home.join("away"));
+    std::fs::write(&file, TORN).unwrap();
+    let status = r_client.status().await.unwrap();
+    assert!(not_approved_by(&status).is_empty(), "{status:#?}");
+
+    // Moved away too early, nothing waits, and the two are apart.
+    std::fs::rename(&file, &away).unwrap();
+    let status = r_client.status().await.unwrap();
+    assert_eq!(status.health, Health::Incomplete);
+    assert_eq!(not_approved_by(&status), [a_id.as_str()], "{status:#?}");
+    let what = &status.why_incomplete[0].what;
+    assert!(!what.contains("fri "), "{what}");
+
+    // Put back, A can approve R, and R is apart no more.
+    std::fs::rename(&away, &file).unwrap();
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = r_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    r_client.remove_device(&c_id).await.unwrap();
+    std::fs::rename(&file, &away).unwrap();
+    status_until(&mut a_client, |s| s.devices == 2).await;
+    let status = r_client.status().await.unwrap();
+    assert_eq!(status.health, Health::Ok, "{status:#?}");
+}
+
+#[tokio::test]
+async fn a_device_whose_approval_has_not_reached_another_yet_is_not_said_to_be_apart() {
+    let dirs = dirs();
+    let (a, c, r_home, r, _) = recovered_while_two_run(&dirs).await;
+    let (mut a_client, mut r_client) = (a.client().await, r.client().await);
+    // C refuses R, then is off before it can learn of A's approval.
+    turned_away(&mut r_client, &mut c.client().await).await;
+    let c_id = this_device(&mut c.client().await).await;
+    drop(c);
+    let file = r_home.join("takeover");
+    std::fs::write(&file, TORN).unwrap();
+    std::fs::rename(&file, r_home.join("away")).unwrap();
+    let status = r_client.status().await.unwrap();
+    assert_eq!(not_approved_by(&status), [c_id.as_str()], "{status:#?}");
+    std::fs::rename(r_home.join("away"), &file).unwrap();
+
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = r_client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // R holds A's approval: C learns of it once it is back.
+    let status = status_until(&mut r_client, |s| s.why_incomplete.is_empty()).await;
+    assert_eq!(status.devices, 3);
 }
