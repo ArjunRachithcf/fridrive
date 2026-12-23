@@ -253,6 +253,61 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 }
 
+/// Files named as packs in the folder `root`, by name.
+fn pack_files(root: &Path, names: std::ops::Range<u32>) -> Vec<PackName> {
+    names
+        .map(|n| {
+            let name = PackName::new(format!("p{n:04}")).unwrap();
+            std::fs::write(root.join(format!("{name}.pack")), b"pack").unwrap();
+            name
+        })
+        .collect()
+}
+
+#[test]
+fn packs_deleted_while_a_disk_is_listed_never_fail_the_listing_nor_hide_the_others() {
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let kept = pack_files(disk.path(), 0..20);
+    for _ in 0..10 {
+        let deleted = pack_files(disk.path(), 100..500);
+        std::thread::scope(|s| {
+            let deleting = s.spawn(|| deleted.iter().for_each(|n| store.delete(n).unwrap()));
+            while !deleting.is_finished() {
+                let listed = names(&store);
+                assert!(kept.iter().all(|n| listed.contains(n)), "{listed:?}");
+            }
+        });
+        assert_eq!(names(&store), kept);
+    }
+}
+
+#[test]
+fn a_disk_that_goes_away_while_it_is_listed_is_never_listed_empty_or_short() {
+    let (_mount, root, away) = disk();
+    let store = LocalDisk::create(root.clone(), ID).unwrap();
+    let kept = pack_files(&root, 0..20);
+    std::thread::scope(|s| {
+        // Unplugged, its mountpoint left empty, and plugged in, over and
+        // over.
+        let unplugging = s.spawn(|| {
+            for _ in 0..20_000 {
+                std::fs::rename(&root, &away).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::remove_dir(&root).unwrap();
+                std::fs::rename(&away, &root).unwrap();
+            }
+        });
+        while !unplugging.is_finished() {
+            if let Ok(listed) = store.list() {
+                let listed = sorted(listed.into_iter().map(|l| l.name).collect());
+                assert_eq!(listed, kept);
+            }
+        }
+    });
+    assert_eq!(names(&store), kept);
+}
+
 #[test]
 fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
     use std::os::unix::fs::PermissionsExt;
