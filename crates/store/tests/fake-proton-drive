@@ -23,6 +23,8 @@
 #              (`info`, as the put's check does), the account goes offline
 #              (above) at the next upload, as a network lost just after a
 #              put
+#   ended-by   a listing ends as this says, as when a signal ends the CLI:
+#              `signal`, or `exit` with the code of a handled SIGTERM
 #   hang       listings wait while it is there, as on a network that
 #              stalls
 #   hang-download  downloads wait while it is there, likewise
@@ -171,6 +173,10 @@ transfer() {
 
 case "$1 $2" in
   "filesystem list")
+    if [ -e "$root/ended-by" ]; then
+      [ "$(cat "$root/ended-by")" = signal ] && kill -TERM $$
+      exit 143
+    fi
     wait_while "$root/hang"
     [ "$3" = -t ] && shift 2
     dir=$(resolve "$3") || exit 1

@@ -14,8 +14,10 @@
 use std::path::PathBuf;
 
 use fridrive_catalog::{OpBatch, StoreId};
-use fridrive_protocol::{LeftOut, LeftOutKind, StoreEntry, proton_cli};
+use fridrive_protocol::{LeftOut, LeftOutKind, StoreEntry};
 use fridrive_store::{LocalDisk, ProtonDrive, Store, catalog_copies};
+
+use crate::reached::proton_cli;
 
 /// A place the user names a Store by.
 #[derive(Debug, Clone, PartialEq, Eq)]

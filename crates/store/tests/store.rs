@@ -1,8 +1,13 @@
 //! Every Store behaves the same through `put`, `get`, `delete` and `list`.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use fridrive_store::{Error, Fake, Listed, LocalDisk, Pack, PackName, ProtonDrive, Store};
+use fridrive_store::{
+    Error, Fake, Listed, LocalDisk, Pack, PackName, ProtonCli, ProtonDrive, Store,
+};
 use fridrive_vault::Vault;
 
 const LIBRARY_KEY: [u8; 32] = [9; 32];
@@ -253,6 +258,61 @@ fn an_unplugged_disk_is_never_taken_for_the_store() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 }
 
+/// Files named as packs in the folder `root`, by name.
+fn pack_files(root: &Path, names: std::ops::Range<u32>) -> Vec<PackName> {
+    names
+        .map(|n| {
+            let name = PackName::new(format!("p{n:04}")).unwrap();
+            std::fs::write(root.join(format!("{name}.pack")), b"pack").unwrap();
+            name
+        })
+        .collect()
+}
+
+#[test]
+fn packs_deleted_while_a_disk_is_listed_never_fail_the_listing_nor_hide_the_others() {
+    let disk = tempfile::tempdir().unwrap();
+    let store = LocalDisk::create(disk.path().to_owned(), ID).unwrap();
+    let kept = pack_files(disk.path(), 0..20);
+    for _ in 0..10 {
+        let deleted = pack_files(disk.path(), 100..500);
+        std::thread::scope(|s| {
+            let deleting = s.spawn(|| deleted.iter().for_each(|n| store.delete(n).unwrap()));
+            while !deleting.is_finished() {
+                let listed = names(&store);
+                assert!(kept.iter().all(|n| listed.contains(n)), "{listed:?}");
+            }
+        });
+        assert_eq!(names(&store), kept);
+    }
+}
+
+#[test]
+fn a_disk_that_goes_away_while_it_is_listed_is_never_listed_empty_or_short() {
+    let (_mount, root, away) = disk();
+    let store = LocalDisk::create(root.clone(), ID).unwrap();
+    let kept = pack_files(&root, 0..20);
+    std::thread::scope(|s| {
+        // Unplugged, its mountpoint left empty, and plugged in, over and
+        // over.
+        let unplugging = s.spawn(|| {
+            for _ in 0..20_000 {
+                std::fs::rename(&root, &away).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::remove_dir(&root).unwrap();
+                std::fs::rename(&away, &root).unwrap();
+            }
+        });
+        while !unplugging.is_finished() {
+            if let Ok(listed) = store.list() {
+                let listed = sorted(listed.into_iter().map(|l| l.name).collect());
+                assert_eq!(listed, kept);
+            }
+        }
+    });
+    assert_eq!(names(&store), kept);
+}
+
 #[test]
 fn a_disk_that_takes_no_writes_is_not_usable_though_it_is_there() {
     use std::os::unix::fs::PermissionsExt;
@@ -373,7 +433,7 @@ fn a_local_disk_store_needs_an_absolute_path_to_a_folder() {
 /// A fake Proton Drive account, and a CLI that reaches it, standing in for
 /// `proton-drive`: no test reaches a real account. Signed in unless
 /// `signed_in` is false.
-fn proton_account(signed_in: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+fn proton_account(signed_in: bool) -> (tempfile::TempDir, ProtonCli) {
     let account = tempfile::tempdir().unwrap();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-proton-drive");
     let cli = account.path().join("proton-drive");
@@ -381,6 +441,11 @@ fn proton_account(signed_in: bool) -> (tempfile::TempDir, std::path::PathBuf) {
     if signed_in {
         std::fs::write(account.path().join("signed-in"), b"").unwrap();
     }
+    let cli = ProtonCli {
+        program: cli,
+        transfers: account.path().join("transfers"),
+        stop: Default::default(),
+    };
     (account, cli)
 }
 
@@ -611,9 +676,118 @@ fn a_proton_store_needs_a_folder_inside_a_section_whose_parent_is_there() {
 
 #[test]
 fn a_missing_proton_cli_is_said_so() {
-    let store = ProtonDrive::open("/nonexistent/proton-drive".into(), PROTON_FOLDER, ID);
+    let (_account, mut cli) = proton_account(true);
+    cli.program = "/nonexistent/proton-drive".into();
+    let store = ProtonDrive::open(cli, PROTON_FOLDER, ID);
     let err = store.list().unwrap_err().to_string();
     assert!(err.contains("is it installed"), "{err}");
+}
+
+/// Waits until the fake CLI ran `n` calls starting with `what`.
+fn called(account: &tempfile::TempDir, what: &str, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while calls(account)
+        .iter()
+        .filter(|c| c.starts_with(what))
+        .count()
+        < n
+    {
+        assert!(Instant::now() < deadline, "never called: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_proton_call_told_to_stop_ends_alone_and_tells_nothing_of_the_store() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli.clone(), PROTON_FOLDER, ID).unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let (small, large) = packs(vault.path());
+    store.put(&small).unwrap();
+    let name = PackName::of(&small).unwrap();
+    let held = |what: &str| std::fs::write(account.path().join(what), b"").unwrap();
+
+    type Call = Box<dyn Fn(&ProtonDrive) -> Option<Error> + Send>;
+    let (got, listed_name) = (name.clone(), name.clone());
+    let hanging: [(&str, &str, Call); 3] = [
+        (
+            "hold",
+            "filesystem upload",
+            Box::new(move |s| s.put(&large).err()),
+        ),
+        ("hang", "filesystem list", Box::new(|s| s.list().err())),
+        (
+            "hang-download",
+            "filesystem download",
+            Box::new(move |s| s.get(&got).err()),
+        ),
+    ];
+    for (file, what, call) in hanging {
+        held(file);
+        let before = calls(&account)
+            .iter()
+            .filter(|c| c.starts_with(what))
+            .count();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = store.stopped_by(stop.clone());
+        let ending = std::thread::spawn(move || call(&stopped));
+        // Another call, which nothing stops.
+        let other = ProtonDrive::open(cli.clone(), PROTON_FOLDER, ID);
+        let going_on = std::thread::spawn(move || match what {
+            "filesystem list" => other.list().map(drop),
+            _ => other.reach(),
+        });
+        called(&account, what, before + 1);
+        stop.store(true, Ordering::Relaxed);
+        let ended = ending.join().unwrap();
+        assert!(matches!(ended, Some(Error::Stopped)), "{what}: {ended:?}");
+        std::fs::remove_file(account.path().join(file)).unwrap();
+        going_on.join().unwrap().unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&cli.transfers).unwrap().count(), 0);
+
+    // Told so before, no call starts the CLI.
+    let before = calls(&account).len();
+    cli.stop.store(true, Ordering::Relaxed);
+    for ended in [
+        store.put(&small).err(),
+        store.get(&name).err(),
+        store.delete(&listed_name).err(),
+        store.list().err(),
+        store.reach().err(),
+        ProtonDrive::id_in(cli.clone(), PROTON_FOLDER).err(),
+        ProtonDrive::create(cli.clone(), PROTON_FOLDER, ID).err(),
+    ] {
+        assert!(matches!(ended, Some(Error::Stopped)), "{ended:?}");
+    }
+    assert_eq!(calls(&account).len(), before);
+}
+
+#[test]
+fn a_proton_call_whose_cli_a_signal_ended_just_before_the_stop_counts_as_stopped() {
+    let (account, cli) = proton_account(true);
+    let store = ProtonDrive::create(cli, PROTON_FOLDER, ID).unwrap();
+    for how in ["signal", "exit"] {
+        std::fs::write(account.path().join("ended-by"), how).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = store.stopped_by(stop.clone());
+        let before = (calls(&account).iter())
+            .filter(|c| c.starts_with("filesystem list"))
+            .count();
+        let ending = std::thread::spawn(move || stopped.list().err());
+        called(&account, "filesystem list", before + 1);
+        // Told to stop a moment later, unless the call gave up before.
+        let since = Instant::now();
+        while !ending.is_finished() && since.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let ended = ending.join().unwrap();
+        assert!(matches!(ended, Some(Error::Stopped)), "{how}: {ended:?}");
+
+        // Not told to, it is a failure as any other.
+        assert!(matches!(store.list(), Err(Error::Failed(_))), "{how}");
+    }
 }
 
 #[test]

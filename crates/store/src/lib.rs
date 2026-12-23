@@ -22,7 +22,7 @@ pub use catalog::{
     CatalogCopy, Found, Written, add_to_catalog, catalog_copies, every_catalog_copy, padded,
     put_catalog,
 };
-pub use proton::ProtonDrive;
+pub use proton::{ProtonCli, ProtonDrive};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -119,6 +119,9 @@ pub enum Error {
     /// The Store cannot be used now, for a reason a client can tell the
     /// user apart; said in words.
     Unusable(Unusable, String),
+    /// The call was told to stop ([`ProtonCli::stop`]) before it was done.
+    /// It says nothing of the Store or of what it holds.
+    Stopped,
     Failed(String),
 }
 
@@ -145,6 +148,7 @@ impl std::fmt::Display for Error {
             Error::SignedOut => {
                 f.write_str("Proton Drive is signed out; sign in with `proton-drive auth login`")
             }
+            Error::Stopped => f.write_str("the call to the Store was stopped"),
             Error::Unusable(_, why) | Error::Failed(why) => f.write_str(why),
         }
     }
@@ -441,30 +445,55 @@ impl Store for LocalDisk {
     /// Also removes what puts that stopped long ago left behind. Taken
     /// while no put runs, so no partial file in use is removed, whatever
     /// the disk's clock says.
+    ///
+    /// The folder is held open throughout, each pack is looked at in it,
+    /// and its marker is read in it last. So a file that is gone was
+    /// deleted meanwhile, as an old Catalog Copy is, and is left out, while
+    /// a disk that went away, or an empty mountpoint opened in its place,
+    /// fails the listing instead of making it empty or short: a folder held
+    /// open never becomes another one, and FriDrive never deletes a marker.
+    /// What a file system leaves out itself, as FAT on Linux may for a part
+    /// of the folder it cannot read, is not found out.
     fn list(&self) -> Result<Vec<Listed>> {
+        use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat};
+        let io = |e: rustix::io::Errno| self.io(e.into());
         let _no_put = PUTTING.lock().unwrap_or_else(|p| p.into_inner());
+        let root = self.folder()?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+        let folder = open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(io)?;
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(self.folder()?).map_err(|e| self.io(e))? {
-            let entry = entry.map_err(|e| self.io(e))?;
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
+        for entry in Dir::read_from(&folder).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Ok(file_name) = entry.file_name().to_str() else {
                 continue;
             };
             if file_name.ends_with(PARTIAL_EXT) {
-                let stale = entry
-                    .metadata()
+                let partial = root.join(file_name);
+                let stale = std::fs::symlink_metadata(&partial)
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| t + STALE_PARTIAL < SystemTime::now());
                 if stale {
-                    let _ = std::fs::remove_file(entry.path());
+                    let _ = std::fs::remove_file(partial);
                 }
                 continue;
             }
             let name = file_name.strip_suffix(PACK_EXT);
             if let Some(name) = name.and_then(|n| PackName::new(n).ok()) {
-                let len = entry.metadata().map_err(|e| self.io(e))?.len();
+                let len = match statat(&folder, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => u64::try_from(stat.st_size).unwrap_or(0),
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(e) => return Err(io(e)),
+                };
                 names.push(Listed { name, len });
             }
+        }
+        let mut marker = Vec::new();
+        openat(&folder, MARKER, flags, Mode::empty())
+            .map_err(std::io::Error::from)
+            .and_then(|file| File::from(file).read_to_end(&mut marker))
+            .map_err(|_| self.not_there())?;
+        if marker != self.id.as_bytes() {
+            return Err(self.another());
         }
         Ok(names)
     }
