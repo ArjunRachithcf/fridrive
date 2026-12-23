@@ -4669,7 +4669,6 @@ async fn a_disk_plugged_in_while_proton_is_asked_mends_a_pack_and_ends_its_downl
 /// here nor its Versions looked up again before its download starts.
 #[tokio::test]
 async fn a_pack_waiting_for_proton_is_asked_for_in_turn_without_being_read_again() {
-    use std::os::unix::fs::PermissionsExt;
     let dirs = dirs();
     let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
     let mut client = agent.client().await;
@@ -4681,18 +4680,14 @@ async fn a_pack_waiting_for_proton_is_asked_for_in_turn_without_being_read_again
     until("Proton asked", || first.asked(&dirs) == 1).await;
     second.damaged(&mut client, &dirs).await;
     copies_are(&dirs.home, &[1, 1]).await;
-    let mode = |mode| {
-        let to = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(&second.in_vault, to).unwrap();
-    };
-    mode(0o000);
+    let unreadable = Mode::set(&second.in_vault, 0o000);
     if std::fs::File::open(&second.in_vault).is_ok() {
         eprintln!("skipped: run as root, which every permission lets through");
         return;
     }
     let_downloads_go(&dirs);
     until("the second asked for", || second.asked(&dirs) == 1).await;
-    mode(0o644);
+    drop(unreadable);
     copies_are(&dirs.home, &[2, 2]).await;
     assert!(first.is_whole() && second.is_whole());
 }
@@ -5094,6 +5089,25 @@ async fn listed_again_in(home: &Path, wait: u64) {
     .await;
 }
 
+/// Another mode for a file or folder until dropped, so a test that fails
+/// leaves nothing that cannot be deleted.
+struct Mode(PathBuf, std::fs::Permissions);
+
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Mode {
+        use std::os::unix::fs::PermissionsExt;
+        let before = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Mode(path.to_owned(), before)
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, self.1.clone());
+    }
+}
+
 /// Has Proton left without the pack a first time, so it is left unmended,
 /// then hold it again, a day later, with the Agent stopped.
 async fn unmended_then_there(dirs: &Dirs) -> Given {
@@ -5139,7 +5153,6 @@ async fn a_download_cut_off_is_made_again_within_an_hour_not_a_day() {
 
 #[tokio::test]
 async fn a_whole_copy_that_cannot_be_written_is_asked_for_again_within_an_hour() {
-    use std::os::unix::fs::PermissionsExt;
     let dirs = dirs();
     let pack = unmended_then_there(&dirs).await;
     let folder = pack.in_vault.parent().unwrap().to_owned();
@@ -5147,18 +5160,40 @@ async fn a_whole_copy_that_cannot_be_written_is_asked_for_again_within_an_hour()
     hang_downloads(&dirs);
     let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
     until("asked again", || pack.asked(&dirs) > before).await;
-    let mode = |mode| {
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o500);
+    let _read_only = Mode::set(&folder, 0o500);
     if std::fs::write(folder.join("probe"), b"").is_ok() {
         eprintln!("skipped: run as root, which every permission lets through");
         return;
     }
     let_downloads_go(&dirs);
     listed_again_in(&dirs.home, DAY / 24).await;
-    mode(0o700);
     assert!(!pack.is_whole());
+}
+
+#[tokio::test]
+async fn a_pack_unreadable_as_its_listing_comes_is_asked_for_again_within_an_hour() {
+    let dirs = dirs();
+    let pack = unmended_then_there(&dirs).await;
+    std::fs::write(dirs.account.join("hang"), b"").unwrap();
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    until("the listing begun", || {
+        listed_next(&dirs.home).unwrap() > now_ms()
+    })
+    .await;
+    let unreadable = Mode::set(&pack.in_vault, 0o000);
+    if std::fs::File::open(&pack.in_vault).is_ok() {
+        eprintln!("skipped: run as root, which every permission lets through");
+        return;
+    }
+    std::fs::remove_file(dirs.account.join("hang")).unwrap();
+    listed_again_in(&dirs.home, DAY / 24).await;
+    drop(unreadable);
+    drop(agent);
+
+    a_day_later(&dirs.home, false);
+    let _agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    copies_are(&dirs.home, &[2]).await;
+    assert!(pack.is_whole());
 }
 
 #[tokio::test]
@@ -5178,6 +5213,8 @@ async fn a_store_left_out_as_its_listing_comes_is_listed_again_within_an_hour() 
     std::fs::write(dirs.watched.join("2.pdf"), b"second").unwrap();
     client.add(&dirs.watched).await.unwrap();
     status_until(&mut client, |s| proton_of(s).failing.is_some()).await;
+    // The listing answers, while the Store is still left out.
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
     std::fs::remove_file(dirs.account.join("hang")).unwrap();
     listed_again_in(&dirs.home, DAY / 24).await;
     assert!(!pack.is_whole());

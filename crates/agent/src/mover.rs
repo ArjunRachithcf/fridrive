@@ -2560,7 +2560,11 @@ impl Mover {
             if queued.is_some_and(|id| self.ask_queued(d, id, &asking)) {
                 continue;
             }
-            match self.mend_one(d, &mut asking, &mut held, &mut back) {
+            let looked = self.mend_one(d, &mut asking, &mut held, &mut back);
+            if matches!(looked, Ok(Mend::Wait) | Err(_)) {
+                self.not_asked(n);
+            }
+            match looked {
                 Ok(done @ (Mend::Done | Mend::Unchanged)) => {
                     self.mend_again.remove(&n);
                     progress |= matches!(done, Mend::Done);
@@ -2889,6 +2893,23 @@ impl Mover {
         Ok(found)
     }
 
+    /// Pack `n` could not be mended now: each Proton Store that listed it
+    /// again, and is neither being asked for it nor answered without it, is
+    /// listed again sooner than in a day (`Asks::failed`).
+    fn not_asked(&mut self, n: u32) {
+        let t = &mut self.trying;
+        if t.queue.contains_key(&n) || t.gets.values().any(|get| get.pack == n) {
+            return;
+        }
+        let (asks, without) = (&mut self.asks, &t.without);
+        t.again.retain(|&(id, pack)| {
+            if pack == n && !without.contains(&(id, n)) {
+                asks.failed(id);
+            }
+            pack != n
+        });
+    }
+
     /// Damaged pack `d`, first given out with the hash `given`, as Stores
     /// are asked for it.
     fn wanted(&self, d: &fridrive_vault::Damaged, given: [u8; 32]) -> Result<Wanted, String> {
@@ -3035,9 +3056,6 @@ impl Mover {
                     // Not mended, as on a full disk: what it costs is
                     // recorded meanwhile, and it is tried again.
                     eprintln!("fridrive-agent: cannot write pack {n} back into the Vault: {e}");
-                    if self.trying.again.contains(&(id, n)) {
-                        self.asks.failed(id);
-                    }
                     answered = false;
                 }
             }
