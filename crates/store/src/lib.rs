@@ -22,7 +22,7 @@ pub use catalog::{
     CatalogCopy, Found, Written, add_to_catalog, catalog_copies, every_catalog_copy, padded,
     put_catalog,
 };
-pub use proton::ProtonDrive;
+pub use proton::{ProtonCli, ProtonDrive};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -119,6 +119,9 @@ pub enum Error {
     /// The Store cannot be used now, for a reason a client can tell the
     /// user apart; said in words.
     Unusable(Unusable, String),
+    /// The call was told to stop ([`ProtonCli::stop`]) before it was done.
+    /// It says nothing of the Store or of what it holds.
+    Stopped,
     Failed(String),
 }
 
@@ -145,6 +148,7 @@ impl std::fmt::Display for Error {
             Error::SignedOut => {
                 f.write_str("Proton Drive is signed out; sign in with `proton-drive auth login`")
             }
+            Error::Stopped => f.write_str("the call to the Store was stopped"),
             Error::Unusable(_, why) | Error::Failed(why) => f.write_str(why),
         }
     }

@@ -26,6 +26,7 @@
 //! (ADR 0013).
 
 use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -44,15 +45,28 @@ const SIGNED_OUT: &str = "You need to login first";
 const META_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long an upload or download of one pack may take.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long after the CLI was ended by a signal FriDrive may be told to
+/// stop for that call to count as stopped.
+const TOLD_TOO: Duration = Duration::from_millis(100);
+
+/// The Proton Drive CLI, and how it is run.
+#[derive(Clone)]
+pub struct ProtonCli {
+    pub program: PathBuf,
+    /// The folder a call keeps its temporary files in, in a folder of its
+    /// own removed as the call ends. Made when it is not there.
+    pub transfers: PathBuf,
+    /// Once set, each call ends soon with [`Error::Stopped`]: the CLI it
+    /// started is killed, and none is started after.
+    pub stop: Arc<AtomicBool>,
+}
 
 /// A Store in the Proton Drive folder `folder`, such as
 /// `/my-files/FriDrive`, through the CLI `cli`.
 pub struct ProtonDrive {
-    cli: PathBuf,
+    cli: ProtonCli,
     folder: String,
     id: String,
-    /// Ends every call once set.
-    stop: Arc<AtomicBool>,
 }
 
 impl ProtonDrive {
@@ -60,7 +74,7 @@ impl ProtonDrive {
     /// parent must be) and writes its marker. Doing it again for the same
     /// `id` changes nothing; a folder that is already another Store, or a
     /// file, is refused.
-    pub fn create(cli: PathBuf, folder: &str, id: &str) -> Result<ProtonDrive> {
+    pub fn create(cli: ProtonCli, folder: &str, id: &str) -> Result<ProtonDrive> {
         check_folder(folder)?;
         let store = ProtonDrive::open(cli, folder, id);
         match store.info(folder)? {
@@ -80,7 +94,7 @@ impl ProtonDrive {
             Some(found) if found == id => Ok(store),
             Some(_) => Err(store.another()),
             None => {
-                let tmp = Scratch::new()?;
+                let tmp = Scratch::new(&store.cli.transfers)?;
                 let file = tmp.path().join(MARKER);
                 std::fs::write(&file, id).map_err(|e| store.io(e))?;
                 store.upload(&[&file])?;
@@ -94,24 +108,24 @@ impl ProtonDrive {
 
     /// The Store `id` in `folder`, as `create` made it. Nothing is checked
     /// until a call.
-    pub fn open(cli: PathBuf, folder: &str, id: &str) -> ProtonDrive {
+    pub fn open(cli: ProtonCli, folder: &str, id: &str) -> ProtonDrive {
         ProtonDrive {
             cli,
             folder: folder.to_owned(),
             id: id.to_owned(),
-            stop: Arc::default(),
         }
     }
 
-    /// The same Store, each of whose calls ends soon after `stop` is set:
-    /// the CLI is killed, its temporary files are removed and the call
-    /// fails.
+    /// The same Store, whose calls end once `stop` is set, not as `cli`
+    /// said.
     pub fn stopped_by(&self, stop: Arc<AtomicBool>) -> ProtonDrive {
         ProtonDrive {
-            cli: self.cli.clone(),
+            cli: ProtonCli {
+                stop,
+                ..self.cli.clone()
+            },
             folder: self.folder.clone(),
             id: self.id.clone(),
-            stop,
         }
     }
 
@@ -121,7 +135,7 @@ impl ProtonDrive {
 
     /// The Store id in the marker of the Proton Drive folder `folder`, if
     /// it is there and has one.
-    pub fn id_in(cli: PathBuf, folder: &str) -> Result<Option<String>> {
+    pub fn id_in(cli: ProtonCli, folder: &str) -> Result<Option<String>> {
         check_folder(folder)?;
         let store = ProtonDrive::open(cli, folder, "");
         match store.marker() {
@@ -268,7 +282,7 @@ impl ProtonDrive {
 
     /// The file `name` in the folder, or `None` when there is none.
     fn download(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let tmp = Scratch::new()?;
+        let tmp = Scratch::new(&self.cli.transfers)?;
         let into = tmp
             .path()
             .to_str()
@@ -292,9 +306,14 @@ impl ProtonDrive {
         Ok(Some(bytes))
     }
 
-    /// Runs the CLI with `args` and `--json`, giving up after `timeout`.
+    /// Runs the CLI with `args` and `--json`, giving up after `timeout`, or
+    /// once told to stop.
     fn cli(&self, args: &[&str], timeout: Duration) -> std::result::Result<String, Cli> {
-        let mut child = Command::new(&self.cli)
+        let stopped = || self.cli.stop.load(Ordering::Relaxed);
+        if stopped() {
+            return Err(Cli::Stopped);
+        }
+        let mut child = Command::new(&self.cli.program)
             .args(args)
             .arg("--json")
             .stdin(Stdio::null())
@@ -304,7 +323,7 @@ impl ProtonDrive {
             .map_err(|e| {
                 Cli::Failed(format!(
                     "cannot run the Proton Drive CLI {}; is it installed? {e}",
-                    self.cli.display()
+                    self.cli.program.display()
                 ))
             })?;
         let mut stdout = child.stdout.take().expect("piped");
@@ -323,10 +342,10 @@ impl ProtonDrive {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if self.stop.load(Ordering::Relaxed) => {
+                Ok(None) if stopped() => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(Cli::Failed("the call to Proton Drive was stopped".into()));
+                    return Err(Cli::Stopped);
                 }
                 Ok(None) if Instant::now() < ends => std::thread::sleep(Duration::from_millis(20)),
                 Ok(None) => {
@@ -346,6 +365,14 @@ impl ProtonDrive {
         );
         if status.success() {
             return Ok(out);
+        }
+        // A service manager, or Ctrl-C in a terminal, ends the CLI as it
+        // ends FriDrive, which may be told a moment later.
+        if status.signal().is_some() && !stopped() {
+            std::thread::sleep(TOLD_TOO);
+        }
+        if stopped() {
+            return Err(Cli::Stopped);
         }
         let said = [err.trim(), out.trim()]
             .into_iter()
@@ -416,7 +443,7 @@ impl Store for ProtonDrive {
             return Vec::new();
         }
         let all = |e: Error| packs.iter().map(|_| Err(e.clone())).collect();
-        let tmp = match Scratch::new() {
+        let tmp = match Scratch::new(&self.cli.transfers) {
             Ok(tmp) => tmp,
             Err(e) => return all(e),
         };
@@ -525,6 +552,8 @@ enum Cli {
     SignedOut,
     /// `Node not found`, naming the first part of the path not there.
     NotFound(String),
+    /// Told to stop.
+    Stopped,
     Failed(String),
 }
 
@@ -533,6 +562,7 @@ impl From<Cli> for Error {
         match e {
             Cli::SignedOut => Error::SignedOut,
             Cli::NotFound(name) => Error::Failed(format!("Proton Drive has no {name}")),
+            Cli::Stopped => Error::Stopped,
             Cli::Failed(why) => Error::Failed(why),
         }
     }
@@ -572,22 +602,22 @@ fn unexpected(out: &str) -> Error {
 /// Names each temporary folder apart from the others.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
-/// A temporary folder only this user reads, removed with what it holds
-/// when dropped.
+/// A temporary folder in `transfers`, which only this user reads, removed
+/// with what it holds when dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Scratch> {
+    fn new(transfers: &Path) -> Result<Scratch> {
         use std::os::unix::fs::DirBuilderExt;
-        let path = std::env::temp_dir().join(format!(
-            "fridrive-proton-{}-{}",
+        let path = transfers.join(format!(
+            "{}-{}",
             std::process::id(),
             SCRATCH.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        let mut dir = std::fs::DirBuilder::new();
+        dir.mode(0o700);
+        (dir.recursive(true).create(transfers))
+            .and_then(|()| dir.recursive(false).create(&path))
             .map_err(|e| Error::Failed(format!("cannot make {}: {e}", path.display())))?;
         Ok(Scratch(path))
     }

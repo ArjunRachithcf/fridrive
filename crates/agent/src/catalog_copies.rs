@@ -301,6 +301,8 @@ impl CatalogCopies {
             Err(Failed::Catalog(e)) => {
                 eprintln!("fridrive-agent: cannot make a Copy of the Catalog: {e}");
             }
+            // The Agent stops: put whole by the next one.
+            Err(Failed::Store(fridrive_store::Error::Stopped)) => {}
             Err(Failed::Store(e)) => {
                 let why = e.to_string();
                 match store.reach() {

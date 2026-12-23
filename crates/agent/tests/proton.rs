@@ -39,19 +39,25 @@ async fn start(home: &Path, cli: &Path) -> RunningAgent {
 
 /// `start`, with more of the Agent's environment, or other values.
 async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAgent {
+    started(home, command(home, cli).envs(env.iter().copied())).await
+}
+
+fn command(home: &Path, cli: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fridrive-agent"));
+    command
+        .env("FRIDRIVE_HOME", home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .env("FRIDRIVE_PROTON_CLI", cli)
+        .env("FRIDRIVE_PACK_WAIT_MS", "0")
+        .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+        .env("FRIDRIVE_RETRY_MS", "200")
+        .env("FRIDRIVE_SYNC_MS", "200");
+    command
+}
+
+async fn started(home: &Path, command: &mut Command) -> RunningAgent {
     let agent = RunningAgent {
-        child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
-            .env("FRIDRIVE_HOME", home)
-            .env("FRIDRIVE_LINKS", "direct")
-            .env("FRIDRIVE_PROTON_CLI", cli)
-            .env("FRIDRIVE_PACK_WAIT_MS", "0")
-            .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
-            .env("FRIDRIVE_RETRY_MS", "200")
-            .env("FRIDRIVE_SYNC_MS", "200")
-            // Given last, so they win over the above.
-            .envs(env.iter().copied())
-            .spawn()
-            .unwrap(),
+        child: command.spawn().unwrap(),
         socket: socket_path(home),
     };
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -68,6 +74,21 @@ async fn start_with(home: &Path, cli: &Path, env: &[(&str, &str)]) -> RunningAge
 impl RunningAgent {
     async fn client(&self) -> Client {
         Client::connect(&self.socket).await.unwrap()
+    }
+
+    /// Asks the Agent to stop, with every program in its process group
+    /// when `group`, as systemd does, and waits until it has.
+    async fn stop(mut self, group: bool) {
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        let to = if group { -pid } else { pid };
+        // SAFETY: a signal to the child this test started and has not
+        // waited for, or to the group it was started as the leader of.
+        assert_eq!(unsafe { libc::kill(to, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the Agent never stopped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -4719,7 +4740,7 @@ async fn a_pack_is_mended_from_a_proton_store_removed_while_it_was_asked() {
 #[tokio::test]
 async fn an_agent_stopped_while_proton_is_asked_leaves_no_file_and_asks_again_once_started() {
     let dirs = dirs();
-    let mut agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
+    let agent = start_with(&dirs.home, &dirs.cli, &MENDING).await;
     let mut client = agent.client().await;
     needing_proton(&mut client).await;
     let pack = given_to_proton(&mut client, &dirs, 1).await;
@@ -4731,15 +4752,7 @@ async fn an_agent_stopped_while_proton_is_asked_leaves_no_file_and_asks_again_on
     assert!(into.exists());
 
     // It stops without waiting for the download.
-    let pid = libc::pid_t::try_from(agent.child.id()).unwrap();
-    // SAFETY: a signal to the child this test started and has not waited
-    // for.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while agent.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the Agent never stopped");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    agent.stop(false).await;
     assert!(!into.exists());
     assert!(!pack.is_whole());
 
@@ -4749,6 +4762,178 @@ async fn an_agent_stopped_while_proton_is_asked_leaves_no_file_and_asks_again_on
     copies_are(&dirs.home, &[2]).await;
     assert!(pack.is_whole());
     pack.reads_whole(&mut client, &dirs).await;
+}
+
+/// The calls the fake CLI ran.
+fn calls(dirs: &Dirs) -> Vec<String> {
+    (std::fs::read_to_string(dirs.account.join("calls")).unwrap_or_default())
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The folder of the files an upload `call` sends.
+fn sent_from(call: &str) -> PathBuf {
+    let file = call.split(' ').find(|arg| arg.ends_with(".pack")).unwrap();
+    Path::new(file).parent().unwrap().to_owned()
+}
+
+/// Has an Agent stopped while calls to Proton Drive wait as `held`, a file
+/// of the fake CLI's, says, once `waiting` takes the calls made since:
+/// it stops all the same, nothing it was at is taken for done, and the
+/// next Agent does it.
+async fn stopped_while_held(held: &str, group: bool, waiting: impl Fn(&[String]) -> bool) {
+    use std::os::unix::process::CommandExt;
+    let dirs = dirs();
+    let log = dirs.home.with_file_name("log");
+    let agent = started(
+        &dirs.home,
+        command(&dirs.home, &dirs.cli)
+            .process_group(0)
+            .stderr(std::fs::File::create(&log).unwrap()),
+    )
+    .await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add_proton_store(FOLDER).await.unwrap();
+    std::fs::write(dirs.account.join(held), b"").unwrap();
+    let before = calls(&dirs).len();
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 1,
+    };
+    client.set_rule(rule).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+    client.add(&dirs.watched).await.unwrap();
+    until("Proton called", || waiting(&calls(&dirs)[before..])).await;
+
+    agent.stop(group).await;
+    assert_eq!(copies(&dirs.home), vec![1], "{held}");
+    let said = std::fs::read_to_string(&log).unwrap();
+    for failing in ["cannot use Store", "cannot put the Catalog"] {
+        assert!(!said.contains(failing), "{held}: {said}");
+    }
+    let left = std::fs::read_dir(dirs.home.join("proton-transfers")).unwrap();
+    assert_eq!(left.count(), 0, "{held}");
+
+    std::fs::remove_file(dirs.account.join(held)).unwrap();
+    let agent = start(&dirs.home, &dirs.cli).await;
+    let mut client = agent.client().await;
+    let status = client.status().await.unwrap();
+    assert_eq!(proton_of(&status).failing, None, "{held}");
+    every_version_has(&dirs.home, 1, 2).await;
+    status_until(&mut client, |s| proton_of(s).copies_to_put == 0).await;
+    assert_eq!(catalog(&dirs.home).read(Jobs).unwrap(), vec![]);
+    assert_eq!(packs(&dirs.proton()).len(), 1, "{held}");
+    // Only Catalog Copies since replaced went to the trash.
+    let trashed = names(&dirs.account.join("trash"));
+    assert!(
+        trashed.iter().all(|name| name.starts_with("catalog-")),
+        "{held}: {trashed:?}"
+    );
+}
+
+/// Whether `calls` hold an upload of a Catalog Copy, or else of a pack.
+fn uploading(calls: &[String], catalog: bool) -> bool {
+    (calls.iter()).any(|c| {
+        c.starts_with("filesystem upload")
+            && c.contains(".pack")
+            && c.contains("/catalog-") == catalog
+    })
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_a_pack_and_a_catalog_copy_go_up_takes_both_up_again() {
+    let both = |calls: &[String]| uploading(calls, false) && uploading(calls, true);
+    stopped_while_held("hold", false, both).await;
+}
+
+#[tokio::test]
+async fn an_upload_ended_with_the_agent_by_its_service_manager_is_no_failure_of_the_store() {
+    let both = |calls: &[String]| uploading(calls, false) && uploading(calls, true);
+    stopped_while_held("hold", true, both).await;
+}
+
+#[tokio::test]
+async fn an_agent_stopped_once_a_pack_is_up_but_not_checked_records_its_copy_only_after() {
+    stopped_while_held("hold-after", false, |calls| uploading(calls, false)).await;
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_proton_is_listed_or_read_for_a_catalog_copy_puts_it_again() {
+    let calls_of =
+        |what: &'static str| move |calls: &[String]| calls.iter().any(|c| c.starts_with(what));
+    stopped_while_held("hang", false, calls_of("filesystem list")).await;
+    stopped_while_held("hang-download", false, calls_of("filesystem download")).await;
+}
+
+#[tokio::test]
+async fn an_agent_stopped_while_a_client_waits_on_proton_stops_at_once_and_makes_nothing() {
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&[9; 32])
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let add = serde_json::json!({"folder": FOLDER});
+    let recover = serde_json::json!({"phrase": phrase, "stores": [], "proton": [FOLDER]});
+    for (method, params) in [(method::ADD_PROTON_STORE, add), (method::RECOVER, recover)] {
+        let dirs = dirs();
+        let agent = start(&dirs.home, &dirs.cli).await;
+        let mut client = agent.client().await;
+        if method == method::ADD_PROTON_STORE {
+            client.init().await.unwrap();
+        }
+        std::fs::write(dirs.account.join("hang-download"), b"").unwrap();
+        client.start(method, params).await.unwrap();
+        downloading(&dirs).await;
+        agent.stop(false).await;
+        assert!(!dirs.proton().exists());
+        let left = std::fs::read_dir(dirs.home.join("proton-transfers")).unwrap();
+        assert_eq!(left.count(), 0, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_killed_agent_left_of_a_transfer_goes_when_it_starts_again_and_nothing_else() {
+    // An Agent of another home, in the middle of an upload throughout.
+    let (dirs, other) = (dirs(), dirs());
+    let mut uploads = Vec::new();
+    let mut agents = Vec::new();
+    for dirs in [&dirs, &other] {
+        let agent = start(&dirs.home, &dirs.cli).await;
+        let mut client = agent.client().await;
+        needing_proton(&mut client).await;
+        dirs.hold();
+        std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+        client.add(&dirs.watched).await.unwrap();
+        until("a pack going up", || uploading(&calls(dirs), false)).await;
+        let calls = calls(dirs);
+        let upload = (calls.iter()).find(|c| uploading(std::slice::from_ref(c), false));
+        uploads.push(sent_from(upload.unwrap()));
+        agents.push(agent);
+    }
+    let theirs = agents.pop().unwrap();
+    // Killed, as by a crash.
+    drop(agents);
+    assert!(uploads[0].exists() && uploads[1].exists());
+    // A link in what is left leads out of it.
+    let outside = dirs.watched.with_file_name("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("mine.txt"), b"mine").unwrap();
+    std::os::unix::fs::symlink(&outside, uploads[0].join("link")).unwrap();
+
+    dirs.release();
+    let _agent = start(&dirs.home, &dirs.cli).await;
+    assert!(!uploads[0].exists());
+    assert_eq!(std::fs::read(outside.join("mine.txt")).unwrap(), b"mine");
+    every_version_has(&dirs.home, 1, 2).await;
+
+    // The other's upload lost nothing: it ends as it would have.
+    assert!(uploads[1].exists());
+    other.release();
+    every_version_has(&other.home, 1, 2).await;
+    drop(theirs);
 }
 
 #[tokio::test]

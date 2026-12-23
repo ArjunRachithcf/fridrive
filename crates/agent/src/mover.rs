@@ -1075,8 +1075,12 @@ impl Shared {
     /// `REACH` would say it, so what `fri status` says of it does not
     /// change when they are next asked. Whether it is full is left to that
     /// question: a disk that just refused a large pack may not have given
-    /// back its room yet, and would be shown full for a moment.
+    /// back its room yet, and would be shown full for a moment. A call
+    /// ended as the Agent stops says nothing of the Store.
     fn store_failed(&self, id: StoreId, store: &Reached, why: &fridrive_store::Error) {
+        if matches!(why, fridrive_store::Error::Stopped) {
+            return;
+        }
         let unusable = Some(store)
             .filter(|s| matches!(s, Reached::Disk(_)) && s.reach().is_ok())
             .and_then(|s| s.writable())
@@ -2404,7 +2408,9 @@ impl Mover {
                     );
                     asks.failed(id);
                 }
-                Err(oneshot::error::TryRecvError::Closed) => asks.failed(id),
+                // Ended as the Agent stops, which is no failure: the time
+                // kept before it was asked stands.
+                Err(oneshot::error::TryRecvError::Closed) => {}
             }
             false
         });
@@ -3787,15 +3793,7 @@ impl Worker {
             // Nothing was put: nothing shows the Store works.
             Ok(false) => Next::Again,
             Err(Failed::Lost) => Next::Again,
-            Err(Failed::Store(e)) => {
-                self.put.clear();
-                shared.store_failed(self.store, &store, &e);
-                // Whatever the put failed for: only a put the Store
-                // answers, or a check finding nothing for one, clears it.
-                shared.health.store_put_failed(self.store);
-                shared.replan.notify_one();
-                Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
-            }
+            Err(Failed::Store(e)) => self.put_failed(&store, &e),
             Err(Failed::Catalog(e)) => {
                 // The Jobs stay claimed by this Device and are taken up
                 // again, not passed over.
@@ -3813,6 +3811,22 @@ impl Worker {
                 Next::Again
             }
         }
+    }
+
+    /// A put to the Store failed for `why`, or was ended as the Agent
+    /// stops, which leaves its Jobs claimed by this Device: the next Agent
+    /// takes them up again.
+    fn put_failed(&mut self, store: &Reached, why: &fridrive_store::Error) -> Next {
+        let shared = &self.shared;
+        self.put.clear();
+        if !matches!(why, fridrive_store::Error::Stopped) {
+            shared.store_failed(self.store, store, why);
+            // Whatever the put failed for: only a put the Store answers,
+            // or a check finding nothing for one, clears it.
+            shared.health.store_put_failed(self.store);
+            shared.replan.notify_one();
+        }
+        Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
     }
 
     /// The Versions whose Copies this Vault holds none of.
@@ -3954,13 +3968,7 @@ impl Worker {
                 Next::Again
             }
             Ok(false) | Err(Failed::Lost) => Next::Again,
-            Err(Failed::Store(e)) => {
-                self.put.clear();
-                shared.store_failed(self.store, store, &e);
-                shared.health.store_put_failed(self.store);
-                shared.replan.notify_one();
-                Next::After(shared.out_for(self.store).unwrap_or(shared.retry))
-            }
+            Err(Failed::Store(e)) => self.put_failed(store, &e),
             Err(Failed::Catalog(e)) => {
                 self.say(format!(
                     "cannot copy a Version to Store {}: {e}",
@@ -4656,7 +4664,7 @@ impl Worker {
         let damaged = match self.damaged(store, &needed, &held) {
             Ok(damaged) => damaged,
             Err(e) => {
-                shared.store_failed(record.store, store, &fridrive_store::Error::Failed(e));
+                shared.store_failed(record.store, store, &e);
                 return Ok((lost, false));
             }
         };
@@ -4703,11 +4711,9 @@ impl Worker {
                     "fridrive-agent: Store {} holds pack {name} damaged; putting it again",
                     record.store
                 );
-                let deleted = PackName::new(name.as_str())
-                    .map_err(|e| e.to_string())
-                    .and_then(|n| store.delete(&n).map_err(|e| e.to_string()));
+                let deleted = PackName::new(name.as_str()).and_then(|n| store.delete(&n));
                 if let Err(e) = deleted {
-                    shared.store_failed(record.store, store, &fridrive_store::Error::Failed(e));
+                    shared.store_failed(record.store, store, &e);
                     // The rest of the Store is not checked now.
                     return Ok((lost, false));
                 }
@@ -4834,7 +4840,7 @@ impl Worker {
         store: &Reached,
         needed: &BTreeMap<String, (u32, Vec<&Placement>)>,
         held: &HashMap<&str, u64>,
-    ) -> Result<Vec<String>, String> {
+    ) -> fridrive_store::Result<Vec<String>> {
         let mut damaged = Vec::new();
         for (name, &(n, _)) in needed {
             let Some(len) = self.pack_len(n) else {
@@ -4855,8 +4861,8 @@ impl Worker {
             return Ok(damaged);
         };
         lock(&self.shared.turns).insert(key, name.clone());
-        let pack_name = PackName::new(name.as_str()).map_err(|e| e.to_string())?;
-        let Some(bytes) = store.get(&pack_name).map_err(|e| e.to_string())? else {
+        let pack_name = PackName::new(name.as_str())?;
+        let Some(bytes) = store.get(&pack_name)? else {
             // Gone meanwhile: the names check finds it.
             return Ok(damaged);
         };

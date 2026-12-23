@@ -1,14 +1,55 @@
 //! The Stores this Device reaches, whatever their kind, as one Store: a
 //! folder on a disk, or a folder in Proton Drive through its CLI.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
 use fridrive_catalog::{DeviceId, StoreId, StoreKind, StoreRecord};
-use fridrive_protocol::proton_cli;
-use fridrive_store::{Listed, LocalDisk, Pack, PackName, ProtonDrive, Result, Store};
+use fridrive_store::{Listed, LocalDisk, Pack, PackName, ProtonCli, ProtonDrive, Result, Store};
 
 /// How many packs one upload to Proton Drive carries at most. The CLI sends
 /// an upload's files side by side, so this is how many go at once: a few,
 /// as Proton's fair use asks, and up to 64 MB a run.
 const PROTON_UPLOADS: usize = 4;
+
+/// Where in the home packs wait on their way to and from Proton Drive.
+const TRANSFERS: &str = "proton-transfers";
+
+/// That folder, and what ends every Proton Drive call of this Agent.
+static PROTON: OnceLock<(PathBuf, Arc<AtomicBool>)> = OnceLock::new();
+
+/// Lets the Agent of `home` call Proton Drive, and removes the temporary
+/// files an Agent killed during a call left. Called once, with the lock on
+/// `home` held, so no Agent that runs uses them: one of another home keeps
+/// its own there. Links in the folder are removed, never followed.
+pub(crate) fn start_proton(home: &Path) {
+    let transfers = home.join(TRANSFERS);
+    match std::fs::remove_dir_all(&transfers) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("fridrive-agent: cannot clear {}: {e}", transfers.display());
+        }
+        _ => {}
+    }
+    let _ = PROTON.set((transfers, Arc::default()));
+}
+
+/// Ends every Proton Drive call, now and from now on, as the Agent stops.
+pub(crate) fn stop_proton() {
+    if let Some((_, stop)) = PROTON.get() {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The Proton Drive CLI, as this Agent runs it.
+pub(crate) fn proton_cli() -> ProtonCli {
+    let (transfers, stop) = PROTON.get().expect("started before any Store is used");
+    ProtonCli {
+        program: fridrive_protocol::proton_cli(),
+        transfers: transfers.clone(),
+        stop: stop.clone(),
+    }
+}
 
 pub(crate) enum Reached {
     Disk(LocalDisk),
