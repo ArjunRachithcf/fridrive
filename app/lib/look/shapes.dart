@@ -70,6 +70,35 @@ abstract final class Shapes {
     ..lineTo(20, 17)
     ..moveTo(9, 15)
     ..lineTo(9, 19);
+
+  static final folder = Path()
+    ..moveTo(3, 7)
+    ..lineTo(9, 7)
+    ..lineTo(11, 9)
+    ..lineTo(21, 9)
+    ..lineTo(21, 19)
+    ..lineTo(3, 19)
+    ..close();
+
+  static final cloud = Path()
+    ..moveTo(7, 18)
+    ..lineTo(17, 18)
+    ..arcToPoint(
+      const Offset(17.5, 10.03),
+      radius: const Radius.circular(4),
+      clockwise: false,
+    )
+    ..arcToPoint(
+      const Offset(6, 9),
+      radius: const Radius.circular(6),
+      clockwise: false,
+    )
+    ..arcToPoint(
+      const Offset(7, 18),
+      radius: const Radius.circular(4.5),
+      clockwise: false,
+    )
+    ..close();
 }
 
 Paint _stroke(Color color, double width) => Paint()
@@ -80,15 +109,18 @@ Paint _stroke(Color color, double width) => Paint()
   ..strokeJoin = StrokeJoin.round;
 
 class ShapeIcon extends StatelessWidget {
-  const ShapeIcon(this.shape, {super.key, this.size = 17});
+  const ShapeIcon(this.shape, {super.key, this.size = 17, this.color});
 
   final Path shape;
   final double size;
 
+  /// The accent unless given.
+  final Color? color;
+
   @override
   Widget build(BuildContext context) => CustomPaint(
     size: Size.square(size),
-    painter: _IconPainter(shape, Look.of(context).palette.accent),
+    painter: _IconPainter(shape, color ?? Look.of(context).palette.accent),
   );
 }
 
@@ -166,19 +198,50 @@ void _drawCow(
   canvas.restore();
 }
 
-/// Two file-cows walking in from the left on their way up the alp. It says
-/// nothing, so a screen reader passes over it.
+/// The herd over the mountain: a file-cow for each File that is [home], as
+/// many as there is room for, walking in from the left, and one [behind] if
+/// some are not. It says nothing, so a screen reader passes over it.
 class Herd extends StatefulWidget {
-  const Herd({super.key});
+  const Herd({super.key, required this.home, this.behind});
+
+  final int home;
+
+  /// The colour of the dot over the one behind.
+  final Color? behind;
+
+  /// Its width by its height.
+  static const shape = 960 / 160;
+
+  /// Where the middle of [cows] is, from 0 at the left to 1.
+  static double middle(int cows) =>
+      (_at.first.$1 + _at[cows.clamp(1, _at.length) - 1].$1 + _cow) / 2 / 960;
+
+  /// Where each stands and when it sets off, in ms, the one that leads
+  /// first.
+  static const _at = <(double, int)>[
+    (600, 0),
+    (552, 70),
+    (508, 140),
+    (464, 210),
+    (404, 320),
+    (360, 390),
+    (300, 500),
+    (256, 570),
+    (212, 640),
+    (152, 750),
+    (108, 820),
+  ];
+  static const _cow = 42.4;
 
   @override
   State<Herd> createState() => _HerdState();
 }
 
 class _HerdState extends State<Herd> with SingleTickerProviderStateMixin {
-  static final all = Motion.walk + Motion.walkApart;
-
-  late final _walk = AnimationController(vsync: this, duration: all);
+  late final _walk = AnimationController(
+    vsync: this,
+    duration: _HerdPainter.all,
+  );
 
   @override
   void didChangeDependencies() {
@@ -198,15 +261,30 @@ class _HerdState extends State<Herd> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) => AspectRatio(
-    aspectRatio: 960 / 156,
-    child: CustomPaint(painter: _HerdPainter(_walk, Look.of(context).palette)),
+    aspectRatio: Herd.shape,
+    child: CustomPaint(
+      painter: _HerdPainter(
+        _walk,
+        Look.of(context).palette,
+        widget.home,
+        widget.behind,
+      ),
+    ),
   );
 }
 
 class _HerdPainter extends CustomPainter {
-  _HerdPainter(this.walk, this.palette) : super(repaint: walk);
+  _HerdPainter(this.walk, this.palette, this.home, this.behind)
+    : super(repaint: walk);
   final Animation<double> walk;
   final Palette palette;
+  final int home;
+  final Color? behind;
+
+  /// The one behind sets off last, and only fades in.
+  static const _late = Duration(milliseconds: 1300);
+  static const _fade = Duration(milliseconds: 1200);
+  static final all = _late + _fade;
 
   static final _alp = Path()
     ..moveTo(650, 150)
@@ -217,6 +295,12 @@ class _HerdPainter extends CustomPainter {
   static final _ground = Path()
     ..moveTo(14, 150)
     ..lineTo(650, 150);
+
+  /// How far one that sets off at [start] and takes [time] is, from 0 to 1.
+  double _far(Duration start, Duration time) =>
+      ((all * walk.value - start).inMicroseconds / time.inMicroseconds)
+          .clamp(0, 1)
+          .toDouble();
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -229,33 +313,47 @@ class _HerdPainter extends CustomPainter {
       _stroke(palette.fg, 2.5),
     );
     canvas.drawCircle(const Offset(906, 34), 9, Paint()..color = palette.fg);
-    for (final (behind, x) in const [600.0, 552.0].indexed) {
-      final now = _HerdState.all * walk.value - Motion.walkApart * behind;
+    for (final (i, (x, start)) in Herd._at.take(home).indexed) {
       final t = Motion.curve.transform(
-        (now.inMicroseconds / Motion.walk.inMicroseconds).clamp(0, 1),
+        _far(Duration(milliseconds: start), Motion.walk),
       );
-      if (t == 0) continue;
-      final at = Offset(x - 36 * (1 - t), 114);
-      final fades = t < 1;
-      if (fades) {
-        canvas.saveLayer(
-          at & const Size(43, 37),
-          Paint()..color = _black.withValues(alpha: t),
-        );
-      }
-      _drawCow(
+      _cow(
         canvas,
-        at,
-        42.4,
-        ink: palette.ink,
-        lead: behind == 0 ? palette.lead : null,
+        Offset(x - 36 * (1 - t), 114),
+        t,
+        lead: i == 0 ? palette.lead : null,
       );
-      if (fades) canvas.restore();
+    }
+    if (behind case final color?) {
+      // The path is broken between it and the herd.
+      for (var x = 70.0; x <= 96; x += 8) {
+        canvas.drawCircle(Offset(x, 150), 2, Paint()..color = palette.window);
+      }
+      final t = Curves.ease.transform(_far(_late, _fade));
+      _cow(canvas, const Offset(20, 114), t / 2);
+      canvas.drawCircle(
+        const Offset(41, 102),
+        5,
+        Paint()..color = color.withValues(alpha: color.a * t),
+      );
     }
   }
 
+  void _cow(Canvas canvas, Offset at, double shown, {Color? lead}) {
+    if (shown == 0) return;
+    if (shown < 1) {
+      canvas.saveLayer(
+        at & const Size(43, 37),
+        Paint()..color = _black.withValues(alpha: shown),
+      );
+    }
+    _drawCow(canvas, at, Herd._cow, ink: palette.ink, lead: lead);
+    if (shown < 1) canvas.restore();
+  }
+
   @override
-  bool shouldRepaint(_HerdPainter old) => palette != old.palette;
+  bool shouldRepaint(_HerdPainter old) =>
+      palette != old.palette || home != old.home || behind != old.behind;
 }
 
 /// The mark of FriDrive: the two file-cows on the alp, the same in either

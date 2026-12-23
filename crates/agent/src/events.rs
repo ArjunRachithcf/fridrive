@@ -7,7 +7,7 @@
 //! `LOOK_EVERY` for what changes with time alone, such as a Store failing
 //! for over a day becoming an Alert; never more than once every
 //! `LOOK_GAP`, so a busy Library costs one look a second at most. It works
-//! out the Alerts, Stores, syncs, Rule, Review queue and requests to join as
+//! out the Alerts, Stores, syncs, Rule, health, Review queue and requests to join as
 //! `status` would, and sends what differs from what it last told, each
 //! event numbered, all with the Library held: a `status` read after says
 //! which events it already shows (`Status::events_seq`). On a Device with
@@ -31,8 +31,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
 use crate::{
-    Agent, current_stores, device_entries, joins_asked, now_ms, own_disk, rule_catching_up,
-    rule_of, syncs, unmeetable, vault_disk,
+    Agent, HealthNow, current_stores, device_entries, joins_asked, now_ms, own_disk,
+    rule_catching_up, rule_of, syncs, unmeetable, vault_disk,
 };
 
 /// How many events wait for the slowest client; one further behind is
@@ -64,6 +64,8 @@ struct Told {
     joins_out: BTreeMap<String, JoinOut>,
     /// The Rule, once told.
     rule: Option<RuleNow>,
+    /// This Device's health, once told.
+    health: Option<HealthNow>,
 }
 
 /// The Rule as `status` says it and `Event::RuleChanged` tells it.
@@ -201,6 +203,8 @@ struct Now {
     questions: u64,
     asking: BTreeMap<String, JoinAsking>,
     rule: RuleNow,
+    /// None when it cannot be told now, as was logged.
+    health: Option<HealthNow>,
 }
 
 /// What `status` would say of it now.
@@ -222,6 +226,10 @@ fn look(
         unmeetable,
         rule_catching_up: rule_catching_up(library),
     };
+    let health = (agent.health(library))
+        .map(|(health, _)| health)
+        .inspect_err(|e| eprintln!("fridrive-agent: cannot work out the health: {e}"))
+        .ok();
     let asking = (joins_asked(library)?.into_iter())
         .map(|j| (j.device.clone(), j))
         .collect();
@@ -249,6 +257,7 @@ fn look(
         questions,
         asking,
         rule,
+        health,
     })
 }
 
@@ -329,6 +338,17 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
             unmeetable: now.rule.unmeetable.clone(),
             rule_catching_up: now.rule.rule_catching_up,
         });
+    }
+    if let Some(health) = now.health
+        && told.health.as_ref() != Some(&health)
+    {
+        send(Event::HealthChanged {
+            health: health.health,
+            why_incomplete: health.why_incomplete.clone(),
+            stopped: health.stopped.clone(),
+            why_stopped: health.why_stopped.clone(),
+        });
+        told.health = Some(health);
     }
     if now.questions != told.questions {
         send(Event::ReviewChanged {

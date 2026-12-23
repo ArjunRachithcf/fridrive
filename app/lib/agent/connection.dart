@@ -86,8 +86,8 @@ class AgentConnection {
 
   /// Makes a call and gives its result. Throws [Refused] when the Agent
   /// answers with an error, and another [AgentFailure] when it does not
-  /// answer.
-  Future<Object?> call(String method, [Json? params]) async {
+  /// answer [within] the limit, the connection's own unless given.
+  Future<Object?> call(String method, [Json? params, Duration? within]) async {
     if (_closed.isCompleted) throw await _closed.future;
     final id = ++_lastId;
     final line = utf8.encode(
@@ -104,7 +104,8 @@ class AgentConnection {
     _socket.add(const [_newline]);
     // One not answered in time leaves the Agent stuck, or busy for long: the
     // connection ends, and with it every call still waiting on it.
-    final late = Timer(_timeout, () => _end(NoAnswer(_timeout)));
+    final limit = within ?? _timeout;
+    final late = Timer(limit, () => _end(NoAnswer(limit)));
     try {
       return await reply.future;
     } finally {
@@ -113,9 +114,37 @@ class AgentConnection {
   }
 
   /// Asks for every event from now on.
-  Future<void> subscribe() => call('subscribe');
+  ///
+  /// It may wait behind a call that holds the Library, as [status] and
+  /// [devices] may.
+  Future<void> subscribe() => call('subscribe', null, callTimeout);
 
-  Future<Status> status() => _reads(call('status'), Status.fromJson);
+  Future<Status> status() =>
+      _reads(call('status', null, callTimeout), Status.fromJson);
+
+  /// Every Device of the Library; none while there is no Library.
+  Future<List<DeviceEntry>> devices() async {
+    try {
+      return await _reads(
+        call('devices', null, callTimeout),
+        (reply) => [
+          for (final device in reply['devices']! as List)
+            DeviceEntry.fromJson(device as Json),
+        ],
+      );
+    } on Refused catch (e) {
+      if (e.error.reason == Reason.noLibrary) return const [];
+      rethrow;
+    }
+  }
+
+  /// A page of the Files short of the Rule, of [limit] at most: the first,
+  /// or the one [after] another's [ShortFiles.next]. It may take long in a
+  /// large Library.
+  Future<ShortFiles> shortFiles({String? after, required int limit}) => _reads(
+    call('short_files', {'after': ?after, 'limit': limit}, callTimeout),
+    ShortFiles.fromJson,
+  );
 
   /// Ends the connection. The Agent stops the calls it can still stop.
   void close() => _end(const Disconnected('this side closed the connection'));

@@ -2,103 +2,606 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/window/notice.dart';
+import 'package:fridrive/window/places.dart';
 import 'package:fridrive/window/status_line.dart';
 
-import 'harness.dart' show live;
+import 'harness.dart' show live, now, past;
+
+const _studio = 'aaaaaaaa11111111';
+const _laptop = 'bbbbbbbb22222222';
+const _names = {_studio: 'studio'};
+const _rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
+
+Json _alert(String kind, {String? store, Json data = const {}}) => {
+  'id': '$kind:$store',
+  'kind': kind,
+  'what': 'ENGLISH',
+  'why': 'ENGLISH',
+  'since_ms': past(const Duration(days: 2)),
+  'store': store,
+  'data': data,
+};
+
+Json _failing(String kind, [Duration since = const Duration(minutes: 1)]) => {
+  'since_ms': past(since),
+  'kind': kind,
+  'why': 'ENGLISH',
+};
+
+Json _disk(String id, {Json? failing, int? last}) => {
+  'id': id,
+  'kind': 'local_disk',
+  'path': '/media/$id',
+  'media': 'external_disk',
+  'failing': failing,
+  'last_copy_ms': last,
+};
+
+const _proton = {
+  'id': 'p',
+  'kind': 'proton',
+  'folder': '/my-files/FriDrive',
+  'media': 'cloud',
+};
 
 void main() {
-  (Tone, String) line(AgentState state) {
-    final line = StatusLine.of(state);
-    return (line.tone, line.short);
+  StatusLine line(AgentState state) => StatusLine.of(state, now);
+  (Tone, String) short(Json status) {
+    final said = line(live(status, _names));
+    return (said.tone, said.short);
   }
 
-  Map<String, Object?> alert(String what, {String? store}) => {
-    'id': 'x:$what',
-    'kind': 'something_new',
-    'what': what,
-    'why': 'because',
-    'since_ms': 1,
-    'store': store,
-  };
+  List<Notice> said(Json status) => notices(live(status, _names), now);
+  String words(Notice notice) => [notice.title, ...notice.details].join('\n');
 
-  Map<String, Object?> disk(String id, {String? why}) => {
-    'id': id,
-    'kind': 'local_disk',
-    'path': '/media/$id',
-    'media': 'external_disk',
-    'failing': why == null ? null : {'since_ms': 1, 'why': why},
-  };
+  group('the headline says whether files have their copies', () {
+    for (final (status, headline) in <(Json, String)>[
+      ({'files': 0}, 'No files yet'),
+      ({'files': 1204, 'rule': _rule}, 'All your files have their copies'),
+      (
+        {'files': 1204, 'files_short': 12, 'rule': _rule},
+        'All but 12 of your files have their copies',
+      ),
+      // `files` can leave some out that `files_short` counts.
+      (
+        {'files': 0, 'files_short': 1, 'rule': _rule},
+        'Your files do not have all their copies yet',
+      ),
+      (
+        {'files': 3, 'files_short': 3, 'rule': _rule},
+        'Your files do not have all their copies yet',
+      ),
+      ({'files': 3}, 'No number of copies is set'),
+      (
+        {'files': 3, 'rule_catching_up': true},
+        'Catching up with your other devices',
+      ),
+    ]) {
+      test(headline, () => expect(line(live(status)).headline, headline));
+    }
 
-  test('a healthy Agent has no problems, and Files short are said', () {
-    expect(line(live()), (Tone.good, 'No problems'));
-    expect(StatusLine.of(live()).details, hasLength(1));
-    expect(
-      StatusLine.of(live({'files_short': 1})).details.last,
-      '1 File is still short of the Rule.',
-    );
-    expect(
-      StatusLine.of(live({'files_short': 12})).details.last,
-      '12 Files are still short of the Rule.',
-    );
+    // True of what was recorded, which is not everything.
+    test('of the files kept so far, while some are not kept', () {
+      for (final (short, headline) in [
+        (0, 'All files kept so far have their copies'),
+        (2, 'All but 2 of the files kept so far have their copies'),
+      ]) {
+        final said = line(
+          live({
+            'health': 'incomplete',
+            'files': 9,
+            'files_short': short,
+            'rule': _rule,
+            'why_incomplete': [
+              {'kind': 'folder_missing', 'path': '/w', 'what': 'x'},
+            ],
+          }),
+        );
+        expect(said.headline, headline);
+        expect(said.details.last, 'Some changes are not kept now.');
+      }
+    });
+
+    test('and not while copies that count may be gone', () {
+      final status = {
+        'files': 9,
+        'rule': _rule,
+        'takeover': {
+          'code': '123-456',
+          'stores': <String>[],
+          'devices': [_studio],
+        },
+      };
+      final said = line(live(status, _names));
+      expect(said.headline, 'Your files may be short of copies');
+      expect((said.tone, said.short), (Tone.waiting, 'Recovery to confirm'));
+      expect(
+        said.notices.single.details.first,
+        'Copies on studio still count, though they may be gone. Your files '
+        'may have fewer copies than shown.',
+      );
+      // With no such Device, the recovery is only a question.
+      final sure = line(
+        live({
+          ...status,
+          'takeover': {'code': '123-456', 'stores': <String>[]},
+        }),
+      );
+      expect(sure.headline, 'All your files have their copies');
+      expect(sure.tone, Tone.asks);
+    });
+
+    test('and how many each should have', () {
+      expect(line(live({'files': 1, 'rule': _rule})).details, [
+        'Each file should have 2 copies, on 2 kinds of storage, 1 of them in '
+            'another location.',
+      ]);
+      expect(
+        line(
+          live({
+            'files': 1,
+            'rule': {'min_copies': 1},
+          }),
+        ).details,
+        ['Each file should have 1 copy.'],
+      );
+    });
   });
 
-  test('each thing wrong counts once', () {
-    final state = live({
-      'health': 'incomplete',
-      'alerts': [alert('Copies cannot be put in /media/b', store: 'b')],
-      'problems': ['The folder /w is missing'],
-      'stores': [
-        disk('a'),
-        disk('b', why: 'its disk is full'),
-        disk('c', why: 'it is not connected'),
+  test('the navigation says the gravest thing, no graver than it is', () {
+    final away = _disk('b', failing: _failing('not_there'));
+    final asking = {'device': _laptop, 'code': '123-456'};
+    // Each is graver than those before it.
+    final status = <String, Object?>{};
+    for (final (more, expected) in <(Json, (Tone, String))>[
+      ({'files': 9}, (Tone.good, 'No problems')),
+      ({'questions': 2}, (Tone.asks, '2 questions')),
+      (
+        {
+          'stores': [away],
+        },
+        (Tone.waiting, '1 thing waiting'),
+      ),
+      ({'files_short': 3}, (Tone.waiting, '3 files waiting')),
+      (
+        {
+          'joins_asked': [asking],
+        },
+        (Tone.asks, 'A device wants to join'),
+      ),
+      (
+        {
+          'syncs': [
+            {'device': _studio, 'held_back': 'unreadable'},
+          ],
+        },
+        (Tone.trouble, '1 problem'),
+      ),
+      (
+        {
+          'alerts': [_alert('store_failing', store: 'b')],
+        },
+        (Tone.trouble, '2 problems'),
+      ),
+      ({'health': 'stopped'}, (Tone.trouble, 'Stopped')),
+    ]) {
+      status.addAll(more);
+      expect(short(status), expected);
+    }
+  });
+
+  test('a device asleep is no reason to worry', () {
+    final status = {
+      'files': 3,
+      'syncs': [
+        {'device': _studio, 'failing': _failing('unreachable')},
       ],
-    });
-    expect(line(state), (Tone.trouble, '3 problems'));
-    expect(StatusLine.of(state).details, [
-      'Copies cannot be put in /media/b: because',
+    };
+    expect(short(status), (Tone.good, 'No problems'));
+    expect(said(status), isEmpty);
+    final place = places(live(status, _names), now).single;
+    expect((place.tone, place.name), (Tone.quiet, 'studio'));
+    expect(place.says, 'Asleep or away; never up to date yet.');
+  });
+
+  test('what matters most comes first', () {
+    final status = {
+      'health': 'incomplete',
+      'questions': 1,
+      'joins_asked': [
+        {'device': _laptop, 'code': '123-456'},
+      ],
+      'alerts': [
+        _alert('rule_unmeetable'),
+        _alert('store_failing', store: 'b'),
+        _alert('vault_damaged', store: 'v', data: {'lost': 3}),
+        _alert('store_unreached', store: 'c', data: {'only_copies': 4}),
+      ],
+      'why_incomplete': [
+        {'kind': 'keeps_changing', 'path': '/w/log.txt', 'what': 'ENGLISH'},
+        {'kind': 'folder_missing', 'path': '/w', 'what': 'ENGLISH'},
+      ],
+      'syncs': [
+        {'device': _studio, 'held_back': 'ahead'},
+      ],
+      'stores': [
+        _disk('b', failing: _failing('not_there')),
+        _disk('c', failing: _failing('not_there')),
+        _disk('d', failing: _failing('full')),
+      ],
+    };
+    expect(said(status).map((n) => n.title), [
+      'A device asks to join your library',
       'The folder /w is missing',
-      '/media/c cannot be used now: it is not connected',
+      'Some copies on this device are damaged',
+      'The only copy of 4 saved versions is on the disk at /media/c',
+      'New copies cannot be put on the disk at /media/b',
+      'Your files need more places for their copies',
+      'Changes from studio are not taken in',
+      'FriDrive cannot use the disk at /media/d now',
+      '/w/log.txt keeps changing',
+      '1 question for you',
     ]);
   });
 
-  test('many problems are cut, saying how many more', () {
-    final state = live({
-      'alerts': [for (var i = 0; i < 7; i++) alert('Alert $i')],
-    });
-    expect(line(state).$2, '7 problems');
-    expect(StatusLine.of(state).details, hasLength(5));
-    expect(StatusLine.of(state).details.last, startsWith('And 3 more'));
+  test('a Store away is waiting until its Alert, and said once', () {
+    final store = _disk('b', failing: _failing('not_there'));
+    final waiting = said({
+      'stores': [store],
+    }).single;
+    expect((waiting.tone, waiting.place), (Tone.waiting, 'b'));
+    expect(waiting.details, [
+      'This began 1 minute ago. The copies already there still count.',
+      'Connect the disk. FriDrive then copies what is missing by itself.',
+    ]);
+    // Both Alerts say it is away: only the graver is shown.
+    final alerted = said({
+      'stores': [store],
+      'alerts': [
+        _alert('store_failing', store: 'b'),
+        _alert(
+          'store_retiring',
+          store: 'b',
+          data: {'retire_ms': DateTime(2027, 1, 20, 12).millisecondsSinceEpoch},
+        ),
+      ],
+    }).single;
+    expect(alerted.tone, Tone.trouble);
+    expect(
+      alerted.title,
+      'FriDrive gives up on the disk at /media/b on 20 January 2027 at the '
+      'earliest',
+    );
   });
 
-  test('a Device that stopped says why', () {
-    final state = live({'health': 'stopped', 'stopped': 'It was removed.'});
-    expect(line(state), (Tone.trouble, 'Stopped'));
-    expect(StatusLine.of(state).details, ['It was removed.']);
+  test('what would save a Store is said first, however grave it is', () {
+    for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
+      for (final (why, remedy) in [
+        ('signed_out', 'To sign in, type “fri store add --proton'),
+        ('unreachable', 'FriDrive tries again by itself'),
+        ('another_store', 'put the right folder back'),
+      ]) {
+        final status = {
+          'stores': [
+            {..._proton, 'failing': _failing(why, const Duration(days: 70))},
+          ],
+          'alerts': [
+            _alert(kind, store: 'p', data: {'only_copies': 7}),
+          ],
+        };
+        final said = words(notices(live(status), now).single);
+        expect(said, contains(remedy), reason: kind);
+        final lost = said.indexOf('gone for good');
+        if (lost >= 0) expect(said.indexOf(remedy), lessThan(lost));
+      }
+    }
+    final place = places(
+      live({
+        'stores': [
+          {..._proton, 'failing': _failing('signed_out')},
+        ],
+      }),
+      now,
+    ).single;
+    expect(place.says, startsWith('It is signed out; this began'));
   });
 
-  test('no Library is not trouble; a health not known is', () {
-    expect(line(live({'health': 'no_library'})).$1, Tone.waiting);
-    expect(line(live({'health': 'something_new'})), (
+  test('a path with a space is quoted for the terminal', () {
+    final notice = said({
+      'health': 'incomplete',
+      'why_incomplete': [
+        {'kind': 'folder_missing', 'path': "/w/Ada's music", 'what': 'x'},
+      ],
+    }).single;
+    expect(words(notice), contains(r"“fri add '/w/Ada'\''s music'”"));
+  });
+
+  test('two folders in Proton Drive are told apart', () {
+    final shown = places(
+      live({
+        'stores': [
+          _proton,
+          {..._proton, 'id': 'q', 'folder': '/my-files/Second'},
+        ],
+      }),
+      now,
+    );
+    expect(shown.map((p) => p.name), [
+      'Proton Drive, /my-files/FriDrive',
+      'Proton Drive, /my-files/Second',
+    ]);
+  });
+
+  test('every kind is worded here, never with the Agent’s English', () {
+    final stores = [_disk('b'), _proton];
+    final all = [
+      for (final kind in AlertKind.values.where((k) => k != AlertKind.other))
+        for (final store in ['b', 'p', null])
+          ...said({
+            'rule': _rule,
+            'stores': stores,
+            'alerts': [_alert(wireName(kind), store: store)],
+          }),
+      for (final kind in FailingKind.values.where(
+        (k) => k != FailingKind.other,
+      ))
+        for (final store in [_disk('b'), _proton])
+          ...said({
+            'stores': [
+              {...store, 'failing': _failing(wireName(kind))},
+            ],
+          }),
+      for (final kind in ProblemKind.values.where(
+        (k) => k != ProblemKind.other,
+      ))
+        ...said({
+          'health': 'incomplete',
+          'why_incomplete': [
+            {
+              'kind': wireName(kind),
+              'path': '/w',
+              'device': _studio,
+              'what': 'ENGLISH',
+            },
+          ],
+        }),
+      for (final why in HeldBack.values)
+        ...said({
+          'syncs': [
+            {'device': _studio, 'held_back': wireName(why)},
+          ],
+        }),
+    ];
+    for (final notice in all) {
+      expect(notice.details, isNotEmpty, reason: notice.title);
+      expect(words(notice), isNot(contains('ENGLISH')));
+      expect(words(notice), isNot(contains('null')));
+      // Words only the glossary explains.
+      expect(
+        words(notice),
+        isNot(
+          matches(RegExp(r'\b(Agent|Vault|Store|Catalog|Rule|Copies|Copy)\b')),
+        ),
+      );
+    }
+  });
+
+  test('a kind this app does not know is told in the Agent’s English', () {
+    for (final status in <Json>[
+      {
+        'alerts': [_alert('something_new')],
+      },
+      {
+        'health': 'incomplete',
+        'why_incomplete': [
+          {'kind': 'something_new', 'what': 'ENGLISH'},
+        ],
+      },
+      {
+        'stores': [_disk('b', failing: _failing('something_new'))],
+      },
+    ]) {
+      expect(words(said(status).single), contains('ENGLISH'));
+    }
+    expect(
+      line(live({'health': 'stopped', 'stopped': 'ENGLISH'})).details,
+      contains('ENGLISH'),
+    );
+    expect(short({'health': 'incomplete'}), (Tone.trouble, '1 problem'));
+    expect(short({'health': 'something_new'}), (
       Tone.trouble,
       'Update the app',
     ));
-    expect(line(live({'health': 'incomplete'})).$1, Tone.trouble);
   });
 
-  test('an Agent not reached says what to do', () {
-    const both = ProtocolRange(1, 1);
-    for (final (why, short) in <(AgentFailure, String)>[
-      (const NotRunning('/s'), 'Agent not running'),
-      (const WrongProtocol(both, Update.agent), 'Agent needs an update'),
-      (const WrongProtocol(both, Update.client), 'App needs an update'),
-      (const WrongProtocol(both, Update.other), 'Update needed'),
-      (const NoAnswer(Duration(minutes: 2)), 'Agent not answering'),
-      (const BadSocket('too long'), 'Agent not reached'),
-      (const Disconnected('it closed'), 'Agent not reached'),
-    ]) {
-      expect(line(Down(why)), (Tone.trouble, short));
-      expect(StatusLine.of(Down(why)).details, isNotEmpty);
+  test('a device asking is let in with the code read off it', () {
+    final until = DateTime(2026, 12, 23, 14, 38).millisecondsSinceEpoch;
+    final one = said({
+      'joins_asked': [
+        {'device': _laptop, 'code': '123-456', 'until_ms': until},
+      ],
+    }).single;
+    expect(one.tone, Tone.asks);
+    expect(one.details, [
+      'To let it in, type “fri approve CODE” in a terminal here, with the '
+          'code the new device shows in place of CODE.',
+      'If you are not setting one up, turn it away: “fri refuse bbbbbbbb”.',
+      'It asks until 14:38.',
+    ]);
+    final two = said({
+      'joins_asked': [
+        {'device': _laptop, 'code': '123-456', 'replaces': _studio},
+        {'device': 'cccccccc3', 'code': '222-222'},
+      ],
+    });
+    for (final notice in two) {
+      expect(notice.details.first, startsWith('More than one device asks'));
+      expect(words(notice), isNot(matches(RegExp(r'\d{3}-\d{3}'))));
     }
-    expect(line(const Connecting()), (Tone.waiting, 'Connecting'));
+    final replacing = two.first;
+    expect(replacing.title, 'A device asks to join in place of studio');
+    expect(
+      replacing.details[1],
+      'Letting it in removes studio from your library for good. This cannot '
+      'be undone.',
+    );
+    expect(replacing.details[2], contains('CODE --replacing aaaaaaaa”'));
+    expect(words(two.last), isNot(contains('for good')));
+  });
+
+  test('what to add for the copies asked for, or to ask for less', () {
+    final notice = said({
+      'rule': _rule,
+      'alerts': [_alert('rule_unmeetable')],
+      'unmeetable': {
+        'ways': [
+          [
+            {'step': 'add_proton_store'},
+          ],
+          [
+            {'step': 'add_store'},
+            {'step': 'add_proton_store'},
+          ],
+        ],
+        'meetable': {'min_copies': 1, 'media': 1, 'offsite': 0},
+      },
+    }).single;
+    expect(notice.details, [
+      'Each file should have 2 copies, on 2 kinds of storage, 1 of them in '
+          'another location.',
+      'Proton Drive adds a place in another location: “fri store add '
+          '--proton” in a terminal.',
+      'An external disk adds one: “fri store add” with a folder on it.',
+      'Or ask for less: “fri rules --copies 1”.',
+    ]);
+  });
+
+  test('a Device that stopped says why and what to do', () {
+    for (final (kind, step, command) in [
+      ('rolled_back', 'join', 'fri join'),
+      ('removed', 'recover', 'fri recover'),
+      ('not_approved', 'something_new', 'fri status'),
+    ]) {
+      final stopped = line(
+        live({
+          'health': 'stopped',
+          'stopped': 'ENGLISH',
+          'why_stopped': {
+            'kind': kind,
+            'next': {'step': step},
+          },
+        }),
+      );
+      expect(stopped.details.join(), contains(command));
+      expect(stopped.details.join(), isNot(contains('ENGLISH')));
+    }
+  });
+
+  test('the places say how each is', () {
+    final shown = places(
+      live({
+        'stores': [
+          {
+            'id': 'v',
+            'kind': 'vault',
+            'last_copy_ms': past(const Duration(minutes: 5)),
+          },
+          {'id': 'w', 'kind': 'vault', 'device': _studio},
+          _disk(
+            'b',
+            failing: _failing('not_there', const Duration(hours: 3)),
+            last: past(const Duration(days: 1)),
+          ),
+          {..._proton, 'device': _studio, 'copies_to_put': 1200},
+        ],
+        'syncs': [
+          {'device': _studio, 'last_sync_ms': past(const Duration(seconds: 5))},
+          {'device': _laptop, 'catching_up': true},
+        ],
+      }, _names),
+      now,
+    );
+    expect(shown.map((p) => (p.tone, p.name, p.says)), [
+      (Tone.good, 'This device', 'Last copy 5 minutes ago.'),
+      (Tone.good, 'studio', 'Up to date just now.'),
+      (
+        Tone.waiting,
+        'b',
+        'Disk at /media/b. It is not there; this began 3 hours ago. Last copy '
+            '1 day ago.',
+      ),
+      (
+        Tone.quiet,
+        'Proton Drive',
+        'Through studio. No copies yet. 1,200 copies to make.',
+      ),
+      (Tone.quiet, 'device bbbbbbbb', 'Catching up with it now.'),
+    ]);
+  });
+
+  test('why a file waits', () {
+    String why(int copies, int media, int offsite, [String? waits]) =>
+        waitsBecause(
+          ShortFile.fromJson({
+            'id': 'f',
+            'path': '/w/a',
+            'copies': copies,
+            'media': media,
+            'offsite': offsite,
+            'waits_for': waits == null ? null : {'device': waits},
+          }),
+          Rule.fromJson(_rule),
+          Names(live({}, _names)),
+        );
+    expect(why(1, 1, 0), 'Has 1 of 2 copies.');
+    expect(why(2, 2, 0), 'Has 0 of 1 copy in another location.');
+    expect(why(2, 1, 1), 'Is on 1 of 2 kinds of storage.');
+    expect(why(1, 1, 0, _studio), endsWith('Waits for studio to wake.'));
+  });
+
+  test('how long ago is said in round words', () {
+    for (final (past, words) in [
+      (const Duration(seconds: 59), 'just now'),
+      (const Duration(seconds: -5), 'just now'),
+      (const Duration(minutes: 1), '1 minute ago'),
+      (const Duration(hours: 23), '23 hours ago'),
+      (const Duration(days: 30), '30 days ago'),
+      (const Duration(days: 40), 'on 13 November 2026'),
+    ]) {
+      expect(ago(now.subtract(past).millisecondsSinceEpoch, now), words);
+    }
+    expect(grouped(1234567), '1,234,567');
+  });
+
+  test('FriDrive not reached says what to do', () {
+    const both = ProtocolRange(1, 1);
+    for (final (why, tone, short) in <(AgentFailure, Tone, String)>[
+      (const NotRunning('/s'), Tone.trouble, 'FriDrive is not running'),
+      (
+        const WrongProtocol(both, Update.agent),
+        Tone.trouble,
+        'FriDrive needs an update',
+      ),
+      (
+        const WrongProtocol(both, Update.client),
+        Tone.trouble,
+        'App needs an update',
+      ),
+      (const WrongProtocol(both, Update.other), Tone.trouble, 'Update needed'),
+      (
+        const NoAnswer(Duration(seconds: 15)),
+        Tone.waiting,
+        'No answer from FriDrive',
+      ),
+      (const BadSocket('too long'), Tone.trouble, 'FriDrive not reached'),
+      (const Disconnected('it closed'), Tone.trouble, 'FriDrive not reached'),
+    ]) {
+      final down = line(Down(why));
+      expect((down.tone, down.short), (tone, short));
+      expect(down.details, isNotEmpty);
+    }
+    expect(line(const Connecting()).tone, Tone.quiet);
+    expect(line(live({'health': 'no_library'})).tone, Tone.quiet);
   });
 }

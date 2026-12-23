@@ -119,14 +119,16 @@ class Palette {
     card: Color.fromRGBO(255, 255, 255, 0.6),
     cardHi: Color.fromRGBO(255, 255, 255, 0.9),
     hi: Color.fromRGBO(255, 255, 255, 0.95),
-    accent: Color(0xFF1F5BB8),
+    // 1F5BB8 in the design, a little short of AA on its soft self.
+    accent: Color(0xFF1C54AB),
     accentBg: Color(0xFF1F5BB8),
     accentSoft: Color.fromRGBO(31, 91, 184, 0.13),
     lead: Color(0xFF1F3A63),
     ink: Color(0xFF141414),
     green: Color(0xFF2F6B1E),
     greenSoft: Color.fromRGBO(79, 127, 58, 0.14),
-    red: Color(0xFFB3261E),
+    // B3261E in the design, a little short of AA on its soft self.
+    red: Color(0xFFAC241C),
     redBg: Color(0xFFC4302B),
     redSoft: Color.fromRGBO(179, 38, 30, 0.09),
     amber: Color(0xFF7F5300),
@@ -161,6 +163,9 @@ abstract final class Type {
     fontWeight: FontWeight.w700,
     letterSpacing: -0.3,
   );
+  static const cardTitle = TextStyle(fontSize: 15, fontWeight: FontWeight.w600);
+  static const note = TextStyle(fontSize: 12.5);
+  static const label = TextStyle(fontSize: 13);
   static const wordmark = TextStyle(
     fontFamily: 'Space Grotesk',
     fontSize: 19,
@@ -176,6 +181,8 @@ abstract final class Corner {
   static const row = 10.0;
   static const navigation = 22.0;
   static const mainCard = 24.0;
+  static const card = 20.0;
+  static const pill = 999.0;
 }
 
 /// How long things take, and their curves.
@@ -183,9 +190,6 @@ abstract final class Motion {
   static const quick = Duration(milliseconds: 180);
   static const press = Duration(milliseconds: 140);
   static const walk = Duration(milliseconds: 900);
-
-  /// Between one cow and the next.
-  static const walkApart = Duration(milliseconds: 70);
   static const pulse = Duration(milliseconds: 1600);
   static const curve = Cubic(0.2, 0.8, 0.2, 1);
 

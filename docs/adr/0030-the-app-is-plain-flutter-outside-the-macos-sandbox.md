@@ -14,6 +14,6 @@ Status: Accepted, 2026-12-23 (#260), with the first slice of the control centre 
 
 ## Consequences
 
-- `status.health` has no event (ADR 0026, point 1): a watched folder that goes missing is told by no push. The app reads `status` again at every event, at most every 5 seconds, and after a minute without any.
+- An event that carries what changed is applied to the `status` the app holds. What no event carries (a File short of the Rule, the counts) is read with `status` again when the Catalog changed, at most every 5 seconds, and once a minute without any event, which also notices an Agent that no longer answers.
 - A test compares the names in the Dart client with the Rust source, so a reason or event added there fails the app's tests until the app knows it.
 - The bundle id is `org.fridrive.app`, beside the Agent's `org.fridrive.agent`. The program is `fridrive-app` on Linux, as `fridrive` is the command line's long name (spec).

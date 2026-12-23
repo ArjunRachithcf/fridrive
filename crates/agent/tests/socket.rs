@@ -418,7 +418,8 @@ async fn words_not_in_a_list_are_refused_without_being_echoed() {
     let agent = start(home.path()).await;
     let mut client = Client::connect(&agent.socket).await.unwrap();
     let init = client.init().await.unwrap();
-    let secret = init.recovery_phrase[0].clone();
+    // All of them: a single one, such as `word`, may be in the refusal itself.
+    let secret = init.recovery_phrase.join(" ");
     let err = client
         .call::<serde_json::Value>("confirm_phrase", serde_json::json!({ "words": secret }))
         .await

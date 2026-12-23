@@ -7,24 +7,26 @@ import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../look/tokens.dart';
-
-/// [trouble] needs the person; [waiting] is neither good nor bad, or not
-/// known yet.
-enum Tone { good, waiting, trouble }
+import 'notice.dart';
 
 class StatusLine {
-  const StatusLine(this.tone, this.short, this.headline, this.details);
+  const StatusLine(
+    this.tone,
+    this.short,
+    this.headline, [
+    this.details = const [],
+    this.notices = const [],
+  ]);
 
-  /// [state] in words.
-  factory StatusLine.of(AgentState state) => switch (state) {
+  /// [state] in words, as of [now].
+  factory StatusLine.of(AgentState state, DateTime now) => switch (state) {
     Connecting() => const StatusLine(
-      Tone.waiting,
+      Tone.quiet,
       'Connecting',
-      'Connecting to the Agent',
-      [],
+      'Looking at how your files are',
     ),
     Down(:final why) => _down(why),
-    Live(:final status) => _live(status),
+    Live() => _live(state, now),
   };
 
   final Tone tone;
@@ -33,121 +35,218 @@ class StatusLine {
   final String short;
   final String headline;
   final List<String> details;
+
+  /// What there is to know or do, what matters most first.
+  final List<Notice> notices;
 }
 
 StatusLine _down(AgentFailure why) => switch (why) {
   NotRunning() => const StatusLine(
     Tone.trouble,
-    'Agent not running',
-    'The Agent is not running',
+    'FriDrive is not running',
+    'FriDrive is not running on this device',
     [
-      'Until it runs, FriDrive keeps no new Versions or Copies on this Device.',
+      'Until it runs, it keeps no new versions or copies of your files here.',
       'To run it now and at every login, type “fri service install” in a '
-          'terminal. This window connects by itself.',
+          'terminal. This window then connects by itself.',
     ],
   ),
   WrongProtocol(update: Update.agent) => const StatusLine(
     Tone.trouble,
-    'Agent needs an update',
-    'The Agent is older than this app',
-    ['They cannot talk to each other. Update the Agent on this Device.'],
+    'FriDrive needs an update',
+    'This app is newer than FriDrive on this device',
+    ['They cannot talk to each other. Update FriDrive here.'],
   ),
   WrongProtocol(update: Update.client) => const StatusLine(
     Tone.trouble,
     'App needs an update',
-    'This app is older than the Agent',
+    'This app is older than FriDrive on this device',
     [
-      'They cannot talk to each other. Update this app; the Agent goes on '
-          'working meanwhile.',
+      'They cannot talk to each other. Update this app; FriDrive goes on '
+          'keeping your files meanwhile.',
     ],
   ),
   WrongProtocol() => const StatusLine(
     Tone.trouble,
     'Update needed',
-    'This app and the Agent do not fit',
+    'This app and FriDrive on this device do not fit',
     ['They cannot talk to each other. Update both.'],
   ),
   NoAnswer() => const StatusLine(
-    Tone.trouble,
-    'Agent not answering',
-    'The Agent does not answer',
-    ['It may be busy with something long, or stuck. This app keeps asking.'],
+    Tone.waiting,
+    'No answer from FriDrive',
+    'FriDrive does not answer now',
+    [
+      'It may be busy with something long, such as reading a large library. '
+          'This window goes on by itself once it answers.',
+      'Only if this lasts for hours, restart this device.',
+    ],
   ),
   BadSocket() || Disconnected() || TooLong() || Refused() => StatusLine(
     Tone.trouble,
-    'Agent not reached',
-    'This app cannot talk to the Agent',
-    ['What went wrong: $why.'],
+    'FriDrive not reached',
+    'This app cannot talk to FriDrive on this device',
+    ['It tries again by itself. What went wrong: $why.'],
   ),
 };
 
-StatusLine _live(Status status) {
-  // A Store with an Alert of its own is said once.
-  final alerted = {for (final alert in status.alerts) alert.store};
-  final wrong = [
-    ?status.stopped,
-    for (final alert in status.alerts) '${alert.what}: ${alert.why}',
-    ...status.problems,
-    for (final store in status.stores)
-      if (store.failing case final why? when !alerted.contains(store.id))
-        '${store.place ?? 'A Store'} cannot be used now: $why',
-  ];
-  final count = wrong.length == 1 ? '1 problem' : '${wrong.length} problems';
-  const shown = 4;
-  final details = [
-    ...wrong.take(shown),
-    if (wrong.length > shown)
-      'And ${wrong.length - shown} more; “fri status” in a terminal says all.',
-  ];
-  return switch (status.health) {
-    Health.noLibrary => const StatusLine(
-      Tone.waiting,
-      'No Library yet',
-      'This Device has no Library yet',
-      [
-        'To make one, type “fri init” in a terminal; to join the Library of '
-            'another Device, “fri join”.',
-      ],
-    ),
-    Health.stopped => StatusLine(
-      Tone.trouble,
-      'Stopped',
-      'FriDrive has stopped on this Device',
-      details,
-    ),
-    // Never shown as well: this app does not know what it says.
-    Health.other => StatusLine(
-      Tone.trouble,
-      'Update the app',
-      'The Agent says something this app does not know',
-      ['Update this app to see it.', ...details],
-    ),
-    Health.ok || Health.incomplete when wrong.isNotEmpty => StatusLine(
-      Tone.trouble,
-      count,
-      count,
-      details,
-    ),
-    Health.incomplete => const StatusLine(
-      Tone.trouble,
+StatusLine _live(Live live, DateTime now) {
+  final status = live.status;
+  switch (status.health) {
+    case Health.noLibrary:
+      return const StatusLine(
+        Tone.quiet,
+        'No library yet',
+        'This device has no library yet',
+        [
+          'To make one, type “fri init” in a terminal. To join the library of '
+              'another device, type “fri invite” there, and “fri join” with '
+              'the ticket it shows here.',
+        ],
+      );
+    case Health.stopped:
+      return _stopped(status);
+    case Health.other:
+      return StatusLine(
+        Tone.trouble,
+        'Update the app',
+        'FriDrive says something this app does not know',
+        const ['Update this app to see it.'],
+        notices(live, now),
+      );
+    case Health.ok || Health.incomplete:
+  }
+  final all = notices(live, now);
+  int count(Tone tone) => all.where((n) => n.tone == tone).length;
+  final troubles = count(Tone.trouble);
+  final waiting = count(Tone.waiting);
+  final (short, tone) = switch (status) {
+    _ when troubles > 0 => (counted(troubles, 'problem'), Tone.trouble),
+    Status(joinsAsked: [_, ...]) => ('A device wants to join', Tone.asks),
+    Status(copiesUnsure: true) => ('Recovery to confirm', Tone.waiting),
+    // Said wrong without what.
+    Status(health: Health.incomplete) when waiting == 0 => (
       '1 problem',
-      'Something is wrong',
-      ['Type “fri status” in a terminal to see what.'],
+      Tone.trouble,
     ),
-    Health.ok => StatusLine(Tone.good, 'No problems', 'No problems', [
-      'The Agent is running and reports nothing wrong.',
-      if (status.filesShort case final short when short > 0)
-        short == 1
-            ? '1 File is still short of the Rule.'
-            : '$short Files are still short of the Rule.',
-    ]),
+    Status(filesShort: > 0) => (
+      '${counted(status.filesShort, 'file')} waiting',
+      Tone.waiting,
+    ),
+    _ when waiting > 0 => (
+      '${counted(waiting, 'thing')} waiting',
+      Tone.waiting,
+    ),
+    Status(takeover: _?) => ('Recovery to confirm', Tone.asks),
+    Status(questions: > 0) => (
+      counted(status.questions, 'question'),
+      Tone.asks,
+    ),
+    _ => ('No problems', Tone.good),
+  };
+  return StatusLine(tone, short, _headline(status), _copies(status), all);
+}
+
+StatusLine _stopped(Status status) {
+  final (kind, next) = status.stop ?? (StopKind.other, Next.other);
+  return StatusLine(
+    Tone.trouble,
+    'Stopped',
+    'FriDrive has stopped on this device',
+    [
+      switch (kind) {
+        StopKind.rolledBack =>
+          'Its record of your files went back in time, as after restoring a '
+              'backup. It stopped so that nothing gets mixed up.',
+        StopKind.removed =>
+          'Another device removed this one from your library.',
+        StopKind.notApproved =>
+          'The device that let this one in had been removed from your library '
+              'before.',
+        StopKind.other => status.stopped ?? 'This app does not know why.',
+      },
+      'It keeps no new versions or copies here until this is settled.',
+      ...switch (next) {
+        Next.join => const [
+          'To join again as a new device, type “fri invite” in a terminal on '
+              'another device, and “fri join” with the ticket it shows here.',
+        ],
+        Next.recover => const [
+          'No other device is left to join through. To rebuild your library '
+              'from its copies, type “fri recover” in a terminal, with the '
+              'folders that hold them. It asks for your 24 words.',
+        ],
+        _ => const ['“fri status” in a terminal says more.'],
+      },
+    ],
+  );
+}
+
+/// Whether changes to some Files are not recorded now.
+bool _keepsNotAll(Status status) => status.problems.any(
+  (problem) => switch (problem.kind) {
+    ProblemKind.watcherStopped ||
+    ProblemKind.cannotWatch ||
+    ProblemKind.folderMissing ||
+    ProblemKind.cannotList ||
+    ProblemKind.cannotRecord => true,
+    _ => false,
+  },
+);
+
+/// Whether every File has the Copies asked for: the facts, however much
+/// else is wrong.
+String _headline(Status status) {
+  final short = status.filesShort;
+  if (status.ruleCatchingUp) return 'Catching up with your other devices';
+  if (status.files == 0 && short == 0) return 'No files yet';
+  if (status.rule == null) return 'No number of copies is set';
+  if (status.copiesUnsure) return 'Your files may be short of copies';
+  final partly = _keepsNotAll(status);
+  if (short == 0) {
+    return partly
+        ? 'All files kept so far have their copies'
+        : 'All your files have their copies';
+  }
+  if (short >= status.files) {
+    return 'Your files do not have all their copies yet';
+  }
+  return partly
+      ? 'All but ${grouped(short)} of the files kept so far have their copies'
+      : 'All but ${grouped(short)} of your files have their copies';
+}
+
+List<String> _copies(Status status) => [
+  if (status.ruleCatchingUp)
+    'What this window shows may be out of date until then.'
+  else if (status.files == 0 && status.filesShort == 0)
+    'To keep the files of a folder, type “fri add” with the folder in a '
+        'terminal.'
+  else if (status.rule case final rule?)
+    ruleInWords(rule)
+  else
+    'To keep 2 copies of each file, type “fri rules --copies 2” in a '
+        'terminal.',
+  if (_keepsNotAll(status)) 'Some changes are not kept now.',
+];
+
+extension ToneColour on Palette {
+  Color of(Tone tone) => switch (tone) {
+    Tone.good => green,
+    Tone.quiet => fg3,
+    Tone.waiting => amber,
+    Tone.asks => accent,
+    Tone.trouble => red,
   };
 }
 
 /// The dot that stands for a [Tone], pulsing when in trouble.
 class StatusDot extends StatefulWidget {
-  const StatusDot(this.tone, {super.key});
+  const StatusDot(this.tone, {super.key, this.still = false});
   final Tone tone;
+
+  /// Never pulses, as one of many.
+  final bool still;
 
   @override
   State<StatusDot> createState() => _StatusDotState();
@@ -171,7 +270,9 @@ class _StatusDotState extends State<StatusDot>
 
   void _set() {
     final pulses =
-        widget.tone == Tone.trouble && !MediaQuery.disableAnimationsOf(context);
+        !widget.still &&
+        widget.tone == Tone.trouble &&
+        !MediaQuery.disableAnimationsOf(context);
     if (pulses == _pulse.isAnimating) return;
     pulses ? _pulse.repeat() : _pulse.reset();
   }
@@ -188,11 +289,7 @@ class _StatusDotState extends State<StatusDot>
     return RepaintBoundary(
       child: CustomPaint(
         size: const Size.square(7),
-        painter: _DotPainter(_pulse, switch (widget.tone) {
-          Tone.good => palette.green,
-          Tone.waiting => palette.fg3,
-          Tone.trouble => palette.red,
-        }),
+        painter: _DotPainter(_pulse, palette.of(widget.tone)),
       ),
     );
   }

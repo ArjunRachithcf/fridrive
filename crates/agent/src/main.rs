@@ -17,9 +17,9 @@ use fridrive_protocol::{
     PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover,
     Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review,
     ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    ShortFiles, ShortFilesPage, Status, Step, StoreAdded, StoreEntry, StoreList, StoreRemoved,
-    StoreStatus, SyncStatus, TakenStore, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
-    Watched, home, method, read_line, socket_path,
+    ShortFiles, ShortFilesPage, Status, Step, Stop, StoreAdded, StoreEntry, StoreList,
+    StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable, VersionEntry,
+    VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -92,6 +92,15 @@ struct Agent {
     /// The positions of the Recovery phrase's words the last `init` asked
     /// back (`Init::check`); changed only with `library` held.
     phrase_check: std::sync::Mutex<Vec<u32>>,
+}
+
+/// What `Agent::health` finds.
+#[derive(Clone, PartialEq)]
+struct HealthNow {
+    health: Health,
+    why_incomplete: Vec<Problem>,
+    stopped: Option<String>,
+    why_stopped: Option<Stop>,
 }
 
 /// Keeps `1` in the map `0` while held.
@@ -219,6 +228,46 @@ impl Agent {
         let (files_short, short) =
             short_of_rule(library, of, pages::Take::Page(SHORT_LISTED), None)?;
         let short = short.items;
+        let (health, takeover) = self.health(library).map_err(internal)?;
+        let alerts = self
+            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
+            .map_err(internal)?;
+        to_value(Status {
+            alerts,
+            questions,
+            protocol: PROTOCOL_VERSION,
+            devices: summary.devices,
+            files: summary.files,
+            versions: summary.versions,
+            health: health.health,
+            syncs: syncs(library, devices),
+            stores: self.stores_now(library, stores, now_ms)?,
+            rule: rule.map(rule_of),
+            unmeetable,
+            rule_catching_up,
+            files_short,
+            short,
+            problems: (health.why_incomplete.iter())
+                .map(|p| p.what.clone())
+                .collect(),
+            why_incomplete: health.why_incomplete,
+            stopped: health.stopped,
+            why_stopped: health.why_stopped,
+            takeover,
+            pinned: library.health.pinned(),
+            old_chunk_wait: library.health.old_chunk_wait(),
+            joins_asked: joins_asked(library).map_err(internal)?,
+            joins_out: self.joins.list(),
+            // Read with the Library held, as events are sent (`events`).
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
+        })
+    }
+
+    /// Whether this Device records what it should, and what is wrong, as
+    /// `status` and `Event::HealthChanged` say it, with the takeover that
+    /// still waits for its code.
+    fn health(&self, library: &Library) -> Result<(HealthNow, Option<Takeover>), String> {
         let mut problems = library.folders.problems();
         for by in library.links.removed_by() {
             problems.push(Problem {
@@ -232,16 +281,16 @@ impl Agent {
                 ),
             });
         }
-        let (stopped, why_stopped) = library.stopped().map_err(internal)?.unzip();
+        let (stopped, why_stopped) = library.stopped()?.unzip();
         let takeover = match library.pending_takeover() {
             Ok(pending) => {
-                let takeover = library.takeover(pending).map_err(internal)?;
+                let takeover = library.takeover(pending)?;
                 // While it waits, that others do not know this Device yet
                 // is as it should be.
                 if takeover.is_none() && stopped.is_none() {
                     for by in library.links.not_approved_by() {
                         // An approval may only be on its way there (#247).
-                        if !library.catalog.apart_from(by).map_err(internal)? {
+                        if !library.catalog.apart_from(by).map_err(|e| e.to_string())? {
                             continue;
                         }
                         problems.push(Problem {
@@ -277,43 +326,20 @@ impl Agent {
                 None
             }
         };
-        let alerts = self
-            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
-            .map_err(internal)?;
-        to_value(Status {
-            alerts,
-            questions,
-            protocol: PROTOCOL_VERSION,
-            devices: summary.devices,
-            files: summary.files,
-            versions: summary.versions,
-            health: if stopped.is_some() {
-                Health::Stopped
-            } else if problems.is_empty() {
-                Health::Ok
-            } else {
-                Health::Incomplete
-            },
-            syncs: syncs(library, devices),
-            stores: self.stores_now(library, stores, now_ms)?,
-            rule: rule.map(rule_of),
-            unmeetable,
-            rule_catching_up,
-            files_short,
-            short,
-            problems: problems.iter().map(|p| p.what.clone()).collect(),
+        let health = if stopped.is_some() {
+            Health::Stopped
+        } else if problems.is_empty() {
+            Health::Ok
+        } else {
+            Health::Incomplete
+        };
+        let now = HealthNow {
+            health,
             why_incomplete: problems,
             stopped,
             why_stopped,
-            takeover,
-            pinned: library.health.pinned(),
-            old_chunk_wait: library.health.old_chunk_wait(),
-            joins_asked: joins_asked(library).map_err(internal)?,
-            joins_out: self.joins.list(),
-            // Read with the Library held, as events are sent (`events`).
-            events_seq: self.events_seq.load(Ordering::SeqCst),
-            events_run: self.events_run.clone(),
-        })
+        };
+        Ok((now, takeover))
     }
 
     /// Every Store, as `status` lists them (ADR 0026, point 16).

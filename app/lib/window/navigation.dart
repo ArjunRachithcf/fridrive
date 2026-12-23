@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 
 import '../look/glass.dart';
@@ -15,6 +16,7 @@ class Navigation extends StatelessWidget {
     required this.status,
     required this.onPick,
     required this.windowButtons,
+    required this.flows,
   });
 
   final Section section;
@@ -23,6 +25,10 @@ class Navigation extends StatelessWidget {
 
   /// Whether the window's own buttons lie on top, as on a Mac.
   final bool windowButtons;
+
+  /// Whether it is as high as what it holds, in a page that scrolls, and not
+  /// as high as the window.
+  final bool flows;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -34,37 +40,41 @@ class Navigation extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
       // Scrolls where large text leaves no room; the status then follows the
       // sections instead of lying at the bottom.
-      child: CustomScrollView(
-        slivers: [
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (windowButtons) const SizedBox(height: 12 + 18),
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 6),
-                  child: _Wordmark(),
+      child: flows
+          ? _rows(const [])
+          : CustomScrollView(
+              slivers: [
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: _rows(const [Spacer()]),
                 ),
-                const SizedBox(height: 18),
-                for (final each in Section.values) ...[
-                  if (each == Section.devices) const SizedBox(height: 12),
-                  _Row(
-                    section: each,
-                    selected: each == section,
-                    onPick: () => onPick(each),
-                  ),
-                  const SizedBox(height: 1),
-                ],
-                const SizedBox(height: 18),
-                const Spacer(),
-                _Status(status, onPick: () => onPick(Section.week)),
               ],
             ),
-          ),
-        ],
-      ),
     ),
+  );
+
+  Widget _rows(List<Widget> space) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (windowButtons) const SizedBox(height: 12 + 18),
+      const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 6),
+        child: _Wordmark(),
+      ),
+      const SizedBox(height: 18),
+      for (final each in Section.values) ...[
+        if (each == Section.devices) const SizedBox(height: 12),
+        _Row(
+          section: each,
+          selected: each == section,
+          onPick: () => onPick(each),
+        ),
+        const SizedBox(height: 1),
+      ],
+      const SizedBox(height: 18),
+      ...space,
+      _Status(status, onPick: () => onPick(Section.week)),
+    ],
   );
 }
 
@@ -159,35 +169,57 @@ class _Row extends StatelessWidget {
   }
 }
 
-class _Status extends StatelessWidget {
+class _Status extends StatefulWidget {
   const _Status(this.status, {required this.onPick});
 
   final StatusLine status;
   final VoidCallback onPick;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    // Read out when it changes, wherever the person is.
-    liveRegion: true,
-    container: true,
-    child: Pressable(
-      label: 'Agent: ${status.headline}',
-      onPress: onPick,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-        child: Row(
-          children: [
-            StatusDot(status.tone),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                status.short,
-                style: Type.small.copyWith(color: Look.of(context).palette.fg3),
+  State<_Status> createState() => _StatusState();
+}
+
+class _StatusState extends State<_Status> {
+  @override
+  void didUpdateWidget(_Status old) {
+    super.didUpdateWidget(old);
+    // Read out when it changes, wherever the person is. Said outright, as
+    // Flutter's engine takes no live region on Linux.
+    if (widget.status.short != old.status.short) {
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        widget.status.short,
+        TextDirection.ltr,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = widget.status;
+    return Semantics(
+      container: true,
+      child: Pressable(
+        label: 'State: ${status.short}',
+        onPress: widget.onPick,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+          child: Row(
+            children: [
+              StatusDot(status.tone),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  status.short,
+                  style: Type.small.copyWith(
+                    color: Look.of(context).palette.fg3,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

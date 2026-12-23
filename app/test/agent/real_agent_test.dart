@@ -98,7 +98,10 @@ void main() {
       final agent = await started();
       final link = AgentLink(
         agent.socket,
-        pace: const Pace(betweenReads: Duration(milliseconds: 50)),
+        pace: const Pace(
+          betweenReads: Duration(milliseconds: 50),
+          steady: Duration.zero,
+        ),
       );
       addTearDown(link.dispose);
       expect((await until<Live>(link)).status.health, Health.noLibrary);
@@ -107,14 +110,54 @@ void main() {
       // `status` unasked after a minute, longer than the test may take.
       final other = await connect(agent);
       await other.call('init');
-      final live = await until<Live>(link, (s) => s.status.alerts.isNotEmpty);
-      expect(live.status.health, Health.ok);
-      expect(live.status.alerts.single.what, contains('cannot meet the Rule'));
+      final live = await until<Live>(
+        link,
+        (s) => s.status.alerts.isNotEmpty && s.status.health == Health.ok,
+      );
+      expect(live.status.alerts.single.kind, AlertKind.ruleUnmeetable);
+      expect(live.status.unmeetable!.ways, contains(Next.addProtonStore));
 
       await agent.stop();
       expect((await until<Down>(link)).why, isA<NotRunning>());
       await agent.start();
       expect((await until<Live>(link)).status.health, Health.ok);
+    },
+  );
+
+  test(
+    'a watched folder that goes missing is told, and Files short paged',
+    () async {
+      final agent = await started();
+      final watched = Directory('${agent.folder.path}/watched')..createSync();
+      for (final name in ['a', 'b', 'c']) {
+        File('${watched.path}/$name.txt').writeAsStringSync(name);
+      }
+      final other = await connect(agent);
+      await other.call('init');
+      await other.call('add', {'folder': watched.resolveSymbolicLinksSync()});
+      final link = AgentLink(agent.socket);
+      addTearDown(link.dispose);
+      final live = await until<Live>(link, (s) => s.status.files == 3);
+      expect(live.names, hasLength(1), reason: 'this Device, by its host name');
+
+      final first = await link.shortFiles(limit: 2);
+      final rest = await link.shortFiles(after: first.next, limit: 2);
+      expect(
+        [
+          ...first.files,
+          ...rest.files,
+        ].map((f) => f.path.display.split('/').last),
+        unorderedEquals(['a.txt', 'b.txt', 'c.txt']),
+      );
+      expect(rest.next, isNull);
+
+      // Well before `status` would be read again unasked.
+      watched.renameSync('${agent.folder.path}/away');
+      final missing = await until<Live>(
+        link,
+        (s) => s.status.problems.isNotEmpty,
+      );
+      expect(missing.status.problems.single.kind, ProblemKind.folderMissing);
     },
   );
 

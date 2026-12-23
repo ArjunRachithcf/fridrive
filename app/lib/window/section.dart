@@ -10,8 +10,8 @@ enum Section {
   search(
     'Search',
     until:
-        'Until it is, “fri files” with a few letters of a File\'s path '
-        'finds it from a terminal.',
+        'Until it is, “fri files” with a few letters of its path '
+        'finds a file from a terminal.',
   ),
   review(
     'Review',
@@ -22,20 +22,20 @@ enum Section {
   history(
     'History',
     until:
-        'Until it is, “fri versions” in a terminal lists the Versions of a '
-        'File, and “fri restore” brings one back.',
+        'Until it is, “fri versions” in a terminal lists the versions of a '
+        'file, and “fri restore” brings one back.',
   ),
   devices(
     'Devices',
     until:
-        'Until it is, “fri devices” in a terminal lists the Devices, and '
-        '“fri status” the Stores.',
+        'Until it is, “fri devices” in a terminal lists your devices, and '
+        '“fri status” the places with copies.',
   ),
   rules(
     'Rules',
     until:
-        'Until it is, “fri rules” in a terminal shows the Rule, and the '
-        'Files short of it.',
+        'Until it is, “fri rules” in a terminal shows how many copies each '
+        'file should have, and which files lack some.',
   );
 
   const Section(this.label, {this.until});
