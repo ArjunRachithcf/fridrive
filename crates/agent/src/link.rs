@@ -2074,13 +2074,13 @@ impl Serving {
             let Some(old) = replaces else {
                 return Ok((facts, None));
             };
-            let removed = view.read(Removed).map_err(|e| e.to_string())?;
-            if removed.contains(&old) {
-                return Ok((facts, Some(Cost::default())));
-            }
+            // As the one approving saw it, removed already or not.
             let cost = crate::without_device(view, old).map_err(|e| e.message)?;
-            facts.extend(crate::library::removal(view, old)?);
-            facts.extend(crate::library::name_carried(view, old, device)?);
+            let removed = view.read(Removed).map_err(|e| e.to_string())?;
+            if !removed.contains(&old) {
+                facts.extend(crate::library::removal(view, old)?);
+                facts.extend(crate::library::name_carried(view, old, device)?);
+            }
             Ok::<_, String>((facts, Some(cost)))
         };
         let cost =

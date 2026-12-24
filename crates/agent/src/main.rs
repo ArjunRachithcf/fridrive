@@ -1691,11 +1691,10 @@ impl Agent {
             // One no longer asking is refused as that below.
             Some(library)
                 if seen.is_some()
-                    && let Some(cost) = library.catalog.look(|view| {
-                        cost_of_joining(library, view, |a| {
-                            link::digits(&a.code) == link::digits(&code)
-                        })
-                    })?
+                    && let Some(asking) = (library.links.asking_to_join().into_iter())
+                        .find(|a| link::digits(&a.code) == link::digits(&code))
+                    && let cost = (library.catalog)
+                        .look(|view| cost_of_joining(view, library.device, &asking))?
                     && seen.as_ref() != Some(&cost.seen) =>
             {
                 return Err(changed_since());
@@ -2058,10 +2057,11 @@ impl Agent {
             lost,
             seen,
         } = parse(params)?;
+        let folder = as_recorded(&named);
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let removed = decide(&library.catalog, |view| {
-            let (id, place) = removable_store(view, &named)?;
+            let (id, place) = removable_store(view, &named, &folder)?;
             let cost = cost_of_store(view, id)?;
             as_seen(&seen, &cost.seen)?;
             if cost.versions_lost > 0 && !lost {
@@ -2095,25 +2095,33 @@ impl Agent {
     /// they decide on it; the step itself takes `Cost::seen` back.
     async fn cost(&self, params: Value) -> Result<Value, RpcError> {
         let of: CostOf = parse(params)?;
+        let folder = match &of {
+            CostOf::Store(store) => as_recorded(store),
+            _ => PathBuf::new(),
+        };
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let cost = library.catalog.look(|view| match of {
+        let (catalog, this) = (&library.catalog, library.device);
+        let cost = match of {
             CostOf::Device(device) => {
-                cost_of_device(view, removable(view, library.device, &device)?)
+                catalog.look(|view| cost_of_device(view, removable(view, this, &device)?))
             }
-            CostOf::Store(store) => cost_of_store(view, removable_store(view, &store)?.0),
+            CostOf::Store(store) => {
+                catalog.look(|view| cost_of_store(view, removable_store(view, &store, &folder)?.0))
+            }
             CostOf::Joining(device) => {
-                cost_of_joining(library, view, |a| a.device.to_string() == device)?.ok_or_else(
-                    || {
+                let asking = (library.links.asking_to_join().into_iter())
+                    .find(|a| a.device.to_string() == device)
+                    .ok_or_else(|| {
                         rpc_error(
                             RpcError::NOT_FOUND,
                             Reason::NoSuchJoinRequest,
                             "no Device with this key is asking to join",
                         )
-                    },
-                )
+                    })?;
+                catalog.look(|view| cost_of_joining(view, this, &asking))
             }
-        })?;
+        }?;
         to_value(cost)
     }
 
@@ -2856,18 +2864,28 @@ fn named_device(view: &View, given: &str) -> Result<DeviceId, RpcError> {
     }
 }
 
-/// The Store `named` as `status` shows it, or by its id or the start of it,
-/// and where it is, to be retired; never a Vault.
-fn removable_store(view: &View, named: &str) -> Result<(StoreId, StoreEntry), RpcError> {
+/// The folder `named` as the Agent records it, if it is there. A disk may be
+/// slow to say, so this is asked before the Catalog is held.
+fn as_recorded(named: &str) -> PathBuf {
+    let given = named.trim();
+    std::fs::canonicalize(given).unwrap_or_else(|_| PathBuf::from(given))
+}
+
+/// The Store `named` as `status` shows it, which is `folder` as recorded, or
+/// by its id or the start of it, and where it is, to be retired; never a
+/// Vault.
+fn removable_store(
+    view: &View,
+    named: &str,
+    folder: &Path,
+) -> Result<(StoreId, StoreEntry), RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     let given = named.trim();
     let id = given.to_lowercase();
-    // A folder that is there is compared as the Agent records it.
-    let path = std::fs::canonicalize(given).unwrap_or_else(|_| PathBuf::from(given));
     let matching: Vec<&StoreRecord> = (stores.iter())
         .filter(|s| {
             let place = match &s.kind {
-                StoreKind::LocalDisk { path: p, .. } => *p == path || p == Path::new(given),
+                StoreKind::LocalDisk { path, .. } => path == folder || path == Path::new(given),
                 StoreKind::Proton { folder, .. } => folder == given,
                 StoreKind::Vault { .. } => false,
             };
@@ -2995,24 +3013,16 @@ fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
     Ok(cost)
 }
 
-/// What approving the one request `is` finds costs; `None` if there is none.
-fn cost_of_joining(
-    library: &Library,
-    view: &View,
-    is: impl Fn(&link::Asking) -> bool,
-) -> Result<Option<Cost>, RpcError> {
-    let Some(asking) = library.links.asking_to_join().into_iter().find(is) else {
-        return Ok(None);
-    };
+/// What approving the request `asking` costs, on the Device `this`.
+fn cost_of_joining(view: &View, this: DeviceId, asking: &link::Asking) -> Result<Cost, RpcError> {
     let mut cost = match asking.replaces {
         Some(old) => without_device(view, old)?,
         None => Cost::default(),
     };
     let stores = view.read(Stores).map_err(internal)?;
-    cost.stores
-        .extend(given_up(&stores, &asking.stores, library.device));
+    cost.stores.extend(given_up(&stores, &asking.stores, this));
     cost.seen = joining_mark(asking.device, asking.replaces, &asking.code, &cost)?;
-    Ok(Some(cost))
+    Ok(cost)
 }
 
 /// The mark of `cost` as that of letting in `device` with `code`.

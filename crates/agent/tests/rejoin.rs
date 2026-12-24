@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
 use fridrive_protocol::{
-    Approve, Client, ClientError, CostOf, Health, Next, ProblemKind, Reason, RpcError, Rule,
-    Status, StopKind, socket_path,
+    Approve, Client, ClientError, CostOf, Health, JoinCode, Next, ProblemKind, Reason, RpcError,
+    Rule, Status, StopKind, socket_path,
 };
 use fridrive_store::{LocalDisk, catalog_copies};
 
@@ -336,6 +336,87 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rule(&a).await, Some(1));
+}
+
+/// A Device whose Library another joined, which has a Store on a disk and
+/// stopped, as its Catalog was rolled back; that one asks the first to join
+/// again in its own place.
+async fn one_asking_in_its_place(root: &Path) -> (RunningAgent, RunningAgent, JoinCode) {
+    let [a_home, b_home, backup, disk] = ["a", "b", "backup", "disk"].map(|name| root.join(name));
+    std::fs::create_dir(&disk).unwrap();
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    let mut b_client = b.client().await;
+    b_client.add_store(&disk, true).await.unwrap();
+    drop((b_client, b));
+    copy(&b_home, &backup);
+    let b = start(&b_home).await;
+    let mut b_client = b.client().await;
+    let three = Rule {
+        min_copies: 3,
+        media: 1,
+        offsite: 0,
+    };
+    b_client.set_rule(three).await.unwrap();
+    wait_until("A holds B's Rule", async || rule(&a).await == Some(3)).await;
+    drop((b_client, b));
+    restore_catalog(&backup, &b_home);
+    let b = start(&b_home).await;
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+    let ticket = a.client().await.invite().await.unwrap().ticket;
+    let asked = b.client().await.join(&ticket).await.unwrap();
+    assert!(asked.replaces.is_some());
+    (a, b, asked)
+}
+
+/// An approval that names no Device to replace reads the Catalog, and so
+/// does the cost of one: many of both at once never wait for each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn approvals_and_their_costs_asked_at_once_are_all_answered() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, _b, asked) = one_asking_in_its_place(root.path()).await;
+    let asking = status(&a).await.joins_asked.remove(0).device;
+    let mut clients = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let (mut client, code) = (a.client().await, asked.code.clone());
+        clients.spawn(async move {
+            for _ in 0..2000 {
+                let refused = client.approve(&code, None).await.unwrap_err();
+                assert_eq!(rpc_code(refused), RpcError::JOIN_FAILED);
+            }
+        });
+        let (mut client, of) = (a.client().await, CostOf::Joining(asking.clone()));
+        clients.spawn(async move {
+            for _ in 0..2000 {
+                client.cost(&of).await.unwrap();
+            }
+        });
+    }
+    let all = tokio::time::timeout(Duration::from_secs(90), clients.join_all()).await;
+    assert!(all.is_ok(), "the Agent stopped answering");
+}
+
+/// A Device removed before it is replaced costs in the end what was shown:
+/// its Stores are given up either way.
+#[tokio::test]
+async fn replacing_a_device_already_removed_costs_what_was_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, _b, asked) = one_asking_in_its_place(root.path()).await;
+    let mut client = a.client().await;
+    let old = asked.replaces.unwrap();
+    client.remove_device(&old).await.unwrap();
+    let asking = client.status().await.unwrap().joins_asked.remove(0).device;
+    let shown = client.cost(&CostOf::Joining(asking)).await.unwrap();
+    assert_eq!(shown.stores.len(), 1, "the disk of the Device removed");
+    let approve = Approve {
+        code: asked.code,
+        replacing: Some(old),
+        seen: Some(shown.seen.clone()),
+    };
+    let approved = client.approve_as(approve).await.unwrap();
+    assert_eq!(approved.cost, Some(shown));
 }
 
 /// What replacing a Device costs is counted again as it is removed, as the
