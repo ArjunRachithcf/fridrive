@@ -462,7 +462,9 @@ async fn restoring_into_a_missing_watched_folder_is_refused_and_trashes_nothing(
     assert_eq!(e.data.as_ref().unwrap().path, Some(folder.clone()));
     assert!(e.message.contains("is missing"), "{}", e.message);
     assert!(!folder.exists(), "the watched folder was recreated");
-    // `status` says it as data: the folder missing, to add again.
+    // `status` says it as data: the folder missing, to add again. It does
+    // once the Agent looked there, which the restore does not wait for.
+    wait_until_missing(&agent).await;
     let status = agent.client().await.status().await.unwrap();
     let missing = (status.why_incomplete.iter())
         .find(|p| p.kind == ProblemKind::FolderMissing)
