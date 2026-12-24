@@ -83,8 +83,9 @@ commands:
                  On a Device that stopped with no other Device to approve
                  it joining again, it replaces the old Device
   add <folder>   watch a folder and keep a Version of every saved change,
-                 but for caches (as `node_modules`, Python environments and
-                 folders a tool marked with a CACHEDIR.TAG), files programs
+                 but for caches (as `node_modules`, the `bin`, `include`,
+                 `lib` and `lib64` of a Python environment, and folders a
+                 tool marked with a CACHEDIR.TAG), files programs
                  write while they work (as `.tmp`, `.part` and `~` files)
                  and symbolic links
   skipped [<folder>]

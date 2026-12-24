@@ -516,7 +516,7 @@ Also:
 1. Folders skipped by name alone, at any depth: `node_modules`, `__pycache__`, `.cache`, `.next`, `.gradle`, `DerivedData`, `.tmp`. These names are only ever made by tools.
 2. `target`, `tmp`, `venv`, `.venv` and `Caches` are no longer skipped by name. Instead a folder is skipped by what it holds or where it is:
    - a folder holding a file `CACHEDIR.TAG` that starts with `Signature: 8a477f597d28d172789f06886806bc55` (the cache directory tag that cargo writes into `target`, and other tools into their caches);
-   - a folder holding a file `pyvenv.cfg` (a Python environment, whatever it is called);
+   - `bin`, `include`, `lib` and `lib64` directly in a folder holding a file `pyvenv.cfg` (a Python environment, whatever it is called and whatever the file holds): what tools put there. Everything else in that folder is recorded, the `pyvenv.cfg` too;
    - a folder named `Caches` directly inside a folder named `Library` (the Mac's).
 3. Files skipped: unchanged (`excluded_file`). They are files that programs write while they work.
 4. FriDrive's own storage and the leftovers of its own restores and gets are skipped as today and are not reported.
@@ -537,32 +537,37 @@ Also:
 **Edge cases.**
 
 - `excluded` is asked for any changed path and looks at every folder above it. The checks of point 2 read the file system for each of those folders. That is a few `stat` calls per change; do not add a cache of them unless a test shows the need.
-- A `CACHEDIR.TAG` or `pyvenv.cfg` that comes into a watched folder, or goes from it, makes the Agent look at that folder again: it is skipped and listed, or recorded again and off the list, its Files with the ids and history they had. On Linux a folder skipped since it was first looked at is not watched, so there a mark that goes is seen at the next look at a folder above it, or at the next start. Accept that.
+- A `CACHEDIR.TAG` that comes into a watched folder, or goes from it, makes the Agent look at that folder again, and a `pyvenv.cfg` at the four folders beside it: they are skipped and listed, or recorded again and off the list, the Files found there with the ids and history they had. On Linux a folder skipped whole since it was first looked at is not watched, so there a `CACHEDIR.TAG` that goes is seen at the next look at a folder above it, or at the next start. Accept that.
 - Restoring a File that changed since its folder became skipped is refused (`folder_skipped`): what is there now is not recorded, so it is not overwritten. The refusal names `fri get`.
-- A folder that was recorded before and is skipped now (it holds a `CACHEDIR.TAG` under a name that was not on the old list): its Files stay in the Library as they are and get no new Versions. They are not put in the Trash: `trash_gone_below` asks whether a path is gone from the disk, not whether it is skipped. Check that with a test.
+- **Nothing that happens in a skipped folder makes a File count as deleted** (decided by Arjun). A File recorded before its folder became skipped stays in the Library with its history and gets no new Versions, also when its file is deleted there, or when that folder or one above it is renamed or moved: no Trash, no question in the Review queue. A File whose file the person moves into a skipped folder on the same disk stays too, as it is still on disk: before a File gone from its path goes to the Trash, the Agent looks for its inode in the skipped folders, unless the watcher said it was deleted.
+- The Source keeps that as a mark, `unrecorded`, on the File's row in `seen` (last seen where nothing is recorded), so it holds across a stop of the Agent and missed events. `trash_gone_below`, the one place that trashes, leaves marked rows alone, and they keep their inode. Only recording the File again takes the mark away.
+- When the folder is no longer skipped, a File found there keeps its id and history, at its new path if the folder was renamed, by the rules for a move after the Agent was stopped (inode, size and modified time). One not found then stays in the Library, as when it went is not known.
+- Accepted: a File really deleted in a skipped folder stays listed, and there is no command yet that puts a File in the Trash.
 - A link to a folder is one entry; it is never followed.
 - Paths that are not UTF-8 go on the wire as other paths do (`wire_path`).
 
 **Tests.** In `crates/agent/tests/folders.rs`, through the socket:
 
 - `Sales/target/q4.xlsx`, `notes/tmp/a.txt`, `proj/venv/readme.txt` (no `pyvenv.cfg`) and `Library2/Caches/x` are recorded: `files` lists them. (Fails today.)
-- A folder with a valid `CACHEDIR.TAG`, one with `pyvenv.cfg`, `Library/Caches`, `node_modules`, a file `draft.docx~` and a symbolic link are not recorded, `add` returns `skipped == 6`, and `skipped` lists exactly those six with their kinds.
+- A folder with a valid `CACHEDIR.TAG`, the `bin` beside a `pyvenv.cfg`, `Library/Caches`, `node_modules`, a file `draft.docx~` and a symbolic link are not recorded, `add` returns `skipped == 6`, and `skipped` lists exactly those six with their kinds.
 - A `CACHEDIR.TAG` with other content does not make its folder skipped.
 - A skipped file that is deleted leaves the list after the next look; `status.skipped` follows.
-- A folder recorded first and then given a `CACHEDIR.TAG`: after a restart its Files are still in the Library and not in the Trash.
+- A folder recorded first and then given a `CACHEDIR.TAG`: after a restart its Files are still in the Library and not in the Trash, also once deleted there, and once the folder or one above it is renamed, with the Agent running and stopped; with the tag gone, those found keep their ids.
+- A File moved into `node_modules` stays; one deleted in the same moment goes to the Trash.
+- A `folders.sqlite` without the mark gets it at the start, with its Files kept.
 - `fri` tests of the three texts.
 
 **ADRs and docs.** The module docs of `folders.rs`. `USAGE`: `skipped`, and under `add` one sentence on what is skipped. The getting-started guide (ticket 18) lists the rules.
 
 **Out of scope.** A way for the person to include a skipped folder or to skip one of their own (a known limit). Guarding `fri add /` or a home folder with network mounts. The app showing the skipped list.
 
-**Arjun's Library.** No format change. On upgrade, folders in his watched folders named `target`, `tmp`, `venv`, `.venv` or `Caches` that do not match point 2 are recorded for the first time at the next start, which can be a lot of data: say so in the pull request, so he can look with `fri skipped` on the old build's behaviour in mind and move such folders first if he wants. Ticket 10's reserve guards his disk once it is in.
+**Arjun's Library.** No format change in the Catalog. `folders.sqlite` gets the column `unrecorded` at the first start (`ALTER TABLE ... ADD COLUMN`, no rebuild, every row unmarked); the first look then marks the Files below each folder it skips, before anything goes to the Trash. On upgrade, folders in his watched folders named `target`, `tmp`, `venv`, `.venv` or `Caches` that do not match point 2 are recorded for the first time at the next start, which can be a lot of data: say so in the pull request, so he can look with `fri skipped` on the old build's behaviour in mind and move such folders first if he wants. Ticket 10's reserve guards his disk once it is in.
 
 - [ ] `Sales/target/q4.xlsx` gets a Copy
-- [ ] A cargo `target`, a Python environment and `node_modules` are still left out
+- [ ] A cargo `target`, the `bin`, `include`, `lib` and `lib64` of a Python environment, and `node_modules` are still left out
 - [ ] `fri add` says how many items were not recorded; `fri skipped` names each with why; `fri status` gives the count
 - [ ] Symbolic links are in that list
-- [ ] Nothing already in the Library goes to the Trash because it is skipped now
+- [ ] Nothing already in the Library goes to the Trash because it is skipped now, or because of what happens in a skipped folder
 
 ---
 
@@ -632,7 +637,7 @@ Also:
 
 1. **A call `folders`** returns every watched folder: `{ folder, missing: bool, files: u64, skipped: u64 }`, by path. `files` is how many Files the Library holds at paths below it, counted as `add` counts them; `skipped` is ticket 07's count below it.
 2. **A call `remove_folder { folder }`** stops watching it. The folder must be one that was added, by its exact resolved path (`Reason::NoSuchFolder`, `NOT_FOUND`, otherwise, with the message "{folder} is not a watched folder; `fri folders` lists them" — the Agent names no command per ADR 0026, so the reason carries it and `fri` words the command). In the Source, on its own thread, through a new `Msg`: delete the row from `folders`, synced as `add` syncs its row; take it out of `self.folders`, `folder_volumes`, `missing` and the shared `added` list; stop watching it and everything below it; drop what is kept for paths below it in `later`, `deferred`, `retry`, `new_keys`, the problems and ticket 07's skipped entries. The call answers once that is done.
-3. **Nothing in the Library changes.** The folder's Files stay Files, with every Version and every Copy, exactly as if this Device had gone to sleep: they are not put in the Trash, no change is recorded in the Catalog, and the rows in `seen` stay. They stay at home on this Device (`at_home`), so this Vault keeps its Copies of them. New saves in the folder are no longer recorded. Adding the folder again later picks up where it left off: unchanged files are not read again, changed ones get a new Version.
+3. **Nothing in the Library changes.** The folder's Files stay Files, with every Version and every Copy, exactly as if this Device had gone to sleep: they are not put in the Trash, no change is recorded in the Catalog, and the rows in `seen` stay, those that no remaining watched folder covers marked `unrecorded` (ticket 07's mark: last seen where nothing is recorded), so that a File deleted while un-watched does not go to the Trash when the folder is added again. They stay at home on this Device (`at_home`), so this Vault keeps its Copies of them. New saves in the folder are no longer recorded. Adding the folder again later picks up where it left off: unchanged files are not read again, changed ones get a new Version.
 4. **`fri folders`** prints one line per folder: the path, then "{n} Files", then ", {m} skipped" when not zero, then " (missing)" when it is. With none: "No folder is watched yet; `fri add <folder>` watches one."
 5. **`fri unwatch <folder>`** prints:
 
@@ -654,7 +659,7 @@ Also:
 - Add two folders, save a File in each; `folders` lists both with one File each. Un-watch the first: `folders` lists only the second; the first folder's File is still in `files`, not in the Trash, with its Version and its Vault Copy; a new save in the first folder makes no new Version (wait as the tests wait for a save, then check); a save in the second still does.
 - Restart the Agent: the first folder is still not watched.
 - Add the first folder again: the unchanged File gets no new Version, the changed one gets one.
-- Delete the un-watched folder from disk: its Files do not go to the Trash.
+- Delete the un-watched folder from disk: its Files do not go to the Trash. Delete one File in it and add the folder again: that File does not either.
 - Inner and outer watched folders, each un-watched in turn, as in the edge case.
 - `remove_folder` of a path that was never added is refused with `NoSuchFolder`.
 - `fri` tests of the texts; protocol wire tests of the two calls.
@@ -663,7 +668,7 @@ Also:
 
 **Out of scope.** Taking a folder's Files out of the Library (to the Trash or for good). Listing or un-watching folders in the app.
 
-**Arjun's Library.** `folders.sqlite` keeps its tables; nothing is migrated.
+**Arjun's Library.** `folders.sqlite` keeps its tables; nothing is migrated beyond ticket 07's mark.
 
 - [ ] `fri folders` lists every watched folder with its Files
 - [ ] `fri unwatch <folder>` stops recording there, at once and after a restart, and loses nothing: every File, Version and Copy stays
@@ -1210,7 +1215,7 @@ Adapt the names to the Vault's calls as they are; the behaviour is what matters.
 Each has a default. Work goes on with the default; an answer that differs changes only the ticket named.
 
 1. **Copies in a removed Device's disk or Proton Store (ticket 03).** Default: they do not count until a Device takes the Store over, and `fri status` says how. The other way is to keep counting them and raise an Alert. The default is chosen because no Device checks such a Store, so counting it is saying "safe" on no evidence, and a lost laptop's disk would count for good; the price is Copies made again elsewhere when a takeover comes late.
-2. **What is skipped (ticket 07).** Default: `target`, `tmp`, `venv`, `.venv` and `Caches` are no longer skipped by name; a folder is skipped when it carries a cache tag or a `pyvenv.cfg`, or is `Library/Caches`. On his own Devices this records some folders for the first time. The other way keeps the names and only reports them.
+2. **What is skipped (ticket 07).** Default: `target`, `tmp`, `venv`, `.venv` and `Caches` are no longer skipped by name; a folder is skipped when it carries a cache tag, is `Library/Caches`, or is the `bin`, `include`, `lib` or `lib64` of a Python environment (beside a `pyvenv.cfg`), whose other files are recorded. Decided by Arjun: nothing that happens in a skipped folder makes a File count as deleted, so one really deleted there stays listed. On his own Devices this records some folders for the first time. The other way keeps the names and only reports them.
 3. **The reserve (ticket 10).** Default: a tenth of FriDrive's own disk, 5 GiB at most, and `fri add` refuses a folder that does not fit before recording anything.
 4. **The no-Copy Alert (ticket 04).** Default: only for a File's newest Version, not for Files in the Trash or older Versions, after 10 minutes. Wider would mean an Alert that can never end for a Version lost for good.
 5. **Command names.** Defaults: `fri trash`, `fri folders`, `fri unwatch`, `fri skipped`, `fri status --problems`, `fri restore … --at now`.
@@ -1331,7 +1336,7 @@ This list becomes `docs/known-limits.md` (ticket 18) and is kept true at every r
 
 **Known gaps**
 
-- Some folders and files are never recorded (caches, temporary files, symbolic links); `fri skipped` lists them, and there is no way yet to include one or to skip one of your own.
+- Some folders and files are never recorded (caches, temporary files, symbolic links); `fri skipped` lists them, and there is no way yet to include one or to skip one of your own. A File recorded before its folder was skipped, or moved into one, stays in the Library even once its file is deleted there.
 - `fri add` of `/`, of a whole home folder, or of a folder with network mounts in it is not guarded against; add the folders you mean.
 - A restored file gets back its contents, its mode and its modified time, not its owner, ACLs or extended attributes. A mode changed without the contents changing is recorded at the next change of contents.
 - A File whose newest Version lost every Copy, while the file is still in its folder, is not stored again by itself; change and save it.

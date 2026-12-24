@@ -1955,7 +1955,7 @@ pub struct SkippedEntry {
 #[serde(rename_all = "snake_case")]
 pub enum SkippedKind {
     /// A folder only tools make or that a tool marked as its cache, as a
-    /// package or build folder or a Python environment.
+    /// package or build folder or the `lib` of a Python environment.
     CacheFolder,
     /// A file a program writes while it works, named as those are.
     TemporaryFile,

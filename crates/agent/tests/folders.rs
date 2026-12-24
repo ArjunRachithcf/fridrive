@@ -211,15 +211,16 @@ async fn built_in_exclusions_are_skipped() {
     std::fs::write(folder.join(".next"), "a file, kept").unwrap();
     let agent = started_with_library(&home).await;
 
+    // The three, and the `pyvenv.cfg`.
     agent.client().await.add(folder).await.unwrap();
-    agent.wait_for(3, 3).await;
+    agent.wait_for(4, 4).await;
 
     std::fs::create_dir_all(folder.join("project/node_modules/new")).unwrap();
     std::fs::write(folder.join("project/node_modules/new/x.js"), "skipped").unwrap();
     std::fs::write(folder.join("project/target/debug/app"), "rebuilt").unwrap();
     std::fs::write(folder.join("project/.lib.rs.swp"), "skipped").unwrap();
     std::fs::write(folder.join("project/lib.rs"), "pub fn f() {}").unwrap();
-    agent.wait_for(4, 4).await;
+    agent.wait_for(5, 5).await;
 }
 
 /// What cargo and other tools write into their caches, as `CACHEDIR.TAG`.
@@ -281,7 +282,10 @@ async fn what_is_skipped_is_listed_with_why() {
         folder.join("built/debug/app~"),
         "in a skipped folder, not told apart",
     );
-    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    write(
+        folder.join("env/pyvenv.cfg"),
+        "recorded, as what else is in it",
+    );
     write(folder.join("env/bin/activate"), "x");
     write(folder.join("draft.docx~"), "x");
     write(folder.join("draft.docx"), "kept");
@@ -296,7 +300,7 @@ async fn what_is_skipped_is_listed_with_why() {
     let agent = started_with_library(&home).await;
     let mut client = agent.client().await;
     let watched = client.add(&folder).await.unwrap().unwrap();
-    assert_eq!((watched.files, watched.skipped), (1, 6));
+    assert_eq!((watched.files, watched.skipped), (2, 6));
     let watched = client.add(&other).await.unwrap().unwrap();
     assert_eq!((watched.files, watched.skipped), (0, 1));
 
@@ -305,7 +309,7 @@ async fn what_is_skipped_is_listed_with_why() {
         ("app/node_modules", SkippedKind::CacheFolder),
         ("built", SkippedKind::CacheFolder),
         ("draft.docx~", SkippedKind::TemporaryFile),
-        ("env", SkippedKind::CacheFolder),
+        ("env/bin", SkippedKind::CacheFolder),
         ("link", SkippedKind::Link),
     ]
     .map(|(path, kind)| (folder.join(path), kind));
@@ -358,61 +362,118 @@ async fn the_skipped_list_follows_the_folder() {
     agent.wait_until(|s| (s.skipped, s.files) == (0, 1)).await;
 
     // Watched on its own, a folder skipped in another is skipped no more.
-    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    write(folder.join("env/CACHEDIR.TAG"), CACHE_TAG);
     agent.client().await.add(&folder).await.unwrap();
     assert_eq!(agent.status().await.skipped, 1);
     let env = folder.join("env");
     agent.client().await.add(&env).await.unwrap();
     assert_eq!(agent.status().await.skipped, 0);
-    assert!(agent.paths(false).await.contains(&env.join("pyvenv.cfg")));
+    assert!(agent.paths(false).await.contains(&env.join("CACHEDIR.TAG")));
+}
+
+/// The ids of the Files at a path, by that path.
+async fn ids(agent: &RunningAgent) -> std::collections::BTreeMap<PathBuf, String> {
+    let list = agent.client().await.files().await.unwrap();
+    list.files.into_iter().map(|f| (f.path, f.id)).collect()
+}
+
+/// Waits until exactly `paths`, below `folder`, are listed with nothing in
+/// the Trash and nothing asked, and fails if they are not.
+async fn wait_for_paths(agent: &RunningAgent, folder: &Path, paths: &[&str]) {
+    let wanted: Vec<PathBuf> = paths.iter().map(|p| folder.join(p)).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (listed, trashed) = (agent.paths(false).await, agent.paths(true).await);
+        if listed == wanted && trashed.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "listed {listed:?}, trashed {trashed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(agent.status().await.questions, 0);
 }
 
 #[tokio::test]
 async fn files_recorded_before_their_folder_was_skipped_stay_in_the_library() {
     let (_root, home, folder) = dirs();
-    write(folder.join("built/a.txt"), "a");
-    write(folder.join("built/deleted.txt"), "deleted");
-    write(folder.join("built/moved.txt"), "moved");
-    write(folder.join("env/b.txt"), "b");
+    let names = [
+        "built/a.txt",
+        "built/deleted.txt",
+        "built/moved.txt",
+        "env/bin/b.txt",
+    ];
+    for name in names {
+        write(folder.join(name), name);
+    }
     let agent = started_with_library(&home).await;
     agent.client().await.add(&folder).await.unwrap();
     agent.wait_for(4, 4).await;
     drop(agent);
+    // As an Agent from before it noted where Files were skipped left it.
+    rusqlite::Connection::open(home.join("folders.sqlite"))
+        .unwrap()
+        .execute_batch("ALTER TABLE seen DROP COLUMN unrecorded")
+        .unwrap();
 
     // Skipped from the next start on, as after an update.
     write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
     write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
     std::fs::write(folder.join("built/a.txt"), "a, edited").unwrap();
+    let mut all = names.to_vec();
+    all.push("env/pyvenv.cfg");
     for _ in 0..2 {
         let agent = start(&home).await;
         agent.client().await.add(&folder).await.unwrap();
-        assert_eq!(agent.paths(true).await, [] as [PathBuf; 0]);
-        let kept = [
-            "built/a.txt",
-            "built/deleted.txt",
-            "built/moved.txt",
-            "env/b.txt",
-        ];
-        assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+        wait_for_paths(&agent, &folder, &all).await;
         let status = agent.status().await;
-        assert_eq!((status.versions, status.skipped), (4, 2));
+        assert_eq!((status.versions, status.skipped), (5, 2));
     }
 
-    // One moved out is still that File; one deleted goes to the Trash.
+    // One moved out is still that File; one deleted stays, while the Agent
+    // runs and after.
     let agent = start(&home).await;
     agent.client().await.add(&folder).await.unwrap();
+    let before = ids(&agent).await;
     std::fs::rename(folder.join("built/moved.txt"), folder.join("moved.txt")).unwrap();
     std::fs::remove_file(folder.join("built/deleted.txt")).unwrap();
+    let left = [
+        "built/a.txt",
+        "built/deleted.txt",
+        "env/bin/b.txt",
+        "env/pyvenv.cfg",
+        "moved.txt",
+    ];
+    wait_for_paths(&agent, &folder, &left).await;
+    assert_eq!(
+        ids(&agent).await[&folder.join("moved.txt")],
+        before[&folder.join("built/moved.txt")]
+    );
+    agent.client().await.add(&folder).await.unwrap();
+    wait_for_paths(&agent, &folder, &left).await;
+    drop(agent);
+    // The whole folder gone while the Agent is stopped is no other.
+    std::fs::remove_dir_all(folder.join("built")).unwrap();
+    std::fs::remove_dir_all(folder.join("env/bin")).unwrap();
+    let agent = start(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    wait_for_paths(&agent, &folder, &left).await;
+    assert_eq!(agent.status().await.versions, 5);
+
+    // Saved again where it was, it is that File's next Version.
+    let before = ids(&agent).await;
+    write(folder.join("built/deleted.txt"), "written again");
+    agent.wait_for(5, 6).await;
+    assert_eq!(ids(&agent).await, before);
+    // Recorded again, so deleting it now is deleting it.
+    std::fs::remove_file(folder.join("built/deleted.txt")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !agent.paths(false).await.contains(&folder.join("moved.txt")) {
-        assert!(Instant::now() < deadline, "never moved");
+    while agent.paths(true).await != [folder.join("built/deleted.txt")] {
+        assert!(Instant::now() < deadline, "never in the Trash");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    agent.client().await.add(&folder).await.unwrap();
-    assert_eq!(agent.paths(true).await, [folder.join("built/deleted.txt")]);
-    let kept = ["built/a.txt", "env/b.txt", "moved.txt"];
-    assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
-    assert_eq!(agent.status().await.versions, 4);
 }
 
 #[tokio::test]
@@ -429,71 +490,222 @@ async fn a_folder_marked_while_watched_is_skipped_and_said_at_once() {
     // that File, so it is a new one.
     std::fs::write(folder.join("built/a.txt"), "another text").unwrap();
     std::fs::rename(folder.join("built/a.txt"), folder.join("out.txt")).unwrap();
-    agent.wait_until(|s| s.versions == 3).await;
-    assert_eq!(
-        agent.paths(false).await,
-        ["built/a.txt", "built/b.txt", "out.txt"].map(|p| folder.join(p))
-    );
+    let left = ["built/a.txt", "built/b.txt", "out.txt"];
+    wait_for_paths(&agent, &folder, &left).await;
     agent.client().await.add(&folder).await.unwrap();
-    assert_eq!(agent.paths(true).await, [folder.join("built/a.txt")]);
+    wait_for_paths(&agent, &folder, &left).await;
+}
+
+/// A skipped folder, or one above it, renamed with the Agent running and
+/// stopped: its Files stay, and are found again once it is not skipped.
+#[tokio::test]
+async fn a_skipped_folder_renamed_keeps_its_files() {
+    for stopped in [false, true] {
+        let (_root, home, folder) = dirs();
+        for name in ["proj/built/a.txt", "proj/built/gone.txt", "proj/c.txt"] {
+            write(folder.join(name), name);
+        }
+        let mut agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        let before = ids(&agent).await;
+        // Marked only while stopped too: that it is skipped is then first
+        // seen at its new place.
+        if stopped {
+            drop(agent.child.kill().and_then(|()| agent.child.wait()));
+        }
+        write(folder.join("proj/built/CACHEDIR.TAG"), CACHE_TAG);
+        if stopped {
+            std::fs::rename(folder.join("proj/built"), folder.join("proj/out")).unwrap();
+            std::fs::rename(folder.join("proj"), folder.join("work")).unwrap();
+            agent = start(&home).await;
+        } else {
+            agent.wait_until(|s| s.skipped == 1).await;
+            std::fs::rename(folder.join("proj/built"), folder.join("proj/out")).unwrap();
+            // Its new place is seen before what is above it moves too.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while agent.skipped().await[..] != [(folder.join("proj/out"), SkippedKind::CacheFolder)]
+            {
+                assert!(Instant::now() < deadline, "never seen at its new place");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            std::fs::rename(folder.join("proj"), folder.join("work")).unwrap();
+        }
+        let kept = ["proj/built/a.txt", "proj/built/gone.txt", "work/c.txt"];
+        wait_for_paths(&agent, &folder, &kept).await;
+        agent.client().await.add(&folder).await.unwrap();
+        wait_for_paths(&agent, &folder, &kept).await;
+
+        // No longer skipped: what is there is found, with its history.
+        std::fs::remove_file(folder.join("work/out/gone.txt")).unwrap();
+        std::fs::remove_file(folder.join("work/out/CACHEDIR.TAG")).unwrap();
+        agent.client().await.add(&folder).await.unwrap();
+        let kept = ["proj/built/gone.txt", "work/c.txt", "work/out/a.txt"];
+        wait_for_paths(&agent, &folder, &kept).await;
+        let after = ids(&agent).await;
+        for (was, is) in [
+            ("proj/built/a.txt", "work/out/a.txt"),
+            ("proj/built/gone.txt", "proj/built/gone.txt"),
+            ("proj/c.txt", "work/c.txt"),
+        ] {
+            assert_eq!(after[&folder.join(is)], before[&folder.join(was)], "{was}");
+        }
+        assert_eq!(agent.status().await.versions, 3);
+    }
+}
+
+/// Files moved into a folder that is skipped, one of them in a folder, are
+/// still on disk, so they stay; others deleted meanwhile do not.
+#[tokio::test]
+async fn a_file_moved_into_a_skipped_folder_stays_in_the_library() {
+    for stopped in [false, true] {
+        let (_root, home, folder) = dirs();
+        for name in ["a.txt", "deleted.txt", "other.txt", "sub/b.txt"] {
+            write(folder.join(name), name);
+        }
+        write(folder.join("node_modules/pkg/index.js"), "x");
+        let mut agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        let before = ids(&agent).await;
+        if stopped {
+            drop(agent.child.kill().and_then(|()| agent.child.wait()));
+        }
+        let away = folder.join("node_modules/pkg");
+        std::fs::rename(folder.join("a.txt"), away.join("renamed.txt")).unwrap();
+        std::fs::rename(folder.join("sub"), away.join("sub")).unwrap();
+        std::fs::remove_file(folder.join("deleted.txt")).unwrap();
+        if stopped {
+            agent = start(&home).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while agent.paths(true).await != [folder.join("deleted.txt")] {
+            assert!(Instant::now() < deadline, "never in the Trash");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        agent.client().await.add(&folder).await.unwrap();
+        assert_eq!(agent.paths(true).await, [folder.join("deleted.txt")]);
+        let kept = ["a.txt", "other.txt", "sub/b.txt"];
+        assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+
+        // Moved back out, each is the File it was; and another File moved
+        // to where one was listed stays itself.
+        std::fs::rename(away.join("sub/b.txt"), folder.join("b.txt")).unwrap();
+        std::fs::rename(folder.join("other.txt"), folder.join("a.txt")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = ids(&agent).await;
+            if now.get(&folder.join("b.txt")) == before.get(&folder.join("sub/b.txt"))
+                && now.get(&folder.join("a.txt")) == before.get(&folder.join("other.txt"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{now:?}, before {before:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(agent.paths(true).await, [folder.join("deleted.txt")]);
+        let status = agent.status().await;
+        assert_eq!((status.versions, status.questions), (4, 0));
+    }
+}
+
+/// Only what a tool puts in a Python environment is skipped, whatever its
+/// `pyvenv.cfg` holds, also in the watched folder itself.
+#[tokio::test]
+async fn a_python_environment_is_skipped_only_where_its_tools_write() {
+    let (_root, home, folder) = dirs();
+    let listed = [
+        "app.py",
+        "lib/deep/bin/kept.txt",
+        "pyvenv.cfg",
+        "src/lib/kept.txt",
+    ];
+    write(folder.join("app.py"), "x");
+    write(folder.join("src/lib/kept.txt"), "x");
+    write(folder.join("lib/deep/bin/kept.txt"), "x");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.status().await.skipped, 0);
+
+    write(folder.join("pyvenv.cfg"), "");
+    let skipped = |names: &[&str]| -> Vec<(PathBuf, SkippedKind)> {
+        (names.iter())
+            .map(|n| (folder.join(n), SkippedKind::CacheFolder))
+            .collect()
+    };
+    agent.wait_until(|s| s.skipped == 1).await;
+    assert_eq!(agent.skipped().await, skipped(&["lib"]));
+    for name in ["bin", "include", "lib64"] {
+        write(folder.join(name).join("x"), "x");
+    }
+    agent.wait_until(|s| s.skipped == 4).await;
+    assert_eq!(
+        agent.skipped().await,
+        skipped(&["bin", "include", "lib", "lib64"])
+    );
+    wait_for_paths(&agent, &folder, &listed).await;
+
+    // The four are looked at again once it goes.
+    std::fs::remove_file(folder.join("pyvenv.cfg")).unwrap();
+    agent.wait_until(|s| (s.skipped, s.files) == (0, 7)).await;
+    assert!(agent.paths(false).await.contains(&folder.join("lib64/x")));
 }
 
 /// Both marks, coming and going while their folder is watched.
 #[tokio::test]
 async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
-    for (mark, text) in [
-        ("CACHEDIR.TAG", CACHE_TAG),
-        ("pyvenv.cfg", "home = /usr/bin"),
+    for (mark, text, place) in [
+        ("built/CACHEDIR.TAG", CACHE_TAG, "built"),
+        ("env/pyvenv.cfg", "home = /usr/bin", "env/lib"),
     ] {
         let (_root, home, folder) = dirs();
+        let place = folder.join(place);
+        let mark = folder.join(mark);
         for name in ["edited.txt", "deleted.txt", "same.txt"] {
-            write(folder.join("built").join(name), name);
+            write(place.join(name), name);
         }
         let agent = started_with_library(&home).await;
         agent.client().await.add(&folder).await.unwrap();
-        let edited = folder.join("built/edited.txt");
-        let before = agent.client().await.versions(&edited).await.unwrap();
+        let before = ids(&agent).await;
 
-        write(folder.join("built").join(mark), text);
+        write(mark.clone(), text);
         agent.wait_until(|s| s.skipped == 1).await;
         assert_eq!(
             agent.skipped().await,
-            [(folder.join("built"), SkippedKind::CacheFolder)]
+            [(place.clone(), SkippedKind::CacheFolder)]
         );
-        std::fs::write(&edited, "edited while skipped").unwrap();
-        std::fs::remove_file(folder.join("built/deleted.txt")).unwrap();
-        write(folder.join("built/new/new.txt"), "new");
-        // Recorded after those were seen, so none of them was.
-        write(folder.join("later.txt"), "later");
-        agent
-            .wait_until(|s| (s.files, s.versions, s.skipped) == (4, 4, 1))
-            .await;
-
-        std::fs::remove_file(folder.join("built").join(mark)).unwrap();
-        agent
-            .wait_until(|s| (s.versions, s.skipped) == (6, 0))
-            .await;
-        // Whatever was deleted goes to the Trash once the rest is recorded.
+        std::fs::write(place.join("edited.txt"), "edited while skipped").unwrap();
+        std::fs::remove_file(place.join("deleted.txt")).unwrap();
+        write(place.join("new/new.txt"), "new");
+        std::fs::remove_file(&mark).unwrap();
+        // The one deleted meanwhile stays, as when it went is not known.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while agent.paths(true).await != [folder.join("built/deleted.txt")] {
+        let kept = ["deleted.txt", "edited.txt", "new/new.txt", "same.txt"];
+        while agent.paths(false).await != kept.map(|p| place.join(p)) {
+            assert!(Instant::now() < deadline, "{:?}", agent.paths(false).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(agent.status().await.skipped, 0);
+        assert!(!agent.paths(true).await.contains(&place.join("deleted.txt")));
+        let after = ids(&agent).await;
+        for (path, id) in &before {
+            assert_eq!(&after[path], id);
+        }
+        let edited = (agent.client().await)
+            .versions(&place.join("edited.txt"))
+            .await
+            .unwrap();
+        assert_eq!(edited.versions.len(), 2);
+
+        // And it is watched, new folders too.
+        let versions = agent.status().await.versions;
+        write(place.join("new/new.txt"), "edited");
+        agent.wait_until(|s| s.versions == versions + 1).await;
+        // Found again, one deleted now is deleted.
+        std::fs::remove_file(place.join("same.txt")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !agent.paths(true).await.contains(&place.join("same.txt")) {
             assert!(Instant::now() < deadline, "never in the Trash");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let kept = [
-            "built/edited.txt",
-            "built/new/new.txt",
-            "built/same.txt",
-            "later.txt",
-        ];
-        assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
-        let after = agent.client().await.versions(&edited).await.unwrap();
-        assert_eq!(after.id, before.id);
-        assert_eq!(after.versions.len(), 2);
-        assert_eq!(after.versions[0].id, before.versions[0].id);
-
-        // And it is watched, new folders too.
-        write(folder.join("built/new/new.txt"), "edited");
-        agent.wait_until(|s| s.versions == 7).await;
     }
 }
 

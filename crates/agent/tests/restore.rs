@@ -877,7 +877,8 @@ async fn a_file_changed_since_its_folder_became_skipped_is_not_overwritten() {
     let file = built.join("a.txt");
     std::fs::write(&file, "recorded").unwrap();
     let agent = watching(&home, &folder).await;
-    std::fs::write(built.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    std::fs::write(built.join("CACHEDIR.TAG"), tag).unwrap();
     std::fs::write(&file, "changed since").unwrap();
 
     let restored = agent.client().await.restore(&file, u64::MAX).await;

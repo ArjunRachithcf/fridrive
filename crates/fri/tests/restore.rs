@@ -153,13 +153,13 @@ fn restore_before_the_file_existed_or_at_a_bad_time_fails_clearly() {
 fn restore_into_a_folder_skipped_now_says_so_and_names_get() {
     let root = tempfile::tempdir().unwrap();
     let (home, folder) = (root.path().join("home"), root.path().join("watched"));
-    let env = folder.join("env");
+    let env = folder.join("env/bin");
     std::fs::create_dir_all(&env).unwrap();
     let env = env.canonicalize().unwrap();
     let file = env.join("notes.txt");
     std::fs::write(&file, "notes").unwrap();
     let _agent = watching(&home, &folder);
-    std::fs::write(env.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::write(folder.join("env/pyvenv.cfg"), "home = /usr/bin").unwrap();
     std::fs::write(&file, "changed since").unwrap();
 
     let (path, dir) = (file.display(), env.display());

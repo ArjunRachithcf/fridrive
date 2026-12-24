@@ -59,14 +59,22 @@
 //! it. FriDrive's own storage and the leftovers of its restores and gets
 //! are left out of the list, as are sockets, pipes and devices.
 //!
-//! A folder may be marked after its Files were recorded: they stay in the
-//! Library as they are, get no new Versions, and go to the Trash only once
-//! they are gone from the disk, which the next look at the whole watched
-//! folder finds. Once the mark is gone, the folder is looked at again as one
-//! that changed unwatched. That is noticed at once in a folder that was
-//! watched before it was marked, or is watched as part of a whole tree;
-//! on Linux, one skipped since it was first looked at is not watched, and
-//! waits for the next look at a folder it is in.
+//! In a Python environment, a folder with a `pyvenv.cfg`, only what tools
+//! put there is skipped: its own `bin`, `include`, `lib` and `lib64`.
+//!
+//! Nothing that happens in a skipped folder makes a File count as deleted.
+//! A File recorded before its folder was skipped stays in the Library as it
+//! is and gets no new Versions, also once its file is deleted there, or the
+//! folder, or one above it, is renamed; so does one whose file was moved into
+//! a skipped folder, which is looked for there by its inode before it is
+//! taken for deleted. Its row in `seen` is marked `unrecorded`, and only a
+//! look that finds it where Files are recorded takes the mark away. It then
+//! keeps its identity, by its path or, moved, as after a stop of the Agent.
+//!
+//! Once a folder's mark is gone, it is looked at again as one that changed
+//! unwatched. That is noticed at once in a folder that is watched; on Linux,
+//! one skipped whole since it was first looked at is not, and waits for the
+//! next look at a folder it is in.
 //!
 //! # The Trash and restoring
 //!
@@ -74,7 +82,8 @@
 //! it goes to the Trash. Anything saved at its path again puts it back.
 //!
 //! A disk that is not connected is missing, not deleted, and when unsure,
-//! nothing goes to the Trash. Disks are told apart by their volume id (see
+//! nothing goes to the Trash. Nor does one last seen in a skipped folder (see
+//! above). Disks are told apart by their volume id (see
 //! `volume_of`), never by device numbers, which change across reboots and
 //! with plug order:
 //!
@@ -101,7 +110,7 @@ use std::fs::{FileType, Metadata};
 use std::io::Read;
 use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -135,12 +144,15 @@ const CACHE_FOLDERS: &[&str] = &[
 /// mark the folder it is in as a cache (<https://bford.info/cachedir/>).
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-/// The files that mark the folder they are in (`cache_folder`).
+/// The files that mark the folder they are in as a cache, or as a Python
+/// environment (`cache_folder`).
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 const PYVENV_CFG: &str = "pyvenv.cfg";
+/// The folders of a Python environment that tools fill.
+const PYVENV_FOLDERS: &[&str] = &["bin", "include", "lib", "lib64"];
 
 /// Whether the folder `dir` is skipped: by its name, as the Mac's
-/// `Library/Caches`, as a Python environment, whatever it is called, or as
+/// `Library/Caches`, as one of `PYVENV_FOLDERS` in a Python environment, or as
 /// one marked with `CACHE_TAG`.
 fn cache_folder(dir: &Path) -> bool {
     let named = |dir: Option<&Path>, name: &str| {
@@ -148,11 +160,10 @@ fn cache_folder(dir: &Path) -> bool {
             .is_some_and(|n| n == OsStr::new(name))
     };
     // Only a file is opened: a pipe would never answer.
-    let holds =
-        |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+    let is_file = |path: PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
     let tagged = || {
         let mut start = Vec::new();
-        holds(CACHEDIR_TAG)
+        is_file(dir.join(CACHEDIR_TAG))
             && std::fs::File::open(dir.join(CACHEDIR_TAG))
                 .and_then(|tag| tag.take(CACHE_TAG.len() as u64).read_to_end(&mut start))
                 .is_ok()
@@ -160,7 +171,10 @@ fn cache_folder(dir: &Path) -> bool {
     };
     CACHE_FOLDERS.iter().any(|name| named(Some(dir), name))
         || (named(Some(dir), "Caches") && named(dir.parent(), "Library"))
-        || holds(PYVENV_CFG)
+        || (PYVENV_FOLDERS.iter().any(|name| named(Some(dir), name))
+            && dir
+                .parent()
+                .is_some_and(|env| is_file(env.join(PYVENV_CFG))))
         || tagged()
 }
 
@@ -258,10 +272,12 @@ pub struct Folders {
 }
 
 enum Msg {
-    /// Paths the watcher reported; `renamed` when they were renamed or moved.
+    /// Paths the watcher reported; `renamed` when they were renamed or moved,
+    /// `deleted` when they were deleted.
     Changed {
         paths: Vec<PathBuf>,
         renamed: bool,
+        deleted: bool,
     },
     /// The watcher lost events; look at every watched folder again.
     Rescan,
@@ -357,6 +373,7 @@ impl Folders {
             deferred: HashMap::new(),
             retry: BTreeMap::new(),
             renamed: BTreeSet::new(),
+            deleted: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -611,25 +628,30 @@ fn open_index(path: &Path) -> Result<Connection, String> {
                  modified_ms INTEGER NOT NULL,
                  changed_ns  INTEGER NOT NULL,
                  volume      BLOB,
+                 -- 1 when it was last where nothing is recorded, as in a
+                 -- skipped folder, else NULL: that it is gone from its path
+                 -- does not say it was deleted, and its dev and ino are kept.
+                 unrecorded  INTEGER,
                  UNIQUE (dev, ino)
              );",
         )
-        .and_then(|()| add_column(&index, "folders", "volume"))
-        .and_then(|()| add_column(&index, "seen", "volume"))
+        .and_then(|()| add_column(&index, "folders", "volume", "BLOB"))
+        .and_then(|()| add_column(&index, "seen", "volume", "BLOB"))
+        .and_then(|()| add_column(&index, "seen", "unrecorded", "INTEGER"))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(index)
 }
 
-/// Adds a BLOB column to a table made before it existed. Rows from
-/// before it hold NULL: unknown.
-fn add_column(index: &Connection, table: &str, column: &str) -> rusqlite::Result<()> {
+/// Adds a column to a table made before it existed, leaving its rows as they
+/// are. Rows from before it hold NULL.
+fn add_column(index: &Connection, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
     let has: bool = index.query_row(
         &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
         [column],
         |r| r.get(0),
     )?;
     if !has {
-        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} BLOB"))?;
+        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
     }
     Ok(())
 }
@@ -808,6 +830,15 @@ fn being_written(stat: Stat) -> bool {
     (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
 }
 
+/// Whether the file `meta` is of was made after `changed_ns`, when another
+/// with its inode was last seen, so it only reuses that inode. Unknown, as on
+/// a file system that keeps no such time, is no.
+fn made_after(meta: &Metadata, changed_ns: i64) -> bool {
+    (meta.created().ok())
+        .and_then(|made| made.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|made| changed_ns >= 0 && made.as_nanos() as i64 > changed_ns)
+}
+
 /// A regular file found by a look.
 struct Found {
     path: PathBuf,
@@ -859,6 +890,8 @@ struct Seen {
     present: bool,
     /// The id of the volume it was last seen on, if known.
     volume: Option<Vec<u8>>,
+    /// Whether it was last where nothing is recorded.
+    unrecorded: bool,
 }
 
 impl Seen {
@@ -874,6 +907,7 @@ impl Seen {
             changed_ns: r.get(4)?,
             present: r.get(5)?,
             volume: r.get(6)?,
+            unrecorded: r.get(7)?,
         })
     }
 
@@ -882,7 +916,8 @@ impl Seen {
     }
 }
 
-const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume";
+const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume, \
+     unrecorded IS NOT NULL";
 
 struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
@@ -923,6 +958,8 @@ struct Source {
     retry: BTreeMap<PathBuf, (Instant, Duration)>,
     /// Paths in the current burst that the watcher reported renamed.
     renamed: BTreeSet<PathBuf>,
+    /// Paths in the current burst that the watcher reported deleted.
+    deleted: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -943,6 +980,7 @@ impl Source {
                 Ok(event) if event.need_rescan() => Msg::Rescan,
                 Ok(event) => Msg::Changed {
                     renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    deleted: matches!(event.kind, EventKind::Remove(_)),
                     paths: event.paths,
                 },
                 Err(e) => {
@@ -994,15 +1032,25 @@ impl Source {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             match msg {
-                Ok(Msg::Changed { mut paths, renamed }) => {
-                    // A folder is looked at again when it may have been
-                    // marked, or be marked no more.
-                    let marks: Vec<PathBuf> = (paths.iter())
-                        .filter(|p| {
-                            (p.file_name()).is_some_and(|n| n == CACHEDIR_TAG || n == PYVENV_CFG)
+                Ok(Msg::Changed {
+                    mut paths,
+                    renamed,
+                    deleted,
+                }) => {
+                    // What a mark is about is looked at again when it may
+                    // have come or gone.
+                    let marked: Vec<PathBuf> = (paths.iter())
+                        .filter_map(|p| Some((p.file_name()?, p.parent()?)))
+                        .flat_map(|(name, dir)| match name {
+                            name if name == CACHEDIR_TAG => vec![dir.to_owned()],
+                            name if name == PYVENV_CFG => {
+                                PYVENV_FOLDERS.iter().map(|f| dir.join(f)).collect()
+                            }
+                            _ => Vec::new(),
                         })
-                        .filter_map(|p| p.parent().map(Path::to_owned))
-                        .filter(|dir| !self.folders.contains(dir))
+                        .filter(|dir| {
+                            !self.folders.contains(dir) && std::fs::symlink_metadata(dir).is_ok()
+                        })
                         .collect();
                     // Excluded paths, such as a build writing into
                     // `target`, never start or prolong a burst.
@@ -1016,7 +1064,7 @@ impl Source {
                             }
                         }
                     });
-                    if paths.is_empty() && marks.is_empty() {
+                    if paths.is_empty() && marked.is_empty() {
                         continue;
                     }
                     if changed.is_empty() {
@@ -1025,7 +1073,10 @@ impl Source {
                     if renamed {
                         self.renamed.extend(paths.iter().cloned());
                     }
-                    paths.extend(marks);
+                    if deleted {
+                        self.deleted.extend(paths.iter().cloned());
+                    }
+                    paths.extend(marked);
                     changed.extend(paths);
                     if since.elapsed() >= MOST_DELAY {
                         self.look_at_changes(&mut changed);
@@ -1183,7 +1234,7 @@ impl Source {
         // reuse; done last, so Files moved unwatched have claimed theirs.
         for folder in present {
             if let Err(e) = self
-                .trash_gone_below(&folder)
+                .trash_gone_below(&folder, false)
                 .and_then(|()| self.forget_inodes_gone_below(&folder))
             {
                 eprintln!("fridrive-agent: {e}");
@@ -1194,6 +1245,7 @@ impl Source {
 
     fn look_at_changes(&mut self, changed: &mut BTreeSet<PathBuf>) {
         let renamed = std::mem::take(&mut self.renamed);
+        let deleted = std::mem::take(&mut self.deleted);
         let mut names = Names::default();
         let (here, gone): (Vec<_>, Vec<_>) = std::mem::take(changed)
             .into_iter()
@@ -1224,15 +1276,17 @@ impl Source {
         // and is not taken for deleted.
         for folder in &kept {
             if let Err(e) = self
-                .trash_gone_below(folder)
+                .trash_gone_below(folder, false)
                 .and_then(|()| self.forget_inodes_gone_below(folder))
             {
                 eprintln!("fridrive-agent: {e}");
             }
         }
         for path in &gone {
+            let deleted =
+                deleted.contains(path) && !path.ancestors().any(|above| renamed.contains(above));
             if let Err(e) = self
-                .trash_gone_below(path)
+                .trash_gone_below(path, deleted)
                 .and_then(|()| self.forget_inodes_below(path))
             {
                 eprintln!("fridrive-agent: {e}");
@@ -1380,15 +1434,86 @@ impl Source {
         if std::fs::symlink_metadata(&path).is_err() {
             return self.forget_skipped(&path);
         }
-        if lock(&self.skipped).insert(path.clone(), why) != Some(why)
-            && why == SkippedKind::CacheFolder
-        {
+        let first = lock(&self.skipped).insert(path.clone(), why) != Some(why);
+        if why != SkippedKind::CacheFolder {
+            return;
+        }
+        // A folder in it may be watched on its own.
+        let watched =
+            |p: &Path| (self.folders.iter()).any(|f| f.starts_with(&path) && p.starts_with(f));
+        if let Err(e) = self.mark_unrecorded_below(&path, watched) {
+            eprintln!("fridrive-agent: {e}");
+        }
+        if first {
             self.forget_skipped(&path);
-            // A folder in it may be watched on its own.
-            let watched =
-                |p: &Path| (self.folders.iter()).any(|f| f.starts_with(&path) && p.starts_with(f));
             lock(&self.problems).retain(|(p, _), _| !p.starts_with(&path) || watched(p));
         }
+    }
+
+    /// Marks the Files last seen below the skipped folder `folder` as
+    /// `unrecorded`, but those in a folder `watched` on its own.
+    fn mark_unrecorded_below(
+        &self,
+        folder: &Path,
+        watched: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        let fail = |e: rusqlite::Error| format!("cannot update folders.sqlite: {e}");
+        // Everything that starts with `<folder>/`, found by the index on
+        // `path`, as this runs for every skipped folder at every look.
+        let from = [folder.as_os_str().as_bytes(), b"/"].concat();
+        let to = [folder.as_os_str().as_bytes(), b"0"].concat();
+        let mut stmt = (self.index)
+            .prepare_cached(
+                "SELECT file, path FROM seen
+                 WHERE path > ?1 AND path < ?2 AND unrecorded IS NULL",
+            )
+            .map_err(fail)?;
+        let rows: Vec<([u8; 16], Vec<u8>)> = stmt
+            .query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect())
+            .map_err(fail)?;
+        (rows.into_iter())
+            .filter(|(_, path)| !watched(Path::new(OsStr::from_bytes(path))))
+            .try_for_each(|(file, _)| self.mark_unrecorded(FileId(file)))
+    }
+
+    /// Marks `file` as last seen where nothing is recorded; `remember` takes
+    /// the mark away.
+    fn mark_unrecorded(&self, file: FileId) -> Result<(), String> {
+        (self.index)
+            .prepare_cached("UPDATE seen SET unrecorded = 1 WHERE file = ?1")
+            .and_then(|mut stmt| stmt.execute([file.0.as_slice()]))
+            .map(drop)
+            .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+    }
+
+    /// Which of `wanted`, files by their device and inode with the change
+    /// time each was last seen with, are in a skipped folder now. Reads
+    /// the names in every skipped folder, so only asked when a File's path
+    /// is gone and it may have been moved.
+    fn in_skipped_folders(&self, wanted: &HashMap<(u64, u64), i64>) -> HashSet<(u64, u64)> {
+        let inodes: HashSet<u64> = wanted.keys().map(|(_, ino)| *ino).collect();
+        let mut folders: Vec<PathBuf> = (lock(&self.skipped).iter())
+            .filter(|(_, why)| **why == SkippedKind::CacheFolder)
+            .map(|(folder, _)| folder.clone())
+            .collect();
+        let mut found = HashSet::new();
+        while found.len() < wanted.len()
+            && let Some(folder) = folders.pop()
+        {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                } else if inodes.contains(&entry.ino())
+                    && let Ok(meta) = entry.metadata()
+                    && let Some(&changed_ns) = wanted.get(&(meta.dev(), meta.ino()))
+                    && !made_after(&meta, changed_ns)
+                {
+                    found.insert((meta.dev(), meta.ino()));
+                }
+            }
+        }
+        found
     }
 
     /// Forgets each path at or below `path` noted as skipped, unless it is
@@ -1559,9 +1684,12 @@ impl Source {
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
         // Whether a File held here is still there is unknown without its
-        // note, so a File known by its inode takes its path.
+        // note, or when it was last seen there unrecorded, so a File known
+        // by its inode takes its path.
         let held_here = match held {
-            Some(file) => self.seen(file)?.map_or(elsewhere, |seen| seen.present),
+            Some(file) => self
+                .seen(file)?
+                .map_or(elsewhere, |seen| seen.present && !seen.unrecorded),
             None => false,
         };
         let moved_file = match held_here {
@@ -1803,7 +1931,7 @@ impl Source {
         let Some(seen) = seen else {
             return Ok(None);
         };
-        let mut unwatched = self.after_a_gap;
+        let mut unwatched = self.after_a_gap || seen.unrecorded;
         if let Some(was) = &seen.path {
             if was == path {
                 return Ok(None);
@@ -1869,7 +1997,7 @@ impl Source {
             .map_err(|e| e.to_string())
     }
 
-    /// Notes that `file` is at `path` and looks like `stat`.
+    /// Notes that `file` is recorded at `path` and looks like `stat`.
     fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
         let volume = volume_of(path);
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
@@ -1894,7 +2022,8 @@ impl Source {
                  ON CONFLICT (file) DO UPDATE
                  SET path = excluded.path, dev = excluded.dev, ino = excluded.ino,
                      size = excluded.size, modified_ms = excluded.modified_ms,
-                     changed_ns = excluded.changed_ns, volume = excluded.volume",
+                     changed_ns = excluded.changed_ns, volume = excluded.volume,
+                     unrecorded = NULL",
                 params![
                     file,
                     path,
@@ -1912,7 +2041,8 @@ impl Source {
     }
 
     /// Files last seen at or below `folder` whose path no longer holds
-    /// their inode give it up: they were deleted or moved unwatched.
+    /// their inode give it up: they were deleted or moved unwatched. Those
+    /// `unrecorded` keep it, as they may be found again.
     fn forget_inodes_gone_below(&self, folder: &Path) -> Result<(), String> {
         let exact = folder.as_os_str().as_bytes();
         let mut prefix = exact.to_vec();
@@ -1922,7 +2052,7 @@ impl Source {
             .index
             .prepare(
                 "SELECT file, path, dev, ino FROM seen
-                 WHERE dev IS NOT NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
+                 WHERE dev IS NOT NULL AND unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
         let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = stmt
@@ -1947,7 +2077,8 @@ impl Source {
     }
 
     /// Files whose path at or below `path` is gone, and that no look has
-    /// found elsewhere, give up their inode: a new file may reuse it.
+    /// found elsewhere, give up their inode: a new file may reuse it. Those
+    /// `unrecorded` keep it, as they may be found again.
     fn forget_inodes_below(&self, path: &Path) -> Result<(), String> {
         let exact = path.as_os_str().as_bytes();
         let mut prefix = exact.to_vec();
@@ -1955,7 +2086,7 @@ impl Source {
         self.index
             .execute(
                 "UPDATE seen SET dev = NULL, ino = NULL
-                 WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
+                 WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
                 params![exact, prefix.len() as i64, prefix],
             )
             .map(drop)
@@ -1969,7 +2100,10 @@ impl Source {
     /// another volume. A path that cannot be looked at (in a folder without
     /// permission) is not taken for gone. Files already in the Trash stay
     /// there unchanged.
-    fn trash_gone_below(&self, path: &Path) -> Result<(), String> {
+    ///
+    /// Files `unrecorded` never go to the Trash; unless `deleted` says that
+    /// `path` was seen deleted, those found in a skipped folder are marked so.
+    fn trash_gone_below(&self, path: &Path, deleted: bool) -> Result<(), String> {
         if self
             .folders
             .iter()
@@ -1984,21 +2118,23 @@ impl Source {
         let mut stmt = self
             .index
             .prepare(
-                "SELECT file, path, volume FROM seen
-                 WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
+                "SELECT file, path, volume, dev, ino, changed_ns FROM seen
+                 WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
-        let rows: Vec<(Vec<u8>, Vec<u8>, Option<Volume>)> = stmt
+        type Row = (Vec<u8>, Vec<u8>, Option<Volume>, Option<(i64, i64)>, i64);
+        let rows: Vec<Row> = stmt
             .query_map(params![exact, prefix.len() as i64, prefix], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                let inode = r.get::<_, Option<i64>>(3)?.zip(r.get(4)?);
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, inode, r.get(5)?))
             })
             .and_then(|rows| rows.collect())
             .map_err(fail)?;
         let mut names = Names::default();
         let mut volumes: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-        let facts = rows
+        let gone: Vec<Row> = rows
             .into_iter()
-            .filter(|(_, path, volume)| {
+            .filter(|(_, path, volume, ..)| {
                 let path = Path::new(OsStr::from_bytes(path));
                 let gone = match std::fs::symlink_metadata(path) {
                     // On a case-insensitive volume, another spelling.
@@ -2015,10 +2151,23 @@ impl Source {
                     .as_ref()
                     == Some(volume)
             })
-            .map(|(file, _, _)| Fact::FileTrashed {
-                file: FileId(file.try_into().unwrap_or([0; 16])),
-            })
             .collect();
+        let inode = |(dev, ino): (i64, i64)| (dev as u64, ino as u64);
+        let wanted: HashMap<(u64, u64), i64> = match deleted {
+            true => HashMap::new(),
+            false => (gone.iter())
+                .filter_map(|(.., at, changed_ns)| Some((inode((*at)?), *changed_ns)))
+                .collect(),
+        };
+        let moved = self.in_skipped_folders(&wanted);
+        let mut facts = Vec::new();
+        for (file, _, _, at, _) in gone {
+            let file = FileId(file.try_into().unwrap_or([0; 16]));
+            match at.is_some_and(|at| moved.contains(&inode(at))) {
+                true => self.mark_unrecorded(file)?,
+                false => facts.push(Fact::FileTrashed { file }),
+            }
+        }
         self.record(facts)
     }
 
@@ -2283,6 +2432,10 @@ impl Source {
         }
         self.record(facts)?;
         self.remember(file, &path, stat)?;
+        // Restored where nothing is recorded, it is `unrecorded` again.
+        if let Some(excluded) = self.excluded_above(&path) {
+            self.skip(excluded);
+        }
         Ok(restored)
     }
 
