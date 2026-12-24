@@ -229,7 +229,9 @@ List<Notice> notices(Live live, DateTime now) {
           when !status.alerts.any((a) => a.store == store.id && _away(a.kind)))
         Notice(
           Tone.waiting,
-          'FriDrive cannot use ${names.store(store)} now',
+          failing.kind == FailingKind.unchecked
+              ? 'FriDrive cannot check the copies on ${names.store(store)} now'
+              : 'FriDrive cannot use ${names.store(store)} now',
           [
             'This began ${ago(failing.sinceMs, now)}. The copies already '
                 'there still count.',
@@ -406,6 +408,7 @@ String whyAway(Failing failing) => switch (failing.kind) {
   FailingKind.full => 'It is full',
   FailingKind.signedOut => 'It is signed out',
   FailingKind.unreachable => 'It cannot be reached',
+  FailingKind.unchecked => 'Its copies cannot be checked',
   FailingKind.other => 'It cannot be used',
 };
 
@@ -429,6 +432,9 @@ String remedy(Failing failing, StoreStatus store, {bool here = false}) {
       'Proton Drive is signed out. Sign in ${here ? 'here' : 'under Devices'}.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
+    FailingKind.unchecked =>
+      'FriDrive cannot read a list of files there. New copies are still put '
+          'there, and FriDrive tries again by itself.',
     FailingKind.other =>
       'FriDrive tries again by itself. It got this answer: '
           '${failing.why}',
@@ -489,7 +495,9 @@ Notice _alert(
       ],
     ),
     AlertKind.storeFailing => (
-      'New copies cannot be put on $place',
+      store?.failing?.kind == FailingKind.unchecked
+          ? 'The copies on $place cannot be checked'
+          : 'New copies cannot be put on $place',
       ['This began $since. The copies already there still count.', ?toDo],
     ),
     AlertKind.catalogCopyFailing => (

@@ -1627,6 +1627,9 @@ pub enum FailingKind {
     /// Another Device cannot be reached, as when it is asleep or off the
     /// network.
     Unreachable,
+    /// The Store fails to give a Catalog Copy, so the Copies there cannot be
+    /// checked. It is used all the same, and they still count.
+    Unchecked,
     /// Anything else, or a kind this client does not know.
     #[default]
     #[serde(other)]
@@ -1668,8 +1671,9 @@ pub struct Alert {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
-    /// Copies cannot be put in `Alert::store`, for over a day; `why` says
-    /// what the Store answered.
+    /// Copies cannot be put in `Alert::store`, or those there cannot be
+    /// checked (`FailingKind::Unchecked`), for over a day; `why` says what
+    /// the Store answered.
     StoreFailing,
     /// `Alert::store` has not been reached since `since_ms`, and is retired
     /// at `AlertData::retire_ms` at the earliest unless it comes back; the

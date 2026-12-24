@@ -102,6 +102,10 @@ struct Kept {
     /// The Stores there that refuse Catalog Copies, by Store id.
     #[serde(default)]
     catalogs: BTreeMap<String, Refused>,
+    /// The Stores there whose checks cannot be done, as they fail to give a
+    /// Catalog Copy, by Store id.
+    #[serde(default)]
+    checks: BTreeMap<String, Outage>,
 }
 
 /// Since when a Store there refuses Catalog Copies, and what it said last.
@@ -168,7 +172,7 @@ impl Health {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         // The waits are not kept: a Store failing before is tried at once.
-        for outage in kept.stores.values_mut() {
+        for outage in kept.stores.values_mut().chain(kept.checks.values_mut()) {
             outage.retry_ms = None;
         }
         Health(Arc::new(Inner {
@@ -276,12 +280,18 @@ impl Health {
         (link.last_sync_ms, link.failing.map(Failing::from))
     }
 
-    /// Since when this Device cannot use `store`, if it cannot, and when it
-    /// is tried next, if that is still to come.
+    /// Since when this Device cannot use `store`, or check it, if it cannot,
+    /// and when it is tried next, if that is still to come. While both fail,
+    /// what fails for the whole Store is said, since the first of them.
     pub fn store(&self, store: StoreId) -> Option<Failing> {
-        let mut failing = (self.lock().stores.get(&store.to_string()))
-            .cloned()
-            .map(Failing::from)?;
+        let id = store.to_string();
+        let (used, checked) = {
+            let kept = self.lock();
+            (kept.stores.get(&id).cloned(), kept.checks.get(&id).cloned())
+        };
+        let since_ms = (used.iter().chain(&checked)).map(|o| o.since_ms).min()?;
+        let mut failing = Failing::from(used.or(checked)?);
+        failing.since_ms = since_ms;
         failing.retry_ms = failing.retry_ms.filter(|&ms| ms > now_ms());
         Some(failing)
     }
@@ -368,6 +378,26 @@ impl Health {
         let refused = self.lock().catalogs.get(&store.to_string()).cloned()?;
         (now_ms().saturating_sub(refused.since_ms) >= after)
             .then_some((refused.since_ms, refused.why))
+    }
+
+    /// A check of `store`, which is there, could not be done, for `why`, and
+    /// is tried again at `retry_ms`. Only a check that goes through clears
+    /// it, whatever is put there meanwhile. Returns whether that is news.
+    pub fn check_failed(&self, store: StoreId, why: &str, retry_ms: u64) -> bool {
+        self.change(|kept| {
+            let mut outage = kept.checks.remove(&store.to_string());
+            let news = failed(&mut outage, FailingKind::Unchecked, why);
+            let mut outage = outage.expect("set");
+            outage.retry_ms = Some(retry_ms);
+            kept.checks.insert(store.to_string(), outage);
+            news
+        })
+    }
+
+    /// A check of `store` went through. Returns whether they failed until
+    /// now.
+    pub fn check_went_through(&self, store: StoreId) -> bool {
+        self.change(|kept| kept.checks.remove(&store.to_string()).is_some())
     }
 
     /// Whether `device` is passed over when choosing which Device fetches a
@@ -526,6 +556,7 @@ impl Health {
         self.change(|kept| {
             kept.stores.retain(|id, _| keep.contains(id));
             kept.catalogs.retain(|id, _| keep.contains(id));
+            kept.checks.retain(|id, _| keep.contains(id));
         });
     }
 
@@ -600,7 +631,7 @@ impl Kept {
                 o.seen_ms = None;
                 o.noticed_ms = o.noticed_ms.map(|_| 0);
             }
-            (devices, stores, kept.catalogs.clone())
+            (devices, stores, kept.catalogs.clone(), kept.checks.clone())
         };
         failures(self) == failures(other)
     }
@@ -619,7 +650,9 @@ fn kind_of(why: &fridrive_store::Error) -> FailingKind {
         Error::Unusable(Unusable::TakesNoWrites, _) => FailingKind::TakesNoWrites,
         Error::Unusable(Unusable::Full, _) => FailingKind::Full,
         Error::SignedOut => FailingKind::SignedOut,
-        Error::Differs(_) | Error::Stopped | Error::Failed(_) => FailingKind::Other,
+        Error::Differs(_) | Error::Stopped | Error::NoCatalogCopy(_) | Error::Failed(_) => {
+            FailingKind::Other
+        }
     }
 }
 
@@ -734,6 +767,37 @@ mod tests {
         health.store_put_failed(store);
         assert!(health.store_reached(store));
         assert!(!Health::open(path).put_failing(store));
+    }
+
+    #[test]
+    fn a_failed_check_is_kept_since_it_began_until_one_goes_through() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let store = StoreId::new();
+        let kept = serde_json::json!({"since_ms": 1, "kind": "unchecked", "why": "no answer"});
+        std::fs::write(
+            &path,
+            serde_json::json!({"checks": {store.to_string(): kept}}).to_string(),
+        )
+        .unwrap();
+        let health = Health::open(path);
+        assert!(!health.check_failed(store, "no answer", now_ms() + 60_000));
+        assert!(health.store(store).unwrap().retry_ms.is_some());
+
+        // A put that fails is what is said, with no later beginning; used
+        // again, the Store still cannot be checked.
+        let full = fridrive_store::Error::Unusable(fridrive_store::Unusable::Full, "full".into());
+        assert!(health.store_failed(store, &full));
+        let failing = |kind| {
+            let failing = health.store(store).unwrap();
+            assert_eq!((failing.kind, failing.since_ms), (kind, 1));
+        };
+        failing(FailingKind::Full);
+        assert!(health.store_reached(store));
+        failing(FailingKind::Unchecked);
+
+        assert!(health.check_went_through(store));
+        assert_eq!(health.store(store), None);
     }
 
     #[test]

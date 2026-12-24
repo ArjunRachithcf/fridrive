@@ -11,11 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
-    Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
-    HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION,
-    PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason, Restored, Review,
-    RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind, StoreAdded,
-    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    Alert, AlertKind, Client, ClientError, Event, Failing, FailingKind, FileList, FileVersions,
+    Got, Health, HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait,
+    PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason,
+    Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind,
+    StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -1365,7 +1365,7 @@ async fn added(
         true => "Already keeping",
         false => "Keeping",
     };
-    let failing = failing("cannot be used", added.store.failing.as_ref());
+    let failing = store_failing(&added.store);
     println!("{keeping} Copies in {what} ({media}, {offsite}){failing}.");
     // On the Device's own disk, recorded as such (`StoreMedia`, #193): a
     // kind of change a FriDrive from before cannot read.
@@ -2371,7 +2371,7 @@ fn render_store(out: &mut String, store: &StoreStatus) {
             "; {n} Copies there count once it holds the Catalog that reads them"
         )),
     }
-    out.push_str(&failing("cannot be used", store.failing.as_ref()));
+    out.push_str(&store_failing(store));
     if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
         out.push_str(&format!("; trying again {}", shown_time(ms)));
     }
@@ -2531,9 +2531,37 @@ fn failing(what: &str, failing: Option<&Failing>) -> String {
     }
 }
 
+/// What of `store` fails, as `failing` says it.
+fn store_failing(store: &StoreStatus) -> String {
+    let what = match store.failing.as_ref().map(|f| f.kind) {
+        Some(FailingKind::Unchecked) => "its Copies cannot be checked",
+        _ => "cannot be used",
+    };
+    failing(what, store.failing.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_whose_copies_cannot_be_checked_is_not_said_to_be_unusable() {
+        let store = |kind: &str| {
+            let failing = serde_json::json!({"since_ms": 0, "kind": kind, "why": "a read error"});
+            let mut out = String::new();
+            let store = serde_json::from_value(serde_json::json!({
+                "id": "b", "kind": "local_disk", "path": "/media/b", "media": "external_disk",
+                "offsite": false, "copies_to_put": 0, "failing": failing,
+            }));
+            render_store(&mut out, &store.unwrap());
+            out
+        };
+        let since = shown_time(0);
+        let unchecked = format!("; its Copies cannot be checked since {since}: a read error\n");
+        assert!(store("unchecked").ends_with(&unchecked));
+        let unusable = format!("; cannot be used since {since}: a read error\n");
+        assert!(store("not_there").ends_with(&unusable));
+    }
 
     #[test]
     fn a_folder_restored_counts_its_files_and_names_those_refused() {

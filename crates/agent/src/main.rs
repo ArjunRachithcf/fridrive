@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
     Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DeviceEntry, DeviceList,
-    DeviceRemoved, FileList, FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello,
-    HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line, ListFiles, Media, Need, Newest,
-    Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
+    DeviceRemoved, FailingKind, FileList, FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health,
+    Hello, HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line, ListFiles, Media, Need,
+    Newest, Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
     REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
     Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED,
     SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles, ShortFilesPage, Space, Status, Step,
@@ -454,10 +454,14 @@ impl Agent {
                     StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
                     kind => store_name(kind),
                 };
+                let what = match failing.kind {
+                    FailingKind::Unchecked => format!("The Copies in {store} cannot be checked"),
+                    _ => format!("Copies cannot be put in {store}"),
+                };
                 Some(Alert {
                     id: format!("store_failing:{}", s.store),
                     kind: AlertKind::StoreFailing,
-                    what: format!("Copies cannot be put in {store}"),
+                    what,
                     since_ms: failing.since_ms,
                     why: failing.why,
                     store: Some(s.store.to_string()),
@@ -3631,7 +3635,7 @@ fn store_error(e: fridrive_store::Error) -> RpcError {
         Error::Unusable(Unusable::TakesNoWrites, _) => Reason::TakesNoWrites,
         Error::Unusable(Unusable::Full, _) => Reason::StoreFull,
         Error::Stopped => return internal("the Agent stopped this call"),
-        Error::Differs(_) | Error::Failed(_) => Reason::StoreUnusable,
+        Error::Differs(_) | Error::NoCatalogCopy(_) | Error::Failed(_) => Reason::StoreUnusable,
     };
     invalid(reason, e.to_string())
 }
