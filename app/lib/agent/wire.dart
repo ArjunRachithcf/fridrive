@@ -537,16 +537,20 @@ class FileEntry {
 /// The newest Version of a File a question is about.
 class Newest {
   Newest.fromJson(Json json)
-    : version = json['version'] as String? ?? '',
+    : version = _need(json, 'version'),
       size = _need(json, 'size'),
-      modifiedMs = _need(json, 'modified_ms');
+      modifiedMs = _need(json, 'modified_ms'),
+      trashed = json['trashed'] == true;
 
-  /// Its id; empty from an Agent that does not say.
+  /// Its id; empty while the File has none.
   final String version;
   final int size;
 
   /// When the file was last changed, by the Device it is on.
   final int modifiedMs;
+
+  /// Whether the File is in the Trash.
+  final bool trashed;
 }
 
 /// A question: two Files with different contents were found at one path on
@@ -559,7 +563,17 @@ class SamePath {
       askedMs = _need(json, 'asked_ms'),
       found = Newest.fromJson(_need(json, 'found')),
       thereFirst = Newest.fromJson(_need(json, 'there_first')),
-      thereFirstFile = _need(json, 'there_first_file');
+      thereFirstFile = _need(json, 'there_first_file'),
+      thereFirstPath = switch (json['there_first_path']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      },
+      onTop = _need(json, 'on_top'),
+      apart = switch (json['apart']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      },
+      seen = _need(json, 'seen');
 
   /// That of the question, and of the File found second.
   final String id;
@@ -571,8 +585,20 @@ class SamePath {
   final Newest found;
   final Newest thereFirst;
 
-  /// The id of the File that was there first.
+  /// The id of the File that was there first, and where it is; null once
+  /// another took its path.
   final String thereFirstFile;
+  final WirePath? thereFirstPath;
+
+  /// As one File, the id of its newest Version.
+  final String onTop;
+
+  /// As two, where the one found second would be; null if both stay where
+  /// they are.
+  final WirePath? apart;
+
+  /// Stands for all of this in `answer`.
+  final String seen;
 }
 
 /// A page of the questions waiting.

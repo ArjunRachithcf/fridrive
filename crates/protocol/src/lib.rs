@@ -870,6 +870,28 @@ pub struct SamePath {
     /// from an Agent before ids.
     #[serde(default)]
     pub there_first_file: String,
+    /// Where the File there first is; none once another took its path.
+    #[serde(
+        default,
+        with = "wire_path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub there_first_path: Option<PathBuf>,
+    /// Answered `SameFile`, the newest Version of the one File, by its id.
+    #[serde(default)]
+    pub on_top: String,
+    /// Answered `DifferentFiles`, the new path of the File found second;
+    /// none if both keep the paths they have.
+    #[serde(
+        default,
+        with = "wire_path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub apart: Option<PathBuf>,
+    /// Stands for all this says of the two Files and of what each answer
+    /// does; `AnswerQuestion::seen` takes it. It means nothing else.
+    #[serde(default)]
+    pub seen: String,
 }
 
 /// A File's newest Version, as `review` shows it.
@@ -882,6 +904,9 @@ pub struct Newest {
     pub size: u64,
     /// The file's modified time, in milliseconds since the Unix epoch.
     pub modified_ms: u64,
+    /// Whether the File is in the Trash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trashed: bool,
 }
 
 /// Parameters of the `answer` call: answers the question `id` names (as
@@ -892,14 +917,11 @@ pub struct Newest {
 pub struct AnswerQuestion {
     pub id: String,
     pub answer: SamePathAnswer,
-    /// The newest Version of each File as the person saw it
-    /// (`Newest::version` of `SamePath::found` and `SamePath::there_first`):
-    /// refused (`ChangedSince`) if either File has another by now, as an
-    /// answer is never taken back and says which of the two is the newest.
+    /// `SamePath::seen` of the question as the person saw it: refused
+    /// (`ChangedSince`) if anything it stands for is another by now, as an
+    /// answer is never taken back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub found: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub there_first: Option<String>,
+    pub seen: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3774,8 +3796,7 @@ impl Client {
         let params = AnswerQuestion {
             id: id.to_owned(),
             answer,
-            found: None,
-            there_first: None,
+            seen: None,
         };
         self.answer_as(params).await
     }

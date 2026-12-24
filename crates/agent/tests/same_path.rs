@@ -401,21 +401,30 @@ async fn an_answer_about_files_that_changed_since_is_refused() {
     let now = client.review().await.unwrap().questions.remove(0);
     let own = client.versions_by_id(&now.id).await.unwrap();
     assert_eq!(now.found.version, own.versions[1].id);
-    let answer = |found: &str, there_first: &str| AnswerQuestion {
+    assert_eq!(now.on_top, now.found.version);
+    let answer = |seen: &str| AnswerQuestion {
         id: now.id.clone(),
         answer: SamePathAnswer::DifferentFiles,
-        found: Some(found.to_owned()),
-        there_first: Some(there_first.to_owned()),
+        seen: Some(seen.to_owned()),
     };
-    let (found, first) = (&now.found.version, &now.there_first.version);
-    for stale in [answer(&seen.found.version, first), answer(found, found)] {
-        match client.answer_as(stale).await {
+    // A file with the name it would get changes what an answer does too.
+    let named = now.apart.clone().unwrap();
+    std::fs::write(&named, b"in the way").unwrap();
+    wait_until("B records the file in the way", async || {
+        b.status().await.files == 3
+    })
+    .await;
+    for stale in [&seen, &now] {
+        match client.answer_as(answer(&stale.seen)).await {
             Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::ChangedSince),
             other => panic!("{other:?}"),
         }
         assert_eq!(b.status().await.questions, 1);
     }
-    client.answer_as(answer(found, first)).await.unwrap();
+    let now = client.review().await.unwrap().questions.remove(0);
+    let answered = client.answer_as(answer(&now.seen)).await.unwrap();
+    assert_eq!(Some(&answered.path), now.apart.as_ref());
+    assert_ne!(answered.path, named);
     assert_eq!(b.status().await.questions, 0);
 }
 

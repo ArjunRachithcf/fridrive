@@ -204,6 +204,7 @@ class _SearchPageState extends State<SearchPage> {
           LogicalKeyboardKey.keyR,
           meta: _isMac,
           control: !_isMac,
+          includeRepeats: false,
         ): _showInFolder,
       },
       child: ListenableBuilder(

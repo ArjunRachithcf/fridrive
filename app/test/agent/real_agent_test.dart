@@ -10,7 +10,6 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
 import 'package:fridrive/window/operations.dart';
-import 'package:fridrive/window/review.dart';
 import 'package:fridrive/window/work.dart';
 
 import 'fake_agent.dart' show shortFolder, until;
@@ -318,10 +317,8 @@ void main() {
     );
     final now = (await other.review(limit: 9)).questions.single;
     final answered = await other.answer(now, oneFile: false);
-    expect(
-      answered.path.display,
-      endsWith('/${besideName('plan.txt', shortKey(question.device))}'),
-    );
+    expect(answered.path.display, now.apart!.display);
+    expect((now.onTop, now.thereFirstPath!.display), (now.found.version, path));
     expect((await other.review(limit: 9)).questions, isEmpty);
     expect(
       (await refusal(other.answer(question, oneFile: true))).reason,

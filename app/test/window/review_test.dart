@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/files.dart';
 import 'package:fridrive/window/review.dart';
 import 'package:fridrive/window/this_week.dart';
@@ -112,23 +113,43 @@ void main() {
 
   testWidgets('what is so already is not said to change', (tester) async {
     final calls = asking([
-      question('q1', there: (10, Duration.zero), found: (10, Duration.zero)),
+      {
+        ...question(
+          'q1',
+          there: (10, Duration.zero),
+          found: (10, Duration.zero),
+          firstPath: '/home/ada/Documents/later.odt',
+          onTop: 'first-v',
+          apart: null,
+        ),
+        'found': {
+          'version': 'q1-v',
+          'size': 10,
+          'modified_ms': past(Duration.zero),
+          'trashed': true,
+        },
+      },
     ]);
-    calls.histories['q1'] = {
-      ...calls.histories['q1']!,
-      'path': '/home/ada/Documents/later.odt',
-      'trashed_ms': past(const Duration(days: 1)),
-    };
     await open(tester, calls);
     expect(find.text('Same size', findRichText: true), findsOne);
-    expect(find.textContaining('the one saved last on top'), findsOne);
-    expect(find.textContaining('not in the Trash then'), findsOne);
+    // Changed at the same time, the Agent says which is on top.
     expect(
-      find.textContaining('the names they have now: plan.odt and later.odt'),
+      find.textContaining(
+        'as later.odt: the one from this device is its newest version, the '
+        'one from studio stays as an older one.',
+      ),
       findsOne,
     );
-    expect(find.textContaining('now $_plan'), findsNothing);
-    expect(find.textContaining('now /home/ada/Documents/later'), findsOne);
+    expect(find.textContaining('not in the Trash then'), findsOne);
+    expect(find.text('In the Trash'), findsOne);
+    expect(
+      find.textContaining('the names they have now: later.odt and plan.odt'),
+      findsOne,
+    );
+    expect(
+      find.text('There first, now /home/ada/Documents/later.odt'),
+      findsOne,
+    );
   });
 
   testWidgets('keys answer the question shown, and no other', (tester) async {
@@ -177,6 +198,139 @@ void main() {
     await tester.pump(settling);
     await press(tester, LogicalKeyboardKey.enter);
     expect(calls.answers.single.oneFile, isFalse);
+
+    // The next is read from its start, and answered no sooner. What is told
+    // of the last hides none of what its answers do.
+    final title = find.text('Same plan.odt?');
+    expect(title.hitTestable(), findsOne);
+    await tester.pump(settling);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.answers, hasLength(1));
+    expect(title.hitTestable(), findsNothing);
+    expect(
+      tester.getBottomLeft(said).dy,
+      lessThan(tester.getTopLeft(find.text('Two files now')).dy),
+    );
+    await tester.pump(settling);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.answers, hasLength(2));
+  });
+
+  testWidgets('what is told of the last answer hides not what the next does', (
+    tester,
+  ) async {
+    final calls = asking();
+    await open(tester, calls, size: const Size(1280, 800));
+    await press(tester, LogicalKeyboardKey.enter);
+    await tester.pump(settling);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.answers, hasLength(1));
+    expect(
+      tester.getBottomLeft(find.textContaining('cannot be taken back')).dy,
+      lessThan(tester.getTopLeft(find.text('Two files now')).dy),
+    );
+  });
+
+  testWidgets('a key held on an answer answers once', (tester) async {
+    for (final (answer, key) in [
+      ('One file', LogicalKeyboardKey.space),
+      ('Two files', LogicalKeyboardKey.enter),
+    ]) {
+      final calls = asking([for (var n = 1; n <= 5; n++) question('q$n')]);
+      for (var n = 3; n <= 5; n++) {
+        calls.histories['q$n'] = history('q$n', [
+          version('q$n-v', Duration.zero, device: 'aaaaaaaa1'),
+        ], path: _plan);
+      }
+      await open(tester, calls);
+      final button = find.widgetWithText(WordButton, answer);
+      Focus.of(
+        tester.element(
+          find.descendant(of: button, matching: find.byType(GestureDetector)),
+        ),
+      ).requestFocus();
+      await tester.pump();
+      await tester.sendKeyDownEvent(key);
+      for (var n = 0; n < 50; n++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.sendKeyRepeatEvent(key);
+      }
+      await tester.sendKeyUpEvent(key);
+      await tester.pumpAndSettle();
+      expect(calls.answers.map((a) => a.question.id), ['q1']);
+      // Pressed again, it answers the one shown now.
+      await press(tester, key);
+      expect(calls.answers.map((a) => a.question.id), ['q1', 'q2']);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('Ctrl 1 held answers once, and nothing that is settled', (
+    tester,
+  ) async {
+    final calls = asking();
+    final agent = await open(tester, calls);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.digit1);
+    await tester.pumpAndSettle();
+    await tester.pump(settling);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.digit1);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.digit1);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+    expect(calls.answers, hasLength(1));
+
+    calls.questions = [];
+    agent.value = waiting(0, 1);
+    await tester.pumpAndSettle();
+    await tester.pump(settling);
+    expect(find.text('This question was settled'), findsOne);
+    await controlOne(tester);
+    expect(calls.answers, hasLength(1));
+  });
+
+  testWidgets('an answer too soon is not taken, and it is said', (
+    tester,
+  ) async {
+    final calls = asking();
+    await open(tester, calls);
+    bool early() => tester
+        .widget<WordButton>(find.widgetWithText(WordButton, 'One file'))
+        .early;
+    expect(early(), isFalse);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(early(), isTrue);
+    tester.takeAnnouncements();
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(
+      tester.takeAnnouncements().single.message,
+      startsWith('Not answered'),
+    );
+    expect(calls.answers, hasLength(1));
+    await tester.pump(settling);
+    expect(early(), isFalse);
+  });
+
+  testWidgets('one there first that another file replaced is not said to '
+      'keep a name', (tester) async {
+    final calls = asking([
+      question(
+        'q1',
+        path: '/home/ada/Documents/plan (conflict).odt',
+        firstPath: null,
+        apart: null,
+      ),
+    ]);
+    await open(tester, calls);
+    expect(find.text('There first, replaced since'), findsOne);
+    expect(find.textContaining('one history as plan (conflict).odt'), findsOne);
+    expect(
+      find.textContaining(
+        'The one from studio keeps the name plan (conflict).odt; another file '
+        'took the place of the one from this device',
+      ),
+      findsOne,
+    );
+    expect(find.textContaining('No file on a disk is renamed'), findsNothing);
   });
 
   testWidgets('a File changed under the person is shown before it is '
@@ -262,17 +416,24 @@ void main() {
   });
 
   testWidgets('the renamed one is named as the Agent did', (tester) async {
-    final calls = asking([question('q1')])
-      ..answering.add(
-        Future.value({
-          'path': '/home/ada/Documents/plan (aaaaaaaa 2).odt',
-          'file': 'q1',
-        }),
-      );
+    final calls =
+        asking([
+            question('q1', apart: '/home/ada/Documents/plan (aaaaaaaa 2).odt'),
+          ])
+          ..answering.add(
+            Future.value({
+              'path': '/home/ada/Documents/plan (aaaaaaaa 2).odt',
+              'file': 'q1',
+            }),
+          );
     await open(tester, calls);
+    expect(
+      find.textContaining('one of its own, as plan (aaaaaaaa 2).odt'),
+      findsOne,
+    );
     await tester.tap(find.text('Two files').last);
     await tester.pumpAndSettle();
-    expect(find.textContaining('as plan (aaaaaaaa 2).odt'), findsOne);
+    expect(find.textContaining('listed as plan (aaaaaaaa 2).odt'), findsOne);
     await tester.tap(find.text('Show versions'));
     await tester.pumpAndSettle();
     expect(find.text('Versions'), findsOne);
@@ -322,17 +483,5 @@ void main() {
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
     expect(find.text('Same plan.odt?'), findsOne);
-  });
-
-  test('a name beside another is that of the Agent', () {
-    for (final (name, beside) in [
-      ('notes.txt', 'notes (ab).txt'),
-      ('notes', 'notes (ab)'),
-      ('.profile', '.profile (ab)'),
-      ('a.b.tar.gz', 'a.b (ab).tar.gz'),
-      ('.tar.gz', '.tar (ab).gz'),
-    ]) {
-      expect(besideName(name, 'ab'), beside);
-    }
   });
 }

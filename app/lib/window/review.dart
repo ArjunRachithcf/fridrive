@@ -16,6 +16,7 @@ import 'file_parts.dart';
 import 'files.dart';
 import 'notice.dart';
 import 'section.dart';
+import 'told_pills.dart';
 import 'work.dart';
 
 bool get _isMac => defaultTargetPlatform == TargetPlatform.macOS;
@@ -46,14 +47,18 @@ class _ReviewScreenState extends State<ReviewScreen> {
   Work get _work => widget.work;
   Questions get _questions => _work.questions;
 
-  /// The question as shown, by its id and what its Files hold; and what is
-  /// said of its answers.
+  /// The question shown, that with what the Agent says of it, and that with
+  /// what the card says of its answers.
+  String? _id;
   String? _seen;
   String? _said;
-  Timer? _settling;
 
-  /// The end of the card, with the answers.
-  final _end = GlobalKey();
+  /// Runs while what is shown is too new to be answered.
+  Timer? _settling;
+  bool get _new => _settling?.isActive ?? true;
+
+  /// The end of what is said of the answers.
+  final _note = GlobalKey();
 
   late final _all = Listenable.merge([
     _questions,
@@ -85,20 +90,18 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final shown = _shown;
     final seen = shown == null
         ? null
-        : '${shown.$1.id} ${shown.$1.found.version} '
-              '${shown.$1.thereFirst.version} ${shown.$2.name}';
+        : '${shown.$1.id} ${shown.$1.seen} ${shown.$2.name}';
     final pair = shown == null ? null : _pair(shown.$1);
     final said = '$seen ${pair?.asOne} ${pair?.asTwo}';
     if (said == _said) return;
     _said = said;
-    _settling?.cancel();
-    _settling = Timer(settling, () {});
+    _settle();
     if (seen == _seen) return;
-    final changed =
-        _seen != null &&
-        shown?.$2 == Asking.waiting &&
-        _seen!.startsWith(shown!.$1.id);
+    final same = shown?.$1.id == _id;
+    final changed = same && shown?.$2 == Asking.waiting;
+    _id = shown?.$1.id;
     _seen = seen;
+    if (!same) WidgetsBinding.instance.addPostFrameCallback((_) => _toTop());
     if (_questions.known) {
       _say(switch (shown) {
         null => 'All settled',
@@ -108,6 +111,20 @@ class _ReviewScreenState extends State<ReviewScreen> {
         (final question, _) => '${_asks(question)} ${_place()}',
       });
     }
+  }
+
+  void _settle() {
+    _settling?.cancel();
+    _settling = Timer(settling, () => setState(() {}));
+  }
+
+  /// Another question is read from its start.
+  void _toTop() {
+    if (!mounted) return;
+    final position = Scrollable.of(context).position;
+    final here = context.findRenderObject()!;
+    final top = RenderAbstractViewport.of(here).getOffsetToReveal(here, 0);
+    position.jumpTo(min(position.pixels, max(0, top.offset - 22)));
   }
 
   void _say(String words) => SemanticsService.sendAnnouncement(
@@ -134,9 +151,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final first = _questions.first.file;
     final found = _questions.found.file;
     bool as(FileVersions? file, Newest newest) =>
-        file != null &&
-        (newest.version.isEmpty ||
-            file.versions.lastOrNull?.id == newest.version);
+        file != null && (file.versions.lastOrNull?.id ?? '') == newest.version;
     return as(first, question.thereFirst) && as(found, question.found)
         ? _Pair(question, first!, found!, Names(widget.live))
         : null;
@@ -148,32 +163,34 @@ class _ReviewScreenState extends State<ReviewScreen> {
   void _answer({required bool oneFile}) {
     final (question, how) = _shown!;
     // Only what is on the screen, and has been for a moment.
-    if (how != Asking.waiting ||
-        (_settling?.isActive ?? true) ||
-        _pair(question) == null) {
-      return;
+    if (how != Asking.waiting || _pair(question) == null) return;
+    if (!_inView()) {
+      final position = Scrollable.of(context).position;
+      setState(_settle);
+      _say('This is what each answer does. Press again to answer');
+      MediaQuery.disableAnimationsOf(context)
+          ? position.jumpTo(position.maxScrollExtent)
+          : position.animateTo(
+              position.maxScrollExtent,
+              duration: Motion.quick,
+              curve: Motion.curve,
+            );
+    } else if (_new) {
+      _say('Not answered. Look at the two files, then press again');
+    } else {
+      _work.answer(question, oneFile: oneFile);
     }
-    _work.answer(question, oneFile: oneFile);
   }
 
-  /// Answers by a key, which unlike a button can be pressed while what the
-  /// answers do is out of view: the first press only brings it there.
-  void _answerByKey({required bool oneFile}) {
-    final end = _end.currentContext!;
-    final viewport = RenderAbstractViewport.of(end.findRenderObject());
-    final shows = viewport.getOffsetToReveal(end.findRenderObject()!, 1).offset;
-    if (shows <= Scrollable.of(end).position.pixels + 1) {
-      return _answer(oneFile: oneFile);
-    }
-    _settling?.cancel();
-    _settling = Timer(settling, () {});
-    Scrollable.ensureVisible(
-      end,
-      alignment: 1,
-      duration: MediaQuery.disableAnimationsOf(context)
-          ? Duration.zero
-          : const Duration(milliseconds: 250),
-    );
+  /// Whether what the answers do is on the screen to its end, and not under
+  /// what is told over the bottom.
+  bool _inView() {
+    final position = Scrollable.of(context).position;
+    final note = _note.currentContext!.findRenderObject()!;
+    final end = RenderAbstractViewport.of(note).getOffsetToReveal(note, 1);
+    final covered = _work.operations.told.isEmpty ? 0 : ToldPills.room;
+    return position.pixels + 1 >=
+        min(end.offset + covered, position.maxScrollExtent);
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
@@ -184,13 +201,13 @@ class _ReviewScreenState extends State<ReviewScreen> {
       case LogicalKeyboardKey.digit1
           when _isMac ? keys.isMetaPressed : keys.isControlPressed:
         // Held down, a key answers once.
-        if (event is KeyDownEvent) _answerByKey(oneFile: true);
+        if (event is KeyDownEvent) _answer(oneFile: true);
       case _ when !node.hasPrimaryFocus:
         return KeyEventResult.ignored;
       case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
         if (event is! KeyDownEvent) break;
         _shown!.$2 == Asking.waiting
-            ? _answerByKey(oneFile: false)
+            ? _answer(oneFile: false)
             : _questions.next();
       case LogicalKeyboardKey.arrowLeft:
         if (at > 0) _questions.show(at - 1);
@@ -302,7 +319,13 @@ class _ReviewScreenState extends State<ReviewScreen> {
                                 answered: how == Asking.answered,
                               )
                             else if (pair != null)
-                              _Asked(pair, _work, widget.live, widget.now)
+                              _Asked(
+                                pair,
+                                _work,
+                                widget.live,
+                                widget.now,
+                                note: _note,
+                              )
                             else ...[
                               Text(
                                 failed
@@ -342,7 +365,6 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final palette = Look.of(context).palette;
     final more = _questions.all.any((q) => q.$2 == Asking.waiting);
     return Container(
-      key: _end,
       padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
       decoration: BoxDecoration(
         color: palette.card,
@@ -368,6 +390,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                       'One file',
                       height: 32,
                       keys: _isMac ? '⌘1' : 'Ctrl 1',
+                      early: _new,
                       onPress: ready ? () => _answer(oneFile: true) : null,
                     ),
                     WordButton(
@@ -375,6 +398,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                       height: 32,
                       keys: '↵',
                       main: true,
+                      early: _new,
                       onPress: ready ? () => _answer(oneFile: false) : null,
                     ),
                   ]
@@ -493,19 +517,17 @@ class _Pair {
 
   /// What answering that they are one File does.
   String get asOne {
-    final gap = question.found.modifiedMs.compareTo(
-      question.thereFirst.modifiedMs,
-    );
-    final (newest, other) = gap < 0
-        ? (_theFirst, _theFound)
-        : (_theFound, _theFirst);
-    final name = nameOf(first.path);
+    final (newest, other) = question.onTop == question.found.version
+        ? (_theFound, _theFirst)
+        : (_theFirst, _theFound);
+    final last = question.found.modifiedMs == question.thereFirst.modifiedMs
+        ? ''
+        : 'was changed last and ';
+    final name = nameOf(question.thereFirstPath ?? question.path);
     return [
-      gap == 0
-          ? 'They share one history as $name, the one saved last on top.'
-          : 'They share one history as $name: $newest was changed last and '
-                'is its newest version, $other stays as an older one.',
-      if ((first.trashedMs == null) != (found.trashedMs == null))
+      'They share one history as $name: $newest ${last}is its newest '
+          'version, $other stays as an older one.',
+      if (question.found.trashed != question.thereFirst.trashed)
         'It is not in the Trash then.',
       'No disk changes: a device that holds the older one keeps it until you '
           'restore the newest there.',
@@ -514,40 +536,36 @@ class _Pair {
 
   /// What answering that they are two does.
   String get asTwo {
-    if (first.path.display != found.path.display) {
-      return 'Both stay, each with its own versions, under the names they '
-          'have now: ${nameOf(first.path)} and ${nameOf(found.path)}.';
-    }
+    const both = 'Both stay, each with its own versions';
     final name = nameOf(question.path);
-    return 'Both stay, each with its own versions. ${_capital(_theFirst)} '
-        'keeps the name $name; $_theFound is listed under one of its own, as '
-        '${besideName(name, shortKey(question.device))}. No file on a '
-        'disk is renamed.';
+    return switch ((question.thereFirstPath, question.apart)) {
+      (null, _) =>
+        '$both. ${_capital(_theFound)} keeps the name $name; another file '
+            'took the place of $_theFirst, so that one has no name any more.',
+      (final first?, null) =>
+        '$both, under the names they have now: ${nameOf(first)} and $name.',
+      (_, final to?) =>
+        '$both. ${_capital(_theFirst)} keeps the name $name; $_theFound is '
+            'listed under one of its own, as ${nameOf(to)}. No file on a disk '
+            'is renamed.',
+    };
   }
 
   static String _capital(String text) =>
       text[0].toUpperCase() + text.substring(1);
 }
 
-/// [name] with [mark] added, as the Agent names a File beside another.
-String besideName(String name, String mark) {
-  final dot = name.lastIndexOf('.');
-  final cut = dot <= 0
-      ? name.length
-      : dot > 4 && name.substring(0, dot).endsWith('.tar')
-      ? dot - 4
-      : dot;
-  return '${name.substring(0, cut)} ($mark)${name.substring(cut)}';
-}
-
 /// A question that waits: its two sides, what tells them apart, and what
 /// each answer does.
 class _Asked extends StatelessWidget {
-  const _Asked(this.pair, this.work, this.live, this.now);
+  const _Asked(this.pair, this.work, this.live, this.now, {required this.note});
   final _Pair pair;
   final Work work;
   final Live live;
   final DateTime now;
+
+  /// Names the last that is said.
+  final Key note;
 
   @override
   Widget build(BuildContext context) {
@@ -556,7 +574,18 @@ class _Asked extends StatelessWidget {
     final first = question.thereFirst;
     final found = question.found;
     final sides = [
-      _Side(pair.firstOn, 'There first', pair.first, first, this),
+      _Side(
+        pair.firstOn,
+        switch (question.thereFirstPath) {
+          null => 'There first, replaced since',
+          final at when at.display != question.path.display =>
+            'There first, now ${at.display}',
+          _ => 'There first',
+        },
+        pair.first,
+        first,
+        this,
+      ),
       _Side(
         pair.foundOn,
         'Found ${mid(moment(question.askedMs, now))}',
@@ -614,7 +643,11 @@ class _Asked extends StatelessWidget {
             const SizedBox(height: 14),
             Text(
               'An answer holds on all your devices, and cannot be taken back. '
-              'Nothing waits on it.',
+              'Nothing waits on it.\n'
+              'This is what this device knows now: a change on another that is '
+              'not synced yet can still alter which version is newest, or a '
+              'name.',
+              key: note,
               textAlign: TextAlign.center,
               style: Type.note.copyWith(color: palette.fg2),
             ),
@@ -672,7 +705,7 @@ class _Side extends StatelessWidget {
     return Column(
       children: [
         Container(
-          height: 220,
+          height: 212,
           decoration: BoxDecoration(
             color: palette.card,
             borderRadius: BorderRadius.circular(18),
@@ -685,7 +718,7 @@ class _Side extends StatelessWidget {
                   child: Sheet(file.path, width: 124),
                 ),
               ),
-              if (file.trashedMs != null)
+              if (newest.trashed)
                 const Badge('In the Trash')
               else if (version == null || !can.here(version))
                 const Badge('Not here'),
@@ -705,13 +738,7 @@ class _Side extends StatelessWidget {
           textAlign: TextAlign.center,
           style: quiet,
         ),
-        Text(
-          file.path.display == of.pair.question.path.display
-              ? role
-              : '$role, now ${file.path.display}',
-          textAlign: TextAlign.center,
-          style: quiet,
-        ),
+        Text(role, textAlign: TextAlign.center, style: quiet),
         const SizedBox(height: 10),
         if (here != null)
           WordButton(

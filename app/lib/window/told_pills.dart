@@ -17,6 +17,9 @@ class ToldPills extends StatefulWidget {
   const ToldPills(this.operations, {super.key});
   final Operations operations;
 
+  /// How much of the bottom it covers, for a page to leave free.
+  static const room = 120.0;
+
   @override
   State<ToldPills> createState() => _ToldPillsState();
 }
