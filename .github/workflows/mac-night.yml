@@ -1,0 +1,61 @@
+name: Mac night
+
+# A night run on the Mac that fails leaves an issue. One whose jobs never
+# got a runner is first run again, once. A run cannot do that itself: GitHub
+# re-runs only a run that is over.
+on:
+  workflow_run:
+    workflows: [Mac]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  report:
+    # Only the first attempt: the job waits for the second itself, as GitHub
+    # may start no workflow for what this job's token did.
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      actions: write # run it again
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          run="repos/$GH_REPO/actions/runs/$RUN_ID"
+          title="The nightly Mac run failed"
+
+          # Whether every job that did not pass was never given a runner.
+          no_runner=$(gh api "$run/attempts/1/jobs?per_page=100" --jq '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | length > 0 and all((.runner_id // 0) == 0)') || no_runner=false
+
+          if [ "$no_runner" = true ] && gh api -X POST "$run/rerun-failed-jobs"; then
+            echo "No runner was free; waiting for the second attempt."
+            for _ in $(seq 120); do
+              sleep 60
+              state=$(gh api "$run" --jq '"\(.run_attempt) \(.status) \(.conclusion)"') || continue
+              case $state in
+                "1 "*) ;;
+                *" completed success") exit 0 ;;
+                *" completed "*) break ;;
+              esac
+            done
+          fi
+
+          issue=$(gh issue list --state open --limit 1000 --json number,title |
+            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "It failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "$RUN_URL"
+          fi
