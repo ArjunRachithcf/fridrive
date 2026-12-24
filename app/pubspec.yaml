@@ -1,7 +1,7 @@
 name: fridrive
 description: The FriDrive control centre, a client of the FriDrive Agent on this Device.
 publish_to: none
-version: 0.0.0
+version: 0.1.0-beta.1+1
 repository: https://github.com/ArjunRachithcf/fridrive
 
 environment:

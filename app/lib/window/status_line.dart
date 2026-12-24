@@ -55,6 +55,8 @@ StatusLine _down(AgentFailure why, Duration silent) => switch (why) {
       'Until it runs, it keeps no new versions or copies of your files here.',
       'To run it now and at every login, type “fri service install” in a '
           'terminal. This window then connects by itself.',
+      'If it should be running, type “fri status” in a terminal to see why it '
+          'is not.',
     ],
   ),
   WrongProtocol(update: Update.agent) => const StatusLine(

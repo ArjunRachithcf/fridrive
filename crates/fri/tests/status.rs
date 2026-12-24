@@ -88,12 +88,27 @@ fn status_before_init_points_at_fri_init() {
 }
 
 #[test]
-fn status_without_an_agent_says_so() {
+fn status_without_an_agent_says_how_to_run_it_and_where_its_log_is() {
     let home = tempfile::tempdir().unwrap();
     let out = fri(home.path(), &["status"]);
     assert!(!out.status.success());
     let err = text(out.stderr);
-    assert!(err.contains("Agent is not running"), "{err}");
+    let log = if cfg!(target_os = "macos") {
+        "~/Library/Logs/fridrive-agent.log"
+    } else {
+        "journalctl --user -u fridrive-agent -e"
+    };
+    assert_eq!(
+        err,
+        format!(
+            "fri: the FriDrive Agent is not running (no socket at {}).
+  To run it now and at every login: fri service install
+  If it should be running, its log says why it is not:
+    {log}
+",
+            home.path().join("agent.sock").display()
+        )
+    );
 }
 
 #[test]

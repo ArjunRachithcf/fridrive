@@ -642,6 +642,11 @@ void main() {
       expect((down.tone, down.short), (tone, short));
       expect(down.details, isNotEmpty);
     }
+    expect(
+      line(const Down(NotRunning('/s'))).details.last,
+      'If it should be running, type “fri status” in a terminal to see why it '
+      'is not.',
+    );
     expect(line(const Connecting()).tone, Tone.quiet);
     expect(line(live({'health': 'no_library'})).tone, Tone.quiet);
   });
