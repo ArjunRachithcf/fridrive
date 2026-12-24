@@ -1914,6 +1914,7 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
         }
         match agent.restore(&file, at_ms).await {
             Ok(r) if r.put_back => done.put_back += 1,
+            Ok(r) if r.already_newest && r.was_gone => done.written_back += 1,
             Ok(r) if r.already_newest => done.unchanged += 1,
             Ok(_) => done.restored += 1,
             Err(ClientError::Rpc(e)) if e.reason() == Reason::NoSuchVersion => done.newer += 1,
@@ -1962,6 +1963,8 @@ impl Below {
 #[derive(Default)]
 struct FolderRestored {
     put_back: usize,
+    /// Not in the Trash, with no file at their path.
+    written_back: usize,
     restored: usize,
     unchanged: usize,
     /// First saved after the time asked for.
@@ -1981,6 +1984,11 @@ fn render_folder_restored(folder: &Path, at_ms: u64, done: &FolderRestored) -> S
             done.put_back,
             "File put back from the Trash",
             "Files put back from the Trash",
+        ),
+        (
+            done.written_back,
+            "File put back where no file was",
+            "Files put back where no file was",
         ),
         (
             done.restored,
@@ -2036,6 +2044,9 @@ fn render_restored(r: &Restored) -> String {
     let (path, from) = (r.path.display(), shown_time(r.from_ms));
     let kept = format!("the Version it had stays in history (`fri versions {path}`)");
     match (r.put_back, r.already_newest) {
+        (false, true) if r.was_gone => {
+            format!("No file was at {path}; put it back, with its Version from {from}")
+        }
         (false, true) => format!("{path} already has its Version from {from}; nothing changed"),
         (true, true) => format!("Put {path} back from the Trash, with its Version from {from}"),
         (false, false) => format!("Restored {path} to its Version from {from}; {kept}"),
@@ -2587,6 +2598,7 @@ mod tests {
     fn a_folder_restored_counts_its_files_and_names_those_refused() {
         let done = FolderRestored {
             put_back: 214,
+            written_back: 2,
             restored: 12,
             unchanged: 180,
             newer: 3,
@@ -2602,6 +2614,7 @@ mod tests {
         assert_eq!(
             rest,
             "  214 Files put back from the Trash
+    2 Files put back where no file was
    12 Files restored to an earlier Version
   180 Files already as they were then
     3 Files first saved after that time, left as they are

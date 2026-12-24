@@ -175,6 +175,44 @@ fn restore_into_a_folder_skipped_now_says_so_and_names_get() {
     );
 }
 
+/// A File whose file was deleted in a folder skipped now is not in the
+/// Trash, and is put back all the same.
+#[test]
+fn a_file_gone_from_a_skipped_folder_is_said_to_be_put_back() {
+    let (_root, home, folder, tax) = with_tax(&["deleted", "same"]);
+    let _agent = watching(&home, &folder);
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    std::fs::write(tax.join("CACHEDIR.TAG"), tag).unwrap();
+    wait_until(&home, &["skipped"], |said| {
+        said.contains(tax.to_str().unwrap())
+    });
+    let file = tax.join("deleted");
+    let path = file.to_str().unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    let said = ok(fri(&home, &["restore", path, "--at", "now"]));
+    assert!(
+        said.starts_with(&format!(
+            "No file was at {path}; put it back, with its Version from 20"
+        )),
+        "{said}"
+    );
+    assert!(file.exists());
+    let said = ok(fri(&home, &["restore", path, "--at", "now"]));
+    assert!(said.ends_with("; nothing changed\n"), "{said}");
+
+    std::fs::remove_file(&file).unwrap();
+    let tax = tax.to_str().unwrap();
+    let said = ok(fri(&home, &["restore", tax, "--at", "now"]));
+    assert!(
+        said.ends_with(
+            ":\n    1 File put back where no file was\n    1 File already as it was then\n"
+        ),
+        "{said}"
+    );
+    assert!(file.exists());
+}
+
 /// A File whose name is not UTF-8, as an old Latin-1 name on Linux, is
 /// listed with U+FFFD in place of what is not, and restored by its name as
 /// the shell gives it (ADR 0026, point 17).

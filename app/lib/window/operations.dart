@@ -106,7 +106,10 @@ class Operations extends ChangeNotifier {
       _end(
         told,
         Stage.done,
-        restored.alreadyNewest && !restored.putBack && restored.replaced == null
+        restored.alreadyNewest &&
+                !restored.putBack &&
+                !restored.wasGone &&
+                restored.replaced == null
             ? '$name is like this already'
             : done,
         next: switch ((restored.replaced, restored.newest)) {

@@ -586,25 +586,87 @@ async fn a_file_moved_into_a_skipped_folder_stays_in_the_library() {
         let kept = ["a.txt", "other.txt", "sub/b.txt"];
         assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
 
-        // Moved back out, each is the File it was; and another File moved
-        // to where one was listed stays itself.
+        // Moved back out, each is the File it was; and another file moved
+        // to where one is listed is its next Version, as it would be were
+        // the first still there.
         std::fs::rename(away.join("sub/b.txt"), folder.join("b.txt")).unwrap();
         std::fs::rename(folder.join("other.txt"), folder.join("a.txt")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let now = ids(&agent).await;
             if now.get(&folder.join("b.txt")) == before.get(&folder.join("sub/b.txt"))
-                && now.get(&folder.join("a.txt")) == before.get(&folder.join("other.txt"))
+                && now.get(&folder.join("a.txt")) == before.get(&folder.join("a.txt"))
+                && agent.paths(true).await == ["deleted.txt", "other.txt"].map(|p| folder.join(p))
             {
                 break;
             }
             assert!(Instant::now() < deadline, "{now:?}, before {before:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(agent.paths(true).await, [folder.join("deleted.txt")]);
+        let a = agent.client().await.versions(&folder.join("a.txt")).await;
+        assert_eq!(a.unwrap().versions.len(), 2);
         let status = agent.status().await;
-        assert_eq!((status.versions, status.questions), (4, 0));
+        assert_eq!((status.versions, status.questions), (5, 0));
     }
+}
+
+/// While their folder is skipped, one File's file takes the path of
+/// another: both Files are still in the Library afterwards.
+#[tokio::test]
+async fn a_file_renamed_over_another_in_a_skipped_folder_leaves_both_files() {
+    let (_root, home, folder) = dirs();
+    let built = folder.join("built");
+    write(built.join("draft.txt"), "draft");
+    write(built.join("report.txt"), "report");
+    write(folder.join("later.txt"), "later");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let before = ids(&agent).await;
+
+    write(built.join("CACHEDIR.TAG"), CACHE_TAG);
+    agent.wait_until(|s| s.skipped == 1).await;
+    std::fs::rename(built.join("draft.txt"), built.join("report.txt")).unwrap();
+    std::fs::remove_file(built.join("CACHEDIR.TAG")).unwrap();
+    agent.wait_until(|s| s.skipped == 0).await;
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(ids(&agent).await, before);
+    let report = built.join("report.txt");
+    let report = agent.client().await.versions(&report).await.unwrap();
+    assert_eq!(report.versions.len(), 2);
+
+    // The path left keeps its File too, whatever is moved there next.
+    std::fs::rename(folder.join("later.txt"), built.join("draft.txt")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent.paths(true).await != [folder.join("later.txt")] {
+        assert!(Instant::now() < deadline, "never in the Trash");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after = ids(&agent).await;
+    for name in ["draft.txt", "report.txt"] {
+        assert_eq!(after[&built.join(name)], before[&built.join(name)]);
+    }
+}
+
+/// The folder a File was moved out of is deleted at once after: that says
+/// nothing of the File.
+#[tokio::test]
+async fn a_file_moved_into_a_skipped_folder_stays_though_its_folder_is_deleted() {
+    let (_root, home, folder) = dirs();
+    for name in ["d/x.txt", "d/y.txt", "node_modules/index.js"] {
+        write(folder.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    std::fs::rename(folder.join("d/x.txt"), folder.join("node_modules/x.txt")).unwrap();
+    std::fs::remove_dir_all(folder.join("d")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.paths(true).await.contains(&folder.join("d/y.txt")) {
+        assert!(Instant::now() < deadline, "never in the Trash");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(agent.paths(true).await, [folder.join("d/y.txt")]);
+    assert_eq!(agent.paths(false).await, [folder.join("d/x.txt")]);
 }
 
 /// Only what a tool puts in a Python environment is skipped, whatever its

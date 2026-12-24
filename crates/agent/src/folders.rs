@@ -1232,13 +1232,10 @@ impl Source {
         self.record_all(files);
         // Files deleted unwatched give up their inodes, which new files may
         // reuse; done last, so Files moved unwatched have claimed theirs.
-        for folder in present {
-            if let Err(e) = self
-                .trash_gone_below(&folder, false)
-                .and_then(|()| self.forget_inodes_gone_below(&folder))
-            {
-                eprintln!("fridrive-agent: {e}");
-            }
+        if let Err(e) = self.trash_gone_below(&present, |_| false).and_then(|()| {
+            (present.iter()).try_for_each(|folder| self.forget_inodes_gone_below(folder))
+        }) {
+            eprintln!("fridrive-agent: {e}");
         }
         self.after_a_gap = false;
     }
@@ -1274,23 +1271,19 @@ impl Source {
         self.after_a_gap = false;
         // Done last, so a File moved away has already claimed its inode
         // and is not taken for deleted.
-        for folder in &kept {
-            if let Err(e) = self
-                .trash_gone_below(folder, false)
-                .and_then(|()| self.forget_inodes_gone_below(folder))
-            {
-                eprintln!("fridrive-agent: {e}");
-            }
-        }
-        for path in &gone {
-            let deleted =
-                deleted.contains(path) && !path.ancestors().any(|above| renamed.contains(above));
-            if let Err(e) = self
-                .trash_gone_below(path, deleted)
-                .and_then(|()| self.forget_inodes_below(path))
-            {
-                eprintln!("fridrive-agent: {e}");
-            }
+        let below = [kept.as_slice(), gone.as_slice()].concat();
+        // A folder deleted says nothing of a file moved out of it before.
+        let seen_deleted = |path: &Path| {
+            path.ancestors().any(|above| deleted.contains(above))
+                && !path.ancestors().any(|above| renamed.contains(above))
+        };
+        if let Err(e) = (self.trash_gone_below(&below, seen_deleted))
+            .and_then(|()| {
+                (kept.iter()).try_for_each(|folder| self.forget_inodes_gone_below(folder))
+            })
+            .and_then(|()| (gone.iter()).try_for_each(|path| self.forget_inodes_below(path)))
+        {
+            eprintln!("fridrive-agent: {e}");
         }
     }
 
@@ -1683,13 +1676,14 @@ impl Source {
         // A path keeps the File it holds while that File is there; only a
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
+        // So does one last seen here `unrecorded`, wherever its file is now:
+        // a File whose path another takes is at no path in the Library.
         // Whether a File held here is still there is unknown without its
-        // note, or when it was last seen there unrecorded, so a File known
-        // by its inode takes its path.
+        // note, so a File known by its inode takes its path.
         let held_here = match held {
             Some(file) => self
                 .seen(file)?
-                .map_or(elsewhere, |seen| seen.present && !seen.unrecorded),
+                .map_or(elsewhere, |seen| seen.present || seen.unrecorded),
             None => false,
         };
         let moved_file = match held_here {
@@ -2093,27 +2087,23 @@ impl Source {
             .map_err(|e| format!("cannot update folders.sqlite: {e}"))
     }
 
-    /// Files last seen at or below `path` whose path is now gone go to the
-    /// Trash, unless they may be missing rather than deleted (see the module
-    /// docs): a watched folder at, above or below `path` is missing, the
+    /// Files last seen at or below one of `paths` whose path is now gone go
+    /// to the Trash, unless they may be missing rather than deleted (see the
+    /// module docs): a watched folder at, above or below that one is missing, the
     /// File's volume is unknown, or the nearest folder still there is on
     /// another volume. A path that cannot be looked at (in a folder without
     /// permission) is not taken for gone. Files already in the Trash stay
     /// there unchanged.
     ///
     /// Files `unrecorded` never go to the Trash; unless `deleted` says that
-    /// `path` was seen deleted, those found in a skipped folder are marked so.
-    fn trash_gone_below(&self, path: &Path, deleted: bool) -> Result<(), String> {
-        if self
-            .folders
-            .iter()
-            .any(|f| (f.starts_with(path) || path.starts_with(f)) && !self.present(f))
-        {
-            return Ok(());
-        }
-        let exact = path.as_os_str().as_bytes();
-        let mut prefix = exact.to_vec();
-        prefix.push(b'/');
+    /// a File's path was seen deleted, those found in a skipped folder are
+    /// marked so. All `paths` of a look are given at once, as that reads
+    /// every skipped folder.
+    fn trash_gone_below(
+        &self,
+        paths: &[PathBuf],
+        deleted: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
         let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
         let mut stmt = self
             .index
@@ -2122,19 +2112,34 @@ impl Source {
                  WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
-        type Row = (Vec<u8>, Vec<u8>, Option<Volume>, Option<(i64, i64)>, i64);
-        let rows: Vec<Row> = stmt
-            .query_map(params![exact, prefix.len() as i64, prefix], |r| {
-                let inode = r.get::<_, Option<i64>>(3)?.zip(r.get(4)?);
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, inode, r.get(5)?))
-            })
-            .and_then(|rows| rows.collect())
-            .map_err(fail)?;
+        type Row = (Vec<u8>, Option<Volume>, Option<(i64, i64)>, i64);
+        // By File, as one may be below several of `paths`.
+        let mut rows: BTreeMap<[u8; 16], Row> = BTreeMap::new();
+        for path in paths {
+            if (self.folders.iter())
+                .any(|f| (f.starts_with(path) || path.starts_with(f)) && !self.present(f))
+            {
+                continue;
+            }
+            let exact = path.as_os_str().as_bytes();
+            let mut prefix = exact.to_vec();
+            prefix.push(b'/');
+            let below = stmt
+                .query_map(params![exact, prefix.len() as i64, prefix], |r| {
+                    let inode = r.get::<_, Option<i64>>(3)?.zip(r.get(4)?);
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, inode, r.get(5)?)))
+                })
+                .map_err(fail)?;
+            for row in below {
+                let (file, row) = row.map_err(fail)?;
+                rows.insert(file, row);
+            }
+        }
         let mut names = Names::default();
         let mut volumes: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-        let gone: Vec<Row> = rows
+        let gone: Vec<([u8; 16], Row)> = rows
             .into_iter()
-            .filter(|(_, path, volume, ..)| {
+            .filter(|(_, (path, volume, ..))| {
                 let path = Path::new(OsStr::from_bytes(path));
                 let gone = match std::fs::symlink_metadata(path) {
                     // On a case-insensitive volume, another spelling.
@@ -2153,16 +2158,14 @@ impl Source {
             })
             .collect();
         let inode = |(dev, ino): (i64, i64)| (dev as u64, ino as u64);
-        let wanted: HashMap<(u64, u64), i64> = match deleted {
-            true => HashMap::new(),
-            false => (gone.iter())
-                .filter_map(|(.., at, changed_ns)| Some((inode((*at)?), *changed_ns)))
-                .collect(),
-        };
+        let wanted: HashMap<(u64, u64), i64> = (gone.iter())
+            .filter(|(_, (path, ..))| !deleted(Path::new(OsStr::from_bytes(path))))
+            .filter_map(|(_, (.., at, changed_ns))| Some((inode((*at)?), *changed_ns)))
+            .collect();
         let moved = self.in_skipped_folders(&wanted);
         let mut facts = Vec::new();
-        for (file, _, _, at, _) in gone {
-            let file = FileId(file.try_into().unwrap_or([0; 16]));
+        for (file, (_, _, at, _)) in gone {
+            let file = FileId(file);
             match at.is_some_and(|at| moved.contains(&inode(at))) {
                 true => self.mark_unrecorded(file)?,
                 false => facts.push(Fact::FileTrashed { file }),
@@ -2358,6 +2361,7 @@ impl Source {
             already_newest,
             replaced: None,
             newest: Some(newest.version.to_string()),
+            was_gone: on_disk.is_none(),
         };
         // What is on disk was recorded above, so it is the newest Version,
         // unless this File joined another (`Answer::SameFile`) whose newest
