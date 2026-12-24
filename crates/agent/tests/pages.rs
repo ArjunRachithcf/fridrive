@@ -158,6 +158,7 @@ async fn a_query_keeps_the_files_whose_path_holds_it_whatever_its_case() {
         after: first.next,
         limit: Some(1),
         query: Some("notes".into()),
+        trashed: false,
     }))
     .await
     .unwrap();

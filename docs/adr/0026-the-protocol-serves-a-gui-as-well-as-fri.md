@@ -76,6 +76,13 @@ How the first slice follows it, and how ADR 0007's push notifications are settle
 
 18. **What is wrong on this Device is pushed too** (#262). No event told `status.health`: a watched folder that goes missing changes no Alert, Store or Catalog, so a client had to ask again. `health_changed` now gives `health`, `why_incomplete`, `stopped` and `why_stopped` whole whenever any of them changes, worked out by the function `status` uses. The folders wake nobody, so a change there is told at the events task's next look, at most about 10 seconds later. A client before it reads the event as `unknown`, so the protocol version stays the same. A recovery's takeover (`status.takeover`) still has no event of its own: a client sees it end when it next reads `status`.
 
+19. **A File's history says enough to act on it, and any Version can be got** (#267). A screen that finds a File and shows its history needs what `fri` never showed, each a new field that an older client ignores, so the protocol version stays the same.
+    - `VersionEntry::device` names the Device that recorded a Version, where it was saved. The Catalog keeps it beside the Version (`versions.recorded_by`), and a Catalog made before is built again from its log once, as for the columns added before it. `VersionEntry::stores` names the Stores holding a Copy that counts, always sent, also when empty. With this Device's Vault among them the Version can be restored now; with another place only, `get` brings it here first, after which it can.
+    - `FileVersions::on_disk` is where the File itself is on this Device's disk, from what the watcher last saw, once it is a regular file there. A client cannot tell by looking at `path`: two Devices can have unrelated files at one path (ADR 0011), and opening or restoring over the wrong one must not happen.
+    - `get` takes `version`, a Version's id, and writes that one instead of the newest. An Agent from before ignores the field and would write the newest in its place, so a client asks only an Agent whose `versions` give `stores`; the two came together.
+    - `files` takes `trashed` and then lists the Files in the Trash, read a page at a time as the others, each with `trashed_ms`. A File whose path another took since is not listed, as it has no path to go back to. An Agent from before lists the others, none with `trashed_ms`, which a client leaves out. `FileEntry::changed_ms` says when the newest Version was recorded.
+    - `Restored::replaced` names the Version that was the newest until then, so a client undoes a restore by restoring it, without guessing from a history another change may have added to meanwhile.
+
 ## Consequences
 
 - `fri join` waits for a `sync_changed` event instead of polling `status`, and a GUI never needs to poll.

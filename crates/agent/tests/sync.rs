@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, FileEntry, RpcError, Rule, socket_path};
+use fridrive_protocol::{Client, ClientError, FileEntry, Reason, RpcError, Rule, socket_path};
 use iroh::endpoint::presets::Empty;
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -189,6 +189,55 @@ async fn a_file_is_a_placeholder_until_get_downloads_it() {
     assert_eq!(rpc_code(err), RpcError::INVALID_PARAMS);
     let leftovers = std::fs::read_dir(&b.elsewhere).unwrap().count();
     assert_eq!(leftovers, 2, "only the two Files written");
+}
+
+/// `versions` says where each Version was saved, which Stores hold it and
+/// where the File is on this Device's disk; `get` brings any one of them
+/// (ADR 0026, point 19).
+#[tokio::test]
+async fn an_older_version_is_got_on_another_device_which_then_holds_it() {
+    let (a, b) = (dirs(), dirs());
+    let (a_agent, b_agent) = two_devices(&a, &b).await;
+    let (mut on_a, mut on_b) = (a_agent.client().await, b_agent.client().await);
+    let file = a.watched.join("plan.txt");
+    std::fs::write(&file, "first").unwrap();
+    on_a.add(&a.watched).await.unwrap();
+    std::fs::write(&file, "the second").unwrap();
+    wait_until("both Versions on B", async || {
+        (on_b.versions(&file).await).is_ok_and(|v| v.versions.len() == 2)
+    })
+    .await;
+
+    let there = on_b.versions(&file).await.unwrap();
+    let devices = on_b.devices().await.unwrap().devices;
+    let key = |this| &devices.iter().find(|d| d.this == this).unwrap().device;
+    let vault = |this| &devices.iter().find(|d| d.this == this).unwrap().stores[0];
+    for version in &there.versions {
+        assert_eq!(version.device.as_ref(), Some(key(false)));
+        assert_eq!(version.stores.as_ref(), Some(&vec![vault(false).clone()]));
+    }
+    // The File is on A's disk. A file of B's own at that path is another.
+    assert_eq!(there.on_disk, None);
+    assert_eq!(on_a.versions(&file).await.unwrap().on_disk, Some(file));
+
+    let to = b.watched.join("plan, as it was.txt");
+    let first = &there.versions[0].id;
+    let got = on_b.get_version(&there.id, first, &to).await.unwrap();
+    assert_eq!((got.size, got.from.as_ref()), (5, Some(key(false))));
+    assert_eq!(std::fs::read(&to).unwrap(), b"first");
+    let after = on_b.versions_by_id(&there.id).await.unwrap();
+    let held = |i: usize| after.versions[i].stores.as_ref().unwrap();
+    assert!(held(0).contains(vault(true)), "{after:?}");
+    assert!(!held(1).contains(vault(true)), "{after:?}");
+
+    // Only a Version of that File, and never another in its place.
+    let to = b.watched.join("none");
+    let refused = (on_b.get_version(&there.id, &there.id, &to).await).unwrap_err();
+    let ClientError::Rpc(refused) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(refused.reason(), Reason::NoSuchVersion);
+    assert!(!to.exists());
 }
 
 #[tokio::test]

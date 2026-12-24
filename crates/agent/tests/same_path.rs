@@ -268,6 +268,16 @@ async fn a_different_file_at_that_path_is_kept_beside_it_and_asks() {
         assert_eq!(versions_of(agent, &notes(&dirs)).await, vec![9]);
         assert_eq!(versions_of(agent, &renamed).await, vec![21]);
     }
+    // A client is told where each really is on B's disk: the file there is
+    // the one renamed, not the one listed at that path.
+    let mut client = b.client().await;
+    let listed = client.versions(&notes(&dirs)).await.unwrap();
+    assert_eq!(listed.on_disk, None);
+    let own = client.versions_by_id(&question.id).await.unwrap();
+    assert_eq!(
+        (own.path, own.on_disk),
+        (renamed.clone(), Some(notes(&dirs)))
+    );
     assert_eq!(got(&b, &renamed).await, b"B's own notes, longer");
     // B's file at that path is no longer the File listed there, whose
     // history `fri versions` shows: restoring it is refused, never done

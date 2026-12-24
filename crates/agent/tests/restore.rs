@@ -5,7 +5,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileVersions, Health, Next, ProblemKind, Reason, RpcError, socket_path,
+    Client, ClientError, FileVersions, Health, ListFiles, Next, ProblemKind, Reason, RpcError,
+    socket_path,
 };
 
 struct RunningAgent {
@@ -176,6 +177,8 @@ async fn restoring_brings_back_the_exact_bytes_and_keeps_the_current_version() {
         .unwrap();
     assert_eq!(restored.from_ms, first_ms);
     assert!(!restored.put_back && !restored.already_newest);
+    // What undoes it.
+    assert_eq!(restored.replaced.as_ref(), Some(&edited.versions[1].id));
     assert!(std::fs::read(&file).unwrap() == first, "not byte-identical");
 
     // The restored Version is the newest, and the one it replaced is kept.
@@ -216,6 +219,7 @@ async fn restoring_the_newest_version_changes_nothing() {
 
     let restored = agent.client().await.restore(&file, now_ms).await.unwrap();
     assert!(restored.already_newest && !restored.put_back);
+    assert_eq!(restored.replaced, None);
     assert_eq!(agent.versions(&file).await.versions.len(), 1);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "only");
 }
@@ -228,7 +232,14 @@ async fn restoring_a_file_in_the_trash_puts_it_back_first() {
     std::fs::write(&file, "first").unwrap();
     let agent = watching(&home, &folder).await;
     std::fs::write(&file, "second").unwrap();
-    let edited = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+    agent.wait_for(&file, |v| v.versions.len() == 2).await;
+
+    // Not there to be opened, before anything noticed it.
+    std::fs::rename(folder.join("taxes"), folder.with_extension("away")).unwrap();
+    let missing = agent.versions(&file).await;
+    std::fs::rename(folder.with_extension("away"), folder.join("taxes")).unwrap();
+    assert_eq!(missing.on_disk, None);
+    let edited = agent.wait_for(&file, |v| v.on_disk.is_some()).await;
 
     // Deleted with the folder it was in.
     std::fs::remove_dir_all(folder.join("taxes")).unwrap();
@@ -237,6 +248,34 @@ async fn restoring_a_file_in_the_trash_puts_it_back_first() {
         trashed.versions, edited.versions,
         "the Trash keeps Versions"
     );
+    // Found there by a client, and no longer among the others.
+    assert_eq!(
+        (edited.on_disk.as_ref(), trashed.on_disk),
+        (Some(&file), None)
+    );
+    let mut listed = Vec::new();
+    for in_trash in [true, false] {
+        let asked = ListFiles {
+            trashed: in_trash,
+            limit: Some(9),
+            ..ListFiles::default()
+        };
+        listed.push(
+            (agent.client().await)
+                .files_page(asked)
+                .await
+                .unwrap()
+                .files,
+        );
+    }
+    assert_eq!(listed[0].len(), 1);
+    assert_eq!(listed[0][0].id, trashed.id);
+    assert_eq!(listed[0][0].trashed_ms, trashed.trashed_ms);
+    assert_eq!(
+        listed[0][0].changed_ms,
+        Some(edited.versions[1].recorded_ms)
+    );
+    assert!(listed[1].is_empty());
 
     let restored = agent
         .client()

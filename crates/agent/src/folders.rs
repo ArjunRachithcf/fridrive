@@ -366,6 +366,26 @@ impl Folders {
         seen_at(&index, path)
     }
 
+    /// Where this Device last saw `file`, if anywhere, read as `held_at` is.
+    pub fn path_of(&self, file: FileId) -> Result<Option<PathBuf>, String> {
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let index = Connection::open_with_flags(
+            self.index.as_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
+        let path: Option<Option<Vec<u8>>> = index
+            .query_row(
+                "SELECT path FROM seen WHERE file = ?1",
+                [file.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(fail)?;
+        Ok((path.flatten()).map(|p| PathBuf::from(OsStr::from_bytes(&p))))
+    }
+
     /// The Files at home on this Device: each a folder it watches ever
     /// held, even one moved or gone since, so a File between two paths, as
     /// while it is moved or looked at again, is never left out. Read from
@@ -1898,6 +1918,7 @@ impl Source {
             from_ms: chosen.recorded_ms,
             put_back: trashed,
             already_newest,
+            replaced: (!already_newest).then(|| newest.version.to_string()),
         };
         // What is on disk was recorded above, so it is the newest Version,
         // unless this File joined another (`Answer::SameFile`) whose newest

@@ -223,6 +223,7 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
     let get_by_path = fridrive_protocol::GetFile {
         file: "/a".into(),
         id: None,
+        version: None,
         to: "/b".into(),
     };
     assert_eq!(

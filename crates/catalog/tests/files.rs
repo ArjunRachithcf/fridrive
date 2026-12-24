@@ -659,6 +659,7 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
         let listed = catalog.read(FilesFrom {
             after,
             query: query.map(str::to_owned),
+            trashed: false,
             most,
         });
         listed
@@ -676,6 +677,25 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
     assert_eq!(from(None, Some("äRGER"), 9), vec![c]);
     assert_eq!(from(None, Some(".TXT"), 9), vec![a, c]);
     assert_eq!(from(None, Some(""), 9), vec![a, b, c]);
+
+    // The Trash alone, read the same way.
+    let trash = |after, query: Option<&str>| {
+        let listed = catalog.read(FilesFrom {
+            after,
+            query: query.map(str::to_owned),
+            trashed: true,
+            most: 9,
+        });
+        (listed.unwrap().into_iter())
+            .map(|l| l.file)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(trash(None, Some("DOCS")), vec![trashed]);
+    assert_eq!(trash(None, Some("a.txt")), vec![]);
+    let there = Some(("/docs/a.txt".into(), a));
+    assert_eq!(trash(there, None), vec![trashed]);
+    let past = Some(("/docs/t.txt".into(), trashed));
+    assert_eq!(trash(past, None), vec![]);
 }
 
 #[tokio::test]
@@ -717,6 +737,7 @@ async fn files_at_one_path_are_each_read_once_wherever_a_part_ends() {
                 .read(FilesFrom {
                     after,
                     query: None,
+                    trashed: false,
                     most,
                 })
                 .unwrap();

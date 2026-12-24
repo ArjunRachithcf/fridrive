@@ -931,6 +931,9 @@ pub struct Answered {
 /// refused (`INVALID_PARAMS`, `bad_cursor`).
 ///
 /// `query` keeps only the Files whose path holds it, whatever its case.
+/// `trashed` lists the Files in the Trash instead, each with its
+/// `FileEntry::trashed_ms`, but for one whose path another File took since;
+/// an Agent from before it lists the others, which have none.
 ///
 /// A call with none of these, as every client before paging made, is
 /// answered with the whole list, as before, when it fits in one reply;
@@ -945,9 +948,12 @@ pub struct ListFiles {
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trashed: bool,
 }
 
-/// Result of the `files` call: every File at a path and not in the Trash,
+/// Result of the `files` call: every File at a path and not in the Trash
+/// (or, asked with `trashed`, in it),
 /// by path (as bytes) then id, whichever Device saved it; or one page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileList {
@@ -972,12 +978,23 @@ pub struct FileEntry {
     /// Whether it is a Placeholder here: its newest Version is not in this
     /// Device's Vault, so `get` downloads it from another Device first.
     pub placeholder: bool,
+    /// When its newest Version was recorded, in milliseconds since the Unix
+    /// epoch; `None` from an Agent before it, and for a File with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_ms: Option<u64>,
+    /// When it went to the Trash, likewise, if it is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_ms: Option<u64>,
 }
 
 /// Parameters of the `get` call: write the newest Version of the File at
 /// `file`, a path as `files` lists it, or, given `id`, of the File with
 /// that id (`FileEntry::id`), and `file` is left out, to `to`, an absolute
-/// path where nothing is yet. An Agent before ids reads only `file`. A Placeholder is downloaded first, from a Device whose
+/// path where nothing is yet. An Agent before ids reads only `file`. With
+/// `version`, that Version of the File instead (`VersionEntry::id`), or
+/// `NOT_FOUND`, `no_such_version`; an Agent before it ignores it and writes
+/// the newest, so ask only one whose `versions` give `VersionEntry::stores`.
+/// A Placeholder is downloaded first, from a Device whose
 /// Vault holds it, into this Device's Vault, so it is a Placeholder no
 /// more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,6 +1003,8 @@ pub struct GetFile {
     pub file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(with = "wire_path")]
     pub to: PathBuf,
 }
@@ -1583,6 +1602,17 @@ pub struct FileVersions {
     /// the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_ms: Option<u64>,
+    /// Where the File itself is on this Device's disk, if it is: a file a
+    /// watched folder of this Device holds, to open or to `restore` over.
+    /// It is `path`, unless the Library alone renamed it
+    /// (`Answer::DifferentFiles`). What is at `path` otherwise is another
+    /// file, which only happens to be there.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
+    pub on_disk: Option<PathBuf>,
     /// Oldest first; the last one is the newest, on the last page.
     pub versions: Vec<VersionEntry>,
     /// Where the next page starts, when more follow (`ListFiles`).
@@ -1604,6 +1634,17 @@ pub struct VersionEntry {
     /// Where the File was when this Version was made.
     #[serde(with = "wire_path")]
     pub path: PathBuf,
+    /// The Device that recorded it, by its key: where it was saved. `None`
+    /// from an Agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The Stores that hold a Copy of it, by id (`StoreStatus::id`), those
+    /// whose Copy does not count yet left out: with this Device's own Vault
+    /// among them it can be restored now, else once `get` brought it here.
+    /// Always sent, also when empty; `None` from an Agent before it, which
+    /// cannot `get` a Version by its id either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stores: Option<Vec<String>>,
 }
 
 /// Parameters of the `restore` call: bring back a Version of the File at
@@ -1648,6 +1689,11 @@ pub struct Restored {
     pub put_back: bool,
     /// Whether that Version was already the newest, so no Version was added.
     pub already_newest: bool,
+    /// The Version that was the newest until then, by its id: restoring it
+    /// undoes this. `None` with `already_newest`, and from an Agent before
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
 }
 
 /// Parameters of the `add` call: the folder to watch, as an absolute path.
@@ -3711,6 +3757,7 @@ impl Client {
             after: None,
             limit: Some(PAGE_MOST),
             query: query.map(str::to_owned),
+            trashed: false,
         };
         let mut all = self.files_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {
@@ -3736,6 +3783,7 @@ impl Client {
         let params = GetFile {
             file: file.to_owned(),
             id: None,
+            version: None,
             to: to.to_owned(),
         };
         self.operation(
@@ -3748,9 +3796,30 @@ impl Client {
     /// Writes the newest Version of the File with this id
     /// (`FileEntry::id`) to `to`.
     pub async fn get_by_id(&mut self, id: &str, to: &Path) -> Result<Got, ClientError> {
+        self.get_picked(id, None, to).await
+    }
+
+    /// Writes the Version with the id `version` (`VersionEntry::id`) of that
+    /// File to `to`.
+    pub async fn get_version(
+        &mut self,
+        id: &str,
+        version: &str,
+        to: &Path,
+    ) -> Result<Got, ClientError> {
+        self.get_picked(id, Some(version.to_owned()), to).await
+    }
+
+    async fn get_picked(
+        &mut self,
+        id: &str,
+        version: Option<String>,
+        to: &Path,
+    ) -> Result<Got, ClientError> {
         let params = GetFile {
             file: PathBuf::new(),
             id: Some(id.to_owned()),
+            version,
             to: to.to_owned(),
         };
         self.operation(

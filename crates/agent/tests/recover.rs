@@ -253,7 +253,17 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, tax);
     assert!(files[0].placeholder);
-    assert_eq!(client.versions(&tax).await.unwrap(), history);
+    // The same history, but for what went with the lost Device: the file on
+    // its disk, and its Vault's Copies.
+    let mut left = history.clone();
+    left.on_disk = None;
+    for version in &mut left.versions {
+        let stores = version.stores.as_mut().unwrap();
+        let kept = |s: &&StoreStatus| matches!(s.kind, StoreEntry::LocalDisk { .. });
+        stores.retain(|id| status.stores.iter().filter(kept).any(|s| s.id == *id));
+        assert_eq!(stores.len(), 2);
+    }
+    assert_eq!(client.versions(&tax).await.unwrap(), left);
 
     // Fetching a recovered File gives its contents, from a Store.
     let to = out.join("tax.pdf");
