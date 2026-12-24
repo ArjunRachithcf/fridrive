@@ -8,8 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_protocol::{
-    Client, ClientError, EXIT_ALREADY_RUNNING, FailingKind, Health, ProblemKind, Reason, Status,
-    StoreEntry, StoreStatus, SyncStatus, socket_path,
+    AlertKind, Client, ClientError, EXIT_ALREADY_RUNNING, FailingKind, Health, ProblemKind, Reason,
+    Status, StoreEntry, StoreStatus, SyncStatus, socket_path,
 };
 
 struct RunningAgent {
@@ -963,4 +963,57 @@ async fn a_second_agent_beside_a_running_one_waits_a_little_and_says_so() {
     // It waits about three seconds; a busy machine may make it more.
     assert!(took >= Duration::from_secs(1), "gave up after {took:?}");
     first.status().await;
+}
+
+#[tokio::test]
+async fn a_damaged_newest_pack_does_not_keep_the_agent_from_starting_and_is_mended() {
+    for gone in [false, true] {
+        let d = dirs();
+        let agent = start(&d.home, 60_000).await;
+        let mut client = agent.client().await;
+        client.init().await.unwrap();
+        std::fs::write(d.watched.join("tax.pdf"), b"the only File").unwrap();
+        client.add(&d.watched).await.unwrap();
+        client.add_store(&d.disk, true).await.unwrap();
+        client
+            .set_rule(fridrive_protocol::Rule {
+                min_copies: 2,
+                media: 1,
+                offsite: 0,
+            })
+            .await
+            .unwrap();
+        wait_until("the Rule is met", async || {
+            let status = agent.status().await;
+            status.files_short == 0 && store_in(&status, &d.disk).last_copy_ms.is_some()
+        })
+        .await;
+        drop(client);
+        drop(agent);
+
+        // Its only pack, so its newest, is damaged while the disk is away.
+        let packs = d.home.join("vault/packs");
+        let pack = packs.join("00000001.pack");
+        assert_eq!(std::fs::read_dir(&packs).unwrap().count(), 1);
+        let whole = std::fs::read(&pack).unwrap();
+        match gone {
+            true => std::fs::remove_file(&pack).unwrap(),
+            false => std::fs::write(&pack, &whole[..whole.len() - 1]).unwrap(),
+        }
+        let away = unplug(&d);
+        let agent = start_with(&d.home, 60_000, &[("FRIDRIVE_REACH_MS", "100")]).await;
+        let alerted = async || {
+            (agent.status().await.alerts.iter()).any(|a| a.kind == AlertKind::VaultDamaged)
+        };
+        wait_until("the Alert shows", alerted).await;
+
+        // The disk is back: the pack is mended from it, and the Alert ends.
+        plug(&d, &away);
+        wait_until("the Alert ends", async || !alerted().await).await;
+        assert_eq!(std::fs::read(&pack).unwrap(), whole);
+        let out = d.home.with_file_name("out");
+        let mut client = agent.client().await;
+        (client.get(&d.watched.join("tax.pdf"), &out).await).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"the only File");
+    }
 }
