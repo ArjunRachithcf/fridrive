@@ -103,7 +103,16 @@
 //! Store it cannot reach is not checked: an unplugged disk has lost
 //! nothing. Each Version's pack names are found in the Vault once and
 //! kept, so a check costs one listing per Store and no Vault lookups for
-//! Versions already checked.
+//! Versions already checked. A Version with a chunk this Vault places
+//! nowhere, as every one on a Device recovered since, is checked against the
+//! maps instead: this Vault's own, then with it those in the Store's Catalog
+//! Copies. These are read only while a Copy there needs them, and kept until
+//! the Store lists other packs of other Vaults' Catalog Copies. The Store
+//! then holds each chunk that ends within the length it lists for a pack a
+//! map places it in, so a pack cut short costs only the Copies of Versions
+//! with a chunk cut off, and never one that can still be read. While one of
+//! the Catalog Copies cannot be read, or none can, a Copy that no other map
+//! reads is left as it is.
 //!
 //! Proton Drive is checked every `PROTON_CHECK` (a day) instead, the first
 //! time a day after this Device first reached it, so a Proton Store costs
@@ -264,7 +273,7 @@
 //! is kept, as a transit pack is, and its Versions are put again from this
 //! Vault.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -279,7 +288,8 @@ use fridrive_catalog::{
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_protocol::{Pinned, PinnedWhy};
 use fridrive_store::{
-    Listed, LocalDisk, PackMap, PackName, ProtonDrive, Store, catalog_copies, every_catalog_copy,
+    Listed, LocalDisk, PackMap, PackName, ProtonDrive, Store, catalog_copies,
+    catalog_packs_of_others, every_catalog_copy,
 };
 use fridrive_vault::Vault;
 use tokio::sync::{Notify, oneshot, watch};
@@ -1177,6 +1187,8 @@ impl Shared {
                 names_at: 0,
                 unplaced: HashSet::new(),
                 unplaced_at: 0,
+                maps: None,
+                passed_over: Vec::new(),
                 lens: HashMap::new(),
                 fetch_after: None,
                 transit: HashMap::new(),
@@ -3628,6 +3640,12 @@ struct Worker {
     /// `names_at`.
     unplaced: HashSet<VersionId>,
     unplaced_at: u64,
+    /// The maps in the Store's Catalog Copies as a check last read them,
+    /// all of them, with the names of the packs of other Vaults' Catalog
+    /// Copies the Store listed then: read again once it lists others.
+    maps: Option<(BTreeSet<String>, Vec<PackMap>)>,
+    /// The Catalog Copies a check could not read, as last logged.
+    passed_over: Vec<String>,
     /// The lengths of the Vault's closed packs, by number; a closed pack
     /// never changes.
     lens: HashMap<u32, u64>,
@@ -4742,63 +4760,99 @@ impl Worker {
                 }
             }
         }
-        let held: HashSet<&str> = held.into_keys().collect();
-        // The maps of the Vaults whose Catalog Copies the Store holds, read
-        // once it is needed. When any of them cannot be read, the Store is
-        // not checked this time: a Copy another Vault wrote there cannot be
-        // told from one that lost its packs. A Copy read without its last
-        // changes (`left_out`) still counts as read: its map then lacks
-        // only chunks placed since, so at worst a Copy held through them is
-        // recorded lost and put again.
-        let mut maps: Option<Vec<PackMap>> = None;
-        // This Vault's own map, which places every pack it put, transit
-        // packs too, before its Catalog Copy with them reaches the Store.
-        let mut own: Option<PackMap> = None;
-        let mut lost_here = Vec::new();
+        // The Copies whose packs' names here do not tell that they are whole.
+        let mut unsure = Vec::new();
         for copy in copies {
-            // A Version this Vault does not hold cannot be checked, nor
-            // copied again, from this Device.
+            // One whose packs this Vault cannot tell, as its Version's record
+            // does not read, cannot be checked, nor copied again, from this
+            // Device.
             let Some(names) = self.pack_names(copy) else {
                 continue;
             };
-            if lost_versions.contains(&copy.version)
-                || names.iter().all(|(_, name)| held.contains(name.as_str()))
-            {
+            let names_held = names
+                .iter()
+                .all(|(_, name)| held.contains_key(name.as_str()));
+            // The packs of a Version with a chunk this Vault places nowhere,
+            // as on a Device recovered since, are not all of those it needs.
+            let whole = names_held && !self.unplaced.contains(&copy.version);
+            if whole || lost_versions.contains(&copy.version) {
                 continue;
             }
-            let versions = catalog
-                .read(Versions(copy.file))
-                .map_err(|e| e.to_string())?;
-            let version = vault_version(&versions, copy.version).ok();
-            if own.is_none() {
-                own = Some(lock(&shared.vault).map().map_err(|e| e.to_string())?);
-            }
-            let in_own = version.as_ref().is_some_and(|version| {
-                fridrive_vault::mapped_into(version, own.as_slice(), |name| held.contains(name))
-            });
-            if in_own {
-                continue;
-            }
-            if maps.is_none() {
-                match catalog_copies(store, &shared.library_key) {
-                    Ok(found) if found.passed_over.is_empty() => {
-                        maps = Some(found.copies.into_iter().map(|c| c.map).collect());
-                    }
-                    _ => return Ok((lost, false)),
-                }
-            }
-            let maps = maps.as_deref().unwrap_or_default();
-            let another = version.is_some_and(|version| {
-                fridrive_vault::mapped_into(&version, maps, |name| held.contains(name))
-            });
-            if !another {
-                lost_here.push(Fact::CopyLost {
-                    version: copy.version,
-                    store: record.store,
-                });
+            let recorded = (catalog.read(VersionById(copy.version))).map_err(|e| e.to_string())?;
+            let version = recorded.and_then(|r| serde_json::from_slice(&r.content).ok());
+            if let Some(version) = version {
+                unsure.push((copy.version, version));
             }
         }
-        lost.extend(lost_here);
+        // Leaves only those with a chunk that no pack held here, as `maps`
+        // place it, still holds.
+        let keep_unread = |unsure: &mut Vec<(VersionId, fridrive_vault::Version)>,
+                           maps: &[PackMap]| {
+            let versions: Vec<_> = unsure.iter().map(|(_, version)| version).collect();
+            let read =
+                fridrive_vault::all_mapped_into(&versions, maps, |name| held.get(name).copied());
+            let mut read = read.into_iter();
+            unsure.retain(|_| read.next() == Some(false));
+        };
+        if unsure.is_empty() {
+            return Ok((lost, true));
+        }
+        // This Vault's own map, which places every pack it put, transit
+        // packs too, before its Catalog Copy with them reaches the Store.
+        let own = lock(&shared.vault).map().map_err(|e| e.to_string())?;
+        let others = catalog_packs_of_others(held.keys().copied(), &own.vault());
+        keep_unread(&mut unsure, std::slice::from_ref(&own));
+        if !unsure.is_empty() {
+            // The maps of the Vaults whose Catalog Copies the Store holds. A
+            // Copy read without its last changes (`left_out`) still counts
+            // as read: its map then lacks only chunks placed since, which no
+            // Device can read from the Store without that Vault. A Copy held
+            // through them is recorded lost, and put again only when there
+            // is another Copy to put it from.
+            let kept = self.maps.take().filter(|(of, _)| *of == others);
+            let (mut maps, passed_over) = match kept {
+                Some((_, maps)) => (maps, Vec::new()),
+                None => match catalog_copies(store, &shared.library_key) {
+                    Ok(found) => (
+                        found.copies.into_iter().map(|c| c.map).collect(),
+                        found.passed_over,
+                    ),
+                    // None of them reads: no Copy can be told now, and
+                    // reading them again soon would not help.
+                    Err(e @ fridrive_store::Error::NoCatalogCopy(_)) => {
+                        (Vec::new(), vec![e.to_string()])
+                    }
+                    Err(_) => return Ok((lost, false)),
+                },
+            };
+            // Together with this Vault's own, as a Version may have some
+            // chunks in packs of each.
+            maps.push(own);
+            keep_unread(&mut unsure, &maps);
+            maps.pop();
+            if passed_over.is_empty() {
+                self.maps = Some((others, maps));
+            } else {
+                // One that no map read places whole may be in the packs of
+                // the Catalog Copy that could not be read: it cannot be told
+                // from one that lost its packs, so it is left as it is.
+                unsure.clear();
+            }
+            if passed_over != self.passed_over {
+                for why in &passed_over {
+                    eprintln!(
+                        "fridrive-agent: Store {}: {why}; a Copy only it could read \
+                         is not checked",
+                        record.store
+                    );
+                }
+                self.passed_over = passed_over;
+            }
+        }
+        lost.extend(unsure.into_iter().map(|(version, _)| Fact::CopyLost {
+            version,
+            store: record.store,
+        }));
         Ok((lost, true))
     }
 
@@ -4907,7 +4961,8 @@ impl Worker {
     /// `copy`'s Version, own and transit alike, so whichever of them a
     /// Store holds is checked; found in the Vault once per Version, and
     /// again after the Vault stored a new chunk while it held a chunk of
-    /// it in no pack (`unplaced`).
+    /// it in no pack (`unplaced`): such a Version, as one another Vault wrote
+    /// to a Store, needs packs besides these, or has none here.
     /// `None` when the Vault cannot tell.
     fn pack_names(&mut self, copy: &Placement) -> Option<&[(u32, String)]> {
         if !self.names_of.contains_key(&copy.version) {

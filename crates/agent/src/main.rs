@@ -3631,7 +3631,7 @@ fn store_error(e: fridrive_store::Error) -> RpcError {
         Error::Unusable(Unusable::TakesNoWrites, _) => Reason::TakesNoWrites,
         Error::Unusable(Unusable::Full, _) => Reason::StoreFull,
         Error::Stopped => return internal("the Agent stopped this call"),
-        Error::Differs(_) | Error::Failed(_) => Reason::StoreUnusable,
+        Error::Differs(_) | Error::NoCatalogCopy(_) | Error::Failed(_) => Reason::StoreUnusable,
     };
     invalid(reason, e.to_string())
 }

@@ -43,7 +43,7 @@
 //! size shows only roughly how large the Catalog is, or how much it
 //! changed in one put, and not how much one save added (ADR 0012).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fridrive_vault::{Pack, PackMap, SEALED_LIMIT};
 
@@ -266,8 +266,8 @@ pub fn padded(len: usize) -> usize {
 /// over for the one before it, and said so in [`Found::passed_over`], as
 /// is a Vault none of whose generations opens; changes left out are said
 /// so in [`Found::left_out`].
-/// Fails when the Store cannot be read, or when it holds parts of Catalog
-/// Copies and none opens: the key is wrong, no Copy is whole, or the Store
+/// Fails when the Store cannot be read, or with [`Error::NoCatalogCopy`]
+/// when it holds parts of Catalog Copies and none opens: the key is wrong, no Copy is whole, or the Store
 /// changed them all.
 ///
 /// A Store can hide a Vault's newest generations or changes, so the
@@ -311,7 +311,7 @@ pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found
         }
     }
     if found.copies.is_empty() && !held.is_empty() {
-        return Err(Error::Failed(unreadable.unwrap_or_else(|| {
+        return Err(Error::NoCatalogCopy(unreadable.unwrap_or_else(|| {
             "the Store holds no whole Catalog Copy".to_owned()
         })));
     }
@@ -364,6 +364,20 @@ fn held(store: &dyn Store) -> Result<Held> {
         }
     }
     Ok(held)
+}
+
+/// Those of `names` that are packs of the Catalog Copies of other Vaults
+/// than `vault`: while a Store lists the same ones, it gives the same Copies
+/// of theirs.
+pub fn catalog_packs_of_others<'a>(
+    names: impl Iterator<Item = &'a str>,
+    vault: &[u8; 16],
+) -> BTreeSet<String> {
+    let own = hex(vault);
+    names
+        .filter(|name| Part::parse(name).is_some_and(|part| part.writer != own))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether `parts`, one step's, are all there by name.

@@ -5648,3 +5648,176 @@ async fn a_copy_proton_gave_damaged_is_not_downloaded_at_each_try_while_a_disk_i
     assert_eq!(first.asked(&dirs), 1);
     assert_eq!(unmended(&client.status().await.unwrap()), Some(false));
 }
+
+/// How many times the CLI was run for `command`.
+fn runs(dirs: &Dirs, command: &str) -> usize {
+    let calls = std::fs::read_to_string(dirs.account.join("calls")).unwrap();
+    calls.lines().filter(|l| l.starts_with(command)).count()
+}
+
+/// How often `Unread` has the new Device check Proton Drive.
+const EVERY_MS: u64 = 2_000;
+
+/// A Library recovered from a Proton Store that holds a Copy of each of two
+/// Versions, on a Device whose disk has no room to keep them in its Vault.
+struct Unread {
+    dirs: Dirs,
+    home: PathBuf,
+    /// The first Version's pack.
+    first: String,
+    /// What the Agent logs.
+    log: PathBuf,
+    _agent: RunningAgent,
+}
+
+impl Unread {
+    /// `spoil` is given the names of the lost Device's Catalog Copies once
+    /// the new Device has read them, before it first checks the Store.
+    async fn recovered(spoil: impl Fn(&Dirs, Vec<String>)) -> Unread {
+        let dirs = dirs();
+        let agent = start(&dirs.home, &dirs.cli).await;
+        let mut client = agent.client().await;
+        let phrase = client.init().await.unwrap().recovery_phrase;
+        client.confirm_phrase().await.unwrap();
+        client.add_proton_store(FOLDER).await.unwrap();
+        let rule = Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 1,
+        };
+        client.set_rule(rule).await.unwrap();
+        std::fs::write(dirs.watched.join("tax.pdf"), b"first").unwrap();
+        client.add(&dirs.watched).await.unwrap();
+        every_version_has(&dirs.home, 1, 2).await;
+        let first = packs(&dirs.proton())[0].0.clone();
+        std::fs::write(dirs.watched.join("later.pdf"), b"second").unwrap();
+        every_version_has(&dirs.home, 2, 2).await;
+        let key = std::fs::read(dirs.home.join("keys/library.key")).unwrap();
+        let (key, library) = (key.try_into().unwrap(), library_id(&dirs.home));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while copies_in(&dirs.proton(), &key, library).await != [2, 2] {
+            assert!(Instant::now() < deadline, "its Catalog Copy never came");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(client);
+        agent.stop(false).await;
+        std::fs::remove_dir_all(&dirs.home).unwrap();
+
+        let home = dirs.home.with_file_name("new");
+        let log = dirs.home.with_file_name("log");
+        let agent = started(
+            &home,
+            command(&home, &dirs.cli)
+                .env("FRIDRIVE_KEEP_FREE_PERCENT", "100")
+                .env("FRIDRIVE_PROTON_CHECK_MS", EVERY_MS.to_string())
+                .stderr(std::fs::File::create(&log).unwrap()),
+        )
+        .await;
+        let mut client = agent.client().await;
+        let recovered = client
+            .recover_from(&phrase, &[], &[FOLDER.to_owned()])
+            .await
+            .unwrap();
+        // The Store is this Device's to check only once the code is typed.
+        spoil(&dirs, catalog_names(&dirs));
+        let code = recovered.takeover.expect("a takeover waiting").code;
+        client.approve(&code, None).await.unwrap();
+        every_version_has(&home, 2, 1).await;
+        Unread {
+            dirs,
+            home,
+            first,
+            log,
+            _agent: agent,
+        }
+    }
+
+    /// Waits until `n` more checks count as done.
+    async fn checked(&self, n: usize) {
+        let kept = self.home.join("checked-stores.json");
+        let store = store_of(&self.home, true).to_string();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = kept_check(&kept, &store);
+        let mut done = 0;
+        while done < n {
+            assert!(Instant::now() < deadline, "only {done} checks count");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = kept_check(&kept, &store);
+            done += usize::from(now != last);
+            last = now;
+        }
+    }
+
+    /// The first Version's pack goes, which cannot be told from one only an
+    /// unread Catalog Copy places: nothing is lost, each check reads each
+    /// Catalog Copy once at most, and the log says `why` once.
+    async fn checks_tell_nothing(&self, why: &str) {
+        std::fs::remove_file(self.dirs.proton().join(&self.first)).unwrap();
+        self.checked(2).await;
+        let since = Instant::now();
+        // Each Catalog Copy of its own the Agent tries to put lists the
+        // Store first; one more may have been listed for than put yet.
+        let ran = || {
+            let catalog = "filesystem download -f remove /my-files/FriDrive/catalog-";
+            ["filesystem list", "filesystem upload", catalog].map(|c| runs(&self.dirs, c))
+        };
+        let before = ran();
+        self.checked(3).await;
+        let after = ran();
+        let due = since.elapsed().as_millis() as usize / EVERY_MS as usize + 1;
+        let [listed, put, read] = std::array::from_fn(|n| after[n] - before[n]);
+        assert!(
+            listed <= 2 * due + put + 1 && read <= catalog_names(&self.dirs).len() * due,
+            "{listed} listings, {put} uploads and {read} Catalog Copies read in {due} checks"
+        );
+        assert_eq!(copies(&self.home), [1, 1]);
+        let said = std::fs::read_to_string(&self.log).unwrap();
+        assert_eq!(said.matches(why).count(), 1, "{said}");
+    }
+}
+
+/// The names of the Catalog Copies' packs in the Proton folder.
+fn catalog_names(dirs: &Dirs) -> Vec<String> {
+    let mut names = names(&dirs.proton());
+    names.retain(|name| name.starts_with("catalog-"));
+    names
+}
+
+#[tokio::test]
+async fn a_catalog_copy_a_lost_device_left_half_put_costs_no_more_proton_checks() {
+    // The Device was lost while it put its Catalog Copy whole again: one of
+    // the next generation's two parts is there.
+    let half = |dirs: &Dirs, names: &[String]| {
+        let writer = names[0].split('-').nth(1).unwrap();
+        (dirs.proton()).join(format!("catalog-{writer}-00000099-000-001-002.pack"))
+    };
+    let t = Unread::recovered(|dirs, names| {
+        std::fs::write(half(dirs, &names), b"half").unwrap();
+    })
+    .await;
+    t.checks_tell_nothing("Catalog Copy 99 of").await;
+
+    // Once every Catalog Copy there reads, the Copy is found lost.
+    let left = (catalog_names(&t.dirs).into_iter())
+        .find(|name| name.contains("-00000099-"))
+        .unwrap();
+    std::fs::remove_file(t.dirs.proton().join(left)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies(&t.home).iter().sum::<usize>() != 1 {
+        assert!(Instant::now() < deadline, "the Copy still counts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_proton_store_none_of_whose_catalog_copies_reads_costs_no_more_checks() {
+    // The lost Device's are damaged, and the Store takes none of this one's.
+    let t = Unread::recovered(|dirs, names| {
+        std::fs::write(dirs.account.join("no-catalog"), b"").unwrap();
+        for name in names {
+            std::fs::write(dirs.proton().join(name), b"damaged").unwrap();
+        }
+    })
+    .await;
+    t.checks_tell_nothing("a Copy only it could read").await;
+}

@@ -19,8 +19,8 @@ mod catalog;
 mod proton;
 
 pub use catalog::{
-    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, every_catalog_copy, padded,
-    put_catalog,
+    CatalogCopy, Found, Written, add_to_catalog, catalog_copies, catalog_packs_of_others,
+    every_catalog_copy, padded, put_catalog,
 };
 pub use proton::{ProtonCli, ProtonDrive};
 
@@ -122,6 +122,9 @@ pub enum Error {
     /// The call was told to stop ([`ProtonCli::stop`]) before it was done.
     /// It says nothing of the Store or of what it holds.
     Stopped,
+    /// The Store answered, but none of the Catalog Copies it holds reads;
+    /// why, said in words.
+    NoCatalogCopy(String),
     Failed(String),
 }
 
@@ -149,7 +152,9 @@ impl std::fmt::Display for Error {
                 f.write_str("Proton Drive is signed out; sign in with `proton-drive auth login`")
             }
             Error::Stopped => f.write_str("the call to the Store was stopped"),
-            Error::Unusable(_, why) | Error::Failed(why) => f.write_str(why),
+            Error::Unusable(_, why) | Error::NoCatalogCopy(why) | Error::Failed(why) => {
+                f.write_str(why)
+            }
         }
     }
 }
