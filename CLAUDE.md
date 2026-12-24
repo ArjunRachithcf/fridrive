@@ -15,6 +15,7 @@ FriDrive makes all of one person's devices act as one Library: it keeps enough e
 - Each ticket is a vertical slice that runs end to end; tests go through module interfaces, never internals.
 - Add a swap point only where two real implementations exist, plus a fake for tests.
 - The Agent owns all state; every client talks to it over the local socket (ADR 0002).
+- CI runs on the Mac only at night: put the label `mac` on a pull request that touches the watcher in `folders.rs`, the launchd code in `service.rs`, `disk.rs` or `app/macos`.
 
 ## Agent skills
 
