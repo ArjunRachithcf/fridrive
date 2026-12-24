@@ -140,6 +140,35 @@ void main() {
     expect(find.bySemanticsLabel('Remove laptop'), findsNothing);
   });
 
+  testWidgets('one that was removed is gone, and its disk is reached by none', (
+    tester,
+  ) async {
+    await open(
+      tester,
+      FakeCalls(),
+      live({
+        'stores': [
+          ...stores.take(2),
+          {
+            'id': 'far',
+            'kind': 'local_disk',
+            'path': '/media/far',
+            'device': studio,
+            'last_copy_ms': past(const Duration(days: 1)),
+          },
+        ],
+      }),
+    );
+    expect(
+      find.bySemanticsLabel(
+        'Devices: Device dddddddd, this device. Other places: far, no device '
+        'reaches it.',
+      ),
+      findsOne,
+    );
+    expect(find.bySemanticsLabel('Remove device aaaaaaaa'), findsNothing);
+  });
+
   testWidgets('two of one name are told apart', (tester) async {
     final agent = await open(tester, FakeCalls());
     agent.value = live(

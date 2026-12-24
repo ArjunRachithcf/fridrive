@@ -39,12 +39,11 @@ List<Place> places(Live live, DateTime now) {
   final syncs = {for (final sync in status.syncs) sync.device: sync};
   return [
     for (final store in status.stores)
-      switch (store) {
-        StoreStatus(kind: StoreKind.vault, :final device?)
-            when syncs.containsKey(device) =>
-          _device(syncs.remove(device)!, names, now),
-        _ => _store(store, status, names, now),
-      },
+      if (store.device == null || store.kind != StoreKind.vault)
+        _store(store, status, names, now)
+      // A Device that was removed has no Vault any more.
+      else if (syncs.remove(store.device) case final sync?)
+        _device(sync, names, now),
     for (final sync in syncs.values) _device(sync, names, now),
   ];
 }
@@ -102,7 +101,14 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     StoreStatus(kind: StoreKind.localDisk, :final place) => 'Disk at $place. ',
     _ => '',
   };
+  // As once its Device was removed.
+  final left =
+      store.device != null &&
+      status.syncs.every((s) => s.device != store.device);
   final through = switch (store.device) {
+    _ when left =>
+      'No device reaches it now. Its copies count; add it on a device to use '
+          'it again. ',
     final device? => 'Through ${names.device(device)}. ',
     null => '',
   };
@@ -118,6 +124,8 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     null => (
       alerted
           ? Tone.trouble
+          : left
+          ? Tone.waiting
           : store.lastCopyMs == null
           ? Tone.quiet
           : Tone.good,
@@ -129,6 +137,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     names.shortStore(store),
     '$where$through$says$toPut',
     short: switch (store) {
+      _ when left => 'no device reaches it',
       StoreStatus(:final failing?) => mid(
         whyAway(failing).replaceFirst(RegExp('^It (is )?'), ''),
       ),
@@ -137,7 +146,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
       _ => 'last copy ${ago(store.lastCopyMs!, now)}',
     },
     moving: store.putting && store.failing == null,
-    device: store.kind == StoreKind.vault ? store.device ?? names.self : null,
+    device: store.kind == StoreKind.vault ? names.self : null,
     kind: store.kind,
   );
 }

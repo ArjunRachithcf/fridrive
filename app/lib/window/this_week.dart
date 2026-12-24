@@ -50,6 +50,7 @@ class ThisWeek extends StatelessWidget {
       _ => null,
     };
     final status = live?.status;
+    final known = live == null ? const <Place>[] : places(live, now);
     const gap = SizedBox(height: 16);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -57,11 +58,15 @@ class ThisWeek extends StatelessWidget {
         _HerdCard(line: line, status: status),
         if (status != null && live != null) ...[
           gap,
-          _Pills(status, onReview: () => onGo(Section.review)),
+          _Pills(
+            status,
+            places: known.length,
+            onReview: () => onGo(Section.review),
+          ),
           gap,
           _Beside(
             first: line.notices.isEmpty ? null : _Notices(line.notices, onGo),
-            second: _Places(places(live, now)),
+            second: _Places(known),
           ),
           // Said once above when no copying could change it.
           if (status.filesShort > 0 && status.unmeetable == null) ...[
@@ -323,8 +328,11 @@ class _Places extends StatelessWidget {
 }
 
 class _Pills extends StatelessWidget {
-  const _Pills(this.status, {required this.onReview});
+  const _Pills(this.status, {required this.places, required this.onReview});
   final Status status;
+
+  /// How many hold Copies.
+  final int places;
   final VoidCallback onReview;
 
   @override
@@ -335,10 +343,7 @@ class _Pills extends StatelessWidget {
       runSpacing: 8,
       children: [
         _Pill(Shapes.devices, counted(status.devices, 'device')),
-        _Pill(
-          Shapes.folder,
-          '${counted(status.stores.length, 'place')} with copies',
-        ),
+        _Pill(Shapes.folder, '${counted(places, 'place')} with copies'),
         if (onTheWay > 0) _Pill(Shapes.cloud, '${copies(onTheWay)} to make'),
         if (status.questions > 0)
           Pressable(
