@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 12;
+pub const OLDEST_PROTOCOL: u32 = 13;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -290,6 +290,9 @@ pub mod method {
     pub const ADD_STORE: &str = "add_store";
     pub const ADD_PROTON_STORE: &str = "add_proton_store";
     pub const SET_RULE: &str = "set_rule";
+    /// Says what `set_rule` with a Rule would do, and sets nothing
+    /// (`SetRule`, `RuleEffect`).
+    pub const RULE_EFFECT: &str = "rule_effect";
     /// Sets how long after the Catalog is shown whole the Vault waits
     /// before it frees old pinned chunks (`OldChunkWait`); replies with it.
     pub const SET_OLD_CHUNK_WAIT: &str = "set_old_chunk_wait";
@@ -528,6 +531,9 @@ pub struct Invite {
     /// Device joined with it first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub until_ms: u64,
+    /// Names the invite, as `JoinAsking::invite` does, and is no secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
 
 /// Parameters of the `join` call, on a Device without a Library: ask the
@@ -584,6 +590,7 @@ pub struct Approve {
     /// `Cost::seen` as the person saw it for this request
     /// (`CostOf::Joining`): refused (`Reason::ChangedSince`), with the
     /// request still waiting, if what approving it costs is another by now.
+    /// What changes after that is said in `Approved::cost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
 }
@@ -606,6 +613,13 @@ pub struct Approved {
     /// when it joined again in place of one that stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<String>,
+    /// What removing that one cost, counted in the write that did, as the
+    /// joining Device may take a minute to be ready and more can change by
+    /// then. Its `seen` is that of `CostOf::Joining` while nothing did, so a
+    /// client that showed another says what it was. `None` from an Agent
+    /// before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
     /// When the code was this Device's own `Takeover`'s: the Stores it
     /// reaches from now on, each said in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1291,13 +1305,18 @@ fn one() -> u32 {
 /// Parameters of the `set_rule` call: the Rule, with `media` and
 /// `offsite` left out where the user gave none, for the Agent to fill in
 /// as `Rule` says. A client offering offsite as yes or no sends 1 for yes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetRule {
     pub min_copies: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offsite: Option<u32>,
+    /// `RuleEffect::seen` as the person saw it for this Rule: refused
+    /// (`Reason::ChangedSince`), with nothing set, if it would do something
+    /// else by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 impl From<Rule> for SetRule {
@@ -1306,8 +1325,48 @@ impl From<Rule> for SetRule {
             min_copies: rule.min_copies,
             media: Some(rule.media),
             offsite: Some(rule.offsite),
+            seen: None,
         }
     }
+}
+
+/// Result of the `rule_effect` call: what setting a Rule would do, as far
+/// as this Device knows now. No Rule removes a Copy from a Store that is not
+/// a Vault, nor any Version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleEffect {
+    /// The Rule it would take the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<Rule>,
+    /// What the Stores lack for it, as `Status::unmeetable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeetable: Option<Unmeetable>,
+    /// How many Files would be short of it, as `Status::files_short`, and
+    /// how many Copies at least they need to meet it, whether there is a
+    /// Store for each or not. Both move by themselves as Copies are made.
+    pub files_short: u64,
+    pub copies_short: u64,
+    /// The Copies that Vaults kept only as no other Store could
+    /// (ADR 0022), and that it would let go of beyond what the Rule now
+    /// does: they leave those Devices' disks, and what they hold stays in
+    /// the Copies the new Rule counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub let_go: Vec<LetGo>,
+    /// Stands for the Rule, the one it would take the place of, what the
+    /// Stores lack for it and what is let go of; not for how many Files and
+    /// Copies are short, which would change it all the time. `set_rule`
+    /// takes it back (`SetRule::seen`). It means nothing else.
+    pub seen: String,
+}
+
+/// The Copies a Device's Vault would let go of (`RuleEffect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetGo {
+    /// The Device, by its key.
+    pub device: String,
+    /// How many; for another Device at most, as only that one knows which
+    /// Files are its own and stay (ADR 0022).
+    pub copies: u64,
 }
 
 /// The reply to `set_rule`.
@@ -2391,6 +2450,9 @@ pub struct JoinAsking {
     /// When the request lapses unless approved or refused first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub until_ms: u64,
+    /// The invite whose ticket it asked with (`Invite::id`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invite: String,
 }
 
 /// A request to join another Device's Library, or to be approved by
@@ -3673,6 +3735,17 @@ impl Client {
     pub async fn set_rule(&mut self, rule: impl Into<SetRule>) -> Result<RuleSet, ClientError> {
         self.call(
             method::SET_RULE,
+            serde_json::to_value(rule.into()).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn rule_effect(
+        &mut self,
+        rule: impl Into<SetRule>,
+    ) -> Result<RuleEffect, ClientError> {
+        self.call(
+            method::RULE_EFFECT,
             serde_json::to_value(rule.into()).expect("serialises"),
         )
         .await

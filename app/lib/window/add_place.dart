@@ -322,8 +322,9 @@ class _ProtonPanelState extends State<ProtonPanel> {
               ),
             ] else
               Text(
-                'The page given is not on Proton’s own site, so it is not '
-                'opened. Do not sign in: cancel, and update Proton’s program.',
+                'The page given is not on Proton’s own site, so this app does '
+                'not open it. Proton’s program may have: do not sign in there. '
+                'Cancel, and update Proton’s program.',
                 style: quiet,
               ),
           ],

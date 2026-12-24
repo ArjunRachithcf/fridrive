@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 12;
-const oldestProtocol = 12;
+const protocolVersion = 13;
+const oldestProtocol = 13;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -348,6 +348,8 @@ Failing? _failing(Json json) => switch (json['failing']) {
 
 /// How many Copies every Version should have, and where.
 class Rule {
+  const Rule(this.copies, this.media, this.offsite);
+
   Rule.fromJson(Json json)
     : copies = _need(json, 'min_copies'),
       media = json['media'] as int? ?? 1,
@@ -356,22 +358,68 @@ class Rule {
   final int copies;
   final int media;
   final int offsite;
+
+  @override
+  bool operator ==(Object other) =>
+      other is Rule &&
+      copies == other.copies &&
+      media == other.media &&
+      offsite == other.offsite;
+
+  @override
+  int get hashCode => Object.hash(copies, media, offsite);
 }
+
+/// Something the Stores lack: [more] of [kind], and for kinds of media, which
+/// they lack.
+class Need {
+  Need.fromJson(Object? json, this.ways)
+    : kind = switch (json) {
+        {'offsite': int _} => NeedKind.offsite,
+        {'media': Map _} => NeedKind.media,
+        {'stores': int _} => NeedKind.stores,
+        _ => NeedKind.other,
+      },
+      more = switch (json) {
+        {'offsite': final int more} ||
+        {'media': {'more': final int more}} ||
+        {'stores': final int more} => more,
+        _ => 1,
+      },
+      of = [
+        if (json case {'media': {'of': final List of}})
+          for (final media in of) _named(Media.values, media, Media.other),
+      ];
+
+  final NeedKind kind;
+  final int more;
+  final List<Media> of;
+
+  /// The steps any one of which adds one of it.
+  final List<Next> ways;
+}
+
+enum NeedKind { offsite, media, stores, other }
+
+enum Media { deviceDisk, externalDisk, cloud, other }
 
 /// What the Stores lack for the Rule.
 class Unmeetable {
   Unmeetable.fromJson(Json json)
-    : ways = {
-        for (final need in json['ways'] as List? ?? const [])
-          for (final next in need as List) Next.of(next as Json),
-      },
+    : needs = [
+        for (final (i, need) in (json['needs'] as List? ?? const []).indexed)
+          Need.fromJson(need, [
+            if (json['ways'] case final List ways when i < ways.length)
+              for (final next in ways[i] as List) Next.of(next as Json),
+          ]),
+      ],
       meetable = switch (json['meetable']) {
         null => null,
         final rule => Rule.fromJson(rule as Json),
       };
 
-  /// The steps that add something needed, each once.
-  final Set<Next> ways;
+  /// Each counted after the ones before it, so that all of them meet it.
+  final List<Need> needs;
 
   /// The most the Stores can meet now.
   final Rule? meetable;
@@ -775,6 +823,7 @@ class JoinAsking {
       replaces = json['replaces'] as String?,
       code = _need(json, 'code'),
       recovered = json['recovered'] == true,
+      invite = json['invite'] as String? ?? '',
       untilMs = json['until_ms'] as int? ?? 0;
 
   final String device;
@@ -787,6 +836,9 @@ class JoinAsking {
 
   /// Whether it is one that recovered the Library, and takes over Stores.
   final bool recovered;
+
+  /// The [Invite.id] of the invite it asked with.
+  final String invite;
 
   /// When the request lapses.
   final int untilMs;
@@ -857,10 +909,48 @@ class TakenStore {
 class Invite {
   Invite.fromJson(Json json)
     : ticket = _need(json, 'ticket'),
-      untilMs = _need(json, 'until_ms');
+      untilMs = _need(json, 'until_ms'),
+      id = _need(json, 'id');
 
   final String ticket;
+
+  /// Names it, as [JoinAsking.invite] does; no secret.
+  final String id;
   final int untilMs;
+}
+
+/// What setting a [Rule] would do, as the Agent says it.
+class RuleEffect {
+  RuleEffect.fromJson(Json json)
+    : unmeetable = switch (json['unmeetable']) {
+        null => null,
+        final lacks => Unmeetable.fromJson(lacks as Json),
+      },
+      filesShort = _need(json, 'files_short'),
+      copiesShort = _need(json, 'copies_short'),
+      letGo = [
+        for (final each in json['let_go'] as List? ?? const [])
+          (
+            device: _need<String>(each as Json, 'device'),
+            copies: _need<int>(each, 'copies'),
+          ),
+      ],
+      seen = _need(json, 'seen');
+
+  /// What the Stores lack for it.
+  final Unmeetable? unmeetable;
+
+  /// How many Files would be short of it, and how many Copies those need at
+  /// least.
+  final int filesShort;
+  final int copiesShort;
+
+  /// The Copies that would leave the Vault of each Device; for another one,
+  /// at most.
+  final List<({String device, int copies})> letGo;
+
+  /// Stands for this in the call that sets the Rule.
+  final String seen;
 }
 
 /// The reply to `devices`.

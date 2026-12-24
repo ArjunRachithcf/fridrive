@@ -13,7 +13,7 @@ use fridrive_catalog::{
     SystemClock,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, CostOf, Event, Next, Reason, RemoveDevice, RemoveStore,
+    AlertKind, Client, ClientError, Cost, CostOf, Event, Next, Reason, RemoveDevice, RemoveStore,
     RpcError, Rule, Status, StoreEntry, socket_path,
 };
 
@@ -157,6 +157,18 @@ async fn status_until(client: &mut Client, done: impl Fn(&Status) -> bool) -> St
     }
 }
 
+async fn cost_until(client: &mut Client, of: &CostOf, done: impl Fn(&Cost) -> bool) -> Cost {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let cost = client.cost(of).await.unwrap();
+        if done(&cost) {
+            return cost;
+        }
+        assert!(Instant::now() < deadline, "the cost is still {cost:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn error<T: std::fmt::Debug>(result: Result<T, ClientError>, code: i64) -> String {
     match result {
         Err(ClientError::Rpc(RpcError {
@@ -274,12 +286,7 @@ async fn a_store_is_retired_at_the_cost_the_person_saw_or_not_at_all() {
     assert_eq!(client.cost(&of).await.unwrap(), seen);
 
     std::fs::write(dirs.watched.join("later.pdf"), b"later").unwrap();
-    let now = loop {
-        let now = client.cost(&of).await.unwrap();
-        if now.copies == 2 {
-            break now;
-        }
-    };
+    let now = cost_until(&mut client, &of, |c| c.copies == 2).await;
     let retire = |seen: &str| RemoveStore {
         store: store.clone(),
         lost: false,
@@ -331,12 +338,7 @@ async fn a_device_is_removed_at_the_cost_the_person_saw_or_not_at_all() {
     let device = (on_a.syncs[0].device).clone();
 
     let of = CostOf::Device(device.clone());
-    let seen = loop {
-        let seen = client.cost(&of).await.unwrap();
-        if seen.copies == 1 {
-            break seen;
-        }
-    };
+    let seen = cost_until(&mut client, &of, |c| c.copies == 1).await;
     assert_eq!((seen.versions_lost, seen.files_lost), (1, 1));
     assert_eq!((seen.files_short, seen.unmeetable), (1, false));
     let disk = StoreEntry::LocalDisk {
@@ -346,12 +348,7 @@ async fn a_device_is_removed_at_the_cost_the_person_saw_or_not_at_all() {
     assert_eq!(seen.stores[0].place, disk);
 
     std::fs::write(dirs.watched.join("more.pdf"), b"here too").unwrap();
-    let now = loop {
-        let now = client.cost(&of).await.unwrap();
-        if now.versions_lost == 2 {
-            break now;
-        }
-    };
+    let now = cost_until(&mut client, &of, |c| c.versions_lost == 2).await;
     let remove = |seen: &str| RemoveDevice {
         device: device.clone(),
         seen: Some(seen.to_owned()),

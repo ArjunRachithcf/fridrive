@@ -2,26 +2,18 @@ import 'package:flutter/widgets.dart';
 
 import '../look/shapes.dart';
 
-/// The control centre's sections, in the order of its navigation. A section
-/// not built yet says so, and how to do the same in a terminal until then
-/// ([until]).
+/// The control centre's sections, in the order of its navigation.
 enum Section {
   week('This week'),
   search('Search'),
   review('Review'),
   history('History'),
   devices('Devices'),
-  rules(
-    'Rules',
-    until:
-        'Until it is, “fri rules” in a terminal shows how many copies each '
-        'file should have, and which files lack some.',
-  );
+  rules('Rules');
 
-  const Section(this.label, {this.until});
+  const Section(this.label);
 
   final String label;
-  final String? until;
 
   Path get icon => switch (this) {
     week => Shapes.week,

@@ -546,6 +546,16 @@ pub struct Receipt {
 /// defined here, so the schema never leaves the Catalog.
 pub trait Query: sealed::Run {}
 
+/// The Catalog as it stands, unchanged for as long as it is looked at
+/// (`Catalog::look`, `Catalog::decide`).
+pub struct View<'a>(&'a Connection);
+
+impl View<'_> {
+    pub fn read<Q: Query>(&self, q: Q) -> Result<<Q as sealed::Run>::Output> {
+        sealed::Run::run(&q, self.0)
+    }
+}
+
 mod sealed {
     pub trait Run {
         type Output;
@@ -1814,10 +1824,6 @@ enum Write {
         seen: Outlook,
         answer: Answer,
     },
-    /// Nothing itself: the writes after it are made only while the Catalog
-    /// holds exactly the changes it did at this Frontier
-    /// (`Catalog::record_at`).
-    IfAt(Frontier),
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -2337,14 +2343,19 @@ impl Catalog {
         Ok(self.write(vec![write])? > 0)
     }
 
-    /// Records `facts` as `record` does, only if the Catalog took in no
-    /// change since `at` (`frontier`), checked in the same write; whether it
-    /// did. So what the person was shown before they decided still holds.
-    pub async fn record_at(&self, at: &Frontier, _by: Origin, facts: Vec<Fact>) -> Result<bool> {
-        let writes = std::iter::once(Write::IfAt(at.clone()))
-            .chain(facts.into_iter().map(Write::Fact))
-            .collect();
-        Ok(self.write(writes)? > 0)
+    /// Records the Facts `work` decides on, as `record` does, from what it
+    /// reads of the Catalog in the same write, so nothing changes in between;
+    /// returns what else `work` gives. Nothing is recorded when it fails.
+    pub async fn decide<T, E>(
+        &self,
+        _by: Origin,
+        work: impl FnOnce(&View) -> std::result::Result<(Vec<Fact>, T), E>,
+    ) -> Result<std::result::Result<T, E>> {
+        let made = self.write_from(|view| {
+            let (facts, given) = work(view)?;
+            Ok((facts.into_iter().map(Write::Fact).collect(), given))
+        })?;
+        Ok(made.map(|(given, _)| given))
     }
 
     /// Answers `question` (`Fact::Answered`), only while the Catalog holds
@@ -2360,8 +2371,19 @@ impl Catalog {
     }
 
     /// Records `writes` as `record` documents. Returns how many of its
-    /// `Write::IfKept`, `Write::IfSeen` and `Write::IfAt` found it so.
+    /// `Write::IfKept` and `Write::IfSeen` found it so.
     fn write(&self, writes: Vec<Write>) -> Result<usize> {
+        let made = self.write_from(|_| Ok::<_, std::convert::Infallible>((writes, ())))?;
+        let Ok(((), kept)) = made;
+        Ok(kept)
+    }
+
+    /// `write`, of the writes `work` gives, made from the Catalog as they
+    /// find it.
+    fn write_from<T, E>(
+        &self,
+        work: impl FnOnce(&View) -> std::result::Result<(Vec<Write>, T), E>,
+    ) -> Result<std::result::Result<(T, usize), E>> {
         let me = self.key.device();
         let mut db = self.lock();
         let tx = writing(&mut db)?;
@@ -2379,18 +2401,22 @@ impl Catalog {
                     .into(),
             }));
         }
+        let (writes, given) = match work(&View(&tx)) {
+            Ok(made) => made,
+            Err(e) => return Ok(Err(e)),
+        };
         let (kept, changed) = self.write_in(&tx, writes, &before)?;
         tx.commit()?;
         drop(db);
         if changed {
             self.changed.send_replace(());
         }
-        Ok(kept)
+        Ok(Ok((given, kept)))
     }
 
     /// Records `writes` as changes of this Device's in `tx`, uncommitted,
     /// `before` being what counted when `tx` started. Returns how many
-    /// `IfKept`, `IfSeen` and `IfAt` found it so, and whether anything changed.
+    /// `IfKept` and `IfSeen` found it so, and whether anything changed.
     fn write_in(
         &self,
         tx: &Transaction,
@@ -2441,14 +2467,6 @@ impl Catalog {
                         file: question.file,
                         answer,
                     })?
-                }
-                // The only one that ends the writes: it is always the first.
-                Write::IfAt(at) => {
-                    if log::frontier(tx)? != at {
-                        return Ok((0, false));
-                    }
-                    kept += 1;
-                    continue;
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };
@@ -2796,7 +2814,15 @@ impl Catalog {
     }
 
     pub fn read<Q: Query>(&self, q: Q) -> Result<<Q as sealed::Run>::Output> {
-        sealed::Run::run(&q, &self.lock())
+        self.look(|view| view.read(q))
+    }
+
+    /// What `at` makes of the Catalog, which changes under none of its reads.
+    /// The Catalog is held meanwhile, as in `decide`: `at` takes no other
+    /// lock and waits for nothing, as whoever holds that lock may be waiting
+    /// for the Catalog.
+    pub fn look<T>(&self, at: impl FnOnce(&View) -> T) -> T {
+        at(&View(&self.lock()))
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

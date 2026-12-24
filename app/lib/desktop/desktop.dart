@@ -58,7 +58,7 @@ class Desktop {
   final Future<String?> Function() _pick;
 
   static Future<String?> _ask() =>
-      getDirectoryPath(confirmButtonText: 'Keep copies here');
+      getDirectoryPath(confirmButtonText: 'Choose this folder');
 
   /// The folder the person picks in the system's own dialog; null if none.
   /// Throws an [Exception] where the system has no such dialog.

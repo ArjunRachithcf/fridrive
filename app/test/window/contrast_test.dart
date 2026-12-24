@@ -113,6 +113,7 @@ void main() {
         agent.value = live({'stores': stores, 'files': 9}, names);
         await tester.everyFileScreen(look);
         await tester.everyDeviceScreen(agent, look);
+        await tester.everyRuleScreen(agent, look);
         expect(texts, greaterThan(400));
       });
     }

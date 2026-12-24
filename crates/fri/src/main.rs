@@ -1630,6 +1630,7 @@ fn parse_rule(args: &[String]) -> Result<SetRule, String> {
         min_copies: copies.ok_or(USAGE)?,
         media,
         offsite,
+        seen: None,
     })
 }
 

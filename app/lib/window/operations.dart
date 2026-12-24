@@ -334,11 +334,13 @@ class Operations extends ChangeNotifier {
   static String device(String key) => 'the device $key';
 
   /// Lets in the Device [asking], at the [cost] the person saw if there is
-  /// any. [changed] is told when it is another by now.
+  /// any. [changed] is told when it is another by now. What it cost in the
+  /// end, if another again, is told as [costs] says it.
   Future<void> approve(
     JoinAsking asking, {
     Cost? cost,
     VoidCallback? changed,
+    List<String> Function(Cost cost)? costs,
   }) => _toDevice(
     asking.device,
     () async {
@@ -347,7 +349,15 @@ class Operations extends ChangeNotifier {
         'replacing': ?asking.replaces,
         'seen': ?cost?.seen,
       });
-      await operation.ended;
+      final json = (await operation.ended)['cost'];
+      if (cost == null || costs == null || json == null) return const [];
+      final inTheEnd = Cost.fromJson(json as Json);
+      if (inTheEnd.seen == cost.seen) return const [];
+      return [
+        'More changed until it was in, so this cost something else than '
+            'shown:',
+        ...costs(inTheEnd),
+      ];
     },
     going: 'Letting the device in…',
     done: 'The device is in your library now',
@@ -389,6 +399,18 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
+  /// What [busy] tells that the Rule is being set by.
+  static const rule = 'the rule';
+
+  /// Sets [rule], to do what the person saw; whether it is known to be set.
+  Future<bool> setRule(Rule asked, RuleEffect effect) => _doTo(
+    rule,
+    () => _calls.setRule(asked, effect),
+    going: 'Saving the rule…',
+    done: 'Saved: ${mid(ruleInWords(asked))}',
+    failed: 'The rule was not saved',
+  );
+
   /// What [busy] tells what is done to the Store [id] by.
   static String store(String id) => 'the place $id';
 
@@ -410,7 +432,7 @@ class Operations extends ChangeNotifier {
 
   Future<void> _toDevice(
     String key,
-    Future<void> Function() ask, {
+    Future<Object?> Function() ask, {
     required String going,
     required String done,
     required String failed,
@@ -424,24 +446,32 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
-  Future<void> _doTo(
+  /// What [ask] gives is said with [done], if it is lines. Whether it is
+  /// known to have worked.
+  Future<bool> _doTo(
     String about,
-    Future<void> Function() ask, {
+    Future<Object?> Function() ask, {
     required String going,
     required String done,
     required String failed,
     VoidCallback? changed,
   }) async {
-    if (busy(about)) return;
+    if (busy(about)) return false;
     final told = _begin(about, going);
     try {
-      await ask();
-      _end(told, Stage.done, done);
+      final more = await ask();
+      _end(
+        told,
+        Stage.done,
+        done,
+        details: more is List<String> ? more : const [],
+      );
+      return true;
     } on Refused catch (why) {
       if (why.error.reason == Reason.changedSince && changed != null) {
         putAway(told);
         changed();
-        return;
+        return false;
       }
       _end(
         told,
@@ -453,6 +483,10 @@ class Operations extends ChangeNotifier {
           Reason.noSuchJoinRequest => const [
             'It asks no more. It was let in or turned away elsewhere, or '
                 'stopped asking.',
+          ],
+          Reason.changedSince => const [
+            'What it does changed just now. Look at it again under Rules, '
+                'then save it.',
           ],
           Reason.badName => const [
             'A name has 1 to 64 characters, all on one line.',
@@ -475,6 +509,7 @@ class Operations extends ChangeNotifier {
         ],
       );
     }
+    return false;
   }
 
   /// Opens the file at [path] with the system's program for it.

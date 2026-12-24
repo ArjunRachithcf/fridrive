@@ -258,7 +258,7 @@ List<Notice> notices(Live live, DateTime now) {
 List<Notice> troubleWith(String key, Status status, Names names) => [
   for (final sync in status.syncs)
     if (sync.heldBack case final why? when sync.device == key)
-      _heldBack(key, why, names),
+      _heldBack(key, why, names, here: true),
   for (final problem in status.problems)
     if (problem.device == key) _problem(problem, names),
 ];
@@ -275,7 +275,7 @@ List<Notice> troubleIn(
       if (alert.store == store.id) alert,
   ];
   return [
-    for (final alert in alerts) _alert(alert, status, names, now),
+    for (final alert in alerts) _alert(alert, status, names, now, here: true),
     // Signed out, it has the button to sign in beside it.
     if (store.failing case final failing?
         when failing.kind != FailingKind.signedOut &&
@@ -350,7 +350,9 @@ Notice _takeover(Takeover takeover, Names names) => Notice(
   ],
 );
 
-Notice _heldBack(String key, HeldBack why, Names names) {
+/// Of [troubleWith] and [troubleIn] if [here], so that it does not lead to
+/// where it is shown.
+Notice _heldBack(String key, HeldBack why, Names names, {bool here = false}) {
   final device = names.device(key);
   return Notice(
     Tone.trouble,
@@ -362,8 +364,9 @@ Notice _heldBack(String key, HeldBack why, Names names) {
       HeldBack.reused => [
         'Its record of your files went back in time, as after restoring a '
             'backup. It has to join again as a new device.',
-        'Under Devices, let a device in, and type “fri join” with the ticket '
-            'there. It then asks here to take its old place.',
+        '${here ? 'L' : 'Under Devices, l'}et a device in, and type “fri '
+            'join” with the ticket there. It then asks here to take its old '
+            'place.',
       ],
       HeldBack.ahead => [
         'They are dated more than an hour ahead of this device. Check the '
@@ -407,7 +410,7 @@ String whyAway(Failing failing) => switch (failing.kind) {
 };
 
 /// What to do about a Store that cannot be used.
-String remedy(Failing failing, StoreStatus store) {
+String remedy(Failing failing, StoreStatus store, {bool here = false}) {
   final disk = store.kind == StoreKind.localDisk;
   return switch (failing.kind) {
     FailingKind.notThere when disk =>
@@ -423,7 +426,7 @@ String remedy(Failing failing, StoreStatus store) {
           'and that you may write to it.',
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
-      'Proton Drive is signed out. Sign in under Devices.',
+      'Proton Drive is signed out. Sign in ${here ? 'here' : 'under Devices'}.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.other =>
@@ -432,11 +435,17 @@ String remedy(Failing failing, StoreStatus store) {
   };
 }
 
-Notice _alert(Alert alert, Status status, Names names, DateTime now) {
+Notice _alert(
+  Alert alert,
+  Status status,
+  Names names,
+  DateTime now, {
+  bool here = false,
+}) {
   final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
   final place = store == null ? 'a place with copies' : names.store(store);
   final toDo = switch (store?.failing) {
-    final failing? => remedy(failing, store!),
+    final failing? => remedy(failing, store!, here: here),
     null => null,
   };
   final since = ago(alert.sinceMs, now);
@@ -461,8 +470,8 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
         'It was last reached $since. Once FriDrive reaches it again, they '
             'are safe.',
         toDo ?? 'Connect it to keep them.',
-        'Only if it is gone for good, remove it under Devices: they are lost '
-            'with it.',
+        'Only if it is gone for good, remove it '
+            '${here ? 'here' : 'under Devices'}: they are lost with it.',
       ],
     ),
     AlertKind.storeRetiring => (
@@ -496,7 +505,9 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
       'Your files need more places for their copies',
       [
         if (status.rule case final rule?) ruleInWords(rule),
-        ..._ways(status.unmeetable),
+        for (final need in status.unmeetable?.needs ?? const <Need>[])
+          'It takes ${needed(need)}.',
+        'Under Rules you can add it, or ask for less.',
       ],
     ),
     AlertKind.other => (alert.what, ['${alert.why}.']),
@@ -506,7 +517,9 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
     title,
     details,
     place: store != null && _away(alert.kind) ? names.shortStore(store) : null,
-    at: store != null || alert.kind == AlertKind.ruleUnmeetable
+    at: alert.kind == AlertKind.ruleUnmeetable
+        ? Section.rules
+        : store != null
         ? Section.devices
         : null,
   );
@@ -519,24 +532,22 @@ String ruleInWords(Rule rule) =>
 
 String copies(int count) => count == 1 ? '1 copy' : '${grouped(count)} copies';
 
-List<String> _ways(Unmeetable? lacks) => [
-  if (lacks != null) ...[
-    if (lacks.ways.contains(Next.addProtonStore))
-      'Proton Drive adds a place in another location.',
-    if (lacks.ways.contains(Next.addStore)) 'An external disk adds one.',
-    if (lacks.ways.contains(Next.invite)) 'So does another device.',
-    if (lacks.ways.isEmpty || lacks.ways.contains(Next.other))
-      'Update this app to see all that would help.',
-    if (lacks.ways.any(
-      const {Next.addProtonStore, Next.addStore, Next.invite}.contains,
-    ))
-      'You add them under Devices.',
-    if (lacks.meetable case final most?)
-      'Or ask for less: “fri rules --copies ${most.copies}'
-          '${most.media > 1 ? ' --media ${most.media}' : ''}'
-          '${most.offsite > 0 ? ' --offsite ${most.offsite}' : ''}”.',
-  ],
-];
+/// What the places lack, as `1 more place in another location`.
+String needed(Need need) => switch (need.kind) {
+  NeedKind.offsite => '${counted(need.more, 'more place')} in another location',
+  NeedKind.media when need.of.every((of) => of == Media.other) =>
+    '${counted(need.more, 'more kind')} of storage',
+  NeedKind.media =>
+    '${counted(need.more, 'more kind')} of storage: '
+        '${[for (final media in need.of) ?switch (media) {
+            Media.deviceDisk => 'another device',
+            Media.externalDisk => 'an external disk',
+            Media.cloud => 'the cloud',
+            Media.other => null,
+          }].join(' or ')}',
+  NeedKind.stores => '${counted(need.more, 'more place')} of any kind',
+  NeedKind.other => 'something this app does not know: update it to see what',
+};
 
 Notice _problem(Problem problem, Names names) {
   final path = problem.path?.display;

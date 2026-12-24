@@ -72,6 +72,15 @@ void main() {
     take('rule_changed', {
       'rule': {'min_copies': 3},
       'unmeetable': {
+        'needs': [
+          {
+            'media': {
+              'more': 2,
+              'of': ['external_disk', 'something_new'],
+            },
+          },
+          {'something_new': 1},
+        ],
         'ways': [
           [
             {'step': 'add_store'},
@@ -81,7 +90,12 @@ void main() {
       },
     });
     expect((status.rule!.copies, status.rule!.media), (3, 1));
-    expect(status.unmeetable!.ways, {Next.addStore, Next.other});
+    final [kinds, odd] = status.unmeetable!.needs;
+    expect((kinds.kind, kinds.more), (NeedKind.media, 2));
+    expect(kinds.of, [Media.externalDisk, Media.other]);
+    expect(kinds.ways, [Next.addStore, Next.other]);
+    expect(odd.kind, NeedKind.other);
+    expect(odd.ways, isEmpty);
     take('rule_changed', {'rule_catching_up': true});
     expect((status.rule, status.unmeetable), (null, null));
     expect(status.ruleCatchingUp, isTrue);

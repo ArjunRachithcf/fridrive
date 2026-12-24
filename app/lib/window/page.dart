@@ -10,12 +10,13 @@ import 'history.dart';
 import 'notice.dart';
 import 'search.dart';
 import 'review.dart';
+import 'rules.dart';
 import 'section.dart';
 import 'status_line.dart';
 import 'this_week.dart';
 import 'work.dart';
 
-/// The page of a section. Those not built yet say so.
+/// The page of a section.
 class SectionPage extends StatelessWidget {
   const SectionPage({
     super.key,
@@ -67,6 +68,11 @@ class SectionPage extends StatelessWidget {
         live: live,
         now: now,
       ),
+      (Section.rules, final live?) => RulesPage(
+        work: work,
+        live: live,
+        now: now,
+      ),
       _ => _titled(context),
     },
   );
@@ -112,14 +118,8 @@ class SectionPage extends StatelessWidget {
             onGo: work.go,
           )
         else
-          // Not built yet, or nothing to show while the Agent is not there.
-          _Words(
-            key: ValueKey(section),
-            section.until == null
-                ? line.headline
-                : '${section.label} is not in this app yet',
-            [?section.until, if (section.until == null) ...line.details],
-          ),
+          // There is nothing to show while the Agent is not there.
+          _Words(key: ValueKey(section), line.headline, line.details),
       ],
     );
   }

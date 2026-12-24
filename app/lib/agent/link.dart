@@ -96,6 +96,12 @@ abstract interface class AgentCalls {
   /// See [AgentConnection.removeStore].
   Future<void> removeStore(String id, Cost cost);
 
+  /// See [AgentConnection.ruleEffect].
+  Future<RuleEffect> ruleEffect(Rule rule);
+
+  /// See [AgentConnection.setRule].
+  Future<void> setRule(Rule rule, RuleEffect effect);
+
   /// See [AgentConnection.start].
   Future<Operation> start(String method, Json params);
 }
@@ -223,6 +229,13 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
   @override
   Future<void> removeStore(String id, Cost cost) async =>
       _connected.removeStore(id, cost);
+
+  @override
+  Future<RuleEffect> ruleEffect(Rule rule) async => _connected.ruleEffect(rule);
+
+  @override
+  Future<void> setRule(Rule rule, RuleEffect effect) async =>
+      _connected.setRule(rule, effect);
 
   @override
   Future<Operation> start(String method, Json params) async =>

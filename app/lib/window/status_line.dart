@@ -233,8 +233,7 @@ List<String> _copies(Status status) => [
   else if (status.rule case final rule?)
     ruleInWords(rule)
   else
-    'To keep 2 copies of each file, type “fri rules --copies 2” in a '
-        'terminal.',
+    'Choose under Rules how many copies each file should have.',
   if (_keepsNotAll(status)) 'Some changes are not kept now.',
 ];
 

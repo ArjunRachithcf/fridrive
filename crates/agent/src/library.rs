@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, DeviceName, Devices, Fact, LibraryId, OpBatch, Origin,
-    Placements, Reason, Removed, Stopped, StoreId, StoreKind, Stores,
+    Placements, Reason, Removed, Stopped, StoreId, StoreKind, Stores, View,
 };
 use fridrive_store::catalog_copies;
 use tokio::sync::watch;
@@ -493,8 +493,11 @@ impl Library {
                     notes.left_out = left_out;
                     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
                     if let Some(old) = replaces.filter(|old| current.contains(old)) {
-                        let mut facts = removal(&catalog, old)?;
-                        facts.extend(name_carried(&catalog, old, this)?);
+                        let facts = catalog.look(|view| {
+                            let mut facts = removal(view, old)?;
+                            facts.extend(name_carried(view, old, this)?);
+                            Ok::<_, String>(facts)
+                        })?;
                         (catalog.record(Origin::User, facts).await).map_err(|e| e.to_string())?;
                     }
                     if !waiting.is_empty() {
@@ -783,11 +786,11 @@ pub(crate) fn replacement(library: LibraryId, new: DeviceId) -> Vec<u8> {
 /// name is one this FriDrive would refuse, as merged from another Device,
 /// so the removal it goes with is never refused for it.
 pub(crate) fn name_carried(
-    catalog: &Catalog,
+    view: &View,
     old: DeviceId,
     new: DeviceId,
 ) -> Result<Option<Fact>, String> {
-    let name_of = |d| catalog.read(DeviceName(d)).map_err(|e| e.to_string());
+    let name_of = |d| view.read(DeviceName(d)).map_err(|e| e.to_string());
     Ok(match (name_of(old)?, name_of(new)?) {
         (Some(name), None) if fridrive_catalog::device_name(&name).is_ok() => {
             Some(Fact::DeviceNamed { device: new, name })
@@ -798,14 +801,14 @@ pub(crate) fn name_carried(
 
 /// The Facts that remove `device` from the Library: its removal, and the
 /// loss of its Vault's Copies, which no Device serves any more.
-pub(crate) fn removal(catalog: &Catalog, device: DeviceId) -> Result<Vec<Fact>, String> {
-    let vaults: Vec<StoreId> = (catalog.read(Stores).map_err(|e| e.to_string())?)
+pub(crate) fn removal(view: &View, device: DeviceId) -> Result<Vec<Fact>, String> {
+    let vaults: Vec<StoreId> = (view.read(Stores).map_err(|e| e.to_string())?)
         .into_iter()
         .filter(|s| matches!(s.kind, StoreKind::Vault { device: of, .. } if of == device))
         .map(|s| s.store)
         .collect();
     let mut facts = vec![Fact::DeviceRemoved { device }];
-    for placement in catalog.read(Placements).map_err(|e| e.to_string())? {
+    for placement in view.read(Placements).map_err(|e| e.to_string())? {
         facts.extend(
             (placement.stores.iter())
                 .filter(|store| vaults.contains(store))
@@ -1344,7 +1347,12 @@ mod tests {
             name: "Desk computer".into(),
         };
         catalog.record(Origin::User, vec![good]).await.unwrap();
-        assert!(name_carried(&catalog, old, new).unwrap().is_some());
+        assert!(
+            catalog
+                .look(|view| name_carried(view, old, new))
+                .unwrap()
+                .is_some()
+        );
 
         // As merged: `apply` takes any name.
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -1354,9 +1362,12 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        assert_eq!(name_carried(&catalog, old, new).unwrap(), None);
-        let mut facts = removal(&catalog, old).unwrap();
-        facts.extend(name_carried(&catalog, old, new).unwrap());
+        assert_eq!(
+            catalog.look(|view| name_carried(view, old, new)).unwrap(),
+            None
+        );
+        let mut facts = catalog.look(|view| removal(view, old)).unwrap();
+        facts.extend(catalog.look(|view| name_carried(view, old, new)).unwrap());
         catalog.record(Origin::User, facts).await.unwrap();
     }
 }

@@ -63,10 +63,6 @@ void main() {
           title(section.label),
           section == Section.search ? findsNothing : findsOne,
         );
-        expect(
-          find.text('${section.label} is not in this app yet'),
-          section.until == null ? findsNothing : findsOne,
-        );
       }
     });
 
@@ -203,16 +199,13 @@ void main() {
     }
     expect(reached, [
       'This week',
-      for (final section in Section.values.skip(1))
-        section.until == null
-            ? section.label
-            : '${section.label}, not built yet',
+      for (final section in Section.values.skip(1)) section.label,
       'State: No problems',
     ]);
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    expect(focused(), 'Rules, not built yet');
+    expect(focused(), 'Rules');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     expect(title('Rules'), findsOne);
@@ -230,7 +223,7 @@ void main() {
       isSemantics(isButton: true, isSelected: true, hasTapAction: true),
     );
     expect(
-      tester.getSemantics(find.bySemanticsLabel('Rules, not built yet')),
+      tester.getSemantics(find.bySemanticsLabel('Rules')),
       isSemantics(isButton: true, isSelected: false, hasTapAction: true),
     );
     expect(
@@ -247,7 +240,7 @@ void main() {
       'FriDrive is not running',
     ]);
 
-    tester.semantics.tap(find.semantics.byLabel('Rules, not built yet'));
+    tester.semantics.tap(find.semantics.byLabel('Rules'));
     await tester.pump();
     expect(title('Rules'), findsOne);
     semantics.dispose();
@@ -369,6 +362,21 @@ void main() {
         calls: library(),
       );
       await tester.everyDeviceScreen(
+        agent,
+        (where) async => wholeWords(tester, where),
+      );
+    });
+
+    testWidgets('at ${size.width} by ${size.height} and text times $textScale '
+        'Rules is whole', (tester) async {
+      final agent = await tester.show(
+        live(),
+        reduceMotion: true,
+        textScale: textScale,
+        size: size,
+        calls: library(),
+      );
+      await tester.everyRuleScreen(
         agent,
         (where) async => wholeWords(tester, where),
       );
