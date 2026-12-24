@@ -353,12 +353,7 @@ class _DevicesPageState extends State<DevicesPage> {
               onDone: () => setState(() => _drop(null)),
             ),
           ],
-          gap,
-          Glass(
-            radius: Corner.mainCard,
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
-            child: DevicesMap(widget.live, all),
-          ),
+          DevicesMap(widget.live, all),
           gap,
           PageCard(
             title: 'Your devices',

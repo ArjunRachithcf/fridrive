@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
+import '../look/glass.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
 import 'notice.dart';
@@ -57,6 +58,9 @@ class _DevicesMapState extends State<DevicesMap>
     super.dispose();
   }
 
+  /// Left and right of it in its card.
+  static const _inset = 14.0;
+
   static _Line _line(Place place) => switch (place) {
     Place(moving: true) => _Line.moving,
     Place(tone: Tone.good) => _Line.well,
@@ -108,45 +112,55 @@ class _DevicesMapState extends State<DevicesMap>
     return LayoutBuilder(
       builder: (context, room) {
         final size = _Size(
-          room.maxWidth,
+          room.maxWidth - (_inset + 1) * 2,
           MediaQuery.textScalerOf(context),
           devices.length,
           stores.length,
         );
         if (size.tooNarrow) return const SizedBox.shrink();
-        return Semantics(
-          image: true,
-          label: 'Devices: ${all(devices)}. Other places: ${all(stores)}.',
-          excludeSemantics: true,
-          child: SizedBox(
-            height: size.height,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      painter: _LinesPainter(
-                        _flow,
-                        Look.of(context).palette,
-                        size,
-                        [for (final n in devices) n.line],
-                        [for (final n in stores) n.line],
+        return Padding(
+          padding: const EdgeInsets.only(top: 16),
+          child: Glass(
+            radius: Corner.mainCard,
+            padding: const EdgeInsets.symmetric(
+              vertical: 10,
+              horizontal: _inset,
+            ),
+            child: Semantics(
+              image: true,
+              label: 'Devices: ${all(devices)}. Other places: ${all(stores)}.',
+              excludeSemantics: true,
+              child: SizedBox(
+                height: size.height,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _LinesPainter(
+                            _flow,
+                            Look.of(context).palette,
+                            size,
+                            [for (final n in devices) n.line],
+                            [for (final n in stores) n.line],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    Positioned.fromRect(
+                      rect: Rect.fromCircle(
+                        center: size.hub,
+                        radius: size.hubRadius,
+                      ),
+                      child: _Hub(size.hubRadius),
+                    ),
+                    for (final (i, node) in devices.indexed)
+                      ..._node(size, size.device(i), node, right: false),
+                    for (final (i, node) in stores.indexed)
+                      ..._node(size, size.store(i), node, right: true),
+                  ],
                 ),
-                Positioned.fromRect(
-                  rect: Rect.fromCircle(
-                    center: size.hub,
-                    radius: size.hubRadius,
-                  ),
-                  child: _Hub(size.hubRadius),
-                ),
-                for (final (i, node) in devices.indexed)
-                  ..._node(size, size.device(i), node, right: false),
-                for (final (i, node) in stores.indexed)
-                  ..._node(size, size.store(i), node, right: true),
-              ],
+              ),
             ),
           ),
         );
