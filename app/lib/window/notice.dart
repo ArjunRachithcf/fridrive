@@ -136,6 +136,10 @@ class Names {
     final name => name,
   };
 
+  /// A Device by its own name alone, as a title.
+  String called(String key) =>
+      _live.names.containsKey(key) ? device(key) : capital(device(key));
+
   /// The Device a Version was saved on, at the start of a line.
   String savedOn(String key) =>
       key == _live.self ? 'This device' : capital(device(key));

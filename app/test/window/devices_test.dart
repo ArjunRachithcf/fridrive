@@ -129,7 +129,7 @@ void main() {
     expect(find.textContaining('Check the clock on both'), findsOne);
     expect(
       find.bySemanticsLabel(
-        'Devices: Laptop, this device; Studio, not taken in; A device, asks '
+        'Devices: laptop, this device; studio, not taken in; A device, asks '
         'to join. Other places: disk, no copies yet; Proton Drive, no copies '
         'yet.',
       ),

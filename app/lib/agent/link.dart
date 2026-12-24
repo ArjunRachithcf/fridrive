@@ -288,9 +288,9 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
       final now = status!;
       try {
         if (event.kind case EventKind.deviceChanged || EventKind.deviceGone) {
-          // `status` names no Device.
           known = known.after(event);
-        } else if (event.seq != 0 && event.seq <= now.eventsSeq) {
+        }
+        if (event.seq != 0 && event.seq <= now.eventsSeq) {
           // `status` shows it already, or something newer.
         } else if (event.kind
             case EventKind.catalogChanged || EventKind.missed) {

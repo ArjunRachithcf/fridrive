@@ -1018,6 +1018,15 @@ class Status {
       ),
       EventKind.joinAsked => one('joins_asked', 'device', json['device'], json),
       EventKind.joinAskEnded => one('joins_asked', 'device', json['device']),
+      // No event says so of its Vault.
+      EventKind.deviceGone => put({
+        'stores': [
+          for (final store in _json['stores'] as List? ?? const [])
+            if ((store as Json)['device'] != json['device'] ||
+                store['kind'] != 'vault')
+              store,
+        ],
+      }),
       EventKind.reviewChanged => put({'questions': json['questions']}),
       EventKind.ruleChanged => put({
         for (final key in const ['rule', 'unmeetable', 'rule_catching_up'])

@@ -51,6 +51,14 @@ void main() {
     expect(status.joinsAsked.single.untilMs, 7);
     take('join_ask_ended', {'device': 'n'});
     expect(status.joinsAsked, isEmpty);
+    take('store_changed', {
+      'store': {'id': 'v', 'kind': 'vault', 'device': 'k'},
+    });
+    take('store_changed', {
+      'store': {'id': 'd', 'kind': 'local_disk', 'path': '/d', 'device': 'k'},
+    });
+    take('device_gone', {'device': 'k'});
+    expect(status.stores.map((s) => s.id), ['a', 'b', 'c', 'd']);
     take('review_changed', {'questions': 4});
     expect(status.questions, 4);
     take('rule_changed', {

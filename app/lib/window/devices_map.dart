@@ -74,7 +74,7 @@ class _DevicesMapState extends State<DevicesMap>
         if (place.device case final key?)
           _Node(
             Shapes.devices,
-            capital(names.device(key)),
+            names.called(key),
             key == self ? 'this device' : place.short,
             _line(place),
           ),
@@ -203,7 +203,7 @@ class _Size {
   double get radius => small ? 16 : 31;
   double get hubRadius => small ? 34 : 46;
 
-  double get _deviceStep => small ? _smallStep : max(100, words + 62 + 10);
+  double get _deviceStep => small ? _smallStep : max(100, words + 62 + 16);
   double get _storeStep => small ? _smallStep : max(82, words + 10);
   double get _smallStep => max(42, words + 8);
 

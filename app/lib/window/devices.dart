@@ -117,7 +117,8 @@ class _DevicesPageState extends State<DevicesPage> {
   );
 
   Future<void> _letIn() async {
-    if (_inviting || _invite != null) return;
+    if (_invite != null) return _say('A ticket is shown already');
+    if (_inviting) return;
     setState(() {
       _inviting = true;
       _over = null;
@@ -323,7 +324,9 @@ class _DevicesPageState extends State<DevicesPage> {
                 height: 32,
                 radius: Corner.pill,
                 main: true,
-                onPress: _inviting || _invite != null ? null : _letIn,
+                // Keeps the focus, and makes no second ticket.
+                early: _inviting || _invite != null,
+                onPress: _letIn,
               ),
             ],
           ),
@@ -715,7 +718,7 @@ class _Row extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(capital(name), style: Type.strong),
+                Text(names.called(device.key), style: Type.strong),
                 Text(
                   [
                     if (here) 'This device',
