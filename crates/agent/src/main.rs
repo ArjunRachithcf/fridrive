@@ -2139,19 +2139,7 @@ impl Agent {
         };
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
-        let newest = |file| -> Result<Newest, RpcError> {
-            let versions = catalog.read(Versions(file)).map_err(internal)?;
-            Ok(versions.last().map_or(
-                Newest {
-                    size: 0,
-                    modified_ms: 0,
-                },
-                |v| Newest {
-                    size: v.size,
-                    modified_ms: v.modified_ms,
-                },
-            ))
-        };
+        let newest = |file| newest(catalog, file);
         let mut queue: Vec<_> = (catalog.read(ReviewQueue).map_err(internal)?.into_iter())
             .map(|q| (q.asked_ms, q.file.to_string(), q))
             .filter(|(ms, id, _)| {
@@ -2187,7 +2175,12 @@ impl Agent {
 
     /// Answers the question whose id starts with the digits given.
     async fn answer(&self, params: Value) -> Result<Value, RpcError> {
-        let AnswerQuestion { id, answer } = parse(params)?;
+        let AnswerQuestion {
+            id,
+            answer,
+            found,
+            there_first,
+        } = parse(params)?;
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let start = id.trim().to_lowercase();
@@ -2195,7 +2188,7 @@ impl Agent {
         let matching: Vec<_> = (questions.into_iter())
             .filter(|q| !start.is_empty() && q.file.to_string().starts_with(&start))
             .collect();
-        let file = match &matching[..] {
+        let question = match &matching[..] {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
@@ -2203,7 +2196,7 @@ impl Agent {
                     format!("no question waiting in the Review queue starts with {id:?}"),
                 ));
             }
-            [one] => one.file,
+            [one] => one,
             _ => {
                 return Err(invalid(
                     Reason::Ambiguous,
@@ -2212,6 +2205,17 @@ impl Agent {
                 .candidates(matching.iter().map(|q| q.file.to_string()).collect()));
             }
         };
+        for (file, seen) in [(question.file, found), (question.beside, there_first)] {
+            let Some(seen) = seen else { continue };
+            if newest(catalog, file)?.version != seen {
+                return Err(rpc_error(
+                    RpcError::BUSY,
+                    Reason::ChangedSince,
+                    "one of the two Files changed since; nothing was answered",
+                ));
+            }
+        }
+        let file = question.file;
         let answer = match answer {
             SamePathAnswer::SameFile => Answer::SameFile,
             SamePathAnswer::DifferentFiles => Answer::DifferentFiles,
@@ -2469,6 +2473,17 @@ fn retiring_alerts(
         alerts.push(alert);
     }
     Ok(alerts)
+}
+
+/// The newest Version of `file`, as `review` shows it.
+fn newest(catalog: &fridrive_catalog::Catalog, file: FileId) -> Result<Newest, RpcError> {
+    let versions = catalog.read(Versions(file)).map_err(internal)?;
+    let newest = versions.last();
+    Ok(Newest {
+        version: newest.map_or_else(String::new, |v| v.version.to_string()),
+        size: newest.map_or(0, |v| v.size),
+        modified_ms: newest.map_or(0, |v| v.modified_ms),
+    })
 }
 
 /// Where `file`, of which the Catalog holds `record`, is on this Device's

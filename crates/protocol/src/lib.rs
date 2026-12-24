@@ -873,8 +873,12 @@ pub struct SamePath {
 }
 
 /// A File's newest Version, as `review` shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Newest {
+    /// Its id (`VersionEntry::id`); empty while there is none, and from an
+    /// Agent before it.
+    #[serde(default)]
+    pub version: String,
     pub size: u64,
     /// The file's modified time, in milliseconds since the Unix epoch.
     pub modified_ms: u64,
@@ -888,6 +892,14 @@ pub struct Newest {
 pub struct AnswerQuestion {
     pub id: String,
     pub answer: SamePathAnswer,
+    /// The newest Version of each File as the person saw it
+    /// (`Newest::version` of `SamePath::found` and `SamePath::there_first`):
+    /// refused (`ChangedSince`) if either File has another by now, as an
+    /// answer is never taken back and says which of the two is the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub there_first: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2699,8 +2711,8 @@ pub enum Reason {
     /// The file at `path` changed while it was being written to; try again
     /// (`BUSY`).
     ChangedMeanwhile,
-    /// The File at `path` has a newer Version than the one it was asked to
-    /// have still, or went to the Trash (`BUSY`).
+    /// A File, the one at `path` if given, has a newer Version than the one
+    /// it was asked to have still, or went to the Trash (`BUSY`).
     ChangedSince,
     /// `path` is no longer a file, as when a folder took its place
     /// (`INVALID_PARAMS`).
@@ -3762,7 +3774,14 @@ impl Client {
         let params = AnswerQuestion {
             id: id.to_owned(),
             answer,
+            found: None,
+            there_first: None,
         };
+        self.answer_as(params).await
+    }
+
+    /// Answers as `params` say.
+    pub async fn answer_as(&mut self, params: AnswerQuestion) -> Result<Answered, ClientError> {
         self.call(
             method::ANSWER,
             serde_json::to_value(params).expect("serialises"),

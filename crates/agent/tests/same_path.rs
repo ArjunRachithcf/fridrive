@@ -7,8 +7,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, ListFiles, Next, Reason, Restore, Restored, ReviewPage,
-    RpcError, Rule, SamePathAnswer, Status, socket_path,
+    AnswerQuestion, Client, ClientError, FileEntry, ListFiles, Next, Reason, Restore, Restored,
+    ReviewPage, RpcError, Rule, SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -378,6 +378,45 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
     })
     .await;
     assert_eq!(b.files().await[0].size, 8);
+}
+
+/// An answer is never taken back, so one given to what is no longer so is
+/// refused, and the question waits.
+#[tokio::test]
+async fn an_answer_about_files_that_changed_since_is_refused() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes").unwrap();
+    let mut client = b.client().await;
+    client.add(&dirs.watched).await.unwrap();
+    let seen = client.review().await.unwrap().questions.remove(0);
+    std::fs::write(notes(&dirs), b"B's own notes, edited").unwrap();
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+
+    let now = client.review().await.unwrap().questions.remove(0);
+    let own = client.versions_by_id(&now.id).await.unwrap();
+    assert_eq!(now.found.version, own.versions[1].id);
+    let answer = |found: &str, there_first: &str| AnswerQuestion {
+        id: now.id.clone(),
+        answer: SamePathAnswer::DifferentFiles,
+        found: Some(found.to_owned()),
+        there_first: Some(there_first.to_owned()),
+    };
+    let (found, first) = (&now.found.version, &now.there_first.version);
+    for stale in [answer(&seen.found.version, first), answer(found, found)] {
+        match client.answer_as(stale).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::ChangedSince),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(b.status().await.questions, 1);
+    }
+    client.answer_as(answer(found, first)).await.unwrap();
+    assert_eq!(b.status().await.questions, 0);
 }
 
 #[tokio::test]
