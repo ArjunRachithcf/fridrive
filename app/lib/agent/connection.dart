@@ -234,6 +234,23 @@ class AgentConnection {
     'seen': cost.seen,
   }, callTimeout);
 
+  static Json _asJson(Rule rule) => {
+    'min_copies': rule.copies,
+    'media': rule.media,
+    'offsite': rule.offsite,
+  };
+
+  /// What setting [rule] would do. Sets nothing.
+  Future<RuleEffect> ruleEffect(Rule rule) => _reads(
+    call('rule_effect', _asJson(rule), callTimeout),
+    RuleEffect.fromJson,
+  );
+
+  /// Sets [rule], to do what the person saw: refused once it does something
+  /// else.
+  Future<void> setRule(Rule rule, RuleEffect effect) =>
+      call('set_rule', {..._asJson(rule), 'seen': effect.seen}, callTimeout);
+
   /// Starts the long call [method], and gives it once the Agent took it.
   Future<Operation> start(String method, Json params) async {
     // What the Agent tells of it may come right behind the reply, before

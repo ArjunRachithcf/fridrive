@@ -399,6 +399,18 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
+  /// What [busy] tells that the Rule is being set by.
+  static const rule = 'the rule';
+
+  /// Sets [rule], to do what the person saw; whether it is known to be set.
+  Future<bool> setRule(Rule asked, RuleEffect effect) => _doTo(
+    rule,
+    () => _calls.setRule(asked, effect),
+    going: 'Saving the rule…',
+    done: 'Saved: ${mid(ruleInWords(asked))}',
+    failed: 'The rule was not saved',
+  );
+
   /// What [busy] tells what is done to the Store [id] by.
   static String store(String id) => 'the place $id';
 
@@ -434,8 +446,9 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
-  /// What [ask] gives is said with [done], if it is lines.
-  Future<void> _doTo(
+  /// What [ask] gives is said with [done], if it is lines. Whether it is
+  /// known to have worked.
+  Future<bool> _doTo(
     String about,
     Future<Object?> Function() ask, {
     required String going,
@@ -443,7 +456,7 @@ class Operations extends ChangeNotifier {
     required String failed,
     VoidCallback? changed,
   }) async {
-    if (busy(about)) return;
+    if (busy(about)) return false;
     final told = _begin(about, going);
     try {
       final more = await ask();
@@ -453,11 +466,12 @@ class Operations extends ChangeNotifier {
         done,
         details: more is List<String> ? more : const [],
       );
+      return true;
     } on Refused catch (why) {
       if (why.error.reason == Reason.changedSince && changed != null) {
         putAway(told);
         changed();
-        return;
+        return false;
       }
       _end(
         told,
@@ -469,6 +483,10 @@ class Operations extends ChangeNotifier {
           Reason.noSuchJoinRequest => const [
             'It asks no more. It was let in or turned away elsewhere, or '
                 'stopped asking.',
+          ],
+          Reason.changedSince => const [
+            'What it does changed just now. Look at it again under Rules, '
+                'then save it.',
           ],
           Reason.badName => const [
             'A name has 1 to 64 characters, all on one line.',
@@ -491,6 +509,7 @@ class Operations extends ChangeNotifier {
         ],
       );
     }
+    return false;
   }
 
   /// Opens the file at [path] with the system's program for it.

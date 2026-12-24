@@ -496,14 +496,9 @@ void main() {
       'rule': _rule,
       'alerts': [_alert('rule_unmeetable')],
       'unmeetable': {
-        'ways': [
-          [
-            {'step': 'add_proton_store'},
-          ],
-          [
-            {'step': 'add_store'},
-            {'step': 'add_proton_store'},
-          ],
+        'needs': [
+          {'offsite': 1},
+          {'stores': 2},
         ],
         'meetable': {'min_copies': 1, 'media': 1, 'offsite': 0},
       },
@@ -511,11 +506,11 @@ void main() {
     expect(notice.details, [
       'Each file should have 2 copies, on 2 kinds of storage, 1 of them in '
           'another location.',
-      'Proton Drive adds a place in another location.',
-      'An external disk adds one.',
-      'You add them under Devices.',
-      'Or ask for less: “fri rules --copies 1”.',
+      'It takes 1 more place in another location.',
+      'It takes 2 more places of any kind.',
+      'Under Rules you can add it, or ask for less.',
     ]);
+    expect(notice.at, Section.rules);
   });
 
   test('a Device that stopped says why and what to do', () {

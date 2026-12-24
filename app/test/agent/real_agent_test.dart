@@ -127,7 +127,9 @@ void main() {
         (s) => s.status.alerts.isNotEmpty && s.status.health == Health.ok,
       );
       expect(live.status.alerts.single.kind, AlertKind.ruleUnmeetable);
-      expect(live.status.unmeetable!.ways, contains(Next.addProtonStore));
+      expect([
+        for (final need in live.status.unmeetable!.needs) ...need.ways,
+      ], contains(Next.addProtonStore));
 
       await agent.stop();
       expect((await until<Down>(link)).why, isA<NotRunning>());
@@ -279,6 +281,33 @@ void main() {
       isTrue,
     );
     expect(lake.readAsStringSync(), 'since');
+  });
+
+  test('a Rule does what was said of it, or is not set', () async {
+    final agent = await started();
+    final other = await connect(agent);
+    await other.call('init');
+    final link = AgentLink(agent.socket);
+    addTearDown(link.dispose);
+    await until<Live>(link, (s) => s.status.rule != null);
+
+    expect(
+      (await refusal(link.ruleEffect(const Rule(1, 2, 0)))).reason,
+      Reason.badRule,
+    );
+    const more = Rule(4, 2, 1), one = Rule(1, 1, 0);
+    final raised = await link.ruleEffect(more);
+    expect(raised.unmeetable!.needs, isNotEmpty);
+    final lowered = await link.ruleEffect(one);
+    expect(lowered.unmeetable, isNull);
+    expect(lowered.letGo, isEmpty);
+    expect(
+      (await refusal(link.setRule(one, raised))).reason,
+      Reason.changedSince,
+    );
+    await link.setRule(one, lowered);
+    final live = await until<Live>(link, (s) => s.status.rule == one);
+    expect(live.status.unmeetable, isNull);
   });
 
   test('two Files at one path are asked about, and answered', () async {

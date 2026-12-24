@@ -131,6 +131,13 @@ abstract final class Shapes {
     ..moveTo(12, 18.4)
     ..lineTo(12, 18.6);
 
+  static final down = Path()
+    ..moveTo(12, 3)
+    ..lineTo(12, 21)
+    ..moveTo(7, 16)
+    ..lineTo(12, 21)
+    ..lineTo(17, 16);
+
   static final back = Path()
     ..moveTo(9, 14)
     ..lineTo(4, 9)

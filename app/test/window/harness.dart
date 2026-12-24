@@ -238,6 +238,52 @@ Json costing({
   'seen': seen,
 };
 
+/// What `rule_effect` replies.
+Json effect({
+  Json? unmeetable,
+  int files = 0,
+  int copies = 0,
+  Map<String, int> letGo = const {},
+  String seen = 'seen',
+}) => {
+  'unmeetable': ?unmeetable,
+  'files_short': files,
+  'copies_short': copies,
+  'let_go': [
+    for (final MapEntry(:key, :value) in letGo.entries)
+      {'device': key, 'copies': value},
+  ],
+  'seen': seen,
+};
+
+/// Stores that lack something of each kind, for which every step is known.
+final Json lacking = {
+  'needs': [
+    {'offsite': 1},
+    {
+      'media': {
+        'more': 1,
+        'of': ['external_disk', 'cloud'],
+      },
+    },
+    {'stores': 2},
+  ],
+  'ways': [
+    [
+      {'step': 'add_proton_store'},
+    ],
+    [
+      {'step': 'add_store'},
+      {'step': 'add_proton_store'},
+    ],
+    [
+      {'step': 'invite'},
+      {'step': 'add_store'},
+    ],
+  ],
+  'meetable': {'min_copies': 1, 'media': 1, 'offsite': 0},
+};
+
 /// The Agent's calls, answered from what the test puts in it.
 class FakeCalls implements AgentCalls {
   /// Lists as `files` would, and what each File's `versions` are.
@@ -377,6 +423,30 @@ class FakeCalls implements AgentCalls {
   @override
   Future<void> removeStore(String id, Cost cost) =>
       _do('remove $id at ${cost.seen}, ${cost.versionsLost} lost');
+
+  /// What each Rule would do, by its numbers, and what was asked.
+  var effects = <(int, int, int), Json>{};
+  final rules = <(int, int, int)>[];
+
+  /// Set, `rule_effect` answers once this completes.
+  Completer<void>? holdEffect;
+
+  @override
+  Future<RuleEffect> ruleEffect(Rule rule) async {
+    final asked = (rule.copies, rule.media, rule.offsite);
+    rules.add(asked);
+    await holdEffect?.future;
+    if (broken case final why?) throw why;
+    if (rule.media > rule.copies || rule.offsite > rule.copies) {
+      throw refused('bad_rule');
+    }
+    return RuleEffect.fromJson(effects[asked] ?? effect());
+  }
+
+  @override
+  Future<void> setRule(Rule rule, RuleEffect effect) => _do(
+    'rule ${rule.copies} ${rule.media} ${rule.offsite} as ${effect.seen}',
+  );
 
   @override
   Future<void> addStore(WirePath folder, {bool sameDisk = false}) =>
@@ -724,6 +794,55 @@ extension Shown on WidgetTester {
     await look('Proton Drive to sign in to');
     await sendKeyEvent(LogicalKeyboardKey.escape);
     await pumpAndSettle();
+  }
+
+  /// Goes through what Rules shows, and has [look] look at each.
+  Future<void> everyRuleScreen(
+    ValueNotifier<AgentState> agent,
+    Future<void> Function(String where) look,
+  ) async {
+    Future<void> tapOn(Finder finder) async {
+      await ensureVisible(finder);
+      await tap(finder);
+      await pumpAndSettle();
+    }
+
+    final calls =
+        widget<ControlCentre>(find.byType(ControlCentre)).calls as FakeCalls;
+    const rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
+    calls.effects = {
+      (3, 2, 1): effect(unmeetable: lacking, files: 1204, copies: 2408),
+      (1, 1, 0): effect(letGo: {'dddddddd4': 3, 'aaaaaaaa1': 1200}),
+    };
+    agent.value = live({
+      'files': 1204,
+      'files_short': 12,
+      'rule': rule,
+      'unmeetable': lacking,
+    }, names);
+    await pumpAndSettle();
+    await tapOn(find.text('Rules').first);
+    await look('a rule not met');
+    await tapOn(find.text('Three copies, one elsewhere'));
+    await look('a rule to be raised');
+    calls.holdEffect = Completer();
+    await tapOn(find.text('One copy'));
+    await look('a rule asked about');
+    calls.holdEffect!.complete();
+    await pumpAndSettle();
+    await look('a rule to be lowered');
+    agent.value = live({
+      'files': 1204,
+      'rule': {...rule, 'min_copies': 9, 'offsite': 4},
+    }, names);
+    await pumpAndSettle();
+    await look('a rule changed elsewhere');
+    calls.failing.add(refused('changed_since'));
+    await tapOn(find.text('Save'));
+    await look('a rule that was not saved');
+    agent.value = live({'files': 9, 'rule_catching_up': true}, names);
+    await pumpAndSettle();
+    await look('a rule not known yet');
   }
 
   /// Shows the window, as a system set up like this would.

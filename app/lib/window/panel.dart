@@ -308,7 +308,7 @@ class _LastingPanelState extends State<LastingPanel> {
             const SizedBox(height: 10),
           ],
           if (cost != null)
-            for (final (tone, words) in step.costs(cost)) _Said(tone, words)
+            for (final (tone, words) in step.costs(cost)) Said(tone, words)
           else
             Text(
               _failed
@@ -360,8 +360,9 @@ class _LastingPanelState extends State<LastingPanel> {
   }
 }
 
-class _Said extends StatelessWidget {
-  const _Said(this.tone, this.words);
+/// What something does, or costs.
+class Said extends StatelessWidget {
+  const Said(this.tone, this.words, {super.key});
   final Tone tone;
   final String words;
 

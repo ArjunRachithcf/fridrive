@@ -182,17 +182,28 @@ class _HerdLabels extends StatelessWidget {
 /// Two cards side by side as the design has them, or one under the other
 /// where there is no room.
 class Beside extends StatelessWidget {
-  const Beside({super.key, required this.first, required this.second});
+  const Beside({
+    super.key,
+    required this.first,
+    required this.second,
+    this.wide = false,
+  });
   final Widget? first;
   final Widget second;
+
+  /// Whether it is [second] that is the wider one.
+  final bool wide;
+
+  /// Whether there is no room for them beside each other.
+  static bool stacked(BuildContext context, BoxConstraints room) =>
+      room.maxWidth < MediaQuery.textScalerOf(context).scale(700);
 
   @override
   Widget build(BuildContext context) {
     final first = this.first;
     if (first == null) return second;
     return LayoutBuilder(
-      builder: (context, room) =>
-          room.maxWidth < MediaQuery.textScalerOf(context).scale(700)
+      builder: (context, room) => stacked(context, room)
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [first, const SizedBox(height: 16), second],
@@ -200,9 +211,9 @@ class Beside extends StatelessWidget {
           : Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(flex: 3, child: first),
+                Expanded(flex: wide ? 2 : 3, child: first),
                 const SizedBox(width: 16),
-                Expanded(flex: 2, child: second),
+                Expanded(flex: wide ? 3 : 2, child: second),
               ],
             ),
     );
@@ -231,7 +242,14 @@ class PageCard extends StatelessWidget {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Semantics(header: true, child: Text(title, style: Type.cardTitle)),
+        Padding(
+          // Where the words below start, whatever is around those.
+          padding: EdgeInsets.symmetric(horizontal: 18 - inset),
+          child: Semantics(
+            header: true,
+            child: Text(title, style: Type.cardTitle),
+          ),
+        ),
         for (final child in children) ...[const SizedBox(height: 12), child],
       ],
     ),

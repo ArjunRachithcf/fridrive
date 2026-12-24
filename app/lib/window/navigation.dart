@@ -135,11 +135,9 @@ class _Row extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final built = section.until == null;
     return Pressable(
       label: [
         section.label,
-        if (!built) 'not built yet',
         if (waiting > 0) counted(waiting, 'question'),
       ].join(', '),
       selected: selected,
@@ -186,14 +184,6 @@ class _Row extends StatelessWidget {
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                ),
-              ),
-            if (!built)
-              Text(
-                'not yet',
-                // The quietest is too quiet on a picked row.
-                style: Type.smallest.copyWith(
-                  color: selected ? palette.fg2 : palette.fg3,
                 ),
               ),
           ],

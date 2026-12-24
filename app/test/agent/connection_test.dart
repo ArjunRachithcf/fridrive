@@ -96,6 +96,39 @@ void main() {
     );
   });
 
+  test('a Rule is set bound to what was shown of it', () async {
+    final agent = await FakeAgent.start(
+      (asked) => asked.reply(
+        asked.method == 'rule_effect'
+            ? {
+                'files_short': 2,
+                'copies_short': 4,
+                'let_go': [
+                  {'device': 'd', 'copies': 3},
+                ],
+                'seen': 'so',
+              }
+            : null,
+      ),
+    );
+    final connection = await connect(agent);
+    const rule = Rule(3, 2, 1);
+    final effect = await connection.ruleEffect(rule);
+    expect((effect.filesShort, effect.copiesShort), (2, 4));
+    expect(effect.letGo.single, (device: 'd', copies: 3));
+    expect(effect.unmeetable, isNull);
+    await connection.setRule(rule, effect);
+    const numbers = {'min_copies': 3, 'media': 2, 'offsite': 1};
+    expect(agent.asked.skip(1).map((asked) => (asked['method'])), [
+      'rule_effect',
+      'set_rule',
+    ]);
+    expect(agent.asked.skip(1).map((asked) => asked['params']), [
+      numbers,
+      {...numbers, 'seen': 'so'},
+    ]);
+  });
+
   test('a Store is removed with the loss that was shown said', () async {
     final agent = await FakeAgent.start((asked) => asked.reply(null));
     final connection = await connect(agent);

@@ -505,7 +505,9 @@ Notice _alert(
       'Your files need more places for their copies',
       [
         if (status.rule case final rule?) ruleInWords(rule),
-        ..._ways(status.unmeetable),
+        for (final need in status.unmeetable?.needs ?? const <Need>[])
+          'It takes ${needed(need)}.',
+        'Under Rules you can add it, or ask for less.',
       ],
     ),
     AlertKind.other => (alert.what, ['${alert.why}.']),
@@ -515,7 +517,9 @@ Notice _alert(
     title,
     details,
     place: store != null && _away(alert.kind) ? names.shortStore(store) : null,
-    at: store != null || alert.kind == AlertKind.ruleUnmeetable
+    at: alert.kind == AlertKind.ruleUnmeetable
+        ? Section.rules
+        : store != null
         ? Section.devices
         : null,
   );
@@ -528,24 +532,22 @@ String ruleInWords(Rule rule) =>
 
 String copies(int count) => count == 1 ? '1 copy' : '${grouped(count)} copies';
 
-List<String> _ways(Unmeetable? lacks) => [
-  if (lacks != null) ...[
-    if (lacks.ways.contains(Next.addProtonStore))
-      'Proton Drive adds a place in another location.',
-    if (lacks.ways.contains(Next.addStore)) 'An external disk adds one.',
-    if (lacks.ways.contains(Next.invite)) 'So does another device.',
-    if (lacks.ways.isEmpty || lacks.ways.contains(Next.other))
-      'Update this app to see all that would help.',
-    if (lacks.ways.any(
-      const {Next.addProtonStore, Next.addStore, Next.invite}.contains,
-    ))
-      'You add them under Devices.',
-    if (lacks.meetable case final most?)
-      'Or ask for less: “fri rules --copies ${most.copies}'
-          '${most.media > 1 ? ' --media ${most.media}' : ''}'
-          '${most.offsite > 0 ? ' --offsite ${most.offsite}' : ''}”.',
-  ],
-];
+/// What the places lack, as `1 more place in another location`.
+String needed(Need need) => switch (need.kind) {
+  NeedKind.offsite => '${counted(need.more, 'more place')} in another location',
+  NeedKind.media when need.of.every((of) => of == Media.other) =>
+    '${counted(need.more, 'more kind')} of storage',
+  NeedKind.media =>
+    '${counted(need.more, 'more kind')} of storage: '
+        '${[for (final media in need.of) ?switch (media) {
+            Media.deviceDisk => 'another device',
+            Media.externalDisk => 'an external disk',
+            Media.cloud => 'the cloud',
+            Media.other => null,
+          }].join(' or ')}',
+  NeedKind.stores => '${counted(need.more, 'more place')} of any kind',
+  NeedKind.other => 'something this app does not know: update it to see what',
+};
 
 Notice _problem(Problem problem, Names names) {
   final path = problem.path?.display;
