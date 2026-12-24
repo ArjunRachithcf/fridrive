@@ -3508,15 +3508,23 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
         };
         let mut facts = Vec::new();
         // Its chunks stay in the Vault until its Copy is recorded.
-        let mut _written = None;
+        let mut written = None;
         if !held {
-            _written = Some(keep_in_vault(&shared.here, version).await?);
+            written = Some(keep_in_vault(&shared.here, version).await?);
             facts.push(Fact::CopyAdded {
                 version,
                 store: vault,
             });
         }
-        (shared.catalog.finish(lease, facts).await).map_err(|e| e.to_string())?;
+        let finished = shared.catalog.finish_held(lease, facts).await;
+        if !finished.map_err(|e| e.to_string())? && !held {
+            // Ended while it downloaded, as when a Store gave the Copy
+            // after all: recorded now it would be no last resort, so never
+            // released. The Vault gives its space back.
+            shared.let_go(&[version]);
+            drop(written);
+            shared.replan.notify_one();
+        }
         Ok(true)
     }
     .await;

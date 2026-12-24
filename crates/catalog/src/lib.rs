@@ -1796,6 +1796,18 @@ fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<
     Ok(why.map(|_| Stopped::RolledBack))
 }
 
+/// Whether the Device `me` holds the Job `job`, which has not ended.
+fn holds(db: &Connection, me: DeviceId, job: JobId) -> Result<bool> {
+    let held = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM jobs
+         WHERE id = ?1 AND ended = 0 AND holder = ?2 AND until_ms IS NOT NULL
+           AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL))",
+        rusqlite::params![job.0, me.0],
+        |r| r.get(0),
+    )?;
+    Ok(held)
+}
+
 /// A write `Catalog::write` makes.
 enum Write {
     Fact(Fact),
@@ -1818,6 +1830,9 @@ enum Write {
     /// holds exactly the changes it did at this Frontier
     /// (`Catalog::record_at`).
     IfAt(Frontier),
+    /// Nothing itself: the writes after it are made only while this Device
+    /// holds the Job (`Catalog::finish_held`).
+    IfHeld(JobId),
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -2360,7 +2375,8 @@ impl Catalog {
     }
 
     /// Records `writes` as `record` documents. Returns how many of its
-    /// `Write::IfKept`, `Write::IfSeen` and `Write::IfAt` found it so.
+    /// `Write::IfKept`, `Write::IfSeen`, `Write::IfAt` and `Write::IfHeld`
+    /// found it so.
     fn write(&self, writes: Vec<Write>) -> Result<usize> {
         let me = self.key.device();
         let mut db = self.lock();
@@ -2390,7 +2406,8 @@ impl Catalog {
 
     /// Records `writes` as changes of this Device's in `tx`, uncommitted,
     /// `before` being what counted when `tx` started. Returns how many
-    /// `IfKept`, `IfSeen` and `IfAt` found it so, and whether anything changed.
+    /// `IfKept`, `IfSeen`, `IfAt` and `IfHeld` found it so, and whether
+    /// anything changed.
     fn write_in(
         &self,
         tx: &Transaction,
@@ -2442,9 +2459,16 @@ impl Catalog {
                         answer,
                     })?
                 }
-                // The only one that ends the writes: it is always the first.
+                // These two end the writes: each is always the first.
                 Write::IfAt(at) => {
                     if log::frontier(tx)? != at {
+                        return Ok((0, false));
+                    }
+                    kept += 1;
+                    continue;
+                }
+                Write::IfHeld(job) => {
+                    if !holds(tx, me, job)? {
                         return Ok((0, false));
                     }
                     kept += 1;
@@ -2778,16 +2802,23 @@ impl Catalog {
         Ok(held)
     }
 
+    /// Records `results` and ends `lease`'s Job as `finish` does, but only
+    /// while this Device still holds the Job, checked in the same write;
+    /// whether it did. For a Copy wanted only as long as its Job is, as one
+    /// a Vault keeps as a last resort (`KeptInVaults`).
+    pub async fn finish_held(&self, lease: Lease, results: Vec<Fact>) -> Result<bool> {
+        let _one = self.claiming.lock().await;
+        let job = lease.job.job;
+        let writes = std::iter::once(Write::IfHeld(job))
+            .chain(results.into_iter().map(Write::Fact))
+            .chain([Write::Fact(Fact::JobEnded { job })])
+            .collect();
+        Ok(self.write(writes)? > 0)
+    }
+
     /// Whether this Device holds the Job `job`, which has not ended.
     fn holds(&self, job: JobId) -> Result<bool> {
-        let held = self.lock().query_row(
-            "SELECT EXISTS (SELECT 1 FROM jobs
-             WHERE id = ?1 AND ended = 0 AND holder = ?2 AND until_ms IS NOT NULL
-               AND store NOT IN (SELECT id FROM stores WHERE retired_ms IS NOT NULL))",
-            rusqlite::params![job.0, self.key.device().0],
-            |r| r.get(0),
-        )?;
-        Ok(held)
+        holds(&self.lock(), self.key.device(), job)
     }
 
     /// Every write from now on, as a coalesced stream.

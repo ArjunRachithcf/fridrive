@@ -622,6 +622,46 @@ async fn a_job_held_elsewhere_waits_until_its_lease_lapses() {
 }
 
 #[tokio::test]
+async fn a_copy_kept_after_its_job_ended_is_not_recorded() {
+    let d = device(1);
+    d.record(vec![Fact::DeviceApproved { device: id(1) }])
+        .await
+        .unwrap();
+    let (version, _, _) = copy_job(&d).await;
+    let vault = StoreId::new();
+    let kind = StoreKind::Vault {
+        device: id(1),
+        vault: [1; 16],
+    };
+    let job = JobId::new();
+    d.record(vec![
+        Fact::StoreAdded { store: vault, kind },
+        Fact::JobWanted {
+            job,
+            kind: JobKind::Copy {
+                version,
+                store: vault,
+            },
+        },
+    ])
+    .await
+    .unwrap();
+    let lease = (d.catalog.claim(vault, |j| j.job == job, LEASE).await)
+        .unwrap()
+        .unwrap();
+    // While the Vault downloads it, a Store gives the Copy after all.
+    d.record(vec![Fact::JobEnded { job }]).await.unwrap();
+    let before = d.catalog.read(Placements).unwrap();
+
+    let copy = Fact::CopyAdded {
+        version,
+        store: vault,
+    };
+    assert!(!d.catalog.finish_held(lease, vec![copy]).await.unwrap());
+    assert_eq!(d.catalog.read(Placements).unwrap(), before);
+}
+
+#[tokio::test]
 async fn of_two_claims_made_at_once_the_newer_holds_the_job_everywhere() {
     let (a, b) = two().await;
     let (_, proton, _) = copy_job(&a).await;
@@ -984,7 +1024,7 @@ async fn kept_by_job(d: &Device, version: VersionId, vault: StoreId) {
         version,
         store: vault,
     };
-    d.catalog.finish(lease, vec![copy]).await.unwrap();
+    assert!(d.catalog.finish_held(lease, vec![copy]).await.unwrap());
     assert_eq!(
         d.catalog.read(KeptInVaults).unwrap(),
         vec![(version, vault)]
