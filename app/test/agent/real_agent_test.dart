@@ -218,7 +218,7 @@ void main() {
       version: first,
     );
     expect(operations.told.single.stage, Stage.done);
-    final copy = watched.listSync().whereType<File>().singleWhere(
+    final copy = lake.parent.listSync().whereType<File>().singleWhere(
       (f) => f.path != lake.path,
     );
     expect(
