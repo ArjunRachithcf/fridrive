@@ -127,7 +127,8 @@ fn the_phrase_as_init_showed_it_recovers_the_library_and_a_wrong_one_changes_not
 }
 
 /// `fri recover <args>` reaching Proton Drive through `cli`, typing
-/// `phrase` on its standard input.
+/// `phrase` on its standard input. It may exit without reading it, as when
+/// `args` are wrong: its exit status and what it says tell the outcome.
 fn fri_recover_proton(home: &Path, cli: &Path, phrase: &str, args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fri"))
         .env("FRIDRIVE_HOME", home)
@@ -139,12 +140,10 @@ fn fri_recover_proton(home: &Path, cli: &Path, phrase: &str, args: &[&str]) -> O
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(phrase.as_bytes())
-        .unwrap();
+    let typed = child.stdin.take().unwrap().write_all(phrase.as_bytes());
+    if let Err(e) = typed {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
