@@ -1351,8 +1351,23 @@ fn what_is_not_recorded_is_counted_and_listed() {
     let shown = ok(&["status"]);
     assert!(!shown.contains("Skipped:"), "{shown}");
 
-    std::fs::create_dir_all(folder.join("app/node_modules/pkg")).unwrap();
     std::fs::write(folder.join("report.docx~"), "x").unwrap();
+    assert_eq!(
+        ok(&["add", named]),
+        format!(
+            "Watching {named}: 1 File.\nNot recorded: 1 item that looks like a cache, a temporary \
+             file or a link. `fri skipped` lists it.\n"
+        )
+    );
+    let shown = ok(&["status"]);
+    assert!(
+        shown.contains(
+            "Skipped:  1 item in watched folders is not recorded; `fri skipped` lists it\n"
+        ),
+        "{shown}"
+    );
+
+    std::fs::create_dir_all(folder.join("app/node_modules/pkg")).unwrap();
     std::os::unix::fs::symlink(&home, folder.join("z")).unwrap();
     assert_eq!(
         ok(&["add", named]),

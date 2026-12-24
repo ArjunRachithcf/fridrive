@@ -62,7 +62,11 @@
 //! A folder may be marked after its Files were recorded: they stay in the
 //! Library as they are, get no new Versions, and go to the Trash only once
 //! they are gone from the disk, which the next look at the whole watched
-//! folder finds.
+//! folder finds. Once the mark is gone, the folder is looked at again as one
+//! that changed unwatched. That is noticed at once in a folder that was
+//! watched before it was marked, or is watched as part of a whole tree;
+//! on Linux, one skipped since it was first looked at is not watched, and
+//! waits for the next look at a folder it is in.
 //!
 //! # The Trash and restoring
 //!
@@ -131,6 +135,10 @@ const CACHE_FOLDERS: &[&str] = &[
 /// mark the folder it is in as a cache (<https://bford.info/cachedir/>).
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+/// The files that mark the folder they are in (`cache_folder`).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+const PYVENV_CFG: &str = "pyvenv.cfg";
+
 /// Whether the folder `dir` is skipped: by its name, as the Mac's
 /// `Library/Caches`, as a Python environment, whatever it is called, or as
 /// one marked with `CACHE_TAG`.
@@ -144,15 +152,15 @@ fn cache_folder(dir: &Path) -> bool {
         |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
     let tagged = || {
         let mut start = Vec::new();
-        holds("CACHEDIR.TAG")
-            && std::fs::File::open(dir.join("CACHEDIR.TAG"))
+        holds(CACHEDIR_TAG)
+            && std::fs::File::open(dir.join(CACHEDIR_TAG))
                 .and_then(|tag| tag.take(CACHE_TAG.len() as u64).read_to_end(&mut start))
                 .is_ok()
             && start == CACHE_TAG
     };
     CACHE_FOLDERS.iter().any(|name| named(Some(dir), name))
         || (named(Some(dir), "Caches") && named(dir.parent(), "Library"))
-        || holds("pyvenv.cfg")
+        || holds(PYVENV_CFG)
         || tagged()
 }
 
@@ -987,6 +995,15 @@ impl Source {
             };
             match msg {
                 Ok(Msg::Changed { mut paths, renamed }) => {
+                    // A folder is looked at again when it may have been
+                    // marked, or be marked no more.
+                    let marks: Vec<PathBuf> = (paths.iter())
+                        .filter(|p| {
+                            (p.file_name()).is_some_and(|n| n == CACHEDIR_TAG || n == PYVENV_CFG)
+                        })
+                        .filter_map(|p| p.parent().map(Path::to_owned))
+                        .filter(|dir| !self.folders.contains(dir))
+                        .collect();
                     // Excluded paths, such as a build writing into
                     // `target`, never start or prolong a burst.
                     paths.retain(|p| {
@@ -999,7 +1016,7 @@ impl Source {
                             }
                         }
                     });
-                    if paths.is_empty() {
+                    if paths.is_empty() && marks.is_empty() {
                         continue;
                     }
                     if changed.is_empty() {
@@ -1008,6 +1025,7 @@ impl Source {
                     if renamed {
                         self.renamed.extend(paths.iter().cloned());
                     }
+                    paths.extend(marks);
                     changed.extend(paths);
                     if since.elapsed() >= MOST_DELAY {
                         self.look_at_changes(&mut changed);
@@ -1192,12 +1210,26 @@ impl Source {
             }
         }
         let mut files = Vec::new();
+        let skipped = self.skipped_folders(&here);
         for path in &here {
             self.collect(path, renamed.contains(path), &mut files);
         }
+        // What is in a folder skipped until now changed unwatched.
+        let now = self.skipped_folders(&here);
+        let kept: Vec<PathBuf> = skipped.difference(&now).cloned().collect();
+        self.after_a_gap = !kept.is_empty();
         self.record_all(files);
+        self.after_a_gap = false;
         // Done last, so a File moved away has already claimed its inode
         // and is not taken for deleted.
+        for folder in &kept {
+            if let Err(e) = self
+                .trash_gone_below(folder)
+                .and_then(|()| self.forget_inodes_gone_below(folder))
+            {
+                eprintln!("fridrive-agent: {e}");
+            }
+        }
         for path in &gone {
             if let Err(e) = self
                 .trash_gone_below(path)
@@ -1206,6 +1238,21 @@ impl Source {
                 eprintln!("fridrive-agent: {e}");
             }
         }
+    }
+
+    /// The folders at or below `paths` noted as skipped.
+    fn skipped_folders(&self, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+        let skipped = lock(&self.skipped);
+        let mut folders = BTreeSet::new();
+        for path in paths {
+            folders.extend(
+                (skipped.range(path.clone()..))
+                    .take_while(|(noted, _)| noted.starts_with(path))
+                    .filter(|(_, why)| **why == SkippedKind::CacheFolder)
+                    .map(|(noted, _)| noted.clone()),
+            );
+        }
+        folders
     }
 
     /// Notes that an added folder is gone; it is looked for again every
@@ -2081,6 +2128,20 @@ impl Source {
                     && seen.same_size_and_time(stat)
                     && seen.changed_ns == stat.changed_ns
             });
+            if !recorded && let Some(Excluded::Skipped(folder, _)) = self.excluded_above(&path) {
+                let why = format!(
+                    "{} is skipped, so what is at {} now is not recorded, and nothing was \
+                     overwritten; its newest Version can be written to another place",
+                    folder.display(),
+                    path.display()
+                );
+                return Err(RestoreError::Refused(
+                    RpcError::new(RpcError::INVALID_PARAMS, why)
+                        .because(Reason::FolderSkipped)
+                        .path(&path)
+                        .next(Next::Get { file: path }),
+                ));
+            }
             if !recorded {
                 return Err(refused(
                     RpcError::BUSY,

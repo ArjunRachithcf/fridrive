@@ -216,6 +216,7 @@ void main() {
     await press(tester, LogicalKeyboardKey.arrowLeft);
     for (final (reason, data, words) in <(String, Json, String)>[
       ('being_written', {}, 'being written right now'),
+      ('folder_skipped', {}, 'Get a copy of this version instead'),
       (
         'watched_folder_missing',
         {'path': '/media/usb'},

@@ -529,13 +529,16 @@ Also:
 
    "Not recorded: {n} items that look like caches, temporary files or links. `fri skipped` lists them."
 
+   With one: "Not recorded: 1 item that looks like a cache, a temporary file or a link. `fri skipped` lists it."
+
 8. `fri skipped [<folder>]` prints one line per entry: the path, then "(cache folder)", "(temporary file)" or "(link)". With none: "Nothing in the watched folders is skipped."
-9. `fri status` prints, when not zero, after the Health lines: "Skipped:  {n} items in watched folders are not recorded; `fri skipped` lists them". Health stays ok: skipping these is by design.
+9. `fri status` prints, when not zero, after the Health lines: "Skipped:  {n} items in watched folders are not recorded; `fri skipped` lists them", or "Skipped:  1 item in watched folders is not recorded; `fri skipped` lists it". Health stays ok: skipping these is by design.
 
 **Edge cases.**
 
 - `excluded` is asked for any changed path and looks at every folder above it. The checks of point 2 read the file system for each of those folders. That is a few `stat` calls per change; do not add a cache of them unless a test shows the need.
-- On Linux a skipped folder is not watched, so a `CACHEDIR.TAG` written into a folder later is seen at the next look at its parent, or at the next start. Until then the folder is recorded. Accept that.
+- A `CACHEDIR.TAG` or `pyvenv.cfg` that comes into a watched folder, or goes from it, makes the Agent look at that folder again: it is skipped and listed, or recorded again and off the list, its Files with the ids and history they had. On Linux a folder skipped since it was first looked at is not watched, so there a mark that goes is seen at the next look at a folder above it, or at the next start. Accept that.
+- Restoring a File that changed since its folder became skipped is refused (`folder_skipped`): what is there now is not recorded, so it is not overwritten. The refusal names `fri get`.
 - A folder that was recorded before and is skipped now (it holds a `CACHEDIR.TAG` under a name that was not on the old list): its Files stay in the Library as they are and get no new Versions. They are not put in the Trash: `trash_gone_below` asks whether a path is gone from the disk, not whether it is skipped. Check that with a test.
 - A link to a folder is one entry; it is never followed.
 - Paths that are not UTF-8 go on the wire as other paths do (`wire_path`).

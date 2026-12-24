@@ -438,6 +438,65 @@ async fn a_folder_marked_while_watched_is_skipped_and_said_at_once() {
     assert_eq!(agent.paths(true).await, [folder.join("built/a.txt")]);
 }
 
+/// Both marks, coming and going while their folder is watched.
+#[tokio::test]
+async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
+    for (mark, text) in [
+        ("CACHEDIR.TAG", CACHE_TAG),
+        ("pyvenv.cfg", "home = /usr/bin"),
+    ] {
+        let (_root, home, folder) = dirs();
+        for name in ["edited.txt", "deleted.txt", "same.txt"] {
+            write(folder.join("built").join(name), name);
+        }
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        let edited = folder.join("built/edited.txt");
+        let before = agent.client().await.versions(&edited).await.unwrap();
+
+        write(folder.join("built").join(mark), text);
+        agent.wait_until(|s| s.skipped == 1).await;
+        assert_eq!(
+            agent.skipped().await,
+            [(folder.join("built"), SkippedKind::CacheFolder)]
+        );
+        std::fs::write(&edited, "edited while skipped").unwrap();
+        std::fs::remove_file(folder.join("built/deleted.txt")).unwrap();
+        write(folder.join("built/new/new.txt"), "new");
+        // Recorded after those were seen, so none of them was.
+        write(folder.join("later.txt"), "later");
+        agent
+            .wait_until(|s| (s.files, s.versions, s.skipped) == (4, 4, 1))
+            .await;
+
+        std::fs::remove_file(folder.join("built").join(mark)).unwrap();
+        agent
+            .wait_until(|s| (s.versions, s.skipped) == (6, 0))
+            .await;
+        // Whatever was deleted goes to the Trash once the rest is recorded.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while agent.paths(true).await != [folder.join("built/deleted.txt")] {
+            assert!(Instant::now() < deadline, "never in the Trash");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let kept = [
+            "built/edited.txt",
+            "built/new/new.txt",
+            "built/same.txt",
+            "later.txt",
+        ];
+        assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+        let after = agent.client().await.versions(&edited).await.unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.versions.len(), 2);
+        assert_eq!(after.versions[0].id, before.versions[0].id);
+
+        // And it is watched, new folders too.
+        write(folder.join("built/new/new.txt"), "edited");
+        agent.wait_until(|s| s.versions == 7).await;
+    }
+}
+
 /// The inotify watches a process holds, from /proc.
 #[cfg(target_os = "linux")]
 fn inotify_watches(pid: u32) -> usize {

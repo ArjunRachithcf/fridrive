@@ -2931,6 +2931,10 @@ pub enum Reason {
     /// The file at `path` is being written; try again once it stops
     /// (`BUSY`).
     BeingWritten,
+    /// The file at `path` changed since the folder it is in became skipped
+    /// (`SkippedKind::CacheFolder`), so what is there is not recorded and is
+    /// not overwritten (`INVALID_PARAMS`).
+    FolderSkipped,
     /// The watched folder `path` is missing (`BUSY`).
     WatchedFolderMissing,
     /// The disk the file at `path` was on is not connected (`BUSY`).

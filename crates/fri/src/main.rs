@@ -1163,11 +1163,16 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 n => format!("{n} Files"),
             };
             println!("Watching {}: {files}.", folder.display());
-            if skipped > 0 {
-                println!(
-                    "Not recorded: {skipped} items that look like caches, temporary files or \
-                     links. `fri skipped` lists them."
-                );
+            match skipped {
+                0 => {}
+                1 => println!(
+                    "Not recorded: 1 item that looks like a cache, a temporary file or a link. \
+                     `fri skipped` lists it."
+                ),
+                n => println!(
+                    "Not recorded: {n} items that look like caches, temporary files or links. \
+                     `fri skipped` lists them."
+                ),
             }
         }
         // An Agent from before it said what it watches.
@@ -2176,11 +2181,14 @@ fn render(status: &Status) -> String {
     if let Some(takeover) = &status.takeover {
         out.push_str(&render_takeover(takeover));
     }
-    if status.skipped > 0 {
-        out.push_str(&format!(
-            "Skipped:  {} items in watched folders are not recorded; `fri skipped` lists them\n",
-            status.skipped
-        ));
+    match status.skipped {
+        0 => {}
+        1 => out.push_str(
+            "Skipped:  1 item in watched folders is not recorded; `fri skipped` lists it\n",
+        ),
+        n => out.push_str(&format!(
+            "Skipped:  {n} items in watched folders are not recorded; `fri skipped` lists them\n"
+        )),
     }
     for alert in &status.alerts {
         out.push_str(&format!(

@@ -155,6 +155,7 @@ enum Reason {
   fileNotThere,
   notOnDevice,
   beingWritten,
+  folderSkipped,
   watchedFolderMissing,
   diskMissing,
   changedMeanwhile,

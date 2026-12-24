@@ -599,6 +599,11 @@ class Operations extends ChangeNotifier {
       Reason.beingWritten || Reason.changedMeanwhile => const [
         'It is being written right now. Try again once that is over.',
       ],
+      Reason.folderSkipped => const [
+        'FriDrive no longer keeps the folder it is in, so what is there now '
+            'is not saved and was left as it is. Get a copy of this version '
+            'instead.',
+      ],
       Reason.changedSince => const [
         'It was changed or deleted since, and that was left as it is. All its '
             'versions are kept.',

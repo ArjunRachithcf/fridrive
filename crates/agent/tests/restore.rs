@@ -867,3 +867,32 @@ async fn restoring_picks_a_version_by_its_id() {
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 }
+
+#[tokio::test]
+async fn a_file_changed_since_its_folder_became_skipped_is_not_overwritten() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, folder) = (root.path().join("home"), root.path().join("watched"));
+    let built = folder.join("built");
+    std::fs::create_dir_all(&built).unwrap();
+    let file = built.join("a.txt");
+    std::fs::write(&file, "recorded").unwrap();
+    let agent = watching(&home, &folder).await;
+    std::fs::write(built.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::write(&file, "changed since").unwrap();
+
+    let restored = agent.client().await.restore(&file, u64::MAX).await;
+    let Err(ClientError::Rpc(e)) = restored else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(e.reason(), Reason::FolderSkipped);
+    assert_eq!(e.code, RpcError::INVALID_PARAMS);
+    assert_eq!(e.data.as_ref().unwrap().path, Some(file.clone()));
+    assert_eq!(e.next_step(), Some(&Next::Get { file: file.clone() }));
+    assert!(e.message.contains("nothing was overwritten"), "{e:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed since");
+
+    // What that step says to do.
+    let to = root.path().join("a.txt");
+    agent.client().await.get(&file, &to).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "recorded");
+}
