@@ -152,6 +152,7 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
             min_copies: 2,
             media: None,
             offsite: None,
+            seen: None,
         })
         .await
         .unwrap();

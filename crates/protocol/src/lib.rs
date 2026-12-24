@@ -290,6 +290,9 @@ pub mod method {
     pub const ADD_STORE: &str = "add_store";
     pub const ADD_PROTON_STORE: &str = "add_proton_store";
     pub const SET_RULE: &str = "set_rule";
+    /// Says what `set_rule` with a Rule would do, and sets nothing
+    /// (`SetRule`, `RuleEffect`).
+    pub const RULE_EFFECT: &str = "rule_effect";
     /// Sets how long after the Catalog is shown whole the Vault waits
     /// before it frees old pinned chunks (`OldChunkWait`); replies with it.
     pub const SET_OLD_CHUNK_WAIT: &str = "set_old_chunk_wait";
@@ -1302,13 +1305,18 @@ fn one() -> u32 {
 /// Parameters of the `set_rule` call: the Rule, with `media` and
 /// `offsite` left out where the user gave none, for the Agent to fill in
 /// as `Rule` says. A client offering offsite as yes or no sends 1 for yes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetRule {
     pub min_copies: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offsite: Option<u32>,
+    /// `RuleEffect::seen` as the person saw it for this Rule: refused
+    /// (`Reason::ChangedSince`), with nothing set, if it would do something
+    /// else by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 impl From<Rule> for SetRule {
@@ -1317,8 +1325,48 @@ impl From<Rule> for SetRule {
             min_copies: rule.min_copies,
             media: Some(rule.media),
             offsite: Some(rule.offsite),
+            seen: None,
         }
     }
+}
+
+/// Result of the `rule_effect` call: what setting a Rule would do, as far
+/// as this Device knows now. No Rule removes a Copy from a Store that is not
+/// a Vault, nor any Version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleEffect {
+    /// The Rule it would take the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<Rule>,
+    /// What the Stores lack for it, as `Status::unmeetable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeetable: Option<Unmeetable>,
+    /// How many Files would be short of it, as `Status::files_short`, and
+    /// how many Copies at least they need to meet it, whether there is a
+    /// Store for each or not. Both move by themselves as Copies are made.
+    pub files_short: u64,
+    pub copies_short: u64,
+    /// The Copies that Vaults kept only as no other Store could
+    /// (ADR 0022), and that it would let go of beyond what the Rule now
+    /// does: they leave those Devices' disks, and what they hold stays in
+    /// the Copies the new Rule counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub let_go: Vec<LetGo>,
+    /// Stands for the Rule, the one it would take the place of, what the
+    /// Stores lack for it and what is let go of; not for how many Files and
+    /// Copies are short, which would change it all the time. `set_rule`
+    /// takes it back (`SetRule::seen`). It means nothing else.
+    pub seen: String,
+}
+
+/// The Copies a Device's Vault would let go of (`RuleEffect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetGo {
+    /// The Device, by its key.
+    pub device: String,
+    /// How many; for another Device at most, as only that one knows which
+    /// Files are its own and stay (ADR 0022).
+    pub copies: u64,
 }
 
 /// The reply to `set_rule`.
@@ -3687,6 +3735,17 @@ impl Client {
     pub async fn set_rule(&mut self, rule: impl Into<SetRule>) -> Result<RuleSet, ClientError> {
         self.call(
             method::SET_RULE,
+            serde_json::to_value(rule.into()).expect("serialises"),
+        )
+        .await
+    }
+
+    pub async fn rule_effect(
+        &mut self,
+        rule: impl Into<SetRule>,
+    ) -> Result<RuleEffect, ClientError> {
+        self.call(
+            method::RULE_EFFECT,
             serde_json::to_value(rule.into()).expect("serialises"),
         )
         .await

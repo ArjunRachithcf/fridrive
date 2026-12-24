@@ -13,13 +13,14 @@ use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
     Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DeviceEntry, DeviceList,
     DeviceRemoved, FileList, FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello,
-    HelloParams, Init, Join, JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next,
-    OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START,
-    Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore,
-    Review, ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    ShortFiles, ShortFilesPage, Space, Status, Step, Stop, StoreAdded, StoreEntry, StoreList,
-    StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable, VersionEntry,
-    VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
+    HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line, ListFiles, Media, Need, Newest,
+    Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
+    REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
+    Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED,
+    SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles, ShortFilesPage, Space, Status, Step,
+    Stop, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
+    Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method,
+    read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -54,11 +55,11 @@ mod wake;
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
-    JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Outlook,
-    OutlookOf, Placements, Question, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord,
-    Stores, Summary, VersionId, Versions, View, Waiting,
+    JobKind, JobProgress, Jobs, Joined, KeptInVaults, LastCopies, LastHeard, LibraryRule, Origin,
+    Outlook, OutlookOf, Placements, Question, Removed, RetiredStores, ReviewQueue, StoreId,
+    StoreKind, StoreRecord, Stores, Summary, VersionId, Versions, View, Waiting,
 };
-use fridrive_planner::holders_passed_over;
+use fridrive_planner::{Snapshot, holders_passed_over, released};
 use library::{Confirm, Library, phrase_check};
 use operations::{Calls, Op};
 
@@ -148,6 +149,7 @@ impl Agent {
             method::ADD_STORE => self.add_store(params).await,
             method::ADD_PROTON_STORE => self.add_proton_store(params, op).await,
             method::SET_RULE => self.set_rule(params).await,
+            method::RULE_EFFECT => self.rule_effect(params).await,
             method::SET_OLD_CHUNK_WAIT => self.set_old_chunk_wait(params).await,
             method::INVITE => self.invite().await,
             method::JOIN => self.join(params).await,
@@ -1102,36 +1104,42 @@ impl Agent {
     }
 
     async fn set_rule(&self, params: Value) -> Result<Value, RpcError> {
-        let Rule {
-            min_copies,
-            media,
-            offsite,
-        } = parse(params)?;
-        let rule = fridrive_catalog::Rule {
-            min_copies,
-            media,
-            offsite,
-        };
-        if let Err(e) = rule.check() {
-            return Err(invalid(Reason::BadRule, e));
-        }
+        let (rule, seen) = rule_asked(params)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        library
-            .catalog
-            .record(
-                Origin::User,
-                vec![Fact::RuleSet {
-                    min_copies,
-                    media,
-                    offsite,
-                }],
-            )
-            .await
-            .map_err(internal)?;
+        // As it was shown, it may have been set anew elsewhere since.
+        let at_home = match &seen {
+            Some(_) => library.folders.at_home().map_err(internal)?,
+            None => HashSet::new(),
+        };
+        decide(&library.catalog, |view| {
+            if seen.is_some() {
+                let now = rule_effect(view, library.device, &at_home, rule)?;
+                as_seen(&seen, &now.seen)?;
+            }
+            let set = Fact::RuleSet {
+                min_copies: rule.min_copies,
+                media: rule.media,
+                offsite: rule.offsite,
+            };
+            Ok((vec![set], ()))
+        })
+        .await?;
         to_value(RuleSet {
             older_fridrive_holds_back: !rule.older_fridrive_reads(),
         })
+    }
+
+    /// What setting a Rule would do, for the person to see before they
+    /// decide on it; `set_rule` takes `RuleEffect::seen` back.
+    async fn rule_effect(&self, params: Value) -> Result<Value, RpcError> {
+        let (rule, _) = rule_asked(params)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let at_home = library.folders.at_home().map_err(internal)?;
+        let effect =
+            (library.catalog).look(|view| rule_effect(view, library.device, &at_home, rule))?;
+        to_value(effect)
     }
 
     /// Keeps how long after the Catalog is shown whole the Vault waits
@@ -3085,6 +3093,105 @@ fn without(
         unmeetable(rule, &current).is_none() && unmeetable(rule, &left).is_some()
     });
     Ok(cost)
+}
+
+/// The Rule `set_rule` and `rule_effect` are asked for, if it can mean
+/// anything, and `SetRule::seen`.
+fn rule_asked(params: Value) -> Result<(fridrive_catalog::Rule, Option<String>), RpcError> {
+    let SetRule { seen, .. } = parse(params.clone())?;
+    // Which fills in what was left out.
+    let Rule {
+        min_copies,
+        media,
+        offsite,
+    } = parse(params)?;
+    let rule = fridrive_catalog::Rule {
+        min_copies,
+        media,
+        offsite,
+    };
+    match rule.check() {
+        Ok(()) => Ok((rule, seen)),
+        Err(e) => Err(invalid(Reason::BadRule, e)),
+    }
+}
+
+/// What setting `rule` would do, as the Device `this`, on which the Files
+/// `at_home` are at home, knows.
+fn rule_effect(
+    view: &View,
+    this: DeviceId,
+    at_home: &HashSet<FileId>,
+    rule: fridrive_catalog::Rule,
+) -> Result<RuleEffect, RpcError> {
+    let before = view.read(LibraryRule).map_err(internal)?;
+    let devices = view.read(Devices).map_err(internal)?;
+    let stores = view.read(Stores).map_err(internal)?;
+    let placements = view.read(Placements).map_err(internal)?;
+    let (mut short, mut copies_short) = (HashSet::new(), 0);
+    let mut own = HashSet::new();
+    for placement in &placements {
+        if at_home.contains(&placement.file) {
+            own.insert(placement.version);
+        }
+        if rule.missing(placement, &stores) == 0 {
+            continue;
+        }
+        short.insert(placement.file);
+        // One put already, which counts once its Store can be read by it,
+        // is not made again.
+        let mut held = placement.clone();
+        held.stores.append(&mut held.unmapped);
+        copies_short += u64::from(rule.missing(&held, &stores));
+    }
+    let vaults: HashMap<StoreId, DeviceId> = (stores.iter())
+        .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .map(|s| (s.store, s.kind.device()))
+        .collect();
+    let mut kept = view.read(KeptInVaults).map_err(internal)?;
+    kept.retain(|(version, vault)| vaults.get(vault) != Some(&this) || !own.contains(version));
+    let mut snapshot = Snapshot {
+        device: this,
+        rule: None,
+        placements,
+        unreachable: Vec::new(),
+        refused: HashSet::new(),
+        removed: view.read(Removed).map_err(internal)?,
+        passed_over: Vec::new(),
+        stuck: HashSet::new(),
+        kept: kept.into_iter().collect(),
+        stores,
+    };
+    let mut let_go = Vec::new();
+    for &device in &devices {
+        snapshot.device = device;
+        snapshot.rule = before;
+        let anyway: HashSet<VersionId> = released(&snapshot).into_iter().collect();
+        snapshot.rule = Some(rule);
+        let copies = (released(&snapshot).iter())
+            .filter(|version| !anyway.contains(version))
+            .count() as u64;
+        if copies > 0 {
+            let device = device.to_string();
+            let_go.push(LetGo { device, copies });
+        }
+    }
+    let current = current_stores(&snapshot.stores, &devices);
+    let mut effect = RuleEffect {
+        instead_of: before.map(rule_of),
+        unmeetable: unmeetable(rule, &current),
+        files_short: short.len() as u64,
+        copies_short,
+        let_go,
+        seen: String::new(),
+    };
+    effect.seen = mark(&(
+        rule_of(rule),
+        &effect.instead_of,
+        &effect.unmeetable,
+        &effect.let_go,
+    ))?;
+    Ok(effect)
 }
 
 /// The start of a key or id given to remove something by is too short.

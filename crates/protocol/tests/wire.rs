@@ -328,6 +328,7 @@ fn a_rule_is_sent_without_what_was_not_given_and_reads_from_an_older_agent() {
         min_copies: 2,
         media: None,
         offsite: None,
+        seen: None,
     };
     let sent = serde_json::to_value(asked).unwrap();
     assert_eq!(sent, json!({"min_copies": 2}));

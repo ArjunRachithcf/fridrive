@@ -12,8 +12,9 @@ use fridrive_catalog::{
     Placements, RetiredStores, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, Next, ProblemKind, Reason,
-    RpcError, Rule, Status, StoreEntry, StoreStatus, Takeover, method, socket_path,
+    AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, LetGo, Need, Next,
+    ProblemKind, Reason, RpcError, Rule, SetRule, Status, StoreEntry, StoreStatus, Takeover,
+    method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -1593,6 +1594,96 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
     }
 }
 
+/// What a Rule would do is said before it is set, as the Planner then does
+/// it, and it is set as it was shown or not at all.
+#[tokio::test]
+async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let (a_vault, _) = kept_in_b(&dirs, &a, &b).await;
+    let rule = |min_copies| Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    let mut client = a.client().await;
+    status_until(&mut client, |s| s.files_short == 0).await;
+    let b_key = client.status().await.unwrap().syncs[0].device.clone();
+
+    // As it is, it does nothing.
+    let same = client.rule_effect(rule(2)).await.unwrap();
+    assert_eq!(same.instead_of, Some(rule(2)));
+    assert_eq!((same.files_short, same.copies_short), (0, 0));
+    assert_eq!((&same.let_go, &same.unmeetable), (&Vec::new(), &None));
+
+    // Raised, it needs one more Copy, which no Store can take.
+    let more = client.rule_effect(rule(3)).await.unwrap();
+    assert_eq!((more.files_short, more.copies_short), (1, 1));
+    assert_eq!(more.let_go, []);
+    assert_eq!(more.unmeetable.as_ref().unwrap().needs, [Need::Stores(1)]);
+
+    // Lowered, B's Vault lets go of the Copy it kept as a last resort; A
+    // keeps its own, as the File is at home there. Either Device says so.
+    let less = client.rule_effect(rule(1)).await.unwrap();
+    let gone = LetGo {
+        device: b_key,
+        copies: 1,
+    };
+    assert_eq!(less.let_go, [gone]);
+    assert_eq!((less.files_short, less.copies_short), (0, 0));
+    assert_eq!(less.unmeetable, None);
+    let on_b = b.client().await.rule_effect(rule(1)).await.unwrap();
+    assert_eq!(on_b, less);
+
+    // How many Files are short moves by itself, and is no other effect.
+    std::fs::write(dirs.watched.join("more.pdf"), noise(1000, 8)).unwrap();
+    every_version_has(&dirs.home, 2, 2).await;
+    status_until(&mut client, |s| s.files == 2 && s.files_short == 0).await;
+    let more_now = client.rule_effect(rule(3)).await.unwrap();
+    assert_eq!((more_now.files_short, more_now.copies_short), (2, 2));
+    assert_eq!(more_now.seen, more.seen);
+    // What is let go of is.
+    let less_now = client.rule_effect(rule(1)).await.unwrap();
+    assert_eq!(less_now.let_go[0].copies, 2);
+
+    let set = async |client: &mut Client, min_copies, seen: &str| {
+        let asked = SetRule {
+            seen: Some(seen.to_owned()),
+            ..rule(min_copies).into()
+        };
+        match client.set_rule(asked).await {
+            Ok(_) => None,
+            Err(ClientError::Rpc(e)) => Some(e.reason()),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let changed = Some(Reason::ChangedSince);
+    assert_eq!(set(&mut client, 1, &less.seen).await, changed);
+    // Nor for another Rule than the one shown.
+    assert_eq!(set(&mut client, 3, &less_now.seen).await, changed);
+    // Nor once another Rule was set, here or elsewhere.
+    b.client().await.set_rule(rule(4)).await.unwrap();
+    status_until(&mut client, |s| s.rule == Some(rule(4))).await;
+    assert_eq!(set(&mut client, 1, &less_now.seen).await, changed);
+    let status = client.status().await.unwrap();
+    assert_eq!(status.rule, Some(rule(4)), "nothing was set");
+
+    let less = client.rule_effect(rule(1)).await.unwrap();
+    assert_eq!(less.instead_of, Some(rule(4)));
+    assert_eq!(less.let_go[0].copies, 2);
+    assert_eq!(set(&mut client, 1, &less.seen).await, None);
+    // As it said: A's own Copies are all that is left.
+    let left = async |home: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while holders(home) != [[a_vault], [a_vault]] {
+            assert!(Instant::now() < deadline, "held by {:?}", holders(home));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    left(&a_home).await;
+    left(&dirs.home).await;
+}
+
 /// Runs `puts`, which leads to a pack put in Proton, and has Proton refuse
 /// Catalog Copies from once that pack is there, before its Copy is
 /// recorded: the Copy waits for good.
@@ -2097,6 +2188,19 @@ async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     // B watches the same folder: the File is at home on B too (ADR 0011),
     // so its Copy there is no last resort (ADR 0017).
     b.client().await.add(&dirs.watched).await.unwrap();
+    // So no Rule has B let go of it, as B says; A knows only the most.
+    let one = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(b.client().await.rule_effect(one).await.unwrap().let_go).is_empty() {
+        assert!(Instant::now() < deadline, "B would still let go of it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let on_a = a.client().await.rule_effect(one).await.unwrap();
+    assert_eq!(on_a.let_go[0].copies, 1);
 
     // A still counts B's Copy as kept, so Proton takes a Copy as well; B's
     // stays.
@@ -2105,6 +2209,9 @@ async fn a_kept_copy_of_a_file_at_home_on_its_device_is_never_released() {
     held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     held_by(&dirs.home, &[a_vault, b_vault, proton]).await;
+    // A takes it to be let go of as the Rule is, so no other does that.
+    let on_a = a.client().await.rule_effect(one).await.unwrap();
+    assert_eq!(on_a.let_go, []);
     let files = b.client().await.files().await.unwrap().files;
     assert!(!files[0].placeholder, "at home: {files:?}");
     // Still held, so its chunks stay, and it reads back whole.
