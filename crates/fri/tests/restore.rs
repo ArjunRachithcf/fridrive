@@ -260,8 +260,8 @@ fn a_deleted_folder_is_listed_in_the_trash_and_put_back_whole() {
     }
     assert_eq!(
         lines[4],
-        "`fri restore <file or folder> --at <time>` puts them back; \
-         `--at now` takes each File's newest Version."
+        "`fri restore <file or folder> --at now` puts them back; a folder restored to a \
+         time gets back only what went to the Trash after it."
     );
 
     // Whatever its case, as `fri files` narrows its list.
@@ -430,10 +430,14 @@ fn a_file_then_a_folder_deleted(home: &Path, folder: &Path, name: &str) -> PathB
     at
 }
 
-/// `fri restore <given> --at now`, its exit status and what it says after
-/// the line with the time.
 fn restored_now(home: &Path, given: &Path) -> (Option<i32>, String) {
-    let out = fri(home, &["restore", given.to_str().unwrap(), "--at", "now"]);
+    restored(home, given, "now")
+}
+
+/// `fri restore <given> --at <at>`, its exit status and what it says after
+/// the line with the time.
+fn restored(home: &Path, given: &Path, at: &str) -> (Option<i32>, String) {
+    let out = fri(home, &["restore", given.to_str().unwrap(), "--at", at]);
     let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
     let rest = said.split_once('\n').map(|(_, rest)| rest.to_owned());
     (out.status.code(), rest.unwrap_or(said))
@@ -447,7 +451,7 @@ fn a_folder_that_once_was_a_file_is_put_back_as_the_folder() {
     let _agent = watching(&home, &folder);
     let tax = a_file_then_a_folder_deleted(&home, &folder, "Tax");
     let left = format!(
-        "The File once at {} itself stays in the Trash: a folder takes its place\n",
+        "The File once at {} itself stays in the Trash: other Files lie below that path\n",
         tax.display()
     );
 
@@ -473,7 +477,7 @@ fn a_folder_on_the_disk_that_once_was_a_file_is_restored() {
         said,
         format!(
             "    3 Files put back from the Trash\n\
-             The File once at {} itself stays in the Trash: a folder takes its place\n",
+             The File once at {} itself stays in the Trash: other Files lie below that path\n",
             doc.display()
         )
     );
@@ -536,4 +540,96 @@ fn a_file_behind_a_symbolic_link_is_not_restored_for_the_one_in_the_trash() {
         )
     );
     assert_eq!(std::fs::read_to_string(other.join("a")).unwrap(), "second");
+}
+
+/// A folder restored to a time is as it was then: a File in the Trash by
+/// then, to the millisecond, stays there. `--at now` brings back every one.
+#[test]
+fn a_folder_restored_to_a_time_leaves_what_was_in_the_trash_by_then() {
+    let (_root, home, folder, tax) = with_tax(&["before", "after"]);
+    let _agent = watching(&home, &folder);
+    let given = tax.to_str().unwrap();
+    let deleted = |name: &str| {
+        let file = tax.join(name);
+        std::fs::remove_file(&file).unwrap();
+        let file = file.to_str().unwrap();
+        wait_until(&home, &["trash"], |said| said.contains(file));
+        ok(fri(&home, &["trash", file]))[..23].to_owned()
+    };
+    let at = deleted("before");
+    deleted("after");
+
+    // At the very time it went there.
+    let said = ok(fri(&home, &["restore", given, "--at", &at]));
+    let left = "    1 File already in the Trash then, left there\n";
+    assert_eq!(
+        said,
+        format!("Restored {given} to {at}:\n    1 File put back from the Trash\n{left}")
+    );
+    assert!(tax.join("after").is_file() && !tax.join("before").exists());
+
+    // All that is below was in the Trash then.
+    std::fs::remove_file(tax.join("after")).unwrap();
+    let after = tax.join("after").to_str().unwrap().to_owned();
+    wait_until(&home, &["trash"], |said| said.contains(&after));
+    let (code, said) = restored(&home, &tax, "2100-01-01");
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    2 Files already in the Trash then, left there\n");
+    assert!(!tax.join("before").exists() && !tax.join("after").exists());
+
+    let (code, said) = restored(&home, &tax, "now");
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    2 Files put back from the Trash\n");
+}
+
+/// One millisecond before it went to the Trash, a File was still there.
+#[test]
+fn a_file_that_went_to_the_trash_just_after_the_time_is_put_back() {
+    let (_root, home, folder, tax) = with_tax(&["a"]);
+    let _agent = watching(&home, &folder);
+    std::fs::remove_file(tax.join("a")).unwrap();
+    let listed = wait_until(&home, &["trash"], |said| said.lines().count() == 2);
+    let then: jiff::civil::DateTime = listed[..23].parse().unwrap();
+    let before = then - jiff::SignedDuration::from_millis(1);
+
+    let (code, said) = restored(&home, &tax, &format!("{before:.3}"));
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    1 File put back from the Trash\n");
+    assert!(tax.join("a").is_file());
+}
+
+/// A file moved to where a folder was is restored with the folder above
+/// it, as by its own path; only what was below that path is refused.
+#[test]
+fn a_file_standing_where_a_folder_was_is_restored_and_those_below_it_refused() {
+    let (_root, home, folder, tax) = with_tax(&["a", "2025/b"]);
+    let letter = folder.join("letter");
+    std::fs::write(&letter, "first").unwrap();
+    let _agent = watching(&home, &folder);
+    let at = [letter.clone(), tax.join("a"), tax.join("2025/b")]
+        .map(|file| listed_times(&home, &file).remove(0))
+        .into_iter()
+        .max()
+        .unwrap();
+    std::fs::write(&letter, "second").unwrap();
+    wait_for_versions(&home, &letter, 2);
+    std::fs::remove_dir_all(&tax).unwrap();
+    wait_until(&home, &["trash"], |said| said.lines().count() == 3);
+    std::fs::rename(&letter, &tax).unwrap();
+    let moved = format!("{}\n", tax.display());
+    wait_until(&home, &["files"], |said| said.ends_with(&moved));
+
+    let (code, said) = restored(&home, &folder, &at);
+    let tax_shown = tax.display();
+    assert_eq!(
+        said,
+        format!(
+            "    1 File restored to an earlier Version\n\
+             2 Files could not be restored:\n  \
+             {tax_shown}/2025/b: a file stands at {tax_shown}\n  \
+             {tax_shown}/a: a file stands at {tax_shown}\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(std::fs::read_to_string(&tax).unwrap(), "first");
 }

@@ -6,7 +6,7 @@
 //! in the browser, the session is the CLI's own, and FriDrive never sees
 //! the password.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -157,9 +157,12 @@ commands:
                  restored file keeps the permissions of the one it replaces,
                  not its owner, extended attributes or ACLs. `now` takes
                  the newest Version. A folder brings back every File below
-                 it, those in the Trash too, and leaves one first saved
-                 after that time as it is; a File moved out of the folder
-                 since is not below it now, and is not touched
+                 it, but leaves one first saved after that time as it is,
+                 and one already in the Trash then in the Trash; `--at now`
+                 brings everything back. A File moved out of the folder
+                 since is not below it now, and is not touched. A folder
+                 above the watched folders restores every File below it, in
+                 each of them
   service install
                  run the Agent now, at every login, and again after a
                  crash: a systemd user service on Linux, a launchd job on
@@ -1690,8 +1693,8 @@ fn render_trash(list: &FileList, text: Option<&str>) -> String {
         ));
     }
     out.push_str(
-        "`fri restore <file or folder> --at <time>` puts them back; \
-         `--at now` takes each File's newest Version.\n",
+        "`fri restore <file or folder> --at now` puts them back; a folder restored to a \
+         time gets back only what went to the Trash after it.\n",
     );
     out
 }
@@ -1782,7 +1785,8 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
     // A File in the Trash may have had the path of what was a folder
     // since: what lies below comes first, unless a file is there now.
     let mut below = Below::default();
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !is_file(&path) {
         below = Below::of(&mut agent, &path).await?;
     }
     if below.files.is_empty() {
@@ -1807,10 +1811,24 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
         itself_in_trash: below.itself_in_trash,
         ..FolderRestored::default()
     };
-    let mut files = below.files.into_iter().peekable();
+    // As the folder was then: without what was in the Trash already. Now
+    // is asked to bring all of it back.
+    let mut files = below.files;
+    if at != "now" {
+        let all = files.len();
+        files.retain(|_, trashed_ms| trashed_ms.is_none_or(|ms| ms > at_ms));
+        done.in_trash_then = all - files.len();
+    }
+    let mut files = files.into_keys().peekable();
     while let Some(file) = files.next() {
+        // The file there now keeps its place.
+        if let Some(there) = file.ancestors().skip(1).find(|above| is_file(above)) {
+            let why = format!("a file stands at {}", there.display());
+            done.refused.push((file, why));
+            continue;
+        }
         // Paths sort with those below one right after it.
-        if files.peek().is_some_and(|next| next.starts_with(&file)) {
+        if !is_file(&file) && files.peek().is_some_and(|next| next.starts_with(&file)) {
             let why = "other Files lie below this path, which cannot be both a file and a folder";
             done.refused.push((file, why.into()));
             continue;
@@ -1844,9 +1862,9 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
 /// The Files at a folder's path and below it.
 #[derive(Default)]
 struct Below {
-    /// The paths of those below, in the Trash or not, each once: Files can
-    /// share one.
-    files: BTreeSet<PathBuf>,
+    /// The paths of those below, each once, as Files can share one, with
+    /// when it went to the Trash, if it is there.
+    files: BTreeMap<PathBuf, Option<u64>>,
     /// Whether the Trash has a File that was at the folder's own path.
     itself_in_trash: bool,
 }
@@ -1855,13 +1873,15 @@ impl Below {
     async fn of(agent: &mut Client, folder: &Path) -> Result<Below, ClientError> {
         // Finds more than those below it, as in another case.
         let text = folder.to_string_lossy();
-        let mut files = agent.search(Some(&text)).await?.files;
-        let mut trashed = agent.trash(Some(&text)).await?.files;
+        let files = agent.search(Some(&text)).await?.files;
+        let trashed = agent.trash(Some(&text)).await?.files;
         let itself_in_trash = trashed.iter().any(|f| f.path == folder);
-        files.append(&mut trashed);
         Ok(Below {
-            files: (files.into_iter().map(|f| f.path))
-                .filter(|path| path != folder && path.starts_with(folder))
+            // Of two at one path, the later is kept: the one not in the
+            // Trash.
+            files: (trashed.into_iter().chain(files))
+                .filter(|f| f.path != folder && f.path.starts_with(folder))
+                .map(|f| (f.path, f.trashed_ms))
                 .collect(),
             itself_in_trash,
         })
@@ -1876,6 +1896,8 @@ struct FolderRestored {
     unchanged: usize,
     /// First saved after the time asked for.
     newer: usize,
+    /// In the Trash by the time asked for.
+    in_trash_then: usize,
     /// Each with the reason, mostly the Agent's.
     refused: Vec<(PathBuf, String)>,
     /// Whether a File that was at the folder's own path is left in the
@@ -1905,6 +1927,11 @@ fn render_folder_restored(folder: &Path, at_ms: u64, done: &FolderRestored) -> S
             "File first saved after that time, left as it is",
             "Files first saved after that time, left as they are",
         ),
+        (
+            done.in_trash_then,
+            "File already in the Trash then, left there",
+            "Files already in the Trash then, left there",
+        ),
     ]
     .into_iter()
     .filter(|(count, ..)| *count > 0)
@@ -1920,7 +1947,7 @@ fn render_folder_restored(folder: &Path, at_ms: u64, done: &FolderRestored) -> S
     }
     if done.itself_in_trash {
         out.push_str(&format!(
-            "The File once at {} itself stays in the Trash: a folder takes its place\n",
+            "The File once at {} itself stays in the Trash: other Files lie below that path\n",
             folder.display()
         ));
     }
@@ -2484,6 +2511,7 @@ mod tests {
             restored: 12,
             unchanged: 180,
             newer: 3,
+            in_trash_then: 12,
             refused: ["a", "b"]
                 .map(|n| (format!("/Tax/{n}.pdf").into(), format!("why {n}")))
                 .to_vec(),
@@ -2498,6 +2526,7 @@ mod tests {
    12 Files restored to an earlier Version
   180 Files already as they were then
     3 Files first saved after that time, left as they are
+   12 Files already in the Trash then, left there
 2 Files could not be restored:
   /Tax/a.pdf: why a
   /Tax/b.pdf: why b
