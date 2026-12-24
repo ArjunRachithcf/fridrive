@@ -13,7 +13,8 @@ use fridrive_catalog::{
     Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Client, ClientError, Health, RpcError, Rule, Status, StoreEntry, StoreStatus, socket_path,
+    Approve, Client, ClientError, CostOf, Health, RpcError, Rule, Status, StoreEntry, StoreStatus,
+    socket_path,
 };
 use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
@@ -648,7 +649,18 @@ async fn a_approves_r(t: &FromDisk, at: &Path) {
         assert_eq!((&one.store, &one.place), (id, &there));
     };
     shown(&asking.gives_up);
-    let approved = a_client.approve(&asked.code, None).await.unwrap();
+    let of = CostOf::Joining(asking.device.clone());
+    let cost = a_client.cost(&of).await.unwrap();
+    shown(&cost.stores);
+    assert_eq!((cost.copies, cost.files_short), (0, 0));
+    let approved = a_client
+        .approve_as(Approve {
+            code: asked.code,
+            replacing: None,
+            seen: Some(cost.seen),
+        })
+        .await
+        .unwrap();
     shown(&approved.gives_up_stores);
     assert!(approved.gives_up[0].contains(at.to_str().unwrap()));
     r_client.join_finish().await.unwrap();

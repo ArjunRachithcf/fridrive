@@ -1814,6 +1814,10 @@ enum Write {
         seen: Outlook,
         answer: Answer,
     },
+    /// Nothing itself: the writes after it are made only while the Catalog
+    /// holds exactly the changes it did at this Frontier
+    /// (`Catalog::record_at`).
+    IfAt(Frontier),
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -2333,6 +2337,16 @@ impl Catalog {
         Ok(self.write(vec![write])? > 0)
     }
 
+    /// Records `facts` as `record` does, only if the Catalog took in no
+    /// change since `at` (`frontier`), checked in the same write; whether it
+    /// did. So what the person was shown before they decided still holds.
+    pub async fn record_at(&self, at: &Frontier, _by: Origin, facts: Vec<Fact>) -> Result<bool> {
+        let writes = std::iter::once(Write::IfAt(at.clone()))
+            .chain(facts.into_iter().map(Write::Fact))
+            .collect();
+        Ok(self.write(writes)? > 0)
+    }
+
     /// Answers `question` (`Fact::Answered`), only while the Catalog holds
     /// of its Files what `seen` says and the question waits, checked in the
     /// same write. Returns whether it did.
@@ -2346,7 +2360,7 @@ impl Catalog {
     }
 
     /// Records `writes` as `record` documents. Returns how many of its
-    /// `Write::IfKept` and `Write::IfSeen` found it so.
+    /// `Write::IfKept`, `Write::IfSeen` and `Write::IfAt` found it so.
     fn write(&self, writes: Vec<Write>) -> Result<usize> {
         let me = self.key.device();
         let mut db = self.lock();
@@ -2376,7 +2390,7 @@ impl Catalog {
 
     /// Records `writes` as changes of this Device's in `tx`, uncommitted,
     /// `before` being what counted when `tx` started. Returns how many
-    /// `IfKept` and `IfSeen` found it so, and whether anything changed.
+    /// `IfKept`, `IfSeen` and `IfAt` found it so, and whether anything changed.
     fn write_in(
         &self,
         tx: &Transaction,
@@ -2427,6 +2441,14 @@ impl Catalog {
                         file: question.file,
                         answer,
                     })?
+                }
+                // The only one that ends the writes: it is always the first.
+                Write::IfAt(at) => {
+                    if log::frontier(tx)? != at {
+                        return Ok((0, false));
+                    }
+                    kept += 1;
+                    continue;
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };

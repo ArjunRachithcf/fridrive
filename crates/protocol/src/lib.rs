@@ -313,6 +313,9 @@ pub mod method {
     /// Every File short of the Rule; paged (`ShortFilesPage`);
     /// `NO_LIBRARY` on a Device with no Library yet.
     pub const SHORT_FILES: &str = "short_files";
+    /// Says what removing a Device or a Store, or letting in a Device in
+    /// place of another, costs (`CostOf`, `Cost`).
+    pub const COST: &str = "cost";
     pub const REMOVE_DEVICE: &str = "remove_device";
     /// Gives a Device a new name (`RenameDevice`).
     pub const RENAME_DEVICE: &str = "rename_device";
@@ -518,7 +521,13 @@ pub enum Step {
 /// for `approve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
+    /// A secret while it holds: whoever has it can ask to join. Show it to
+    /// the user only, and never log it.
     pub ticket: String,
+    /// Until when it holds, in milliseconds since the Unix epoch, unless a
+    /// Device joined with it first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub until_ms: u64,
 }
 
 /// Parameters of the `join` call, on a Device without a Library: ask the
@@ -572,6 +581,11 @@ pub struct Approve {
     /// removes; refused otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacing: Option<String>,
+    /// `Cost::seen` as the person saw it for this request
+    /// (`CostOf::Joining`): refused (`Reason::ChangedSince`), with the
+    /// request still waiting, if what approving it costs is another by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 /// Parameters of the `refuse` call: turn away the Device asking to join,
@@ -756,6 +770,46 @@ pub struct DeviceEntry {
     pub sync: Option<SyncStatus>,
 }
 
+/// Parameters of the `cost` call: what a step costs that nothing undoes,
+/// for a client to say before the person decides on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostOf {
+    /// Of `remove_device`, named as that call takes it.
+    Device(String),
+    /// Of `remove_store`, named as that call takes it.
+    Store(String),
+    /// Of approving the Device asking to join with this whole key: it may
+    /// take the place of another, which is removed, or take over Stores.
+    Joining(String),
+}
+
+/// Result of the `cost` call, as far as this Device knows now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    /// How many Copies are recorded lost.
+    pub copies: u64,
+    /// How many Versions have no Copy left then, and of how many Files.
+    pub versions_lost: u64,
+    pub files_lost: u64,
+    /// How many Files that meet the Rule now fall short of it, until the
+    /// Copies are made again elsewhere.
+    pub files_short: u64,
+    /// Whether the Stores left cannot meet the Rule, though they can now.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unmeetable: bool,
+    /// The Stores this one Device gives up by it: those the Device removed
+    /// reaches but its Vault, which no Device reaches then, until another
+    /// adds them; or, for a recovered Device, those of this Device it takes
+    /// over (`JoinAsking::gives_up`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<TakenStore>,
+    /// Stands for all of this and what it is the cost of. The call that
+    /// takes the step takes it back, so nothing the person did not see is
+    /// lost. It means nothing else.
+    pub seen: String,
+}
+
 /// Parameters of the `remove_device` call: remove a Device from the
 /// Library for good, named by its whole key, as `devices` lists it, or
 /// for a person typing, the start of it, at least `REMOVAL_START`
@@ -770,6 +824,10 @@ pub struct DeviceEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveDevice {
     pub device: String,
+    /// `Cost::seen` as the person saw it (`CostOf::Device`): refused
+    /// (`Reason::ChangedSince`) if removing it costs another by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 /// Parameters of the `rename_device` call: give the Device named as
@@ -811,6 +869,10 @@ pub struct RemoveStore {
     pub store: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lost: bool,
+    /// `Cost::seen` as the person saw it (`CostOf::Store`): refused
+    /// (`Reason::ChangedSince`) if retiring it costs another by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 /// Result of the `remove_store` call.
@@ -2734,7 +2796,8 @@ pub enum Reason {
     /// (`BUSY`).
     ChangedMeanwhile,
     /// A File, the one at `path` if given, has a newer Version than the one
-    /// it was asked to have still, or went to the Trash (`BUSY`).
+    /// it was asked to have still, or went to the Trash; or what the person
+    /// was shown (`seen`) is no longer so (`BUSY`).
     ChangedSince,
     /// `path` is no longer a file, as when a folder took its place
     /// (`INVALID_PARAMS`).
@@ -3656,7 +3719,13 @@ impl Client {
         let params = Approve {
             code: code.to_owned(),
             replacing: replacing.map(str::to_owned),
+            seen: None,
         };
+        self.approve_as(params).await
+    }
+
+    /// Approves as `params` say.
+    pub async fn approve_as(&mut self, params: Approve) -> Result<Approved, ClientError> {
         // It waits for the Device joining to take the Library.
         self.operation(
             method::APPROVE,
@@ -3719,10 +3788,24 @@ impl Client {
         .await
     }
 
+    pub async fn cost(&mut self, of: &CostOf) -> Result<Cost, ClientError> {
+        self.call(method::COST, serde_json::to_value(of).expect("serialises"))
+            .await
+    }
+
     pub async fn remove_device(&mut self, device: &str) -> Result<DeviceRemoved, ClientError> {
         let params = RemoveDevice {
             device: device.to_owned(),
+            seen: None,
         };
+        self.remove_device_as(params).await
+    }
+
+    /// Removes a Device as `params` say.
+    pub async fn remove_device_as(
+        &mut self,
+        params: RemoveDevice,
+    ) -> Result<DeviceRemoved, ClientError> {
         self.call(
             method::REMOVE_DEVICE,
             serde_json::to_value(params).expect("serialises"),
@@ -3754,7 +3837,16 @@ impl Client {
         let params = RemoveStore {
             store: store.to_owned(),
             lost,
+            seen: None,
         };
+        self.remove_store_as(params).await
+    }
+
+    /// Retires a Store as `params` say.
+    pub async fn remove_store_as(
+        &mut self,
+        params: RemoveStore,
+    ) -> Result<StoreRemoved, ClientError> {
         self.call(
             method::REMOVE_STORE,
             serde_json::to_value(params).expect("serialises"),
