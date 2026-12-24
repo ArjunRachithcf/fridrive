@@ -2334,8 +2334,8 @@ impl Catalog {
     }
 
     /// Answers `question` (`Fact::Answered`), only while the Catalog holds
-    /// of its Files what `seen` says, checked in the same write. Returns
-    /// whether it did.
+    /// of its Files what `seen` says and the question waits, checked in the
+    /// same write. Returns whether it did.
     pub async fn answer(&self, question: Question, seen: Outlook, answer: Answer) -> Result<bool> {
         let write = Write::IfSeen {
             question,
@@ -2419,7 +2419,7 @@ impl Catalog {
                     seen,
                     answer,
                 } => {
-                    if apply::outlook(tx, &question)? != seen {
+                    if !apply::asked(tx, question.file)? || apply::outlook(tx, &question)? != seen {
                         continue;
                     }
                     kept += 1;

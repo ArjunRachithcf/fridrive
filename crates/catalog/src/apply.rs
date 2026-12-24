@@ -1035,6 +1035,15 @@ fn apart(
     }
 }
 
+/// Whether the question about `file` waits for its answer.
+pub(crate) fn asked(db: &Connection, file: FileId) -> Result<bool> {
+    exists(
+        db,
+        "SELECT 1 FROM asked WHERE file = ?1 AND answer IS NULL",
+        &file.0,
+    )
+}
+
 /// See `Outlook`.
 pub(crate) fn outlook(db: &Connection, of: &Question) -> Result<Outlook> {
     let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
