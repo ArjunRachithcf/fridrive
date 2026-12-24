@@ -386,6 +386,36 @@ void main() {
       expect(calls.started.last.cancels, 1);
     });
 
+    testWidgets('takes the keyboard from what is behind it', (tester) async {
+      final calls = FakeCalls();
+      await open(
+        tester,
+        calls,
+        state: places([
+          proton({
+            'failing': {
+              'since_ms': past(Duration.zero),
+              'kind': 'signed_out',
+              'why': 'x',
+            },
+          }),
+        ]),
+      );
+      // Something behind it has the keyboard.
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      await tapOn(tester, 'Sign in…');
+      // Cancel, then this.
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(calls.started.single.method, 'proton_sign_in');
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(over, findsNothing);
+    });
+
     testWidgets('never opens a page that is not Proton’s', (tester) async {
       final calls = FakeCalls();
       await open(tester, calls);
