@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FriDrive
+Comment=See and work your Library
+Exec=fridrive-app
+Icon=org.fridrive.app
+Terminal=false
+Categories=Utility;
