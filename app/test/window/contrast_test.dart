@@ -6,6 +6,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
+import 'package:fridrive/window/panel.dart';
 import 'package:fridrive/window/section.dart';
 import 'package:fridrive/window/status_line.dart';
 
@@ -72,7 +73,12 @@ void main() {
             }
           }
 
-          for (final element in find.byType(RichText).evaluate()) {
+          // What a panel is asked over is dimmed, and not to be used.
+          final over = find.byType(PanelOver);
+          Iterable<Element> all<T extends Widget>() => over.evaluate().isEmpty
+              ? find.byType(T).evaluate()
+              : find.descendant(of: over, matching: find.byType(T)).evaluate();
+          for (final element in all<RichText>()) {
             final whole = (element.widget as RichText).text;
             for (final (text, style) in _styled(whole, const TextStyle())) {
               final bold = (style.fontWeight?.value ?? 400) >= 700;
@@ -81,12 +87,13 @@ void main() {
               texts++;
             }
           }
-          final palette = Look.of(tester.element(find.byType(Mark))).palette;
-          for (final icon in find.byType(ShapeIcon).evaluate()) {
+          final palette = Look.of(tester.element(find.byType(Mark).first))
+              .palette;
+          for (final icon in all<ShapeIcon>()) {
             final color = (icon.widget as ShapeIcon).color ?? palette.accent;
             check('an icon', color, icon, 3);
           }
-          for (final dot in find.byType(StatusDot).evaluate()) {
+          for (final dot in all<StatusDot>()) {
             final tone = (dot.widget as StatusDot).tone;
             check('the ${tone.name} dot', palette.of(tone), dot, 3);
           }
@@ -105,6 +112,7 @@ void main() {
         }
         agent.value = live({'stores': stores, 'files': 9}, names);
         await tester.everyFileScreen(look);
+        await tester.everyDeviceScreen(agent, look);
         expect(texts, greaterThan(400));
       });
     }

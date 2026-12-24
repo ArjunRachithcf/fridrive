@@ -579,3 +579,34 @@ async fn a_device_removed_before_its_approval_arrived_stays_out() {
         assert_eq!(x.catalog.stopped().unwrap(), None);
     }
 }
+
+/// What was decided on what a person saw is recorded only while no change,
+/// this Device's or another's, came after it.
+#[tokio::test]
+async fn facts_are_recorded_at_the_frontier_they_were_decided_at_or_not_at_all() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let set = |min_copies| {
+        vec![Fact::RuleSet {
+            min_copies,
+            media: 1,
+            offsite: 0,
+        }]
+    };
+    let at = a.catalog.frontier().unwrap();
+    assert!(
+        a.catalog
+            .record_at(&at, Origin::User, set(2))
+            .await
+            .unwrap()
+    );
+    let own_since = a.catalog.record_at(&at, Origin::User, set(3)).await;
+    assert!(!own_since.unwrap());
+
+    let at = a.catalog.frontier().unwrap();
+    add_file(b).await;
+    send(b, a).await;
+    let synced_since = a.catalog.record_at(&at, Origin::User, set(3)).await;
+    assert!(!synced_since.unwrap());
+    assert_eq!(rule_of(a), Some(2));
+}

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
 use fridrive_protocol::{
-    Client, ClientError, Health, Next, ProblemKind, Reason, RpcError, Rule, Status, StopKind,
-    socket_path,
+    Approve, Client, ClientError, CostOf, Health, Next, ProblemKind, Reason, RpcError, Rule,
+    Status, StopKind, socket_path,
 };
 use fridrive_store::{LocalDisk, catalog_copies};
 
@@ -233,7 +233,22 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         );
     }
     assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
-    let approved = a_client.approve(&code, Some(&old_b[..8])).await.unwrap();
+    // Nor at a cost other than the one the person saw.
+    let asking = status(&a).await.joins_asked.remove(0).device;
+    let cost = a_client.cost(&CostOf::Joining(asking)).await.unwrap();
+    let approve = |seen: &str| Approve {
+        code: code.clone(),
+        replacing: Some(old_b.clone()),
+        seen: Some(seen.to_owned()),
+    };
+    let ClientError::Rpc(refused) =
+        (a_client.approve_as(approve("another cost")).await).unwrap_err()
+    else {
+        panic!("expected an RPC error");
+    };
+    assert_eq!(refused.reason(), Reason::ChangedSince);
+    assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
+    let approved = a_client.approve_as(approve(&cost.seen)).await.unwrap();
     assert_eq!(approved.replaced.as_deref(), Some(old_b.as_str()));
     b_client.join_finish().await.unwrap();
     let new_b = device_of(&b_home);

@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
+import '../look/field.dart';
 import '../look/glass.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
@@ -450,7 +451,7 @@ String _words(FileEntry file, DateTime now) => [
     'not on this device',
 ].join(', ');
 
-class _Field extends StatefulWidget {
+class _Field extends StatelessWidget {
   const _Field({
     required this.text,
     required this.focus,
@@ -464,35 +465,18 @@ class _Field extends StatefulWidget {
   final String count;
 
   @override
-  State<_Field> createState() => _FieldState();
-}
-
-class _FieldState extends State<_Field>
-    implements TextSelectionGestureDetectorBuilderDelegate {
-  @override
-  final editableTextKey = GlobalKey<EditableTextState>();
-  @override
-  bool get forcePressEnabled => false;
-  @override
-  bool get selectionEnabled => true;
-
-  late final _gestures = TextSelectionGestureDetectorBuilder(delegate: this);
-
-  @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final style = DefaultTextStyle.of(context).style
-        .copyWith(fontSize: 18, height: 1.3);
     return ListenableBuilder(
-      listenable: widget.focus,
+      listenable: focus,
       builder: (context, child) => CustomPaint(
-        painter: widget.focus.hasFocus
+        painter: focus.hasFocus
             ? Halo(palette.accentSoft, radius: 26, width: 4)
             : null,
         child: DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
-            border: widget.focus.hasFocus
+            border: focus.hasFocus
                 ? Border.all(color: palette.accent, width: 1.5)
                 : null,
           ),
@@ -504,7 +488,7 @@ class _FieldState extends State<_Field>
         cursor: SystemMouseCursors.text,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: widget.focus.requestFocus,
+          onTap: focus.requestFocus,
           child: Glass(
             radius: 26,
             padding: const EdgeInsets.fromLTRB(17, 4, 9, 4),
@@ -515,30 +499,17 @@ class _FieldState extends State<_Field>
                   ShapeIcon(Shapes.search, size: 19),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: Semantics(
-                      label: 'Search files by name or folder',
-                      child: Focus(
-                        canRequestFocus: false,
-                        skipTraversal: true,
-                        onKeyEvent: widget.onKey,
-                        child: _gestures.buildGestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          child: EditableText(
-                            key: editableTextKey,
-                            controller: widget.text,
-                            focusNode: widget.focus,
-                            style: style,
-                            cursorColor: palette.accent,
-                            backgroundCursorColor: palette.fg3,
-                            selectionColor: palette.accentBg.withValues(
-                              alpha: 0.4,
-                            ),
-                            rendererIgnoresPointer: true,
-                            autocorrect: false,
-                            enableSuggestions: false,
-                            // Enter opens a File, and typing goes on.
-                            onEditingComplete: () {},
-                          ),
+                    child: Focus(
+                      canRequestFocus: false,
+                      skipTraversal: true,
+                      onKeyEvent: onKey,
+                      child: DefaultTextStyle.merge(
+                        style: const TextStyle(fontSize: 18, height: 1.3),
+                        // Enter opens a File, and typing goes on.
+                        child: Field(
+                          label: 'Search files by name or folder',
+                          text: text,
+                          focus: focus,
                         ),
                       ),
                     ),
@@ -548,7 +519,7 @@ class _FieldState extends State<_Field>
                     padding: const EdgeInsets.only(right: 6),
                     child: ExcludeSemantics(
                       child: Text(
-                        widget.count,
+                        count,
                         style: Type.small.copyWith(
                           color: palette.fg3,
                           fontFeatures: const [FontFeature.tabularFigures()],

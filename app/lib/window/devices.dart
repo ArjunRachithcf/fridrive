@@ -1,0 +1,799 @@
+import 'dart:async';
+
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../agent/failure.dart';
+import '../agent/link.dart';
+import '../agent/wire.dart';
+import '../look/glass.dart';
+import '../look/pressable.dart';
+import '../look/shapes.dart';
+import '../look/tokens.dart';
+import 'devices_map.dart';
+import 'file_parts.dart';
+import 'notice.dart';
+import 'operations.dart';
+import 'panel.dart';
+import 'places.dart';
+import 'review.dart' show settling;
+import 'section.dart';
+import 'status_line.dart';
+import 'this_week.dart' show PageCard;
+import 'work.dart';
+
+/// Devices: how each is, which asks to join, and the way to let one in, to
+/// rename one and to remove one.
+class DevicesPage extends StatefulWidget {
+  const DevicesPage({
+    super.key,
+    required this.work,
+    required this.live,
+    required this.now,
+  });
+
+  final Work work;
+  final Live live;
+  final DateTime now;
+
+  @override
+  State<DevicesPage> createState() => _DevicesPageState();
+}
+
+class _DevicesPageState extends State<DevicesPage> {
+  Work get _work => widget.work;
+
+  /// Runs while the Devices asking just changed: a press meant for one then
+  /// lets in no other that took its place.
+  late Timer _settling = Timer(settling, _settled);
+  void _settled() => setState(() {});
+
+  /// The invite shown, and what became of the one before. Its ticket is a
+  /// secret, and is kept nowhere else.
+  Invite? _invite;
+  String? _over;
+  var _inviting = false;
+
+  /// Whether the ticket is on the clipboard.
+  var _copied = false;
+
+  /// Runs while an invite is shown. By the clock, as a computer that sleeps
+  /// stops a timer.
+  Timer? _lapsing;
+
+  @override
+  void initState() {
+    super.initState();
+    _work.agent.addListener(_follow);
+  }
+
+  @override
+  void didUpdateWidget(DevicesPage old) {
+    super.didUpdateWidget(old);
+    final asked = _asked(old.live);
+    final asks = _asked(widget.live);
+    if (asks.length == asked.length && asks.containsAll(asked)) return;
+    _settling.cancel();
+    _settling = Timer(settling, _settled);
+    // It asks with a ticket, whatever it asks for.
+    if (_invite != null && !asked.containsAll(asks)) {
+      _drop('A device asks with this ticket now.');
+    }
+  }
+
+  static Set<(String, String, String?)> _asked(Live live) => {
+    for (final each in live.status.joinsAsked)
+      (each.device, each.code, each.replaces),
+  };
+
+  @override
+  void dispose() {
+    _work.agent.removeListener(_follow);
+    _settling.cancel();
+    _lapsing?.cancel();
+    super.dispose();
+  }
+
+  /// An Agent that stopped knows its invites no more.
+  void _follow() {
+    if (_work.agent.value is! Live && _invite != null) {
+      setState(() => _drop('FriDrive restarted, so the ticket holds no more.'));
+    }
+  }
+
+  void _drop(String? over) {
+    _lapsing?.cancel();
+    _invite = null;
+    _over = over;
+    _copied = false;
+    if (over != null) _say(over);
+  }
+
+  void _say(String words) => SemanticsService.sendAnnouncement(
+    View.of(context),
+    words,
+    TextDirection.ltr,
+  );
+
+  Future<void> _letIn() async {
+    if (_invite != null) return _say('A ticket is shown already');
+    if (_inviting) return;
+    setState(() {
+      _inviting = true;
+      _over = null;
+    });
+    Invite? invite;
+    try {
+      invite = await _work.calls.invite();
+    } on AgentFailure {
+      // Said below, and never with what came: it may hold a ticket.
+    }
+    if (!mounted) return;
+    setState(() {
+      _inviting = false;
+      if (invite == null) {
+        _drop('FriDrive made no ticket. Try again in a moment.');
+        return;
+      }
+      _invite = invite;
+      _lapsing = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (_work.clock().millisecondsSinceEpoch >= _invite!.untilMs) {
+          setState(() => _drop('The ticket holds no more.'));
+        }
+      });
+      _say('A ticket for another device is shown');
+    });
+  }
+
+  Future<void> _copy() async {
+    final invite = _invite;
+    if (invite == null) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: invite.ticket));
+    } on PlatformException {
+      return _say('The ticket could not be copied');
+    }
+    if (!mounted || _invite != invite) return;
+    setState(() => _copied = true);
+    _say('The ticket is on the clipboard');
+  }
+
+  void _approve(JoinAsking asking) {
+    if (_settling.isActive) {
+      return _say('Nothing was done. Compare the code, then press again');
+    }
+    if (asking.replaces == null && !asking.recovered) {
+      _work.operations.approve(asking);
+    } else {
+      _confirmJoin(asking);
+    }
+  }
+
+  void _refuse(JoinAsking asking) {
+    if (_settling.isActive) {
+      return _say('Nothing was done. Look who asks, then press again');
+    }
+    _work.operations.refuse(asking);
+  }
+
+  void _confirmJoin(JoinAsking asking, {bool changed = false}) {
+    final names = Names(widget.live);
+    final old = asking.replaces;
+    late final Lasting step;
+    step = Lasting(
+      title: old == null
+          ? 'Let in a device that takes over places?'
+          : 'Let in a device in place of ${names.device(old)}?',
+      lead: [
+        'Only if the new device shows the code ${asking.code}.',
+        if (old != null)
+          '${capital(names.device(old))} is removed from your library for '
+              'good. It can only come back by joining as a new device.'
+        else
+          'It recovered your library from its copies.',
+      ].join(' '),
+      step: CostOf.joining,
+      id: asking.device,
+      still: (live) => live.status.joinsAsked.any(
+        (a) => a.device == asking.device && a.code == asking.code,
+      ),
+      costs: (cost) => [
+        ..._costs(cost, on: old == null ? null : names.device(old)),
+        if (cost.stores.isNotEmpty)
+          (
+            Tone.trouble,
+            old == null
+                ? 'This device puts no more copies in '
+                      '${_all(cost.stores, names)}: the other one takes over '
+                      'from here once they synced.'
+                : _unreached(cost.stores, names),
+          )
+        else if (old == null)
+          (Tone.good, 'This device gives up none of its places.'),
+      ],
+      toDoIt: 'let it in',
+      action: 'Let it in',
+      gone:
+          'This device asks no more. It was let in or turned away elsewhere, '
+          'or stopped asking.',
+      take: (cost) => _work.operations.approve(
+        asking,
+        cost: cost,
+        changed: () => _work.confirm(step, changed: true),
+      ),
+    );
+    _work.confirm(step, changed: changed);
+  }
+
+  void _remove(String key) {
+    final names = Names(widget.live);
+    final name = names.device(key);
+    late final Lasting step;
+    step = Lasting(
+      title: 'Remove $name for good?',
+      lead:
+          'Do this when it is lost, broken or given away. FriDrive stops '
+          'there; the files on its own disk stay as they are. It can only '
+          'come back by joining as a new device.',
+      step: CostOf.device,
+      id: key,
+      still: (live) => live.devices.any((d) => d.key == key),
+      costs: (cost) => [
+        ..._costs(cost, on: name),
+        if (cost.stores.isNotEmpty)
+          (Tone.trouble, _unreached(cost.stores, names)),
+      ],
+      toDoIt: 'remove it',
+      action: 'Remove $name',
+      gone: '${capital(name)} is not in your library any more.',
+      take: (cost) => _work.operations.removeDevice(
+        key,
+        name,
+        cost,
+        changed: () => _work.confirm(step, changed: true),
+      ),
+    );
+    _work.confirm(step);
+  }
+
+  static String _all(List<TakenStore> stores, Names names) =>
+      stores.map(names.taken).join(', ');
+
+  static String _unreached(List<TakenStore> stores, Names names) =>
+      'No device reaches ${_all(stores, names)} then, until you add '
+      '${stores.length == 1 ? 'it' : 'each'} on another one. The copies there '
+      'still count.';
+
+  /// What [cost] says of Copies, those lost being [on] a Device.
+  static List<Say> _costs(Cost cost, {required String? on}) => [
+    if (cost.versionsLost > 0)
+      (
+        Tone.trouble,
+        '${counted(cost.versionsLost, 'saved version')} of '
+            '${counted(cost.filesLost, 'file')} '
+            '${cost.versionsLost == 1 ? 'is' : 'are'} lost: the only copy is '
+            'on $on.',
+      ),
+    if (cost.copies > 0)
+      (
+        Tone.quiet,
+        '${copies(cost.copies)} on $on no longer '
+            '${cost.copies == 1 ? 'counts' : 'count'}.',
+      )
+    else if (on != null)
+      (Tone.good, 'No copy counted now is on $on.'),
+    if (cost.unmeetable)
+      (
+        Tone.trouble,
+        'The places left cannot hold as many copies as your files should '
+            'have.',
+      ),
+    if (cost.filesShort > 0)
+      (
+        Tone.waiting,
+        '${counted(cost.filesShort, 'more file')} '
+            '${cost.filesShort == 1 ? 'has' : 'have'} too few copies then'
+            '${cost.unmeetable ? '.' : ', until FriDrive made them again in '
+                      'other places.'}',
+      ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final all = places(widget.live, widget.now);
+    final asks = widget.live.status.joinsAsked;
+    const gap = SizedBox(height: 16);
+    return ListenableBuilder(
+      listenable: _work.operations,
+      builder: (context, _) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              Semantics(
+                header: true,
+                child: Text(Section.devices.label, style: Type.title),
+              ),
+              WordButton(
+                _inviting ? 'Making a ticket…' : 'Let a device in',
+                height: 32,
+                radius: Corner.pill,
+                main: true,
+                // Keeps the focus, and makes no second ticket.
+                early: _inviting || _invite != null,
+                onPress: _letIn,
+              ),
+            ],
+          ),
+          for (final asking in asks) ...[
+            gap,
+            _Asks(
+              asking,
+              Names(widget.live),
+              key: ValueKey((asking.device, asking.code)),
+              several: asks.length > 1,
+              early: _settling.isActive,
+              busy: _work.operations.busy(Operations.device(asking.device)),
+              onApprove: () => _approve(asking),
+              onRefuse: () => _refuse(asking),
+            ),
+          ],
+          if (_invite != null || _over != null) ...[
+            gap,
+            _Ticket(
+              _invite,
+              over: _over,
+              copied: _copied,
+              onCopy: _copy,
+              onDone: () => setState(() => _drop(null)),
+            ),
+          ],
+          DevicesMap(widget.live, all),
+          gap,
+          PageCard(
+            title: 'Your devices',
+            children: [
+              for (final device in _devices(all))
+                _Row(
+                  device,
+                  widget.live,
+                  busy: _work.operations.busy(Operations.device(device.key)),
+                  onRename: () => _work.openPanel(
+                    (_) => RenamePanel(
+                      device.key,
+                      Names(widget.live).device(device.key),
+                      _work,
+                    ),
+                  ),
+                  onRemove: () => _remove(device.key),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// This one first.
+  List<_Device> _devices(List<Place> all) {
+    final known = {for (final d in widget.live.devices) d.key: d};
+    final devices = [
+      for (final place in all)
+        if (place.device case final key?) _Device(key, known[key], place),
+    ];
+    final self = widget.live.self;
+    return [
+      ...devices.where((d) => d.key == self),
+      ...devices.where((d) => d.key != self),
+    ];
+  }
+}
+
+class _Device {
+  const _Device(this.key, this.entry, this.place);
+  final String key;
+  final DeviceEntry? entry;
+  final Place place;
+}
+
+/// The design's square for an icon.
+class _Square extends StatelessWidget {
+  const _Square({required this.size, required this.color, required this.icon});
+  final double size;
+  final Color color;
+  final Color icon;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      color: color,
+      borderRadius: BorderRadius.circular(size * 0.28),
+    ),
+    child: Center(
+      child: ShapeIcon(Shapes.devices, size: size / 2, color: icon),
+    ),
+  );
+}
+
+const _white = Color(0xFFFFFFFF);
+
+/// A Device asking to join, beside the code it shows.
+class _Asks extends StatelessWidget {
+  const _Asks(
+    this.asking,
+    this.names, {
+    super.key,
+    required this.several,
+    required this.early,
+    required this.busy,
+    required this.onApprove,
+    required this.onRefuse,
+  });
+
+  final JoinAsking asking;
+  final Names names;
+  final bool several;
+  final bool early;
+  final bool busy;
+  final VoidCallback onApprove;
+  final VoidCallback onRefuse;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final code = asking.code;
+    final lasts = asking.replaces != null || asking.recovered;
+    return SlideIn(
+      child: CustomPaint(
+        painter: Halo(palette.accentSoft, radius: 22, width: 4),
+        child: Glass(
+          radius: 22,
+          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+          child: LayoutBuilder(
+            builder: (context, room) {
+              final words = Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${asksToJoin(asking, names)}. Does it show this code?',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.card,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: palette.line),
+                    ),
+                    child: Text(
+                      code,
+                      semanticsLabel: 'Code ${code.split('').join(' ')}',
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final (line, grave) in [
+                    if (asking.replaces case final old?)
+                      (
+                        'Letting it in removes ${names.device(old)} from your '
+                            'library for good. This cannot be undone.',
+                        true,
+                      )
+                    else if (asking.recovered)
+                      (
+                        'Letting it in hands over to it the places it '
+                            'recovered from. This cannot be undone.',
+                        true,
+                      ),
+                    if (several) (onlyYourOwn, false),
+                    (
+                      'If you are not setting one up yourself, or the codes '
+                          'differ, turn it away.',
+                      false,
+                    ),
+                    if (asking.untilMs > 0)
+                      ('It asks until ${clock(asking.untilMs)}.', false),
+                  ])
+                    Text(
+                      line,
+                      style: Type.note.copyWith(
+                        color: grave ? palette.red : palette.fg2,
+                        fontWeight: grave ? FontWeight.w600 : null,
+                      ),
+                    ),
+                ],
+              );
+              final buttons = Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  WordButton(
+                    'Turn away',
+                    label: 'Turn away the device with the code $code',
+                    height: 36,
+                    radius: Corner.pill,
+                    early: early,
+                    onPress: busy ? null : onRefuse,
+                  ),
+                  WordButton(
+                    lasts ? 'Approve…' : 'Approve',
+                    label: 'Approve the device with the code $code',
+                    height: 36,
+                    radius: Corner.pill,
+                    main: true,
+                    early: early,
+                    onPress: busy ? null : onApprove,
+                  ),
+                ],
+              );
+              final icon = _Square(
+                size: 40,
+                color: palette.accentBg,
+                icon: _white,
+              );
+              return room.maxWidth < MediaQuery.textScalerOf(context).scale(560)
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [words, const SizedBox(height: 12), buttons],
+                    )
+                  : Row(
+                      children: [
+                        icon,
+                        const SizedBox(width: 16),
+                        Expanded(child: words),
+                        const SizedBox(width: 16),
+                        buttons,
+                      ],
+                    );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The ticket of an invite, or why there is none any more.
+class _Ticket extends StatelessWidget {
+  const _Ticket(
+    this.invite, {
+    required this.over,
+    required this.copied,
+    required this.onCopy,
+    required this.onDone,
+  });
+
+  final Invite? invite;
+  final String? over;
+  final bool copied;
+  final VoidCallback onCopy;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final quiet = Type.note.copyWith(color: palette.fg2);
+    final invite = this.invite;
+    return SlideIn(
+      child: Glass(
+        radius: 22,
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: invite == null
+              ? [
+                  Text(over!, style: Type.strong),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: WordButton('Close', onPress: onDone),
+                  ),
+                ]
+              : [
+                  Semantics(
+                    header: true,
+                    child: const Text(
+                      'Let a device in',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'On the new device, type “fri join” in a terminal, then '
+                    'this ticket. It then asks here, with a code to compare.',
+                    style: quiet,
+                  ),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.card,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: palette.line),
+                    ),
+                    child: Text(
+                      invite.ticket,
+                      semanticsLabel: 'The ticket: ${invite.ticket}',
+                      style: Type.note.copyWith(
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'It holds until ${clock(invite.untilMs)}, for one device. '
+                    'It is a secret until then: whoever has it can ask to '
+                    'join, so show it only to who sets the device up.',
+                    style: quiet,
+                  ),
+                  if (copied)
+                    Text(
+                      'It is on the clipboard now. Other programs can read it '
+                      'there until something else is copied.',
+                      style: quiet.copyWith(
+                        color: palette.amber,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      WordButton(
+                        copied ? 'Copy again' : 'Copy the ticket',
+                        height: 32,
+                        onPress: onCopy,
+                      ),
+                      WordButton('Hide it', height: 32, onPress: onDone),
+                    ],
+                  ),
+                ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A Device in the list: how it is, what is wrong with it, and what can be
+/// done.
+class _Row extends StatelessWidget {
+  const _Row(
+    this.device,
+    this.live, {
+    required this.busy,
+    required this.onRename,
+    required this.onRemove,
+  });
+
+  final _Device device;
+  final Live live;
+  final bool busy;
+  final VoidCallback onRename;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final names = Names(live);
+    final name = names.device(device.key);
+    final here = device.key == live.self;
+    final platform = switch (device.entry?.platform) {
+      'linux' => 'Linux',
+      'macos' => 'Mac',
+      final other => other,
+    };
+    final quiet = Type.note.copyWith(color: palette.fg2);
+    final words = MergeSemantics(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _Square(size: 34, color: palette.cardHi, icon: palette.fg),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(names.called(device.key), style: Type.strong),
+                Text(
+                  [
+                    if (here) 'This device',
+                    ?platform,
+                    'key ${shortKey(device.key)}',
+                  ].join(', '),
+                  style: quiet,
+                ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.only(
+                        top:
+                            MediaQuery.textScalerOf(context).scale(12.5) *
+                                1.45 /
+                                2 -
+                            3.5,
+                      ),
+                      child: StatusDot(device.place.tone, still: true),
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(child: Text(device.place.says, style: quiet)),
+                  ],
+                ),
+                for (final trouble in troubleWith(
+                  device.key,
+                  live.status,
+                  names,
+                )) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    trouble.title,
+                    style: Type.note.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  for (final detail in trouble.details)
+                    Text(detail, style: quiet),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    final buttons = Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        WordButton(
+          'Rename',
+          label: 'Rename $name',
+          height: 28,
+          radius: Corner.pill,
+          onPress: busy ? null : onRename,
+        ),
+        if (!here)
+          WordButton(
+            'Remove…',
+            label: 'Remove $name',
+            height: 28,
+            radius: Corner.pill,
+            onPress: busy ? null : onRemove,
+          ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, room) =>
+          room.maxWidth < MediaQuery.textScalerOf(context).scale(460)
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [words, const SizedBox(height: 8), buttons],
+            )
+          : Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: words),
+                const SizedBox(width: 12),
+                buttons,
+              ],
+            ),
+    );
+  }
+}

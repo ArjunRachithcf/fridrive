@@ -888,4 +888,13 @@ async fn an_answer_to_what_is_no_longer_so_is_not_recorded() {
         assert!(!answer.await.unwrap());
         assert_eq!(b.catalog.read(ReviewQueue).unwrap().len(), 1);
     }
+    // Nor to one answered meanwhile, though nothing about its Files changed.
+    let seen = b.catalog.read(OutlookOf(&question)).unwrap();
+    let mine = b
+        .catalog
+        .answer(question.clone(), seen.clone(), Answer::DifferentFiles);
+    assert!(mine.await.unwrap());
+    assert_eq!(b.catalog.read(OutlookOf(&question)).unwrap(), seen);
+    let late = b.catalog.answer(question, seen, Answer::SameFile);
+    assert!(!late.await.unwrap());
 }

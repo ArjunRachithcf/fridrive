@@ -467,7 +467,7 @@ fn recovered_proof(
 }
 
 /// The digits of a code as the user typed it.
-fn digits(code: &str) -> String {
+pub(crate) fn digits(code: &str) -> String {
     code.chars().filter(char::is_ascii_digit).collect()
 }
 
@@ -1542,10 +1542,10 @@ impl Links {
     }
 
     /// Opens an invite, for `JOIN_WAIT` or until a Device joins with it,
-    /// and returns its ticket. Only a Device showing an open invite's
+    /// and returns its ticket and until when it holds. Only a Device showing an open invite's
     /// secret may ask to join. Waits a little for a relay, so a Device on
     /// another network can reach this one.
-    pub async fn invite(&self) -> Result<String, String> {
+    pub async fn invite(&self) -> Result<(String, u64), String> {
         let mut secret = [0; 16];
         getrandom::fill(&mut secret).map_err(|e| format!("no randomness available: {e}"))?;
         self.shared
@@ -1556,10 +1556,11 @@ impl Links {
                 secret,
                 until: Instant::now() + JOIN_WAIT,
             });
+        let until_ms = crate::now_ms() + JOIN_WAIT.as_millis() as u64;
         if !direct() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
-        Ok(ticket(&self.endpoint.addr(), &secret))
+        Ok((ticket(&self.endpoint.addr(), &secret), until_ms))
     }
 
     /// Lets the Device asking to join with `code` into the Library, once it

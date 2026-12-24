@@ -33,6 +33,7 @@ class Palette {
     required this.amber,
     required this.amberSoft,
     required this.track,
+    required this.node,
     required this.shadow,
     required this.art1,
     required this.art2,
@@ -69,6 +70,9 @@ class Palette {
   /// The empty part of a bar.
   final Color track;
 
+  /// A circle in the picture of the devices, on the lines that meet there.
+  final Color node;
+
   final Color shadow;
 
   /// The backdrop's shapes, and how much of them shows.
@@ -100,6 +104,7 @@ class Palette {
     amber: Color(0xFFF2BD5E),
     amberSoft: Color.fromRGBO(242, 185, 87, 0.15),
     track: Color.fromRGBO(255, 255, 255, 0.08),
+    node: Color(0xFF222226),
     shadow: Color.fromRGBO(0, 0, 0, 0.45),
     art1: Color(0xFF3A6FC4),
     art2: Color(0xFF4F7F3A),
@@ -134,6 +139,7 @@ class Palette {
     amber: Color(0xFF7F5300),
     amberSoft: Color.fromRGBO(242, 170, 60, 0.2),
     track: Color.fromRGBO(0, 0, 0, 0.07),
+    node: Color(0xFFFFFFFF),
     shadow: Color.fromRGBO(30, 30, 50, 0.14),
     art1: Color(0xFF8DB2EE),
     art2: Color(0xFFA3D184),
@@ -195,10 +201,15 @@ abstract final class Motion {
   static const spring = Duration(milliseconds: 250);
   static const slide = Duration(milliseconds: 420);
   static const hud = Duration(milliseconds: 500);
+  static const sheet = Duration(milliseconds: 550);
+
+  /// How long a dash takes to its next place on a line in use.
+  static const flow = Duration(milliseconds: 600);
   static const curve = Cubic(0.2, 0.8, 0.2, 1);
 
   /// Past its end a little, and back.
   static const over = Cubic(0.3, 1.35, 0.5, 1);
+  static const sheetCurve = Cubic(0.2, 1.1, 0.3, 1);
   static const hudCurve = Cubic(0.2, 1.2, 0.3, 1);
 
   /// How visible something pulsing is, [t] of the way through a pulse.

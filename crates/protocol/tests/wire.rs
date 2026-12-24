@@ -3,10 +3,10 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health, HeldBack, JoinAsking,
-    JoinState, LeftOutKind, Media, Need, Next, ProblemKind, Reason, Recovered, Restore, Restored,
-    RpcError, Rule, SetRule, ShortFile, Status, StopKind, StoreEntry, StoreRemoved, SyncStatus,
-    VersionsOf,
+    Cost, CostOf, DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health,
+    HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind, Reason,
+    Recovered, RemoveStore, Restore, Restored, RpcError, Rule, SetRule, ShortFile, Status,
+    StopKind, StoreEntry, StoreRemoved, SyncStatus, VersionsOf,
 };
 use serde_json::json;
 
@@ -493,4 +493,33 @@ fn a_damaged_vault_alert_goes_as_its_kind_and_numbers_and_reads_without_them() {
     }))
     .unwrap();
     assert_eq!(older.data, fridrive_protocol::AlertData::default());
+}
+
+#[test]
+fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
+    let of = |of: CostOf| serde_json::to_value(of).unwrap();
+    assert_eq!(of(CostOf::Device("ab".into())), json!({"device": "ab"}));
+    assert_eq!(of(CostOf::Store("cd".into())), json!({"store": "cd"}));
+    assert_eq!(of(CostOf::Joining("ef".into())), json!({"joining": "ef"}));
+    let cost = Cost {
+        copies: 3,
+        versions_lost: 2,
+        files_lost: 1,
+        files_short: 4,
+        seen: "s".into(),
+        ..Cost::default()
+    };
+    let sent = json!({
+        "copies": 3, "versions_lost": 2, "files_lost": 1, "files_short": 4, "seen": "s",
+    });
+    assert_eq!(serde_json::to_value(cost).unwrap(), sent);
+
+    let remove: RemoveStore = serde_json::from_value(json!({"store": "/disk"})).unwrap();
+    assert_eq!(remove.seen, None);
+    assert_eq!(
+        serde_json::to_value(remove).unwrap(),
+        json!({"store": "/disk"})
+    );
+    let invite: Invite = serde_json::from_value(json!({"ticket": "t"})).unwrap();
+    assert_eq!(invite.until_ms, 0);
 }

@@ -13,8 +13,8 @@ use fridrive_catalog::{
     SystemClock,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, Event, Next, Reason, RpcError, Rule, Status, StoreEntry,
-    socket_path,
+    AlertKind, Client, ClientError, CostOf, Event, Next, Reason, RemoveDevice, RemoveStore,
+    RpcError, Rule, Status, StoreEntry, socket_path,
 };
 
 struct RunningAgent {
@@ -250,6 +250,121 @@ async fn a_store_removed_is_retired_and_its_copies_made_again_elsewhere() {
         RpcError::INVALID_PARAMS,
     );
     assert!(why.contains("retired"), "{why}");
+}
+
+fn reason<T: std::fmt::Debug>(result: Result<T, ClientError>) -> Reason {
+    match result {
+        Err(ClientError::Rpc(error)) => error.reason(),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+/// What retiring a Store costs is said before, and nothing else is lost.
+#[tokio::test]
+async fn a_store_is_retired_at_the_cost_the_person_saw_or_not_at_all() {
+    let dirs = dirs();
+    let agent = library_with_a_copy_on_disk(&dirs, &[]).await;
+    let mut client = agent.client().await;
+    let store = store_at(&dirs.home, &dirs.disks[0]).to_string();
+    let of = CostOf::Store(store.clone());
+    let seen = client.cost(&of).await.unwrap();
+    assert_eq!((seen.copies, seen.versions_lost), (1, 0));
+    assert_eq!((seen.files_lost, seen.files_short), (0, 1));
+    assert!(seen.unmeetable, "the Vault alone cannot hold 2 Copies");
+    assert_eq!(client.cost(&of).await.unwrap(), seen);
+
+    std::fs::write(dirs.watched.join("later.pdf"), b"later").unwrap();
+    let now = loop {
+        let now = client.cost(&of).await.unwrap();
+        if now.copies == 2 {
+            break now;
+        }
+    };
+    let retire = |seen: &str| RemoveStore {
+        store: store.clone(),
+        lost: false,
+        seen: Some(seen.to_owned()),
+    };
+    let refused = client.remove_store_as(retire(&seen.seen)).await;
+    assert_eq!(reason(refused), Reason::ChangedSince);
+    assert_eq!(client.stores().await.unwrap().stores.len(), 2);
+    let removed = client.remove_store_as(retire(&now.seen)).await.unwrap();
+    assert_eq!(removed.copies_lost, 2);
+    let gone = client.cost(&of).await;
+    assert_eq!(reason(gone), Reason::NoSuchStore);
+}
+
+/// So is what removing a Device costs: what only its Vault holds, and the
+/// Stores that no Device reaches then.
+#[tokio::test]
+async fn a_device_is_removed_at_the_cost_the_person_saw_or_not_at_all() {
+    let dirs = dirs();
+    let a = start(&dirs.home, &[]).await;
+    let mut client = a.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    let one_copy = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(one_copy).await.unwrap();
+    let this = client.devices().await.unwrap().devices.remove(0).device;
+    let itself = client.cost(&CostOf::Device(this)).await;
+    assert_eq!(reason(itself), Reason::RemovesItself);
+
+    let b_home = dirs.home.with_file_name("other");
+    let b = start(&b_home, &[]).await;
+    let mut other = b.client().await;
+    let invite = client.invite().await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now_ms = now.unwrap().as_millis() as u64;
+    assert!(invite.until_ms > now_ms, "it holds for a while");
+    let code = other.join(&invite.ticket).await.unwrap().code;
+    client.approve(&code, None).await.unwrap();
+    other.join_finish().await.unwrap();
+    status_until(&mut other, |s| s.rule == Some(one_copy)).await;
+    std::fs::write(dirs.watched.join("own.pdf"), b"only here").unwrap();
+    other.add(&dirs.watched).await.unwrap();
+    other.add_store(&dirs.disks[1], true).await.unwrap();
+    let on_a = status_until(&mut client, |s| s.files == 1 && s.stores.len() == 3).await;
+    let device = (on_a.syncs[0].device).clone();
+
+    let of = CostOf::Device(device.clone());
+    let seen = loop {
+        let seen = client.cost(&of).await.unwrap();
+        if seen.copies == 1 {
+            break seen;
+        }
+    };
+    assert_eq!((seen.versions_lost, seen.files_lost), (1, 1));
+    assert_eq!((seen.files_short, seen.unmeetable), (1, false));
+    let disk = StoreEntry::LocalDisk {
+        path: dirs.disks[1].clone(),
+    };
+    assert_eq!(seen.stores.len(), 1);
+    assert_eq!(seen.stores[0].place, disk);
+
+    std::fs::write(dirs.watched.join("more.pdf"), b"here too").unwrap();
+    let now = loop {
+        let now = client.cost(&of).await.unwrap();
+        if now.versions_lost == 2 {
+            break now;
+        }
+    };
+    let remove = |seen: &str| RemoveDevice {
+        device: device.clone(),
+        seen: Some(seen.to_owned()),
+    };
+    let refused = client.remove_device_as(remove(&seen.seen)).await;
+    assert_eq!(reason(refused), Reason::ChangedSince);
+    assert_eq!(client.devices().await.unwrap().devices.len(), 2);
+    client.remove_device_as(remove(&now.seen)).await.unwrap();
+    assert_eq!(client.devices().await.unwrap().devices.len(), 1);
+    // As it said.
+    let placements = catalog(&dirs.home).read(Placements).unwrap();
+    assert_eq!(placements.len(), 2);
+    assert!(placements.iter().all(|p| p.stores.is_empty()));
 }
 
 /// A disk this Device has not reached for long is an Alert first, then

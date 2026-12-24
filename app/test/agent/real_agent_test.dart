@@ -398,4 +398,81 @@ void main() {
     // The Mac's disk refuses such a name.
     testOn: 'linux',
   );
+
+  test('a Device is let in, renamed, and removed at its cost', () async {
+    final agent = await started();
+    final link = AgentLink(
+      agent.socket,
+      pace: const Pace(
+        betweenReads: Duration(milliseconds: 50),
+        steady: Duration.zero,
+      ),
+    );
+    addTearDown(link.dispose);
+    await until<Live>(link);
+    final here = await connect(agent);
+    await here.call('init');
+    await until<Live>(link, (s) => s.devices.length == 1);
+
+    final invite = await link.invite();
+    expect(
+      DateTime.fromMillisecondsSinceEpoch(invite.untilMs),
+      predicate<DateTime>((at) => at.isAfter(DateTime.now())),
+    );
+    final there = await connect(await started());
+    final asked = await there.start('join', {'ticket': invite.ticket});
+    final code = (await asked.ended)['code'];
+    final asking = await until<Live>(
+      link,
+      (s) => s.status.joinsAsked.isNotEmpty,
+    );
+    final join = asking.status.joinsAsked.single;
+    expect((join.code, join.replaces, join.recovered), (code, null, false));
+    expect((await link.cost(CostOf.joining, join.device)).copies, 0);
+
+    final work = Work(
+      link,
+      link,
+      Desktop(const {}, macOS: Platform.isMacOS),
+      go: (_) {},
+    );
+    addTearDown(work.dispose);
+    await work.operations.approve(join);
+    expect(work.operations.told.single.stage, Stage.done);
+    final joined = await until<Live>(link, (s) => s.devices.length == 2);
+    expect(joined.devices.last.key, join.device);
+
+    await work.operations.renameDevice(join.device, 'it', 'desk');
+    expect(work.operations.told.single.stage, Stage.done);
+    await until<Live>(link, (s) => s.names[join.device] == 'desk');
+
+    // At another cost than what it is now, it stays.
+    final cost = await link.cost(CostOf.device, join.device);
+    var changed = 0;
+    await work.operations.removeDevice(
+      join.device,
+      'desk',
+      Cost.fromJson({
+        'copies': 0,
+        'versions_lost': 0,
+        'files_lost': 0,
+        'files_short': 0,
+        'seen': 'another',
+      }),
+      changed: () => changed++,
+    );
+    expect(changed, 1);
+    expect(work.operations.told, isEmpty);
+    expect((await here.devices()).devices, hasLength(2));
+    await work.operations.removeDevice(
+      join.device,
+      'desk',
+      cost,
+      changed: () => changed++,
+    );
+    expect(changed, 1);
+    await until<Live>(link, (s) => s.devices.length == 1);
+    final gone = await refusal(link.cost(CostOf.device, join.device));
+    expect(gone.reason, Reason.noSuchDevice);
+  });
 }

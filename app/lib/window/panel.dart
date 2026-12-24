@@ -1,0 +1,492 @@
+/// What is asked over the window before something is done.
+library;
+
+import 'dart:async';
+
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../agent/failure.dart';
+import '../agent/link.dart';
+import '../agent/wire.dart';
+import '../look/field.dart';
+import '../look/glass.dart';
+import '../look/tokens.dart';
+import 'file_parts.dart';
+import 'notice.dart';
+import 'review.dart' show settling;
+import 'status_line.dart';
+import 'work.dart';
+
+/// Makes a panel for how the Library is now.
+typedef Panel = Widget Function(Live live);
+
+/// [child] in the middle, over a window that takes no press meanwhile.
+/// Escape puts it away.
+class PanelOver extends StatelessWidget {
+  const PanelOver({super.key, required this.onClose, required this.child});
+  final VoidCallback onClose;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Semantics(
+      scopesRoute: true,
+      explicitChildNodes: true,
+      child: CallbackShortcuts(
+        bindings: {const SingleActivator(LogicalKeyboardKey.escape): onClose},
+        child: FocusScope(
+          autofocus: true,
+          // A press beside it does nothing: it may be the second of a double
+          // click on what opened it.
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: ColoredBox(
+              color: const Color.fromRGBO(0, 0, 0, 0.45),
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: MediaQuery.textScalerOf(context).scale(480),
+                    ),
+                    child: SlideIn(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: palette.window,
+                          borderRadius: BorderRadius.circular(Corner.mainCard),
+                        ),
+                        child: Glass(
+                          radius: Corner.mainCard,
+                          padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
+                          child: child,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// [child] as it slides in from a little above, once.
+class SlideIn extends StatelessWidget {
+  const SlideIn({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.disableAnimationsOf(context)
+      ? child
+      : TweenAnimationBuilder(
+          tween: Tween(begin: 0.0, end: 1.0),
+          duration: Motion.sheet,
+          curve: Motion.sheetCurve,
+          builder: (context, t, child) => Opacity(
+            opacity: t.clamp(0, 1),
+            child: Transform.translate(
+              offset: Offset(0, -22 * (1 - t)),
+              child: Transform.scale(scale: 0.97 + 0.03 * t, child: child),
+            ),
+          ),
+          child: child,
+        );
+}
+
+/// Something that a step costs.
+typedef Say = (Tone, String);
+
+/// A step that nothing undoes: what it does, and what the Agent says it
+/// costs.
+class Lasting {
+  const Lasting({
+    required this.title,
+    required this.lead,
+    required this.step,
+    required this.id,
+    required this.still,
+    required this.costs,
+    required this.toDoIt,
+    required this.action,
+    required this.gone,
+    required this.take,
+  });
+
+  final String title;
+  final String lead;
+
+  /// What to ask the cost of.
+  final CostOf step;
+  final String id;
+
+  /// Whether it can still be done.
+  final bool Function(Live live) still;
+  final List<Say> Function(Cost cost) costs;
+
+  /// As `remove it`.
+  final String toDoIt;
+  final String action;
+
+  /// Said when it can be done no more.
+  final String gone;
+
+  /// Does it, at the cost shown.
+  final void Function(Cost cost) take;
+}
+
+/// Asks for a typed “yes” to [step], once its cost is shown. A cost that
+/// changes meanwhile is shown anew, and asked about anew.
+class LastingPanel extends StatefulWidget {
+  const LastingPanel(
+    this.step,
+    this.work,
+    this.live, {
+    super.key,
+    this.changed = false,
+  });
+
+  final Lasting step;
+  final Work work;
+  final Live live;
+
+  /// Whether it was refused just now, as its cost changed.
+  final bool changed;
+
+  @override
+  State<LastingPanel> createState() => _LastingPanelState();
+}
+
+class _LastingPanelState extends State<LastingPanel> {
+  final _text = TextEditingController();
+  final _focus = FocusNode();
+  Cost? _cost;
+  var _failed = false;
+  late var _gone = !widget.step.still(widget.live);
+  late var _changed = widget.changed;
+
+  /// Counts what was asked, as only the last answer is of use.
+  var _asks = 0;
+
+  /// Runs while the cost shown is too new to be agreed to.
+  Timer? _settling;
+
+  @override
+  void initState() {
+    super.initState();
+    _count();
+  }
+
+  @override
+  void didUpdateWidget(LastingPanel old) {
+    super.didUpdateWidget(old);
+    if (!widget.step.still(widget.live)) _gone = true;
+    // What nothing tells of itself is read again whenever `status` was.
+    if (widget.live.read != old.live.read) _count();
+  }
+
+  @override
+  void dispose() {
+    _settling?.cancel();
+    _text.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _count() async {
+    final ask = ++_asks;
+    Cost? cost;
+    var gone = false;
+    try {
+      cost = await widget.work.calls.cost(widget.step.step, widget.step.id);
+    } on Refused catch (why) {
+      gone = switch (why.error.reason) {
+        Reason.noSuchDevice || Reason.noSuchJoinRequest => true,
+        _ => false,
+      };
+    } on AgentFailure {
+      // Said below.
+    }
+    if (!mounted || ask != _asks) return;
+    setState(() {
+      if (gone) _gone = true;
+      _failed = cost == null && !gone;
+      if (cost?.seen == _cost?.seen) return;
+      // A “yes” was to another cost.
+      _text.clear();
+      if (cost != null && _cost != null) _changed = true;
+      _cost = cost;
+      _settling?.cancel();
+      _settling = Timer(settling, () => setState(() {}));
+      _say(
+        [
+          if (_changed) _changedWords,
+          widget.step.title,
+          if (cost != null)
+            for (final (_, words) in widget.step.costs(cost)) words,
+        ].join(' '),
+      );
+    });
+  }
+
+  static const _changedWords =
+      'What it costs changed just now, and nothing was done. Look at it '
+      'again.';
+
+  void _say(String words) => SemanticsService.sendAnnouncement(
+    View.of(context),
+    words,
+    TextDirection.ltr,
+  );
+
+  bool get _ready =>
+      !_gone &&
+      _cost != null &&
+      !(_settling?.isActive ?? true) &&
+      _text.text.trim().toLowerCase() == 'yes';
+
+  void _take() {
+    if (!_ready) return;
+    final cost = _cost!;
+    widget.work.closePanel();
+    widget.step.take(cost);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final step = widget.step;
+    final cost = _cost;
+    final quiet = TextStyle(color: palette.fg2);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(header: true, child: Text(step.title, style: Type.headline)),
+        const SizedBox(height: 8),
+        if (_gone)
+          Text(step.gone, style: quiet)
+        else ...[
+          Text(step.lead, style: quiet),
+          const SizedBox(height: 14),
+          if (_changed) ...[
+            Text(
+              _changedWords,
+              style: Type.strong.copyWith(color: palette.amber),
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (cost != null)
+            for (final (tone, words) in step.costs(cost)) _Said(tone, words)
+          else
+            Text(
+              _failed
+                  ? 'FriDrive did not say what it costs, so it cannot be done '
+                        'now.'
+                  : 'Counting what it costs…',
+              style: quiet,
+            ),
+          const SizedBox(height: 4),
+          Text(
+            'This cannot be undone. It is counted from what this device knows '
+            'now: what another device changed since they last synced is not '
+            'in it.',
+            style: Type.note.copyWith(color: palette.fg2),
+          ),
+          const SizedBox(height: 16),
+          Text('To ${step.toDoIt}, type yes', style: Type.strong),
+          const SizedBox(height: 6),
+          FieldBox(
+            label: 'To ${step.toDoIt}, type yes',
+            text: _text,
+            focus: _focus,
+            onDone: _take,
+          ),
+        ],
+        const SizedBox(height: 18),
+        ListenableBuilder(
+          listenable: _text,
+          builder: (context, _) => _Buttons([
+            WordButton(
+              _gone ? 'Close' : 'Cancel',
+              height: 34,
+              onPress: widget.work.closePanel,
+            ),
+            if (_failed && cost == null)
+              WordButton('Try again', height: 34, onPress: _count),
+            if (!_gone)
+              WordButton(
+                step.action,
+                height: 34,
+                main: true,
+                grave: true,
+                onPress: _ready ? _take : null,
+              ),
+          ]),
+        ),
+      ],
+    );
+  }
+}
+
+class _Said extends StatelessWidget {
+  const _Said(this.tone, this.words);
+  final Tone tone;
+  final String words;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(
+            top: MediaQuery.textScalerOf(context).scale(13.5) * 1.45 / 2 - 3.5,
+          ),
+          child: StatusDot(tone, still: true),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            words,
+            style: tone == Tone.trouble
+                ? Type.strong.copyWith(color: Look.of(context).palette.red)
+                : null,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _Buttons extends StatelessWidget {
+  const _Buttons(this.buttons);
+  final List<Widget> buttons;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    alignment: WrapAlignment.end,
+    spacing: 8,
+    runSpacing: 8,
+    children: buttons,
+  );
+}
+
+/// A [Field] in a box.
+class FieldBox extends StatelessWidget {
+  const FieldBox({
+    super.key,
+    required this.label,
+    required this.text,
+    required this.focus,
+    required this.onDone,
+  });
+
+  final String label;
+  final TextEditingController text;
+  final FocusNode focus;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return ListenableBuilder(
+      listenable: focus,
+      builder: (context, child) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: palette.cardHi,
+          borderRadius: BorderRadius.circular(Corner.row),
+          border: Border.all(
+            color: focus.hasFocus ? palette.accent : palette.line2,
+            width: 1.5,
+          ),
+        ),
+        child: child,
+      ),
+      child: Field(
+        label: label,
+        text: text,
+        focus: focus,
+        first: true,
+        onDone: onDone,
+      ),
+    );
+  }
+}
+
+/// Asks for another name for the Device [id].
+class RenamePanel extends StatefulWidget {
+  const RenamePanel(this.id, this.name, this.work, {super.key});
+  final String id;
+
+  /// What it is called now.
+  final String name;
+  final Work work;
+
+  @override
+  State<RenamePanel> createState() => _RenamePanelState();
+}
+
+class _RenamePanelState extends State<RenamePanel> {
+  late final _text = TextEditingController(
+    text: widget.name,
+  )..selection = TextSelection(baseOffset: 0, extentOffset: widget.name.length);
+  final _focus = FocusNode();
+
+  @override
+  void dispose() {
+    _text.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  String get _name => _text.text.trim();
+  bool get _ready =>
+      _name.isNotEmpty && _name.runes.length <= 64 && _name != widget.name;
+
+  void _take() {
+    if (!_ready) return;
+    final name = _name;
+    widget.work.closePanel();
+    widget.work.operations.renameDevice(widget.id, widget.name, name);
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Semantics(
+        header: true,
+        child: Text('Rename ${widget.name}', style: Type.headline),
+      ),
+      const SizedBox(height: 8),
+      Text(
+        'Your other devices show the new name once they synced. It has 64 '
+        'letters at most.',
+        style: TextStyle(color: Look.of(context).palette.fg2),
+      ),
+      const SizedBox(height: 14),
+      FieldBox(label: 'New name', text: _text, focus: _focus, onDone: _take),
+      const SizedBox(height: 18),
+      ListenableBuilder(
+        listenable: _text,
+        builder: (context, _) => _Buttons([
+          WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
+          WordButton(
+            'Rename',
+            height: 34,
+            main: true,
+            onPress: _ready ? _take : null,
+          ),
+        ]),
+      ),
+    ],
+  );
+}

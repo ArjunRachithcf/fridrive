@@ -48,6 +48,7 @@ async fn start(home: &Path) -> RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .env("FRIDRIVE_TEST_ANSWER_WAIT_FILE", home.join("hold-answer"))
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -426,6 +427,58 @@ async fn an_answer_about_files_that_changed_since_is_refused() {
     assert_eq!(Some(&answered.path), now.apart.as_ref());
     assert_ne!(answered.path, named);
     assert_eq!(b.status().await.questions, 0);
+}
+
+/// A sync can bring another Device's answer while this one's is on its way.
+#[tokio::test]
+async fn an_answer_a_sync_came_before_is_told_it_is_settled() {
+    let dirs = dirs(3);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let (c, b) = (agents.pop().unwrap(), agents.pop().unwrap());
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes").unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    wait_until("C sees the question", async || {
+        c.status().await.questions == 1
+    })
+    .await;
+    let question = (c.client().await.review().await.unwrap().questions).remove(0);
+
+    let hold = dirs.homes[2].join("hold-answer");
+    std::fs::write(&hold, b"").unwrap();
+    let mut client = c.client().await;
+    let mine = AnswerQuestion {
+        id: question.id.clone(),
+        answer: SamePathAnswer::SameFile,
+        seen: Some(question.seen.clone()),
+    };
+    let late = tokio::spawn(async move { client.answer_as(mine).await });
+    let held = dirs.homes[2].join("hold-answer.waiting");
+    wait_until("C holds its answer", async || held.exists()).await;
+    let before = b.status().await.syncs;
+    b.client()
+        .await
+        .answer(&question.id[..8], SamePathAnswer::DifferentFiles)
+        .await
+        .unwrap();
+    let c_key = &before[1].device;
+    wait_until("C has B's answer", async || {
+        let now = b.status().await.syncs;
+        let of = |syncs: &[fridrive_protocol::SyncStatus]| {
+            syncs
+                .iter()
+                .find(|s| s.device == *c_key)
+                .unwrap()
+                .last_sync_ms
+        };
+        of(&now) > of(&before)
+    })
+    .await;
+    std::fs::remove_file(&hold).unwrap();
+    match late.await.unwrap() {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::NoSuchQuestion),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

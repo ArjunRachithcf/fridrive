@@ -4,6 +4,7 @@ library;
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
+import 'section.dart';
 
 /// How much something matters. Only [trouble] is alarming: data is at risk,
 /// or something stays wrong until the person acts.
@@ -22,7 +23,7 @@ enum Tone {
 }
 
 class Notice {
-  const Notice(this.tone, this.title, this.details, {this.place});
+  const Notice(this.tone, this.title, this.details, {this.place, this.at});
 
   final Tone tone;
   final String title;
@@ -32,6 +33,9 @@ class Notice {
 
   /// The short name of the place it is about, if it cannot be used.
   final String? place;
+
+  /// Where the person can do something about it in this app.
+  final Section? at;
 }
 
 /// [count] of [one], as `1 file` or `1,204 files`.
@@ -64,7 +68,8 @@ String day(int ms) {
   return '${date.day} ${_months[date.month - 1]} ${date.year}';
 }
 
-String _clock(int ms) {
+/// The time of day of [ms], as `14:02`.
+String clock(int ms) {
   final time = DateTime.fromMillisecondsSinceEpoch(ms);
   return '${time.hour.toString().padLeft(2, '0')}:'
       '${time.minute.toString().padLeft(2, '0')}';
@@ -87,7 +92,7 @@ String moment(int ms, DateTime now, {bool exact = false}) {
       '${date.day} ${_months[date.month - 1]}'
           '${date.year == now.year ? '' : ' ${date.year}'}';
   final seconds = exact ? ':${'${date.second}'.padLeft(2, '0')}' : '';
-  return '$day ${_clock(ms)}$seconds';
+  return '$day ${clock(ms)}$seconds';
 }
 
 /// [when], as `Today 14:02`, in the middle of a sentence.
@@ -120,11 +125,31 @@ class Names {
   const Names(this._live);
   final Live _live;
 
-  String device(String key) => _live.names[key] ?? 'device ${shortKey(key)}';
+  /// The key of this Device.
+  String? get self => _live.self;
+
+  String device(String key) => switch (_live.names[key]) {
+    null => 'device ${shortKey(key)}',
+    // Two of a name are told apart.
+    final name when _live.names.values.where((n) => n == name).length > 1 =>
+      '$name (${shortKey(key)})',
+    final name => name,
+  };
+
+  /// A Device by its own name alone, as a title.
+  String called(String key) =>
+      _live.names.containsKey(key) ? device(key) : capital(device(key));
 
   /// The Device a Version was saved on, at the start of a line.
   String savedOn(String key) =>
-      key == _live.self ? 'This device' : _capital(device(key));
+      key == _live.self ? 'This device' : capital(device(key));
+
+  /// A Store that a Device gives up, in a sentence.
+  String taken(TakenStore store) => switch (store.kind) {
+    StoreKind.localDisk => 'the disk at ${store.folder!.display}',
+    StoreKind.proton => 'the folder ${store.folder!.display} in Proton Drive',
+    _ => 'a place this app does not know',
+  };
 
   /// The Stores with these ids in a sentence, those this app knows nothing
   /// of left out; empty if none.
@@ -166,7 +191,8 @@ class Names {
   };
 }
 
-String _capital(String text) => text[0].toUpperCase() + text.substring(1);
+/// [text] at the start of a line.
+String capital(String text) => text[0].toUpperCase() + text.substring(1);
 
 /// Everything there is to say of [live], what matters most first:
 ///
@@ -222,6 +248,15 @@ List<Notice> notices(Live live, DateTime now) {
   ];
 }
 
+/// What is wrong between this Device and the one [key].
+List<Notice> troubleWith(String key, Status status, Names names) => [
+  for (final sync in status.syncs)
+    if (sync.heldBack case final why? when sync.device == key)
+      _heldBack(key, why, names),
+  for (final problem in status.problems)
+    if (problem.device == key) _problem(problem, names),
+];
+
 /// Whether an Alert of this kind says that its Store is not usable.
 bool _away(AlertKind kind) => switch (kind) {
   AlertKind.storeFailing ||
@@ -251,39 +286,27 @@ List<Alert> _gravest(List<Alert> alerts) {
   ];
 }
 
-Notice _join(JoinAsking asking, Names names, {required bool several}) {
-  final key = shortKey(asking.device);
-  final replaces = asking.replaces;
-  final replacing = replaces == null
-      ? ''
-      : ' --replacing ${shortKey(replaces)}';
-  return Notice(
-    Tone.asks,
-    switch ((asking.recovered, replaces)) {
-      (true, _) => 'A device that recovered your library asks to be let in',
-      (_, null) => 'A device asks to join your library',
-      (_, final old?) =>
-        'A device asks to join in place of ${names.device(old)}',
-    },
-    [
-      if (several)
-        'More than one device asks now. Only let in one that you are setting '
-            'up yourself.',
-      if (replaces != null)
-        'Letting it in removes ${names.device(replaces)} from your library '
-            'for good. This cannot be undone.',
-      if (asking.handsOver > 0)
-        'Letting it in hands ${counted(asking.handsOver, 'place')} with '
-            'copies over to it.',
-      // The code is not told here: read off the new device, it proves that
-      // this is the one asking.
-      'To let it in, type “fri approve CODE$replacing” in a terminal here, '
-          'with the code the new device shows in place of CODE.',
-      'If you are not setting one up, turn it away: “fri refuse $key”.',
-      if (asking.untilMs > 0) 'It asks until ${_clock(asking.untilMs)}.',
-    ],
-  );
-}
+Notice _join(JoinAsking asking, Names names, {required bool several}) =>
+    Notice(Tone.asks, asksToJoin(asking, names), [
+      if (several) onlyYourOwn,
+      'Compare the code it shows under Devices, and let it in there or turn it '
+          'away.',
+      if (asking.untilMs > 0) 'It asks until ${clock(asking.untilMs)}.',
+    ], at: Section.devices);
+
+/// What a Device that asks to join wants.
+String asksToJoin(JoinAsking asking, Names names) => switch ((
+  asking.recovered,
+  asking.replaces,
+)) {
+  (true, _) => 'A device that recovered your library asks to be let in',
+  (_, null) => 'A device asks to join your library',
+  (_, final old?) => 'A device asks to join in place of ${names.device(old)}',
+};
+
+const onlyYourOwn =
+    'More than one device asks now. Only let in one that you are setting up '
+    'yourself.';
 
 Notice _takeover(Takeover takeover, Names names) => Notice(
   takeover.devices.isEmpty ? Tone.asks : Tone.waiting,
@@ -312,9 +335,8 @@ Notice _heldBack(String key, HeldBack why, Names names) {
       HeldBack.reused => [
         'Its record of your files went back in time, as after restoring a '
             'backup. It has to join again as a new device.',
-        'Type “fri invite” in a terminal here, and “fri join” with the ticket '
-            'it shows there. Then type “fri approve” with the code and '
-            '“--replacing ${shortKey(key)}” here.',
+        'Under Devices, let a device in, and type “fri join” with the ticket '
+            'there. It then asks here to take its old place.',
       ],
       HeldBack.ahead => [
         'They are dated more than an hour ahead of this device. Check the '
@@ -322,6 +344,7 @@ Notice _heldBack(String key, HeldBack why, Names names) {
       ],
       HeldBack.other => ['Update FriDrive here to see why.'],
     },
+    at: Section.devices,
   );
 }
 
@@ -483,7 +506,7 @@ List<String> _ways(Unmeetable? lacks) => [
     if (lacks.ways.contains(Next.addStore))
       'An external disk adds one: “fri store add” with a folder on it.',
     if (lacks.ways.contains(Next.invite))
-      'So does another device: “fri invite”.',
+      'So does another device: let one in under Devices.',
     if (lacks.ways.isEmpty || lacks.ways.contains(Next.other))
       'Update this app to see all that would help.',
     if (lacks.meetable case final most?)
@@ -563,5 +586,6 @@ Notice _problem(Problem problem, Names names) {
     problem.kind == ProblemKind.keepsChanging ? Tone.waiting : Tone.trouble,
     title,
     details,
+    at: problem.device == null ? null : Section.devices,
   );
 }

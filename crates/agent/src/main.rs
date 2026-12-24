@@ -1,7 +1,7 @@
 //! The FriDrive Agent: the one program on a Device that owns all state.
 //! Every client talks to it over the local socket (ADR 0002).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -11,15 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
     Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
-    Answered, Approve, Approved, ConfirmPhrase, DeviceEntry, DeviceList, DeviceRemoved, FileList,
-    FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Invite, Join,
-    JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest, Next, OldChunkWait,
-    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover,
-    Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review,
-    ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, ShortFile,
-    ShortFiles, ShortFilesPage, Status, Step, Stop, StoreAdded, StoreEntry, StoreList,
-    StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable, VersionEntry,
-    VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
+    Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DeviceEntry, DeviceList,
+    DeviceRemoved, FileList, FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health, Hello,
+    HelloParams, Init, Invite, Join, JoinAsking, JoinCode, Line, ListFiles, Media, Need, Newest,
+    Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
+    REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
+    Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
+    SamePathAnswer, ShortFile, ShortFiles, ShortFilesPage, Status, Step, Stop, StoreAdded,
+    StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
+    VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -55,8 +55,8 @@ use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
     JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Outlook,
-    OutlookOf, Placements, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores,
-    Summary, VersionId, Versions, Waiting,
+    OutlookOf, Placements, Question, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord,
+    Stores, Summary, VersionId, Versions, Waiting,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -161,6 +161,7 @@ impl Agent {
             method::STORES => self.stores().await,
             method::ALERTS => self.alert_list().await,
             method::SHORT_FILES => self.short_files(params).await,
+            method::COST => self.cost(params).await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
             method::RENAME_DEVICE => self.rename_device(params).await,
             method::REMOVE_STORE => self.remove_store(params).await,
@@ -1174,9 +1175,8 @@ impl Agent {
     async fn invite(&self) -> Result<Value, RpcError> {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        to_value(Invite {
-            ticket: library.links.invite().await.map_err(internal)?,
-        })
+        let (ticket, until_ms) = library.links.invite().await.map_err(internal)?;
+        to_value(Invite { ticket, until_ms })
     }
 
     /// Asks another Device to let this one join its Library; replies with
@@ -1660,12 +1660,26 @@ impl Agent {
     }
 
     async fn approve(&self, params: Value) -> Result<Value, RpcError> {
-        let Approve { code, replacing } = parse(params)?;
+        let Approve {
+            code,
+            replacing,
+            seen,
+        } = parse(params)?;
         // Why this Device's own takeover cannot be read, if so: the code may
         // still be a joining Device's, which needs none of it (#225).
         let mut unreadable = None;
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
+            // One no longer asking is refused as that below.
+            Some(library)
+                if seen.is_some()
+                    && let Some(cost) = cost_of_joining(library, |a| {
+                        link::digits(&a.code) == link::digits(&code)
+                    })?
+                    && seen.as_ref() != Some(&cost.seen) =>
+            {
+                return Err(changed_since());
+            }
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() => {
@@ -1974,26 +1988,17 @@ impl Agent {
     /// Removes the Device named by its key or the start of it, at least
     /// `REMOVAL_START` characters long, as nothing undoes it (#223).
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
-        let RemoveDevice { device } = parse(params)?;
-        if device.trim().chars().count() < REMOVAL_START {
-            return Err(too_short("a Device's key"));
-        }
+        let RemoveDevice { device, seen } = parse(params)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let removed = named_device(library, &device)?;
-        if removed == library.device {
-            return Err(invalid(
-                Reason::RemovesItself,
-                "this is the Device asked; remove it from another Device",
-            )
-            .device(removed));
-        }
-        let facts = library::removal(&library.catalog, removed).map_err(internal)?;
-        library
-            .catalog
-            .record(Origin::User, facts)
-            .await
-            .map_err(internal)?;
+        let removed = unchanged(&library.catalog, || {
+            let removed = removable(library, &device)?;
+            let cost = cost_of_device(library, removed)?;
+            as_seen(&seen, &cost)?;
+            let facts = library::removal(&library.catalog, removed).map_err(internal)?;
+            Ok((facts, removed))
+        })
+        .await?;
         to_value(DeviceRemoved {
             device: removed.to_string(),
         })
@@ -2021,104 +2026,62 @@ impl Agent {
     /// Retires the Store named as `status` shows it, or by the start of
     /// its id (ADR 0024).
     async fn remove_store(&self, params: Value) -> Result<Value, RpcError> {
-        let RemoveStore { store: named, lost } = parse(params)?;
+        let RemoveStore {
+            store: named,
+            lost,
+            seen,
+        } = parse(params)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        let stores = library.catalog.read(Stores).map_err(internal)?;
-        let given = named.trim();
-        let id = given.to_lowercase();
-        // A folder that is there is compared as the Agent records it.
-        let path = std::fs::canonicalize(given).unwrap_or_else(|_| PathBuf::from(given));
-        let matching: Vec<&StoreRecord> = (stores.iter())
-            .filter(|s| {
-                let place = match &s.kind {
-                    StoreKind::LocalDisk { path: p, .. } => *p == path || p == Path::new(given),
-                    StoreKind::Proton { folder, .. } => folder == given,
-                    StoreKind::Vault { .. } => false,
-                };
-                place || (id.len() >= REMOVAL_START && s.store.to_string().starts_with(&id))
-            })
-            .collect();
-        let record = match matching[..] {
-            [] if !id.is_empty()
-                && (stores.iter()).any(|s| s.store.to_string().starts_with(&id)) =>
-            {
-                return Err(too_short("a Store's id"));
-            }
-            [] => {
-                return Err(rpc_error(
-                    RpcError::NOT_FOUND,
-                    Reason::NoSuchStore,
-                    format!("no Store of this Library is {named:?}"),
-                ));
-            }
-            [one] => one,
-            _ => {
-                let each: Vec<String> = (matching.iter())
-                    .map(|s| format!("{} (Device {})", s.store, &s.kind.device().to_string()[..8]))
-                    .collect();
+        let removed = unchanged(&library.catalog, || {
+            let (id, place) = removable_store(library, &named)?;
+            let cost = cost_of_store(library, id)?;
+            as_seen(&seen, &cost)?;
+            if cost.versions_lost > 0 && !lost {
+                let versions_lost = cost.versions_lost;
                 return Err(invalid(
-                    Reason::Ambiguous,
+                    Reason::OnlyCopies,
                     format!(
-                        "{named:?} names {} Stores: {}; give the id of the one to retire",
-                        matching.len(),
-                        each.join(", ")
+                        "{versions_lost} Versions have their only Copy in {named}; retiring \
+                         it loses them. Connect it to keep them, or if it is gone for good, \
+                         retire it anyway, losing them"
                     ),
                 )
-                .candidates(matching.iter().map(|s| s.store.to_string()).collect()));
-            }
-        };
-        let store = match &record.kind {
-            StoreKind::Vault { device, .. } => {
-                return Err(invalid(
-                    Reason::VaultNotRetired,
-                    "a Device's Vault is not retired; remove its Device instead",
-                )
-                .store(record.store)
-                .device(device)
-                .next(Next::RemoveDevice {
-                    device: device.to_string(),
+                .store(id)
+                .versions(versions_lost)
+                .next(Next::RemoveStoreLost {
+                    store: id.to_string(),
                 }));
             }
-            StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path: path.clone() },
-            StoreKind::Proton { folder, .. } => StoreEntry::Proton {
-                folder: folder.clone(),
-            },
-        };
-        let placements = library.catalog.read(Placements).map_err(internal)?;
-        let versions_lost = retire::only_copies(&placements, record.store);
-        if versions_lost > 0 && !lost {
-            return Err(invalid(
-                Reason::OnlyCopies,
-                format!(
-                    "{versions_lost} Versions have their only Copy in {named}; retiring it \
-                     loses them. Connect it to keep them, or if it is gone for good, retire \
-                     it anyway, losing them"
-                ),
-            )
-            .store(record.store)
-            .versions(versions_lost)
-            .next(Next::RemoveStoreLost {
-                store: record.store.to_string(),
-            }));
-        }
-        let copies_lost = (placements.iter())
-            .filter(|p| p.stores.contains(&record.store) || p.unmapped.contains(&record.store))
-            .count() as u64;
-        library
-            .catalog
-            .record(
-                Origin::User,
-                vec![Fact::StoreRetired {
-                    store: record.store,
-                }],
-            )
-            .await
-            .map_err(internal)?;
-        to_value(StoreRemoved {
-            store,
-            copies_lost,
-            versions_lost,
+            let removed = StoreRemoved {
+                store: place,
+                copies_lost: cost.copies,
+                versions_lost: cost.versions_lost,
+            };
+            Ok((vec![Fact::StoreRetired { store: id }], removed))
+        })
+        .await?;
+        to_value(removed)
+    }
+
+    /// What a step costs that nothing undoes, for the person to see before
+    /// they decide on it; the step itself takes `Cost::seen` back.
+    async fn cost(&self, params: Value) -> Result<Value, RpcError> {
+        let of: CostOf = parse(params)?;
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        to_value(match of {
+            CostOf::Device(device) => cost_of_device(library, removable(library, &device)?)?,
+            CostOf::Store(store) => cost_of_store(library, removable_store(library, &store)?.0)?,
+            CostOf::Joining(device) => {
+                cost_of_joining(library, |a| a.device.to_string() == device)?.ok_or_else(|| {
+                    rpc_error(
+                        RpcError::NOT_FOUND,
+                        Reason::NoSuchJoinRequest,
+                        "no Device with this key is asking to join",
+                    )
+                })?
+            }
         })
     }
 
@@ -2153,27 +2116,9 @@ impl Agent {
         let page = pages::take(
             take,
             queue,
-            |(_, id, q)| {
+            |(_, _, q)| {
                 let outlook = catalog.read(OutlookOf(&q)).map_err(internal)?;
-                let newest = |newest: Option<fridrive_catalog::Newest>, trashed| Newest {
-                    version: newest.map_or_else(String::new, |v| v.version.to_string()),
-                    size: newest.map_or(0, |v| v.size),
-                    modified_ms: newest.map_or(0, |v| v.modified_ms),
-                    trashed,
-                };
-                Ok::<_, RpcError>(SamePath {
-                    id,
-                    seen: seen(&outlook),
-                    device: q.device.to_string(),
-                    asked_ms: q.asked_ms,
-                    found: newest(outlook.found, outlook.found_trashed),
-                    there_first: newest(outlook.there_first, outlook.there_first_trashed),
-                    there_first_file: q.beside.to_string(),
-                    on_top: outlook.on_top.map_or_else(String::new, |v| v.to_string()),
-                    path: outlook.path.unwrap_or(q.path),
-                    there_first_path: outlook.there_first_path,
-                    apart: outlook.apart,
-                })
+                same_path(&q, outlook)
             },
             |q| format!("{}.{}", q.asked_ms, q.id),
         )?;
@@ -2198,13 +2143,7 @@ impl Agent {
             .filter(|q| !start.is_empty() && q.file.to_string().starts_with(&start))
             .collect();
         let question = match &matching[..] {
-            [] => {
-                return Err(rpc_error(
-                    RpcError::NOT_FOUND,
-                    Reason::NoSuchQuestion,
-                    format!("no question waiting in the Review queue starts with {id:?}"),
-                ));
-            }
+            [] => return Err(no_such_question(&id)),
             [one] => one,
             _ => {
                 return Err(invalid(
@@ -2220,10 +2159,16 @@ impl Agent {
             SamePathAnswer::DifferentFiles => Answer::DifferentFiles,
         };
         let outlook = catalog.read(OutlookOf(question)).map_err(internal)?;
+        let seen = same_path(question, outlook.clone())?.seen;
+        wait_for_test("FRIDRIVE_TEST_ANSWER_WAIT_FILE").await;
         // What a scan or a sync changes after this is caught in the write.
-        if shown.is_some_and(|shown| shown != seen(&outlook))
+        if shown.is_some_and(|shown| shown != seen)
             || !(catalog.answer(question.clone(), outlook, answer).await).map_err(internal)?
         {
+            let waits = catalog.read(ReviewQueue).map_err(internal)?;
+            if !waits.iter().any(|q| q.file == file) {
+                return Err(no_such_question(&id));
+            }
             return Err(rpc_error(
                 RpcError::BUSY,
                 Reason::ChangedSince,
@@ -2481,9 +2426,46 @@ fn retiring_alerts(
     Ok(alerts)
 }
 
-/// `SamePath::seen` of a question with this `outlook`.
-fn seen(outlook: &Outlook) -> String {
-    blake3::hash(format!("{outlook:?}").as_bytes()).to_string()
+/// No question waiting starts with `id`, or none does any more.
+fn no_such_question(id: &str) -> RpcError {
+    rpc_error(
+        RpcError::NOT_FOUND,
+        Reason::NoSuchQuestion,
+        format!("no question waiting in the Review queue starts with {id:?}"),
+    )
+}
+
+/// The question `q` as `review` gives it, `outlook` being what its answers
+/// would do.
+fn same_path(q: &Question, outlook: Outlook) -> Result<SamePath, RpcError> {
+    let newest = |newest: Option<fridrive_catalog::Newest>, trashed| Newest {
+        version: newest.map_or_else(String::new, |v| v.version.to_string()),
+        size: newest.map_or(0, |v| v.size),
+        modified_ms: newest.map_or(0, |v| v.modified_ms),
+        trashed,
+    };
+    let mut question = SamePath {
+        id: q.file.to_string(),
+        device: q.device.to_string(),
+        asked_ms: q.asked_ms,
+        found: newest(outlook.found, outlook.found_trashed),
+        there_first: newest(outlook.there_first, outlook.there_first_trashed),
+        there_first_file: q.beside.to_string(),
+        on_top: outlook.on_top.map_or_else(String::new, |v| v.to_string()),
+        path: outlook.path.unwrap_or_else(|| q.path.clone()),
+        there_first_path: outlook.there_first_path,
+        apart: outlook.apart,
+        seen: String::new(),
+    };
+    question.seen = mark(&question)?;
+    Ok(question)
+}
+
+/// Stands for all that `said` says, field by field as a client reads it, for
+/// the client to hand back with what the person decides on it.
+fn mark(said: &impl serde::Serialize) -> Result<String, RpcError> {
+    let said = serde_json::to_vec(said).map_err(internal)?;
+    Ok(blake3::hash(&said).to_string())
 }
 
 /// Where `file`, of which the Catalog holds `record`, is on this Device's
@@ -2839,6 +2821,243 @@ fn named_device(library: &Library, given: &str) -> Result<DeviceId, RpcError> {
         )
         .candidates(matching.iter().map(DeviceId::to_string).collect())),
     }
+}
+
+/// The Store `named` as `status` shows it, or by its id or the start of it,
+/// and where it is, to be retired; never a Vault.
+fn removable_store(library: &Library, named: &str) -> Result<(StoreId, StoreEntry), RpcError> {
+    let stores = library.catalog.read(Stores).map_err(internal)?;
+    let given = named.trim();
+    let id = given.to_lowercase();
+    // A folder that is there is compared as the Agent records it.
+    let path = std::fs::canonicalize(given).unwrap_or_else(|_| PathBuf::from(given));
+    let matching: Vec<&StoreRecord> = (stores.iter())
+        .filter(|s| {
+            let place = match &s.kind {
+                StoreKind::LocalDisk { path: p, .. } => *p == path || p == Path::new(given),
+                StoreKind::Proton { folder, .. } => folder == given,
+                StoreKind::Vault { .. } => false,
+            };
+            place || (id.len() >= REMOVAL_START && s.store.to_string().starts_with(&id))
+        })
+        .collect();
+    let record = match matching[..] {
+        [] if !id.is_empty() && (stores.iter()).any(|s| s.store.to_string().starts_with(&id)) => {
+            return Err(too_short("a Store's id"));
+        }
+        [] => {
+            return Err(rpc_error(
+                RpcError::NOT_FOUND,
+                Reason::NoSuchStore,
+                format!("no Store of this Library is {named:?}"),
+            ));
+        }
+        [one] => one,
+        _ => {
+            let each: Vec<String> = (matching.iter())
+                .map(|s| format!("{} (Device {})", s.store, &s.kind.device().to_string()[..8]))
+                .collect();
+            return Err(invalid(
+                Reason::Ambiguous,
+                format!(
+                    "{named:?} names {} Stores: {}; give the id of the one to retire",
+                    matching.len(),
+                    each.join(", ")
+                ),
+            )
+            .candidates(matching.iter().map(|s| s.store.to_string()).collect()));
+        }
+    };
+    let store = match &record.kind {
+        StoreKind::Vault { device, .. } => {
+            return Err(invalid(
+                Reason::VaultNotRetired,
+                "a Device's Vault is not retired; remove its Device instead",
+            )
+            .store(record.store)
+            .device(device)
+            .next(Next::RemoveDevice {
+                device: device.to_string(),
+            }));
+        }
+        StoreKind::LocalDisk { path, .. } => StoreEntry::LocalDisk { path: path.clone() },
+        StoreKind::Proton { folder, .. } => StoreEntry::Proton {
+            folder: folder.clone(),
+        },
+    };
+    Ok((record.store, store))
+}
+
+/// The Device named by its key or the start of it, to be removed; never this
+/// one.
+fn removable(library: &Library, named: &str) -> Result<DeviceId, RpcError> {
+    if named.trim().chars().count() < REMOVAL_START {
+        return Err(too_short("a Device's key"));
+    }
+    let removed = named_device(library, named)?;
+    if removed == library.device {
+        return Err(invalid(
+            Reason::RemovesItself,
+            "this is the Device asked; remove it from another Device",
+        )
+        .device(removed));
+    }
+    Ok(removed)
+}
+
+/// Records the Facts `work` gives, in a write that finds the Catalog as
+/// `work` read it, and returns what else it gives. A Catalog a scan or a sync
+/// changed meanwhile is read again.
+async fn unchanged<T>(
+    catalog: &Catalog,
+    work: impl Fn() -> Result<(Vec<Fact>, T), RpcError>,
+) -> Result<T, RpcError> {
+    for _ in 0..50 {
+        let at = catalog.frontier().map_err(internal)?;
+        let (facts, done) = work()?;
+        let recorded = catalog.record_at(&at, Origin::User, facts).await;
+        if recorded.map_err(internal)? {
+            return Ok(done);
+        }
+    }
+    Err(changed_since())
+}
+
+/// Refuses a step whose `cost` is not the one the person saw, if they did.
+fn as_seen(seen: &Option<String>, cost: &Cost) -> Result<(), RpcError> {
+    match seen {
+        Some(seen) if *seen != cost.seen => Err(changed_since()),
+        _ => Ok(()),
+    }
+}
+
+fn changed_since() -> RpcError {
+    rpc_error(
+        RpcError::BUSY,
+        Reason::ChangedSince,
+        "what this costs changed since it was shown; nothing was done",
+    )
+}
+
+/// What a `Cost::seen` stands for, beside the cost: what it is the cost of.
+#[derive(Default, serde::Serialize)]
+struct CostSeen<'a> {
+    removes_device: Option<String>,
+    removes_store: Option<String>,
+    lets_in: Option<String>,
+    code: Option<String>,
+    cost: Option<&'a Cost>,
+}
+
+fn cost_of_device(library: &Library, device: DeviceId) -> Result<Cost, RpcError> {
+    let mut cost = without_device(library, device)?;
+    cost.seen = mark(&CostSeen {
+        removes_device: Some(device.to_string()),
+        cost: Some(&cost),
+        ..CostSeen::default()
+    })?;
+    Ok(cost)
+}
+
+fn cost_of_store(library: &Library, store: StoreId) -> Result<Cost, RpcError> {
+    let stores = library.catalog.read(Stores).map_err(internal)?;
+    let mut cost = without(library, &stores, |s| s.store == store, |s| s.store == store)?;
+    cost.seen = mark(&CostSeen {
+        removes_store: Some(store.to_string()),
+        cost: Some(&cost),
+        ..CostSeen::default()
+    })?;
+    Ok(cost)
+}
+
+/// What approving the one request `is` finds costs; `None` if there is none.
+fn cost_of_joining(
+    library: &Library,
+    is: impl Fn(&link::Asking) -> bool,
+) -> Result<Option<Cost>, RpcError> {
+    let Some(asking) = library.links.asking_to_join().into_iter().find(is) else {
+        return Ok(None);
+    };
+    let mut cost = match asking.replaces {
+        Some(old) => without_device(library, old)?,
+        None => Cost::default(),
+    };
+    let stores = library.catalog.read(Stores).map_err(internal)?;
+    cost.stores
+        .extend(given_up(&stores, &asking.stores, library.device));
+    cost.seen = mark(&CostSeen {
+        removes_device: asking.replaces.map(|old| old.to_string()),
+        lets_in: Some(asking.device.to_string()),
+        code: Some(asking.code),
+        cost: Some(&cost),
+        ..CostSeen::default()
+    })?;
+    Ok(Some(cost))
+}
+
+/// What removing `device` costs, unmarked.
+fn without_device(library: &Library, device: DeviceId) -> Result<Cost, RpcError> {
+    let stores = library.catalog.read(Stores).map_err(internal)?;
+    let its = |s: &StoreRecord| s.kind.device() == device;
+    let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
+    // Its Vault's Copies are lost; those in its other Stores still count.
+    let mut cost = without(library, &stores, |s| its(s) && is_vault(s), its)?;
+    let others: Vec<StoreId> = (stores.iter())
+        .filter(|s| its(s) && !is_vault(s))
+        .map(|s| s.store)
+        .collect();
+    cost.stores = given_up(&stores, &others, device);
+    Ok(cost)
+}
+
+/// What it costs that the Copies in the Stores `lost` picks no longer count,
+/// and the Stores `gone` picks take no more.
+fn without(
+    library: &Library,
+    stores: &[StoreRecord],
+    lost: impl Fn(&StoreRecord) -> bool,
+    gone: impl Fn(&StoreRecord) -> bool,
+) -> Result<Cost, RpcError> {
+    let catalog = &library.catalog;
+    let rule = catalog.read(LibraryRule).map_err(internal)?;
+    let devices = catalog.read(Devices).map_err(internal)?;
+    let lost: Vec<StoreId> = (stores.iter())
+        .filter(|s| lost(s))
+        .map(|s| s.store)
+        .collect();
+    let (mut files_lost, mut short, mut short_before) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut cost = Cost::default();
+    for mut placement in catalog.read(Placements).map_err(internal)? {
+        let is_short =
+            |p: &fridrive_catalog::Placement| rule.is_some_and(|rule| rule.missing(p, stores) > 0);
+        if is_short(&placement) {
+            short_before.insert(placement.file);
+        }
+        let copies = (placement.stores.iter().chain(&placement.unmapped))
+            .filter(|s| lost.contains(s))
+            .count();
+        if copies == 0 {
+            continue;
+        }
+        cost.copies += copies as u64;
+        placement.stores.retain(|s| !lost.contains(s));
+        if placement.stores.is_empty() {
+            cost.versions_lost += 1;
+            files_lost.insert(placement.file);
+        }
+        if is_short(&placement) {
+            short.insert(placement.file);
+        }
+    }
+    cost.files_lost = files_lost.len() as u64;
+    cost.files_short = short.difference(&short_before).count() as u64;
+    let current = current_stores(stores, &devices);
+    let left: Vec<StoreRecord> = current.iter().filter(|s| !gone(s)).cloned().collect();
+    cost.unmeetable = rule.is_some_and(|rule| {
+        unmeetable(rule, &current).is_none() && unmeetable(rule, &left).is_some()
+    });
+    Ok(cost)
 }
 
 /// The start of a key or id given to remove something by is too short.
