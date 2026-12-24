@@ -311,7 +311,9 @@ class _DevicesPageState extends State<DevicesPage> {
       costs: (cost) => _costs(
         cost,
         on: name,
-        keeping: store.kind == StoreKind.localDisk
+        keeping: store.deviceRemoved
+            ? 'Add it on another device to keep them.'
+            : store.kind == StoreKind.localDisk
             ? 'Connect it to keep them.'
             : 'Leave it as it is to keep them.',
       ),

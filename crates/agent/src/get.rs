@@ -215,8 +215,9 @@ pub async fn get(
         .find(|p| p.version == chosen.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
     op.gate.until(wait_for_test(&to)).await?;
-    // What this Vault holds is read here even once this Device was removed,
-    // when it counts for nothing.
+    // Held, whether that counts or not: once this Device was removed it does
+    // not, and what stops this is then that it records nothing (`got`), not
+    // that no Store holds the Version.
     let held = (here.catalog)
         .read(HeldIn {
             store: here.vault_store,

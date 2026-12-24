@@ -254,6 +254,25 @@ async fn a_removed_devices_disk_counts_again_once_another_device_adds_it() {
     client.get(&file, &real.join("got")).await.unwrap();
 }
 
+/// What a Rule would need is told without the Copies on a removed Device's
+/// disk, and with them again once another Device adds it.
+#[tokio::test]
+async fn a_rules_effect_counts_a_removed_devices_disk_only_once_it_is_added_again() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b_key, _, disk) = a_file_on_bs_disk(&real).await;
+    let mut client = a.client().await;
+    let mut short = async |min_copies| {
+        let effect = client.rule_effect(copies(min_copies)).await.unwrap();
+        (effect.files_short, effect.copies_short)
+    };
+    assert_eq!((short(1).await, short(2).await), ((0, 0), (0, 0)));
+    a.client().await.remove_device(&b_key).await.unwrap();
+    assert_eq!((short(1).await, short(2).await), ((1, 1), (1, 2)));
+    a.client().await.add_store(&disk, true).await.unwrap();
+    assert_eq!((short(1).await, short(2).await), ((0, 0), (1, 1)));
+}
+
 /// Retiring a removed Device's disk still warns of the Versions whose only
 /// Copy it holds, though that Copy does not count.
 #[tokio::test]
@@ -327,6 +346,13 @@ async fn a_device_removed_still_restores_from_its_own_vault() {
     let a = start(&a_home).await;
     assert_eq!(a.status().await.health, Health::Stopped);
     let mut client = a.client().await;
+    // Getting it would record the person's word, which it no longer can: that
+    // is what it says, and not that nothing holds the Version.
+    let error = refused(client.get(&file, &real.join("got")).await);
+    assert!(
+        error.message.contains("was removed from the Library"),
+        "{error:?}"
+    );
     let version = client.versions(&file).await.unwrap().versions[0].id.clone();
     std::fs::remove_file(&file).unwrap();
     client.restore_version(&file, &version).await.unwrap();
