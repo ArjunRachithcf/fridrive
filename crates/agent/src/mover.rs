@@ -2982,8 +2982,11 @@ impl Mover {
             let Some(Told { lost, again }) = self.not_whole_in(n, &d.lost, held)? else {
                 return Ok(Mend::Wait);
             };
-            if lost.is_empty() {
-                (lock(&shared.vault).whole_now(n)).map_err(|e| e.to_string())?;
+            if lost.is_empty()
+                && lock(&shared.vault)
+                    .whole_now(n)
+                    .map_err(|e| e.to_string())?
+            {
                 eprintln!(
                     "fridrive-agent: pack {n} in the Vault, found damaged, reads whole after all"
                 );
@@ -2999,6 +3002,14 @@ impl Mover {
                 });
             }
             (lock(&shared.vault).unmended(n)).map_err(|e| e.to_string())?;
+            if lost.is_empty() {
+                eprintln!(
+                    "fridrive-agent: pack {n} in the Vault is cut short or gone, but every \
+                     Version kept here reads whole without what it lacks; it stays found \
+                     damaged, so nothing saved from now on needs that"
+                );
+                return Ok(Mend::Done);
+            }
             eprintln!(
                 "fridrive-agent: pack {n} in the Vault was damaged before it was first given out, \
                  or never was, so nothing holds it whole; the Copies here of the {} Versions that \

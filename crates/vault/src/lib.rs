@@ -33,9 +33,10 @@
 //! caller has shown the Catalog whole (`shown_whole`, ADR 0027).
 //!
 //! A closed pack found damaged, as it is read, given out, checked or
-//! forgotten, is kept in the index (`damaged`) until `mend` writes back the
-//! bytes it was first given out with, from a Store; meanwhile a write never
-//! takes a chunk held only there as stored, and stores it afresh (#201).
+//! forgotten, or, if it is the newest, as the Vault opens, is kept in the
+//! index (`damaged`) until `mend` writes back the bytes it was first given
+//! out with, from a Store; meanwhile a write never takes a chunk held only
+//! there as stored, and stores it afresh (#201).
 //!
 //! A Device that never held this Vault reads its packs from a Store with
 //! `read_packed`, given the Vault's `map` of which pack holds each chunk.
@@ -793,7 +794,9 @@ impl Vault {
     /// a write interrupted by a crash left in the packs. Fails while another
     /// Vault is open on the same directory, and when the packs hold anything
     /// else the index does not know about (a missing or stale index):
-    /// packs are never deleted on a guess.
+    /// packs are never deleted on a guess. The newest pack cut short or
+    /// gone, as on a failing disk, is closed and found damaged
+    /// ([`Vault::damaged`]), its file left as it is.
     pub fn open(dir: &Path, library_key: &[u8; 32]) -> Result<Vault> {
         let packs = dir.join("packs");
         std::fs::create_dir_all(&packs)?;
@@ -977,7 +980,7 @@ impl Vault {
             Some(_) => return Err(corrupt("the index points outside any pack")),
         };
 
-        let vault = Vault {
+        let mut vault = Vault {
             id,
             index,
             packs,
@@ -997,13 +1000,17 @@ impl Vault {
         };
         if let Some(pending) = pending {
             let (n, end) = vault.tail.unwrap_or((0, 0));
-            if pending != (i64::from(n), end) {
+            // An Agent from before `find_tail` counted the chunks stored
+            // afresh elsewhere kept the end of those still read from the
+            // pack; the pack is cut to neither.
+            let was = [end, vault.chunks_end(n)?];
+            if pending.0 != i64::from(n) || !was.contains(&pending.1) {
                 return Err(corrupt("an unfinished write does not match the index"));
             }
             vault.cut_to_tail()?;
             vault.index.execute("DELETE FROM pending", [])?;
         }
-        vault.check_packs()?;
+        let tail_damaged = vault.check_packs()?;
         // A pack being mended when the Vault last closed: its own file is
         // still the damaged one, mended again by the caller.
         for entry in std::fs::read_dir(&vault.packs)? {
@@ -1022,6 +1029,12 @@ impl Vault {
                      SELECT DISTINCT pack FROM chunks WHERE pack != ?1 ORDER BY pack",
                 [vault.filling().unwrap_or(0)],
             )?;
+        }
+        // Closed, so nothing joins it; a crash before it is kept as damaged
+        // has it found again at the next opening.
+        if let (true, Some((n, _))) = (tail_damaged, vault.tail) {
+            vault.close()?;
+            vault.keep_damaged(n)?;
         }
         Ok(vault)
     }
@@ -2459,15 +2472,19 @@ impl Vault {
     /// no chunk read from it any more. A failure to keep it is not said:
     /// the damage is found again at the next read.
     fn found_damaged(&self, n: u32) {
-        if self.filling() == Some(n) {
-            return;
+        if self.filling() != Some(n) {
+            let _ = self.keep_damaged(n);
         }
-        let _ = self.index.execute(
+    }
+
+    fn keep_damaged(&self, n: u32) -> Result<()> {
+        self.index.execute(
             "INSERT OR IGNORE INTO damaged (pack, since_ms)
                  SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM transit WHERE pack = ?1)
                      AND EXISTS (SELECT 1 FROM chunks WHERE pack = ?1)",
             params![n, now_ms() as i64],
-        );
+        )?;
+        Ok(())
     }
 
     /// The own packs found damaged (#201), as `pack`, a read, a check or
@@ -2561,7 +2578,8 @@ impl Vault {
             let _ = std::fs::remove_file(&mending);
             return Err(e.into());
         }
-        self.whole_now(n)
+        self.whole_now(n)?;
+        Ok(())
     }
 
     /// Says pack `n`, found damaged, reads whole after all: it has the hash
@@ -2570,10 +2588,33 @@ impl Vault {
     /// knows with a chunk in it reads whole, as after a read that failed
     /// for a passing reason. It is no longer found damaged
     /// ([`Vault::whole_again`]).
-    pub fn whole_now(&mut self, n: u32) -> Result<()> {
+    ///
+    /// Refused, returning `false`, when its file is gone, or shorter than
+    /// the chunks read from it: one of them no Version the caller knows
+    /// needs, as a write a crash left unrecorded, may still be written
+    /// again, and must then be stored afresh. The pack stays found damaged.
+    pub fn whole_now(&mut self, n: u32) -> Result<bool> {
+        let len = match self.pack_path(n).metadata() {
+            Ok(meta) => meta.len(),
+            Err(e) if is_damage(&e) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if len < self.chunks_end(n)? as u64 {
+            return Ok(false);
+        }
         self.index
             .execute("DELETE FROM damaged WHERE pack = ?1", [n])?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Where the last chunk still read from own pack `n` ends in it; 0 when
+    /// none is.
+    fn chunks_end(&self, n: u32) -> Result<i64> {
+        Ok(self.index.query_row(
+            "SELECT COALESCE(MAX(offset + len), 0) FROM chunks WHERE pack = ?1",
+            [n],
+            |r| r.get(0),
+        )?)
     }
 
     /// Keeps that the caller found nothing holding damaged pack `n` whole
@@ -3018,25 +3059,26 @@ impl Vault {
     /// Cuts what an unfinished write left past the last indexed chunk: the
     /// tail pack's unindexed end, and any later pack. Called only while the
     /// index records that write as pending. Packs are only ever shortened;
-    /// a tail pack shorter than the index says is corrupt.
+    /// a tail pack shorter than the index says, or gone, is damaged, and
+    /// left as it is.
     fn cut_to_tail(&self) -> Result<()> {
         let (last, end) = self.tail.unwrap_or((0, 0));
         if last > 0 {
             let path = self.pack_path(last);
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|e| corrupt(&format!("{} cannot be opened: {e}", path.display())))?;
-            let on_disk = file.metadata()?.len();
-            if on_disk < end as u64 {
-                return Err(corrupt(&format!(
-                    "{} is shorter than its index",
-                    path.display()
-                )));
-            }
-            if on_disk > end as u64 {
-                file.set_len(end as u64)?;
-                file.sync_all()?;
+            match OpenOptions::new().write(true).open(&path) {
+                Ok(file) => {
+                    if file.metadata()?.len() > end as u64 {
+                        file.set_len(end as u64)?;
+                        file.sync_all()?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(corrupt(&format!(
+                        "{} cannot be opened: {e}",
+                        path.display()
+                    )));
+                }
             }
         }
         let rewritten = self.rewritten()?;
@@ -3057,9 +3099,12 @@ impl Vault {
         Ok(packs)
     }
 
-    /// Checks the packs hold exactly what the index knows about.
-    fn check_packs(&self) -> Result<()> {
+    /// Checks the packs hold nothing the index does not know about, and
+    /// tells whether the tail pack is damaged: shorter than the index says,
+    /// or gone.
+    fn check_packs(&self) -> Result<bool> {
         let (last, end) = self.tail.unwrap_or((0, 0));
+        let mut damaged = last > 0;
         let rewritten = self.rewritten()?;
         for (n, path) in self.pack_files()? {
             if rewritten.contains(&n) {
@@ -3073,20 +3118,11 @@ impl Vault {
                     path.display()
                 )));
             }
-            if n == last && len < end as u64 {
-                return Err(corrupt(&format!(
-                    "{} is shorter than its index",
-                    path.display()
-                )));
+            if n == last && len == end as u64 {
+                damaged = false;
             }
         }
-        if last > 0 && !self.pack_path(last).exists() {
-            return Err(corrupt(&format!(
-                "{} is missing",
-                self.pack_path(last).display()
-            )));
-        }
-        Ok(())
+        Ok(damaged)
     }
 
     fn pack_files(&self) -> Result<Vec<(u32, PathBuf)>> {
@@ -3480,11 +3516,16 @@ fn finish_forgetting(index: &Connection, packs: &Path) -> Result<()> {
 
 /// The pack new chunks are appended to and where its data ends, and
 /// whether it is closed: the own pack with the highest number, but for
-/// the packs `forget` wrote, which are never filled.
+/// the packs `forget` wrote, which are never filled. Its data ends past
+/// any chunk of it stored afresh elsewhere since it was found damaged too:
+/// its file still holds those bytes.
 fn find_tail(index: &Connection) -> Result<(Tail, bool)> {
     let tail: Option<(i64, i64)> = index
         .query_row(
-            "SELECT pack, MAX(offset + len) FROM chunks
+            "SELECT pack, MAX(MAX(offset + len),
+                              (SELECT COALESCE(MAX(gone.offset + gone.len), 0)
+                                   FROM gone WHERE gone.pack = chunks.pack))
+             FROM chunks
              WHERE pack = (SELECT MAX(pack) FROM chunks
                            WHERE pack NOT IN (SELECT pack FROM rewritten))
              GROUP BY pack",
