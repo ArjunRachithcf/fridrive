@@ -382,9 +382,13 @@ async fn stores_and_alerts_are_read_on_their_own_as_status_lists_them() {
     let agent = watching(&home, &folder).await;
     let mut client = agent.client().await;
     client.set_rule(two_copies()).await.unwrap();
-    let status = client.status().await.unwrap();
-    let stores = client.stores().await.unwrap();
+    let mut status = client.status().await.unwrap();
+    let mut stores = client.stores().await.unwrap();
     let alerts = client.alerts().await.unwrap();
+    // The room on the disk moves by itself: it is there, and set aside.
+    for store in stores.stores.iter_mut().chain(&mut status.stores) {
+        assert!(store.space.take().is_some());
+    }
     assert_eq!(stores.stores, status.stores);
     assert_eq!(stores.stores.len(), 1);
     assert_eq!(alerts.alerts, status.alerts);
