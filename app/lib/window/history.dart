@@ -32,11 +32,16 @@ class HistoryPage extends StatefulWidget {
 }
 
 class _HistoryPageState extends State<HistoryPage> {
-  var _trash = false;
+  @override
+  void initState() {
+    super.initState();
+    widget.work.showsTrash = false;
+  }
 
   @override
   Widget build(BuildContext context) {
     final HistoryPage(:work, :live, :now) = widget;
+    final trash = work.showsTrash;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -52,23 +57,16 @@ class _HistoryPageState extends State<HistoryPage> {
             ),
             _Tabs(
               const ['Versions', 'Trash'],
-              at: _trash ? 1 : 0,
-              onPick: (at) => setState(() => _trash = at == 1),
+              at: trash ? 1 : 0,
+              onPick: (at) => setState(() => work.showsTrash = at == 1),
             ),
           ],
         ),
         const SizedBox(height: 18),
         SwapIn(
-          key: ValueKey(_trash),
-          child: _trash
-              ? _Trash(
-                  work: work,
-                  now: now,
-                  onPick: (file) {
-                    work.history.pick(file);
-                    setState(() => _trash = false);
-                  },
-                )
+          key: ValueKey(trash),
+          child: trash
+              ? _Trash(work: work, now: now, onPick: work.showHistory)
               : _Versions(work: work, live: live, now: now),
         ),
       ],
@@ -250,12 +248,20 @@ class _VersionsState extends State<_Versions> {
     var at = versions.indexWhere((v) => v.id == _version);
     if (at < 0) at = last;
     final version = versions[at];
-    final status = widget.live.status;
     final names = Names(widget.live);
-    final can = Possible(file, status);
+    final can = Possible(file, widget.live);
     final busy = _work.operations.busy(file.id);
-    final current = at == last && !can.trashed;
-    String when(int at) => moment(versions[at].recordedMs, widget.now);
+    final current = version.id == can.current;
+    String roughly(int at) => moment(versions[at].recordedMs, widget.now);
+    // To the second where the one before or after it was saved in the same
+    // minute.
+    String when(int at) => moment(
+      versions[at].recordedMs,
+      widget.now,
+      exact:
+          (at > 0 && roughly(at - 1) == roughly(at)) ||
+          (at < last && roughly(at + 1) == roughly(at)),
+    );
 
     final restore = busy || !can.restore(version)
         ? null
@@ -296,7 +302,7 @@ class _VersionsState extends State<_Versions> {
                         if (path.display != file.path.display)
                           'called ${nameOf(file.path)} in your library',
                         if (file.trashedMs case final ms?)
-                          'in the Trash since ${moment(ms, widget.now)}'
+                          'in the Trash since ${mid(moment(ms, widget.now))}'
                         else if (file.onDisk == null &&
                             Possible.known(versions.last))
                           'not on this device',
@@ -402,13 +408,13 @@ class _VersionsState extends State<_Versions> {
               WordButton(
                 current
                     ? 'Current'
-                    : at == last
+                    : at == last && can.trashed
                     ? 'Put back'
                     : 'Restore',
                 label: current
                     ? 'Current'
-                    : '${at == last ? 'Put back' : 'Restore'} the version of '
-                          '${when(at)}',
+                    : '${at == last && can.trashed ? 'Put back' : 'Restore'} '
+                          'the version of ${mid(when(at))}',
                 keys: '↵',
                 main: true,
                 radius: Corner.pill,
@@ -418,7 +424,7 @@ class _VersionsState extends State<_Versions> {
               if (can.copy(version))
                 WordButton(
                   'Get a copy',
-                  label: 'Get a copy of the version of ${when(at)}',
+                  label: 'Get a copy of the version of ${mid(when(at))}',
                   radius: Corner.pill,
                   height: 36,
                   onPress: busy ? null : () => _work.copy(file, version),
@@ -462,6 +468,9 @@ class _VersionsState extends State<_Versions> {
     return can.trashed
         ? 'Putting it back takes the file out of the Trash, with all its '
               'versions.'
+        : version.id == file.versions.last.id
+        ? 'The file on this device is not this version. What it is now is kept '
+              'too, so restoring can be undone. $beside'
         : 'Restoring adds this one on top as a new version. What the file is '
               'now is kept too, so it can be undone. $beside';
   }
@@ -699,7 +708,7 @@ class _Thrown extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     final name = nameOf(file.path);
-    final since = 'Deleted ${shortDay(file.trashedMs!, now)}';
+    final since = 'Deleted ${mid(shortDay(file.trashedMs!, now))}';
     return Stack(
       children: [
         Pressable(

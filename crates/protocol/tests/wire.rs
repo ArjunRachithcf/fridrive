@@ -206,7 +206,7 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
     let by_time = Restore {
         file: "/a".into(),
         at_ms: Some(5),
-        version: None,
+        ..Restore::default()
     };
     assert_eq!(
         serde_json::to_value(by_time).unwrap(),
@@ -394,7 +394,7 @@ fn a_path_that_is_not_utf8_goes_as_its_bytes_beside_a_name_to_show() {
     let restore = |file: PathBuf| Restore {
         file,
         at_ms: Some(1),
-        version: None,
+        ..Restore::default()
     };
     let plain = serde_json::to_value(restore("/w/caf\u{e9}.txt".into())).unwrap();
     assert_eq!(plain["file"], "/w/caf\u{e9}.txt");

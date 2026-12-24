@@ -99,11 +99,13 @@ Json history(
   List<Json> versions, {
   Object path = '/home/ada/Pictures/lake 1.jpg',
   Object? onDisk,
+  String? holds,
   Duration? trashed,
 }) => {
   'id': id,
   'path': path,
   'on_disk': ?onDisk,
+  'on_disk_version': ?holds,
   if (trashed != null) 'trashed_ms': past(trashed),
   'versions': versions,
 };

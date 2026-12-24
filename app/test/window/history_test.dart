@@ -66,6 +66,7 @@ void main() {
     bool putBack = false,
     bool already = false,
     String? replaced,
+    String? newest = 'v5',
   }) => {
     'path': _lake,
     'version': 'x',
@@ -73,6 +74,7 @@ void main() {
     'put_back': putBack,
     'already_newest': already,
     'replaced': ?replaced,
+    'newest': ?newest,
   };
 
   testWidgets('This week leads to a file’s versions, the newest first', (
@@ -103,7 +105,7 @@ void main() {
     await tester.pumpAndSettle();
     final restore = calls.started.single;
     expect(restore.method, 'restore');
-    expect(restore.params, {'file': _lake, 'version': 'v3'});
+    expect(restore.params, {'file': _lake, 'id': 'f0', 'version': 'v3'});
     expect(find.text('Restoring lake 1.jpg…'), findsOne);
     expect(find.text('Cancel'), findsNothing, reason: 'it never stops');
     // Not twice at once.
@@ -115,16 +117,97 @@ void main() {
     restore.ends(restored(replaced: 'v4'));
     await tester.pumpAndSettle();
     expect(
-      find.text('Restored lake 1.jpg to how it was Yesterday 14:30'),
+      find.text('Restored lake 1.jpg to how it was yesterday 14:30'),
       findsOne,
     );
     await tester.tap(find.text('Undo'));
     await tester.pump();
-    expect(calls.started.last.params, {'file': _lake, 'version': 'v4'});
+    expect(calls.started.last.params, {
+      'file': _lake,
+      'id': 'f0',
+      'newest': 'v5',
+      'version': 'v4',
+    });
     calls.started.last.ends(restored(replaced: 'v5'));
     await tester.pumpAndSettle();
     expect(find.text('Undone: lake 1.jpg is as it was before'), findsOne);
     expect(find.text('Undo'), findsNothing);
+  });
+
+  testWidgets('an Undo of what was changed since says so, and leads to its '
+      'versions', (tester) async {
+    final calls = _calls();
+    await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await press(tester, LogicalKeyboardKey.enter);
+    calls.started.last.ends(restored(replaced: 'v4'));
+    await tester.pumpAndSettle();
+    // Pressed from elsewhere, where the Trash was shown last.
+    await tester.tap(find.text('Trash'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Undo'));
+    await tester.pump();
+    calls.started.last.fails(refused('changed_since'));
+    await tester.pumpAndSettle();
+    expect(find.text('lake 1.jpg was not changed back'), findsOne);
+    expect(find.textContaining('changed or deleted since'), findsOne);
+    await tester.tap(find.text('Show versions'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TimeLine), findsOne);
+  });
+
+  testWidgets('the current one is what the disk here holds, not the newest', (
+    tester,
+  ) async {
+    final calls = _calls();
+    final versions = [
+      version('v1', const Duration(days: 2)),
+      version('v2', const Duration(hours: 1), device: 'aaaaaaaa1'),
+    ];
+    calls.histories['f0'] = history('f0', versions, onDisk: _lake, holds: 'v1');
+    final agent = await open(tester, calls);
+    expect(find.text('Current'), findsNothing);
+    expect(find.textContaining('is not this version'), findsOne);
+    await tester.tap(find.text('Restore'));
+    await tester.pump();
+    expect(calls.started.single.params['version'], 'v2');
+    // No Version is added, but the file here is another.
+    calls.started.single.ends(
+      restored(already: true, replaced: 'v1', newest: 'v2'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Restored lake 1.jpg'), findsOne);
+    expect(find.text('Undo'), findsOne);
+    await press(tester, LogicalKeyboardKey.home);
+    expect(find.text('Current'), findsOne);
+
+    // Where the Agent cannot tell, another Device's is not said to be it.
+    calls.histories['f0'] = history('f0', versions, onDisk: _lake);
+    agent.value = again(1);
+    await tester.pumpAndSettle();
+    expect(find.text('Current'), findsNothing);
+    await press(tester, LogicalKeyboardKey.end);
+    expect(find.text('Current'), findsNothing);
+  });
+
+  testWidgets('versions of one minute are told apart by the second', (
+    tester,
+  ) async {
+    final calls = FakeCalls()
+      ..histories = {
+        'f0': history('f0', [
+          version('v1', const Duration(minutes: 5)),
+          version('v2', const Duration(minutes: 1)),
+          version('v3', const Duration(seconds: 31)),
+          version('v4', const Duration(seconds: 1)),
+        ], onDisk: _lake),
+      };
+    await open(tester, calls);
+    expect(find.text('Today 14:29:59'), findsOne);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.text('Today 14:29:29'), findsOne);
+    await press(tester, LogicalKeyboardKey.home);
+    expect(find.text('Today 14:25'), findsOne);
   });
 
   testWidgets('a restore refused says why in plain words', (tester) async {
@@ -141,6 +224,7 @@ void main() {
       ('disk_missing', {}, 'Connect it first'),
       ('not_in_watched_folder', {}, 'does not keep on this device'),
       ('not_the_listed_file', {}, 'Another file in your library has its name'),
+      ('file_not_there', {}, 'Another file has its name now, or it was'),
       ('not_on_device', {}, 'Get a copy of it first'),
       ('something_new', {}, 'FriDrive says: ENGLISH'),
     ]) {
@@ -338,7 +422,7 @@ void main() {
     testWidgets('lists what was deleted, and puts it back', (tester) async {
       final calls = thrown();
       await show(tester, calls);
-      expect(find.text('Deleted Yesterday'), findsOne);
+      expect(find.text('Deleted yesterday'), findsOne);
       expect(find.text('Deleted 13 Nov · Not here'), findsOne);
       expect(find.bySemanticsLabel('Put back sea.jpg'), findsNothing);
       await tester.tap(find.bySemanticsLabel('Put back lake 1.jpg'));

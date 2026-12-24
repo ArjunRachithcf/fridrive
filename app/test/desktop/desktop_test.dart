@@ -73,6 +73,7 @@ void main() {
       made(utf8.encode('e.DESKTOP')),
       made(utf8.encode('f.command')),
       made(utf8.encode('g.inetloc')),
+      made(utf8.encode('g.flatpak')),
       made(utf8.encode('h'), runs: true),
       made(utf8.encode('.hidden'), runs: true),
     ]) {

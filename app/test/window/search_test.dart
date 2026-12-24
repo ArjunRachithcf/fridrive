@@ -127,6 +127,67 @@ void main() {
     expect(ran, isEmpty);
   });
 
+  testWidgets('an answer to what is typed no more is not shown', (
+    tester,
+  ) async {
+    final calls = holding(130);
+    await search(tester, calls);
+    final hold = calls.hold = Completer<void>();
+    await tester.enterText(find.byType(EditableText), 'l');
+    await tester.pump();
+    await tester.enterText(find.byType(EditableText), 'lake 130');
+    final last = calls.hold = Completer<void>();
+    hold.complete();
+    await tester.pumpAndSettle();
+    expect(calls.asked, hasLength(2));
+    expect(find.text('lake 1.jpg'), findsNothing);
+    expect(find.text('Looking…'), findsOne);
+    last.complete();
+    await tester.pumpAndSettle();
+    expect(picked('lake 130.jpg'), findsOne);
+  });
+
+  testWidgets('Enter opens, and changes or makes nothing', (tester) async {
+    final calls = FakeCalls()
+      ..files_ = [listed('away', '/home/ada/Pictures/far.jpg', here: false)]
+      ..trash = [
+        listed('t', '/home/ada/Pictures/old.jpg', trashed: Duration.zero),
+      ]
+      ..histories = {
+        'away': history('away', [version('v', Duration.zero)]),
+        't': history('t', [
+          version('w', Duration.zero),
+        ], trashed: Duration.zero),
+      };
+    for (final (typed, first) in [('far', 'Get a copy'), ('old', 'Put back')]) {
+      await search(tester, calls, query: typed);
+      expect(find.text(first), findsOne);
+      expect(find.text('↵'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(calls.started, isEmpty);
+    }
+  });
+
+  testWidgets('its versions take the keyboard with them', (tester) async {
+    final calls = holding(1);
+    (calls.histories['f1']!['versions']! as List).add(
+      version('v2', const Duration(days: 1)),
+    );
+    await search(tester, calls, query: 'lake');
+    // The navigation had it before the field.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.tap(find.bySemanticsLabel('2 versions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Yesterday 14:30'), findsOne);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('Yesterday 14:30'), findsNothing);
+  });
+
   testWidgets('no key acts on a file while another answer is waited for', (
     tester,
   ) async {
@@ -429,7 +490,7 @@ void main() {
       );
     });
 
-    testWidgets('whose Agent stops midway is not said to be there', (
+    testWidgets('whose Agent stops midway may be there all the same', (
       tester,
     ) async {
       final agent = await search(tester, calls, query: 'lake', home: home.path);
@@ -438,7 +499,11 @@ void main() {
       agent.value = const Connecting();
       calls.started.single.fails(const Disconnected('gone'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('FriDrive stopped answering'), findsOne);
+      expect(find.textContaining('while it copied lake 1.jpg'), findsOne);
+      expect(
+        find.textContaining('may be there all the same, as lake 1.jpg in '),
+        findsOne,
+      );
       // It only restarts: what was found stays, and Search does.
       expect(picked('lake 1.jpg'), findsOne);
       agent.value = const Down(NotRunning('/s'));
@@ -487,7 +552,7 @@ void main() {
     );
     agent.value = live({'stores': stores}, names, 2);
     await tester.pumpAndSettle();
-    expect(find.textContaining('In the Trash since Today'), findsOne);
+    expect(find.textContaining('In the Trash since today'), findsOne);
 
     calls.histories.remove('f3');
     agent.value = live({'stores': stores}, names, 3);

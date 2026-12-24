@@ -1613,6 +1613,12 @@ pub struct FileVersions {
         with = "wire_path::option"
     )]
     pub on_disk: Option<PathBuf>,
+    /// The id of the Version the file at `on_disk` holds, told by its size
+    /// and modified time, without reading it. It is not always the newest: a
+    /// File that joined another (`SamePathAnswer::SameFile`) can be older
+    /// here. `None` when that does not tell, and from an Agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_disk_version: Option<String>,
     /// Oldest first; the last one is the newest, on the last page.
     pub versions: Vec<VersionEntry>,
     /// Where the next page starts, when more follow (`ListFiles`).
@@ -1663,7 +1669,7 @@ pub struct VersionEntry {
 /// newest Version. A File in the Trash is put back first. The restored file
 /// keeps the permissions of the one it replaces, not its owner, extended
 /// attributes or ACLs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restore {
     #[serde(with = "wire_path")]
     pub file: PathBuf,
@@ -1671,6 +1677,15 @@ pub struct Restore {
     pub at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The File's id: refused (`FileNotThere`) unless that is the File at
+    /// `file`, as another can have taken the path since a client read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// A Version's id: refused (`ChangedSince`) unless it is still the
+    /// File's newest and the File is not in the Trash. With
+    /// `Restored::newest`, what undoes a restore undoes nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
 }
 
 /// Result of the `restore` call.
@@ -1689,11 +1704,16 @@ pub struct Restored {
     pub put_back: bool,
     /// Whether that Version was already the newest, so no Version was added.
     pub already_newest: bool,
-    /// The Version that was the newest until then, by its id: restoring it
-    /// undoes this. `None` with `already_newest`, and from an Agent before
-    /// it.
+    /// The Version the file on this Device's disk held until then, by its
+    /// id: restoring it undoes this. `None` when no file was there or it
+    /// held these contents already, and from an Agent before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<String>,
+    /// The File's newest Version from then on, by its id (`Restore::newest`):
+    /// the one this restore added, unless `already_newest`. `None` from an
+    /// Agent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
 }
 
 /// Parameters of the `add` call: the folder to watch, as an absolute path.
@@ -2663,6 +2683,9 @@ pub enum Reason {
     /// The file at `path` here is not the File FriDrive lists there,
     /// which is at the path as said in words, if any (`NOT_FOUND`).
     NotTheListedFile,
+    /// The File asked for by its id is not at `path` now: another took its
+    /// place, or it was renamed or moved (`NOT_FOUND`).
+    FileNotThere,
     /// The Version asked for is not on this Device (`NOT_FOUND`):
     /// `version` and `recorded_ms`.
     NotOnDevice,
@@ -2676,6 +2699,9 @@ pub enum Reason {
     /// The file at `path` changed while it was being written to; try again
     /// (`BUSY`).
     ChangedMeanwhile,
+    /// The File at `path` has a newer Version than the one it was asked to
+    /// have still, or went to the Trash (`BUSY`).
+    ChangedSince,
     /// `path` is no longer a file, as when a folder took its place
     /// (`INVALID_PARAMS`).
     NotAFile,
@@ -3444,7 +3470,12 @@ impl Client {
 
     /// Restores the Version of `file` picked by `at_ms`, as `Restore` says.
     pub async fn restore(&mut self, file: &Path, at_ms: u64) -> Result<Restored, ClientError> {
-        self.restore_picked(file, Some(at_ms), None).await
+        self.restore_as(Restore {
+            file: file.to_owned(),
+            at_ms: Some(at_ms),
+            ..Restore::default()
+        })
+        .await
     }
 
     /// Restores the Version of `file` with this id (`VersionEntry::id`).
@@ -3453,21 +3484,16 @@ impl Client {
         file: &Path,
         version: &str,
     ) -> Result<Restored, ClientError> {
-        self.restore_picked(file, None, Some(version.to_owned()))
-            .await
+        self.restore_as(Restore {
+            file: file.to_owned(),
+            version: Some(version.to_owned()),
+            ..Restore::default()
+        })
+        .await
     }
 
-    async fn restore_picked(
-        &mut self,
-        file: &Path,
-        at_ms: Option<u64>,
-        version: Option<String>,
-    ) -> Result<Restored, ClientError> {
-        let params = Restore {
-            file: file.to_owned(),
-            at_ms,
-            version,
-        };
+    /// Restores as `params` say.
+    pub async fn restore_as(&mut self, params: Restore) -> Result<Restored, ClientError> {
         self.operation(
             method::RESTORE,
             serde_json::to_value(params).expect("serialises"),

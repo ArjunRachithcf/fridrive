@@ -78,15 +78,20 @@ String shortDay(int ms, DateTime now) {
           '${date.year == now.year ? '' : ' ${date.year}'}';
 }
 
-/// The day and time of [ms], as `Today 14:02` or `3 December 09:15`.
-String moment(int ms, DateTime now) {
+/// The day and time of [ms], as `Today 14:02` or `3 December 09:15`; to the
+/// second if [exact].
+String moment(int ms, DateTime now, {bool exact = false}) {
   final date = DateTime.fromMillisecondsSinceEpoch(ms);
   final day =
       _near(date, now) ??
       '${date.day} ${_months[date.month - 1]}'
           '${date.year == now.year ? '' : ' ${date.year}'}';
-  return '$day ${_clock(ms)}';
+  final seconds = exact ? ':${'${date.second}'.padLeft(2, '0')}' : '';
+  return '$day ${_clock(ms)}$seconds';
 }
+
+/// [when], as `Today 14:02`, in the middle of a sentence.
+String mid(String when) => when[0].toLowerCase() + when.substring(1);
 
 String? _near(DateTime date, DateTime now) =>
     // By the calendar, as a day can have 23 or 25 hours.

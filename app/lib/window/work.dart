@@ -1,10 +1,12 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../desktop/desktop.dart';
 import 'file_parts.dart';
 import 'files.dart';
+import 'notice.dart';
 import 'operations.dart';
 import 'section.dart';
 
@@ -22,6 +24,7 @@ class Work {
       desktop,
       () => _agent.value,
       onEnded: refresh,
+      showHistory: showHistory,
     );
     if (_agent.value case Live(:final read)) _read = read;
     _agent.addListener(_follow);
@@ -37,6 +40,9 @@ class Work {
   final Picked history;
   final Found trash;
   late final Operations operations;
+
+  /// Whether History shows the Trash, and not a File's Versions.
+  var showsTrash = false;
 
   /// The last read of `status` followed.
   int? _read;
@@ -59,6 +65,10 @@ class Work {
 
   void showHistory(String file) {
     history.pick(file);
+    showsTrash = false;
+    // What is pressed goes away with its section: the time line takes the
+    // focus, and not what had it before in the navigation.
+    FocusManager.instance.primaryFocus?.unfocus();
     go(Section.history);
   }
 
@@ -76,20 +86,17 @@ class Work {
       file.id,
       path,
       version.id,
-      asWhat: '${nameOf(path)} to how it was $when',
+      asWhat: '${nameOf(path)} to how it was ${mid(when)}',
     );
   }
 
-  void copy(FileVersions file, VersionEntry version) {
-    final newest = version.id == file.versions.last.id;
-    operations.copy(
-      file.id,
-      file.onDisk ?? file.path,
-      beside: file.onDisk,
-      version: newest ? null : version,
-      holders: version.stores,
-    );
-  }
+  void copy(FileVersions file, VersionEntry version) => operations.copy(
+    file.id,
+    file.onDisk ?? file.path,
+    version,
+    beside: file.onDisk,
+    dated: version.id != file.versions.last.id,
+  );
 
   void dispose() {
     _agent.removeListener(_follow);
@@ -101,14 +108,30 @@ class Work {
 
 /// What can be done with [file] now, on this Device.
 class Possible {
-  Possible(this.file, Status status)
+  Possible(this.file, Live live)
     : _here = {
-        for (final store in status.stores)
+        for (final store in live.status.stores)
           if (store.kind == StoreKind.vault && store.device == null) store.id,
-      };
+      },
+      current = file.trashedMs != null
+          ? null
+          : file.onDiskVersion ??
+                switch (file.versions.lastOrNull) {
+                  // Another Device's newest need not be on this disk.
+                  final newest?
+                      when file.onDisk == null ||
+                          newest.device == null ||
+                          newest.device == live.self =>
+                    newest.id,
+                  _ => null,
+                };
 
   final FileVersions file;
   final Set<String> _here;
+
+  /// The id of the Version the File is now: what this Device's disk holds, or
+  /// else the newest. Null when that is not known, and in the Trash.
+  final String? current;
 
   bool get trashed => file.trashedMs != null;
 
@@ -124,5 +147,5 @@ class Possible {
   /// Whether [version] can take the place of what the File is now.
   bool restore(VersionEntry version) =>
       here(version) &&
-      (trashed || (file.onDisk != null && version.id != file.versions.last.id));
+      (trashed || (file.onDisk != null && version.id != current));
 }

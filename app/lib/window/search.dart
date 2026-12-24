@@ -148,7 +148,7 @@ class _SearchPageState extends State<SearchPage> {
         _results.requestFocus();
         return _move(_columns);
       case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
-        if (event is KeyDownEvent) _first();
+        if (event is KeyDownEvent) _open();
       case LogicalKeyboardKey.escape when _text.text.isNotEmpty:
         _text.clear();
       default:
@@ -171,7 +171,7 @@ class _SearchPageState extends State<SearchPage> {
       case LogicalKeyboardKey.arrowLeft:
         return _move(-1);
       case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
-        if (event is KeyDownEvent) _first();
+        if (event is KeyDownEvent) _open();
       case LogicalKeyboardKey.escape:
         _field.requestFocus();
       default:
@@ -180,12 +180,13 @@ class _SearchPageState extends State<SearchPage> {
     return KeyEventResult.handled;
   }
 
-  /// Does the first thing there is to do with the File picked. Not while
-  /// what is shown answers less than was typed: it may not be the one meant.
-  void _first() {
-    final file = _picked.file;
-    if (!_found.current || file == null) return;
-    _firstOf(file, widget.live.status, widget.work)?.$2();
+  /// Opens the File picked, if it is on this Device: Enter does nothing
+  /// that changes anything. Not while what is shown answers less than was
+  /// typed: it may not be the one meant.
+  void _open() {
+    if (_picked.file?.onDisk case final path? when _found.current) {
+      widget.work.operations.open(path);
+    }
   }
 
   void _showInFolder() {
@@ -419,11 +420,11 @@ class _SearchPageState extends State<SearchPage> {
   );
 }
 
-/// The first thing to do with [file], which Enter does; none if nothing can
-/// be done with it here.
-(String, VoidCallback)? _firstOf(FileVersions file, Status status, Work work) {
+/// The first thing to do with [file]; none if nothing can be done with it
+/// here.
+(String, VoidCallback)? _firstOf(FileVersions file, Live live, Work work) {
   final newest = file.versions.lastOrNull;
-  final can = Possible(file, status);
+  final can = Possible(file, live);
   if (file.onDisk case final path?) {
     return ('Open', () => work.operations.open(path));
   }
@@ -441,7 +442,7 @@ class _SearchPageState extends State<SearchPage> {
 String _words(FileEntry file, DateTime now) => [
   nameOf(file.path),
   'in ${folderNameOf(file.path)}',
-  if (file.changedMs case final ms?) 'changed ${shortDay(ms, now)}',
+  if (file.changedMs case final ms?) 'changed ${mid(shortDay(ms, now))}',
   if (file.trashedMs != null)
     'in the Trash'
   else if (file.placeholder)
@@ -797,7 +798,10 @@ class _Aside extends StatelessWidget {
                     else if (failed)
                       _Line('FriDrive did not say more about it.', note),
                     if (file?.trashedMs case final ms?)
-                      _Line('In the Trash since ${moment(ms, now)}.', note),
+                      _Line(
+                        'In the Trash since ${mid(moment(ms, now))}.',
+                        note,
+                      ),
                     if (newest != null) ...[
                       const SizedBox(height: 14),
                       Row(
@@ -855,7 +859,7 @@ class _Aside extends StatelessWidget {
 
   Widget _foot(BuildContext context, FileVersions file) {
     final palette = Look.of(context).palette;
-    final first = _firstOf(file, live.status, work);
+    final first = _firstOf(file, live, work);
     final busy = work.operations.busy(id);
     if (first == null && file.onDisk == null && !busy) {
       return const SizedBox.shrink();
@@ -878,7 +882,12 @@ class _Aside extends StatelessWidget {
               onPress: () => work.operations.show(path),
             ),
           if (first case (final what, final go)?)
-            WordButton(what, keys: '↵', main: true, onPress: go)
+            WordButton(
+              what,
+              keys: file.onDisk == null ? null : '↵',
+              main: true,
+              onPress: go,
+            )
           else if (busy)
             const WordButton('Being worked on', onPress: null),
         ],

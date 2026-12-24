@@ -152,11 +152,13 @@ enum Reason {
   noSuchVersion,
   notInWatchedFolder,
   notTheListedFile,
+  fileNotThere,
   notOnDevice,
   beingWritten,
   watchedFolderMissing,
   diskMissing,
   changedMeanwhile,
+  changedSince,
   notAFile,
   unreachable,
   noSuchJoinRequest,
@@ -577,6 +579,7 @@ class FileVersions {
         null => null,
         final path => WirePath.fromJson(path),
       },
+      onDiskVersion = json['on_disk_version'] as String?,
       versions = _list(json, 'versions', VersionEntry.fromJson),
       next = json['next'] as String?;
 
@@ -586,6 +589,7 @@ class FileVersions {
       path = last.path,
       trashedMs = last.trashedMs,
       onDisk = last.onDisk,
+      onDiskVersion = last.onDiskVersion,
       versions = [...before, ...last.versions],
       next = null;
 
@@ -595,6 +599,9 @@ class FileVersions {
 
   /// Where the File itself is on this Device's disk, if it is.
   final WirePath? onDisk;
+
+  /// The id of the Version the file there holds, where the Agent can tell.
+  final String? onDiskVersion;
 
   /// Oldest first.
   final List<VersionEntry> versions;
@@ -607,7 +614,8 @@ class Restored {
     : path = WirePath.fromJson(json['path']),
       putBack = _need(json, 'put_back'),
       alreadyNewest = _need(json, 'already_newest'),
-      replaced = json['replaced'] as String?;
+      replaced = json['replaced'] as String?,
+      newest = json['newest'] as String?;
 
   final WirePath path;
 
@@ -615,8 +623,12 @@ class Restored {
   final bool putBack;
   final bool alreadyNewest;
 
-  /// The id of the Version that was the newest until then, if another is now.
+  /// The id of the Version the file on this Device held until then, if it
+  /// held other contents.
   final String? replaced;
+
+  /// The id of the File's newest Version from then on.
+  final String? newest;
 }
 
 /// What an operation is doing.

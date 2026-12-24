@@ -198,7 +198,7 @@ void main() {
     lake.writeAsStringSync('second');
     final file = await once((file) => file.versions.length == 2);
     expect(file.onDisk!.display, lake.path);
-    final can = Possible(file, live.status);
+    final can = Possible(file, live);
     final first = file.versions.first;
     expect(first.device, live.self);
     expect((can.restore(first), can.copy(first)), (true, true));
@@ -209,13 +209,15 @@ void main() {
       Desktop({'HOME': agent.folder.path}, macOS: Platform.isMacOS),
       () => link.value,
       onEnded: () {},
+      showHistory: (_) {},
     );
     addTearDown(operations.dispose);
     await operations.copy(
       found.id,
       file.path,
+      first,
       beside: file.onDisk,
-      version: first,
+      dated: true,
     );
     expect(operations.told.single.stage, Stage.done);
     final copy = lake.parent.listSync().whereType<File>().singleWhere(
@@ -240,6 +242,18 @@ void main() {
     }
     expect(lake.readAsStringSync(), 'second');
 
+    // Not undone over what was saved since.
+    await operations.restore(found.id, file.onDisk!, first.id, asWhat: 'x');
+    final (_, late) = operations.told.single.next!;
+    lake.writeAsStringSync('since');
+    await once((file) => file.versions.last.size == 5);
+    late();
+    while (operations.busy(found.id)) {
+      await link.versions(found.id);
+    }
+    expect(operations.told.single.details.single, contains('changed or'));
+    expect(lake.readAsStringSync(), 'since');
+
     lake.deleteSync();
     final thrown = await once((file) => file.trashedMs != null);
     expect(thrown.onDisk, isNull);
@@ -255,7 +269,7 @@ void main() {
       await operations.restore(found.id, thrown.path, null, asWhat: 'x'),
       isTrue,
     );
-    expect(lake.readAsStringSync(), 'second');
+    expect(lake.readAsStringSync(), 'since');
   });
 
   test('its errors come with their reason and data', () async {

@@ -103,9 +103,10 @@ impl GetError {
 }
 
 /// A File as `files` lists it: its newest Version's size, and whether this
-/// Device's Vault holds that Version. Worked out for one File only, so a
-/// page costs its own Files' reads.
-pub fn entry(here: &Here, listed: Listed) -> fridrive_catalog::Result<FileEntry> {
+/// Device's Vault holds that Version; and since when it is in the Trash, if
+/// `trashed`. Worked out for one File only, so a page costs its own Files'
+/// reads.
+pub fn entry(here: &Here, listed: Listed, trashed: bool) -> fridrive_catalog::Result<FileEntry> {
     let newest = here.catalog.read(Versions(listed.file))?.pop();
     let placeholder = match &newest {
         Some(newest) => here
@@ -123,10 +124,10 @@ pub fn entry(here: &Here, listed: Listed) -> fridrive_catalog::Result<FileEntry>
         changed_ms: newest.as_ref().map(|v| v.recorded_ms),
         size: newest.map_or(0, |v| v.size),
         placeholder,
-        trashed_ms: here
-            .catalog
-            .read(Get(listed.file))?
-            .and_then(|r| r.trashed_ms),
+        trashed_ms: match trashed {
+            true => (here.catalog.read(Get(listed.file))?).and_then(|r| r.trashed_ms),
+            false => None,
+        },
     })
 }
 
@@ -300,11 +301,12 @@ pub async fn get(
         // There whole from here on, whatever comes after.
         op.gate.commit()?;
         crate::folders::move_without_replacing(&aside, &to).map_err(|e| {
-            GetError::invalid(
-                Reason::CannotWrite,
-                &to,
-                format!("cannot write {}: {e}", to.display()),
-            )
+            // Taken while this ran.
+            let reason = match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Reason::AlreadyExists,
+                _ => Reason::CannotWrite,
+            };
+            GetError::invalid(reason, &to, format!("cannot write {}: {e}", to.display()))
         })?;
         Ok(Got {
             to: to.clone(),

@@ -38,7 +38,13 @@ class Told {
 }
 
 class Operations extends ChangeNotifier {
-  Operations(this._calls, this._desktop, this._state, {required this.onEnded});
+  Operations(
+    this._calls,
+    this._desktop,
+    this._state, {
+    required this.onEnded,
+    required this.showHistory,
+  });
 
   final AgentCalls _calls;
   final Desktop _desktop;
@@ -46,6 +52,9 @@ class Operations extends ChangeNotifier {
 
   /// Told when something may have changed a File.
   final VoidCallback onEnded;
+
+  /// Shows the Versions of a File.
+  final void Function(String file) showHistory;
 
   /// Those going on, and how those before ended until that was put away.
   List<Told> get told => List.unmodifiable(_told);
@@ -69,14 +78,15 @@ class Operations extends ChangeNotifier {
     WirePath path,
     String? version, {
     required String asWhat,
-  }) => _restore(file, path, version, 'Restored $asWhat', undoes: false);
+  }) => _restore(file, path, version, 'Restored $asWhat');
 
   Future<bool> _restore(
     String file,
     WirePath path,
     String? version,
     String done, {
-    required bool undoes,
+    bool undoes = false,
+    String? newest,
   }) async {
     if (busy(file)) return false;
     final name = nameOf(path);
@@ -84,6 +94,10 @@ class Operations extends ChangeNotifier {
     try {
       final operation = await _calls.start('restore', {
         'file': path.json,
+        // Never another File that took its path since.
+        'id': file,
+        // Never over what was saved since.
+        'newest': ?newest,
         // The last one by any time there is.
         if (version == null) 'at_ms': 1 << 52 else 'version': version,
       });
@@ -91,11 +105,11 @@ class Operations extends ChangeNotifier {
       _end(
         told,
         Stage.done,
-        restored.alreadyNewest && !restored.putBack
+        restored.alreadyNewest && !restored.putBack && restored.replaced == null
             ? '$name is like this already'
             : done,
-        next: switch (restored.replaced) {
-          final before? when !undoes && !restored.putBack => (
+        next: switch ((restored.replaced, restored.newest)) {
+          (final before?, final newest?) when !undoes && !restored.putBack => (
             'Undo',
             () => _restore(
               file,
@@ -103,6 +117,7 @@ class Operations extends ChangeNotifier {
               before,
               'Undone: $name is as it was before',
               undoes: true,
+              newest: newest,
             ),
           ),
           _ => null,
@@ -115,6 +130,11 @@ class Operations extends ChangeNotifier {
         Stage.failed,
         undoes ? '$name was not changed back' : '$name was not restored',
         details: _whyNot(why.error),
+        next: switch (why.error.reason) {
+          Reason.changedSince ||
+          Reason.fileNotThere => ('Show versions', () => showHistory(file)),
+          _ => null,
+        },
       );
     } on AgentFailure {
       _end(
@@ -130,21 +150,22 @@ class Operations extends ChangeNotifier {
     return false;
   }
 
-  /// Writes a copy of [version] of the File [file], or of the newest, beside
-  /// the File at [beside], or among the downloads when it is not on this
-  /// Device. The copy is named after [name], and never takes the place of
-  /// anything. [holders] are the Stores that hold it.
+  /// Writes a copy of [version] of the File [file] beside the File at
+  /// [beside], or among the downloads when it is not on this Device. The copy
+  /// is named after [name], and after its time if [dated], and never takes the
+  /// place of anything.
   Future<void> copy(
     String file,
-    WirePath name, {
+    WirePath name,
+    VersionEntry version, {
     WirePath? beside,
-    VersionEntry? version,
-    Set<String>? holders,
+    bool dated = false,
   }) async {
     if (busy(file)) return;
     final shown = nameOf(name);
     final told = _begin(file, 'Getting a copy of $shown…');
     Operation? operation;
+    WirePath? asked;
     var stop = false;
     void cancel() {
       stop = true;
@@ -163,15 +184,16 @@ class Operations extends ChangeNotifier {
       for (final to in copyNames(
         name,
         folder: folder,
-        mark: version == null
-            ? null
-            : DateTime.fromMillisecondsSinceEpoch(version.recordedMs),
+        mark: dated
+            ? DateTime.fromMillisecondsSinceEpoch(version.recordedMs)
+            : null,
       )) {
         if (taken(to)) continue;
         if (stop) throw const _Stopped();
+        asked = to;
         final started = operation = await _calls.start('get', {
           'id': file,
-          'version': ?version?.id,
+          'version': version.id,
           'to': to.json,
         });
         if (stop) unawaited(started.cancel().then((_) {}, onError: (_) {}));
@@ -224,14 +246,18 @@ class Operations extends ChangeNotifier {
               told,
               Stage.failed,
               'No copy of $shown was made',
-              details: _whyNot(why.error, holders: holders),
+              details: _whyNot(why.error, holders: version.stores),
             );
     } on AgentFailure {
       _end(
         told,
         Stage.failed,
-        'FriDrive stopped answering before the copy of $shown was there',
-        details: const ['Try again once it answers.'],
+        'FriDrive stopped answering while it copied $shown',
+        details: [
+          if (asked case final to?)
+            'The copy may be there all the same, as ${nameOf(to)} in '
+                '${folderNameOf(to)}. Look there before you try again.',
+        ],
       );
     }
   }
@@ -319,6 +345,13 @@ class Operations extends ChangeNotifier {
     ...switch (error.reason) {
       Reason.beingWritten || Reason.changedMeanwhile => const [
         'It is being written right now. Try again once that is over.',
+      ],
+      Reason.changedSince => const [
+        'It was changed or deleted since, and that was left as it is. All its '
+            'versions are kept.',
+      ],
+      Reason.fileNotThere => const [
+        'Another file has its name now, or it was renamed or moved.',
       ],
       Reason.notInWatchedFolder => const [
         'It belongs in a folder that FriDrive does not keep on this device.',

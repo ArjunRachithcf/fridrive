@@ -233,7 +233,17 @@ const _programs = [
 const _running = {
   'action', 'app', 'appimage', 'apk', 'bash', 'bat', 'bin', 'cmd', 'com', //
   'command', 'cpl', 'csh', 'deb', 'desktop', 'exe', 'fileloc', 'fish',
-  'flatpakref', 'hta', 'inetloc', 'jar', 'jnlp', 'js', 'jse', 'ksh', 'lnk',
+  'flatpak',
+  'flatpakref',
+  'flatpakrepo',
+  'hta',
+  'inetloc',
+  'jar',
+  'jnlp',
+  'js',
+  'jse',
+  'ksh',
+  'lnk',
   'mobileconfig', 'mpkg', 'msi', 'msp', 'osx', 'out', 'pif', 'pkg', 'pl',
   'prefpane', 'ps1', 'py', 'pyc', 'pyw', 'rb', 'reg', 'rpm', 'run', 'scpt',
   'scptd', 'scr', 'service', 'sh', 'snap', 'terminal', 'tool', 'url', 'vbe',

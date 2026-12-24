@@ -51,7 +51,7 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use folders::{Folders, Pick, RestoreError};
+use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
     JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
@@ -686,6 +686,10 @@ impl Agent {
         let mut holders = catalog.read(HoldersOf(file)).map_err(internal)?;
         let joined = catalog.read(Joined(file)).map_err(internal)?;
         let on_disk = on_disk(&folders, catalog, joined, &record)?;
+        let on_disk_version = (on_disk.as_ref())
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
+            .and_then(|meta| folders::looks_like(&meta, &versions))
+            .map(|v| v.version.to_string());
         // Once at no path, it is where its newest Version was made.
         let path = (record.path.or(by_path))
             .or_else(|| versions.last().map(|v| v.path.clone()))
@@ -724,6 +728,7 @@ impl Agent {
             path,
             trashed_ms: record.trashed_ms,
             on_disk,
+            on_disk_version,
             versions: page.items,
             next: page.next,
         })
@@ -734,6 +739,8 @@ impl Agent {
             file,
             at_ms,
             version,
+            id,
+            newest,
         } = parse(params)?;
         let pick = match (at_ms, version) {
             (Some(at_ms), None) => Pick::At(at_ms),
@@ -748,7 +755,7 @@ impl Agent {
         let file = resolved(&file)?;
         // Not held while restoring, so other calls are answered.
         let folders = self.folders().await?;
-        match folders.restore(file, pick).await {
+        match folders.restore(file, pick, Only { id, newest }).await {
             Ok(restored) => to_value(restored),
             Err(RestoreError::Refused(error)) => Err(error),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
@@ -1791,7 +1798,7 @@ impl Agent {
         let page = pages::take(
             take,
             listed,
-            |listed| get::entry(&here, listed).map_err(internal),
+            |listed| get::entry(&here, listed, trashed).map_err(internal),
             |f| {
                 let path = f.path.as_os_str().as_bytes();
                 format!("{}.{}", pages::bytes_cursor(path), f.id)

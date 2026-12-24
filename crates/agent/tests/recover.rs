@@ -257,6 +257,7 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     // its disk, and its Vault's Copies.
     let mut left = history.clone();
     left.on_disk = None;
+    left.on_disk_version = None;
     for version in &mut left.versions {
         let stores = version.stores.as_mut().unwrap();
         let kept = |s: &&StoreStatus| matches!(s.kind, StoreEntry::LocalDisk { .. });

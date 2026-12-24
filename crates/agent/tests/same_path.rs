@@ -7,8 +7,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, ListFiles, Next, Reason, Restored, ReviewPage, RpcError, Rule,
-    SamePathAnswer, Status, socket_path,
+    Client, ClientError, FileEntry, ListFiles, Next, Reason, Restore, Restored, ReviewPage,
+    RpcError, Rule, SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -448,7 +448,59 @@ async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks
     assert_eq!(e.reason(), Reason::NotOnDevice);
     let data = e.data.as_deref().unwrap();
     assert_eq!(data.version.as_deref(), Some(a_s.id.as_str()));
+    // Not the newest, it can be got here all the same.
+    assert!(e.message.contains("get a copy of it"), "{}", e.message);
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B, later");
+}
+
+/// What a restore replaced is what this Device's disk held, which is not
+/// the newest Version where another Device's is.
+#[tokio::test]
+async fn a_restore_over_an_older_file_than_the_newest_version_is_undone_to_what_it_held() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    // B's own, both last modified before A's.
+    let save = |text: &str, hours: u64| {
+        let file = std::fs::File::create(notes(&dirs)).unwrap();
+        std::io::Write::write_all(&mut &file, text.as_bytes()).unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+        file.set_modified(then).unwrap();
+    };
+    save("B's first", 48);
+    let mut client = b.client().await;
+    client.add(&dirs.watched).await.unwrap();
+    save("B's second", 24);
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+    let id = client.review().await.unwrap().questions[0].id.clone();
+    client.answer(&id, SamePathAnswer::SameFile).await.unwrap();
+
+    let history = client.versions(&notes(&dirs)).await.unwrap();
+    let [first, second, a_s] = &history.versions[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!((first.size, second.size, a_s.size), (9, 10, 9));
+    assert_eq!(history.on_disk_version.as_ref(), Some(&second.id));
+    let restored = client
+        .restore_version(&notes(&dirs), &first.id)
+        .await
+        .unwrap();
+    assert_eq!(restored.replaced.as_ref(), Some(&second.id));
+    assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B's first");
+
+    let undo = Restore {
+        file: notes(&dirs),
+        id: Some(history.id),
+        version: restored.replaced,
+        newest: restored.newest,
+        ..Restore::default()
+    };
+    client.restore_as(undo).await.unwrap();
+    assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B's second");
 }
 
 #[tokio::test]
