@@ -18,10 +18,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: The version, which the tag must name
+      - name: The version, which the app and the tag must name
         run: |
           version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$version"
+          app=$(sed -n 's/^version: \([^+]*\).*$/\1/p' app/pubspec.yaml)
+          if [ "$app" != "$version" ]; then
+            echo "::error::app/pubspec.yaml has the version $app, but Cargo.toml has $version."
+            exit 1
+          fi
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has the version $version."
             exit 1

@@ -26,6 +26,13 @@ case ${XDG_CONFIG_HOME:-} in
   *) unit=$HOME/.config/systemd/user/fridrive-agent.service ;;
 esac
 
+# One run at a time. The lock goes with this process, however it ends; the
+# empty file stays, as removing it would let two runs hold one each.
+command -v flock >/dev/null || die "flock is missing; install util-linux"
+mkdir -p "$HOME/.local/lib"
+exec 9>>"$HOME/.local/lib/.fridrive.lock"
+flock -n 9 || die "another install.sh or uninstall.sh is running; nothing was changed"
+
 for part in bin/fri bin/fridrive-agent app/fridrive-app \
   share/org.fridrive.app.desktop share/org.fridrive.app.png \
   uninstall.sh README.txt LICENSE-MIT LICENSE-APACHE; do
@@ -34,7 +41,20 @@ done
 "$src/bin/fri" --version >/dev/null ||
   die "fri does not run here; it needs a 64-bit PC (x86_64) with glibc 2.35 or newer"
 
-mkdir -p "$HOME/.local/lib" "$bin" "${desktop%/*}" "${icon%/*}"
+# The service keeps the FriDrive folder it was installed with. One that is
+# not written as `fri` writes it is not guessed: another folder is another
+# Library.
+library=
+if [ -e "$unit" ]; then
+  if [ "$(grep -cE 'FRIDRIVE_HOME|EnvironmentFile' "$unit")" = 1 ]; then
+    library=$(LC_ALL=C sed -nE 's/^Environment="FRIDRIVE_HOME=(\/([^"\\%]|\\["\\]|%%)*)"$/\1/p' "$unit" |
+      LC_ALL=C sed -e 's/%%/%/g' -e 's/\\\(.\)/\1/g')
+  fi
+  [ -n "$library" ] ||
+    die "cannot tell which FriDrive folder the service in $unit uses; nothing was changed"
+fi
+
+mkdir -p "$bin" "${desktop%/*}" "${icon%/*}"
 
 # What an install that was killed left: the new folder counts only once it
 # is in its place, whole.
@@ -42,6 +62,7 @@ if [ -d "$old" ] && [ ! -e "$lib" ]; then
   mv "$old" "$lib"
 fi
 rm -rf "$new" "$old"
+rm -f "$desktop.new" "$icon.new"
 
 # Everything in the folder is replaced, so it must hold only FriDrive's.
 if [ -L "$lib" ] || { [ -e "$lib" ] && [ ! -f "$lib/uninstall.sh" ]; }; then
@@ -60,8 +81,13 @@ undo=
 finish() {
   status=$?
   trap - EXIT
+  trap '' HUP INT TERM
+  rm -rf "$new"
   if [ -n "$undo" ] && [ -d "$old" ]; then
-    rm -rf "$lib"
+    # By rename too: $lib is whole or not there, also when this is killed.
+    if [ -e "$lib" ]; then
+      mv "$lib" "$new"
+    fi
     mv "$old" "$lib"
     echo "install.sh: failed; the earlier install is back" >&2
   fi
@@ -109,22 +135,23 @@ else
   } >"$desktop.new"
   mv "$desktop.new" "$desktop"
 fi
-cp "$lib/share/org.fridrive.app.png" "$icon.new"
-mv "$icon.new" "$icon"
-# A desktop trusts its icon cache until this folder is newer.
-touch "$hicolor"
+png=share/org.fridrive.app.png
+if { [ -e "$icon" ] || [ -L "$icon" ]; } &&
+  ! cmp -s "$lib/$png" "$icon" && ! cmp -s "$old/$png" "$icon"; then
+  echo "Left $icon as it is: it is not from this installer."
+else
+  cp "$lib/$png" "$icon.new"
+  mv "$icon.new" "$icon"
+  # A desktop trusts its icon cache until this folder is newer.
+  touch "$hicolor"
+fi
 undo=
 
 echo "Installed $("$lib/bin/fri" --version) in $lib."
 
-if [ -e "$unit" ]; then
-  # The service keeps the FriDrive folder it was installed with.
-  home=$(sed -n 's/^Environment="FRIDRIVE_HOME=\(.*\)"$/\1/p' "$unit" |
-    sed -e 's/%%/%/g' -e 's/\\\(.\)/\1/g')
-  if [ -n "$home" ]; then
-    export FRIDRIVE_HOME="$home"
-  fi
-  "$lib/bin/fri" service install ||
+if [ -n "$library" ]; then
+  # Without the lock, which what it starts would keep.
+  FRIDRIVE_HOME=$library "$lib/bin/fri" service install 9>&- ||
     die "the programs are installed, but the Agent that runs may still be the earlier one; run this again once \`systemctl --user\` works"
 fi
 
@@ -147,7 +174,7 @@ case :${PATH:-}: in
       "$bin" 'export PATH="$HOME/.local/bin:$PATH"'
     ;;
 esac
-if [ -e "$unit" ]; then
+if [ -n "$library" ]; then
   echo "The new Agent runs. If the FriDrive app is open, close it and open it again."
 else
   echo "Next, type: $fri service install"
