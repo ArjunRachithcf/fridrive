@@ -149,6 +149,16 @@ impl Raw {
             .expect("the Agent closed the connection");
         serde_json::from_str(&line).unwrap()
     }
+
+    /// Closes the connection as the Agent sees it, and waits until it
+    /// closed its side: it does once every call of the connection ended.
+    async fn close(mut self) {
+        self.write.shutdown().await.unwrap();
+        let ended = async { while self.lines.next_line().await.unwrap().is_some() {} };
+        tokio::time::timeout(Duration::from_secs(30), ended)
+            .await
+            .expect("the calls of a closed connection never ended");
+    }
 }
 
 #[tokio::test]
@@ -293,7 +303,12 @@ async fn closing_the_connection_cancels_its_operations() {
         .get(&dirs.watched.join("tax.pdf"), &again)
         .await
         .unwrap();
-    assert_eq!(left_in(&dirs.out), vec!["again.pdf".to_string()]);
+    // The `get` stopped may still be deleting what it wrote.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while left_in(&dirs.out) != ["again.pdf"] {
+        assert!(Instant::now() < deadline, "{:?}", left_in(&dirs.out));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -439,8 +454,9 @@ async fn a_call_past_the_most_a_connection_runs_is_refused_and_cancel_still_answ
         }
     }
 
-    // So is the close: every held `get` stops, and writes nothing.
-    drop(raw);
+    // So is the close: every held `get` stops while it is held, and writes
+    // nothing.
+    raw.close().await;
     std::fs::remove_file(&dirs.hold).unwrap();
     let again = dirs.out.join("again.pdf");
     let mut client = agent.client().await;
