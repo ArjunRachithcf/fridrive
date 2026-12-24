@@ -1120,3 +1120,51 @@ async fn a_pack_cut_short_costs_only_the_copy_whose_chunk_is_cut() {
     assert_eq!(std::fs::read(&out).unwrap(), name.repeat(1000));
     client.get(lost, &real.join("lost.pdf")).await.unwrap_err();
 }
+
+#[tokio::test]
+async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whatever_is_put() {
+    let mut t = FromTwoDisks::recovered().await;
+    // The lost Device's newest Catalog Copy there is no pack a Store takes,
+    // so it fails to be read, as one on a bad sector does.
+    let disk = t.disks[0].clone();
+    let name = t.catalog[0][0].0.file_name().unwrap().to_str().unwrap();
+    let lost = name.split('-').nth(1).unwrap();
+    let unread = disk.join(format!("catalog-{lost}-00000099-000-001-001.pack"));
+    let file = std::fs::File::create(&unread).unwrap();
+    file.set_len(20_000_000).unwrap();
+    let failing = |s: &Status| {
+        let failing = disk_in(s, &disk).unwrap().failing.clone()?;
+        (failing.why.contains("larger than any pack")).then_some(failing.since_ms)
+    };
+    let status = status_until(&mut t.client, |s| failing(s).is_some()).await;
+    let since_ms = failing(&status);
+
+    // Packs are put there all the same, and what fails stays shown, since
+    // the same time.
+    let folder = disk.with_file_name("new-watched");
+    for n in 1..=3 {
+        let there = data_packs(&disk);
+        std::fs::write(folder.join(format!("{n}.jpg")), [n; 5000]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while data_packs(&disk).is_subset(&there) {
+            assert!(Instant::now() < deadline, "no pack was put");
+            assert_eq!(failing(&t.client.status().await.unwrap()), since_ms);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A check has run since the put, as it finds a pack of its own gone.
+        for pack in data_packs(&disk).difference(&there) {
+            std::fs::remove_file(pack).unwrap();
+        }
+        put_beyond(&disk, &there).await;
+        assert_eq!(failing(&t.client.status().await.unwrap()), since_ms);
+    }
+    let id = disk_in(&status, &disk).unwrap().id.clone();
+    assert!(stores_of(&mut t.client, &t.tax).await[&t.id].contains(&id));
+
+    // It reads again: a check goes through, and shows it well.
+    std::fs::remove_file(&unread).unwrap();
+    status_until(&mut t.client, |s| {
+        disk_in(s, &disk).unwrap().failing.is_none()
+    })
+    .await;
+}

@@ -5712,6 +5712,7 @@ impl Unread {
             command(&home, &dirs.cli)
                 .env("FRIDRIVE_KEEP_FREE_PERCENT", "100")
                 .env("FRIDRIVE_PROTON_CHECK_MS", EVERY_MS.to_string())
+                .envs(MENDING)
                 .stderr(std::fs::File::create(&log).unwrap()),
         )
         .await;
@@ -5839,50 +5840,83 @@ async fn one_lost(home: &Path) {
 }
 
 #[tokio::test]
-async fn a_catalog_copy_proton_fails_to_give_shows_it_failing_and_is_tried_less_often() {
+async fn while_proton_fails_to_give_a_catalog_copy_it_shows_so_and_still_takes_and_mends_packs() {
     let t = Unread::recovered(|dirs, names| {
         std::fs::write(dirs.account.join("fail-download"), writer(&names)).unwrap();
     })
     .await;
     std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
     let failing = |s: &Status| {
-        let failing = proton_of(s).failing.as_ref();
-        failing.is_some_and(|f| f.why.contains("no answer"))
+        let failing = proton_of(s).failing.clone()?;
+        failing
+            .why
+            .contains("no answer")
+            .then_some(failing.since_ms)
     };
     let mut client = t._agent.client().await;
-    status_until(&mut client, failing).await;
+    let status = status_until(&mut client, |s| failing(s).is_some()).await;
+    let since_ms = failing(&status);
 
-    // Tried again 200 ms after it first failed, then twice as long each
-    // time: of five tries more the last comes 3.2 s after the fourth, and
-    // that 1.6 s after the third, where one every 200 ms would take 1 s.
     let read = format!(
         "filesystem download -f remove /my-files/FriDrive/catalog-{}",
         t.lost
     );
-    let refused = || runs(&t.dirs, &read);
+    let ran = || [&read, "filesystem list", "filesystem upload"].map(|c| runs(&t.dirs, c));
+    let (since, before) = (Instant::now(), ran());
     let kept = t.home.join("checked-stores.json");
     let store = store_of(&t.home, true).to_string();
     let checked = kept_check(&kept, &store);
-    let (since, before, lists) = (Instant::now(), refused(), runs(&t.dirs, "filesystem list"));
-    while refused() < before + 5 {
-        assert!(since.elapsed() < Duration::from_secs(60), "not tried again");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (took, listed) = (since.elapsed(), runs(&t.dirs, "filesystem list") - lists);
+
+    // A new File's pack is put all the same, and counts.
+    let there = packs(&t.dirs.proton());
+    let folder = t.home.with_file_name("new-watched");
+    std::fs::create_dir(&folder).unwrap();
+    let (file, content) = (folder.join("photo.jpg"), noise(100_000, 1));
+    std::fs::write(&file, &content).unwrap();
+    client.add(&folder).await.unwrap();
+    let counted = || copies(&t.home).iter().sum::<usize>();
+    until("the new Copy", || counted() == 4).await;
+    let mut new = packs(&t.dirs.proton());
+    new.retain(|pack| !there.contains(pack));
+    let [(name, whole)] = &new[..] else {
+        panic!("one pack for one File")
+    };
+    assert_eq!(failing(&client.status().await.unwrap()), since_ms);
+
+    // And a pack of the Vault is mended from there.
+    let pack = Given {
+        file,
+        content,
+        in_vault: (t.home.join("vault/packs")).join(name.split_once('-').unwrap().1),
+        in_proton: t.dirs.proton().join(name),
+        whole: whole.clone(),
+    };
+    pack.damaged(&mut client, &t.dirs).await;
+    until("the pack mended", || pack.is_whole()).await;
+    pack.reads_whole(&mut client, &t.dirs).await;
+    assert_eq!(failing(&client.status().await.unwrap()), since_ms);
+
+    // Meanwhile the check is tried again 200 ms after it first failed, then
+    // twice as long each time: of five tries more the last comes 3.2 s after
+    // the fourth, and that 1.6 s after the third, where one every 200 ms
+    // would take 1 s. Each try lists twice, and so may each put.
+    until("5 tries more", || ran()[0] >= before[0] + 5).await;
+    let took = since.elapsed();
+    let [tries, listed, put] = std::array::from_fn(|n| ran()[n] - before[n]);
     assert!(
-        took > Duration::from_millis(4_800) && listed <= 12,
-        "5 more tries and {listed} listings in {took:?}"
+        took > Duration::from_millis(4_800) && listed <= 2 * (tries + put) + 2,
+        "{tries} tries, {listed} listings and {put} uploads in {took:?}"
     );
     // No such check counts as done, and nothing is lost. It is said once.
     assert_eq!(kept_check(&kept, &store), checked);
-    assert_eq!(copies(&t.home), [1, 1]);
-    assert!(failing(&client.status().await.unwrap()));
+    until("the mended Copy", || counted() == 4).await;
+    assert_eq!(failing(&client.status().await.unwrap()), since_ms);
     let said = std::fs::read_to_string(&t.log).unwrap();
-    assert_eq!(said.matches("cannot use Store").count(), 1, "{said}");
+    assert_eq!(said.matches("cannot be checked").count(), 1, "{said}");
 
     // Once it answers, the check goes through and finds the pack gone.
     std::fs::remove_file(t.dirs.account.join("fail-download")).unwrap();
-    one_lost(&t.home).await;
+    until("the lost Copy", || counted() == 3).await;
     status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
 }
 
