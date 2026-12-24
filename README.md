@@ -4,6 +4,8 @@ FriDrive makes all of one person's devices act as one Library: it keeps enough e
 
 Early development. See [`docs/spec.md`](docs/spec.md) for the product spec and [`GLOSSARY.md`](GLOSSARY.md) for the vocabulary.
 
+To report a security problem, see [`SECURITY.md`](SECURITY.md).
+
 ## The app
 
 `app/` is the control centre, in Flutter 3.50, for Linux and Mac. It talks to the Agent running on the same Device and to nothing else, and asks the system to open a File or to show it in the file manager.
