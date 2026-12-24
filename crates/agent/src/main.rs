@@ -3699,12 +3699,32 @@ fn run(home: PathBuf) -> Result<(), String> {
         .create(&home)
         .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let _lock = lock(&home)?;
+    #[cfg(debug_assertions)]
+    start_children_for_test();
     reached::start_proton(&home);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("cannot start: {e}"))?;
     let ran = runtime.block_on(listen(home));
     reached::stop_proton();
     drop(runtime);
     ran
+}
+
+/// For a test of an Agent killed as it starts other programs: runs the
+/// program the environment variable `FRIDRIVE_TEST_CHILDREN` names, over
+/// and over, several at once, until the Agent ends (debug builds only).
+#[cfg(debug_assertions)]
+fn start_children_for_test() {
+    let Some(program) = std::env::var_os("FRIDRIVE_TEST_CHILDREN") else {
+        return;
+    };
+    for _ in 0..8 {
+        let mut child = std::process::Command::new(&program);
+        child
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::thread::spawn(move || while child.status().is_ok() {});
+    }
 }
 
 /// Opens the Library and answers every client until asked to stop.
@@ -3763,8 +3783,19 @@ async fn listen(home: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a held lock is waited for, and how often it is tried meanwhile.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Takes the Agent's lock on `home` for as long as the returned file lives,
 /// so only one Agent ever runs per home, even when two start at once.
+///
+/// A held lock is waited for a little (`LOCK_WAIT`): an Agent that was
+/// killed can leave it held for a moment. The lock belongs to the open
+/// file, which a program the Agent starts shares from its fork until its
+/// exec closes it. An Agent still stopping holds it too, until all it runs
+/// is done. The lock stays a `flock`, though an `fcntl` lock is not shared
+/// that way: it would not exclude an older Agent's `flock`.
 fn lock(home: &Path) -> Result<File, String> {
     let path = home.join("agent.lock");
     let file = File::options()
@@ -3773,17 +3804,25 @@ fn lock(home: &Path) -> Result<File, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            // Nothing is open yet that exiting here would leave behind.
-            eprintln!(
-                "fridrive-agent: another Agent is already running for {}",
-                home.display()
-            );
-            std::process::exit(fridrive_protocol::EXIT_ALREADY_RUNNING);
+    let began = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Nothing is open yet that exiting here would leave behind.
+                eprintln!(
+                    "fridrive-agent: another Agent is already running for {}",
+                    home.display()
+                );
+                std::process::exit(fridrive_protocol::EXIT_ALREADY_RUNNING);
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", path.display()));
+            }
         }
-        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
     }
 }
 

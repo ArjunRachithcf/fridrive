@@ -1,0 +1,26 @@
+name: Mac
+
+# The jobs of `ci.yml` on a Mac: every night on `main`, by hand, and on a
+# pull request labelled `mac`. No merge waits for them, as GitHub often has
+# no Mac runner free. `mac-night.yml` watches the night runs.
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    # Another label put on a pull request that has `mac` starts nothing.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.label.name == 'mac' ||
+      (github.event.action != 'labeled' &&
+      contains(github.event.pull_request.labels.*.name, 'mac'))
+    uses: ./.github/workflows/ci.yml
+    with:
+      mac: true
