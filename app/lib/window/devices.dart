@@ -271,7 +271,13 @@ class _DevicesPageState extends State<DevicesPage> {
       step: CostOf.store,
       id: store.id,
       still: (live) => live.status.stores.any((s) => s.id == store.id),
-      costs: (cost) => _costs(cost, on: name),
+      costs: (cost) => _costs(
+        cost,
+        on: name,
+        keeping: store.kind == StoreKind.localDisk
+            ? 'Connect it to keep them.'
+            : 'Leave it as it is to keep them.',
+      ),
       toDoIt: 'remove it',
       action: 'Remove it',
       gone: '${capital(name)} is no place of your library any more.',
@@ -293,9 +299,14 @@ class _DevicesPageState extends State<DevicesPage> {
       '${stores.length == 1 ? 'it' : 'each'} on another one. The copies there '
       'still count.';
 
-  /// What [cost] says of Copies, those lost being [on] a Device.
-  static List<Say> _costs(Cost cost, {required String? on}) => [
-    if (cost.versionsLost > 0)
+  /// What [cost] says of Copies, those lost being [on] a Device or a Store,
+  /// and how [keeping] the only ones goes, where they need not be lost.
+  static List<Say> _costs(
+    Cost cost, {
+    required String? on,
+    String? keeping,
+  }) => [
+    if (cost.versionsLost > 0) ...[
       (
         Tone.trouble,
         '${counted(cost.versionsLost, 'saved version')} of '
@@ -303,6 +314,9 @@ class _DevicesPageState extends State<DevicesPage> {
             '${cost.versionsLost == 1 ? 'is' : 'are'} lost: the only copy is '
             'on $on.',
       ),
+      if (keeping != null)
+        (Tone.trouble, '$keeping Remove it only if it is gone for good.'),
+    ],
     if (cost.copies > 0)
       (
         Tone.quiet,

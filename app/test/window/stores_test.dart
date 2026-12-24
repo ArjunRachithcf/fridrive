@@ -151,6 +151,8 @@ void main() {
       ),
       findsOne,
     );
+    const keep = 'Remove it only if it is gone for good.';
+    expect(find.text('Connect it to keep them. $keep'), findsOne);
     await tester.pump(settling);
     await tester.enterText(field, 'yes');
     await tester.pump();
@@ -158,6 +160,7 @@ void main() {
     await tapOn(tester, 'Remove it');
     // It changed since, so it is asked anew.
     expect(find.textContaining('nothing was done'), findsOne);
+    expect(find.textContaining(keep), findsNothing, reason: 'nothing is lost');
     expect(can(tester, 'Remove it'), isFalse);
     await tester.pump(settling);
     await tester.enterText(field, 'yes');
@@ -176,10 +179,17 @@ void main() {
   testWidgets('a place removed elsewhere meanwhile cannot be removed', (
     tester,
   ) async {
-    final calls = FakeCalls();
+    final calls = FakeCalls()..cost_ = costing(versions: 1, seen: 'c1');
     final agent = await open(tester, calls);
     await tester.tap(find.bySemanticsLabel('Remove Proton Drive'));
     await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Leave it as it is to keep them. Remove it only if it is gone for '
+        'good.',
+      ),
+      findsOne,
+    );
     calls.cost_ = null;
     agent.value = places([disk()], const {}, 1);
     await tester.pumpAndSettle();
