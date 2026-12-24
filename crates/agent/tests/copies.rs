@@ -1343,3 +1343,76 @@ async fn a_damaged_pack_costs_no_copy_of_a_version_whose_content_cannot_be_read(
     copies_are(&home, &[1, 1, 2]).await;
     vault_alert_is(&mut agent.client().await, 2).await;
 }
+
+/// A save cut off before the Catalog recorded it left chunks in the newest
+/// pack, which is then cut short: no Version needs them, but the same save
+/// made again must not lean on them.
+#[tokio::test]
+async fn a_save_made_again_never_leans_on_what_a_cut_pack_lost() {
+    let (_root, home, watched, _disk) = dirs();
+    let file = watched.join("tax.pdf");
+    let (first, second) = (noise(100_000, 1), noise(100_000, 2));
+    std::fs::write(&file, &first).unwrap();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.init().await.unwrap();
+    client.add(&watched).await.unwrap();
+    every_version_has(&home, 1, 1).await;
+    drop(client);
+    drop(agent);
+
+    let vault_dir = home.join("vault");
+    {
+        let catalog = Catalog::open(
+            Db::File(home.join("library.sqlite")),
+            library_id(&home),
+            DeviceKey::from_bytes(&[0; 32]),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let placed = catalog.read(Placements).unwrap()[0].clone();
+        let versions = catalog.read(Versions(placed.file)).unwrap();
+        let version: fridrive_vault::Version =
+            serde_json::from_slice(&versions[0].content).unwrap();
+        let key = std::fs::read(home.join("keys/library.key")).unwrap();
+        let mut vault = fridrive_vault::Vault::open(&vault_dir, &key.try_into().unwrap()).unwrap();
+        vault.write(version.key(), second.as_slice()).unwrap();
+    }
+    let pack = vault_dir.join("packs/00000001.pack");
+    let bytes = std::fs::read(&pack).unwrap();
+    std::fs::write(&pack, &bytes[..bytes.len() - 1]).unwrap();
+
+    let log = home.with_file_name("log");
+    let agent = start_logging(
+        &home,
+        &[
+            ("FRIDRIVE_REACH_MS", "100"),
+            ("FRIDRIVE_RETRY_MS", "100"),
+            ("FRIDRIVE_MEND_RECHECK_MS", "100"),
+        ],
+        std::fs::File::create(&log).unwrap().into(),
+    )
+    .await;
+    let mut client = agent.client().await;
+    let said = || {
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.lines().filter(|l| l.contains("pack 1 ")).count()
+    };
+    // Looked at, and then read again many times over.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while said() == 0 {
+        assert!(Instant::now() < deadline, "the pack was never looked at");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(said(), 1, "{}", std::fs::read_to_string(&log).unwrap());
+    // It cost no Copy, so there is nothing to tell the person.
+    no_vault_alert(&client.status().await.unwrap());
+
+    std::fs::write(&file, &second).unwrap();
+    every_version_has(&home, 2, 1).await;
+    let out = home.with_file_name("out");
+    client.get(&file, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), second);
+    no_vault_alert(&client.status().await.unwrap());
+}
