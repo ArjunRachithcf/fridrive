@@ -534,6 +534,69 @@ class FileEntry {
   final int? trashedMs;
 }
 
+/// The newest Version of a File a question is about.
+class Newest {
+  Newest.fromJson(Json json)
+    : version = json['version'] as String? ?? '',
+      size = _need(json, 'size'),
+      modifiedMs = _need(json, 'modified_ms');
+
+  /// Its id; empty from an Agent that does not say.
+  final String version;
+  final int size;
+
+  /// When the file was last changed, by the Device it is on.
+  final int modifiedMs;
+}
+
+/// A question: two Files with different contents were found at one path on
+/// two Devices. Are they one File?
+class SamePath {
+  SamePath.fromJson(Json json)
+    : id = _need(json, 'id'),
+      path = WirePath.fromJson(json['path']),
+      device = _need(json, 'device'),
+      askedMs = _need(json, 'asked_ms'),
+      found = Newest.fromJson(_need(json, 'found')),
+      thereFirst = Newest.fromJson(_need(json, 'there_first')),
+      thereFirstFile = _need(json, 'there_first_file');
+
+  /// That of the question, and of the File found second.
+  final String id;
+  final WirePath path;
+
+  /// The key of the Device the File found second was found on.
+  final String device;
+  final int askedMs;
+  final Newest found;
+  final Newest thereFirst;
+
+  /// The id of the File that was there first.
+  final String thereFirstFile;
+}
+
+/// A page of the questions waiting.
+class ReviewPage {
+  ReviewPage.fromJson(Json json)
+    : questions = _list(json, 'questions', SamePath.fromJson),
+      next = json['next'] as String?;
+
+  final List<SamePath> questions;
+  final String? next;
+}
+
+/// Where the File found second is once its question is answered.
+class Answered {
+  Answered.fromJson(Json json)
+    : path = WirePath.fromJson(json['path']),
+      file = _need(json, 'file');
+
+  final WirePath path;
+
+  /// Its id, or that of the File it joined.
+  final String file;
+}
+
 /// A page of Files.
 class FileList {
   FileList.fromJson(Json json)

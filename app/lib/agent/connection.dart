@@ -184,6 +184,28 @@ class AgentConnection {
     }
   }
 
+  /// A page of the questions waiting, those found first first.
+  Future<ReviewPage> review({String? after, required int limit}) => _reads(
+    call('review', {'after': ?after, 'limit': limit}, callTimeout),
+    ReviewPage.fromJson,
+  );
+
+  /// Answers [question] as it was given: refused once either File has another
+  /// newest Version.
+  Future<Answered> answer(SamePath question, {required bool oneFile}) {
+    String? seen(Newest newest) =>
+        newest.version.isEmpty ? null : newest.version;
+    return _reads(
+      call('answer', {
+        'id': question.id,
+        'answer': oneFile ? 'same_file' : 'different_files',
+        'found': ?seen(question.found),
+        'there_first': ?seen(question.thereFirst),
+      }, callTimeout),
+      Answered.fromJson,
+    );
+  }
+
   /// Starts the long call [method], and gives it once the Agent took it.
   Future<Operation> start(String method, Json params) async {
     // What the Agent tells of it may come right behind the reply, before

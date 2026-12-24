@@ -338,3 +338,28 @@ class HeldBy extends StatelessWidget {
     );
   }
 }
+
+class Badge extends StatelessWidget {
+  const Badge(this.text, {super.key});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Positioned(
+      top: 7,
+      left: 7,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+        decoration: BoxDecoration(
+          color: palette.window,
+          borderRadius: BorderRadius.circular(Corner.pill),
+        ),
+        child: Text(
+          text,
+          style: Type.smallest.copyWith(fontWeight: FontWeight.w600),
+        ),
+      ),
+    );
+  }
+}

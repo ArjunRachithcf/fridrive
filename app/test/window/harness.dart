@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
@@ -93,6 +94,29 @@ Json version(
   if (stores != null) ...{'device': device, 'stores': stores},
 };
 
+/// A question about the Files [first], there first, and [id], found on
+/// [device]; each has one Version, named after it.
+Json question(
+  String id, {
+  String first = 'first',
+  Object path = '/home/ada/Documents/plan.odt',
+  String device = 'aaaaaaaa1',
+  Duration asked = const Duration(days: 1),
+  (int, Duration) there = const (3000, Duration(days: 3)),
+  (int, Duration) found = const (4200, Duration(days: 1)),
+}) => {
+  'id': id,
+  'path': path,
+  'device': device,
+  'asked_ms': past(asked),
+  'there_first_file': first,
+  for (final (key, file, (size, ago)) in [
+    ('there_first', first, there),
+    ('found', id, found),
+  ])
+    key: {'version': '$file-v', 'size': size, 'modified_ms': past(ago)},
+};
+
 /// What `versions` replies.
 Json history(
   String id,
@@ -174,6 +198,38 @@ class FakeCalls implements AgentCalls {
       final history? => FileVersions.fromJson(history),
       null => throw refused('no_such_file'),
     };
+  }
+
+  /// The questions waiting, as `review` gives them, and what was answered.
+  var questions = <Json>[];
+  final answers = <({SamePath question, bool oneFile})>[];
+
+  /// What the next answers give, in turn; else each is taken.
+  final answering = <Future<Json>>[];
+
+  @override
+  Future<ReviewPage> review({String? after, required int limit}) async {
+    await hold?.future;
+    if (broken case final why?) throw why;
+    final from = after == null ? 0 : int.parse(after);
+    final to = min(from + limit, questions.length);
+    return ReviewPage.fromJson({
+      'questions': questions.sublist(from, to),
+      if (to < questions.length) 'next': '$to',
+    });
+  }
+
+  @override
+  Future<Answered> answer(SamePath question, {required bool oneFile}) async {
+    answers.add((question: question, oneFile: oneFile));
+    if (answering.isNotEmpty) {
+      return Answered.fromJson(await answering.removeAt(0));
+    }
+    questions = [
+      for (final each in questions)
+        if (each['id'] != question.id) each,
+    ];
+    return Answered.fromJson({'path': question.path.json, 'file': question.id});
   }
 
   @override
@@ -302,6 +358,29 @@ final Json everything = {
   ],
 };
 
+/// The Files of `question('q1')`, the one there first on this Device's disk.
+Map<String, Json> get asked => {
+  for (final (file, device, here) in [
+    ('first', 'dddddddd4', true),
+    ('q1', 'aaaaaaaa1', false),
+    ('q2', 'aaaaaaaa1', false),
+  ])
+    file: history(
+      file,
+      [
+        version(
+          '$file-v',
+          const Duration(days: 1),
+          path: '/home/ada/Documents/plan.odt',
+          device: device,
+          stores: here ? ['here'] : ['studio'],
+        ),
+      ],
+      path: '/home/ada/Documents/plan.odt',
+      onDisk: here ? '/home/ada/Documents/plan.odt' : null,
+    ),
+};
+
 /// A few Files, one on another Device only and one in the Trash, the first
 /// with several Versions.
 FakeCalls library() => FakeCalls()
@@ -316,7 +395,9 @@ FakeCalls library() => FakeCalls()
       trashed: const Duration(days: 1),
     ),
   ]
+  ..questions = [question('q1'), question('q2')]
   ..histories = {
+    ...asked,
     'f1': history('f1', [
       version(
         'v1',
@@ -377,6 +458,16 @@ extension Shown on WidgetTester {
     await enterText(find.byType(EditableText), 'nothing like it');
     await pumpAndSettle();
     await look('nothing found');
+    await tapOn(find.text('Review').first);
+    await look('a question');
+    await pump(const Duration(seconds: 2));
+    await tapOn(find.text('Two files').last);
+    await look('a question answered, and the next');
+    await sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    calls.questions = [];
+    await pump(const Duration(seconds: 2));
+    await tapOn(find.text('One file').last);
+    await look('all settled');
   }
 
   /// Shows the window, as a system set up like this would.

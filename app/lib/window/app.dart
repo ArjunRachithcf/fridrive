@@ -208,6 +208,7 @@ class _WindowState extends State<_Window> {
       child: Navigation(
         section: _section,
         status: line,
+        questions: SectionPage.usable(shown)?.status.questions ?? 0,
         onPick: _go,
         windowButtons: _isMac,
         flows: flows,

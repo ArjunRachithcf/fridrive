@@ -215,9 +215,8 @@ List<Notice> notices(Live live, DateTime now) {
             : '${counted(status.questions, 'question')} for you',
         [
           'Two devices had different files under the same name. Both are kept '
-              'until you say whether they are one file, and nothing waits on '
-              'it.',
-          'To see and answer, type “fri review” in a terminal.',
+              'until you say under Review whether they are one file, and '
+              'nothing waits on it.',
         ],
       ),
   ];

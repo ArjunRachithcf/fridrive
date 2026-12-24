@@ -10,6 +10,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
 import 'package:fridrive/window/operations.dart';
+import 'package:fridrive/window/review.dart';
 import 'package:fridrive/window/work.dart';
 
 import 'fake_agent.dart' show shortFolder, until;
@@ -270,6 +271,62 @@ void main() {
       isTrue,
     );
     expect(lake.readAsStringSync(), 'since');
+  });
+
+  test('two Files at one path are asked about, and answered', () async {
+    final folder = shortFolder();
+    final watched = Directory('${folder.path}/watched')..createSync();
+    final path = '${watched.resolveSymbolicLinksSync()}/plan.txt';
+    Future<(RealAgent, AgentConnection)> device(String name) async {
+      final agent = RealAgent(Directory('${folder.path}/$name')..createSync());
+      addTearDown(agent.stop);
+      await agent.start();
+      return (agent, await connect(agent));
+    }
+
+    final (a, first) = await device('a');
+    await first.call('init');
+    await first.call('confirm_phrase');
+    File(path).writeAsStringSync('one');
+    await first.call('add', {'folder': watched.resolveSymbolicLinksSync()});
+    final (_, other) = await device('b');
+    final ticket = (await first.call('invite') as Json)['ticket'];
+    final code = (await other.call('join', {'ticket': ticket}) as Json)['code'];
+    await first.call('approve', {'code': code});
+    await other.call('join_finish');
+    while ((await other.files(query: '', limit: 9)).files.isEmpty) {}
+    await a.stop();
+    File(path).writeAsStringSync('another');
+    await other.call('add', {'folder': watched.resolveSymbolicLinksSync()});
+
+    final question = (await other.review(limit: 9)).questions.single;
+    expect(question.path.display, path);
+    expect((question.thereFirst.size, question.found.size), (3, 7));
+    final found = await other.versions(question.id);
+    expect(found.versions.single.id, question.found.version);
+    expect(found.onDisk!.display, path);
+    expect(
+      (await other.versions(question.thereFirstFile)).versions.single.id,
+      question.thereFirst.version,
+    );
+    // Not of what is no longer so.
+    File(path).writeAsStringSync('another one');
+    while ((await other.versions(question.id)).versions.length < 2) {}
+    expect(
+      (await refusal(other.answer(question, oneFile: false))).reason,
+      Reason.changedSince,
+    );
+    final now = (await other.review(limit: 9)).questions.single;
+    final answered = await other.answer(now, oneFile: false);
+    expect(
+      answered.path.display,
+      endsWith('/${besideName('plan.txt', shortKey(question.device))}'),
+    );
+    expect((await other.review(limit: 9)).questions, isEmpty);
+    expect(
+      (await refusal(other.answer(question, oneFile: true))).reason,
+      Reason.noSuchQuestion,
+    );
   });
 
   test('its errors come with their reason and data', () async {

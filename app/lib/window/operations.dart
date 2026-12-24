@@ -13,6 +13,7 @@ import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../desktop/desktop.dart';
 import 'file_parts.dart';
+import 'files.dart';
 import 'notice.dart';
 
 enum Stage { going, done, failed }
@@ -260,6 +261,73 @@ class Operations extends ChangeNotifier {
         ],
       );
     }
+  }
+
+  /// What [busy] tells the answering of [question] by. Not its File's own id,
+  /// which may be copied meanwhile.
+  String about(SamePath question) => 'the question ${question.id}';
+
+  /// Answers [question] with one File, or else two. Gives how the question
+  /// is then, or null when it waits still, as far as known.
+  Future<Asking?> answer(SamePath question, {required bool oneFile}) async {
+    final about = this.about(question);
+    if (busy(about)) return null;
+    final name = nameOf(question.path);
+    final told = _begin(about, 'Answering about $name…');
+    try {
+      final answered = await _calls.answer(question, oneFile: oneFile);
+      _end(
+        told,
+        Stage.done,
+        oneFile ? 'One file now: ${nameOf(answered.path)}' : 'Two files now',
+        details: [
+          if (oneFile)
+            'It has the versions of both.'
+          else if (answered.path.display != question.path.display)
+            'The one found second is listed as ${nameOf(answered.path)}.'
+          else
+            'Both keep the names they have.',
+        ],
+        next: ('Show versions', () => showHistory(answered.file)),
+      );
+      return Asking.answered;
+    } on Refused catch (why) {
+      switch (why.error.reason) {
+        case Reason.noSuchQuestion:
+          _end(
+            told,
+            Stage.done,
+            'The question about $name was settled already',
+            details: const ['Your answer changed nothing.'],
+          );
+          return Asking.settled;
+        case Reason.changedSince:
+          _end(
+            told,
+            Stage.failed,
+            '$name changed just now, so nothing was answered',
+            details: const ['Look at the two files again, then answer.'],
+          );
+        default:
+          _end(
+            told,
+            Stage.failed,
+            'The question about $name was not answered',
+            details: _whyNot(why.error),
+          );
+      }
+    } on AgentFailure {
+      _end(
+        told,
+        Stage.failed,
+        'FriDrive stopped answering',
+        details: [
+          'It may have taken your answer about $name all the same. The '
+              'question is gone then, once FriDrive answers again.',
+        ],
+      );
+    }
+    return null;
   }
 
   /// Opens the file at [path] with the system's program for it.

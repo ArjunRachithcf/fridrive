@@ -18,7 +18,8 @@ class Work {
     : found = Found(calls),
       picked = Picked(calls),
       history = Picked(calls),
-      trash = Found(calls, onlyTrash: true) {
+      trash = Found(calls, onlyTrash: true),
+      questions = Questions(calls) {
     operations = Operations(
       calls,
       desktop,
@@ -39,6 +40,7 @@ class Work {
   final Picked picked;
   final Picked history;
   final Found trash;
+  final Questions questions;
   late final Operations operations;
 
   /// Whether History shows the Trash, and not a File's Versions.
@@ -59,6 +61,7 @@ class Work {
   void refresh() {
     if (found.answered != null) found.refresh();
     if (trash.answered != null) trash.refresh();
+    if (questions.known) questions.refresh();
     picked.refresh();
     history.refresh();
   }
@@ -80,6 +83,12 @@ class Work {
     asWhat: '${nameOf(path)} from the Trash, in ${folderNameOf(path)}',
   );
 
+  /// Answers [question] as it is shown.
+  Future<void> answer(SamePath question, {required bool oneFile}) async {
+    final how = await operations.answer(question, oneFile: oneFile);
+    if (how != null) questions.settle(question.id, how);
+  }
+
   Future<bool> restore(FileVersions file, VersionEntry version, String when) {
     final path = file.onDisk ?? file.path;
     return operations.restore(
@@ -100,7 +109,7 @@ class Work {
 
   void dispose() {
     _agent.removeListener(_follow);
-    for (final each in [found, picked, history, trash, operations]) {
+    for (final each in [found, picked, history, trash, questions, operations]) {
       each.dispose();
     }
   }
