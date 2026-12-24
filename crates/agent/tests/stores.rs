@@ -121,8 +121,11 @@ async fn a_local_disk_store_and_a_rule_show_in_status() {
 
     // The Store added comes back as `status` lists it, with what the Rule
     // still needs, so a client need not read `status` to show it.
-    let added = client.add_store(&disk, true).await.unwrap().unwrap();
+    let mut added = client.add_store(&disk, true).await.unwrap().unwrap();
     let status = client.status().await.unwrap();
+    // The room on the disk may change in between.
+    let space = std::mem::replace(&mut added.store.space, status.stores[1].space);
+    assert!(space.is_some());
     assert_eq!(Some(&added.store), status.stores.last());
     assert_eq!(
         added.store.kind,
@@ -495,6 +498,25 @@ async fn an_empty_mountpoint_on_the_vaults_disk_is_not_taken_for_the_store() {
         }
     }
     assert_eq!(ops(), before + 1, "only `beside` is recorded");
+}
+
+/// An empty mountpoint is not the disk: its room is not said either.
+#[tokio::test]
+async fn the_room_on_a_disk_is_said_while_it_is_there() {
+    let (root, home, _, disk) = dirs();
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    client.add_store(&disk, true).await.unwrap();
+    let there = client.stores().await.unwrap().stores;
+    for store in &there {
+        let space = store.space.unwrap();
+        assert!(space.free <= space.total && space.total > 0, "{space:?}");
+    }
+    std::fs::rename(&disk, root.path().join("away")).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    let status = client.status().await.unwrap();
+    assert!(status.stores[0].space.is_some(), "the Vault's");
+    assert_eq!(status.stores[1].space, None);
 }
 
 #[tokio::test]

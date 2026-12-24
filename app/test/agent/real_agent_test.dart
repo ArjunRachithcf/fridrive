@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -26,6 +27,13 @@ final _program = File(
 class RealAgent {
   RealAgent(this.folder) : home = '${folder.path}/home';
   final Directory folder;
+
+  /// The fake Proton account: a link to the fake CLI, in a folder of its own.
+  late final Link proton = Link('${folder.path}/proton/proton-drive')
+    ..createSync(
+      File('../crates/store/tests/fake-proton-drive').absolute.path,
+      recursive: true,
+    );
   final String home;
   Process? _process;
 
@@ -43,6 +51,7 @@ class RealAgent {
         'HOME': folder.path,
         'PATH': '/usr/bin:/bin',
         'FRIDRIVE_LINKS': 'direct',
+        'FRIDRIVE_PROTON_CLI': proton.path,
       },
     );
     process.stdout.drain<void>();
@@ -474,5 +483,72 @@ void main() {
     await until<Live>(link, (s) => s.devices.length == 1);
     final gone = await refusal(link.cost(CostOf.device, join.device));
     expect(gone.reason, Reason.noSuchDevice);
+  });
+
+  test('a disk is added, its room said, and it is removed at its cost, and '
+      'Proton Drive is added once signed in', () async {
+    final agent = await started();
+    final link = AgentLink(
+      agent.socket,
+      pace: const Pace(
+        betweenReads: Duration(milliseconds: 50),
+        steady: Duration.zero,
+      ),
+    );
+    addTearDown(link.dispose);
+    await until<Live>(link);
+    await (await connect(agent)).call('init');
+    List<StoreStatus> added(Live live) =>
+        live.status.stores.where((s) => s.kind != StoreKind.vault).toList();
+
+    final disk = Directory('${agent.folder.path}/disk')..createSync();
+    final folder = WirePath.fromJson(disk.resolveSymbolicLinksSync());
+    // Its disk is the one the Agent's home is on.
+    expect((await refusal(link.addStore(folder))).reason, Reason.sameDisk);
+    await link.addStore(folder, sameDisk: true);
+    final live = await until<Live>(
+      link,
+      (s) => added(s).length == 1 && added(s).single.room != null,
+    );
+    final store = added(live).single;
+    expect((store.place, store.ownDisk), (folder.display, true));
+    expect(store.room!.total, greaterThanOrEqualTo(store.room!.free));
+
+    final cost = await link.cost(CostOf.store, store.id);
+    final stale = Cost.fromJson({
+      'copies': 0,
+      'versions_lost': 0,
+      'files_lost': 0,
+      'files_short': 0,
+      'seen': 'another',
+    });
+    expect(
+      (await refusal(link.removeStore(store.id, stale))).reason,
+      Reason.changedSince,
+    );
+    await link.removeStore(store.id, cost);
+    await until<Live>(link, (s) => added(s).isEmpty);
+
+    const there = {'folder': '/my-files/FriDrive'};
+    Future<Object?> add() async =>
+        (await link.start('add_proton_store', there)).ended;
+    expect((await refusal(add())).reason, Reason.signedOut);
+    // It waits, as while the person signs in.
+    final waits = File('${agent.proton.parent.path}/sign-in-waits')
+      ..createSync();
+    final signing = await link.start('proton_sign_in', const {});
+    while (signing.progress.value?.url == null) {
+      final told = Completer<void>();
+      void tell() => told.isCompleted ? null : told.complete();
+      signing.progress.addListener(tell);
+      if (signing.progress.value?.url == null) await told.future;
+      signing.progress.removeListener(tell);
+    }
+    expect(protonPage(signing.progress.value!.url!), isNotNull);
+    waits.deleteSync();
+    await signing.ended;
+    await add();
+    final proton = await until<Live>(link, (s) => added(s).isNotEmpty);
+    expect(added(proton).single.kind, StoreKind.proton);
   });
 }

@@ -332,7 +332,7 @@ void main() {
       // Each round of Tab goes the same way, and what it reaches is seen.
       Future<List<FocusNode>> round() async {
         final reached = <FocusNode>[];
-        for (var i = 0; i < Section.values.length + 3 + 7; i++) {
+        for (var i = 0; i < Section.values.length + 3 + 9; i++) {
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pumpAndSettle();
           final at = FocusManager.instance.primaryFocus!;

@@ -218,6 +218,22 @@ class AgentConnection {
   Future<void> removeDevice(String key, Cost cost) =>
       call('remove_device', {'device': key, 'seen': cost.seen}, callTimeout);
 
+  /// Keeps Copies in the folder [folder] on a disk; on a disk that holds some
+  /// already only if [sameDisk].
+  Future<void> addStore(WirePath folder, {bool sameDisk = false}) => call(
+    'add_store',
+    {'folder': folder.json, 'same_disk': sameDisk},
+    callTimeout,
+  );
+
+  /// Removes the Store [id] for good, at the cost the person saw: refused
+  /// once it is another.
+  Future<void> removeStore(String id, Cost cost) => call('remove_store', {
+    'store': id,
+    'lost': cost.versionsLost > 0,
+    'seen': cost.seen,
+  }, callTimeout);
+
   /// Starts the long call [method], and gives it once the Agent took it.
   Future<Operation> start(String method, Json params) async {
     // What the Agent tells of it may come right behind the reply, before
@@ -389,7 +405,8 @@ class Operation {
     } else if (json['error'] case final error?) {
       _end(Refused(RpcError.fromJson(error as Json)));
     } else {
-      _ended.complete(json['result']! as Json);
+      // Null for one that has nothing to say, such as signing in.
+      _ended.complete(json['result'] as Json? ?? const {});
     }
   }
 

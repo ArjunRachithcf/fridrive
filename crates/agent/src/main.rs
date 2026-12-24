@@ -17,7 +17,7 @@ use fridrive_protocol::{
     Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
     REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
     Response, Restore, Review, ReviewPage, RpcError, Rule, RuleSet, SHORT_LISTED, SamePath,
-    SamePathAnswer, ShortFile, ShortFiles, ShortFilesPage, Status, Step, Stop, StoreAdded,
+    SamePathAnswer, ShortFile, ShortFiles, ShortFilesPage, Space, Status, Step, Stop, StoreAdded,
     StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
     VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
@@ -410,10 +410,25 @@ impl Agent {
     ) -> Result<Vec<StoreStatus>, RpcError> {
         let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let vault_disk = vault_disk(&self.home);
-        self.store_statuses(library, stores, &jobs, now_ms, |s| {
-            own_disk(library, s, vault_disk.as_deref())
-        })
-        .map_err(internal)
+        let spaces: Vec<Option<Space>> = (stores.iter())
+            .map(|s| match &s.kind {
+                StoreKind::Vault { device, .. } if *device == library.device => space(&self.home),
+                // Not that of the disk an empty mountpoint is on.
+                StoreKind::LocalDisk { path, .. } if here(&library.id, library.device, s) => {
+                    space(path)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut statuses = self
+            .store_statuses(library, stores, &jobs, now_ms, |s| {
+                own_disk(library, s, vault_disk.as_deref())
+            })
+            .map_err(internal)?;
+        for (status, space) in statuses.iter_mut().zip(spaces) {
+            status.space = space;
+        }
+        Ok(statuses)
     }
 
     /// The Alerts, the most pressing first: this Device's Stores failing,
@@ -561,6 +576,7 @@ impl Agent {
                     media,
                     offsite,
                     own_disk,
+                    space: None,
                 }
             })
             .collect())
@@ -942,15 +958,10 @@ impl Agent {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
-        let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
-        let vault_disk = vault_disk(&self.home);
         let added = stores.into_iter().filter(|s| s.store == store).collect();
         let store = self
-            .store_statuses(library, added, &jobs, now_ms(), |s| {
-                own_disk(library, s, vault_disk.as_deref())
-            })
-            .map_err(internal)?
+            .stores_now(library, added, now_ms())?
             .pop()
             .ok_or_else(|| internal("the Store added is not recorded"))?;
         to_value(StoreAdded {
@@ -3314,6 +3325,29 @@ fn vault_disk(home: &Path) -> Option<String> {
     disk::of(&std::fs::canonicalize(home).ok()?).ok()
 }
 
+/// Whether `store` is a local-disk Store the Device `device` of the Library
+/// `library` reaches, there now (its marker in place).
+fn here(library: &str, device: DeviceId, store: &StoreRecord) -> bool {
+    let StoreKind::LocalDisk {
+        device: reaches,
+        path,
+    } = &store.kind
+    else {
+        return false;
+    };
+    let marker = format!("{library} {}", store.store);
+    *reaches == device && fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
+}
+
+/// The room on the disk `folder` is on.
+fn space(folder: &Path) -> Option<Space> {
+    let disk = rustix::fs::statvfs(folder).ok()?;
+    Some(Space {
+        free: disk.f_bavail.saturating_mul(disk.f_frsize),
+        total: disk.f_blocks.saturating_mul(disk.f_frsize),
+    })
+}
+
 /// The kind of media `store` is on, when it is a local-disk Store the
 /// Device `device` of the Library `library` reaches, there now (its marker
 /// in place): a Device disk on the disk its Vault is on, `vault_disk`, an
@@ -3325,18 +3359,11 @@ fn found_media(
     store: &StoreRecord,
     vault_disk: Option<&str>,
 ) -> Option<fridrive_catalog::Media> {
-    let StoreKind::LocalDisk {
-        device: reaches,
-        path,
-    } = &store.kind
-    else {
+    let StoreKind::LocalDisk { path, .. } = &store.kind else {
         return None;
     };
     let vault_disk = vault_disk?;
-    let marker = format!("{library} {}", store.store);
-    if *reaches != device
-        || !fridrive_store::LocalDisk::id_in(path).is_ok_and(|m| m == Some(marker))
-    {
+    if !here(library, device, store) {
         return None;
     }
     Some(match disk::of(path).ok()? == vault_disk {

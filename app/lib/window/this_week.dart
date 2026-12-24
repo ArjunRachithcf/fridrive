@@ -64,7 +64,7 @@ class ThisWeek extends StatelessWidget {
             onReview: () => onGo(Section.review),
           ),
           gap,
-          _Beside(
+          Beside(
             first: line.notices.isEmpty ? null : _Notices(line.notices, onGo),
             second: _Places(known),
           ),
@@ -181,8 +181,8 @@ class _HerdLabels extends StatelessWidget {
 
 /// Two cards side by side as the design has them, or one under the other
 /// where there is no room.
-class _Beside extends StatelessWidget {
-  const _Beside({required this.first, required this.second});
+class Beside extends StatelessWidget {
+  const Beside({super.key, required this.first, required this.second});
   final Widget? first;
   final Widget second;
 

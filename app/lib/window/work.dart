@@ -18,7 +18,7 @@ class Work {
   Work(
     this.agent,
     this.calls,
-    Desktop desktop, {
+    this.desktop, {
     required this.go,
     this.clock = DateTime.now,
   }) : found = Found(calls),
@@ -39,6 +39,7 @@ class Work {
 
   final ValueListenable<AgentState> agent;
   final AgentCalls calls;
+  final Desktop desktop;
   final DateTime Function() clock;
 
   /// Shows a section.

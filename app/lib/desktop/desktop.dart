@@ -9,6 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart' show getDirectoryPath;
+
 import '../agent/wire.dart';
 
 /// How opening a file went.
@@ -43,11 +45,31 @@ Future<int> _run(String program, List<String> arguments) async {
 }
 
 class Desktop {
-  Desktop(this._environment, {required this.macOS, this._start = _run});
+  Desktop(
+    this._environment, {
+    required this.macOS,
+    this._start = _run,
+    this._pick = _ask,
+  });
 
   final Map<String, String> _environment;
   final bool macOS;
   final Run _start;
+  final Future<String?> Function() _pick;
+
+  static Future<String?> _ask() =>
+      getDirectoryPath(confirmButtonText: 'Keep copies here');
+
+  /// The folder the person picks in the system's own dialog; null if none.
+  /// Throws an [Exception] where the system has no such dialog.
+  Future<String?> pickFolder() => _pick();
+
+  /// Opens [page] in the browser, if it is one of Proton's; whether it could.
+  Future<bool> openSignIn(String page) async {
+    final uri = protonPage(page);
+    return uri != null &&
+        await _starts(macOS ? '/usr/bin/open' : 'xdg-open', ['$uri']);
+  }
 
   /// Opens the file at [path] with the program the system has for it. Never
   /// one that would itself run: that is left to the file manager.
@@ -128,6 +150,18 @@ class Desktop {
       return false;
     }
   }
+}
+
+/// [page] if it is on Proton's own site, over https, and nothing else.
+Uri? protonPage(String page) {
+  final uri = Uri.tryParse(page);
+  return uri != null &&
+          uri.isScheme('https') &&
+          uri.userInfo.isEmpty &&
+          uri.port == 443 &&
+          RegExp(r'^([a-z0-9-]+\.)*proton\.me$').hasMatch(uri.host)
+      ? uri
+      : null;
 }
 
 /// Whether something is at [path].

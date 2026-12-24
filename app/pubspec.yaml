@@ -8,6 +8,7 @@ environment:
   sdk: ^3.14.4
 
 dependencies:
+  file_selector: ^1.1.0
   flutter:
     sdk: flutter
 

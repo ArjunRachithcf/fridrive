@@ -389,6 +389,25 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
+  /// What [busy] tells what is done to the Store [id] by.
+  static String store(String id) => 'the place $id';
+
+  /// Removes the Store [id], called [name], at the [cost] the person saw.
+  /// [changed] is told when it is another by now.
+  Future<void> removeStore(
+    String id,
+    String name,
+    Cost cost, {
+    required VoidCallback changed,
+  }) => _doTo(
+    store(id),
+    () => _calls.removeStore(id, cost),
+    going: 'Removing $name…',
+    done: '${capital(name)} is no longer a place for copies',
+    failed: '${capital(name)} was not removed',
+    changed: changed,
+  );
+
   Future<void> _toDevice(
     String key,
     Future<void> Function() ask, {
@@ -396,8 +415,23 @@ class Operations extends ChangeNotifier {
     required String done,
     required String failed,
     VoidCallback? changed,
+  }) => _doTo(
+    device(key),
+    ask,
+    going: going,
+    done: done,
+    failed: failed,
+    changed: changed,
+  );
+
+  Future<void> _doTo(
+    String about,
+    Future<void> Function() ask, {
+    required String going,
+    required String done,
+    required String failed,
+    VoidCallback? changed,
   }) async {
-    final about = device(key);
     if (busy(about)) return;
     final told = _begin(about, going);
     try {
@@ -414,7 +448,8 @@ class Operations extends ChangeNotifier {
         Stage.failed,
         failed,
         details: switch (why.error.reason) {
-          Reason.noSuchDevice => const ['It is not in your library any more.'],
+          Reason.noSuchDevice ||
+          Reason.noSuchStore => const ['It is not in your library any more.'],
           Reason.noSuchJoinRequest => const [
             'It asks no more. It was let in or turned away elsewhere, or '
                 'stopped asking.',
@@ -473,6 +508,9 @@ class Operations extends ChangeNotifier {
       '${nameOf(path)} is in ${folderNameOf(path)}.',
     );
   }
+
+  /// Tells that [text] is done.
+  void tell(String text) => _end(_begin(null, text), Stage.done, text);
 
   void _say(String text, String details, {(String, VoidCallback)? next}) =>
       _end(

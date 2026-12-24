@@ -11,20 +11,21 @@ import '../look/glass.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
+import 'add_place.dart';
 import 'devices_map.dart';
 import 'file_parts.dart';
 import 'notice.dart';
 import 'operations.dart';
 import 'panel.dart';
+import 'place_row.dart';
 import 'places.dart';
 import 'review.dart' show settling;
 import 'section.dart';
-import 'status_line.dart';
-import 'this_week.dart' show PageCard;
+import 'this_week.dart' show Beside, PageCard;
 import 'work.dart';
 
 /// Devices: how each is, which asks to join, and the way to let one in, to
-/// rename one and to remove one.
+/// rename one and to remove one; and the other places that hold Copies.
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
     super.key,
@@ -257,6 +258,33 @@ class _DevicesPageState extends State<DevicesPage> {
     _work.confirm(step);
   }
 
+  void _removeStore(StoreStatus store) {
+    final name = Names(widget.live).store(store);
+    late final Lasting step;
+    step = Lasting(
+      title: 'Remove $name for good?',
+      lead:
+          'FriDrive puts no more copies there, and counts those there no '
+          'longer. It deletes nothing: the files it put there stay until you '
+          'delete them. The same folder can only be added again as a new '
+          'place, without its copies.',
+      step: CostOf.store,
+      id: store.id,
+      still: (live) => live.status.stores.any((s) => s.id == store.id),
+      costs: (cost) => _costs(cost, on: name),
+      toDoIt: 'remove it',
+      action: 'Remove it',
+      gone: '${capital(name)} is no place of your library any more.',
+      take: (cost) => _work.operations.removeStore(
+        store.id,
+        name,
+        cost,
+        changed: () => _work.confirm(step, changed: true),
+      ),
+    );
+    _work.confirm(step);
+  }
+
   static String _all(List<TakenStore> stores, Names names) =>
       stores.map(names.taken).join(', ');
 
@@ -294,7 +322,7 @@ class _DevicesPageState extends State<DevicesPage> {
         Tone.waiting,
         '${counted(cost.filesShort, 'more file')} '
             '${cost.filesShort == 1 ? 'has' : 'have'} too few copies then'
-            '${cost.unmeetable ? '.' : ', until FriDrive made them again in '
+            '${cost.unmeetable ? '.' : ', until FriDrive has made them again in '
                       'other places.'}',
       ),
   ];
@@ -355,27 +383,124 @@ class _DevicesPageState extends State<DevicesPage> {
           ],
           DevicesMap(widget.live, all),
           gap,
-          PageCard(
-            title: 'Your devices',
-            children: [
-              for (final device in _devices(all))
-                _Row(
-                  device,
-                  widget.live,
-                  busy: _work.operations.busy(Operations.device(device.key)),
-                  onRename: () => _work.openPanel(
-                    (_) => RenamePanel(
-                      device.key,
-                      Names(widget.live).device(device.key),
-                      _work,
+          Beside(
+            first: PageCard(
+              title: 'Your devices',
+              children: [for (final device in _devices(all)) _row(device)],
+            ),
+            second: PageCard(
+              title: 'Other places with copies',
+              children: [
+                for (final place in all)
+                  if (place.store != null) _storeRow(place),
+                if (all.every((p) => p.store == null))
+                  Text(
+                    'A disk or Proton Drive keeps copies even when every '
+                    'device is lost.',
+                    style: Type.note.copyWith(
+                      color: Look.of(context).palette.fg2,
                     ),
                   ),
-                  onRemove: () => _remove(device.key),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    WordButton(
+                      'Add a disk…',
+                      height: 32,
+                      radius: Corner.pill,
+                      onPress: () =>
+                          _work.openPanel((live) => DiskPanel(_work, live)),
+                    ),
+                    WordButton(
+                      'Add Proton Drive…',
+                      height: 32,
+                      radius: Corner.pill,
+                      onPress: () => _work.openPanel(
+                        (_) => ProtonPanel(_work, adds: true),
+                      ),
+                    ),
+                  ],
                 ),
-            ],
+              ],
+            ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _row(_Device device) {
+    final names = Names(widget.live);
+    final key = device.key;
+    final here = key == widget.live.self;
+    final name = names.device(key);
+    final busy = _work.operations.busy(Operations.device(key));
+    return PlaceRow(
+      icon: Shapes.devices,
+      name: names.called(key),
+      what: [
+        if (here) 'This device',
+        ?switch (device.entry?.platform) {
+          'linux' => 'Linux',
+          'macos' => 'Mac',
+          final other => other,
+        },
+        'key ${shortKey(key)}',
+      ].join(', '),
+      place: device.place,
+      trouble: troubleWith(key, widget.live.status, names),
+      buttons: [
+        WordButton(
+          'Rename',
+          label: 'Rename $name',
+          height: 28,
+          radius: Corner.pill,
+          onPress: busy
+              ? null
+              : () => _work.openPanel((_) => RenamePanel(key, name, _work)),
+        ),
+        if (!here)
+          WordButton(
+            'Remove…',
+            label: 'Remove $name',
+            height: 28,
+            radius: Corner.pill,
+            onPress: busy ? null : () => _remove(key),
+          ),
+      ],
+    );
+  }
+
+  Widget _storeRow(Place place) {
+    final names = Names(widget.live);
+    final store = place.store!;
+    final name = names.store(store);
+    final busy = _work.operations.busy(Operations.store(store.id));
+    return PlaceRow(
+      icon: store.kind == StoreKind.localDisk ? Shapes.disk : Shapes.cloud,
+      name: place.name,
+      place: place,
+      trouble: troubleIn(store, widget.live.status, names, widget.now),
+      buttons: [
+        if (store.failing?.kind == FailingKind.signedOut)
+          WordButton(
+            'Sign in…',
+            label: 'Sign in to $name',
+            height: 28,
+            radius: Corner.pill,
+            main: true,
+            onPress: () => _work.openPanel((_) => ProtonPanel(_work)),
+          ),
+        if (store.kind != StoreKind.other)
+          WordButton(
+            'Remove…',
+            label: 'Remove $name',
+            height: 28,
+            radius: Corner.pill,
+            onPress: busy ? null : () => _removeStore(store),
+          ),
+      ],
     );
   }
 
@@ -399,27 +524,6 @@ class _Device {
   final String key;
   final DeviceEntry? entry;
   final Place place;
-}
-
-/// The design's square for an icon.
-class _Square extends StatelessWidget {
-  const _Square({required this.size, required this.color, required this.icon});
-  final double size;
-  final Color color;
-  final Color icon;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(
-      color: color,
-      borderRadius: BorderRadius.circular(size * 0.28),
-    ),
-    child: Center(
-      child: ShapeIcon(Shapes.devices, size: size / 2, color: icon),
-    ),
-  );
 }
 
 const _white = Color(0xFFFFFFFF);
@@ -542,10 +646,11 @@ class _Asks extends StatelessWidget {
                   ),
                 ],
               );
-              final icon = _Square(
+              final icon = IconSquare(
+                Shapes.devices,
                 size: 40,
                 color: palette.accentBg,
-                icon: _white,
+                ink: _white,
               );
               return room.maxWidth < MediaQuery.textScalerOf(context).scale(560)
                   ? Column(
@@ -670,130 +775,6 @@ class _Ticket extends StatelessWidget {
                 ],
         ),
       ),
-    );
-  }
-}
-
-/// A Device in the list: how it is, what is wrong with it, and what can be
-/// done.
-class _Row extends StatelessWidget {
-  const _Row(
-    this.device,
-    this.live, {
-    required this.busy,
-    required this.onRename,
-    required this.onRemove,
-  });
-
-  final _Device device;
-  final Live live;
-  final bool busy;
-  final VoidCallback onRename;
-  final VoidCallback onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final names = Names(live);
-    final name = names.device(device.key);
-    final here = device.key == live.self;
-    final platform = switch (device.entry?.platform) {
-      'linux' => 'Linux',
-      'macos' => 'Mac',
-      final other => other,
-    };
-    final quiet = Type.note.copyWith(color: palette.fg2);
-    final words = MergeSemantics(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _Square(size: 34, color: palette.cardHi, icon: palette.fg),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(names.called(device.key), style: Type.strong),
-                Text(
-                  [
-                    if (here) 'This device',
-                    ?platform,
-                    'key ${shortKey(device.key)}',
-                  ].join(', '),
-                  style: quiet,
-                ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top:
-                            MediaQuery.textScalerOf(context).scale(12.5) *
-                                1.45 /
-                                2 -
-                            3.5,
-                      ),
-                      child: StatusDot(device.place.tone, still: true),
-                    ),
-                    const SizedBox(width: 7),
-                    Expanded(child: Text(device.place.says, style: quiet)),
-                  ],
-                ),
-                for (final trouble in troubleWith(
-                  device.key,
-                  live.status,
-                  names,
-                )) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    trouble.title,
-                    style: Type.note.copyWith(fontWeight: FontWeight.w600),
-                  ),
-                  for (final detail in trouble.details)
-                    Text(detail, style: quiet),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-    final buttons = Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        WordButton(
-          'Rename',
-          label: 'Rename $name',
-          height: 28,
-          radius: Corner.pill,
-          onPress: busy ? null : onRename,
-        ),
-        if (!here)
-          WordButton(
-            'Remove…',
-            label: 'Remove $name',
-            height: 28,
-            radius: Corner.pill,
-            onPress: busy ? null : onRemove,
-          ),
-      ],
-    );
-    return LayoutBuilder(
-      builder: (context, room) =>
-          room.maxWidth < MediaQuery.textScalerOf(context).scale(460)
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [words, const SizedBox(height: 8), buttons],
-            )
-          : Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(child: words),
-                const SizedBox(width: 12),
-                buttons,
-              ],
-            ),
     );
   }
 }

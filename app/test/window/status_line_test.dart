@@ -279,7 +279,7 @@ void main() {
   test('what would save a Store is said first, however grave it is', () {
     for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
       for (final (why, remedy) in [
-        ('signed_out', 'To sign in, type “fri store add --proton'),
+        ('signed_out', 'Sign in under Devices.'),
         ('unreachable', 'FriDrive tries again by itself'),
         ('another_store', 'put the right folder back'),
       ]) {
@@ -338,24 +338,8 @@ void main() {
     }
   });
 
-  test('a disk whose folder is no text is named by its id', () {
+  test('a folder that is no text is told to the terminal whole', () {
     final path = WirePath.fromBytes([...'/media/caf'.codeUnits, 0xe9]).json;
-    final notice = said({
-      'stores': [
-        {
-          ..._disk('0a1b2c3d-aaaa', failing: _failing('not_there')),
-          'path': path,
-        },
-      ],
-      'alerts': [
-        _alert(
-          'store_unreached',
-          store: '0a1b2c3d-aaaa',
-          data: {'only_copies': 2},
-        ),
-      ],
-    }).single;
-    expect(words(notice), contains('“fri store remove --lost 0a1b2c3d”'));
     final missing = said({
       'health': 'incomplete',
       'why_incomplete': [
@@ -527,9 +511,9 @@ void main() {
     expect(notice.details, [
       'Each file should have 2 copies, on 2 kinds of storage, 1 of them in '
           'another location.',
-      'Proton Drive adds a place in another location: “fri store add '
-          '--proton” in a terminal.',
-      'An external disk adds one: “fri store add” with a folder on it.',
+      'Proton Drive adds a place in another location.',
+      'An external disk adds one.',
+      'You add them under Devices.',
       'Or ask for less: “fri rules --copies 1”.',
     ]);
   });

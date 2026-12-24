@@ -39,6 +39,22 @@ void main() {
       ('b', 0),
       ('c', 0),
     ]);
+    // The room is as last read, as no event says it.
+    status = Status.fromJson(
+      statusReply({
+        'files': 7,
+        'alerts': [alert('x', 'old'), alert('y', 'stays')],
+        'stores': [
+          {
+            ...store('a'),
+            'space': {'free': 1, 'total': 2},
+          },
+          store('b'),
+        ],
+      }),
+    );
+    take('store_changed', {'store': store('a', toPut: 3)});
+    expect(status.stores.map((s) => s.room), [(free: 1, total: 2), null]);
     take('alert_raised', {'alert': alert('x', 'new')});
     expect(status.alerts.map((a) => a.what), ['new', 'stays']);
     take('alert_cleared', {'id': 'x'});

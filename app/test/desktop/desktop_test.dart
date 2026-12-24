@@ -178,4 +178,42 @@ void main() {
     ).skip(1).first;
     expect(odd.bytes, [...utf8.encode('/caf'), 0xe9, ...utf8.encode(' (2)')]);
   });
+
+  test('only a page on Proton’s own site is opened, over https', () async {
+    for (final page in [
+      'http://account.proton.me/x',
+      'http://account.proton.me:443/x',
+      'https://proton.me.example.com/x',
+      'https://notproton.me/x',
+      'https://account.proton.me@example.com/x',
+      r'https://example.com\@proton.me/x',
+      'https://user@account.proton.me/x',
+      'https://account.proton.me:8443/x',
+      'https://account.proton.me./x',
+      'file:///etc/passwd',
+      '--help',
+      '',
+    ]) {
+      expect(protonPage(page), isNull, reason: page);
+    }
+    final started = <(String, List<String>)>[];
+    for (final macOS in [false, true]) {
+      final desktop = Desktop(
+        const {},
+        macOS: macOS,
+        start: (program, arguments) async {
+          started.add((program, arguments));
+          return 0;
+        },
+      );
+      expect(await desktop.openSignIn('https://example.com/x'), isFalse);
+      expect(
+        await desktop.openSignIn(r'https://account.proton.me/a?b=$(x) ;y#z'),
+        isTrue,
+      );
+    }
+    const page = [r'https://account.proton.me/a?b=$(x)%20;y#z'];
+    expect(started.map((s) => s.$1), ['xdg-open', '/usr/bin/open']);
+    expect(started.map((s) => s.$2), [page, page]);
+  });
 }

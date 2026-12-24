@@ -47,7 +47,7 @@ void main() {
           reduceMotion: true,
           calls: library(),
           // High enough that nothing is scrolled out of sight.
-          size: const Size(1280, 1900),
+          size: const Size(1280, 2600),
         );
         var texts = 0;
         Future<void> look(String where) async {

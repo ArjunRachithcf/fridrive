@@ -89,7 +89,9 @@ class _DevicesMapState extends State<DevicesMap>
       for (final place in widget.places)
         if (place.device == null)
           _Node(
-            place.kind == StoreKind.localDisk ? Shapes.disk : Shapes.cloud,
+            place.store?.kind == StoreKind.localDisk
+                ? Shapes.disk
+                : Shapes.cloud,
             place.name,
             place.short,
             _line(place),

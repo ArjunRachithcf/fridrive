@@ -24,10 +24,32 @@ typedef Panel = Widget Function(Live live);
 
 /// [child] in the middle, over a window that takes no press meanwhile.
 /// Escape puts it away.
-class PanelOver extends StatelessWidget {
+class PanelOver extends StatefulWidget {
   const PanelOver({super.key, required this.onClose, required this.child});
   final VoidCallback onClose;
   final Widget child;
+
+  @override
+  State<PanelOver> createState() => _PanelOverState();
+}
+
+class _PanelOverState extends State<PanelOver> {
+  final _scope = FocusScopeNode();
+
+  @override
+  void initState() {
+    super.initState();
+    // `autofocus` leaves the keyboard where it was, behind the panel.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_scope.hasFocus) _scope.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _scope.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -36,9 +58,11 @@ class PanelOver extends StatelessWidget {
       scopesRoute: true,
       explicitChildNodes: true,
       child: CallbackShortcuts(
-        bindings: {const SingleActivator(LogicalKeyboardKey.escape): onClose},
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape): widget.onClose,
+        },
         child: FocusScope(
-          autofocus: true,
+          node: _scope,
           // A press beside it does nothing: it may be the second of a double
           // click on what opened it.
           child: GestureDetector(
@@ -62,7 +86,7 @@ class PanelOver extends StatelessWidget {
                         child: Glass(
                           radius: Corner.mainCard,
                           padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
-                          child: child,
+                          child: widget.child,
                         ),
                       ),
                     ),
@@ -207,7 +231,9 @@ class _LastingPanelState extends State<LastingPanel> {
       cost = await widget.work.calls.cost(widget.step.step, widget.step.id);
     } on Refused catch (why) {
       gone = switch (why.error.reason) {
-        Reason.noSuchDevice || Reason.noSuchJoinRequest => true,
+        Reason.noSuchDevice ||
+        Reason.noSuchJoinRequest ||
+        Reason.noSuchStore => true,
         _ => false,
       };
     } on AgentFailure {
@@ -311,7 +337,7 @@ class _LastingPanelState extends State<LastingPanel> {
         const SizedBox(height: 18),
         ListenableBuilder(
           listenable: _text,
-          builder: (context, _) => _Buttons([
+          builder: (context, _) => PanelButtons([
             WordButton(
               _gone ? 'Close' : 'Cancel',
               height: 34,
@@ -365,8 +391,9 @@ class _Said extends StatelessWidget {
   );
 }
 
-class _Buttons extends StatelessWidget {
-  const _Buttons(this.buttons);
+/// The buttons at the end of a panel.
+class PanelButtons extends StatelessWidget {
+  const PanelButtons(this.buttons, {super.key});
   final List<Widget> buttons;
 
   @override
@@ -385,13 +412,13 @@ class FieldBox extends StatelessWidget {
     required this.label,
     required this.text,
     required this.focus,
-    required this.onDone,
+    this.onDone,
   });
 
   final String label;
   final TextEditingController text;
   final FocusNode focus;
-  final VoidCallback onDone;
+  final VoidCallback? onDone;
 
   @override
   Widget build(BuildContext context) {
@@ -477,7 +504,7 @@ class _RenamePanelState extends State<RenamePanel> {
       const SizedBox(height: 18),
       ListenableBuilder(
         listenable: _text,
-        builder: (context, _) => _Buttons([
+        builder: (context, _) => PanelButtons([
           WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
           WordButton(
             'Rename',

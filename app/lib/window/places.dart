@@ -3,6 +3,7 @@ library;
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
+import 'file_parts.dart';
 import 'notice.dart';
 
 class Place {
@@ -13,7 +14,7 @@ class Place {
     required this.short,
     this.moving = false,
     this.device,
-    this.kind = StoreKind.vault,
+    this.store,
   });
 
   final Tone tone;
@@ -28,7 +29,9 @@ class Place {
 
   /// The key of the Device it is, if it is one.
   final String? device;
-  final StoreKind kind;
+
+  /// The Store it is, if it is no Device.
+  final StoreStatus? store;
 }
 
 /// This Device and every other, by the Vault each has, and every other Store,
@@ -116,6 +119,13 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     0 => '',
     final n => ' ${copies(n)} to make.',
   };
+  final room = switch (store.room) {
+    null => '',
+    (:final free, :final total) => ' ${sized(free)} free of ${sized(total)}.',
+  };
+  final own = store.ownDisk
+      ? ' It is on this device’s own disk, and lost with it.'
+      : '';
   final (tone, says) = switch (store.failing) {
     final failing? => (
       alerted ? Tone.trouble : Tone.waiting,
@@ -135,7 +145,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
   return Place(
     tone,
     names.shortStore(store),
-    '$where$through$says$toPut',
+    '$where$through$says$toPut$room$own',
     short: switch (store) {
       _ when left => 'no device reaches it',
       StoreStatus(:final failing?) => mid(
@@ -147,7 +157,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     },
     moving: store.putting && store.failing == null,
     device: store.kind == StoreKind.vault ? names.self : null,
-    kind: store.kind,
+    store: store.kind == StoreKind.vault ? null : store,
   );
 }
 

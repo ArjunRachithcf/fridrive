@@ -1387,6 +1387,20 @@ pub struct StoreStatus {
     /// that reaches it can tell, and only while it is there.
     #[serde(default, skip_serializing_if = "is_false")]
     pub own_disk: bool,
+    /// The room on its disk, when this Device reaches it and it is there
+    /// now. Replies alone say it: it changes with every file,
+    /// so no event is sent for it, and one of this Store says none. Never
+    /// for Proton Drive, whose CLI does not tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<Space>,
+}
+
+/// The room on a disk, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space {
+    /// What this user may still write.
+    pub free: u64,
+    pub total: u64,
 }
 
 /// A kind of media a Store keeps its Copies on (ADR 0022).
