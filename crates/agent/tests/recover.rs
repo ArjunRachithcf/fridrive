@@ -14,8 +14,8 @@ use fridrive_catalog::{
     Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Approve, Client, ClientError, CostOf, Health, RpcError, Rule, Status, StoreEntry, StoreStatus,
-    socket_path,
+    AlertKind, Approve, Client, ClientError, CostOf, FailingKind, Health, RpcError, Rule, Status,
+    StoreEntry, StoreStatus, socket_path,
 };
 use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
@@ -769,8 +769,9 @@ async fn a_disk_moved_on_the_running_device_since_the_recovery_is_still_the_reco
 /// A new Device's environment: it checks its Stores often, and its disk has
 /// no room to keep Versions as a last resort, so its Vault holds only what
 /// it is asked to `get`.
-const CHECKS_OFTEN: [(&str, &str); 2] = [
+const CHECKS_OFTEN: [(&str, &str); 3] = [
     ("FRIDRIVE_CHECK_MS", "100"),
+    ("FRIDRIVE_RETRY_MS", "100"),
     ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
 ];
 
@@ -816,6 +817,11 @@ struct FromTwoDisks {
 
 impl FromTwoDisks {
     async fn recovered() -> FromTwoDisks {
+        FromTwoDisks::recovered_with(&[]).await
+    }
+
+    /// With `more` of the new Device's environment.
+    async fn recovered_with(more: &[(&str, &str)]) -> FromTwoDisks {
         let root = tempfile::tempdir().unwrap();
         let real = std::fs::canonicalize(root.path()).unwrap();
         let [home, watched, disk1, disk2, new_home, new_watched] =
@@ -848,7 +854,7 @@ impl FromTwoDisks {
         std::fs::remove_dir_all(&home).unwrap();
 
         let catalog = [&disk1, &disk2].map(|disk| catalog_packs(disk));
-        let agent = start_env(&new_home, &CHECKS_OFTEN).await;
+        let agent = start_env(&new_home, &[&CHECKS_OFTEN, more].concat()).await;
         let mut client = agent.client().await;
         client
             .recover(&phrase, &[disk1.clone(), disk2.clone()])
@@ -1123,7 +1129,7 @@ async fn a_pack_cut_short_costs_only_the_copy_whose_chunk_is_cut() {
 
 #[tokio::test]
 async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whatever_is_put() {
-    let mut t = FromTwoDisks::recovered().await;
+    let mut t = FromTwoDisks::recovered_with(&[("FRIDRIVE_ALERT_MS", "2000")]).await;
     // The lost Device's newest Catalog Copy there is no pack a Store takes,
     // so it fails to be read, as one on a bad sector does.
     let disk = t.disks[0].clone();
@@ -1134,35 +1140,67 @@ async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whateve
     file.set_len(20_000_000).unwrap();
     let failing = |s: &Status| {
         let failing = disk_in(s, &disk).unwrap().failing.clone()?;
-        (failing.why.contains("larger than any pack")).then_some(failing.since_ms)
+        (failing.kind == FailingKind::Unchecked).then_some(failing)
     };
     let status = status_until(&mut t.client, |s| failing(s).is_some()).await;
-    let since_ms = failing(&status);
+    let since_ms = failing(&status).unwrap().since_ms;
+    let id = disk_in(&status, &disk).unwrap().id.clone();
+    // A pack of the lost Device's goes, which no check can tell now.
+    for pack in &t.packs[0] {
+        std::fs::remove_file(pack).unwrap();
+    }
 
-    // Packs are put there all the same, and what fails stays shown, since
-    // the same time.
+    // Packs are put there all the same, and what fails stays shown since the
+    // same time, check after check.
     let folder = disk.with_file_name("new-watched");
+    let mut tries = Vec::new();
     for n in 1..=3 {
         let there = data_packs(&disk);
+        let since = Instant::now();
         std::fs::write(folder.join(format!("{n}.jpg")), [n; 5000]).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while data_packs(&disk).is_subset(&there) {
-            assert!(Instant::now() < deadline, "no pack was put");
-            assert_eq!(failing(&t.client.status().await.unwrap()), since_ms);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // A check has run since the put, as it finds a pack of its own gone.
-        for pack in data_packs(&disk).difference(&there) {
-            std::fs::remove_file(pack).unwrap();
-        }
         put_beyond(&disk, &there).await;
-        assert_eq!(failing(&t.client.status().await.unwrap()), since_ms);
+        assert!(since.elapsed() < Duration::from_secs(15), "put only late");
+        // Each check that fails says anew when the next one is.
+        let mut next = None;
+        while tries.len() < usize::from(n) {
+            assert!(since.elapsed() < Duration::from_secs(60), "not tried again");
+            let status = t.client.status().await.unwrap();
+            let failing = failing(&status).expect("still failing");
+            assert_eq!(failing.since_ms, since_ms);
+            if let Some(ms) = failing.retry_ms.filter(|&ms| next != Some(ms))
+                && next.replace(ms).is_some()
+            {
+                tries.push(ms);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
-    let id = disk_in(&status, &disk).unwrap().id.clone();
+    // They come after 100 ms, then twice the wait each time: the last of
+    // these is the fourth at least.
+    let [.., before, last] = tries[..] else {
+        unreachable!()
+    };
+    assert!(last - before >= 800, "{tries:?}");
+    // It is an Alert by now, that says what does not work.
+    let status = status_until(&mut t.client, |s| !s.alerts.is_empty()).await;
+    let [alert] = &status.alerts[..] else {
+        panic!("{:#?}", status.alerts)
+    };
+    assert_eq!(
+        (alert.kind, alert.since_ms),
+        (AlertKind::StoreFailing, since_ms)
+    );
+    let what = format!(
+        "The Copies in {} (local disk) cannot be checked",
+        disk.display()
+    );
+    assert_eq!(alert.what, what);
     assert!(stores_of(&mut t.client, &t.tax).await[&t.id].contains(&id));
 
-    // It reads again: a check goes through, and shows it well.
+    // It reads again: a check goes through, shows it well, and finds the
+    // Copy lost.
     std::fs::remove_file(&unread).unwrap();
+    until_lost(&mut t.client, &t.tax, &t.id, &disk).await;
     status_until(&mut t.client, |s| {
         disk_in(s, &disk).unwrap().failing.is_none()
     })

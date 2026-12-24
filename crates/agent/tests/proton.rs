@@ -5848,10 +5848,8 @@ async fn while_proton_fails_to_give_a_catalog_copy_it_shows_so_and_still_takes_a
     std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
     let failing = |s: &Status| {
         let failing = proton_of(s).failing.clone()?;
-        failing
-            .why
-            .contains("no answer")
-            .then_some(failing.since_ms)
+        let unread = failing.kind == FailingKind::Unchecked && failing.why.contains("no answer");
+        unread.then_some(failing.since_ms)
     };
     let mut client = t._agent.client().await;
     let status = status_until(&mut client, |s| failing(s).is_some()).await;
@@ -5867,17 +5865,32 @@ async fn while_proton_fails_to_give_a_catalog_copy_it_shows_so_and_still_takes_a
     let store = store_of(&t.home, true).to_string();
     let checked = kept_check(&kept, &store);
 
-    // A new File's pack is put all the same, and counts.
+    // The check is tried again 200 ms after it first failed, then twice as
+    // long each time: of six tries more the last comes 6.4 s after the
+    // fifth, and that 3.2 s after the fourth, where one every 200 ms would
+    // take 1.2 s. Each try lists twice, and so may each put.
+    until("6 tries more", || ran()[0] >= before[0] + 6).await;
+    let took = since.elapsed();
+    let [tries, listed, put] = std::array::from_fn(|n| ran()[n] - before[n]);
+    assert!(
+        took > Duration::from_millis(9_600) && listed <= 2 * (tries + put) + 2,
+        "{tries} tries, {listed} listings and {put} uploads in {took:?}"
+    );
+
+    // A new File's pack is put all the same, not only once the check is
+    // tried again 12.8 s later, and counts.
     let there = packs(&t.dirs.proton());
     let folder = t.home.with_file_name("new-watched");
     std::fs::create_dir(&folder).unwrap();
     let (file, content) = (folder.join("photo.jpg"), noise(100_000, 1));
     std::fs::write(&file, &content).unwrap();
     client.add(&folder).await.unwrap();
+    let saved = Instant::now();
     let counted = || copies(&t.home).iter().sum::<usize>();
     until("the new Copy", || counted() == 4).await;
+    assert!(saved.elapsed() < Duration::from_secs(10), "put only late");
     let mut new = packs(&t.dirs.proton());
-    new.retain(|pack| !there.contains(pack));
+    new.retain(|pack| !there.contains(pack) && !pack.0.starts_with("mail-"));
     let [(name, whole)] = &new[..] else {
         panic!("one pack for one File")
     };
@@ -5893,23 +5906,13 @@ async fn while_proton_fails_to_give_a_catalog_copy_it_shows_so_and_still_takes_a
     };
     pack.damaged(&mut client, &t.dirs).await;
     until("the pack mended", || pack.is_whole()).await;
+    until("the mended Copy", || counted() == 4).await;
     pack.reads_whole(&mut client, &t.dirs).await;
     assert_eq!(failing(&client.status().await.unwrap()), since_ms);
 
-    // Meanwhile the check is tried again 200 ms after it first failed, then
-    // twice as long each time: of five tries more the last comes 3.2 s after
-    // the fourth, and that 1.6 s after the third, where one every 200 ms
-    // would take 1 s. Each try lists twice, and so may each put.
-    until("5 tries more", || ran()[0] >= before[0] + 5).await;
-    let took = since.elapsed();
-    let [tries, listed, put] = std::array::from_fn(|n| ran()[n] - before[n]);
-    assert!(
-        took > Duration::from_millis(4_800) && listed <= 2 * (tries + put) + 2,
-        "{tries} tries, {listed} listings and {put} uploads in {took:?}"
-    );
     // No such check counts as done, and nothing is lost. It is said once.
     assert_eq!(kept_check(&kept, &store), checked);
-    until("the mended Copy", || counted() == 4).await;
+    assert_eq!(counted(), 4);
     assert_eq!(failing(&client.status().await.unwrap()), since_ms);
     let said = std::fs::read_to_string(&t.log).unwrap();
     assert_eq!(said.matches("cannot be checked").count(), 1, "{said}");

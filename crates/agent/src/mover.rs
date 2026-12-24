@@ -114,8 +114,8 @@
 //! the Catalog Copies cannot be read, or none can, a Copy that no other map
 //! reads is left as it is. A Store that lists but fails to give one, as on
 //! a read error, is not left out, as it may take puts all the same: it is
-//! shown failing until a check goes through, and Proton Drive's check is
-//! tried again after waits of its own that double (`Worker::unread`).
+//! shown failing until a check goes through, and the check is tried again
+//! after waits of its own that double (`Worker::unread`).
 //!
 //! Proton Drive is checked every `PROTON_CHECK` (a day) instead, the first
 //! time a day after this Device first reached it, so a Proton Store costs
@@ -4222,13 +4222,14 @@ impl Worker {
     }
 
     /// How long until the Store is due to be checked; zero when it is. A
-    /// disk is due at once when it is usable again, or the Device woke.
+    /// disk is due at once when it is usable again, or the Device woke. After
+    /// a check that could not read a Catalog Copy it is due once a wait of
+    /// its own has passed (`unread`).
     fn check_due(&mut self, store: &Reached) -> Duration {
         if matches!(store, Reached::Proton(_)) {
             let left = self.shared.proton_due(self.store, self.check_every);
             // A check that could not list the Store is tried again after
-            // `RETRY`, not at every step, and one that could not read its
-            // Catalog Copies after a wait of its own.
+            // `RETRY`, not at every step.
             return if left.is_zero() {
                 due(self.checked, self.unread_wait.unwrap_or(self.shared.retry))
             } else {
@@ -4244,7 +4245,7 @@ impl Worker {
                 self.checked = None;
             }
         }
-        due(self.checked, self.check_every)
+        due(self.checked, self.unread_wait.unwrap_or(self.check_every))
     }
 
     /// The Vault's packs that `lease`'s Version needs, all closed.
@@ -4610,7 +4611,7 @@ impl Worker {
             self.unread_wait = None;
             if self.shared.health.check_went_through(self.store) {
                 eprintln!(
-                    "fridrive-agent: the Catalog Copies in Store {} can be read again",
+                    "fridrive-agent: the Copies in Store {} can be checked again",
                     self.store
                 );
             }
@@ -4885,9 +4886,8 @@ impl Worker {
     /// A check listed the Store, which then failed to give a Catalog Copy,
     /// for `why`. One that is there is not left out, as it may take puts
     /// and give other packs all the same: it is shown failing until a check
-    /// goes through, whatever is put meanwhile. On Proton Drive the check is
-    /// tried again after `RETRY`, then twice as long each time, up to an
-    /// hour; on a disk at its usual time.
+    /// goes through, whatever is put meanwhile. The check is tried again
+    /// after `RETRY`, then twice as long each time, up to an hour.
     fn unread(&mut self, store: &Reached, why: &fridrive_store::Error) {
         match store.reach() {
             // The Agent stops: nothing is known of the Store.
@@ -4897,15 +4897,13 @@ impl Worker {
         }
         let wait = backoff(self.unread_wait, self.shared.retry);
         self.unread_wait = Some(wait);
-        let next = match store {
-            Reached::Proton(_) => wait,
-            Reached::Disk(_) => self.check_every,
-        };
-        let why =
-            format!("its Copies cannot be checked, as a Catalog Copy there fails to read: {why}");
-        let retry_ms = now_ms() + next.as_millis() as u64;
+        let why = format!("a Catalog Copy there fails to read: {why}");
+        let retry_ms = now_ms() + wait.as_millis() as u64;
         if self.shared.health.check_failed(self.store, &why, retry_ms) {
-            eprintln!("fridrive-agent: Store {}: {why}", self.store);
+            eprintln!(
+                "fridrive-agent: the Copies in Store {} cannot be checked: {why}",
+                self.store
+            );
         }
     }
 

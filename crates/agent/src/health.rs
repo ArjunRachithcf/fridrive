@@ -386,7 +386,7 @@ impl Health {
     pub fn check_failed(&self, store: StoreId, why: &str, retry_ms: u64) -> bool {
         self.change(|kept| {
             let mut outage = kept.checks.remove(&store.to_string());
-            let news = failed(&mut outage, FailingKind::Other, why);
+            let news = failed(&mut outage, FailingKind::Unchecked, why);
             let mut outage = outage.expect("set");
             outage.retry_ms = Some(retry_ms);
             kept.checks.insert(store.to_string(), outage);
@@ -767,6 +767,37 @@ mod tests {
         health.store_put_failed(store);
         assert!(health.store_reached(store));
         assert!(!Health::open(path).put_failing(store));
+    }
+
+    #[test]
+    fn a_failed_check_is_kept_since_it_began_until_one_goes_through() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let store = StoreId::new();
+        let kept = serde_json::json!({"since_ms": 1, "kind": "unchecked", "why": "no answer"});
+        std::fs::write(
+            &path,
+            serde_json::json!({"checks": {store.to_string(): kept}}).to_string(),
+        )
+        .unwrap();
+        let health = Health::open(path);
+        assert!(!health.check_failed(store, "no answer", now_ms() + 60_000));
+        assert!(health.store(store).unwrap().retry_ms.is_some());
+
+        // A put that fails is what is said, with no later beginning; used
+        // again, the Store still cannot be checked.
+        let full = fridrive_store::Error::Unusable(fridrive_store::Unusable::Full, "full".into());
+        assert!(health.store_failed(store, &full));
+        let failing = |kind| {
+            let failing = health.store(store).unwrap();
+            assert_eq!((failing.kind, failing.since_ms), (kind, 1));
+        };
+        failing(FailingKind::Full);
+        assert!(health.store_reached(store));
+        failing(FailingKind::Unchecked);
+
+        assert!(health.check_went_through(store));
+        assert_eq!(health.store(store), None);
     }
 
     #[test]
