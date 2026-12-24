@@ -165,13 +165,13 @@ if lost_versions.contains(&copy.version)
    ```
 
    (Take `all_held` first; `names` borrows `self`.) An empty file has no chunks, is not unplaced, and is still skipped, which is right.
-2. A pack another Vault put is checked for its length as well as its name. `mapped_into` looks only at names. Add to `PackMap` (`crates/vault/src/lib.rs`, near 215) a public call that gives, for each pack it maps, the pack's name and the least length it must have (the largest `offset + len` of its chunks). In `Worker::lost`, a pack the Store lists shorter than a map needs counts as not held for the `mapped_into` check against the Store's maps. `mapped_into` itself does not change.
-3. The maps read from the Store's Catalog Copies are kept between checks. Today they are read at most once per check, and only when needed; after this change a recovered Device needs them at every check (every 10 minutes on a disk), and reading means decrypting whole Catalog Copies. Keep in the `Worker` the maps last read and the names of the `catalog-…` packs of other Vaults the Store listed then (their names carry the Vault id; this Vault's own are left out, since its own map comes from the Vault). Read again only when that set of names differs. A read that passes a Copy over (`passed_over` not empty) keeps nothing and, as today, leaves the Store unchecked this time.
+2. A pack another Vault put is checked for its length as well as its name, chunk by chunk. A mapped chunk is held when the Store lists its pack and the chunk ends within the length listed; a Copy is lost only when one of its chunks is held in no way any map gives, this Vault's own map and the Store's taken together. So a pack cut short costs only the Copies of Versions with a chunk cut off, and a Copy that can still be read is never recorded lost. `fridrive_vault::all_mapped_into` (`crates/vault/src/lib.rs`) is given the length the Store lists for a pack instead of whether it lists it; no other public call is needed.
+3. The maps read from the Store's Catalog Copies are kept between checks. Today they are read at most once per check, and only when needed; after this change a recovered Device needs them at every check (every 10 minutes on a disk), and reading means decrypting whole Catalog Copies. Keep in the `Worker` the maps last read and the names of the `catalog-…` packs of other Vaults the Store listed then (their names carry the Vault id; this Vault's own are left out, since its own map comes from the Vault). Read again only when that set of names differs. A read that passes a Catalog Copy over (`passed_over` not empty), or finds none that reads, keeps nothing: the Copies the maps that did read place whole are told, the rest are left as they are, the log says so once, and the check counts as done, so Proton Drive is asked again only at the next one.
 
 **Edge cases.**
 
 - A Version whose content in the Catalog does not parse: `pack_names` gives `None` and it is passed over, as ADR 0029 decision 9 has it. Unchanged.
-- A Store whose Catalog Copies cannot all be read: not checked this time, as today, so nothing is recorded lost on a doubt.
+- A Store whose Catalog Copies cannot all be read: a Copy that no map read places whole is left as it is (point 3), so nothing is recorded lost on a doubt.
 - A Copy that waits for its Catalog Copy (`Placement::unmapped`) is checked like any other, as today.
 - This Device's own Versions, all in its own packs: the path taken is the same as before, so nothing gets slower for a Device that never recovered.
 - Proton: the check runs once a day (`PROTON_CHECK`), so a pack gone from Proton is seen within a day. That is as for own packs.
@@ -239,9 +239,10 @@ async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch
 Also:
 
 - The same with only one of the two disks emptied: that disk's Copy is recorded lost, the other's still counts.
-- The same with one pack on one disk cut one byte short instead of deleted (`File::set_len`): that disk's Copy is recorded lost (point 2).
-- A Vault test for the new `PackMap` call: the least length of each mapped pack is the end of its last chunk.
-- An Agent test that the Store's Catalog Copies are not read again while their names are unchanged, shown from outside: after the first check has run, cut one `catalog-…` pack of the lost Device short (its name stays), then delete a data pack. The next check still records that Copy lost, which it could not if it had to read the Catalog Copies again (a Store whose Catalog Copies cannot all be read is not checked).
+- Two Versions in one pack, cut one byte short: the Copy whose last chunk is cut is recorded lost, the other still counts and `fri get` still reads it (point 2).
+- A Vault test for `all_mapped_into`: from a pack cut short, it tells whole just the Versions that still read from it.
+- Proton tests (`proton.rs`) that count the CLI's calls: with a Catalog Copy left half put, and with none that reads, a check is not run again before its interval, and nothing is recorded lost.
+- An Agent test that the Store's Catalog Copies are not read again while their names are unchanged, shown from outside: after the first check has run, cut one `catalog-…` pack of the lost Device short (its name stays), then delete a data pack. The next check still records that Copy lost, which it could not if it had to read the Catalog Copies again (a Copy is not recorded lost while a Catalog Copy cannot be read).
 
 **ADRs and docs.** ADR 0009 says the Rule "counts only what the Stores hold": add one sentence that a recovered Device checks the Copies it took over against the maps in the Stores' Catalog Copies. The `mover.rs` module docs where they describe the check.
 
@@ -251,7 +252,7 @@ Also:
 
 - [ ] The test above fails on 91439d8 and passes
 - [ ] One emptied disk loses only its own Copies
-- [ ] A pack cut short in a Store, put by another Vault, costs its Copies there
+- [ ] A pack cut short in a Store, put by another Vault, costs there the Copies with a chunk cut off, and no other
 - [ ] A Device that never recovered runs the same checks as before; the existing `recover.rs`, `copies.rs` and `proton.rs` tests pass unchanged
 - [ ] The Store's Catalog Copies are read once while unchanged, not at every check
 
@@ -571,9 +572,9 @@ Also:
 
 **Decided.**
 
-1. **`fri trash [<text>]`** lists the Files in the Trash, or those whose path holds the text: one line each, the time it went to the Trash as `fri versions` shows times, the size, the path. Sorted by path, as the Agent gives them, read page by page. With none: "The Trash is empty." or "No File in the Trash has a path holding {text:?}". A last line when any are listed: "`fri restore <file or folder> --at <time>` puts them back; `--at now` takes each File's newest Version."
+1. **`fri trash [<text>]`** lists the Files in the Trash, or those whose path holds the text: one line each, the time it went to the Trash as `fri versions` shows times, the size, the path. Sorted by path, as the Agent gives them, read page by page. With none: "The Trash is empty." or "No File in the Trash has a path holding {text:?}". A last line when any are listed: "`fri restore <file or folder> --at now` puts them back; a folder restored to a time gets back only what went to the Trash after it."
 2. **`--at now`** is accepted by `fri restore` wherever a time is, and means this moment.
-3. **`fri restore <folder> --at <time>`.** When the path given names no File (the Agent answers `NoSuchFile`) `fri` reads the Files whose path lies below it, both those in the Trash and those not, by paging through `files` with and without `trashed` (give the folder's path as `query` to narrow the pages, then keep only paths that have the folder as a prefix, component by component, compared as bytes). If there are none, today's error stands. Otherwise it restores each in turn with the same `at_ms` and prints one summary:
+3. **`fri restore <folder> --at <time>`.** Unless a regular file stands at the path given, `fri` first reads the Files whose path lies below it, both those in the Trash and those not, by paging through `files` with and without `trashed` (give the folder's path as `query` to narrow the pages, then keep only paths that have the folder as a prefix, component by component, compared as bytes). If there are none, the path is restored as one File, as today, with today's error. A File in the Trash that once had the folder's own path stays there, and the summary says so. A folder above the watched folders restores what lies below it in each of them. A path that now leads elsewhere through a symbolic link is refused, as the Agent would restore another File. A File already in the Trash at the time given (`trashed_ms` at or before it) stays there; `--at now` brings back every File below the folder. It restores each of the others in turn with the same `at_ms` and prints one summary:
 
    ```
    Restored /home/u/Tax to 2026-12-01 09:00:00.000:
@@ -581,13 +582,14 @@ Also:
       12 Files restored to an earlier Version
      180 Files already as they were then
        3 Files first saved after that time, left as they are
+      12 Files already in the Trash then, left there
    2 Files could not be restored:
      /home/u/Tax/a.pdf: <the Agent's reason>
      /home/u/Tax/b.pdf: <the Agent's reason>
    ```
 
    Lines with a count of zero are left out. A File refused with `NoSuchVersion` counts as "first saved after that time". Any other refusal is listed with the Agent's message and counts as could not be restored; `fri` ends with exit status 1 when there is at least one, after trying all. Nothing asks for a yes: a restore never loses anything, as what is there is recorded as a Version first (the module docs of `folders.rs`).
-4. A path that names a File behaves exactly as today.
+4. A path that names a File behaves exactly as today, unless no regular file stands there and other Files lie below it: then it is a folder (point 3).
 
 **Edge cases.**
 
@@ -600,7 +602,7 @@ Also:
 **Tests.** In `crates/agent/tests/restore.rs`, driving the client as `fri` does, and `fri`'s own tests for the rendering:
 
 - A watched folder with a sub-folder of three Files; the sub-folder is deleted; listing the Trash gives the three with their times; restoring the sub-folder `--at now` puts all three back with their contents, and the summary says "3 Files put back from the Trash".
-- One File of the folder edited after time T, one deleted after T, one created after T, one unchanged: restoring the folder at T gives one "restored to an earlier Version", one "put back", one "first saved after that time", one "already as they were", and the created File is untouched on disk.
+- One File of the folder edited after time T, one deleted before T, one deleted after T, one created after T, one unchanged: restoring the folder at T gives one "restored to an earlier Version", one "already in the Trash then", one "put back", one "first saved after that time", one "already as they were", and the created File is untouched on disk; `--at now` then puts back the one deleted before T.
 - A folder with no File below it gives today's error.
 - A File that cannot be restored (make its folder read-only; skip as root) is listed, the others are still restored, and the exit status is 1.
 - `fri trash` with a text narrows the list; an empty Trash prints its line.

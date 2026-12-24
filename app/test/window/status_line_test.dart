@@ -276,6 +276,26 @@ void main() {
     );
   });
 
+  test('a Store whose copies cannot be checked is not said to be away', () {
+    final store = _disk('b', failing: _failing('unchecked'));
+    final waiting = said({
+      'stores': [store],
+    }).single;
+    expect(
+      waiting.title,
+      'FriDrive cannot check the copies on the disk at /media/b now',
+    );
+    expect(waiting.details.last, contains('New copies are still put there'));
+    final alerted = said({
+      'stores': [store],
+      'alerts': [_alert('store_failing', store: 'b')],
+    }).single;
+    expect(
+      alerted.title,
+      'The copies on the disk at /media/b cannot be checked',
+    );
+  });
+
   test('what would save a Store is said first, however grave it is', () {
     for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
       for (final (why, remedy) in [
@@ -637,6 +657,11 @@ void main() {
       expect((down.tone, down.short), (tone, short));
       expect(down.details, isNotEmpty);
     }
+    expect(
+      line(const Down(NotRunning('/s'))).details.last,
+      'If it should be running, type “fri status” in a terminal to see why it '
+      'is not.',
+    );
     expect(line(const Connecting()).tone, Tone.quiet);
     expect(line(live({'health': 'no_library'})).tone, Tone.quiet);
   });

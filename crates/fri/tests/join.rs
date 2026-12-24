@@ -464,7 +464,18 @@ fn removing_a_device_or_a_stores_only_copies_asks_for_a_yes() {
     assert_eq!(other_device(&b).as_deref(), Some(a_key.as_str()));
     let out = fri(&b, &["devices", "remove", "--yes", &a_key[..8]]);
     assert!(out.status.success(), "{}", text(out.stderr));
-    assert!(text(out.stdout).contains(&format!("Removed Device {a_key}")));
+    // With --yes nothing is asked, and what it does not do is said after.
+    let asked = text(out.stderr);
+    assert!(!asked.contains("lock it out"), "{asked}");
+    let said = text(out.stdout);
+    assert!(said.contains(&format!("Removed Device {a_key}")), "{said}");
+    assert!(
+        said.ends_with(
+            "\nIt still holds the Library's key. If it was lost or stolen, end its Proton \
+             Drive session in your Proton account's settings.\n"
+        ),
+        "{said}"
+    );
     assert_eq!(other_device(&b), None);
 
     // A's Vault is gone with it: the disk holds the Version's only Copy.

@@ -50,10 +50,15 @@ impl Drop for RunningAgent {
 
 /// Starts a real Agent with a Library watching `folder`.
 fn watching(home: &Path, folder: &Path) -> RunningAgent {
+    watching_with(home, folder, &[])
+}
+
+fn watching_with(home: &Path, folder: &Path, env: &[(&str, &Path)]) -> RunningAgent {
     let agent = RunningAgent(
         Command::new(agent_exe())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
     );
@@ -196,4 +201,435 @@ fn a_file_whose_name_is_not_utf8_is_listed_readably_and_restored() {
     ]));
     assert!(said.contains("caf\u{FFFD}.txt"), "{said}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+}
+
+/// Runs `fri` until what it says satisfies `done`.
+fn wait_until(home: &Path, args: &[&str], done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let said = ok(fri(home, args));
+        if done(&said) {
+            return said;
+        }
+        assert!(Instant::now() < deadline, "{args:?} still says {said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A home, and a watched folder with these files in it, below `Tax`.
+/// Resolved, as the Agent keeps paths.
+fn with_tax(files: &[&str]) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (home, folder) = (real.join("home"), real.join("watched"));
+    let tax = folder.join("Tax");
+    for file in files {
+        let file = tax.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{} at first", file.display())).unwrap();
+    }
+    (root, home, folder, tax)
+}
+
+#[test]
+fn a_deleted_folder_is_listed_in_the_trash_and_put_back_whole() {
+    let files = ["a.pdf", "b.pdf", "2025/c.pdf"];
+    let (_root, home, folder, tax) = with_tax(&files);
+    // Beside it, with a path that only starts the same.
+    let beside = folder.join("Taxes.txt");
+    std::fs::write(&beside, "beside").unwrap();
+    let _agent = watching(&home, &folder);
+    assert_eq!(ok(fri(&home, &["trash"])), "The Trash is empty.\n");
+
+    std::fs::remove_dir_all(&tax).unwrap();
+    std::fs::remove_file(&beside).unwrap();
+    // Four Files and the line that says how to put them back.
+    let listed = wait_until(&home, &["trash"], |said| said.lines().count() == 5);
+    let lines: Vec<&str> = listed.lines().collect();
+    let mut paths = files.map(|f| tax.join(f)).to_vec();
+    paths.push(beside.clone());
+    paths.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    for (line, path) in lines.iter().zip(&paths) {
+        let versions = ok(fri(&home, &["versions", path.to_str().unwrap()]));
+        assert!(
+            versions.contains(&format!("(in the Trash since {})", &line[..23])),
+            "{line} but {versions}"
+        );
+        assert!(line.contains(" bytes  "), "{line}");
+        assert!(line.ends_with(path.to_str().unwrap()), "{listed}");
+    }
+    assert_eq!(
+        lines[4],
+        "`fri restore <file or folder> --at now` puts them back; a folder restored to a \
+         time gets back only what went to the Trash after it."
+    );
+
+    // Whatever its case, as `fri files` narrows its list.
+    let narrowed = ok(fri(&home, &["trash", "C.PDF"]));
+    assert_eq!(narrowed.lines().count(), 2, "{narrowed}");
+    assert!(narrowed.contains("2025/c.pdf"), "{narrowed}");
+    assert_eq!(
+        ok(fri(&home, &["trash", "nowhere"])),
+        "No File in the Trash has a path holding \"nowhere\"\n"
+    );
+
+    // Given from beside it, with a slash at its end.
+    let out = Command::new(env!("CARGO_BIN_EXE_fri"))
+        .env("FRIDRIVE_HOME", &home)
+        .env("TZ", "UTC")
+        .current_dir(&folder)
+        .args(["restore", "Tax/", "--at", "now"])
+        .output()
+        .unwrap();
+    let said = ok(out);
+    let (first, rest) = said.split_once('\n').unwrap();
+    assert!(
+        first.starts_with(&format!("Restored {} to 20", tax.display())),
+        "{said}"
+    );
+    assert_eq!(rest, "    3 Files put back from the Trash\n");
+    for file in files.map(|f| tax.join(f)) {
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{} at first", file.display())
+        );
+    }
+    assert!(!beside.exists());
+
+    // Again, as after one that was stopped midway: nothing is left to do.
+    let said = ok(fri(
+        &home,
+        &["restore", tax.to_str().unwrap(), "--at", "now"],
+    ));
+    assert!(
+        said.ends_with(":\n    3 Files already as they were then\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_folder_restored_to_a_time_says_what_became_of_each_file() {
+    let (_root, home, folder, tax) = with_tax(&["edited", "deleted", "same"]);
+    let _agent = watching(&home, &folder);
+    let path = |name: &str| tax.join(name).to_str().unwrap().to_owned();
+    let at = ["edited", "deleted", "same"]
+        .map(|name| listed_times(&home, &tax.join(name)).remove(0))
+        .into_iter()
+        .max()
+        .unwrap();
+
+    std::fs::write(tax.join("edited"), "edited since").unwrap();
+    std::fs::remove_file(tax.join("deleted")).unwrap();
+    std::fs::write(tax.join("created"), "created since").unwrap();
+    wait_for_versions(&home, &tax.join("edited"), 2);
+    wait_until(&home, &["trash"], |said| said.contains(&path("deleted")));
+    wait_until(&home, &["files"], |said| said.contains(&path("created")));
+
+    let said = ok(fri(&home, &["restore", tax.to_str().unwrap(), "--at", &at]));
+    assert_eq!(
+        said,
+        format!(
+            "Restored {} to {at}:\n    \
+             1 File put back from the Trash\n    \
+             1 File restored to an earlier Version\n    \
+             1 File already as it was then\n    \
+             1 File first saved after that time, left as it is\n",
+            tax.display()
+        )
+    );
+    for name in ["edited", "deleted", "same"] {
+        assert_eq!(
+            std::fs::read_to_string(tax.join(name)).unwrap(),
+            format!("{} at first", path(name))
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(tax.join("created")).unwrap(),
+        "created since"
+    );
+    // What it replaced stays in history.
+    assert_eq!(listed_times(&home, &tax.join("edited")).len(), 3);
+}
+
+#[test]
+fn a_file_that_cannot_be_restored_is_named_and_stops_no_other() {
+    let (_root, home, folder, tax) = with_tax(&["a", "b", "c"]);
+    let _agent = watching(&home, &folder);
+    std::fs::remove_dir_all(&tax).unwrap();
+    wait_until(&home, &["trash"], |said| said.lines().count() == 4);
+    // A folder stands where one of them was.
+    std::fs::create_dir_all(tax.join("b")).unwrap();
+
+    let out = fri(&home, &["restore", tax.to_str().unwrap(), "--at", "now"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stdout).unwrap();
+    let b = tax.join("b");
+    let expected = format!(
+        "    2 Files put back from the Trash\n\
+         1 File could not be restored:\n  {}: {} is no longer a file",
+        b.display(),
+        b.display()
+    );
+    assert!(said.contains(&expected), "{said}");
+    assert!(tax.join("a").is_file() && b.is_dir() && tax.join("c").is_file());
+}
+
+#[test]
+fn a_folder_with_no_file_below_it_is_refused_as_a_file_fridrive_does_not_know() {
+    let (_root, home, folder, tax) = with_tax(&["a"]);
+    std::fs::create_dir(folder.join("empty")).unwrap();
+    let _agent = watching(&home, &folder);
+
+    for name in ["empty", "Ta"] {
+        let given = folder.join(name);
+        let out = fri(&home, &["restore", given.to_str().unwrap(), "--at", "now"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let expected = format!("fri: FriDrive has no File at {}", given.display());
+        assert!(err.starts_with(&expected), "{err}");
+    }
+    assert!(tax.join("a").is_file());
+}
+
+/// `--at now` is each File's newest Version, also one timed later than
+/// this Device's clock, as another whose clock is ahead records them: the
+/// one before it never takes its place.
+#[test]
+fn now_takes_the_newest_version_even_when_its_time_is_ahead() {
+    let (root, home, folder, tax) = with_tax(&["a"]);
+    let clock = root.path().join("clock");
+    std::fs::write(&clock, "0").unwrap();
+    let _agent = watching_with(&home, &folder, &[("FRIDRIVE_TEST_CLOCK_FILE", &clock)]);
+    std::fs::write(&clock, "600000").unwrap();
+    std::fs::write(tax.join("a"), "newest").unwrap();
+    wait_for_versions(&home, &tax.join("a"), 2);
+
+    for given in [tax.join("a"), tax.clone()] {
+        ok(fri(
+            &home,
+            &["restore", given.to_str().unwrap(), "--at", "now"],
+        ));
+        assert_eq!(std::fs::read_to_string(tax.join("a")).unwrap(), "newest");
+    }
+}
+
+/// A File called `name` in the watched folder is deleted, and later a
+/// folder of that name with three Files in it.
+fn a_file_then_a_folder_deleted(home: &Path, folder: &Path, name: &str) -> PathBuf {
+    let at = folder.join(name);
+    std::fs::remove_file(&at).unwrap();
+    wait_until(home, &["trash"], |said| said.lines().count() == 2);
+    std::fs::create_dir(&at).unwrap();
+    for file in ["a", "b", "c"] {
+        std::fs::write(at.join(file), file).unwrap();
+    }
+    wait_until(home, &["files"], |said| said.lines().count() == 3);
+    std::fs::remove_dir_all(&at).unwrap();
+    wait_until(home, &["trash"], |said| said.lines().count() == 5);
+    at
+}
+
+fn restored_now(home: &Path, given: &Path) -> (Option<i32>, String) {
+    restored(home, given, "now")
+}
+
+/// `fri restore <given> --at <at>`, its exit status and what it says after
+/// the line with the time.
+fn restored(home: &Path, given: &Path, at: &str) -> (Option<i32>, String) {
+    let out = fri(home, &["restore", given.to_str().unwrap(), "--at", at]);
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    let rest = said.split_once('\n').map(|(_, rest)| rest.to_owned());
+    (out.status.code(), rest.unwrap_or(said))
+}
+
+#[test]
+fn a_folder_that_once_was_a_file_is_put_back_as_the_folder() {
+    let (_root, home, folder, _) = with_tax(&[]);
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Tax"), "a file").unwrap();
+    let _agent = watching(&home, &folder);
+    let tax = a_file_then_a_folder_deleted(&home, &folder, "Tax");
+    let left = format!(
+        "The File once at {} itself stays in the Trash: other Files lie below that path\n",
+        tax.display()
+    );
+
+    let (code, said) = restored_now(&home, &tax);
+    assert_eq!(said, format!("    3 Files put back from the Trash\n{left}"));
+    assert_eq!(code, Some(0));
+    for file in ["a", "b", "c"] {
+        assert_eq!(std::fs::read_to_string(tax.join(file)).unwrap(), file);
+    }
+}
+
+#[test]
+fn a_folder_on_the_disk_that_once_was_a_file_is_restored() {
+    let (_root, home, folder, _) = with_tax(&[]);
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Doc"), "a file").unwrap();
+    let _agent = watching(&home, &folder);
+    let doc = a_file_then_a_folder_deleted(&home, &folder, "Doc");
+    std::fs::create_dir(&doc).unwrap();
+
+    let (code, said) = restored_now(&home, &doc);
+    assert_eq!(
+        said,
+        format!(
+            "    3 Files put back from the Trash\n\
+             The File once at {} itself stays in the Trash: other Files lie below that path\n",
+            doc.display()
+        )
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(std::fs::read_to_string(doc.join("b")).unwrap(), "b");
+}
+
+#[test]
+fn a_file_never_takes_the_place_of_a_folder_restored_with_it() {
+    let (_root, home, folder, _) = with_tax(&[]);
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Tax"), "a file").unwrap();
+    let _agent = watching(&home, &folder);
+    let tax = a_file_then_a_folder_deleted(&home, &folder, "Tax");
+
+    let (code, said) = restored_now(&home, &folder);
+    assert_eq!(
+        said,
+        format!(
+            "    3 Files put back from the Trash\n\
+             1 File could not be restored:\n  \
+             {}: other Files lie below this path, which cannot be both a file and a folder\n",
+            tax.display()
+        )
+    );
+    assert_eq!(code, Some(1));
+    for file in ["a", "b", "c"] {
+        assert_eq!(std::fs::read_to_string(tax.join(file)).unwrap(), file);
+    }
+}
+
+/// A symbolic link where a folder was leads to another File, which is not
+/// restored in the name of the one in the Trash.
+#[test]
+fn a_file_behind_a_symbolic_link_is_not_restored_for_the_one_in_the_trash() {
+    let (_root, home, folder, tax) = with_tax(&["old/a"]);
+    let other = folder.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("a"), "first").unwrap();
+    let _agent = watching(&home, &folder);
+    let at = [other.join("a"), tax.join("old/a")]
+        .map(|file| listed_times(&home, &file).remove(0))
+        .into_iter()
+        .max()
+        .unwrap();
+    std::fs::write(other.join("a"), "second").unwrap();
+    wait_for_versions(&home, &other.join("a"), 2);
+    std::fs::remove_dir_all(tax.join("old")).unwrap();
+    wait_until(&home, &["trash"], |said| said.lines().count() == 2);
+    std::os::unix::fs::symlink(&other, tax.join("old")).unwrap();
+
+    let out = fri(&home, &["restore", tax.to_str().unwrap(), "--at", &at]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "1 File could not be restored:\n  {}: this path now leads to {}\n",
+            tax.join("old/a").display(),
+            other.join("a").display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(other.join("a")).unwrap(), "second");
+}
+
+/// A folder restored to a time is as it was then: a File in the Trash by
+/// then, to the millisecond, stays there. `--at now` brings back every one.
+#[test]
+fn a_folder_restored_to_a_time_leaves_what_was_in_the_trash_by_then() {
+    let (_root, home, folder, tax) = with_tax(&["before", "after"]);
+    let _agent = watching(&home, &folder);
+    let given = tax.to_str().unwrap();
+    let deleted = |name: &str| {
+        let file = tax.join(name);
+        std::fs::remove_file(&file).unwrap();
+        let file = file.to_str().unwrap();
+        wait_until(&home, &["trash"], |said| said.contains(file));
+        ok(fri(&home, &["trash", file]))[..23].to_owned()
+    };
+    let at = deleted("before");
+    deleted("after");
+
+    // At the very time it went there.
+    let said = ok(fri(&home, &["restore", given, "--at", &at]));
+    let left = "    1 File already in the Trash then, left there\n";
+    assert_eq!(
+        said,
+        format!("Restored {given} to {at}:\n    1 File put back from the Trash\n{left}")
+    );
+    assert!(tax.join("after").is_file() && !tax.join("before").exists());
+
+    // All that is below was in the Trash then.
+    std::fs::remove_file(tax.join("after")).unwrap();
+    let after = tax.join("after").to_str().unwrap().to_owned();
+    wait_until(&home, &["trash"], |said| said.contains(&after));
+    let (code, said) = restored(&home, &tax, "2100-01-01");
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    2 Files already in the Trash then, left there\n");
+    assert!(!tax.join("before").exists() && !tax.join("after").exists());
+
+    let (code, said) = restored(&home, &tax, "now");
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    2 Files put back from the Trash\n");
+}
+
+/// One millisecond before it went to the Trash, a File was still there.
+#[test]
+fn a_file_that_went_to_the_trash_just_after_the_time_is_put_back() {
+    let (_root, home, folder, tax) = with_tax(&["a"]);
+    let _agent = watching(&home, &folder);
+    std::fs::remove_file(tax.join("a")).unwrap();
+    let listed = wait_until(&home, &["trash"], |said| said.lines().count() == 2);
+    let then: jiff::civil::DateTime = listed[..23].parse().unwrap();
+    let before = then - jiff::SignedDuration::from_millis(1);
+
+    let (code, said) = restored(&home, &tax, &format!("{before:.3}"));
+    assert_eq!(code, Some(0));
+    assert_eq!(said, "    1 File put back from the Trash\n");
+    assert!(tax.join("a").is_file());
+}
+
+/// A file moved to where a folder was is restored with the folder above
+/// it, as by its own path; only what was below that path is refused.
+#[test]
+fn a_file_standing_where_a_folder_was_is_restored_and_those_below_it_refused() {
+    let (_root, home, folder, tax) = with_tax(&["a", "2025/b"]);
+    let letter = folder.join("letter");
+    std::fs::write(&letter, "first").unwrap();
+    let _agent = watching(&home, &folder);
+    let at = [letter.clone(), tax.join("a"), tax.join("2025/b")]
+        .map(|file| listed_times(&home, &file).remove(0))
+        .into_iter()
+        .max()
+        .unwrap();
+    std::fs::write(&letter, "second").unwrap();
+    wait_for_versions(&home, &letter, 2);
+    std::fs::remove_dir_all(&tax).unwrap();
+    wait_until(&home, &["trash"], |said| said.lines().count() == 3);
+    std::fs::rename(&letter, &tax).unwrap();
+    let moved = format!("{}\n", tax.display());
+    wait_until(&home, &["files"], |said| said.ends_with(&moved));
+
+    let (code, said) = restored(&home, &folder, &at);
+    let tax_shown = tax.display();
+    assert_eq!(
+        said,
+        format!(
+            "    1 File restored to an earlier Version\n\
+             2 Files could not be restored:\n  \
+             {tax_shown}/2025/b: a file stands at {tax_shown}\n  \
+             {tax_shown}/a: a file stands at {tax_shown}\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(std::fs::read_to_string(&tax).unwrap(), "first");
 }

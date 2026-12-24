@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fridrive_vault::{Vault, Version};
+use fridrive_vault::{Vault, Version, all_mapped_into, read_packed};
 
 const LIBRARY_KEY: [u8; 32] = [7; 32];
 const MIB: usize = 1024 * 1024;
@@ -953,5 +953,39 @@ fn places_gives_every_pack_a_chunk_is_in_and_writes_count_only_those_adding_one(
     let own = vault.filling().unwrap();
     for packs in vault.places(&fetched).unwrap() {
         assert_eq!(packs, vec![transit[0], own].into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_pack_cut_short_still_holds_the_versions_whose_chunks_end_before_the_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let mut write = |seed| {
+        let key = vault.new_file_key().unwrap();
+        vault.write(&key, noise(1000, seed).as_slice()).unwrap()
+    };
+    let (first, last) = (write(1), write(2));
+    vault.close().unwrap();
+    assert_eq!(vault.packs(&first).unwrap(), vault.packs(&last).unwrap());
+    let pack = vault.pack(vault.packs(&last).unwrap()[0]).unwrap();
+    let maps = [vault.map().unwrap()];
+    let whole = pack.bytes().len();
+    // The bytes of the pack a Store holds, if it lists it, and which of the
+    // two Versions it holds whole.
+    for (held, expected) in [
+        (Some(whole), [true, true]),
+        (Some(whole - 1), [true, false]),
+        (Some(0), [false, false]),
+        (None, [false, false]),
+    ] {
+        let listed = |name: &str| held.filter(|_| name == pack.name()).map(|len| len as u64);
+        let told = all_mapped_into(&[&first, &last], &maps, listed);
+        assert_eq!(told, expected, "{held:?} of {whole} bytes");
+        // Just those can be read from it.
+        let read = [&first, &last].map(|version| {
+            let bytes = |_: &str| Ok(held.map(|len| pack.bytes()[..len].to_vec()));
+            read_packed(&LIBRARY_KEY, version, &maps, bytes, std::io::sink()).is_ok()
+        });
+        assert_eq!(read, expected, "{held:?} of {whole} bytes");
     }
 }

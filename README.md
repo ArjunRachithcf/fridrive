@@ -2,7 +2,11 @@
 
 FriDrive makes all of one person's devices act as one Library: it keeps enough encrypted Copies in the right Stores, removes proven duplicates, keeps history and files paperwork on its own.
 
-Early development. See [`docs/spec.md`](docs/spec.md) for the product spec and [`GLOSSARY.md`](GLOSSARY.md) for the vocabulary.
+FriDrive is a beta for Linux and Mac: keep the backup you have. An Agent on each Device watches the folders you add and keeps a Version of every saved change. It keeps as many encrypted Copies as the Rule asks for, on disks, in Proton Drive and on your other Devices, and syncs the Library between Devices. You can get any Version of a File back, and rebuild the whole Library from its Copies with the Recovery phrase. You work it with the `fri` command line and an app. Merging duplicates and filing paperwork are not built yet.
+
+Start with [the guide](docs/getting-started.md). See [`docs/spec.md`](docs/spec.md) for the product spec and [`GLOSSARY.md`](GLOSSARY.md) for the vocabulary.
+
+To report a security problem, see [`SECURITY.md`](SECURITY.md).
 
 ## The app
 

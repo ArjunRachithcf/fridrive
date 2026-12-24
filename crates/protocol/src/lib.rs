@@ -1639,6 +1639,9 @@ pub enum FailingKind {
     /// Another Device cannot be reached, as when it is asleep or off the
     /// network.
     Unreachable,
+    /// The Store fails to give a Catalog Copy, so the Copies there cannot be
+    /// checked. It is used all the same, and they still count.
+    Unchecked,
     /// Anything else, or a kind this client does not know.
     #[default]
     #[serde(other)]
@@ -1680,8 +1683,9 @@ pub struct Alert {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
-    /// Copies cannot be put in `Alert::store`, for over a day; `why` says
-    /// what the Store answered.
+    /// Copies cannot be put in `Alert::store`, or those there cannot be
+    /// checked (`FailingKind::Unchecked`), for over a day; `why` says what
+    /// the Store answered.
     StoreFailing,
     /// `Alert::store` has not been reached since `since_ms`, and is retired
     /// at `AlertData::retire_ms` at the earliest unless it comes back; the
@@ -4010,11 +4014,28 @@ impl Client {
     /// for `None`), read page by page. An Agent from before paging ignores
     /// `query` and lists every File.
     pub async fn search(&mut self, query: Option<&str>) -> Result<FileList, ClientError> {
+        self.all_files(query, false).await
+    }
+
+    /// Every File in the Trash, or those `query` finds as `search` does,
+    /// read page by page. An Agent from before `ListFiles::trashed` lists
+    /// the others, which are left out: none tells when it went there.
+    pub async fn trash(&mut self, query: Option<&str>) -> Result<FileList, ClientError> {
+        let mut all = self.all_files(query, true).await?;
+        all.files.retain(|f| f.trashed_ms.is_some());
+        Ok(all)
+    }
+
+    async fn all_files(
+        &mut self,
+        query: Option<&str>,
+        trashed: bool,
+    ) -> Result<FileList, ClientError> {
         let mut asked = ListFiles {
             after: None,
             limit: Some(PAGE_MOST),
             query: query.map(str::to_owned),
-            trashed: false,
+            trashed,
         };
         let mut all = self.files_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {

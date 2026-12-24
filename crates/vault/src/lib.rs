@@ -302,38 +302,26 @@ impl PackMap {
     }
 }
 
-/// Whether every chunk of `version` is in a pack that `maps` place it in
-/// and `held` names, by pack name: how a Store's packs are checked for a
-/// Version another Vault wrote there. Only names are looked at.
-pub fn mapped_into(version: &Version, maps: &[PackMap], held: impl Fn(&str) -> bool) -> bool {
-    let mut found: HashSet<&[u8; 32]> = HashSet::new();
-    let wanted: HashSet<&[u8; 32]> = version.chunks.iter().collect();
-    for map in maps {
-        for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
-            if !found.contains(&c.id) && held(&pack_name(&map.vault, c.pack)) {
-                found.insert(&c.id);
-            }
-        }
-    }
-    found.len() == wanted.len()
-}
-
-/// For each of `versions`, whether every chunk of it is in a pack that
-/// `maps` place it in and `held` names, as [`mapped_into`] says, with the
-/// maps read once for all of them.
+/// For each of `versions`, whether a Store holds every chunk of it where one
+/// of `maps` places it: `held` gives the length of a pack the Store lists,
+/// by its name, and a chunk past the end of a pack cut short is not held.
+/// How a Store's packs are checked for Versions another Vault wrote there:
+/// only their names and lengths are looked at, and the maps are read once
+/// for all of the Versions.
 pub fn all_mapped_into(
     versions: &[&Version],
     maps: &[PackMap],
-    held: impl Fn(&str) -> bool,
+    held: impl Fn(&str) -> Option<u64>,
 ) -> Vec<bool> {
     let wanted: HashSet<&[u8; 32]> = versions.iter().flat_map(|v| &v.chunks).collect();
     let mut found: HashSet<&[u8; 32]> = HashSet::new();
-    let mut packs: HashMap<([u8; 16], u32), bool> = HashMap::new();
+    let mut packs: HashMap<([u8; 16], u32), u64> = HashMap::new();
     for map in maps {
         for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
-            let there = *(packs.entry((map.vault, c.pack)))
-                .or_insert_with(|| held(&pack_name(&map.vault, c.pack)));
-            if there {
+            // A pack not listed holds nothing, as no chunk ends at 0.
+            let len = *(packs.entry((map.vault, c.pack)))
+                .or_insert_with(|| held(&pack_name(&map.vault, c.pack)).unwrap_or(0));
+            if u64::from(c.offset) + u64::from(c.len) <= len {
                 found.insert(&c.id);
             }
         }
@@ -3965,6 +3953,26 @@ mod mapped_tests {
         }
     }
 
+    /// Whether every chunk of `version` is in a pack that `maps` place it in
+    /// and `held` gives long enough, told for one Version alone.
+    fn mapped_into(
+        version: &Version,
+        maps: &[PackMap],
+        held: impl Fn(&str) -> Option<u64>,
+    ) -> bool {
+        let mut found: HashSet<&[u8; 32]> = HashSet::new();
+        let wanted: HashSet<&[u8; 32]> = version.chunks.iter().collect();
+        for map in maps {
+            for c in map.chunks.iter().filter(|c| wanted.contains(&c.id)) {
+                let end = u64::from(c.offset + c.len);
+                if held(&pack_name(&map.vault, c.pack)).is_some_and(|len| end <= len) {
+                    found.insert(&c.id);
+                }
+            }
+        }
+        found.len() == wanted.len()
+    }
+
     #[test]
     fn all_mapped_into_answers_as_mapped_into_does_for_each_version() {
         let maps = [map(1, &[(1, 1), (2, 2), (3, 3)]), map(2, &[(3, 1), (4, 2)])];
@@ -3975,7 +3983,7 @@ mod mapped_tests {
             pack_name(&[1; 16], 2),
             pack_name(&[2; 16], 1),
         ];
-        let there = |name: &str| held.iter().any(|h| h == name);
+        let there = |name: &str| held.iter().any(|h| h == name).then_some(1);
         let versions = [
             version(&[1, 2]),
             version(&[1, 3]),

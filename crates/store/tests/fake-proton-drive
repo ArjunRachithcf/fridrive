@@ -32,6 +32,8 @@
 #              while it is there
 #   cut-pack   downloads of packs, not Catalog Copies', leave a byte less
 #              than the file and report it moved, as one cut off
+#   fail-download  downloads of files whose name has the text in it fail,
+#              as when the network goes while the account still lists
 #   draft      files show no finished upload (no active revision)
 #   short      an upload of a pack, not a Catalog Copy's (catalog-*),
 #              leaves its file a byte short and reports it moved, as an
@@ -268,6 +270,10 @@ case "$1 $2" in
       catalog-*) ;;
       *.pack) wait_while "$root/hang-pack" ;;
     esac
+    if [ -e "$root/fail-download" ] && [[ "$5" == *"$(cat "$root/fail-download")"* ]]; then
+      echo "Error: fetch failed (no answer)" >&2
+      exit 1
+    fi
     f=$(resolve "$5") || { transfer 0 0; exit 1; }
     cp "$f" "$6/"
     case "$(basename "$f")" in

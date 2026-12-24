@@ -278,6 +278,7 @@ enum FailingKind {
   full,
   signedOut,
   unreachable,
+  unchecked,
   other,
 }
 
