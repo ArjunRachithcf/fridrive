@@ -915,7 +915,8 @@ impl sealed::Run for VersionIds {
     }
 }
 
-/// Which of `versions` `store` holds a Copy of, a Copy lost left out.
+/// Which of `versions` `store` holds a Copy of, a Copy lost left out:
+/// what it holds, whether that counts or not (`Unreached`).
 pub struct HeldIn {
     pub store: StoreId,
     pub versions: Vec<VersionId>,
@@ -950,14 +951,14 @@ impl Query for HoldersOf {}
 impl sealed::Run for HoldersOf {
     type Output = HashMap<VersionId, Vec<StoreId>>;
     fn run(&self, db: &Connection) -> Result<HashMap<VersionId, Vec<StoreId>>> {
-        let mut stmt = db.prepare_cached(
+        let mut stmt = db.prepare_cached(&format!(
             "SELECT copies.version, copies.store FROM versions
              JOIN copies ON copies.version = versions.id
              JOIN stores ON stores.id = copies.store
              WHERE versions.file = ?1 AND copies.held = 1 AND copies.mapped = 1
-               AND stores.retired_ms IS NULL
-             ORDER BY copies.rowid",
-        )?;
+               AND stores.retired_ms IS NULL AND {REACHED}
+             ORDER BY copies.rowid"
+        ))?;
         let file = joined(db, self.0)?;
         let mut holders: HashMap<_, Vec<_>> = HashMap::new();
         for row in stmt.query_map([file.0.as_slice()], |r| {
@@ -1437,7 +1438,8 @@ impl sealed::Run for LibraryRule {
 }
 
 /// Where every Version's Copies are: each Version of every File, including
-/// Files in the Trash, in the order they were recorded.
+/// Files in the Trash, in the order they were recorded. A Copy in a Store
+/// whose Device was removed is left out (`Unreached`).
 pub struct Placements;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1460,11 +1462,11 @@ impl Query for Placements {}
 impl sealed::Run for Placements {
     type Output = Vec<Placement>;
     fn run(&self, db: &Connection) -> Result<Vec<Placement>> {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT versions.file, versions.id, copies.store, copies.mapped FROM versions
-             LEFT JOIN copies ON copies.version = versions.id AND copies.held = 1
-             ORDER BY versions.seq, copies.rowid",
-        )?;
+             LEFT JOIN copies ON copies.version = versions.id AND copies.held = 1 AND {REACHED}
+             ORDER BY versions.seq, copies.rowid"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 FileId(r.get(0)?),
@@ -1515,10 +1517,10 @@ impl Query for Waiting {}
 impl sealed::Run for Waiting {
     type Output = Vec<WaitingCopy>;
     fn run(&self, db: &Connection) -> Result<Vec<WaitingCopy>> {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT version, store, recorded_ms, recorded_by FROM copies
-             WHERE mapped = 0 AND held = 1 ORDER BY rowid",
-        )?;
+             WHERE mapped = 0 AND held = 1 AND {REACHED} ORDER BY rowid"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(WaitingCopy {
                 version: VersionId(r.get(0)?),
@@ -1527,6 +1529,32 @@ impl sealed::Run for Waiting {
                 recorded_by: r.get::<_, Option<[u8; 32]>>(3)?.map(DeviceId),
             })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Picks the Copies in no Store of a removed Device: one there does not
+/// count until a current Device reaches the Store (ADR 0010), which a Vault
+/// never sees. Read from the tables as they are, so every Device with the
+/// same changes counts the same Copies, whatever order they came in.
+const REACHED: &str = "copies.store NOT IN
+     (SELECT id FROM stores WHERE device IN (SELECT device FROM removed))";
+
+/// Every Copy held in a Store whose Device was removed, by Version and
+/// Store, in the order recorded: it counts nowhere until a current Device
+/// reaches the Store (`Fact::StoreReached`, `Fact::ProtonReached`).
+pub struct Unreached;
+
+impl Query for Unreached {}
+
+impl sealed::Run for Unreached {
+    type Output = Vec<(VersionId, StoreId)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
+        let mut stmt = db.prepare(&format!(
+            "SELECT version, store FROM copies WHERE held = 1 AND NOT ({REACHED})
+             ORDER BY rowid"
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((VersionId(r.get(0)?), StoreId(r.get(1)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -1584,7 +1612,7 @@ fn job_of(r: &rusqlite::Row) -> rusqlite::Result<Job> {
 /// Vault was open, as the Job that keeps it records it. A Copy recorded
 /// otherwise, as by `fri get` or a watched folder, is not one, even after
 /// a Job into that Vault ended unneeded; it is released once the Rule is
-/// met without it.
+/// met without it. The Vault of a removed Device is left out.
 pub struct KeptInVaults;
 
 impl Query for KeptInVaults {}
@@ -1592,11 +1620,11 @@ impl Query for KeptInVaults {}
 impl sealed::Run for KeptInVaults {
     type Output = Vec<(VersionId, StoreId)>;
     fn run(&self, db: &Connection) -> Result<Vec<(VersionId, StoreId)>> {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "SELECT copies.version, copies.store FROM copies
              JOIN stores ON stores.id = copies.store AND stores.kind = ?1
-             WHERE copies.held = 1 AND copies.kept = 1 ORDER BY copies.rowid",
-        )?;
+             WHERE copies.held = 1 AND copies.kept = 1 AND {REACHED} ORDER BY copies.rowid"
+        ))?;
         let rows = stmt.query_map([VAULT], |r| Ok((VersionId(r.get(0)?), StoreId(r.get(1)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1631,7 +1659,8 @@ impl sealed::Run for LostByAnother {
 
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
-/// epoch. A Store holding no Copy is left out.
+/// epoch. A Store holding no Copy is left out, and one whose Device was
+/// removed, whose Copies do not count (`Unreached`).
 pub struct LastCopies;
 
 impl Query for LastCopies {}
@@ -1639,8 +1668,10 @@ impl Query for LastCopies {}
 impl sealed::Run for LastCopies {
     type Output = HashMap<StoreId, u64>;
     fn run(&self, db: &Connection) -> Result<HashMap<StoreId, u64>> {
-        let mut stmt =
-            db.prepare("SELECT store, max(recorded_ms) FROM copies WHERE held = 1 GROUP BY store")?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT store, max(recorded_ms) FROM copies WHERE held = 1 AND {REACHED}
+             GROUP BY store"
+        ))?;
         let rows = stmt.query_map([], |r| Ok((StoreId(r.get(0)?), r.get::<_, i64>(1)? as u64)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

@@ -38,7 +38,7 @@ What counts as unseen: the Store failing and not found there. A disk that is ful
 
 ### A Store whose Device was removed is taken over (#127)
 
-Adding a place whose marker names a Store of a removed Device takes that Store over, with `StoreReached` or `ProtonReached` (ADR 0023), keeping its Copies, instead of refusing it naming a Device that is gone. A Store of a current Device is still refused (ADR 0022 P3).
+Adding a place whose marker names a Store of a removed Device takes that Store over, with `StoreReached` or `ProtonReached` (ADR 0023), keeping its Copies, instead of refusing it naming a Device that is gone. A Store of a current Device is still refused (ADR 0022 P3). Until it is taken over, its Copies do not count (ADR 0010): `fri status` says so under the Store, with how many there are, and retiring it still names the Versions whose only Copy it holds.
 
 ## Effects
 

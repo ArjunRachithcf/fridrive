@@ -325,9 +325,9 @@ class _DevicesPageState extends State<DevicesPage> {
       stores.map(names.taken).join(', ');
 
   static String _unreached(List<TakenStore> stores, Names names) =>
-      'No device reaches ${_all(stores, names)} then, until you add '
-      '${stores.length == 1 ? 'it' : 'each'} on another one. The copies there '
-      'still count.';
+      'No device reaches ${_all(stores, names)} then. The copies there do not '
+      'count until you add ${stores.length == 1 ? 'it' : 'each'} on another '
+      'one.';
 
   /// What [cost] says of Copies, those lost being [on] a Device or a Store,
   /// and how [keeping] the only ones goes, where they need not be lost.

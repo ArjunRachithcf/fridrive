@@ -156,7 +156,8 @@ void main() {
             'kind': 'local_disk',
             'path': '/media/far',
             'device': studio,
-            'last_copy_ms': past(const Duration(days: 1)),
+            'device_removed': true,
+            'copies_unreached': 214,
           },
         ],
       }),
@@ -165,6 +166,13 @@ void main() {
       find.bySemanticsLabel(
         'Devices: Device dddddddd, this device. Other places: far, no device '
         'reaches it.',
+      ),
+      findsOne,
+    );
+    expect(
+      find.text(
+        'Disk at /media/far. The device that used this place was removed. Its '
+        'copies do not count until you add the place on another device.',
       ),
       findsOne,
     );

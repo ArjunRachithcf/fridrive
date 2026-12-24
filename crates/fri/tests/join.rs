@@ -488,3 +488,80 @@ fn removing_a_device_or_a_stores_only_copies_asks_for_a_yes() {
         "{said}"
     );
 }
+
+/// A Device that joins again in its own place reaches none of the Stores
+/// it did, so `fri join` ends with how to add each again.
+#[test]
+fn a_device_joining_again_is_told_to_add_its_stores_again() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let [a, b, disk] = ["a", "b", "disk"].map(|n| root.join(n));
+    std::fs::create_dir(&disk).unwrap();
+    let env = [
+        ("FRIDRIVE_SYNC_MS", "200"),
+        ("FRIDRIVE_CATALOG_WAIT_MS", "0"),
+    ];
+    let _a_agent = start_with(&a, &env);
+    let b_agent = start_with(&b, &env);
+    join(&a, &b);
+    let disk = disk.to_str().unwrap();
+    let out = fri(&b, &["store", "add", "--same-disk", disk]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    drop(b_agent);
+    // B goes on after a backup of its Catalog, which is then put back.
+    let catalog = ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"];
+    let kept = catalog.map(|name| std::fs::read(b.join(name)).ok());
+    let b_agent = start_with(&b, &env);
+    let out = fri(&b, &["rules", "--copies", "5"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    shows_rule(&a, "Every Version keeps at least 5 Copies");
+    drop(b_agent);
+    for (name, kept) in catalog.iter().zip(kept) {
+        let _ = std::fs::remove_file(b.join(name));
+        if let Some(kept) = kept {
+            std::fs::write(b.join(name), kept).unwrap();
+        }
+    }
+    let _b_agent = start_with(&b, &env);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !text(fri(&b, &["status"]).stdout).contains("Health:   stopped") {
+        assert!(Instant::now() < deadline, "B never stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let ticket = after(&text(fri(&a, &["invite"]).stdout), "fri join ");
+    let mut join = Running(
+        fri_command(&b, &["join", &ticket])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut shown = String::new();
+    let mut lines = BufReader::new(join.0.stdout.take().unwrap()).lines();
+    while !shown.contains("Waiting") {
+        shown += &lines.next().expect("`fri join` ended early").unwrap();
+        shown.push('\n');
+    }
+    let code = after(&shown, "fri approve ");
+    let old = after(&shown, "--replacing ");
+    let approve = fri(&a, &["approve", &code, "--replacing", &old]);
+    assert!(approve.status.success(), "{}", text(approve.stderr));
+    let rest: Vec<String> = lines.map(Result::unwrap).collect();
+    assert!(join.0.wait().unwrap().success());
+    let add = format!("  fri store add --same-disk {disk}");
+    assert_eq!(
+        rest[rest.len() - 2..],
+        [
+            "The Stores this Device reached before do not count until it adds them again:",
+            add.as_str(),
+        ],
+        "{rest:#?}"
+    );
+    // As it says: on A they count for nothing, until B adds them.
+    let status = text(fri(&a, &["status"]).stdout);
+    assert!(status.contains("its Device was removed"), "{status}");
+    let out = fri(&b, &["store", "add", "--same-disk", disk]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let status = text(fri(&b, &["status"]).stdout);
+    assert!(!status.contains("its Device was removed"), "{status}");
+}

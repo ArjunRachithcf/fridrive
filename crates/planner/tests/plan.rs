@@ -1623,3 +1623,14 @@ fn a_copy_only_a_removed_device_reaches_frees_no_kept_copy() {
     snapshot.removed = vec![B];
     assert_eq!(released(&snapshot), vec![]);
 }
+
+/// A Copy in a removed Device's disk is in no `Placement`, so it is made
+/// again in a Store of this Device's.
+#[test]
+fn a_version_only_a_removed_devices_disk_held_too_is_put_in_this_devices_disk() {
+    let (vault, mine, gone) = (vault(ME), disk(ME, "/media/a"), disk(OTHER, "/media/b"));
+    let short = held_by(&[&vault]);
+    let mut snapshot = snapshot(2, &[&vault, &gone, &mine], std::slice::from_ref(&short));
+    snapshot.removed = vec![OTHER];
+    assert_eq!(plan(&snapshot), [to(&short, &mine)]);
+}

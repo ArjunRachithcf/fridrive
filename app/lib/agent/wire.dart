@@ -480,6 +480,7 @@ class StoreStatus {
         final path => WirePath.fromJson(path),
       },
       device = json['device'] as String?,
+      deviceRemoved = json['device_removed'] == true,
       lastCopyMs = json['last_copy_ms'] as int?,
       failing = _failing(json),
       copiesToPut = json['copies_to_put'] as int? ?? 0,
@@ -505,6 +506,10 @@ class StoreStatus {
 
   /// The key of the Device that reaches it, when that is not this one.
   final String? device;
+
+  /// Whether that Device was removed: its Copies do not count until another
+  /// Device adds it.
+  final bool deviceRemoved;
   final int? lastCopyMs;
 
   /// Since when this Device cannot use it, if it cannot.

@@ -96,7 +96,14 @@ Place _device(SyncStatus sync, Names names, DateTime now) {
 
 Place _store(StoreStatus store, Status status, Names names, DateTime now) {
   final alerted = status.alerts.any((a) => a.store == store.id);
+  final left = store.deviceRemoved;
   final last = switch (store.lastCopyMs) {
+    // This Device's own Vault, which no other can add.
+    _ when left && store.device == null =>
+      'This device was removed. Its copies do not count.',
+    _ when left =>
+      'The device that used this place was removed. Its copies do not count '
+          'until you add the place on another device.',
     final ms? => 'Last copy ${ago(ms, now)}.',
     null => 'No copies yet.',
   };
@@ -104,14 +111,8 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     StoreStatus(kind: StoreKind.localDisk, :final place) => 'Disk at $place. ',
     _ => '',
   };
-  // As once its Device was removed.
-  final left =
-      store.device != null &&
-      status.syncs.every((s) => s.device != store.device);
   final through = switch (store.device) {
-    _ when left =>
-      'No device reaches it now. Its copies count; add it on a device to use '
-          'it again. ',
+    _ when left => '',
     final device? => 'Through ${names.device(device)}. ',
     null => '',
   };
@@ -147,6 +148,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     names.shortStore(store),
     '$where$through$says$toPut$room$own',
     short: switch (store) {
+      StoreStatus(device: null) when left => 'removed',
       _ when left => 'no device reaches it',
       StoreStatus(:final failing?) => mid(
         whyAway(failing).replaceFirst(RegExp('^It (is )?'), ''),

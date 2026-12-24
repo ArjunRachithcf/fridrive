@@ -54,10 +54,11 @@ mod wake;
 
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
-    JobKind, JobProgress, Jobs, Joined, KeptInVaults, LastCopies, LastHeard, LibraryRule, Origin,
-    Outlook, OutlookOf, Placements, Question, Removed, RetiredStores, ReviewQueue, StoreId,
-    StoreKind, StoreRecord, Stores, Summary, VersionId, Versions, View, Waiting,
+    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId, Get,
+    HoldersOf, JobKind, JobProgress, Jobs, Joined, KeptInVaults, LastCopies, LastHeard,
+    LibraryRule, Origin, Outlook, OutlookOf, Placements, Question, Removed, RetiredStores,
+    ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Unreached, VersionId, Versions,
+    View, Waiting,
 };
 use fridrive_planner::{Snapshot, holders_passed_over, released};
 use library::{Confirm, Library, phrase_check};
@@ -403,13 +404,14 @@ impl Agent {
         })
     }
 
-    /// `stores`, as `status` lists them.
+    /// `stores`, as `status` lists them (`listed`).
     fn stores_now(
         &self,
         library: &Library,
         stores: Vec<StoreRecord>,
         now_ms: u64,
     ) -> Result<Vec<StoreStatus>, RpcError> {
+        let stores = listed(library, stores).map_err(internal)?;
         let jobs = library.catalog.read(Jobs).map_err(internal)?;
         let vault_disk = vault_disk(&self.home);
         let spaces: Vec<Option<Space>> = (stores.iter())
@@ -536,7 +538,7 @@ impl Agent {
         Ok(alerts)
     }
 
-    /// Every Store, in the order they were added, and how it is doing.
+    /// Each of `stores`, those `listed` gives, and how it is doing.
     fn store_statuses(
         &self,
         library: &Library,
@@ -547,6 +549,8 @@ impl Agent {
     ) -> Result<Vec<StoreStatus>, fridrive_catalog::Error> {
         let last_copies = library.catalog.read(LastCopies)?;
         let waiting = library.catalog.read(Waiting)?;
+        let unreached = library.catalog.read(Unreached)?;
+        let removed = library.catalog.read(Removed)?;
         Ok(stores
             .into_iter()
             .map(|s| {
@@ -572,6 +576,10 @@ impl Agent {
                         .any(|j| j.claim.is_some_and(|(_, until)| until > now_ms)),
                     kind,
                     device: (!here).then(|| device.to_string()),
+                    device_removed: removed.contains(&device),
+                    copies_unreached: (unreached.iter())
+                        .filter(|(_, store)| *store == s.store)
+                        .count() as u64,
                     last_copy_ms: last_copies.get(&s.store).copied(),
                     // Only this Device knows how its own Stores do.
                     failing: here.then(|| library.health.store(s.store)).flatten(),
@@ -2061,24 +2069,38 @@ impl Agent {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let removed = decide(&library.catalog, |view| {
-            let (id, place) = removable_store(view, &named, &folder)?;
+            let (id, place, device) = removable_store(view, &named, &folder)?;
             let cost = cost_of_store(view, id)?;
             as_seen(&seen, &cost.seen)?;
             if cost.versions_lost > 0 && !lost {
                 let versions_lost = cost.versions_lost;
-                return Err(invalid(
-                    Reason::OnlyCopies,
+                let removed = view.read(Removed).map_err(internal)?.contains(&device);
+                let why = if removed {
+                    let name = view.read(DeviceName(device)).map_err(internal)?;
+                    let name = name.unwrap_or_else(|| device.to_string()[..8].to_owned());
+                    format!(
+                        "{versions_lost} Versions have their only Copy in {}, which Device \
+                         {name} reached before it was removed. To keep them, add it on a Device \
+                         it is connected to",
+                        place_named(&place)
+                    )
+                } else {
                     format!(
                         "{versions_lost} Versions have their only Copy in {named}; retiring \
                          it loses them. Connect it to keep them, or if it is gone for good, \
                          retire it anyway, losing them"
-                    ),
-                )
-                .store(id)
-                .versions(versions_lost)
-                .next(Next::RemoveStoreLost {
-                    store: id.to_string(),
-                }));
+                    )
+                };
+                let refused = invalid(Reason::OnlyCopies, why);
+                let refused = match removed {
+                    true => refused.device(device),
+                    false => refused,
+                };
+                return Err(refused.store(id).versions(versions_lost).next(
+                    Next::RemoveStoreLost {
+                        store: id.to_string(),
+                    },
+                ));
             }
             let removed = StoreRemoved {
                 store: place,
@@ -2769,6 +2791,20 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Those of `stores` that `status` lists: all but the Vaults of other
+/// Devices removed, which no Device can add.
+fn listed(
+    library: &Library,
+    mut stores: Vec<StoreRecord>,
+) -> Result<Vec<StoreRecord>, fridrive_catalog::Error> {
+    let mut removed = library.catalog.read(Removed)?;
+    removed.retain(|d| *d != library.device);
+    stores.retain(|s| {
+        !matches!(s.kind, StoreKind::Vault { .. }) || !removed.contains(&s.kind.device())
+    });
+    Ok(stores)
+}
+
 /// Every current Device's Stores, asleep or unplugged ones included: what
 /// counts for what the Rule can have (ADR 0022, P5).
 fn current_stores(stores: &[StoreRecord], devices: &[DeviceId]) -> Vec<StoreRecord> {
@@ -2872,13 +2908,13 @@ fn as_recorded(named: &str) -> PathBuf {
 }
 
 /// The Store `named` as `status` shows it, which is `folder` as recorded, or
-/// by its id or the start of it, and where it is, to be retired; never a
-/// Vault.
+/// by its id or the start of it, where it is, and its Device, to be retired;
+/// never a Vault.
 fn removable_store(
     view: &View,
     named: &str,
     folder: &Path,
-) -> Result<(StoreId, StoreEntry), RpcError> {
+) -> Result<(StoreId, StoreEntry, DeviceId), RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     let given = named.trim();
     let id = given.to_lowercase();
@@ -2936,7 +2972,7 @@ fn removable_store(
             folder: folder.clone(),
         },
     };
-    Ok((record.store, store))
+    Ok((record.store, store, record.kind.device()))
 }
 
 /// The Device named by its key or the start of it, to be removed; never
@@ -3004,7 +3040,14 @@ fn cost_of_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
 
 fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
-    let mut cost = without(view, &stores, |s| s.store == store, |s| s.store == store)?;
+    // Those in a removed Device's Store count nowhere, but are lost with it
+    // all the same.
+    let unreached = (view.read(Unreached).map_err(internal)?.into_iter())
+        .filter(|(_, held_in)| *held_in == store)
+        .map(|(version, _)| version)
+        .collect();
+    let this = |s: &StoreRecord| s.store == store;
+    let mut cost = without(view, &stores, this, this, &unreached)?;
     cost.seen = mark(&CostSeen {
         removes_store: Some(store.to_string()),
         cost: Some(&cost),
@@ -3046,8 +3089,10 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
     let stores = view.read(Stores).map_err(internal)?;
     let its = |s: &StoreRecord| s.kind.device() == device;
     let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
-    // Its Vault's Copies are lost; those in its other Stores still count.
-    let mut cost = without(view, &stores, |s| its(s) && is_vault(s), its)?;
+    // Its Vault's Copies are lost; those in its other Stores do not count
+    // until another Device adds them. Once removed, none count already.
+    let lost = |s: &StoreRecord| its(s) && is_vault(s);
+    let mut cost = without(view, &stores, lost, its, &HashSet::new())?;
     let others: Vec<StoreId> = (stores.iter())
         .filter(|s| its(s) && !is_vault(s))
         .map(|s| s.store)
@@ -3056,20 +3101,23 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
     Ok(cost)
 }
 
-/// What it costs that the Copies in the Stores `lost` picks no longer count,
-/// and the Stores `gone` picks take no more.
+/// What it costs that the Stores `gone` picks take no more Copies and those
+/// there no longer count, and that those in the Stores `lost` picks, some of
+/// `gone`, are lost for good, with the Copies of the Versions `unreached`
+/// in one of these that count nowhere already (`Unreached`).
 fn without(
     view: &View,
     stores: &[StoreRecord],
     lost: impl Fn(&StoreRecord) -> bool,
     gone: impl Fn(&StoreRecord) -> bool,
+    unreached: &HashSet<VersionId>,
 ) -> Result<Cost, RpcError> {
     let rule = view.read(LibraryRule).map_err(internal)?;
     let devices = view.read(Devices).map_err(internal)?;
-    let lost: Vec<StoreId> = (stores.iter())
-        .filter(|s| lost(s))
-        .map(|s| s.store)
-        .collect();
+    let ids = |of: &dyn Fn(&StoreRecord) -> bool| -> Vec<StoreId> {
+        (stores.iter().filter(|s| of(s))).map(|s| s.store).collect()
+    };
+    let (lost, uncounted) = (ids(&lost), ids(&gone));
     let (mut files_lost, mut short, mut short_before) =
         (HashSet::new(), HashSet::new(), HashSet::new());
     let mut cost = Cost::default();
@@ -3079,18 +3127,24 @@ fn without(
         if is_short(&placement) {
             short_before.insert(placement.file);
         }
-        let copies = (placement.stores.iter().chain(&placement.unmapped))
-            .filter(|s| lost.contains(s))
-            .count();
+        let unreached = unreached.contains(&placement.version);
+        let held_in = |of: &[StoreId]| {
+            (placement.stores.iter().chain(&placement.unmapped))
+                .filter(|s| of.contains(s))
+                .count()
+                + usize::from(unreached)
+        };
+        let (copies, copies_lost) = (held_in(&uncounted), held_in(&lost));
         if copies == 0 {
             continue;
         }
         cost.copies += copies as u64;
         placement.stores.retain(|s| !lost.contains(s));
-        if placement.stores.is_empty() {
+        if copies_lost > 0 && placement.stores.is_empty() {
             cost.versions_lost += 1;
             files_lost.insert(placement.file);
         }
+        placement.stores.retain(|s| !uncounted.contains(s));
         if is_short(&placement) {
             short.insert(placement.file);
         }

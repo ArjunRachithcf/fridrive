@@ -801,7 +801,8 @@ pub enum CostOf {
 /// Result of the `cost` call, as far as this Device knows now.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
-    /// How many Copies are recorded lost.
+    /// How many Copies no longer count: recorded lost, or, in `stores` of a
+    /// Device removed, not counting until another Device adds the Store.
     pub copies: u64,
     /// How many Versions have no Copy left then, and of how many Files.
     pub versions_lost: u64,
@@ -831,8 +832,9 @@ pub struct Cost {
 /// `Reason::Ambiguous` when it fits more than one; a whole key always
 /// names one. A client asks the person before it sends this, naming the
 /// Device to remove, as nothing undoes it. Its changes
-/// made before still count; none made after does, on any Device, and its
-/// Vault's Copies no longer count toward the Rule. It cannot sync with
+/// made before still count; none made after does, on any Device. The Copies
+/// in its Stores no longer count toward the Rule: those in its Vault for
+/// good, the others until another Device adds the Store. It cannot sync with
 /// the other Devices again; it can come back only by joining as a new
 /// Device. This Device cannot remove itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1410,8 +1412,18 @@ pub struct StoreStatus {
     /// only that Device knows whether it can be used now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Whether that Device was removed from the Library: its Copies do not
+    /// count until a Device adds it (`add_store`, `add_proton_store`), and
+    /// one that is gone is retired (`remove_store`). Another Device's Vault
+    /// is not listed then, as no Device can add it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub device_removed: bool,
+    /// How many Copies it holds that do not count for that reason.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_unreached: u64,
     /// When a Copy was last put in it, by any Device; milliseconds since
-    /// the Unix epoch. `None` while it holds none.
+    /// the Unix epoch. `None` while it holds none, or none that counts as
+    /// its Device was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_copy_ms: Option<u64>,
     /// Since when this Device cannot use it, and why, such as a disk that
