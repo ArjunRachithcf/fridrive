@@ -64,9 +64,10 @@ commands:
                  characters, from the Library for good, as when it was lost
                  or its key was copied: nothing it does after counts, on
                  any Device, and it can come back only by joining again as
-                 a new Device. It names the Device and asks for a yes
-                 first; --yes removes it without asking, as standard input
-                 that is not a terminal needs
+                 a new Device. It keeps the Library's key: removing it does
+                 not take back what it can already read. It names the
+                 Device and asks for a yes first; --yes removes it without
+                 asking, as standard input that is not a terminal needs
   recover [<store folder>...] [--proton [<folder>]]
                  rebuild the Library on this Device, once every Device is
                  lost, from its Recovery phrase (asked for, or read from
@@ -792,6 +793,20 @@ fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
     }
 }
 
+/// What `fri devices remove` asks before it removes the Device `named`.
+fn removal_question(named: &str) -> String {
+    format!(
+        "Remove {named} from the Library for good? Nothing it does from then on counts, its \
+         Vault's Copies are counted lost, and it can come back only by joining again as a \
+         new Device.\n\n\
+         Removing it does not lock it out of what it already has. It keeps the Library's \
+         key, so whoever holds it can still read the Copies in its own Vault and in any \
+         Store it can still get at. If it was lost or stolen: sign it out of Proton Drive \
+         (in your Proton account's settings, under Security and privacy, end its session), \
+         and keep disks that hold Copies away from it."
+    )
+}
+
 /// Removes the Device named, once the person said yes to it by name, as
 /// nothing undoes it (#223).
 async fn remove_device(device: &str, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -822,11 +837,7 @@ async fn remove_device(device: &str, yes: bool) -> Result<(), Box<dyn std::error
         [d] => {
             let named = format!("Device {} (key {})", device_name(d), short(&d.device));
             confirmed(
-                &format!(
-                    "Remove {named} from the Library for good? Nothing it does from then on \
-                     counts, its Vault's Copies are counted lost, and it can come back only \
-                     by joining again as a new Device."
-                ),
+                &removal_question(&named),
                 &format!("removing {named} is for good"),
                 yes,
             )?;
@@ -844,7 +855,9 @@ async fn remove_device(device: &str, yes: bool) -> Result<(), Box<dyn std::error
         "Removed Device {} from the Library for good: nothing it does from now on \
          counts, its Vault's Copies are counted lost, and it can come back only by \
          joining again as a new Device (`fri join`). If it removed this Device \
-         unaware, both are removed.",
+         unaware, both are removed.\n\
+         It still holds the Library's key. If it was lost or stolen, end its Proton Drive \
+         session in your Proton account's settings.",
         removed.device
     );
     Ok(())
@@ -2560,6 +2573,25 @@ mod tests {
             render_folder_restored(Path::new("/Tax"), 0, &none),
             "1 File could not be restored:\n  /Tax/a.pdf: why\n"
         );
+    }
+
+    #[test]
+    fn removing_a_device_says_it_keeps_the_key_before_the_yes() {
+        assert_eq!(
+            removal_question("Device studio (key abababab)"),
+            "Remove Device studio (key abababab) from the Library for good? Nothing it does \
+             from then on counts, its Vault's Copies are counted lost, and it can come back \
+             only by joining again as a new Device.\n\n\
+             Removing it does not lock it out of what it already has. It keeps the Library's \
+             key, so whoever holds it can still read the Copies in its own Vault and in any \
+             Store it can still get at. If it was lost or stolen: sign it out of Proton Drive \
+             (in your Proton account's settings, under Security and privacy, end its \
+             session), and keep disks that hold Copies away from it."
+        );
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains(
+            "It keeps the Library's key: removing it does not take back what it can already read."
+        ));
     }
 
     #[test]

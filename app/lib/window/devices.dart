@@ -274,6 +274,13 @@ class _DevicesPageState extends State<DevicesPage> {
         ..._costs(cost, on: name),
         if (cost.stores.isNotEmpty)
           (Tone.trouble, _unreached(cost.stores, names)),
+        (
+          Tone.trouble,
+          'Removing it does not lock it out. It can still read the copies it '
+              'already has, and any place it can still get at. If it was lost '
+              'or stolen, end its session in your Proton account and keep '
+              'your backup disks away from it.',
+        ),
       ],
       toDoIt: 'remove it',
       action: 'Remove $name',
