@@ -17,10 +17,10 @@ use fridrive_protocol::{
     Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
     REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
     Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED,
-    SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles, ShortFilesPage, Space, Status, Step,
-    Stop, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore,
-    Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method,
-    read_line, socket_path,
+    SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles, ShortFilesPage, Skipped, SkippedPage,
+    Space, Status, Step, Stop, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus,
+    SyncStatus, TakenStore, Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
+    Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -144,6 +144,7 @@ impl Agent {
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase(params).await,
             method::ADD => self.add(params, op).await,
+            method::SKIPPED => self.skipped(params).await,
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
             method::ADD_STORE => self.add_store(params).await,
@@ -198,6 +199,7 @@ impl Agent {
                 files_short: 0,
                 short: Vec::new(),
                 questions: 0,
+                skipped: 0,
                 problems: Vec::new(),
                 why_incomplete: Vec::new(),
                 stopped: None,
@@ -238,6 +240,7 @@ impl Agent {
         to_value(Status {
             alerts,
             questions,
+            skipped: library.folders.skipped_count(None),
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
@@ -651,7 +654,49 @@ impl Agent {
             .iter()
             .filter(|f| f.path.starts_with(&folder))
             .count() as u64;
-        to_value(Watched { folder, files })
+        to_value(Watched {
+            skipped: library.folders.skipped_count(Some(&folder)),
+            folder,
+            files,
+        })
+    }
+
+    /// A page of what the watched folders hold that is not recorded.
+    async fn skipped(&self, params: Value) -> Result<Value, RpcError> {
+        let SkippedPage {
+            folder,
+            after,
+            limit,
+        } = parse_or_default(params)?;
+        let take = pages::Take::asked(true, limit)?;
+        let after = match after.as_deref() {
+            None => None,
+            Some(after) => Some(PathBuf::from(std::ffi::OsString::from_vec(
+                pages::bytes_of(after)?,
+            ))),
+        };
+        let folder = folder.as_deref().map(resolved).transpose()?;
+        let folders = self.folders().await?;
+        if let Some(folder) = &folder
+            && !folders.added().contains(folder)
+        {
+            return Err(rpc_error(
+                RpcError::NOT_FOUND,
+                Reason::NotInWatchedFolder,
+                format!("{} is not a watched folder", folder.display()),
+            )
+            .path(folder));
+        }
+        let page = pages::take(
+            take,
+            folders.skipped(folder.as_deref(), after, take.reading()),
+            Ok::<_, RpcError>,
+            |entry| pages::bytes_cursor(entry.path.as_os_str().as_bytes()),
+        )?;
+        to_value(Skipped {
+            entries: page.items,
+            next: page.next,
+        })
     }
 
     async fn versions(&self, params: Value) -> Result<Value, RpcError> {

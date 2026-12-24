@@ -47,6 +47,23 @@
 //! without one, says so in `fri status` and asks again every `RETRY`; once
 //! it has one, it looks at every folder.
 //!
+//! # What is skipped
+//!
+//! Caches, files programs write while they work, and symbolic links are not
+//! recorded: a folder with a name only tools give (`CACHE_FOLDERS`), or
+//! that a tool marked as its own (`cache_folder`), wherever it is below a
+//! watched folder; a file named as `excluded_file` says; and any link, which
+//! is never followed. A folder watched itself is never skipped. Each is
+//! kept in a list, in memory, with why (`Folders::skipped`), as it was when
+//! last looked at or changed; a skipped folder is one entry, whatever is in
+//! it. FriDrive's own storage and the leftovers of its restores and gets
+//! are left out of the list, as are sockets, pipes and devices.
+//!
+//! A folder may be marked after its Files were recorded: they stay in the
+//! Library as they are, get no new Versions, and go to the Trash only once
+//! they are gone from the disk, which the next look at the whole watched
+//! folder finds.
+//!
 //! # The Trash and restoring
 //!
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
@@ -76,7 +93,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::Metadata;
+use std::fs::{FileType, Metadata};
+use std::io::Read;
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -88,7 +107,7 @@ use fridrive_catalog::{
     Catalog, DeviceId, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId,
     Versions,
 };
-use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError};
+use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, SkippedEntry, SkippedKind};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -97,23 +116,45 @@ use tokio::sync::oneshot;
 
 use crate::shown_time;
 
-/// Folders never looked into, wherever they are below a watched folder:
-/// caches, temporary folders, and package and build folders. FriDrive's own
-/// storage is skipped too, by its path.
-const EXCLUDED_FOLDERS: &[&str] = &[
-    ".cache",
-    "Caches",
-    "__pycache__",
+/// Folders skipped by their name alone: only tools make them.
+const CACHE_FOLDERS: &[&str] = &[
     "node_modules",
-    "target",
-    ".venv",
-    "venv",
+    "__pycache__",
+    ".cache",
     ".next",
     ".gradle",
     "DerivedData",
-    "tmp",
     ".tmp",
 ];
+
+/// How a `CACHEDIR.TAG` starts, by which cargo (in `target`) and other tools
+/// mark the folder it is in as a cache (<https://bford.info/cachedir/>).
+const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Whether the folder `dir` is skipped: by its name, as the Mac's
+/// `Library/Caches`, as a Python environment, whatever it is called, or as
+/// one marked with `CACHE_TAG`.
+fn cache_folder(dir: &Path) -> bool {
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.and_then(Path::file_name)
+            .is_some_and(|n| n == OsStr::new(name))
+    };
+    // Only a file is opened: a pipe would never answer.
+    let holds =
+        |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+    let tagged = || {
+        let mut start = Vec::new();
+        holds("CACHEDIR.TAG")
+            && std::fs::File::open(dir.join("CACHEDIR.TAG"))
+                .and_then(|tag| tag.take(CACHE_TAG.len() as u64).read_to_end(&mut start))
+                .is_ok()
+            && start == CACHE_TAG
+    };
+    CACHE_FOLDERS.iter().any(|name| named(Some(dir), name))
+        || (named(Some(dir), "Caches") && named(dir.parent(), "Library"))
+        || holds("pyvenv.cfg")
+        || tagged()
+}
 
 /// Files never recorded: editors' temporary, swap and lock files (JetBrains
 /// IDEs save through `___jb_tmp___` and `___jb_old___` files), downloads
@@ -179,6 +220,18 @@ enum Problem {
     KeepsChanging,
 }
 
+/// Why nothing at a path is recorded.
+enum Excluded {
+    /// It is outside every watched folder, FriDrive's own, or a special
+    /// file: not told.
+    Untold,
+    /// It is, or is in, this folder, file or link, which is told.
+    Skipped(PathBuf, SkippedKind),
+}
+
+/// What is skipped, by its path; see the module docs.
+type Skipped = Arc<Mutex<BTreeMap<PathBuf, SkippedKind>>>;
+
 type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
 
 /// Every folder added to be watched.
@@ -191,6 +244,7 @@ pub struct Folders {
     /// `folders.sqlite`.
     index: Arc<PathBuf>,
     problems: Problems,
+    skipped: Skipped,
     added: Added,
     thread: Arc<std::thread::JoinHandle<()>>,
 }
@@ -272,6 +326,7 @@ impl Folders {
         let index = open_index(&index_path)?;
         let (tx, rx) = mpsc::channel();
         let problems = Arc::new(Mutex::new(BTreeMap::new()));
+        let skipped = Skipped::default();
         let added = Arc::new(Mutex::new(Vec::new()));
         let source = Source {
             home,
@@ -287,6 +342,7 @@ impl Folders {
             folder_volumes: HashMap::new(),
             watched: BTreeSet::new(),
             problems: problems.clone(),
+            skipped: skipped.clone(),
             missing: BTreeSet::new(),
             later: BTreeSet::new(),
             new_keys: HashMap::new(),
@@ -319,6 +375,7 @@ impl Folders {
             tx,
             index: index_path,
             problems,
+            skipped,
             added,
             thread: Arc::new(thread),
         })
@@ -433,6 +490,37 @@ impl Folders {
     /// Every folder added to be watched, whether it is there or not.
     pub fn added(&self) -> Vec<PathBuf> {
         lock(&self.added).clone()
+    }
+
+    /// How much is skipped (see the module docs), in `folder` or in every
+    /// watched folder.
+    pub fn skipped_count(&self, folder: Option<&Path>) -> u64 {
+        let skipped = lock(&self.skipped);
+        match folder {
+            None => skipped.len() as u64,
+            Some(folder) => (skipped.keys())
+                .filter(|path| path.starts_with(folder))
+                .count() as u64,
+        }
+    }
+
+    /// The first `most` skipped after the path `after`, by path, in
+    /// `folder` or in every watched folder.
+    pub fn skipped(
+        &self,
+        folder: Option<&Path>,
+        after: Option<PathBuf>,
+        most: usize,
+    ) -> Vec<SkippedEntry> {
+        let after = after.map_or(Bound::Unbounded, Bound::Excluded);
+        (lock(&self.skipped).range((after, Bound::Unbounded)))
+            .filter(|(path, _)| folder.is_none_or(|folder| path.starts_with(folder)))
+            .take(most)
+            .map(|(path, kind)| SkippedEntry {
+                path: path.clone(),
+                kind: *kind,
+            })
+            .collect()
     }
 
     /// What is not being watched or recorded, and why.
@@ -812,6 +900,8 @@ struct Source {
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
     watched: BTreeSet<PathBuf>,
     problems: Problems,
+    /// What the watched folders hold that is not recorded.
+    skipped: Skipped,
     /// Added folders that are gone.
     missing: BTreeSet<PathBuf>,
     /// Files still being written, to look at again once they stop.
@@ -900,8 +990,14 @@ impl Source {
                     // Excluded paths, such as a build writing into
                     // `target`, never start or prolong a burst.
                     paths.retain(|p| {
-                        let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-                        !self.excluded(p, is_dir)
+                        let there = std::fs::symlink_metadata(p).ok();
+                        match self.excluded(p, there.map(|m| m.file_type())) {
+                            None => true,
+                            Some(excluded) => {
+                                self.skip(excluded);
+                                false
+                            }
+                        }
                     });
                     if paths.is_empty() {
                         continue;
@@ -1181,65 +1277,130 @@ impl Source {
             .unwrap_or(false)
     }
 
+    /// Why nothing at `path`, a `kind` of file (`None`: gone), is recorded,
+    /// if so, for where it is or for itself.
+    fn excluded(&self, path: &Path, kind: Option<FileType>) -> Option<Excluded> {
+        self.excluded_above(path)
+            .or_else(|| self.excluded_itself(path, kind))
+    }
+
     /// Whether `path` is outside every watched folder, inside FriDrive's
-    /// own storage, or excluded by its name or a folder it is in.
-    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
-        if path.starts_with(&self.home) {
-            return true;
-        }
-        let Some(root) = self
-            .folders
-            .iter()
+    /// own storage, or in a folder that is skipped.
+    fn excluded_above(&self, path: &Path) -> Option<Excluded> {
+        let root = (self.folders.iter())
             .filter(|f| path.starts_with(f))
-            .max_by_key(|f| f.as_os_str().len())
-        else {
-            return true;
+            .max_by_key(|f| f.as_os_str().len());
+        let Some(root) = root.filter(|_| !path.starts_with(&self.home)) else {
+            return Some(Excluded::Untold);
         };
-        let below = path.strip_prefix(root).expect("checked above");
-        let excluded_folder = |name: &OsStr| EXCLUDED_FOLDERS.iter().any(|f| OsStr::new(f) == name);
-        let mut names: Vec<&OsStr> = below.iter().collect();
-        let Some(last) = names.pop() else {
-            return false; // the watched folder itself
+        let mut above: Vec<&Path> = (path.ancestors().skip(1))
+            .take_while(|dir| dir.starts_with(root) && dir != root)
+            .collect();
+        above.reverse();
+        (above.into_iter())
+            .find(|dir| cache_folder(dir))
+            .map(|dir| Excluded::Skipped(dir.to_owned(), SkippedKind::CacheFolder))
+    }
+
+    /// `excluded`, for a path whose folder is not.
+    fn excluded_itself(&self, path: &Path, kind: Option<FileType>) -> Option<Excluded> {
+        if path == self.home {
+            return Some(Excluded::Untold);
+        }
+        if self.folders.iter().any(|f| f == path) {
+            return None;
+        }
+        let skipped = |why| Some(Excluded::Skipped(path.to_owned(), why));
+        match kind {
+            Some(kind) if kind.is_dir() => match cache_folder(path) {
+                true => skipped(SkippedKind::CacheFolder),
+                false => None,
+            },
+            Some(kind) if !kind.is_file() && !kind.is_symlink() => Some(Excluded::Untold),
+            _ if restore_leftover(path) || get_leftover(path) => Some(Excluded::Untold),
+            _ if path.file_name().is_some_and(excluded_file) => skipped(SkippedKind::TemporaryFile),
+            Some(kind) if kind.is_symlink() => skipped(SkippedKind::Link),
+            _ => None,
+        }
+    }
+
+    /// Notes what is skipped, or forgets it if it is gone. What was noted
+    /// or wrong in a folder now skipped itself is no longer told.
+    fn skip(&self, excluded: Excluded) {
+        let Excluded::Skipped(path, why) = excluded else {
+            return;
         };
-        names.into_iter().any(excluded_folder)
-            || if is_dir {
-                excluded_folder(last)
-            } else {
-                excluded_file(last)
+        if std::fs::symlink_metadata(&path).is_err() {
+            return self.forget_skipped(&path);
+        }
+        if lock(&self.skipped).insert(path.clone(), why) != Some(why)
+            && why == SkippedKind::CacheFolder
+        {
+            self.forget_skipped(&path);
+            // A folder in it may be watched on its own.
+            let watched =
+                |p: &Path| (self.folders.iter()).any(|f| f.starts_with(&path) && p.starts_with(f));
+            lock(&self.problems).retain(|(p, _), _| !p.starts_with(&path) || watched(p));
+        }
+    }
+
+    /// Forgets each path at or below `path` noted as skipped, unless it is
+    /// there and still is.
+    fn forget_skipped(&self, path: &Path) {
+        let noted: Vec<PathBuf> = (lock(&self.skipped).range(path.to_owned()..))
+            .map(|(noted, _)| noted.clone())
+            .take_while(|noted| noted.starts_with(path))
+            .collect();
+        for noted in noted {
+            let still = std::fs::symlink_metadata(&noted).is_ok_and(|meta| {
+                matches!(
+                    self.excluded(&noted, Some(meta.file_type())),
+                    Some(Excluded::Skipped(path, _)) if path == noted
+                )
+            });
+            if !still {
+                lock(&self.skipped).remove(&noted);
             }
+        }
     }
 
     /// Adds the file at `path`, or every file below it if it is a folder,
-    /// to `files`, and watches the folders it finds. A path that is gone,
-    /// excluded, a symbolic link or a special file adds nothing.
+    /// to `files`, watches the folders it finds, and notes what is skipped.
+    /// A path that is gone, excluded, a symbolic link or a special file adds
+    /// nothing.
     fn collect(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
+        self.forget_skipped(path);
+        match self.excluded_above(path) {
+            None => self.collect_below(path, renamed, files),
+            Some(excluded) => self.skip(excluded),
+        }
+    }
+
+    /// `collect`, for a path whose folder is not excluded.
+    fn collect_below(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
         // Restores run on this thread, so none is writing it now.
-        if meta.is_file()
-            && restore_leftover(path)
-            && self.folders.iter().any(|f| path.starts_with(f))
-        {
+        if meta.is_file() && restore_leftover(path) {
             let _ = std::fs::remove_file(path);
             return;
         }
         // Never recorded (its name ends in `.tmp`). A `get` may be filling
-        // it on another thread: only an old one goes, and only from a
-        // watched folder that is not excluded.
+        // it on another thread: only an old one goes.
         if meta.is_file() && get_leftover(path) {
             let stale = meta
                 .modified()
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|age| age > GET_STALE);
-            let watched = path.parent().is_some_and(|p| !self.excluded(p, true));
-            if stale && watched {
+            if stale {
                 let _ = std::fs::remove_file(path);
             }
             return;
         }
-        if self.excluded(path, meta.is_dir()) {
+        if let Some(excluded) = self.excluded_itself(path, Some(meta.file_type())) {
+            self.skip(excluded);
             return;
         }
         if meta.is_file() {
@@ -1250,6 +1411,8 @@ impl Source {
             });
             return;
         }
+        // Not a link nor a special file, unless put where a watched folder
+        // was.
         if !meta.is_dir() {
             return;
         }
@@ -1260,7 +1423,7 @@ impl Source {
             Ok(entries) => {
                 self.settled(path, Problem::List);
                 for entry in entries.flatten() {
-                    self.collect(&entry.path(), renamed, files);
+                    self.collect_below(&entry.path(), renamed, files);
                 }
             }
             Err(e) => self.failed(
@@ -1331,6 +1494,7 @@ impl Source {
             }
             self.watched.remove(&dir);
         }
+        self.forget_skipped(path);
         lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
         self.retry.retain(|p, _| !p.starts_with(path));
     }
@@ -1577,7 +1741,8 @@ impl Source {
     /// The File last seen elsewhere with this inode, whose old path is gone.
     /// Unless the watcher reported this path renamed, its size and modified
     /// time must match too: the inode may have been freed and reused, by a
-    /// file deleted and another created, or while the Agent was stopped.
+    /// file deleted and another created, while the Agent was stopped or in
+    /// a folder that is skipped.
     fn moved_here(&self, path: &Path, stat: Stat, renamed: bool) -> Result<Option<FileId>, String> {
         let seen = self
             .index
@@ -1591,6 +1756,7 @@ impl Source {
         let Some(seen) = seen else {
             return Ok(None);
         };
+        let mut unwatched = self.after_a_gap;
         if let Some(was) = &seen.path {
             if was == path {
                 return Ok(None);
@@ -1601,8 +1767,9 @@ impl Source {
             if still_there {
                 return Ok(None);
             }
+            unwatched |= self.excluded(was, None).is_some();
         }
-        if (self.after_a_gap || !renamed) && !seen.same_size_and_time(stat) {
+        if (unwatched || !renamed) && !seen.same_size_and_time(stat) {
             return Ok(None);
         }
         Ok(Some(seen.file))

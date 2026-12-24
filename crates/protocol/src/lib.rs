@@ -316,6 +316,9 @@ pub mod method {
     /// Every File short of the Rule; paged (`ShortFilesPage`);
     /// `NO_LIBRARY` on a Device with no Library yet.
     pub const SHORT_FILES: &str = "short_files";
+    /// What the watched folders hold that is not recorded; paged
+    /// (`SkippedPage`).
+    pub const SKIPPED: &str = "skipped";
     /// Says what removing a Device or a Store, or letting in a Device in
     /// place of another, costs (`CostOf`, `Cost`).
     pub const COST: &str = "cost";
@@ -1902,6 +1905,66 @@ pub struct Watched {
     #[serde(with = "wire_path")]
     pub folder: PathBuf,
     pub files: u64,
+    /// How many entries `skipped` lists for this folder.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
+}
+
+/// Parameters of the `skipped` call, always read a page at a time as
+/// `ListFiles` says: with no `after`, or no params, the first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPage {
+    /// Only what is below this watched folder; one that is not watched is
+    /// refused (`NOT_FOUND`, `not_in_watched_folder`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
+    pub folder: Option<PathBuf>,
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Result of the `skipped` call: a page of what the watched folders hold
+/// that is not recorded, by path, as when each was last looked at.
+/// FriDrive's own storage and temporary files are not listed. How many
+/// there are is `Status::skipped`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub entries: Vec<SkippedEntry>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// One thing not recorded; a folder is one entry, whatever is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedEntry {
+    #[serde(with = "wire_path")]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub kind: SkippedKind,
+}
+
+/// Why something in a watched folder is not recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkippedKind {
+    /// A folder only tools make or that a tool marked as its cache, as a
+    /// package or build folder or a Python environment.
+    CacheFolder,
+    /// A file a program writes while it works, named as those are.
+    TemporaryFile,
+    /// A symbolic link, to a file or a folder; it is never followed.
+    Link,
+    /// A kind this client does not know, from a newer Agent.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// Result of the `add_store` and `add_proton_store` calls: the Store, as
@@ -2115,6 +2178,10 @@ pub struct Status {
     /// How many questions wait in the Review queue; `review` lists them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub questions: u64,
+    /// How many folders, files and links in the watched folders are not
+    /// recorded, by design; `skipped` lists them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: u64,
     /// With `Health::Incomplete`, what is wrong, one line each, in
     /// English, for a client that does not know `why_incomplete`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3861,6 +3928,39 @@ impl Client {
         all.files.retain(|f| seen.insert(f.id.clone()));
         all.files.reverse();
         Ok(all)
+    }
+
+    /// What is not recorded in the watched folders, or in `folder`, one of
+    /// them, read page by page. An Agent from before this call refuses it
+    /// with `METHOD_NOT_FOUND`.
+    pub async fn skipped(
+        &mut self,
+        folder: Option<&Path>,
+    ) -> Result<Vec<SkippedEntry>, ClientError> {
+        let mut asked = SkippedPage {
+            folder: folder.map(Path::to_owned),
+            after: None,
+            limit: Some(PAGE_MOST),
+        };
+        let mut all = Vec::new();
+        loop {
+            let mut page = self.skipped_page(asked.clone()).await?;
+            all.append(&mut page.entries);
+            let Some(after) = page.next else {
+                return Ok(all);
+            };
+            same_page(&asked.after, &after)?;
+            asked.after = Some(after);
+        }
+    }
+
+    /// One page of what is not recorded, as `SkippedPage` asks.
+    pub async fn skipped_page(&mut self, page: SkippedPage) -> Result<Skipped, ClientError> {
+        self.call(
+            method::SKIPPED,
+            serde_json::to_value(page).expect("serialises"),
+        )
+        .await
     }
 
     /// One page of the Files short of the Rule.

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Client, ClientError, Health, RpcError, Status, socket_path};
+use fridrive_protocol::{
+    Client, ClientError, Health, ListFiles, Reason, RpcError, SkippedKind, SkippedPage, Status,
+    socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -177,13 +180,12 @@ async fn built_in_exclusions_are_skipped() {
         "node_modules/left-pad/index.js",
         "project/target/debug/app",
         "project/.venv/bin/python",
-        "project/venv/bin/python",
         "web/.next/cache/x.js",
         "android/.gradle/caches/x.bin",
         "ios/DerivedData/Build/x.o",
         ".cache/thumbs/1.png",
         "project/__pycache__/m.pyc",
-        "project/tmp/scratch.txt",
+        "project/.tmp/scratch.txt",
         "project/.main.rs.swp",
         "project/main.rs~",
         "project/.#main.rs",
@@ -201,10 +203,12 @@ async fn built_in_exclusions_are_skipped() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "skipped").unwrap();
     }
+    std::fs::write(folder.join("project/target/CACHEDIR.TAG"), CACHE_TAG).unwrap();
+    std::fs::write(folder.join("project/.venv/pyvenv.cfg"), "home = /usr/bin").unwrap();
     std::fs::write(folder.join("project/main.rs"), "fn main() {}").unwrap();
     // Only folders named like an excluded folder are skipped.
-    std::fs::write(folder.join("project/target.txt"), "kept").unwrap();
-    std::fs::write(folder.join("target"), "a file, kept").unwrap();
+    std::fs::write(folder.join("project/cache.txt"), "kept").unwrap();
+    std::fs::write(folder.join(".next"), "a file, kept").unwrap();
     let agent = started_with_library(&home).await;
 
     agent.client().await.add(folder).await.unwrap();
@@ -216,6 +220,222 @@ async fn built_in_exclusions_are_skipped() {
     std::fs::write(folder.join("project/.lib.rs.swp"), "skipped").unwrap();
     std::fs::write(folder.join("project/lib.rs"), "pub fn f() {}").unwrap();
     agent.wait_for(4, 4).await;
+}
+
+/// What cargo and other tools write into their caches, as `CACHEDIR.TAG`.
+const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# made by a tool\n";
+
+/// Writes `text` to `path`, making the folders it is in.
+fn write(path: PathBuf, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+impl RunningAgent {
+    /// The paths of the Files at a path, or of those in the Trash.
+    async fn paths(&self, trashed: bool) -> Vec<PathBuf> {
+        let asked = ListFiles {
+            trashed,
+            ..ListFiles::default()
+        };
+        let page = self.client().await.files_page(asked).await.unwrap();
+        page.files.into_iter().map(|f| f.path).collect()
+    }
+
+    async fn skipped(&self) -> Vec<(PathBuf, SkippedKind)> {
+        let entries = self.client().await.skipped(None).await.unwrap();
+        entries.into_iter().map(|e| (e.path, e.kind)).collect()
+    }
+}
+
+#[tokio::test]
+async fn folders_only_named_like_a_cache_are_recorded() {
+    let (_root, home, folder) = dirs();
+    let kept = [
+        "Library2/Caches/x",
+        "Sales/target/q4.xlsx",
+        "notes/tmp/a.txt",
+        "proj/.venv/notes.txt",
+        "proj/venv/readme.txt",
+        // Tagged with something else.
+        "tagged/CACHEDIR.TAG",
+        "tagged/kept.txt",
+    ];
+    for path in kept {
+        write(folder.join(path), path);
+    }
+    let agent = started_with_library(&home).await;
+    let watched = agent.client().await.add(&folder).await.unwrap().unwrap();
+    assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+    assert_eq!((watched.files, watched.skipped), (7, 0));
+    assert_eq!(agent.skipped().await, []);
+}
+
+#[tokio::test]
+async fn what_is_skipped_is_listed_with_why() {
+    let (root, home, folder) = dirs();
+    write(folder.join("Library/Caches/app/x.db"), "x");
+    write(folder.join("app/node_modules/pkg/index.js"), "x");
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    write(
+        folder.join("built/debug/app~"),
+        "in a skipped folder, not told apart",
+    );
+    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    write(folder.join("env/bin/activate"), "x");
+    write(folder.join("draft.docx~"), "x");
+    write(folder.join("draft.docx"), "kept");
+    write(root.path().join("outside/a.txt"), "never followed");
+    std::os::unix::fs::symlink(root.path().join("outside"), folder.join("link")).unwrap();
+    // Neither FriDrive's own leftovers nor special files are told.
+    write(folder.join(".x.0123456789abcdef.fridrive-get.tmp"), "x");
+    let _socket = std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap();
+    let other = root.path().join("other");
+    write(other.join("a.tmp"), "x");
+
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let watched = client.add(&folder).await.unwrap().unwrap();
+    assert_eq!((watched.files, watched.skipped), (1, 6));
+    let watched = client.add(&other).await.unwrap().unwrap();
+    assert_eq!((watched.files, watched.skipped), (0, 1));
+
+    let all = [
+        ("Library/Caches", SkippedKind::CacheFolder),
+        ("app/node_modules", SkippedKind::CacheFolder),
+        ("built", SkippedKind::CacheFolder),
+        ("draft.docx~", SkippedKind::TemporaryFile),
+        ("env", SkippedKind::CacheFolder),
+        ("link", SkippedKind::Link),
+    ]
+    .map(|(path, kind)| (folder.join(path), kind));
+    // A page at a time, below one watched folder.
+    let mut asked = SkippedPage {
+        folder: Some(folder.clone()),
+        after: None,
+        limit: Some(4),
+    };
+    let first = client.skipped_page(asked.clone()).await.unwrap();
+    assert_eq!(first.entries.len(), 4);
+    asked.after = first.next;
+    let second = client.skipped_page(asked).await.unwrap();
+    assert_eq!(second.next, None);
+    let listed: Vec<_> = (first.entries.into_iter().chain(second.entries))
+        .map(|e| (e.path, e.kind))
+        .collect();
+    assert_eq!(listed, all);
+
+    // Of every watched folder, and in `status`, where all is well.
+    let mut every = all.to_vec();
+    every.insert(0, (other.join("a.tmp"), SkippedKind::TemporaryFile));
+    assert_eq!(agent.skipped().await, every);
+    let status = agent.status().await;
+    assert_eq!((status.skipped, status.health), (7, Health::Ok));
+
+    match client.skipped(Some(&folder.join("app"))).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::NotInWatchedFolder),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_skipped_list_follows_the_folder() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("draft.docx~"), "x");
+    write(folder.join("sub/a.swp"), "x");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.status().await.skipped, 2);
+
+    std::fs::remove_file(folder.join("draft.docx~")).unwrap();
+    agent.wait_until(|s| s.skipped == 1).await;
+    std::fs::remove_dir_all(folder.join("sub")).unwrap();
+    agent.wait_until(|s| s.skipped == 0).await;
+    write(folder.join("b.tmp"), "x");
+    agent.wait_until(|s| s.skipped == 1).await;
+    // A file recorded takes the skipped one's contents, under its name.
+    std::fs::rename(folder.join("b.tmp"), folder.join("b.txt")).unwrap();
+    agent.wait_until(|s| (s.skipped, s.files) == (0, 1)).await;
+
+    // Watched on its own, a folder skipped in another is skipped no more.
+    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.status().await.skipped, 1);
+    let env = folder.join("env");
+    agent.client().await.add(&env).await.unwrap();
+    assert_eq!(agent.status().await.skipped, 0);
+    assert!(agent.paths(false).await.contains(&env.join("pyvenv.cfg")));
+}
+
+#[tokio::test]
+async fn files_recorded_before_their_folder_was_skipped_stay_in_the_library() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("built/a.txt"), "a");
+    write(folder.join("built/deleted.txt"), "deleted");
+    write(folder.join("built/moved.txt"), "moved");
+    write(folder.join("env/b.txt"), "b");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_for(4, 4).await;
+    drop(agent);
+
+    // Skipped from the next start on, as after an update.
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    std::fs::write(folder.join("built/a.txt"), "a, edited").unwrap();
+    for _ in 0..2 {
+        let agent = start(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        assert_eq!(agent.paths(true).await, [] as [PathBuf; 0]);
+        let kept = [
+            "built/a.txt",
+            "built/deleted.txt",
+            "built/moved.txt",
+            "env/b.txt",
+        ];
+        assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+        let status = agent.status().await;
+        assert_eq!((status.versions, status.skipped), (4, 2));
+    }
+
+    // One moved out is still that File; one deleted goes to the Trash.
+    let agent = start(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    std::fs::rename(folder.join("built/moved.txt"), folder.join("moved.txt")).unwrap();
+    std::fs::remove_file(folder.join("built/deleted.txt")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.paths(false).await.contains(&folder.join("moved.txt")) {
+        assert!(Instant::now() < deadline, "never moved");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.paths(true).await, [folder.join("built/deleted.txt")]);
+    let kept = ["built/a.txt", "env/b.txt", "moved.txt"];
+    assert_eq!(agent.paths(false).await, kept.map(|p| folder.join(p)));
+    assert_eq!(agent.status().await.versions, 4);
+}
+
+#[tokio::test]
+async fn a_folder_marked_while_watched_is_skipped_and_said_at_once() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("built/a.txt"), "a");
+    write(folder.join("built/b.txt"), "b");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    agent.wait_until(|s| s.skipped == 1).await;
+    // Changed unseen, then moved out: too little is known to say it is
+    // that File, so it is a new one.
+    std::fs::write(folder.join("built/a.txt"), "another text").unwrap();
+    std::fs::rename(folder.join("built/a.txt"), folder.join("out.txt")).unwrap();
+    agent.wait_until(|s| s.versions == 3).await;
+    assert_eq!(
+        agent.paths(false).await,
+        ["built/a.txt", "built/b.txt", "out.txt"].map(|p| folder.join(p))
+    );
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.paths(true).await, [folder.join("built/a.txt")]);
 }
 
 /// The inotify watches a process holds, from /proc.
@@ -638,6 +858,26 @@ async fn what_cannot_be_read_is_reported_and_recorded_once_it_can() {
     chmod(&outside, 0o644);
     agent.wait_for(2, 2).await;
     agent.wait_until(|s| s.health == Health::Ok).await;
+}
+
+#[tokio::test]
+async fn nothing_is_wrong_any_more_in_a_folder_that_is_skipped_now() {
+    let (_root, home, folder) = dirs();
+    let built = folder.join("built");
+    let private = built.join("private.txt");
+    write(private.clone(), "private");
+    chmod(&private, 0o000);
+    if std::fs::read(&private).is_ok() {
+        return; // Running as root, which reads everything.
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap_err();
+    assert_eq!(agent.status().await.health, Health::Incomplete);
+
+    write(built.join("CACHEDIR.TAG"), CACHE_TAG);
+    agent
+        .wait_until(|s| (s.skipped, s.health) == (1, Health::Ok))
+        .await;
 }
 
 #[tokio::test]

@@ -14,8 +14,9 @@ use fridrive_protocol::{
     Alert, AlertKind, Client, ClientError, Event, Failing, FileList, FileVersions, Got, Health,
     HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait, PROTOCOL_VERSION,
     PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason, Restored, Review,
-    RpcError, Rule, SamePathAnswer, SetRule, ShortFile, Status, Stop, StopKind, StoreAdded,
-    StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    RpcError, Rule, SamePathAnswer, SetRule, ShortFile, SkippedEntry, SkippedKind, Status, Stop,
+    StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched, home, proton_cli,
+    socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -81,7 +82,14 @@ commands:
                  Files are Placeholders here until `fri get` fetches them.
                  On a Device that stopped with no other Device to approve
                  it joining again, it replaces the old Device
-  add <folder>   watch a folder and keep a Version of every saved change
+  add <folder>   watch a folder and keep a Version of every saved change,
+                 but for caches (as `node_modules`, Python environments and
+                 folders a tool marked with a CACHEDIR.TAG), files programs
+                 write while they work (as `.tmp`, `.part` and `~` files)
+                 and symbolic links
+  skipped [<folder>]
+                 list what is not recorded in the watched folders, or in
+                 one of them, and why
   status         show the Library's state: when this Device last synced
                  with each other one, when each Store last had a Copy put
                  in it, what cannot be reached, and which Files have fewer
@@ -239,6 +247,9 @@ fn main() {
             runtime.block_on(recover(folders, proton))
         }
         Some("add") if args.len() == 2 => runtime.block_on(add(&paths[1])),
+        Some("skipped") if args.len() <= 2 => {
+            runtime.block_on(skipped(paths.get(1).map(PathBuf::as_path)))
+        }
         Some("store") if (3..=4).contains(&args.len()) && args[1..3] == ["add", "--proton"] => {
             runtime.block_on(add_proton_store(
                 args.get(3).map_or(PROTON_FOLDER, String::as_str),
@@ -1142,12 +1153,47 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     match agent.add(&folder).await? {
-        Some(Watched { folder, files: 1 }) => println!("Watching {}: 1 File.", folder.display()),
-        Some(Watched { folder, files }) => {
-            println!("Watching {}: {files} Files.", folder.display())
+        Some(Watched {
+            folder,
+            files,
+            skipped,
+        }) => {
+            let files = match files {
+                1 => "1 File".to_owned(),
+                n => format!("{n} Files"),
+            };
+            println!("Watching {}: {files}.", folder.display());
+            if skipped > 0 {
+                println!(
+                    "Not recorded: {skipped} items that look like caches, temporary files or \
+                     links. `fri skipped` lists them."
+                );
+            }
         }
         // An Agent from before it said what it watches.
         None => println!("Watching {}", folder.display()),
+    }
+    Ok(())
+}
+
+async fn skipped(folder: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = folder.map(resolve).transpose()?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let entries = agent.skipped(folder.as_deref()).await?;
+    if entries.is_empty() {
+        match folder {
+            None => println!("Nothing in the watched folders is skipped."),
+            Some(folder) => println!("Nothing in {} is skipped.", folder.display()),
+        }
+    }
+    for SkippedEntry { path, kind } in entries {
+        let why = match kind {
+            SkippedKind::CacheFolder => "cache folder",
+            SkippedKind::TemporaryFile => "temporary file",
+            SkippedKind::Link => "link",
+            SkippedKind::Other => "not known to this `fri`: update FriDrive here to see it",
+        };
+        println!("{} ({why})", path.display());
     }
     Ok(())
 }
@@ -2129,6 +2175,12 @@ fn render(status: &Status) -> String {
     }
     if let Some(takeover) = &status.takeover {
         out.push_str(&render_takeover(takeover));
+    }
+    if status.skipped > 0 {
+        out.push_str(&format!(
+            "Skipped:  {} items in watched folders are not recorded; `fri skipped` lists them\n",
+            status.skipped
+        ));
     }
     for alert in &status.alerts {
         out.push_str(&format!(

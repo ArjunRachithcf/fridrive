@@ -5,8 +5,8 @@
 use fridrive_protocol::{
     Cost, CostOf, DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health,
     HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind, Reason,
-    Recovered, RemoveStore, Restore, Restored, RpcError, Rule, SetRule, ShortFile, Status,
-    StopKind, StoreEntry, StoreRemoved, SyncStatus, VersionsOf,
+    Recovered, RemoveStore, Restore, Restored, RpcError, Rule, SetRule, ShortFile, Skipped,
+    SkippedKind, Status, StopKind, StoreEntry, StoreRemoved, SyncStatus, VersionsOf, Watched,
 };
 use serde_json::json;
 
@@ -524,4 +524,16 @@ fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
     );
     let invite: Invite = serde_json::from_value(json!({"ticket": "t"})).unwrap();
     assert_eq!(invite.until_ms, 0);
+}
+
+#[test]
+fn what_is_skipped_reads_from_another_agent() {
+    // From an Agent before it, none is counted; of a newer kind, still read.
+    let watched: Watched = serde_json::from_value(json!({"folder": "/a", "files": 2})).unwrap();
+    assert_eq!(watched.skipped, 0);
+    let page: Skipped =
+        serde_json::from_value(json!({"entries": [{"path": "/a/b", "kind": "from_later"}]}))
+            .unwrap();
+    assert_eq!(page.entries[0].kind, SkippedKind::Other);
+    assert_eq!(page.next, None);
 }
