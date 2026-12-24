@@ -775,6 +775,7 @@ class JoinAsking {
       replaces = json['replaces'] as String?,
       code = _need(json, 'code'),
       recovered = json['recovered'] == true,
+      invite = json['invite'] as String? ?? '',
       untilMs = json['until_ms'] as int? ?? 0;
 
   final String device;
@@ -787,6 +788,9 @@ class JoinAsking {
 
   /// Whether it is one that recovered the Library, and takes over Stores.
   final bool recovered;
+
+  /// The [Invite.id] of the invite it asked with.
+  final String invite;
 
   /// When the request lapses.
   final int untilMs;
@@ -857,9 +861,13 @@ class TakenStore {
 class Invite {
   Invite.fromJson(Json json)
     : ticket = _need(json, 'ticket'),
-      untilMs = _need(json, 'until_ms');
+      untilMs = _need(json, 'until_ms'),
+      id = _need(json, 'id');
 
   final String ticket;
+
+  /// Names it, as [JoinAsking.invite] does; no secret.
+  final String id;
   final int untilMs;
 }
 

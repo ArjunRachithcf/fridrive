@@ -346,6 +346,7 @@ class FakeCalls implements AgentCalls {
     if (broken case final why?) throw why;
     if (inviting.isNotEmpty) return inviting.removeAt(0);
     return Invite.fromJson({
+      'id': 'invite $invites',
       'ticket': 'madeup-ticket-$invites',
       'until_ms': now.add(const Duration(minutes: 10)).millisecondsSinceEpoch,
     });

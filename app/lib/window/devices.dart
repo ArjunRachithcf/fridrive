@@ -56,6 +56,9 @@ class _DevicesPageState extends State<DevicesPage> {
   String? _over;
   var _inviting = false;
 
+  /// The request a press on came too soon for, by its Device and code.
+  (String, String)? _tooSoon;
+
   /// Whether the ticket is on the clipboard.
   var _copied = false;
 
@@ -77,8 +80,8 @@ class _DevicesPageState extends State<DevicesPage> {
     if (asks.length == asked.length && asks.containsAll(asked)) return;
     _settling.cancel();
     _settling = Timer(settling, _settled);
-    // It asks with a ticket, whatever it asks for.
-    if (_invite != null && !asked.containsAll(asks)) {
+    if (_invite case final invite?
+        when widget.live.status.joinsAsked.any((a) => a.invite == invite.id)) {
       _drop('A device asks with this ticket now.');
     }
   }
@@ -160,10 +163,27 @@ class _DevicesPageState extends State<DevicesPage> {
     _say('The ticket is on the clipboard');
   }
 
+  void _hide() {
+    final until = clock(_invite!.untilMs);
+    setState(
+      () => _drop(
+        'The ticket is hidden, and still holds until $until or until a device '
+        'joined with it.',
+      ),
+    );
+  }
+
+  /// Whether a press on what [asking] shows is one meant for what was there
+  /// before; if so, that is said.
+  bool _early(JoinAsking asking) {
+    final early = _settling.isActive;
+    setState(() => _tooSoon = early ? (asking.device, asking.code) : null);
+    if (early) _say(_Asks.tooSoonWords);
+    return early;
+  }
+
   void _approve(JoinAsking asking) {
-    if (_settling.isActive) {
-      return _say('Nothing was done. Compare the code, then press again');
-    }
+    if (_early(asking)) return;
     if (asking.replaces == null && !asking.recovered) {
       _work.operations.approve(asking);
     } else {
@@ -172,15 +192,14 @@ class _DevicesPageState extends State<DevicesPage> {
   }
 
   void _refuse(JoinAsking asking) {
-    if (_settling.isActive) {
-      return _say('Nothing was done. Look who asks, then press again');
-    }
+    if (_early(asking)) return;
     _work.operations.refuse(asking);
   }
 
   void _confirmJoin(JoinAsking asking, {bool changed = false}) {
     final names = Names(widget.live);
     final old = asking.replaces;
+    final on = old == null ? null : names.device(old);
     late final Lasting step;
     step = Lasting(
       title: old == null
@@ -200,7 +219,7 @@ class _DevicesPageState extends State<DevicesPage> {
         (a) => a.device == asking.device && a.code == asking.code,
       ),
       costs: (cost) => [
-        ..._costs(cost, on: old == null ? null : names.device(old)),
+        ..._costs(cost, on: on),
         if (cost.stores.isNotEmpty)
           (
             Tone.trouble,
@@ -212,6 +231,13 @@ class _DevicesPageState extends State<DevicesPage> {
           )
         else if (old == null)
           (Tone.good, 'This device gives up none of its places.'),
+        if (on != null)
+          (
+            Tone.quiet,
+            '${capital(on)} is removed only once the new device holds your '
+                'library, which can take a minute. If what it costs is '
+                'something else by then, you are told.',
+          ),
       ],
       toDoIt: 'let it in',
       action: 'Let it in',
@@ -221,6 +247,10 @@ class _DevicesPageState extends State<DevicesPage> {
       take: (cost) => _work.operations.approve(
         asking,
         cost: cost,
+        costs: (cost) => [
+          for (final (_, words) in _costs(cost, on: on)) words,
+          if (cost.stores.isNotEmpty) _unreached(cost.stores, names),
+        ],
         changed: () => _work.confirm(step, changed: true),
       ),
     );
@@ -380,6 +410,7 @@ class _DevicesPageState extends State<DevicesPage> {
               key: ValueKey((asking.device, asking.code)),
               several: asks.length > 1,
               early: _settling.isActive,
+              tooSoon: _tooSoon == (asking.device, asking.code),
               busy: _work.operations.busy(Operations.device(asking.device)),
               onApprove: () => _approve(asking),
               onRefuse: () => _refuse(asking),
@@ -392,6 +423,7 @@ class _DevicesPageState extends State<DevicesPage> {
               over: _over,
               copied: _copied,
               onCopy: _copy,
+              onHide: _hide,
               onDone: () => setState(() => _drop(null)),
             ),
           ],
@@ -550,6 +582,7 @@ class _Asks extends StatelessWidget {
     super.key,
     required this.several,
     required this.early,
+    required this.tooSoon,
     required this.busy,
     required this.onApprove,
     required this.onRefuse,
@@ -559,9 +592,16 @@ class _Asks extends StatelessWidget {
   final Names names;
   final bool several;
   final bool early;
+
+  /// Whether it was pressed too soon.
+  final bool tooSoon;
   final bool busy;
   final VoidCallback onApprove;
   final VoidCallback onRefuse;
+
+  static const tooSoonWords =
+      'Nothing was done, as this came up only just then. Look at the code, '
+      'then press again.';
 
   @override
   Widget build(BuildContext context) {
@@ -620,6 +660,11 @@ class _Asks extends StatelessWidget {
                       ),
                     if (several) (onlyYourOwn, false),
                     (
+                      'It has no name here yet. Its key starts with '
+                          '${shortKey(asking.device)}.',
+                      false,
+                    ),
+                    (
                       'If you are not setting one up yourself, or the codes '
                           'differ, turn it away.',
                       false,
@@ -632,6 +677,14 @@ class _Asks extends StatelessWidget {
                       style: Type.note.copyWith(
                         color: grave ? palette.red : palette.fg2,
                         fontWeight: grave ? FontWeight.w600 : null,
+                      ),
+                    ),
+                  if (tooSoon)
+                    Text(
+                      tooSoonWords,
+                      style: Type.note.copyWith(
+                        color: palette.amber,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                 ],
@@ -695,6 +748,7 @@ class _Ticket extends StatelessWidget {
     required this.over,
     required this.copied,
     required this.onCopy,
+    required this.onHide,
     required this.onDone,
   });
 
@@ -702,6 +756,7 @@ class _Ticket extends StatelessWidget {
   final String? over;
   final bool copied;
   final VoidCallback onCopy;
+  final VoidCallback onHide;
   final VoidCallback onDone;
 
   @override
@@ -783,7 +838,7 @@ class _Ticket extends StatelessWidget {
                         height: 32,
                         onPress: onCopy,
                       ),
-                      WordButton('Hide it', height: 32, onPress: onDone),
+                      WordButton('Hide it', height: 32, onPress: onHide),
                     ],
                   ),
                 ],

@@ -14,6 +14,8 @@ Status: Accepted, 2026-12-23 (#260), with the first slice of the control centre 
 
 5. **The app opens Files, and never runs one** (#267). It starts the system's own opener (`xdg-open`, `/usr/bin/open`) by name with the file as a percent-encoded URI, never through a shell, and only for a plain file that the Agent says is that File on this Device (`FileVersions::on_disk`). What opening could run is refused, by its first bytes (`#!`, ELF, Mach-O, `MZ`), its ending (`.desktop`, `.command`, `.exe`, a link file and the like) or, having no ending, its mark as executable: a synced File may come from any Device, and a click in a search is no decision to run a program. The file manager, which the app opens at that File instead, asks as the system does.
 
+6. **A package with native code is taken only for what Flutter has no part for** (#271). The first is `file_selector`, of the Flutter team (BSD-3-Clause), for the system's own dialog to pick a folder in: on Linux it brings a small C++ plugin that opens GTK's file chooser, on the Mac a small Swift one that opens `NSOpenPanel`, which needs no entitlement outside the sandbox (point 1). It gives back a path and does nothing with it; a path can be typed as well, so nothing depends on it. Its parts for other systems, and the packages those need, are in the lock file but not in these two builds.
+
 ## Consequences
 
 - An event that carries what changed is applied to the `status` the app holds. What no event carries (a File short of the Rule, the counts) is read with `status` again when the Catalog changed, at most every 5 seconds, and once a minute without any event, which also notices an Agent that no longer answers.

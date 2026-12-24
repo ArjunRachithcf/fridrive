@@ -258,7 +258,7 @@ List<Notice> notices(Live live, DateTime now) {
 List<Notice> troubleWith(String key, Status status, Names names) => [
   for (final sync in status.syncs)
     if (sync.heldBack case final why? when sync.device == key)
-      _heldBack(key, why, names),
+      _heldBack(key, why, names, here: true),
   for (final problem in status.problems)
     if (problem.device == key) _problem(problem, names),
 ];
@@ -275,7 +275,7 @@ List<Notice> troubleIn(
       if (alert.store == store.id) alert,
   ];
   return [
-    for (final alert in alerts) _alert(alert, status, names, now),
+    for (final alert in alerts) _alert(alert, status, names, now, here: true),
     // Signed out, it has the button to sign in beside it.
     if (store.failing case final failing?
         when failing.kind != FailingKind.signedOut &&
@@ -350,7 +350,9 @@ Notice _takeover(Takeover takeover, Names names) => Notice(
   ],
 );
 
-Notice _heldBack(String key, HeldBack why, Names names) {
+/// Of [troubleWith] and [troubleIn] if [here], so that it does not lead to
+/// where it is shown.
+Notice _heldBack(String key, HeldBack why, Names names, {bool here = false}) {
   final device = names.device(key);
   return Notice(
     Tone.trouble,
@@ -362,8 +364,9 @@ Notice _heldBack(String key, HeldBack why, Names names) {
       HeldBack.reused => [
         'Its record of your files went back in time, as after restoring a '
             'backup. It has to join again as a new device.',
-        'Under Devices, let a device in, and type “fri join” with the ticket '
-            'there. It then asks here to take its old place.',
+        '${here ? 'L' : 'Under Devices, l'}et a device in, and type “fri '
+            'join” with the ticket there. It then asks here to take its old '
+            'place.',
       ],
       HeldBack.ahead => [
         'They are dated more than an hour ahead of this device. Check the '
@@ -407,7 +410,7 @@ String whyAway(Failing failing) => switch (failing.kind) {
 };
 
 /// What to do about a Store that cannot be used.
-String remedy(Failing failing, StoreStatus store) {
+String remedy(Failing failing, StoreStatus store, {bool here = false}) {
   final disk = store.kind == StoreKind.localDisk;
   return switch (failing.kind) {
     FailingKind.notThere when disk =>
@@ -423,7 +426,7 @@ String remedy(Failing failing, StoreStatus store) {
           'and that you may write to it.',
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
-      'Proton Drive is signed out. Sign in under Devices.',
+      'Proton Drive is signed out. Sign in ${here ? 'here' : 'under Devices'}.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.other =>
@@ -432,11 +435,17 @@ String remedy(Failing failing, StoreStatus store) {
   };
 }
 
-Notice _alert(Alert alert, Status status, Names names, DateTime now) {
+Notice _alert(
+  Alert alert,
+  Status status,
+  Names names,
+  DateTime now, {
+  bool here = false,
+}) {
   final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
   final place = store == null ? 'a place with copies' : names.store(store);
   final toDo = switch (store?.failing) {
-    final failing? => remedy(failing, store!),
+    final failing? => remedy(failing, store!, here: here),
     null => null,
   };
   final since = ago(alert.sinceMs, now);
@@ -461,8 +470,8 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
         'It was last reached $since. Once FriDrive reaches it again, they '
             'are safe.',
         toDo ?? 'Connect it to keep them.',
-        'Only if it is gone for good, remove it under Devices: they are lost '
-            'with it.',
+        'Only if it is gone for good, remove it '
+            '${here ? 'here' : 'under Devices'}: they are lost with it.',
       ],
     ),
     AlertKind.storeRetiring => (

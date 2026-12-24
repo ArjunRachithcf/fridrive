@@ -96,6 +96,14 @@ void main() {
         {
           'alerts': [
             {
+              'id': 'store_failing:proton',
+              'kind': 'store_failing',
+              'what': 'x',
+              'why': 'x',
+              'since_ms': past(const Duration(days: 2)),
+              'store': 'proton',
+            },
+            {
               'id': 'store_retiring:old',
               'kind': 'store_retiring',
               'what': 'x',
@@ -122,6 +130,7 @@ void main() {
       findsOne,
     );
     expect(find.text('Sign in…'), findsOne);
+    expect(find.textContaining('Sign in here.'), findsOne);
     expect(find.textContaining('under Devices'), findsNothing);
     expect(
       find.text(
@@ -435,7 +444,7 @@ void main() {
       await tester.pumpAndSettle();
       await tapOn(tester, 'Sign in');
       await signingIn(tester, calls, 'https://account.proton.me.example.com/');
-      expect(find.textContaining('Do not sign in'), findsOne);
+      expect(find.textContaining('do not sign in there'), findsOne);
       expect(find.textContaining('Open '), findsNothing);
       expect(ran, isEmpty);
     });

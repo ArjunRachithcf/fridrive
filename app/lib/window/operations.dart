@@ -334,11 +334,13 @@ class Operations extends ChangeNotifier {
   static String device(String key) => 'the device $key';
 
   /// Lets in the Device [asking], at the [cost] the person saw if there is
-  /// any. [changed] is told when it is another by now.
+  /// any. [changed] is told when it is another by now. What it cost in the
+  /// end, if another again, is told as [costs] says it.
   Future<void> approve(
     JoinAsking asking, {
     Cost? cost,
     VoidCallback? changed,
+    List<String> Function(Cost cost)? costs,
   }) => _toDevice(
     asking.device,
     () async {
@@ -347,7 +349,15 @@ class Operations extends ChangeNotifier {
         'replacing': ?asking.replaces,
         'seen': ?cost?.seen,
       });
-      await operation.ended;
+      final json = (await operation.ended)['cost'];
+      if (cost == null || costs == null || json == null) return const [];
+      final inTheEnd = Cost.fromJson(json as Json);
+      if (inTheEnd.seen == cost.seen) return const [];
+      return [
+        'More changed until it was in, so this cost something else than '
+            'shown:',
+        ...costs(inTheEnd),
+      ];
     },
     going: 'Letting the device in…',
     done: 'The device is in your library now',
@@ -410,7 +420,7 @@ class Operations extends ChangeNotifier {
 
   Future<void> _toDevice(
     String key,
-    Future<void> Function() ask, {
+    Future<Object?> Function() ask, {
     required String going,
     required String done,
     required String failed,
@@ -424,9 +434,10 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
+  /// What [ask] gives is said with [done], if it is lines.
   Future<void> _doTo(
     String about,
-    Future<void> Function() ask, {
+    Future<Object?> Function() ask, {
     required String going,
     required String done,
     required String failed,
@@ -435,8 +446,13 @@ class Operations extends ChangeNotifier {
     if (busy(about)) return;
     final told = _begin(about, going);
     try {
-      await ask();
-      _end(told, Stage.done, done);
+      final more = await ask();
+      _end(
+        told,
+        Stage.done,
+        done,
+        details: more is List<String> ? more : const [],
+      );
     } on Refused catch (why) {
       if (why.error.reason == Reason.changedSince && changed != null) {
         putAway(told);

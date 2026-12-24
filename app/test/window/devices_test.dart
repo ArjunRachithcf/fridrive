@@ -22,7 +22,9 @@ void main() {
     String code = '123-456',
     String? replaces,
     bool recovered = false,
+    String invite = 'invite 1',
   }) => {
+    'invite': invite,
     'device': device,
     'code': code,
     'replaces': ?replaces,
@@ -210,6 +212,10 @@ void main() {
     final agent = await open(tester, calls, library([asking('cccccccc3')]));
     expect(find.text('123-456'), findsOne);
     expect(find.textContaining('It asks until 14:38.'), findsOne);
+    expect(
+      find.text('It has no name here yet. Its key starts with cccccccc.'),
+      findsOne,
+    );
     final approve = find.text('Approve');
     await tester.tap(approve);
     await tester.tap(approve);
@@ -248,9 +254,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.started, hasLength(1));
     expect(calls.toDevices, isEmpty);
+    final why = find.textContaining('Nothing was done, as this came up');
+    expect(why, findsOne);
     await tester.pump(settling);
+    expect(why, findsOne, reason: 'it can still be read');
     await tester.tap(find.text('Turn away'));
     await tester.pumpAndSettle();
+    expect(why, findsNothing);
     expect(calls.toDevices, ['refuse ffffffff6']);
   });
 
@@ -290,6 +300,10 @@ void main() {
     await tapOn(tester, 'Approve the device with the code 123-456');
     expect(calls.started, isEmpty);
     expect(calls.costs, [(CostOf.joining, 'cccccccc3')]);
+    expect(
+      find.textContaining('If what it costs is something else by then, you'),
+      findsOne,
+    );
     expect(find.textContaining('shows the code 123-456'), findsOne);
     expect(
       find.text(
@@ -320,6 +334,26 @@ void main() {
       tester.widget<EditableText>(find.byType(EditableText)).controller.text,
       isEmpty,
     );
+
+    // Counted again as the old one was removed: the same, then another.
+    for (final (seen, said) in [('c2', findsNothing), ('c3', findsOne)]) {
+      if (seen == 'c3') {
+        await tapOn(tester, 'Put this message away');
+        await tapOn(tester, 'Approve the device with the code 123-456');
+      }
+      await tester.pump(settling);
+      await tester.enterText(find.byType(EditableText), 'yes');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      calls.started.last.ends({
+        'device': 'cccccccc3',
+        'cost': costing(copies: 42, seen: seen),
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('The device is in your library now'), findsOne);
+      expect(find.textContaining('something else than shown'), said);
+      expect(find.text('42 copies on studio no longer count.'), said);
+    }
   });
 
   testWidgets('one that recovered the library says what it takes over', (
@@ -543,6 +577,7 @@ void main() {
       await tester.tap(find.text('Hide it'));
       await tester.pumpAndSettle();
       expect(ticket, findsNothing);
+      expect(find.textContaining('still holds until 14:40'), findsOne);
     });
 
     testWidgets('goes when it lapses', (tester) async {
@@ -579,6 +614,10 @@ void main() {
         agent.value = library(const [], const {}, 1);
         await tester.pumpAndSettle();
         expect(ticket, findsOne);
+        // Nor does one with the ticket of another invite end it.
+        agent.value = library([asking('eeeeeeee5', invite: 'before')]);
+        await tester.pumpAndSettle();
+        expect(ticket, findsOne);
         agent.value = then();
         await tester.pumpAndSettle();
         expect(ticket, findsNothing);
@@ -608,7 +647,11 @@ void main() {
       await tester.pump();
       await away();
       late.complete(
-        Invite.fromJson({'ticket': 'madeup-ticket-1', 'until_ms': 1 << 50}),
+        Invite.fromJson({
+          'id': 'late',
+          'ticket': 'madeup-ticket-1',
+          'until_ms': 1 << 50,
+        }),
       );
       await tester.pumpAndSettle();
       expect(ticket, findsNothing);
