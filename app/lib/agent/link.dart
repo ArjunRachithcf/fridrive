@@ -21,13 +21,16 @@ class Connecting extends AgentState {
 
 /// Connected, and this is what the Agent says.
 class Live extends AgentState {
-  const Live(this.status, {this.names = const {}, this.read = 0});
+  const Live(this.status, {this.names = const {}, this.self, this.read = 0});
 
   /// As last read, with every change told since.
   final Status status;
 
   /// What the person calls each Device, by its key, where known.
   final Map<String, String> names;
+
+  /// The key of this Device, where known.
+  final String? self;
 
   /// Counts the reads of [status]: what no event tells, such as the Files
   /// short of the Rule, is read again when it changes.
@@ -36,8 +39,33 @@ class Live extends AgentState {
 
 /// Not connected, and why. The link goes on trying.
 class Down extends AgentState {
-  const Down(this.why);
+  const Down(this.why, {this.since});
   final AgentFailure why;
+
+  /// When the Agent last answered, or was first asked, if it is known to
+  /// run and only does not answer ([NoAnswer]).
+  final DateTime? since;
+}
+
+/// What the window asks of the Agent beside [AgentState]. Each throws an
+/// [AgentFailure].
+abstract interface class AgentCalls {
+  /// See [AgentConnection.shortFiles].
+  Future<ShortFiles> shortFiles({String? after, required int limit});
+
+  /// See [AgentConnection.files].
+  Future<FileList> files({
+    required String query,
+    String? after,
+    required int limit,
+    bool trashed = false,
+  });
+
+  /// See [AgentConnection.versions].
+  Future<FileVersions> versions(String file);
+
+  /// See [AgentConnection.start].
+  Future<Operation> start(String method, Json params);
 }
 
 /// How long the link waits, so a test need not.
@@ -84,14 +112,22 @@ class Pace {
 /// Keeps a connection to the Agent at [socket], and [value] as the Agent says
 /// it. Most events carry what changed; `status` is read again for the rest.
 /// It connects again when the Agent stops or restarts, until [dispose].
-class AgentLink extends ValueNotifier<AgentState> {
-  AgentLink(this.socket, {this.pace = const Pace()})
+class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
+  AgentLink(this.socket, {this.pace = const Pace(), this.clock = DateTime.now})
     : super(const Connecting()) {
     unawaited(_run());
   }
 
+  /// One that tries nothing, as there is no socket it could use.
+  AgentLink.none(BadSocket why)
+    : socket = '',
+      pace = const Pace(),
+      clock = DateTime.now,
+      super(Down(why));
+
   final String socket;
   final Pace pace;
+  final DateTime Function() clock;
 
   AgentConnection? _connection;
   var _disposed = false;
@@ -100,12 +136,45 @@ class AgentLink extends ValueNotifier<AgentState> {
   /// Ends the wait under way, if any.
   void Function()? _wake;
 
-  /// A page of the Files short of the Rule, as
-  /// [AgentConnection.shortFiles] gives it.
-  Future<ShortFiles> shortFiles({String? after, required int limit}) async {
-    final connection = _connection;
-    if (connection == null) throw NotRunning(socket);
-    return connection.shortFiles(after: after, limit: limit);
+  /// Since when the Agent has not answered, if it has not.
+  DateTime? _silent;
+
+  @override
+  Future<ShortFiles> shortFiles({String? after, required int limit}) async =>
+      _connected.shortFiles(after: after, limit: limit);
+
+  @override
+  Future<FileList> files({
+    required String query,
+    String? after,
+    required int limit,
+    bool trashed = false,
+  }) async => _connected.files(
+    query: query,
+    after: after,
+    limit: limit,
+    trashed: trashed,
+  );
+
+  @override
+  Future<FileVersions> versions(String file) async => _connected.versions(file);
+
+  @override
+  Future<Operation> start(String method, Json params) async =>
+      _connected.start(method, params);
+
+  AgentConnection get _connected => switch ((_connection, value)) {
+    (final connection?, _) => connection,
+    (null, Down(:final why)) => throw why,
+    _ => throw NotRunning(socket),
+  };
+
+  void _down(AgentFailure why) {
+    if (why is! NoAnswer) _silent = null;
+    value = Down(
+      why,
+      since: why is NoAnswer ? _silent ??= clock().subtract(why.waited) : null,
+    );
   }
 
   @override
@@ -137,9 +206,9 @@ class AgentLink extends ValueNotifier<AgentState> {
         if (lasted.isRunning && !unsteady) failed = 0;
         // An Agent that restarts closes the connection first: whether it
         // runs is known once connecting again worked or not.
-        value = why is Disconnected && value is Live && !unsteady
-            ? const Connecting()
-            : Down(why);
+        why is Disconnected && value is Live && !unsteady
+            ? value = const Connecting()
+            : _down(why);
       }
       await _wait(pace.retry(failed++));
     }
@@ -153,13 +222,15 @@ class AgentLink extends ValueNotifier<AgentState> {
     // What came while `status` was being read, which it may not show.
     final heard = <Pushed>[];
     final names = <String, String>{};
+    String? self;
     Status? status;
     var shown = false;
     var stale = false;
 
     void show() {
       if (shown && !_disposed) {
-        value = Live(status!, names: {...names}, read: _reads);
+        _silent = null;
+        value = Live(status!, names: {...names}, self: self, read: _reads);
       }
     }
 
@@ -201,7 +272,7 @@ class AgentLink extends ValueNotifier<AgentState> {
       Duration usual = Duration.zero,
     ]) async {
       final late = Timer(pace.answer + usual, () {
-        if (!_disposed) value = Down(NoAnswer(pace.answer));
+        if (!_disposed) _down(NoAnswer(pace.answer));
       });
       try {
         return await asked;
@@ -213,6 +284,7 @@ class AgentLink extends ValueNotifier<AgentState> {
     await patiently(connection.subscribe());
     for (final device in await patiently(connection.devices())) {
       if (device.name case final name?) names[device.key] = name;
+      if (device.isThis) self = device.key;
     }
     var took = Duration.zero;
     while (true) {

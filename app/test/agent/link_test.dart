@@ -169,6 +169,65 @@ void main() {
     }
   });
 
+  test('a status that took long may take as long again', () async {
+    var reads = 0;
+    final agent = await FakeAgent.start((asked) {
+      if (asked.method != 'status' || ++reads > 2) return well(asked);
+      // The second well past the usual time, and well within the first's.
+      Timer(
+        reads == 1
+            ? const Duration(milliseconds: 1200)
+            : const Duration(milliseconds: 500),
+        () => well(asked),
+      );
+    });
+    final link = linkTo(
+      agent.socket,
+      pace: quick(
+        unasked: const Duration(milliseconds: 5),
+        answer: const Duration(milliseconds: 300),
+      ),
+    );
+    final states = <String>[];
+    link.addListener(() => states.add('${link.value.runtimeType}'));
+    await until<Live>(link, (s) => s.read == 3);
+    expect(states, ['Down', 'Live', 'Live', 'Live']);
+  });
+
+  test('how long an Agent has not answered is counted from the first time, '
+      'over new connections, until it answers', () async {
+    var time = DateTime(2026, 12, 23, 14);
+    var hangs = true;
+    late Asked last;
+    final agent = await FakeAgent.start((asked) {
+      last = asked;
+      if (!hangs) well(asked);
+    });
+    final link = AgentLink(
+      agent.socket,
+      pace: quick(answer: const Duration(milliseconds: 50)),
+      clock: () => time,
+    );
+    addTearDown(link.dispose);
+    final first = (await until<Down>(link)).since!;
+    expect(time.difference(first), const Duration(milliseconds: 50));
+    time = time.add(const Duration(minutes: 11));
+    // The call it waits on ends in an answer; the next has none.
+    final before = link.value;
+    last.reply(null);
+    expect((await until<Down>(link, (s) => s != before)).since, first);
+    hangs = false;
+    well(last);
+    await until<Live>(link);
+  });
+
+  test('without a socket to try, every call says why', () async {
+    final link = AgentLink.none(const BadSocket('too long'));
+    addTearDown(link.dispose);
+    expect((link.value as Down).why, isA<BadSocket>());
+    await expectLater(link.versions('f'), throwsA(isA<BadSocket>()));
+  });
+
   test('the Devices have their names, also a new one', () async {
     late Asked last;
     final agent = await FakeAgent.start(
@@ -177,12 +236,14 @@ void main() {
         well(asked);
       },
       devices: [
-        {'device': 'k1', 'name': 'studio'},
+        {'device': 'k1', 'name': 'studio', 'this': true},
         {'device': 'k2'},
       ],
     );
     final link = linkTo(agent.socket);
-    expect((await until<Live>(link)).names, {'k1': 'studio'});
+    final live = await until<Live>(link);
+    expect(live.names, {'k1': 'studio'});
+    expect(live.self, 'k1');
     last.event(1, 'device_changed', {
       'device': {'device': 'k2', 'name': 'laptop'},
     });

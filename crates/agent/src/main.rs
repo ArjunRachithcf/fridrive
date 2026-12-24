@@ -51,10 +51,10 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use folders::{Folders, Pick, RestoreError};
+use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, JobKind,
-    JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
+    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
+    JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
     RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
     Versions, Waiting,
 };
@@ -653,8 +653,9 @@ impl Agent {
                 ));
             }
         };
+        let folders = self.folders().await?;
         let held = match &by_path {
-            Some(path) => self.folders().await?.held_at(path).map_err(internal)?,
+            Some(path) => folders.held_at(path).map_err(internal)?,
             None => None,
         };
         let library = self.library.lock().await;
@@ -682,6 +683,13 @@ impl Agent {
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let versions = catalog.read(Versions(file)).map_err(internal)?;
+        let mut holders = catalog.read(HoldersOf(file)).map_err(internal)?;
+        let joined = catalog.read(Joined(file)).map_err(internal)?;
+        let on_disk = on_disk(&folders, catalog, joined, &record)?;
+        let on_disk_version = (on_disk.as_ref())
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
+            .and_then(|meta| folders::looks_like(&meta, &versions))
+            .map(|v| v.version.to_string());
         // Once at no path, it is where its newest Version was made.
         let path = (record.path.or(by_path))
             .or_else(|| versions.last().map(|v| v.path.clone()))
@@ -705,14 +713,22 @@ impl Agent {
                     recorded_ms: v.recorded_ms,
                     size: v.size,
                     path: v.path,
+                    device: v.recorded_by.map(|d| d.to_string()),
+                    stores: Some(
+                        (holders.remove(&v.version).unwrap_or_default().iter())
+                            .map(StoreId::to_string)
+                            .collect(),
+                    ),
                 })
             },
             |v| v.id.clone(),
         )?;
         to_value(FileVersions {
-            id: catalog.read(Joined(file)).map_err(internal)?.to_string(),
+            id: joined.to_string(),
             path,
             trashed_ms: record.trashed_ms,
+            on_disk,
+            on_disk_version,
             versions: page.items,
             next: page.next,
         })
@@ -723,6 +739,8 @@ impl Agent {
             file,
             at_ms,
             version,
+            id,
+            newest,
         } = parse(params)?;
         let pick = match (at_ms, version) {
             (Some(at_ms), None) => Pick::At(at_ms),
@@ -737,7 +755,7 @@ impl Agent {
         let file = resolved(&file)?;
         // Not held while restoring, so other calls are answered.
         let folders = self.folders().await?;
-        match folders.restore(file, pick).await {
+        match folders.restore(file, pick, Only { id, newest }).await {
             Ok(restored) => to_value(restored),
             Err(RestoreError::Refused(error)) => Err(error),
             Err(RestoreError::Failed(why)) => Err(internal(why)),
@@ -1753,8 +1771,9 @@ impl Agent {
             after,
             limit,
             query,
+            trashed,
         } = parse_or_default(params)?;
-        let take = pages::Take::asked(after.is_some() || query.is_some(), limit)?;
+        let take = pages::Take::asked(after.is_some() || query.is_some() || trashed, limit)?;
         // Paged by path as bytes, then id, as two Files share a path while
         // the Review queue asks about them: the last File given, by both,
         // marks where a page ends.
@@ -1772,13 +1791,14 @@ impl Agent {
             .read(fridrive_catalog::FilesFrom {
                 after,
                 query,
+                trashed,
                 most: take.reading(),
             })
             .map_err(internal)?;
         let page = pages::take(
             take,
             listed,
-            |listed| get::entry(&here, listed).map_err(internal),
+            |listed| get::entry(&here, listed, trashed).map_err(internal),
             |f| {
                 let path = f.path.as_os_str().as_bytes();
                 format!("{}.{}", pages::bytes_cursor(path), f.id)
@@ -1791,7 +1811,12 @@ impl Agent {
     }
 
     async fn get(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
-        let GetFile { file, id, to } = parse(params)?;
+        let GetFile {
+            file,
+            id,
+            version,
+            to,
+        } = parse(params)?;
         // Not holding the Library while downloading, so other calls are
         // answered.
         let here = self.here().await?;
@@ -1811,7 +1836,7 @@ impl Agent {
                 ));
             }
         };
-        match get::get(here, which, to, op).await {
+        match get::get(here, which, version, to, op).await {
             Ok(got) => to_value(got),
             Err(get::GetError::Refused(error)) => Err(error),
             Err(get::GetError::Stopped) => Err(operations::cancelled()),
@@ -2444,6 +2469,33 @@ fn retiring_alerts(
         alerts.push(alert);
     }
     Ok(alerts)
+}
+
+/// Where `file`, of which the Catalog holds `record`, is on this Device's
+/// disk, if a watched folder holds it (`FileVersions::on_disk`).
+fn on_disk(
+    folders: &Folders,
+    catalog: &fridrive_catalog::Catalog,
+    file: FileId,
+    record: &fridrive_catalog::FileRecord,
+) -> Result<Option<PathBuf>, RpcError> {
+    if record.trashed_ms.is_some() {
+        return Ok(None);
+    }
+    // By the path first: a File that joined another is still seen as itself.
+    let held = match &record.path {
+        Some(path) => folders.held_at(path).map_err(internal)?,
+        None => None,
+    };
+    let there = match held {
+        Some(held) => catalog.read(Joined(held)).map_err(internal)? == file,
+        None => false,
+    };
+    let path = match there {
+        true => record.path.clone(),
+        false => folders.path_of(file).map_err(internal)?,
+    };
+    Ok(path.filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())))
 }
 
 /// Why `place`, which held a Store this Library retired, is not a Store

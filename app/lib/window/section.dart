@@ -7,24 +7,14 @@ import '../look/shapes.dart';
 /// ([until]).
 enum Section {
   week('This week'),
-  search(
-    'Search',
-    until:
-        'Until it is, “fri files” with a few letters of its path '
-        'finds a file from a terminal.',
-  ),
+  search('Search'),
   review(
     'Review',
     until:
         'Until it is, “fri review” in a terminal lists the questions '
         'waiting, and answers them.',
   ),
-  history(
-    'History',
-    until:
-        'Until it is, “fri versions” in a terminal lists the versions of a '
-        'file, and “fri restore” brings one back.',
-  ),
+  history('History'),
   devices(
     'Devices',
     until:

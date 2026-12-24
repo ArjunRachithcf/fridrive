@@ -205,7 +205,7 @@ class _GlassPainter extends CustomPainter {
       Offset.zero & size,
       Radius.circular(radius),
     );
-    if (!quiet) _shadow(canvas, shape);
+    if (!quiet) paintShadow(canvas, shape, palette.shadow);
 
     canvas.save();
     canvas.clipRRect(shape);
@@ -243,24 +243,6 @@ class _GlassPainter extends CustomPainter {
     );
   }
 
-  void _shadow(Canvas canvas, RRect shape) {
-    canvas.save();
-    // The shadow falls outside only, as the surface lets light through.
-    canvas.clipPath(
-      Path()
-        ..fillType = PathFillType.evenOdd
-        ..addRect(shape.outerRect.inflate(120))
-        ..addRRect(shape),
-    );
-    canvas.drawRRect(
-      shape.shift(const Offset(0, 18)),
-      Paint()
-        ..color = palette.shadow
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 25),
-    );
-    canvas.restore();
-  }
-
   @override
   bool shouldRepaint(_GlassPainter old) =>
       palette != old.palette ||
@@ -268,4 +250,23 @@ class _GlassPainter extends CustomPainter {
       radius != old.radius ||
       window != old.window ||
       quiet != old.quiet;
+}
+
+/// The shadow of something at [shape]. It falls outside only, as what casts
+/// it lets light through.
+void paintShadow(Canvas canvas, RRect shape, Color color) {
+  canvas.save();
+  canvas.clipPath(
+    Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(shape.outerRect.inflate(120))
+      ..addRRect(shape),
+  );
+  canvas.drawRRect(
+    shape.shift(const Offset(0, 18)),
+    Paint()
+      ..color = color
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 25),
+  );
+  canvas.restore();
 }

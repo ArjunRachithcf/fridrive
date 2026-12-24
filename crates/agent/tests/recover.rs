@@ -253,7 +253,18 @@ async fn after_a_wipe_the_phrase_and_the_stores_give_back_the_library() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, tax);
     assert!(files[0].placeholder);
-    assert_eq!(client.versions(&tax).await.unwrap(), history);
+    // The same history, but for what went with the lost Device: the file on
+    // its disk, and its Vault's Copies.
+    let mut left = history.clone();
+    left.on_disk = None;
+    left.on_disk_version = None;
+    for version in &mut left.versions {
+        let stores = version.stores.as_mut().unwrap();
+        let kept = |s: &&StoreStatus| matches!(s.kind, StoreEntry::LocalDisk { .. });
+        stores.retain(|id| status.stores.iter().filter(kept).any(|s| s.id == *id));
+        assert_eq!(stores.len(), 2);
+    }
+    assert_eq!(client.versions(&tax).await.unwrap(), left);
 
     // Fetching a recovered File gives its contents, from a Store.
     let to = out.join("tax.pdf");
@@ -707,8 +718,13 @@ async fn a_disk_moved_on_the_running_device_since_the_recovery_is_still_the_reco
     let r_id = this_device(&mut r_client).await;
     let elsewhere = t.real.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    for from in names_in(&t.disk) {
-        std::fs::copy(&from, elsewhere.join(from.file_name().unwrap())).unwrap();
+    // Again while an Agent, which still writes there, takes a file away
+    // between the listing and its copy, as a Catalog Copy it replaced.
+    let copied = |from: PathBuf| std::fs::copy(&from, elsewhere.join(from.file_name().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Some(e) = (names_in(&t.disk).into_iter()).find_map(|from| copied(from).err()) {
+        assert!(e.kind() == std::io::ErrorKind::NotFound, "{e}");
+        assert!(Instant::now() < deadline, "never still");
     }
     a_client.add_store(&elsewhere, true).await.unwrap();
 

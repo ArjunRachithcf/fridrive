@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -5,10 +6,12 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fridrive/agent/connection.dart';
+import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/desktop/desktop.dart';
 import 'package:fridrive/window/app.dart';
-import 'package:fridrive/window/this_week.dart';
 
 import '../agent/fake_agent.dart' show statusReply;
 
@@ -41,7 +44,198 @@ Live live([
   Json rest = const {},
   Map<String, String> names = const {},
   int read = 0,
-]) => Live(Status.fromJson(statusReply(rest)), names: names, read: read);
+]) => Live(
+  Status.fromJson(statusReply(rest)),
+  names: names,
+  self: 'dddddddd4',
+  read: read,
+);
+
+/// This Device's Vault, another Device's, a disk and Proton Drive.
+final stores = <Json>[
+  {'id': 'here', 'kind': 'vault'},
+  {'id': 'studio', 'kind': 'vault', 'device': 'aaaaaaaa1'},
+  {'id': 'disk', 'kind': 'local_disk', 'path': '/media/disk'},
+  {'id': 'proton', 'kind': 'proton', 'folder': '/my-files/FriDrive'},
+];
+
+const names = {'aaaaaaaa1': 'studio', 'dddddddd4': 'laptop'};
+
+/// A File as `files` lists it.
+Json listed(
+  String id,
+  Object path, {
+  Duration changed = const Duration(days: 20),
+  bool here = true,
+  Duration? trashed,
+}) => {
+  'id': id,
+  'path': path,
+  'size': 3000,
+  'placeholder': !here,
+  'changed_ms': past(changed),
+  if (trashed != null) 'trashed_ms': past(trashed),
+};
+
+/// A Version, saved [ago].
+Json version(
+  String id,
+  Duration ago, {
+  Object path = '/home/ada/Pictures/lake 1.jpg',
+  int size = 3000,
+  List<String>? stores = const ['here', 'proton'],
+  String device = 'dddddddd4',
+}) => {
+  'id': id,
+  'recorded_ms': past(ago),
+  'size': size,
+  'path': path,
+  if (stores != null) ...{'device': device, 'stores': stores},
+};
+
+/// What `versions` replies.
+Json history(
+  String id,
+  List<Json> versions, {
+  Object path = '/home/ada/Pictures/lake 1.jpg',
+  Object? onDisk,
+  String? holds,
+  Duration? trashed,
+}) => {
+  'id': id,
+  'path': path,
+  'on_disk': ?onDisk,
+  'on_disk_version': ?holds,
+  if (trashed != null) 'trashed_ms': past(trashed),
+  'versions': versions,
+};
+
+/// The Agent's calls, answered from what the test puts in it.
+class FakeCalls implements AgentCalls {
+  /// Lists as `files` would, and what each File's `versions` are.
+  var files_ = <Json>[];
+  var trash = <Json>[];
+  var histories = <String, Json>{};
+
+  /// Set, every call but `start` fails so.
+  AgentFailure? broken;
+
+  /// Set, `files` answers once this completes.
+  Completer<void>? hold;
+
+  /// Set, `versions` answers once this completes.
+  Completer<void>? holdVersions;
+
+  /// Whether it is an Agent that knows no Trash.
+  var old = false;
+
+  final asked = <({String query, String? after, int limit, bool trashed})>[];
+  final started = <FakeOperation>[];
+
+  Future<ShortFiles> Function({String? after, required int limit})? short;
+
+  @override
+  Future<ShortFiles> shortFiles({String? after, required int limit}) =>
+      (short ?? ({after, required limit}) => fail('no page was asked for'))(
+        after: after,
+        limit: limit,
+      );
+
+  @override
+  Future<FileList> files({
+    required String query,
+    String? after,
+    required int limit,
+    bool trashed = false,
+  }) async {
+    asked.add((query: query, after: after, limit: limit, trashed: trashed));
+    final all = [
+      for (final file in trashed && !old ? trash : files_)
+        if (FileEntry.fromJson(file).path.display
+            .toLowerCase()
+            .contains(query.toLowerCase()))
+          file,
+    ];
+    await hold?.future;
+    if (broken case final why?) throw why;
+    final from = after == null ? 0 : int.parse(after);
+    final to = (from + limit).clamp(0, all.length);
+    return FileList.fromJson({
+      'files': all.sublist(from, to),
+      if (to < all.length) 'next': '$to',
+    });
+  }
+
+  @override
+  Future<FileVersions> versions(String file) async {
+    await holdVersions?.future;
+    if (broken case final why?) throw why;
+    return switch (histories[file]) {
+      final history? => FileVersions.fromJson(history),
+      null => throw refused('no_such_file'),
+    };
+  }
+
+  @override
+  Future<Operation> start(String method, Json params) async {
+    if (broken case final why?) throw why;
+    final operation = FakeOperation(method, params);
+    started.add(operation);
+    return operation;
+  }
+}
+
+Refused refused(String reason, [Json data = const {}]) => Refused(
+  RpcError.fromJson({
+    'code': -32003,
+    'message': 'ENGLISH',
+    'data': {'reason': reason, ...data},
+  }),
+);
+
+class FakeOperation implements Operation {
+  FakeOperation(this.method, this.params);
+  final String method;
+  final Json params;
+  final _ended = Completer<Json>();
+  var cancels = 0;
+
+  /// What `cancel` answers.
+  var stops = true;
+
+  @override
+  final ValueNotifier<Progress?> progress = ValueNotifier(null);
+  @override
+  Future<Json> get ended => _ended.future;
+
+  @override
+  Future<bool> cancel() async {
+    cancels++;
+    if (stops) fails(refused('cancelled'));
+    return stops;
+  }
+
+  void tells(Json json) => progress.value = Progress.fromJson(json);
+  void ends(Json result) => _ended.complete(result);
+  void fails(AgentFailure why) => _ended.completeError(why);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// What was started outside the app, none of which was.
+final ran = <(String, List<String>)>[];
+
+/// A desktop that starts nothing.
+Desktop fakeDesktop({String home = '/nonexistent', bool macOS = false}) =>
+    Desktop(
+      {'HOME': home},
+      macOS: macOS,
+      start: (program, arguments) async {
+        ran.add((program, arguments));
+        return 0;
+      },
+    );
 
 /// A File short of the Rule.
 Json shortFile(int n) => {
@@ -108,7 +302,83 @@ final Json everything = {
   ],
 };
 
+/// A few Files, one on another Device only and one in the Trash, the first
+/// with several Versions.
+FakeCalls library() => FakeCalls()
+  ..files_ = [
+    listed('f1', '/home/ada/Pictures/lake 1.jpg'),
+    listed('f2', '/home/ada/Pictures/lake 2.jpg', here: false),
+  ]
+  ..trash = [
+    listed(
+      't1',
+      '/home/ada/Pictures/lake 3.jpg',
+      trashed: const Duration(days: 1),
+    ),
+  ]
+  ..histories = {
+    'f1': history('f1', [
+      version(
+        'v1',
+        const Duration(days: 60),
+        path: '/home/ada/Pictures/a lake.jpg',
+        device: 'aaaaaaaa1',
+      ),
+      version('v2', const Duration(days: 9), stores: ['proton']),
+      version('v3', const Duration(hours: 5), size: 4000),
+      version('v4', const Duration(minutes: 5)),
+    ], onDisk: '/home/ada/Pictures/lake 1.jpg'),
+    'f2': history('f2', [
+      version('w', const Duration(days: 20), stores: ['studio']),
+    ], path: '/home/ada/Pictures/lake 2.jpg'),
+  };
+
 extension Shown on WidgetTester {
+  /// Goes through Search and History of [library], as they are when used,
+  /// and has [look] look at each.
+  Future<void> everyFileScreen(Future<void> Function(String where) look) async {
+    Future<void> tapOn(Finder finder) async {
+      await ensureVisible(finder);
+      await tap(finder);
+      await pumpAndSettle();
+    }
+
+    await tapOn(find.text('Search').first);
+    await enterText(find.byType(EditableText), 'lake');
+    await pumpAndSettle();
+    await look('a search');
+    await tapOn(find.text('lake 2.jpg'));
+    await look('a file that is elsewhere');
+    await tapOn(find.text('Get a copy'));
+    await look('a copy going on');
+    final calls = widget<ControlCentre>(find.byType(ControlCentre)).calls;
+    (calls as FakeCalls).started.last.fails(refused('unreachable'));
+    await pumpAndSettle();
+    await look('a copy that failed');
+    await tapOn(find.text('lake 1.jpg'));
+    await tapOn(find.bySemanticsLabel('4 versions'));
+    await look('the versions');
+    await sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await pumpAndSettle();
+    await tapOn(find.text('Restore'));
+    calls.started.last.ends({
+      'path': '/home/ada/Pictures/lake 1.jpg',
+      'put_back': false,
+      'already_newest': false,
+      'replaced': 'v4',
+    });
+    await pumpAndSettle();
+    await sendKeyEvent(LogicalKeyboardKey.home);
+    await pumpAndSettle();
+    await look('a version restored');
+    await tapOn(find.text('Trash'));
+    await look('the Trash');
+    await tapOn(find.text('Search').first);
+    await enterText(find.byType(EditableText), 'nothing like it');
+    await pumpAndSettle();
+    await look('nothing found');
+  }
+
   /// Shows the window, as a system set up like this would.
   Future<ValueNotifier<AgentState>> show(
     AgentState state, {
@@ -117,7 +387,8 @@ extension Shown on WidgetTester {
     bool highContrast = false,
     double textScale = 1,
     Size size = const Size(1280, 860),
-    ReadShort? readShort,
+    AgentCalls? calls,
+    Desktop? desktop,
   }) async {
     view.devicePixelRatio = 1;
     view.physicalSize = size;
@@ -130,6 +401,7 @@ extension Shown on WidgetTester {
         );
     addTearDown(view.reset);
     addTearDown(platformDispatcher.clearAllTestValues);
+    ran.clear();
     final agent = ValueNotifier(state);
     addTearDown(agent.dispose);
     await pumpWidget(
@@ -138,13 +410,21 @@ extension Shown on WidgetTester {
         child: ControlCentre(
           agent: agent,
           clock: () => now,
-          readShort:
-              readShort ??
-              ({after, required limit}) async => fail('no page was asked for'),
+          calls: calls ?? FakeCalls(),
+          desktop: desktop ?? fakeDesktop(),
         ),
       ),
     );
     return agent;
+  }
+
+  /// Lets files outside be read and written until [there].
+  Future<void> outside(bool Function() there) async {
+    for (var i = 0; !there(); i++) {
+      if (i == 2000) fail('it never happened');
+      await runAsync(() => Future<void>.delayed(Duration.zero));
+      await pump();
+    }
   }
 
   /// What the window looks like now.

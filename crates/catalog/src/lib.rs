@@ -809,6 +809,25 @@ pub struct Version {
     pub modified_ms: u64,
     /// When the Catalog recorded it, by its clock.
     pub recorded_ms: u64,
+    /// The Device that recorded it: where it was saved.
+    pub recorded_by: Option<DeviceId>,
+}
+
+impl Version {
+    /// The columns `read` reads.
+    const COLUMNS: &str = "id, path, content, size, modified_ms, recorded_ms, recorded_by";
+
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<Version> {
+        Ok(Version {
+            version: VersionId(r.get(0)?),
+            path: PathBuf::from(OsString::from_vec(r.get(1)?)),
+            content: r.get(2)?,
+            size: r.get::<_, i64>(3)? as u64,
+            modified_ms: r.get::<_, i64>(4)? as u64,
+            recorded_ms: r.get::<_, i64>(5)? as u64,
+            recorded_by: r.get::<_, Option<[u8; 32]>>(6)?.map(DeviceId),
+        })
+    }
 }
 
 impl Query for Versions {}
@@ -816,22 +835,13 @@ impl Query for Versions {}
 impl sealed::Run for Versions {
     type Output = Vec<Version>;
     fn run(&self, db: &Connection) -> Result<Vec<Version>> {
-        let mut stmt = db.prepare(
-            "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
-             WHERE file = ?1 ORDER BY seq",
-        )?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {} FROM versions WHERE file = ?1 ORDER BY seq",
+            Version::COLUMNS
+        ))?;
         let file = joined(db, self.0)?;
         Ok(stmt
-            .query_map([file.0.as_slice()], |r| {
-                Ok(Version {
-                    version: VersionId(r.get(0)?),
-                    path: PathBuf::from(OsString::from_vec(r.get(1)?)),
-                    content: r.get(2)?,
-                    size: r.get::<_, i64>(3)? as u64,
-                    modified_ms: r.get::<_, i64>(4)? as u64,
-                    recorded_ms: r.get::<_, i64>(5)? as u64,
-                })
-            })?
+            .query_map([file.0.as_slice()], Version::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -846,19 +856,9 @@ impl sealed::Run for VersionById {
     fn run(&self, db: &Connection) -> Result<Option<Version>> {
         Ok(db
             .query_row(
-                "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
-                 WHERE id = ?1",
+                &format!("SELECT {} FROM versions WHERE id = ?1", Version::COLUMNS),
                 [self.0.0.as_slice()],
-                |r| {
-                    Ok(Version {
-                        version: VersionId(r.get(0)?),
-                        path: PathBuf::from(OsString::from_vec(r.get(1)?)),
-                        content: r.get(2)?,
-                        size: r.get::<_, i64>(3)? as u64,
-                        modified_ms: r.get::<_, i64>(4)? as u64,
-                        recorded_ms: r.get::<_, i64>(5)? as u64,
-                    })
-                },
+                Version::read,
             )
             .optional()?)
     }
@@ -878,22 +878,13 @@ impl Query for AllVersions {}
 impl sealed::Run for AllVersions {
     type Output = Vec<Version>;
     fn run(&self, db: &Connection) -> Result<Vec<Version>> {
-        let mut stmt = db.prepare_cached(
-            "SELECT id, path, content, size, modified_ms, recorded_ms FROM versions
-             WHERE id > ?1 ORDER BY id LIMIT ?2",
-        )?;
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT {} FROM versions WHERE id > ?1 ORDER BY id LIMIT ?2",
+            Version::COLUMNS
+        ))?;
         let after = self.after.map_or(Vec::new(), |v| v.0.to_vec());
         Ok(stmt
-            .query_map(params![after, self.limit], |r| {
-                Ok(Version {
-                    version: VersionId(r.get(0)?),
-                    path: PathBuf::from(OsString::from_vec(r.get(1)?)),
-                    content: r.get(2)?,
-                    size: r.get::<_, i64>(3)? as u64,
-                    modified_ms: r.get::<_, i64>(4)? as u64,
-                    recorded_ms: r.get::<_, i64>(5)? as u64,
-                })
-            })?
+            .query_map(params![after, self.limit], Version::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -935,6 +926,37 @@ impl sealed::Run for HeldIn {
             }
         }
         Ok(held)
+    }
+}
+
+/// The Stores holding a Copy that counts of each Version of a File (see
+/// `Placement::stores`), a retired Store left out; a Version no Store
+/// holds is left out too. Of one File only, where `Placements` reads the
+/// whole Library.
+pub struct HoldersOf(pub FileId);
+
+impl Query for HoldersOf {}
+
+impl sealed::Run for HoldersOf {
+    type Output = HashMap<VersionId, Vec<StoreId>>;
+    fn run(&self, db: &Connection) -> Result<HashMap<VersionId, Vec<StoreId>>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT copies.version, copies.store FROM versions
+             JOIN copies ON copies.version = versions.id
+             JOIN stores ON stores.id = copies.store
+             WHERE versions.file = ?1 AND copies.held = 1 AND copies.mapped = 1
+               AND stores.retired_ms IS NULL
+             ORDER BY copies.rowid",
+        )?;
+        let file = joined(db, self.0)?;
+        let mut holders: HashMap<_, Vec<_>> = HashMap::new();
+        for row in stmt.query_map([file.0.as_slice()], |r| {
+            Ok((VersionId(r.get(0)?), StoreId(r.get(1)?)))
+        })? {
+            let (version, store) = row?;
+            holders.entry(version).or_default().push(store);
+        }
+        Ok(holders)
     }
 }
 
@@ -1029,11 +1051,14 @@ impl sealed::Run for Files {
 /// Files share a path while the Review queue asks about them): those
 /// just past `after`, a path as `Listed` gives it and its File, keeping
 /// only those whose path holds `query` whatever its case, at most `most`.
+/// With `trashed`, the Files in the Trash that still have their path
+/// instead.
 /// It reads no further than it keeps, so a part costs what it holds and
 /// the rows it skips for `query`, not the whole Library.
 pub struct FilesFrom {
     pub after: Option<(PathBuf, FileId)>,
     pub query: Option<String>,
+    pub trashed: bool,
     pub most: usize,
 }
 
@@ -1047,13 +1072,13 @@ impl sealed::Run for FilesFrom {
             None => {
                 "SELECT files.id, files.path FROM files
                  WHERE files.path IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+                   AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
                  ORDER BY files.path, files.id"
             }
             Some(_) => {
                 "SELECT files.id, files.path FROM files
-                 WHERE files.path >= ?1 AND (files.path > ?1 OR files.id > ?2)
-                   AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+                 WHERE files.path >= ?2 AND (files.path > ?2 OR files.id > ?3)
+                   AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
                  ORDER BY files.path, files.id"
             }
         })?;
@@ -1062,10 +1087,12 @@ impl sealed::Run for FilesFrom {
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
         let mut rows = match &self.after {
-            None => stmt.query([])?,
-            Some((path, file)) => {
-                stmt.query(params![path.as_os_str().as_bytes(), file.0.as_slice()])?
-            }
+            None => stmt.query([self.trashed])?,
+            Some((path, file)) => stmt.query(params![
+                self.trashed,
+                path.as_os_str().as_bytes(),
+                file.0.as_slice()
+            ])?,
         };
         let mut kept = Vec::new();
         while kept.len() < self.most {
@@ -1854,7 +1881,8 @@ impl Catalog {
                  content BLOB NOT NULL,
                  size INTEGER NOT NULL,
                  modified_ms INTEGER NOT NULL,
-                 recorded_ms INTEGER NOT NULL
+                 recorded_ms INTEGER NOT NULL,
+                 recorded_by BLOB        -- the Device that recorded it
              );
              CREATE TABLE IF NOT EXISTS trash (
                  file BLOB PRIMARY KEY REFERENCES files (id),
@@ -2115,6 +2143,21 @@ impl Catalog {
             let tx = writing_unchecked(&conn)?;
             tx.execute_batch(
                 "ALTER TABLE files ADD COLUMN held_by BLOB;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // A Catalog made before it was kept which Device recorded a Version
+        // (#267): the tables are built again from the log, as above.
+        let has_version_by: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('versions') WHERE name = 'recorded_by'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_version_by {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE versions ADD COLUMN recorded_by BLOB;
                  DELETE FROM rewind_upto;",
             )?;
             tx.commit()?;

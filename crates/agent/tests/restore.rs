@@ -5,7 +5,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileVersions, Health, Next, ProblemKind, Reason, RpcError, socket_path,
+    Client, ClientError, FileVersions, Health, ListFiles, Next, ProblemKind, Reason, Restore,
+    RpcError, socket_path,
 };
 
 struct RunningAgent {
@@ -176,6 +177,8 @@ async fn restoring_brings_back_the_exact_bytes_and_keeps_the_current_version() {
         .unwrap();
     assert_eq!(restored.from_ms, first_ms);
     assert!(!restored.put_back && !restored.already_newest);
+    // What undoes it.
+    assert_eq!(restored.replaced.as_ref(), Some(&edited.versions[1].id));
     assert!(std::fs::read(&file).unwrap() == first, "not byte-identical");
 
     // The restored Version is the newest, and the one it replaced is kept.
@@ -216,6 +219,7 @@ async fn restoring_the_newest_version_changes_nothing() {
 
     let restored = agent.client().await.restore(&file, now_ms).await.unwrap();
     assert!(restored.already_newest && !restored.put_back);
+    assert_eq!(restored.replaced, None);
     assert_eq!(agent.versions(&file).await.versions.len(), 1);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "only");
 }
@@ -228,7 +232,14 @@ async fn restoring_a_file_in_the_trash_puts_it_back_first() {
     std::fs::write(&file, "first").unwrap();
     let agent = watching(&home, &folder).await;
     std::fs::write(&file, "second").unwrap();
-    let edited = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+    agent.wait_for(&file, |v| v.versions.len() == 2).await;
+
+    // Not there to be opened, before anything noticed it.
+    std::fs::rename(folder.join("taxes"), folder.with_extension("away")).unwrap();
+    let missing = agent.versions(&file).await;
+    std::fs::rename(folder.with_extension("away"), folder.join("taxes")).unwrap();
+    assert_eq!(missing.on_disk, None);
+    let edited = agent.wait_for(&file, |v| v.on_disk.is_some()).await;
 
     // Deleted with the folder it was in.
     std::fs::remove_dir_all(folder.join("taxes")).unwrap();
@@ -237,6 +248,34 @@ async fn restoring_a_file_in_the_trash_puts_it_back_first() {
         trashed.versions, edited.versions,
         "the Trash keeps Versions"
     );
+    // Found there by a client, and no longer among the others.
+    assert_eq!(
+        (edited.on_disk.as_ref(), trashed.on_disk),
+        (Some(&file), None)
+    );
+    let mut listed = Vec::new();
+    for in_trash in [true, false] {
+        let asked = ListFiles {
+            trashed: in_trash,
+            limit: Some(9),
+            ..ListFiles::default()
+        };
+        listed.push(
+            (agent.client().await)
+                .files_page(asked)
+                .await
+                .unwrap()
+                .files,
+        );
+    }
+    assert_eq!(listed[0].len(), 1);
+    assert_eq!(listed[0][0].id, trashed.id);
+    assert_eq!(listed[0][0].trashed_ms, trashed.trashed_ms);
+    assert_eq!(
+        listed[0][0].changed_ms,
+        Some(edited.versions[1].recorded_ms)
+    );
+    assert!(listed[1].is_empty());
 
     let restored = agent
         .client()
@@ -691,6 +730,71 @@ async fn files_versions_and_short_files_carry_their_ids_across_a_rename() {
         (e.code, e.reason()),
         (RpcError::NOT_FOUND, Reason::NoSuchFile)
     );
+}
+
+/// What undoes a restore undoes nothing done since, and a File asked for by
+/// its id is never another that took its path.
+#[tokio::test]
+async fn a_restore_that_no_longer_fits_what_is_there_is_refused() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("notes.txt");
+    std::fs::write(&file, "first").unwrap();
+    let agent = watching(&home, &folder).await;
+    std::fs::write(&file, "second").unwrap();
+    let edited = agent.wait_for(&file, |v| v.versions.len() == 2).await;
+    let mut client = agent.client().await;
+    let mut asked = Restore {
+        file: file.clone(),
+        id: Some(edited.id.clone()),
+        version: Some(edited.versions[0].id.clone()),
+        ..Restore::default()
+    };
+    let restored = client.restore_as(asked.clone()).await.unwrap();
+    let after = agent.versions(&file).await;
+    assert_eq!(restored.newest.as_ref(), Some(&after.versions[2].id));
+    assert_eq!(after.on_disk_version, restored.newest);
+
+    asked.version = restored.replaced;
+    asked.newest = restored.newest;
+    let refusal =
+        async |client: &mut Client, asked: &Restore| match client.restore_as(asked.clone()).await {
+            Err(ClientError::Rpc(e)) => e.reason(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+    // Saved since, then deleted.
+    std::fs::write(&file, "third!").unwrap();
+    agent.wait_for(&file, |v| v.versions.len() == 4).await;
+    let reason = refusal(&mut client, &asked).await;
+    assert_eq!(reason, Reason::ChangedSince);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "third!");
+    asked.newest = agent.versions(&file).await.on_disk_version;
+    std::fs::remove_file(&file).unwrap();
+    agent.wait_for(&file, |v| v.trashed_ms.is_some()).await;
+    let reason = refusal(&mut client, &asked).await;
+    assert_eq!(reason, Reason::ChangedSince);
+    assert!(!file.exists());
+
+    // Another File takes its place, and is left alone; then that one is
+    // renamed away.
+    asked.newest = None;
+    let other = folder.join("other.txt");
+    std::fs::write(&other, "another").unwrap();
+    let other_id = agent.wait_for(&other, |v| !v.versions.is_empty()).await.id;
+    std::fs::rename(&other, &file).unwrap();
+    agent.wait_for(&file, |v| v.id == other_id).await;
+    for id in [edited.id.as_str(), "no id"] {
+        asked.id = Some(id.to_owned());
+        let reason = refusal(&mut client, &asked).await;
+        assert_eq!(reason, Reason::FileNotThere);
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "another");
+    std::fs::rename(&file, folder.join("renamed.txt")).unwrap();
+    agent
+        .wait_for(&folder.join("renamed.txt"), |v| v.id == other_id)
+        .await;
+    asked.id = Some(other_id);
+    let reason = refusal(&mut client, &asked).await;
+    assert_eq!(reason, Reason::FileNotThere);
 }
 
 /// `restore` picks a Version by its id, exactly, as a client that listed

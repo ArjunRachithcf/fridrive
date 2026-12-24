@@ -248,6 +248,28 @@ async fn a_cancelled_get_leaves_nothing_at_to() {
 }
 
 #[tokio::test]
+async fn a_get_whose_name_is_taken_meanwhile_says_so_and_leaves_what_took_it() {
+    let dirs = dirs();
+    // Large, so that it is still being written out when the name is taken.
+    let tax = dirs.watched.join("tax.pdf");
+    std::fs::write(&tax, vec![7; 8 << 20]).unwrap();
+    let agent = start(&dirs).await;
+    let to = dirs.out.join("tax.pdf");
+    let mut client = agent.client().await;
+    let (got, ()) = tokio::join!(client.get(&tax, &to), async {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while left_in(&dirs.out).is_empty() {
+            assert!(Instant::now() < deadline, "the get never began to write");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        std::fs::write(&to, b"another").unwrap();
+    });
+    assert_eq!(rpc(got.unwrap_err()).reason(), Reason::AlreadyExists);
+    assert_eq!(std::fs::read(&to).unwrap(), b"another");
+    assert_eq!(left_in(&dirs.out), ["tax.pdf"]);
+}
+
+#[tokio::test]
 async fn closing_the_connection_cancels_its_operations() {
     let dirs = dirs();
     let agent = start(&dirs).await;

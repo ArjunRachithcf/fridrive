@@ -23,7 +23,7 @@ double contrast(Color text, Color on) {
 Iterable<(String, TextStyle)> _styled(InlineSpan span, TextStyle around) sync* {
   final style = around.merge(span.style);
   if (span is! TextSpan) return;
-  if (span.text case final text?) yield (text, style);
+  if (span.text case final text? when text.isNotEmpty) yield (text, style);
   for (final child in span.children ?? const <InlineSpan>[]) {
     yield* _styled(child, style);
   }
@@ -44,19 +44,12 @@ void main() {
           brightness: brightness,
           highContrast: highContrast,
           reduceMotion: true,
+          calls: library(),
           // High enough that nothing is scrolled out of sight.
           size: const Size(1280, 1900),
         );
         var texts = 0;
-        for (final (section, state) in [
-          for (final section in Section.values) (section, live()),
-          (Section.week, live(everything)),
-          (Section.week, const Down(NotRunning('/tmp/agent.sock'))),
-          (Section.week, const Connecting()),
-        ]) {
-          agent.value = state;
-          await tester.tap(find.text(section.label).first);
-          await tester.pumpAndSettle();
+        Future<void> look(String where) async {
           final pixels = await tester.pixels();
 
           void check(String what, Color color, Element element, double least) {
@@ -67,12 +60,14 @@ void main() {
             for (final point in [
               rect.centerLeft - const Offset(2, 0),
               rect.topLeft - const Offset(1, 0),
-              rect.bottomRight + const Offset(1, -1),
+              // A tick may lie over that corner of an icon.
+              if (element.widget is! ShapeIcon)
+                rect.bottomRight + const Offset(1, -1),
             ]) {
               expect(
                 contrast(color, pixels.at(point)),
                 greaterThanOrEqualTo(least),
-                reason: '$what on ${section.label} at $point',
+                reason: '$what on $where at $point',
               );
             }
           }
@@ -96,7 +91,21 @@ void main() {
             check('the ${tone.name} dot', palette.of(tone), dot, 3);
           }
         }
-        expect(texts, greaterThan(100));
+
+        for (final (section, state) in [
+          for (final section in Section.values) (section, live()),
+          (Section.week, live(everything)),
+          (Section.week, const Down(NotRunning('/tmp/agent.sock'))),
+          (Section.week, const Connecting()),
+        ]) {
+          agent.value = state;
+          await tester.tap(find.text(section.label).first);
+          await tester.pumpAndSettle();
+          await look(section.label);
+        }
+        agent.value = live({'stores': stores, 'files': 9}, names);
+        await tester.everyFileScreen(look);
+        expect(texts, greaterThan(400));
       });
     }
   }

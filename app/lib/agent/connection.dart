@@ -7,6 +7,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+
 import 'failure.dart';
 import 'wire.dart';
 
@@ -146,6 +148,76 @@ class AgentConnection {
     ShortFiles.fromJson,
   );
 
+  /// A page of the Files whose path holds [query], or, [trashed], of those
+  /// among them in the Trash.
+  Future<FileList> files({
+    required String query,
+    String? after,
+    required int limit,
+    bool trashed = false,
+  }) => _reads(
+    call('files', {
+      'query': query,
+      'after': ?after,
+      'limit': limit,
+      if (trashed) 'trashed': true,
+    }, callTimeout),
+    FileList.fromJson,
+  );
+
+  /// The File with the id [file], and all its Versions.
+  Future<FileVersions> versions(String file) async {
+    final before = <VersionEntry>[];
+    String? after;
+    while (true) {
+      final page = await _reads(
+        call('versions', {
+          'id': file,
+          'after': ?after,
+          'limit': 1000,
+        }, callTimeout),
+        FileVersions.fromJson,
+      );
+      after = page.next;
+      if (after == null) return FileVersions.whole(before, page);
+      before.addAll(page.versions);
+    }
+  }
+
+  /// Starts the long call [method], and gives it once the Agent took it.
+  Future<Operation> start(String method, Json params) async {
+    // What the Agent tells of it may come right behind the reply, before
+    // that is read here.
+    final early = <Pushed>[];
+    Operation? started;
+    late final StreamSubscription<Pushed> hearing;
+    hearing = events.listen(
+      (event) {
+        if (event.kind
+            case EventKind.operationProgress || EventKind.operationEnded) {
+          started == null ? early.add(event) : started._take(event);
+        }
+      },
+      onDone: () async {
+        started?._end(await closed);
+      },
+    );
+    try {
+      final id = await _reads(
+        call('start', {'method': method, 'params': params}),
+        (reply) => reply['operation']! as String,
+      );
+      final operation = started = Operation._(this, id);
+      operation.ended.whenComplete(hearing.cancel).ignore();
+      early.forEach(operation._take);
+      if (_closed.isCompleted) operation._end(await closed);
+      return operation;
+    } on Object {
+      unawaited(hearing.cancel());
+      rethrow;
+    }
+  }
+
   /// Ends the connection. The Agent stops the calls it can still stop.
   void close() => _end(const Disconnected('this side closed the connection'));
 
@@ -249,6 +321,46 @@ class AgentConnection {
     _waiting.clear();
     _line.clear();
     _events.close();
+  }
+}
+
+/// A long call the Agent runs, which ends when it is done or the connection
+/// is.
+class Operation {
+  Operation._(this._connection, this._id);
+  final AgentConnection _connection;
+  final String _id;
+  final _progress = ValueNotifier<Progress?>(null);
+  final _ended = Completer<Json>();
+
+  /// How far it is, once the Agent said.
+  ValueListenable<Progress?> get progress => _progress;
+
+  /// Its result. Fails as [AgentConnection.call] does: with [Refused] when
+  /// the Agent said why it did not work, and with another [AgentFailure]
+  /// when the connection ended first, so how it went is not known.
+  Future<Json> get ended => _ended.future;
+
+  /// Asks it to stop; whether it will. If not, it is past that point.
+  Future<bool> cancel() => _connection._reads(
+    _connection.call('cancel', {'operation': _id}),
+    (reply) => reply['stopping']! as bool,
+  );
+
+  void _take(Pushed event) {
+    final json = event.json;
+    if (json['operation'] != _id || _ended.isCompleted) return;
+    if (event.kind == EventKind.operationProgress) {
+      _progress.value = Progress.fromJson(json);
+    } else if (json['error'] case final error?) {
+      _end(Refused(RpcError.fromJson(error as Json)));
+    } else {
+      _ended.complete(json['result']! as Json);
+    }
+  }
+
+  void _end(AgentFailure why) {
+    if (!_ended.isCompleted) _ended.completeError(why);
   }
 }
 

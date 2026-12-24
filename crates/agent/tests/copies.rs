@@ -362,7 +362,8 @@ const MENDING: [(&str, &str); 2] = [("FRIDRIVE_REACH_MS", "100"), ("FRIDRIVE_RET
 
 /// Saves three small Files into one pack before there is a Store, then
 /// adds `disk` as a Store with a Rule of two, so the pack is given out to
-/// it. Returns the contents, by name, the Vault's pack and its bytes.
+/// it. Returns the contents, by name and in the order the pack holds them,
+/// the Vault's pack and its bytes.
 async fn three_versions_in_a_given_pack(
     client: &mut Client,
     home: &Path,
@@ -373,11 +374,13 @@ async fn three_versions_in_a_given_pack(
     let contents: Vec<(PathBuf, Vec<u8>)> = (1..=3)
         .map(|i| (watched.join(format!("{i}.pdf")), noise(100_000, i)))
         .collect();
-    for (path, content) in &contents {
-        std::fs::write(path, content).unwrap();
-    }
     client.add(watched).await.unwrap();
-    every_version_has(home, 3, 1).await;
+    // One after another, so the pack holds them in this order: a folder
+    // may list its files in any.
+    for (i, (path, content)) in contents.iter().enumerate() {
+        std::fs::write(path, content).unwrap();
+        every_version_has(home, i + 1, 1).await;
+    }
     client.add_store(disk, true).await.unwrap();
     client
         .set_rule(Rule {

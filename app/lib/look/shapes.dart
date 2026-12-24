@@ -99,6 +99,39 @@ abstract final class Shapes {
       clockwise: false,
     )
     ..close();
+
+  static final disk = Path()
+    ..addRect(const Rect.fromLTRB(4, 6, 20, 18))
+    ..moveTo(4, 13)
+    ..lineTo(20, 13)
+    ..moveTo(15.5, 15.5)
+    ..lineTo(16.5, 15.5);
+
+  static final check = Path()
+    ..moveTo(5, 12)
+    ..lineTo(10, 17)
+    ..lineTo(19, 7);
+
+  static final cross = Path()
+    ..moveTo(6, 6)
+    ..lineTo(18, 18)
+    ..moveTo(18, 6)
+    ..lineTo(6, 18);
+
+  static final warning = Path()
+    ..moveTo(12, 5)
+    ..lineTo(12, 14)
+    ..moveTo(12, 18.4)
+    ..lineTo(12, 18.6);
+
+  static final back = Path()
+    ..moveTo(9, 14)
+    ..lineTo(4, 9)
+    ..lineTo(9, 4)
+    ..moveTo(4, 9)
+    ..lineTo(14, 9)
+    ..arcToPoint(const Offset(14, 21), radius: const Radius.circular(6))
+    ..lineTo(11, 21);
 }
 
 Paint _stroke(Color color, double width) => Paint()

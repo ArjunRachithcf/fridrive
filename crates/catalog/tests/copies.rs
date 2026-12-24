@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_catalog::{
     AllVersions, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, HeldIn, LastCopies,
     LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind,
-    StoreRecord, Stores, VersionId, VersionIds, Waiting,
+    StoreRecord, Stores, VersionById, VersionId, VersionIds, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -881,9 +881,12 @@ async fn a_catalog_made_before_it_kept_who_recorded_a_copy_lost_finds_it_again()
         .unwrap();
     drop(catalog);
     // As a Catalog made before it kept who last changed a Copy.
+    // Nor who recorded a Version (#267).
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute("ALTER TABLE copies DROP COLUMN recorded_by", [])
-        .unwrap();
+    for table in ["copies", "versions"] {
+        db.execute(&format!("ALTER TABLE {table} DROP COLUMN recorded_by"), [])
+            .unwrap();
+    }
     drop(db);
 
     let again = open();
@@ -892,6 +895,8 @@ async fn a_catalog_made_before_it_kept_who_recorded_a_copy_lost_finds_it_again()
         device: own,
     });
     assert_eq!(lost.unwrap(), [version]);
+    let recorded = again.read(VersionById(version)).unwrap().unwrap();
+    assert_eq!(recorded.recorded_by, Some(own));
 }
 
 struct ManualClock(AtomicU64);

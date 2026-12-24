@@ -191,7 +191,15 @@ abstract final class Motion {
   static const press = Duration(milliseconds: 140);
   static const walk = Duration(milliseconds: 900);
   static const pulse = Duration(milliseconds: 1600);
+  static const swap = Duration(milliseconds: 350);
+  static const spring = Duration(milliseconds: 250);
+  static const slide = Duration(milliseconds: 420);
+  static const hud = Duration(milliseconds: 500);
   static const curve = Cubic(0.2, 0.8, 0.2, 1);
+
+  /// Past its end a little, and back.
+  static const over = Cubic(0.3, 1.35, 0.5, 1);
+  static const hudCurve = Cubic(0.2, 1.2, 0.3, 1);
 
   /// How visible something pulsing is, [t] of the way through a pulse.
   static double pulsing(double t) =>

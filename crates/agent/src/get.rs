@@ -1,5 +1,6 @@
 //! Files on this Device and Placeholders: `files` lists every File, and
-//! `get` writes one out, downloading it first when it is a Placeholder.
+//! `get` writes one out, or an older Version of it, downloading it first
+//! when it is a Placeholder.
 //!
 //! A File is a Placeholder on a Device whose Vault holds no Copy of its
 //! newest Version. `get` reads that Version from a local-disk Store this
@@ -102,9 +103,10 @@ impl GetError {
 }
 
 /// A File as `files` lists it: its newest Version's size, and whether this
-/// Device's Vault holds that Version. Worked out for one File only, so a
-/// page costs its own Files' reads.
-pub fn entry(here: &Here, listed: Listed) -> fridrive_catalog::Result<FileEntry> {
+/// Device's Vault holds that Version; and since when it is in the Trash, if
+/// `trashed`. Worked out for one File only, so a page costs its own Files'
+/// reads.
+pub fn entry(here: &Here, listed: Listed, trashed: bool) -> fridrive_catalog::Result<FileEntry> {
     let newest = here.catalog.read(Versions(listed.file))?.pop();
     let placeholder = match &newest {
         Some(newest) => here
@@ -119,8 +121,13 @@ pub fn entry(here: &Here, listed: Listed) -> fridrive_catalog::Result<FileEntry>
     Ok(FileEntry {
         id: listed.file.to_string(),
         path: listed.path,
+        changed_ms: newest.as_ref().map(|v| v.recorded_ms),
         size: newest.map_or(0, |v| v.size),
         placeholder,
+        trashed_ms: match trashed {
+            true => (here.catalog.read(Get(listed.file))?).and_then(|r| r.trashed_ms),
+            false => None,
+        },
     })
 }
 
@@ -133,9 +140,16 @@ pub enum Which {
     Id(String),
 }
 
-/// Writes the newest Version of the File `which` names to `to`. Stops on
-/// `op`'s cancel until `to` is there (see the module docs).
-pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, GetError> {
+/// Writes the newest Version of the File `which` names, or the one with the
+/// id `version`, to `to`. Stops on `op`'s cancel until `to` is there (see
+/// the module docs).
+pub async fn get(
+    here: Here,
+    which: Which,
+    version: Option<String>,
+    to: PathBuf,
+    op: &Op,
+) -> Result<Got, GetError> {
     let failed = |e: &dyn std::fmt::Display| GetError::Failed(e.to_string());
     let (file, path) = match which {
         Which::Path { path, held } => {
@@ -174,27 +188,31 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
             (file, path)
         }
     };
-    let newest = here
-        .catalog
-        .read(Versions(file))
-        .map_err(|e| failed(&e))?
-        .pop()
-        .ok_or_else(|| {
-            GetError::not_found(
-                Reason::NoSuchVersion,
-                &path,
-                format!("{} has no Version", path.display()),
-            )
-        })?;
+    let mut versions = here.catalog.read(Versions(file)).map_err(|e| failed(&e))?;
+    let chosen = match &version {
+        None => versions.pop(),
+        Some(id) => {
+            let id = id.parse::<VersionId>().ok();
+            versions.into_iter().find(|v| Some(v.version) == id)
+        }
+    }
+    .ok_or_else(|| {
+        let which = version.map_or("no Version".into(), |id| format!("no Version {id}"));
+        GetError::not_found(
+            Reason::NoSuchVersion,
+            &path,
+            format!("{} has {which}", path.display()),
+        )
+    })?;
     let stored: fridrive_vault::Version =
-        serde_json::from_slice(&newest.content).map_err(|e| failed(&e))?;
+        serde_json::from_slice(&chosen.content).map_err(|e| failed(&e))?;
     free(&to)?;
     let placement = here
         .catalog
         .read(Placements)
         .map_err(|e| failed(&e))?
         .into_iter()
-        .find(|p| p.version == newest.version)
+        .find(|p| p.version == chosen.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
     op.gate.until(wait_for_test(&to)).await?;
     let (from, store) = if placement.stores.contains(&here.vault_store) {
@@ -216,14 +234,14 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
             .filter(|j| {
                 j.kind
                     == JobKind::Copy {
-                        version: newest.version,
+                        version: chosen.version,
                         store: here.vault_store,
                     }
             })
             .map(|j| Fact::JobEnded { job: j.job })
             .collect();
         facts.push(Fact::CopyAdded {
-            version: newest.version,
+            version: chosen.version,
             store: here.vault_store,
         });
         here.catalog
@@ -242,8 +260,8 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
     // no release of it starts meanwhile; should the writing fail, it only
     // stays.
     let was_kept =
-        (here.catalog.got(newest.version, here.vault_store).await).map_err(|e| failed(&e))?;
-    let size = newest.size;
+        (here.catalog.got(chosen.version, here.vault_store).await).map_err(|e| failed(&e))?;
+    let size = chosen.size;
     // Made only now, so it lives only while the Vault fills it.
     let aside = aside(&to)?;
     let got = async {
@@ -262,7 +280,7 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
                 let locked = lock(&vault);
                 let chunk = chunks
                     .next(&locked)
-                    .inspect_err(|_| crate::mover::doubt(&locked, newest.version))
+                    .inspect_err(|_| crate::mover::doubt(&locked, chosen.version))
                     .map_err(other)?;
                 drop(locked);
                 let Some(chunk) = chunk else { break };
@@ -283,15 +301,16 @@ pub async fn get(here: Here, which: Which, to: PathBuf, op: &Op) -> Result<Got, 
         // There whole from here on, whatever comes after.
         op.gate.commit()?;
         crate::folders::move_without_replacing(&aside, &to).map_err(|e| {
-            GetError::invalid(
-                Reason::CannotWrite,
-                &to,
-                format!("cannot write {}: {e}", to.display()),
-            )
+            // Taken while this ran.
+            let reason = match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Reason::AlreadyExists,
+                _ => Reason::CannotWrite,
+            };
+            GetError::invalid(reason, &to, format!("cannot write {}: {e}", to.display()))
         })?;
         Ok(Got {
             to: to.clone(),
-            size: newest.size,
+            size: chosen.size,
             from,
             store,
             was_kept,

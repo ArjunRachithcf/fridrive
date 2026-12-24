@@ -70,6 +70,41 @@ String _clock(int ms) {
       '${time.minute.toString().padLeft(2, '0')}';
 }
 
+/// The day of [ms] in a word or two, as `Today`, `3 Dec` or `14 Feb 2022`.
+String shortDay(int ms, DateTime now) {
+  final date = DateTime.fromMillisecondsSinceEpoch(ms);
+  return _near(date, now) ??
+      '${date.day} ${_months[date.month - 1].substring(0, 3)}'
+          '${date.year == now.year ? '' : ' ${date.year}'}';
+}
+
+/// The day and time of [ms], as `Today 14:02` or `3 December 09:15`; to the
+/// second if [exact].
+String moment(int ms, DateTime now, {bool exact = false}) {
+  final date = DateTime.fromMillisecondsSinceEpoch(ms);
+  final day =
+      _near(date, now) ??
+      '${date.day} ${_months[date.month - 1]}'
+          '${date.year == now.year ? '' : ' ${date.year}'}';
+  final seconds = exact ? ':${'${date.second}'.padLeft(2, '0')}' : '';
+  return '$day ${_clock(ms)}$seconds';
+}
+
+/// [when], as `Today 14:02`, in the middle of a sentence.
+String mid(String when) => when[0].toLowerCase() + when.substring(1);
+
+String? _near(DateTime date, DateTime now) =>
+    // By the calendar, as a day can have 23 or 25 hours.
+    switch (DateTime.utc(
+      now.year,
+      now.month,
+      now.day,
+    ).difference(DateTime.utc(date.year, date.month, date.day)).inDays) {
+      0 => 'Today',
+      1 => 'Yesterday',
+      _ => null,
+    };
+
 /// How long ago [ms] was, as `5 minutes ago`, or its day when over a month.
 String ago(int ms, DateTime now) {
   final past = now.difference(DateTime.fromMillisecondsSinceEpoch(ms));
@@ -86,6 +121,21 @@ class Names {
   final Live _live;
 
   String device(String key) => _live.names[key] ?? 'device ${shortKey(key)}';
+
+  /// The Device a Version was saved on, at the start of a line.
+  String savedOn(String key) =>
+      key == _live.self ? 'This device' : _capital(device(key));
+
+  /// The Stores with these ids in a sentence, those this app knows nothing
+  /// of left out; empty if none.
+  String all(Set<String> ids) {
+    final stores = [
+      for (final store in _live.status.stores)
+        if (ids.contains(store.id)) this.store(store),
+    ];
+    if (stores.length < 2) return stores.join();
+    return '${stores.take(stores.length - 1).join(', ')} and ${stores.last}';
+  }
 
   bool get _severalProton =>
       _live.status.stores.where((s) => s.kind == StoreKind.proton).length > 1;
@@ -115,6 +165,8 @@ class Names {
     _ => this.store(store),
   };
 }
+
+String _capital(String text) => text[0].toUpperCase() + text.substring(1);
 
 /// Everything there is to say of [live], what matters most first:
 ///
@@ -152,7 +204,7 @@ List<Notice> notices(Live live, DateTime now) {
         Notice(Tone.waiting, 'FriDrive cannot use ${names.store(store)} now', [
           'This began ${ago(failing.sinceMs, now)}. The copies already '
               'there still count.',
-          _remedy(failing, store),
+          remedy(failing, store),
         ], place: names.shortStore(store)),
     ...problems.where((n) => n.tone != Tone.trouble),
     if (status.questions > 0)
@@ -274,12 +326,25 @@ Notice _heldBack(String key, HeldBack why, Names names) {
   );
 }
 
-/// [path] as a terminal takes it.
-String _typed(String? path) => switch (path) {
-  null => '',
-  _ when RegExp(r'^[\w./~+@%:,=-]+$').hasMatch(path) => path,
-  _ => "'${path.replaceAll("'", r"'\''")}'",
-};
+/// [path] as a terminal takes it, whatever its bytes.
+String typed(WirePath path) {
+  // Neither an option, nor somebody's home.
+  final text = path.display.startsWith('-')
+      ? './${path.display}'
+      : path.display;
+  if (path.isText && !text.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+    return RegExp(r'^[\w./+@%:,-][\w./~+@%:,=-]*$').hasMatch(text)
+        ? text
+        : "'${text.replaceAll("'", r"'\''")}'";
+  }
+  final bytes = [
+    for (final byte in path.bytes)
+      byte < 0x20 || byte > 0x7e || byte == 0x27 || byte == 0x5c
+          ? '\\x${byte.toRadixString(16).padLeft(2, '0')}'
+          : String.fromCharCode(byte),
+  ].join();
+  return "\$'${bytes.startsWith('-') ? './' : ''}$bytes'";
+}
 
 /// Why a Store cannot be used, in a few words.
 String whyAway(Failing failing) => switch (failing.kind) {
@@ -293,7 +358,7 @@ String whyAway(Failing failing) => switch (failing.kind) {
 };
 
 /// What to do about a Store that cannot be used.
-String _remedy(Failing failing, StoreStatus store) {
+String remedy(Failing failing, StoreStatus store) {
   final disk = store.kind == StoreKind.localDisk;
   return switch (failing.kind) {
     FailingKind.notThere when disk =>
@@ -310,7 +375,7 @@ String _remedy(Failing failing, StoreStatus store) {
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
       'Proton Drive is signed out. To sign in, type “fri store add --proton '
-          '${_typed(store.place)}” in a terminal.',
+          '${typed(store.folder!)}” in a terminal.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.other =>
@@ -322,9 +387,14 @@ String _remedy(Failing failing, StoreStatus store) {
 Notice _alert(Alert alert, Status status, Names names, DateTime now) {
   final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
   final place = store == null ? 'a place with copies' : names.store(store);
-  final folder = store?.place;
-  final remedy = switch (store?.failing) {
-    final failing? => _remedy(failing, store!),
+  // By its id where its folder is no text: `fri` takes only text there.
+  final named = switch (store?.folder) {
+    null => null,
+    final folder when folder.isText => typed(folder),
+    _ => shortKey(store!.id),
+  };
+  final toDo = switch (store?.failing) {
+    final failing? => remedy(failing, store!),
     null => null,
   };
   final since = ago(alert.sinceMs, now);
@@ -348,10 +418,10 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
       [
         'It was last reached $since. Once FriDrive reaches it again, they '
             'are safe.',
-        remedy ?? 'Connect it to keep them.',
-        if (folder != null)
+        toDo ?? 'Connect it to keep them.',
+        if (named != null)
           'Only if it is gone for good: they are lost with it, and “fri store '
-              'remove --lost ${_typed(folder)}” in a terminal makes FriDrive '
+              'remove --lost $named” in a terminal makes FriDrive '
               'forget it.',
       ],
     ),
@@ -364,14 +434,14 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
       [
         'It was last reached $since. If FriDrive reaches it before then, it '
             'is kept.',
-        remedy ?? 'Connect it to keep it.',
+        toDo ?? 'Connect it to keep it.',
         'If it is gone for good, FriDrive makes its copies again in other '
             'places, but only of what has another copy.',
       ],
     ),
     AlertKind.storeFailing => (
       'New copies cannot be put on $place',
-      ['This began $since. The copies already there still count.', ?remedy],
+      ['This began $since. The copies already there still count.', ?toDo],
     ),
     AlertKind.catalogCopyFailing => (
       'New copies on $place do not count yet',
@@ -450,7 +520,8 @@ Notice _problem(Problem problem, Names names) {
       [
         'Its files are still in your library, but changes are not kept.',
         'If it is on a disk, connect it. Once the right folder is back, type '
-            '“fri add ${_typed(path)}” in a terminal.',
+            '“fri add${problem.path == null ? '' : ' ${typed(problem.path!)}'}” '
+            'in a terminal.',
       ],
     ),
     ProblemKind.cannotList => (

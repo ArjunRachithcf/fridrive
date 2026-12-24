@@ -6,6 +6,9 @@
 /// `other`.
 library;
 
+import 'dart:convert';
+import 'dart:typed_data';
+
 const protocolVersion = 12;
 const oldestProtocol = 12;
 
@@ -56,8 +59,28 @@ class WirePath {
     _ => _wrong('path'),
   };
 
+  factory WirePath.fromBytes(List<int> bytes) {
+    try {
+      return WirePath.fromJson(utf8.decode(bytes));
+    } on FormatException {
+      return WirePath._({
+        'display': utf8.decode(bytes, allowMalformed: true),
+        'bytes': base64.encode(bytes),
+      }, utf8.decode(bytes, allowMalformed: true));
+    }
+  }
+
   /// What a call that takes this path is given.
   final Object json;
+
+  /// The path itself.
+  Uint8List get bytes => switch (json) {
+    {'bytes': final String bytes} => base64.decode(bytes),
+    _ => utf8.encode(display),
+  };
+
+  /// Whether [display] is the path, whole.
+  bool get isText => json is String;
 
   /// For showing only: a byte that is not UTF-8 is U+FFFD.
   final String display;
@@ -129,11 +152,13 @@ enum Reason {
   noSuchVersion,
   notInWatchedFolder,
   notTheListedFile,
+  fileNotThere,
   notOnDevice,
   beingWritten,
   watchedFolderMissing,
   diskMissing,
   changedMeanwhile,
+  changedSince,
   notAFile,
   unreachable,
   noSuchJoinRequest,
@@ -402,10 +427,9 @@ class StoreStatus {
   StoreStatus.fromJson(Json json)
     : id = _need(json, 'id'),
       kind = _named(StoreKind.values, json['kind'], StoreKind.other),
-      place = switch (json) {
-        {'path': final path?} => WirePath.fromJson(path).display,
-        {'folder': final String folder} => folder,
-        _ => null,
+      folder = switch (json['path'] ?? json['folder']) {
+        null => null,
+        final path => WirePath.fromJson(path),
       },
       device = json['device'] as String?,
       lastCopyMs = json['last_copy_ms'] as int?,
@@ -416,7 +440,10 @@ class StoreStatus {
   final StoreKind kind;
 
   /// Its folder; none for a Vault, or a kind this app does not know.
-  final String? place;
+  final WirePath? folder;
+
+  /// [folder], to show.
+  String? get place => folder?.display;
 
   /// The key of the Device that reaches it, when that is not this one.
   final String? device;
@@ -483,6 +510,153 @@ class ShortFiles {
   final String? next;
 }
 
+/// A File, as `files` lists it.
+class FileEntry {
+  FileEntry.fromJson(Json json)
+    : id = _need(json, 'id'),
+      path = WirePath.fromJson(json['path']),
+      size = _need(json, 'size'),
+      placeholder = _need(json, 'placeholder'),
+      changedMs = json['changed_ms'] as int?,
+      trashedMs = json['trashed_ms'] as int?;
+
+  final String id;
+  final WirePath path;
+  final int size;
+
+  /// Whether this Device lacks its newest Version.
+  final bool placeholder;
+
+  /// When its newest Version was recorded, if known.
+  final int? changedMs;
+
+  /// When it went to the Trash, if it is there.
+  final int? trashedMs;
+}
+
+/// A page of Files.
+class FileList {
+  FileList.fromJson(Json json)
+    : files = _list(json, 'files', FileEntry.fromJson),
+      next = json['next'] as String?;
+
+  final List<FileEntry> files;
+  final String? next;
+}
+
+/// A Version of a File.
+class VersionEntry {
+  VersionEntry.fromJson(Json json)
+    : id = _need(json, 'id'),
+      recordedMs = _need(json, 'recorded_ms'),
+      size = _need(json, 'size'),
+      path = WirePath.fromJson(json['path']),
+      device = json['device'] as String?,
+      stores = (json['stores'] as List?)?.cast<String>().toSet();
+
+  final String id;
+  final int recordedMs;
+  final int size;
+
+  /// Where the File was then.
+  final WirePath path;
+
+  /// The key of the Device that recorded it, if known.
+  final String? device;
+
+  /// The ids of the Stores that hold it; null from an Agent that does not
+  /// say, which cannot give a copy of just this one either.
+  final Set<String>? stores;
+}
+
+/// A File and its Versions, or a page of them.
+class FileVersions {
+  FileVersions.fromJson(Json json)
+    : id = _need(json, 'id'),
+      path = WirePath.fromJson(json['path']),
+      trashedMs = json['trashed_ms'] as int?,
+      onDisk = switch (json['on_disk']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      },
+      onDiskVersion = json['on_disk_version'] as String?,
+      versions = _list(json, 'versions', VersionEntry.fromJson),
+      next = json['next'] as String?;
+
+  /// The page [last], with the Versions of those [before] it.
+  FileVersions.whole(List<VersionEntry> before, FileVersions last)
+    : id = last.id,
+      path = last.path,
+      trashedMs = last.trashedMs,
+      onDisk = last.onDisk,
+      onDiskVersion = last.onDiskVersion,
+      versions = [...before, ...last.versions],
+      next = null;
+
+  final String id;
+  final WirePath path;
+  final int? trashedMs;
+
+  /// Where the File itself is on this Device's disk, if it is.
+  final WirePath? onDisk;
+
+  /// The id of the Version the file there holds, where the Agent can tell.
+  final String? onDiskVersion;
+
+  /// Oldest first.
+  final List<VersionEntry> versions;
+  final String? next;
+}
+
+/// What `restore` did.
+class Restored {
+  Restored.fromJson(Json json)
+    : path = WirePath.fromJson(json['path']),
+      putBack = _need(json, 'put_back'),
+      alreadyNewest = _need(json, 'already_newest'),
+      replaced = json['replaced'] as String?,
+      newest = json['newest'] as String?;
+
+  final WirePath path;
+
+  /// Whether the File came back from the Trash.
+  final bool putBack;
+  final bool alreadyNewest;
+
+  /// The id of the Version the file on this Device held until then, if it
+  /// held other contents.
+  final String? replaced;
+
+  /// The id of the File's newest Version from then on.
+  final String? newest;
+}
+
+/// What an operation is doing.
+enum Step {
+  scanning,
+  downloading,
+  writing,
+  readingStores,
+  makingLibrary,
+  reachingStore,
+  creatingStore,
+  waitingForApproval,
+  signingIn,
+  other,
+}
+
+/// How far an operation is.
+class Progress {
+  Progress.fromJson(Json json)
+    : step = _named(Step.values, json['step'], Step.other),
+      done = json['done'] as int?,
+      total = json['total'] as int?;
+
+  final Step step;
+  final int? done;
+  final int? total;
+}
+
 /// A Device asking to join this Library.
 class JoinAsking {
   JoinAsking.fromJson(Json json)
@@ -520,9 +694,13 @@ class Takeover {
 class DeviceEntry {
   DeviceEntry.fromJson(Json json)
     : key = _need(json, 'device'),
+      isThis = json['this'] == true,
       name = json['name'] as String?;
 
   final String key;
+
+  /// Whether it is the one this app runs on.
+  final bool isThis;
   final String? name;
 }
 

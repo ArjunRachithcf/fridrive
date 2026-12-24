@@ -207,6 +207,7 @@ enum Msg {
     Restore {
         path: PathBuf,
         pick: Pick,
+        only: Only,
         reply: oneshot::Sender<Result<Restored, RestoreError>>,
     },
     /// The Library is closing: stop watching, letting go of the Catalog
@@ -222,6 +223,14 @@ pub enum Pick {
     At(u64),
     /// The one with this id, as the client gave it.
     Version(String),
+}
+
+/// What must still hold for a restore to happen (`Restore::id`,
+/// `Restore::newest`), as the client gave it.
+#[derive(Debug)]
+pub struct Only {
+    pub id: Option<String>,
+    pub newest: Option<String>,
 }
 
 /// Why a restore did not happen.
@@ -337,8 +346,13 @@ impl Folders {
     }
 
     /// Brings back the Version of the File at `path` (absolute) that `pick`
-    /// names. See the module docs.
-    pub async fn restore(&self, path: PathBuf, pick: Pick) -> Result<Restored, RestoreError> {
+    /// names, if what `only` says holds. See the module docs.
+    pub async fn restore(
+        &self,
+        path: PathBuf,
+        pick: Pick,
+        only: Only,
+    ) -> Result<Restored, RestoreError> {
         let stopped = || {
             RestoreError::Refused(
                 RpcError::new(RpcError::INTERNAL, "the folder watcher has stopped")
@@ -347,7 +361,12 @@ impl Folders {
         };
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Msg::Restore { path, pick, reply })
+            .send(Msg::Restore {
+                path,
+                pick,
+                only,
+                reply,
+            })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
@@ -364,6 +383,26 @@ impl Folders {
         .map_err(fail)?;
         index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
         seen_at(&index, path)
+    }
+
+    /// Where this Device last saw `file`, if anywhere, read as `held_at` is.
+    pub fn path_of(&self, file: FileId) -> Result<Option<PathBuf>, String> {
+        let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
+        let index = Connection::open_with_flags(
+            self.index.as_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(fail)?;
+        index.busy_timeout(Duration::from_secs(5)).map_err(fail)?;
+        let path: Option<Option<Vec<u8>>> = index
+            .query_row(
+                "SELECT path FROM seen WHERE file = ?1",
+                [file.0.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(fail)?;
+        Ok((path.flatten()).map(|p| PathBuf::from(OsStr::from_bytes(&p))))
     }
 
     /// The Files at home on this Device: each a folder it watches ever
@@ -654,6 +693,16 @@ impl Stat {
     }
 }
 
+/// The newest of `versions` with the size and modified time of the file
+/// `meta` is of, which it most likely holds.
+pub fn looks_like<'a>(
+    meta: &Metadata,
+    versions: &'a [fridrive_catalog::Version],
+) -> Option<&'a fridrive_catalog::Version> {
+    let stat = Stat::of(meta);
+    (versions.iter().rev()).find(|v| (v.size, v.modified_ms) == (stat.size, stat.modified_ms))
+}
+
 /// Whether the file changed within `QUIET` of now, so is likely still being
 /// written. The ctime is the kernel's clock, never set from outside.
 fn being_written(stat: Stat) -> bool {
@@ -876,9 +925,14 @@ impl Source {
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.add(folder));
                 }
-                Ok(Msg::Restore { path, pick, reply }) => {
+                Ok(Msg::Restore {
+                    path,
+                    pick,
+                    only,
+                    reply,
+                }) => {
                     self.look_at_changes(&mut changed);
-                    let _ = reply.send(self.restore(path, pick));
+                    let _ = reply.send(self.restore(path, pick, only));
                 }
                 Ok(Msg::Stop) => return,
                 Err(RecvTimeoutError::Timeout) if changed.is_empty() => {
@@ -1755,7 +1809,7 @@ impl Source {
     }
 
     /// See `Folders::restore`.
-    fn restore(&mut self, path: PathBuf, pick: Pick) -> Result<Restored, RestoreError> {
+    fn restore(&mut self, path: PathBuf, pick: Pick, only: Only) -> Result<Restored, RestoreError> {
         // Never into a missing watched folder: it may be a disk that was
         // unplugged, and writing would recreate it on this one.
         let root = self.root_of(&path)?;
@@ -1763,7 +1817,25 @@ impl Source {
         // history. If the path is gone, its File goes to the Trash.
         self.look_at_changes(&mut BTreeSet::from([path.clone()]));
         let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
-        let file = self.file_at(&path)?.ok_or_else(|| {
+        let there = self.file_at(&path)?;
+        let joined = |file| self.catalog.read(Joined(file)).map_err(catalog);
+        let is_there = match (only.id.map(|id| id.parse::<FileId>()), there) {
+            (None, _) => true,
+            (Some(Ok(asked)), Some(there)) => joined(asked)? == joined(there)?,
+            _ => false,
+        };
+        if !is_there {
+            return Err(refused(
+                RpcError::NOT_FOUND,
+                Reason::FileNotThere,
+                &path,
+                format!(
+                    "the File asked for is not at {} now; nothing was restored",
+                    path.display()
+                ),
+            ));
+        }
+        let file = there.ok_or_else(|| {
             refused(
                 RpcError::NOT_FOUND,
                 Reason::NoSuchFile,
@@ -1775,7 +1847,6 @@ impl Source {
         // them; restore only where that is the File on this disk, so the
         // history the user picked a time from is the one restored.
         let listed = crate::get::at(&self.catalog, &path, Some(file))?;
-        let joined = |file| self.catalog.read(Joined(file)).map_err(catalog);
         if let Some(listed) = listed
             && joined(listed)? != joined(file)?
         {
@@ -1862,6 +1933,16 @@ impl Source {
             .is_some_and(|record| record.trashed_ms.is_some());
 
         let versions = self.catalog.read(Versions(file)).map_err(catalog)?;
+        if let Some(asked) = only.newest
+            && (trashed || versions.last().map(|v| v.version.to_string()) != Some(asked))
+        {
+            return Err(refused(
+                RpcError::BUSY,
+                Reason::ChangedSince,
+                &path,
+                format!("{} changed since; nothing was restored", path.display()),
+            ));
+        }
         let chosen = match &pick {
             Pick::At(at_ms) => versions.iter().rev().find(|v| v.recorded_ms <= *at_ms),
             Pick::Version(id) => {
@@ -1892,12 +1973,14 @@ impl Source {
         };
         let newest = versions.last().expect("holds the chosen one");
         let already_newest = chosen.content == newest.content;
-        let restored = Restored {
+        let mut restored = Restored {
             path: path.clone(),
             version: chosen.version.to_string(),
             from_ms: chosen.recorded_ms,
             put_back: trashed,
             already_newest,
+            replaced: None,
+            newest: Some(newest.version.to_string()),
         };
         // What is on disk was recorded above, so it is the newest Version,
         // unless this File joined another (`Answer::SameFile`) whose newest
@@ -1919,7 +2002,7 @@ impl Source {
                     Some(Next::Get { file: path.clone() }),
                 ),
                 false => (
-                    ", and only its newest Version can be downloaded for now",
+                    "; get a copy of it from its history in the app, then restore it again",
                     None,
                 ),
             };
@@ -1936,6 +2019,12 @@ impl Source {
                 Some(next) => error.next(next),
                 None => error,
             }));
+        }
+
+        if on_disk.is_some() {
+            restored.replaced = (self.held_in(&path, &versions)?)
+                .filter(|held| held.content != chosen.content)
+                .map(|held| held.version.to_string());
         }
 
         let stat = self.write_back(&path, chosen, &root, on_disk)?;
@@ -1962,10 +2051,47 @@ impl Source {
                 size: chosen.size,
                 modified_ms: stat.modified_ms,
             });
+            restored.newest = Some(version.to_string());
         }
         self.record(facts)?;
         self.remember(file, &path, stat)?;
         Ok(restored)
+    }
+
+    /// The one of `versions`, all of one File, that the file at `path` holds,
+    /// once what is there was recorded. That is the newest where one Device
+    /// saved them all. Else the File may have joined another
+    /// (`Answer::SameFile`), and the file is read to tell, once under each
+    /// key they were stored with.
+    fn held_in<'a>(
+        &self,
+        path: &Path,
+        versions: &'a [fridrive_catalog::Version],
+    ) -> Result<Option<&'a fridrive_catalog::Version>, RestoreError> {
+        let mut pairs = versions.iter().zip(versions.iter().skip(1));
+        if pairs.all(|(a, b)| a.recorded_by == b.recorded_by) {
+            return Ok(versions.last());
+        }
+        let unread = |e| format!("a Version of {} cannot be read: {e}", path.display());
+        let stored: Vec<fridrive_vault::Version> = (versions.iter())
+            .map(|v| serde_json::from_slice(&v.content).map_err(unread))
+            .collect::<Result<_, _>>()?;
+        let mut tried: Vec<&FileKey> = Vec::new();
+        for key in stored.iter().map(|v| v.key()) {
+            if tried.contains(&key) {
+                continue;
+            }
+            tried.push(key);
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let read = lock(&self.vault)
+                .version_of(key, file)
+                .map_err(|e| RestoreError::from(e.to_string()))?;
+            if let Some(at) = stored.iter().rposition(|v| *v == read) {
+                return Ok(Some(&versions[at]));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the file at `path` holds the Version stored as `content`.

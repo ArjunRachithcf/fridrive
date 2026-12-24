@@ -576,8 +576,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             }
             let added = db.execute(
                 "INSERT INTO versions
-                     (id, file, path, content, size, modified_ms, recorded_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     (id, file, path, content, size, modified_ms, recorded_ms, recorded_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (id) DO NOTHING",
                 params![
                     version.0.as_slice(),
@@ -586,7 +586,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     content,
                     to_i64(*size, "size")?,
                     to_i64(*modified_ms, "modified time")?,
-                    at
+                    at,
+                    by.0.as_slice()
                 ],
             )?;
             if added > 0 {

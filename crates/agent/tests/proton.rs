@@ -5320,8 +5320,9 @@ async fn a_listing_of_proton_that_fails_is_made_again_in_an_hour_then_less_and_l
 /// than three quarters of it.
 async fn listed_again_in(home: &Path, wait: u64) {
     until(&format!("listed again in {wait} ms"), || {
-        let next = listed_next(home).unwrap();
-        next > now_ms() + wait / 4 * 3 && next <= now_ms() + wait
+        // Kept only a round after what Proton answered is.
+        listed_next(home)
+            .is_some_and(|next| next > now_ms() + wait / 4 * 3 && next <= now_ms() + wait)
     })
     .await;
 }

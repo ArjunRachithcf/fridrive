@@ -6,7 +6,7 @@ Early development. See [`docs/spec.md`](docs/spec.md) for the product spec and [
 
 ## The app
 
-`app/` is the control centre, in Flutter 3.50, for Linux and Mac. It talks to the Agent running on the same Device and to nothing else.
+`app/` is the control centre, in Flutter 3.50, for Linux and Mac. It talks to the Agent running on the same Device and to nothing else, and asks the system to open a File or to show it in the file manager.
 
 ```sh
 cargo build -p fridrive-agent   # its tests run a real Agent
