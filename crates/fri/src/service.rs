@@ -15,6 +15,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const UNIT: &str = "fridrive-agent.service";
 const LABEL: &str = "org.fridrive.agent";
+/// The Agent's log on the Mac, in the user's home.
+pub const MAC_LOG: &str = "Library/Logs/fridrive-agent.log";
 
 pub async fn install() -> Result<()> {
     let agent = agent_exe()?;
@@ -38,11 +40,7 @@ pub async fn install() -> Result<()> {
         .into());
     }
     let job = if cfg!(target_os = "macos") {
-        plist(
-            &agent,
-            &home,
-            &user_home()?.join("Library/Logs/fridrive-agent.log"),
-        )
+        plist(&agent, &home, &user_home()?.join(MAC_LOG))
     } else {
         unit(&agent, &home)
     };
@@ -101,19 +99,31 @@ pub fn remove() -> Result<()> {
 }
 
 /// The Agent installed next to this `fri`, as cargo builds and installs
-/// them. Not resolved further, so a link that outlives upgrades, such as
-/// Homebrew's, stays the path the job runs.
+/// them, or next to the real one when this is a link to it: Linux names the
+/// real one anyway, the Mac the link.
 fn agent_exe() -> Result<PathBuf> {
     let fri = std::env::current_exe()?;
-    let agent = fri.with_file_name("fridrive-agent");
-    if !agent.is_file() {
-        return Err(format!(
-            "the Agent is not next to fri (no {}); install both together",
-            agent.display()
-        )
-        .into());
+    let real = fri.canonicalize().unwrap_or_else(|_| fri.clone());
+    agent_beside(&fri, &real)
+}
+
+/// The Agent next to `fri` as it was started, else next to the `real` one.
+/// The first is not resolved further, so a link that outlives upgrades, such
+/// as Homebrew's, stays the path the job runs.
+fn agent_beside(fri: &Path, real: &Path) -> Result<PathBuf> {
+    let mut places = vec![fri.with_file_name("fridrive-agent")];
+    if real != fri {
+        places.push(real.with_file_name("fridrive-agent"));
     }
-    Ok(agent)
+    if let Some(agent) = places.iter().find(|agent| agent.is_file()) {
+        return Ok(agent.clone());
+    }
+    let none: Vec<_> = (places.iter().map(|p| format!("no {}", p.display()))).collect();
+    Err(format!(
+        "the Agent is not next to fri ({}); install both together",
+        none.join(", ")
+    )
+    .into())
 }
 
 /// Where the OS looks for this user's job: `~/Library/LaunchAgents` on the
@@ -254,4 +264,34 @@ fn xml_escaped(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_agent_is_found_beside_fri_as_started_then_beside_the_real_one() {
+        let [links, real] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [link, fri] = [&links, &real].map(|dir| dir.path().join("fri"));
+        std::fs::write(&fri, "").unwrap();
+        symlink(&fri, &link).unwrap();
+        let [linked, agent] = [&links, &real].map(|dir| dir.path().join("fridrive-agent"));
+
+        let none = agent_beside(&link, &fri).unwrap_err().to_string();
+        for place in [&linked, &agent] {
+            assert!(none.contains(&place.display().to_string()), "{none}");
+        }
+        // One place is named once.
+        let none = agent_beside(&fri, &fri).unwrap_err().to_string();
+        assert_eq!(none.matches("fridrive-agent").count(), 1, "{none}");
+
+        std::fs::write(&agent, "").unwrap();
+        assert_eq!(agent_beside(&link, &fri).unwrap(), agent);
+
+        // A link that outlives upgrades, as Homebrew's, is kept.
+        symlink(&agent, &linked).unwrap();
+        assert_eq!(agent_beside(&link, &fri).unwrap(), linked);
+    }
 }

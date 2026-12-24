@@ -294,10 +294,27 @@ fn main() {
     if let Err(e) = result {
         match e.downcast_ref::<ClientError>() {
             Some(ClientError::Rpc(e)) => eprintln!("fri: {}", render_error(e)),
+            Some(ClientError::NotRunning(socket)) => eprintln!("fri: {}", not_running(socket)),
             _ => eprintln!("fri: {e}"),
         }
         std::process::exit(1);
     }
+}
+
+/// That no Agent listens at `socket`, how to start it and where its log is.
+fn not_running(socket: &Path) -> String {
+    let log = if cfg!(target_os = "macos") {
+        format!("~/{}", service::MAC_LOG)
+    } else {
+        "journalctl --user -u fridrive-agent -e".into()
+    };
+    format!(
+        "the FriDrive Agent is not running (no socket at {}).
+  To run it now and at every login: fri service install
+  If it should be running, its log says why it is not:
+    {log}",
+        socket.display()
+    )
 }
 
 /// An error from the Agent, with the step it names worded as the `fri`

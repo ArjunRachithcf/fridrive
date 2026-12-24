@@ -50,7 +50,11 @@ impl Machine {
     }
 
     fn fri(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fri"))
+        self.run(Path::new(env!("CARGO_BIN_EXE_fri")), args)
+    }
+
+    fn run(&self, fri: &Path, args: &[&str]) -> Output {
+        Command::new(fri)
             .env_clear()
             .env("PATH", self.home().join("bin"))
             .env("HOME", self.home())
@@ -165,6 +169,21 @@ fn install_reports_a_service_manager_that_refuses() {
     assert!(!out.status.success());
     let err = text(out.stderr);
     assert!(err.contains("failed"), "{err}");
+    // It is what starts the Agent, so it does not ask for itself.
+    assert!(!err.contains("not running"), "{err}");
+}
+
+/// As a package links `fri` into a folder on `PATH`, without the Agent.
+#[test]
+fn install_through_a_link_to_fri_runs_the_agent_beside_the_real_one() {
+    let agent = agent_exe();
+    let machine = Machine::new(0);
+    let link = machine.home().join("fri");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fri"), &link).unwrap();
+    let out = machine.run(&link, &["service", "install"]);
+    assert!(out.status.success(), "{}", text(out.stderr));
+    let job = std::fs::read_to_string(machine.job_file()).unwrap();
+    assert!(job.contains(&agent.display().to_string()), "{job}");
 }
 
 #[test]
