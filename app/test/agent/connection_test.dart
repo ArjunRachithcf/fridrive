@@ -266,6 +266,108 @@ void main() {
     });
   });
 
+  test('all the Versions of a File are read, page by page', () async {
+    final agent = await FakeAgent.start((asked) {
+      final params = asked.request['params']! as Json;
+      asked.reply({
+        'id': params['id'],
+        'path': '/w/a',
+        'versions': [
+          {
+            'id': params['after'] == null ? 'v1' : 'v2',
+            'recorded_ms': 1,
+            'size': 2,
+            'path': '/w/a',
+          },
+        ],
+        if (params['after'] == null) 'next': 'c1',
+      });
+    });
+    final file = await (await connect(agent)).versions('f');
+    expect(file.versions.map((v) => v.id), ['v1', 'v2']);
+    // An Agent from before does not say who holds one.
+    expect(file.versions.first.stores, isNull);
+  });
+
+  group('an operation', () {
+    Json ended(String id, Json rest) => {'operation': id, ...rest};
+
+    test('is followed to its end, also when told before the reply is read, '
+        'and apart from others', () async {
+      final agent = await FakeAgent.start((asked) {
+        // Right behind the reply, in one go.
+        asked.event(0, 'operation_ended', ended('other', {'result': {}}));
+        asked.reply({'operation': 'mine'});
+        asked.event(0, 'operation_progress', {
+          'operation': 'mine',
+          'step': 'writing',
+          'done': 1,
+          'total': 2,
+        });
+        asked.event(0, 'operation_ended', {
+          'operation': 'mine',
+          'result': {'to': '/w/b'},
+        });
+      });
+      final operation = await (await connect(agent)).start('get', {'to': 'x'});
+      expect(await operation.ended, {'to': '/w/b'});
+      final progress = operation.progress.value!;
+      expect(
+        (progress.step, progress.done, progress.total),
+        (Step.writing, 1, 2),
+      );
+      expect(agent.asked.last['params'], {
+        'method': 'get',
+        'params': {'to': 'x'},
+      });
+    });
+
+    test('that is refused says why, and one is asked to stop', () async {
+      late Asked started;
+      final agent = await FakeAgent.start((asked) {
+        if (asked.method == 'start') {
+          started = asked;
+          return asked.reply({'operation': '7'});
+        }
+        expect(asked.request['params'], {'operation': '7'});
+        asked.reply({'stopping': true});
+        started.event(0, 'operation_ended', {
+          'operation': '7',
+          'error': {
+            'code': -32000,
+            'message': 'x',
+            'data': {'reason': 'cancelled'},
+          },
+        });
+      });
+      final operation = await (await connect(agent)).start('get', {});
+      final end = expectLater(
+        operation.ended,
+        throwsA(
+          isA<Refused>().having(
+            (e) => e.error.reason,
+            'reason',
+            Reason.cancelled,
+          ),
+        ),
+      );
+      expect(await operation.cancel(), isTrue);
+      await end;
+    });
+
+    test('ends, not known how, with the connection', () async {
+      late Asked started;
+      final agent = await FakeAgent.start((asked) {
+        started = asked;
+        asked.reply({'operation': '7'});
+      });
+      final operation = await (await connect(agent)).start('restore', {});
+      final end = expectLater(operation.ended, throwsA(isA<Disconnected>()));
+      started.hangUp();
+      await end;
+    });
+  });
+
   test('a line as long as the limit is read, and none longer sent', () async {
     late int length;
     final agent = await FakeAgent.start((asked) {

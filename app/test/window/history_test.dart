@@ -1,0 +1,436 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fridrive/agent/failure.dart';
+import 'package:fridrive/agent/link.dart';
+import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/window/file_parts.dart';
+import 'package:fridrive/window/time_line.dart';
+
+import 'harness.dart';
+
+const _lake = '/home/ada/Pictures/lake 1.jpg';
+
+/// A File with a Version from another Device, one from here kept, one that
+/// only Proton Drive holds, and the newest.
+FakeCalls _calls() => FakeCalls()
+  ..histories = {
+    'f0': history('f0', [
+      version(
+        'v1',
+        const Duration(days: 60),
+        path: '/home/ada/Pictures/old.jpg',
+        device: 'aaaaaaaa1',
+        stores: ['here'],
+      ),
+      version('v2', const Duration(days: 3), size: 4500, stores: ['proton']),
+      version('v3', const Duration(days: 1), size: 4000),
+      version('v4', const Duration(minutes: 28)),
+    ], onDisk: _lake),
+  };
+
+void main() {
+  setUpAll(loadFonts);
+
+  /// The window at the history of the first File that waits for Copies, as
+  /// This week leads there.
+  Future<ValueNotifier<AgentState>> open(
+    WidgetTester tester,
+    FakeCalls calls,
+  ) async {
+    final agent = await tester.show(
+      live({
+        'stores': stores,
+        'files': 9,
+        'files_short': 1,
+        'short': [shortFile(0)],
+        'rule': {'min_copies': 3},
+      }, names),
+      reduceMotion: true,
+      calls: calls,
+      size: const Size(1280, 1100),
+    );
+    await tester.tap(find.text('lake 0.jpg'));
+    await tester.pumpAndSettle();
+    return agent;
+  }
+
+  Live again(int read) => live({'stores': stores}, names, read);
+
+  Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyEvent(key);
+    await tester.pumpAndSettle();
+  }
+
+  Json restored({
+    bool putBack = false,
+    bool already = false,
+    String? replaced,
+  }) => {
+    'path': _lake,
+    'version': 'x',
+    'from_ms': 1,
+    'put_back': putBack,
+    'already_newest': already,
+    'replaced': ?replaced,
+  };
+
+  testWidgets('This week leads to a file’s versions, the newest first', (
+    tester,
+  ) async {
+    await open(tester, _calls());
+    expect(find.text('lake 1.jpg'), findsOne);
+    expect(find.text('Today 14:02'), findsOne);
+    expect(find.text('This device'), findsOne);
+    expect(find.text('3.0 kB, 1.0 kB less'), findsOne);
+    expect(find.text('Current'), findsOne);
+    expect(find.text('Restore'), findsNothing);
+  });
+
+  testWidgets('the arrows go through the versions, and Enter restores one, '
+      'which can be undone', (tester) async {
+    final calls = _calls();
+    await open(tester, calls);
+    // The newest is not restored over itself.
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.started, isEmpty);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.text('Yesterday 14:30'), findsOne);
+    expect(find.textContaining('as a new version'), findsOne);
+    // Not twice at once, however fast.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    final restore = calls.started.single;
+    expect(restore.method, 'restore');
+    expect(restore.params, {'file': _lake, 'version': 'v3'});
+    expect(find.text('Restoring lake 1.jpg…'), findsOne);
+    expect(find.text('Cancel'), findsNothing, reason: 'it never stops');
+    // Not twice at once.
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.started, hasLength(1));
+
+    restore.ends(restored(replaced: 'v4'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Restored lake 1.jpg to how it was Yesterday 14:30'),
+      findsOne,
+    );
+    await tester.tap(find.text('Undo'));
+    await tester.pump();
+    expect(calls.started.last.params, {'file': _lake, 'version': 'v4'});
+    calls.started.last.ends(restored(replaced: 'v5'));
+    await tester.pumpAndSettle();
+    expect(find.text('Undone: lake 1.jpg is as it was before'), findsOne);
+    expect(find.text('Undo'), findsNothing);
+  });
+
+  testWidgets('a restore refused says why in plain words', (tester) async {
+    final calls = _calls();
+    await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    for (final (reason, data, words) in <(String, Json, String)>[
+      ('being_written', {}, 'being written right now'),
+      (
+        'watched_folder_missing',
+        {'path': '/media/usb'},
+        'The folder /media/usb is missing',
+      ),
+      ('disk_missing', {}, 'Connect it first'),
+      ('not_in_watched_folder', {}, 'does not keep on this device'),
+      ('not_the_listed_file', {}, 'Another file in your library has its name'),
+      ('not_on_device', {}, 'Get a copy of it first'),
+      ('something_new', {}, 'FriDrive says: ENGLISH'),
+    ]) {
+      await tester.tap(find.text('Restore'));
+      await tester.pump();
+      calls.started.last.fails(refused(reason, data));
+      await tester.pumpAndSettle();
+      expect(find.text('lake 1.jpg was not restored'), findsOne);
+      expect(find.textContaining(words), findsOne, reason: reason);
+    }
+  });
+
+  testWidgets('a restore whose Agent stops is not said to have failed', (
+    tester,
+  ) async {
+    final calls = _calls();
+    final agent = await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await tester.tap(find.text('Restore'));
+    await tester.pump();
+    agent.value = const Connecting();
+    calls.started.last.fails(const Disconnected('gone'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('may have been restored all'), findsOne);
+    // It answers again, and the history shows it was.
+    calls.histories['f0'] = history('f0', [
+      ...(calls.histories['f0']!['versions']! as List).cast<Json>(),
+      version('v5', Duration.zero, size: 4000),
+    ], onDisk: _lake);
+    agent.value = again(7);
+    await tester.pumpAndSettle();
+    final line = tester.widget<TimeLine>(find.byType(TimeLine));
+    expect(line.versions, hasLength(5));
+  });
+
+  testWidgets('a version not on this device is got first, beside the file and '
+      'marked with its time', (tester) async {
+    final calls = _calls();
+    await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.textContaining('not on this device yet'), findsOne);
+    await tester.tap(find.text('Restore'));
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.started, isEmpty);
+    await tester.tap(find.text('Get a copy'));
+    await tester.pump();
+    final copy = calls.started.single;
+    expect((copy.method, copy.params['version']), ('get', 'v2'));
+    expect(
+      copy.params['to'],
+      '/home/ada/Pictures/lake 1 (2026-12-20 14.30).jpg',
+    );
+    // Then it is here.
+    (calls.histories['f0']!['versions']! as List)[1] = version(
+      'v2',
+      const Duration(days: 3),
+      stores: ['proton', 'here'],
+    );
+    copy.ends({'to': 'x', 'size': 1});
+    await tester.pumpAndSettle();
+    expect(find.text('In /home/ada/Pictures'), findsNWidgets(2));
+    await tester.tap(find.text('Restore'));
+    await tester.pump();
+    expect(calls.started.last.params['version'], 'v2');
+  });
+
+  testWidgets('the one picked stays when the file changes, and the newest '
+      'stays the newest', (tester) async {
+    final calls = _calls();
+    final agent = await open(tester, calls);
+    final before = (calls.histories['f0']!['versions']! as List).cast<Json>();
+    calls.histories['f0'] = history('f0', [
+      ...before,
+      version('v5', Duration.zero),
+    ], onDisk: _lake);
+    agent.value = again(1);
+    await tester.pumpAndSettle();
+    expect(find.text('Today 14:30'), findsOne, reason: 'it followed');
+    await press(tester, LogicalKeyboardKey.home);
+    calls.histories['f0'] = history('f0', [
+      ...before,
+      version('v5', Duration.zero),
+      version('v6', Duration.zero),
+    ], onDisk: _lake);
+    agent.value = again(2);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('24 October'), findsOne);
+    expect(find.text('studio'), findsNothing, reason: 'said as a sentence');
+    expect(find.text('Studio'), findsOne);
+  });
+
+  testWidgets('a file the library calls otherwise is shown by both names', (
+    tester,
+  ) async {
+    final calls = _calls();
+    calls.histories['f0']!['path'] = '/home/ada/Pictures/lake 1 (2).jpg';
+    await open(tester, calls);
+    expect(find.text('lake 1.jpg'), findsOne);
+    expect(
+      find.textContaining('called lake 1 (2).jpg in your library'),
+      findsOne,
+    );
+  });
+
+  testWidgets('a file on another device is only copied here', (tester) async {
+    final calls = _calls();
+    calls.histories['f0']!.remove('on_disk');
+    await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.textContaining('only be restored on one'), findsOne);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.started, isEmpty);
+    expect(find.text('Get a copy'), findsOne);
+  });
+
+  testWidgets('an older Agent is asked for nothing it would do otherwise', (
+    tester,
+  ) async {
+    final calls = FakeCalls()
+      ..histories = {
+        'f0': history('f0', [
+          version('v1', const Duration(days: 2), stores: null),
+          version('v2', const Duration(days: 1), stores: null),
+        ]),
+      };
+    await open(tester, calls);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.textContaining('older than this app'), findsOne);
+    expect(find.text('Get a copy'), findsNothing);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(calls.started, isEmpty);
+  });
+
+  testWidgets('without a file it says to pick one, and leads to Search', (
+    tester,
+  ) async {
+    final calls = _calls();
+    await tester.show(again(0), reduceMotion: true, calls: calls);
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.text('Pick a file to see its versions'), findsOne);
+    await tester.tap(find.text('Find a file'));
+    await tester.pumpAndSettle();
+    expect(find.byType(EditableText), findsOne);
+  });
+
+  testWidgets('versions not answered for are asked again', (tester) async {
+    final calls = _calls()..broken = const Disconnected('gone');
+    await open(tester, calls);
+    expect(find.text('FriDrive did not give the versions'), findsOne);
+    calls.broken = null;
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('lake 1.jpg'), findsOne);
+  });
+
+  testWidgets('a file removed for good meanwhile says so', (tester) async {
+    final calls = _calls();
+    final agent = await open(tester, calls);
+    calls.histories.clear();
+    agent.value = again(3);
+    await tester.pumpAndSettle();
+    expect(find.text('This file is no longer in your library'), findsOne);
+  });
+
+  group('the Trash', () {
+    FakeCalls thrown() => _calls()
+      ..trash = [
+        listed('t1', _lake, trashed: const Duration(days: 1)),
+        listed(
+          't2',
+          '/home/ada/Pictures/sea.jpg',
+          here: false,
+          trashed: const Duration(days: 40),
+        ),
+      ]
+      ..histories['t2'] = history(
+        't2',
+        [
+          version('w', const Duration(days: 90), stores: ['studio']),
+        ],
+        path: '/home/ada/Pictures/sea.jpg',
+        trashed: const Duration(days: 40),
+      );
+
+    Future<void> show(WidgetTester tester, FakeCalls calls) async {
+      await tester.show(again(0), reduceMotion: true, calls: calls);
+      await tester.tap(find.text('History'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Trash'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('lists what was deleted, and puts it back', (tester) async {
+      final calls = thrown();
+      await show(tester, calls);
+      expect(find.text('Deleted Yesterday'), findsOne);
+      expect(find.text('Deleted 13 Nov · Not here'), findsOne);
+      expect(find.bySemanticsLabel('Put back sea.jpg'), findsNothing);
+      await tester.tap(find.bySemanticsLabel('Put back lake 1.jpg'));
+      await tester.pump();
+      expect(calls.started.single.params['file'], _lake);
+      expect(
+        calls.started.single.params['at_ms'],
+        greaterThan(past(Duration.zero)),
+      );
+      calls.trash.removeAt(0);
+      // One put back as an older Version could not be thrown away again.
+      calls.started.single.ends(restored(putBack: true, already: true));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Restored lake 1.jpg from the Trash, in /home/ada/Pictures'),
+        findsOne,
+      );
+      expect(find.text('Undo'), findsNothing);
+      expect(find.text('lake 1.jpg'), findsNothing);
+      // One that is elsewhere says how it comes back.
+      await tester.tap(find.text('sea.jpg'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('can then be put back'), findsOne);
+    });
+
+    testWidgets('says when it is empty', (tester) async {
+      await show(tester, FakeCalls());
+      expect(find.text('The Trash is empty'), findsOne);
+    });
+
+    testWidgets('an Agent that knows none is not said to have it empty', (
+      tester,
+    ) async {
+      await show(
+        tester,
+        FakeCalls()
+          ..old = true
+          ..files_ = [listed('f', _lake)],
+      );
+      expect(find.text('The Trash cannot be shown'), findsOne);
+    });
+  });
+
+  testWidgets('hundreds of versions each have a place that can be hit', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final calls = FakeCalls()
+      ..histories = {
+        'f0': history('f0', [
+          for (var n = 300; n > 0; n--) version('v$n', Duration(minutes: n)),
+        ], onDisk: _lake),
+      };
+    await open(tester, calls);
+    expect(find.text('Today 14:29'), findsOne, reason: 'the newest is seen');
+    final line = tester.getRect(find.byType(TimeLine));
+    // The dot before the newest, 22 to its left at least.
+    final at = find
+        .descendant(
+          of: find.byType(TimeLine),
+          matching: find.byType(CustomPaint),
+        )
+        .first;
+    await tester.tapAt(Offset(line.right - 11 - 22, line.top + 20));
+    await tester.pumpAndSettle();
+    expect(find.text('Today 14:28'), findsOne);
+    await press(tester, LogicalKeyboardKey.home);
+    expect(find.text('Today 09:30'), findsOne);
+    expect(
+      tester.getSemantics(at),
+      isSemantics(
+        isSlider: true,
+        label: 'Versions',
+        value: 'Today 09:30, version 1 of 300',
+        increasedValue: 'Today 09:31, version 2 of 300',
+        hasIncreaseAction: true,
+      ),
+    );
+    semantics.dispose();
+  });
+
+  test('sizes are said in round numbers', () {
+    for (final (bytes, words) in [
+      (1, '1 byte'),
+      (999, '999 bytes'),
+      (1000, '1.0 kB'),
+      (9960, '10 kB'),
+      (999600, '1.0 MB'),
+      (12345678, '12 MB'),
+      (5200000000, '5.2 GB'),
+    ]) {
+      expect(sized(bytes), words);
+    }
+  });
+}

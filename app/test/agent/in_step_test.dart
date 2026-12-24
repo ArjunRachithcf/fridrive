@@ -48,6 +48,7 @@ void main() {
       ('StopKind', StopKind.values),
       ('StoreEntry', StoreKind.values),
       ('Next', Next.values),
+      ('Step', Step.values),
     ]) {
       expect(values.map(wireName).toSet(), named(type), reason: type);
     }

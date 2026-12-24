@@ -8,6 +8,9 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/home.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/desktop/desktop.dart';
+import 'package:fridrive/window/operations.dart';
+import 'package:fridrive/window/work.dart';
 
 import 'fake_agent.dart' show shortFolder, until;
 
@@ -161,6 +164,100 @@ void main() {
     },
   );
 
+  test('a file is found, its versions restored and copied, and it is put back '
+      'from the Trash', () async {
+    final agent = await started();
+    final watched = Directory('${agent.folder.path}/watched')..createSync();
+    final folder = watched.resolveSymbolicLinksSync();
+    final lake = File('$folder/lake.txt')..writeAsStringSync('one');
+    final other = await connect(agent);
+    await other.call('init');
+    await other.call('add', {'folder': folder});
+    final link = AgentLink(
+      agent.socket,
+      pace: const Pace(betweenReads: Duration(milliseconds: 20)),
+    );
+    addTearDown(link.dispose);
+    final live = await until<Live>(link, (s) => s.status.files == 1);
+
+    final found = (await link.files(query: 'LAKE', limit: 60)).files.single;
+    expect(found.path.display, lake.path);
+    expect((found.placeholder, found.trashedMs), (false, null));
+    expect((await link.files(query: 'sea', limit: 60)).files, isEmpty);
+
+    /// The File once [there], asked for whenever the Library changed.
+    Future<FileVersions> once(bool Function(FileVersions) there) async {
+      while (true) {
+        final read = (link.value as Live).read;
+        final file = await link.versions(found.id);
+        if (there(file)) return file;
+        await until<Live>(link, (s) => s.read != read);
+      }
+    }
+
+    lake.writeAsStringSync('second');
+    final file = await once((file) => file.versions.length == 2);
+    expect(file.onDisk!.display, lake.path);
+    final can = Possible(file, live.status);
+    final first = file.versions.first;
+    expect(first.device, live.self);
+    expect((can.restore(first), can.copy(first)), (true, true));
+    expect(can.restore(file.versions.last), isFalse, reason: 'it is so now');
+
+    final operations = Operations(
+      link,
+      Desktop({'HOME': agent.folder.path}, macOS: Platform.isMacOS),
+      () => link.value,
+      onEnded: () {},
+    );
+    addTearDown(operations.dispose);
+    await operations.copy(
+      found.id,
+      file.path,
+      beside: file.onDisk,
+      version: first,
+    );
+    expect(operations.told.single.stage, Stage.done);
+    final copy = watched.listSync().whereType<File>().singleWhere(
+      (f) => f.path != lake.path,
+    );
+    expect(
+      copy.path,
+      matches(RegExp(r'/lake \(\d{4}-\d\d-\d\d \d\d\.\d\d\)\.txt$')),
+    );
+    expect(copy.readAsStringSync(), 'one');
+
+    expect(
+      await operations.restore(found.id, file.onDisk!, first.id, asWhat: 'x'),
+      isTrue,
+    );
+    expect(lake.readAsStringSync(), 'one');
+    final (undo, act) = operations.told.single.next!;
+    expect(undo, 'Undo');
+    act();
+    while (operations.busy(found.id)) {
+      await link.versions(found.id);
+    }
+    expect(lake.readAsStringSync(), 'second');
+
+    lake.deleteSync();
+    final thrown = await once((file) => file.trashedMs != null);
+    expect(thrown.onDisk, isNull);
+    expect(
+      (await link.files(
+        query: 'lake.txt',
+        limit: 60,
+        trashed: true,
+      )).files.single.id,
+      found.id,
+    );
+    expect(
+      await operations.restore(found.id, thrown.path, null, asWhat: 'x'),
+      isTrue,
+    );
+    expect(lake.readAsStringSync(), 'second');
+  });
+
   test('its errors come with their reason and data', () async {
     final connection = await connect(await started());
     expect(connection.protocol, protocolVersion);
@@ -214,6 +311,21 @@ void main() {
       final history =
           await connection.call('versions', {'file': path.json}) as Json;
       expect(history['versions'], hasLength(1));
+      final read = FileVersions.fromJson(history);
+      expect(read.onDisk!.bytes, name);
+      final bytes = read.onDisk!.bytes;
+      // A copy beside it, whose name is not UTF-8 either.
+      final to = copyNames(
+        read.path,
+        folder: folderOf(bytes),
+      ).firstWhere((path) => !taken(path));
+      final copy = await connection.start('get', {
+        'id': read.id,
+        'to': to.json,
+      });
+      await copy.ended;
+      expect(to.bytes, contains(0xe9));
+      expect(File.fromRawPath(to.bytes).readAsStringSync(), 'Lait');
     },
     // The Mac's disk refuses such a name.
     testOn: 'linux',

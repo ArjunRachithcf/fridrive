@@ -25,7 +25,10 @@ class StatusLine {
       'Connecting',
       'Looking at how your files are',
     ),
-    Down(:final why) => _down(why),
+    Down(:final why, :final since) => _down(
+      why,
+      since == null ? Duration.zero : now.difference(since),
+    ),
     Live() => _live(state, now),
   };
 
@@ -40,7 +43,10 @@ class StatusLine {
   final List<Notice> notices;
 }
 
-StatusLine _down(AgentFailure why) => switch (why) {
+/// How long without an answer is no longer just busy.
+const _tooLong = Duration(minutes: 10);
+
+StatusLine _down(AgentFailure why, Duration silent) => switch (why) {
   NotRunning() => const StatusLine(
     Tone.trouble,
     'FriDrive is not running',
@@ -72,11 +78,11 @@ StatusLine _down(AgentFailure why) => switch (why) {
     'This app and FriDrive on this device do not fit',
     ['They cannot talk to each other. Update both.'],
   ),
-  NoAnswer() => const StatusLine(
-    Tone.waiting,
+  NoAnswer() => StatusLine(
+    silent < _tooLong ? Tone.waiting : Tone.trouble,
     'No answer from FriDrive',
     'FriDrive does not answer now',
-    [
+    const [
       'It may be busy with something long, such as reading a large library. '
           'This window goes on by itself once it answers.',
       'Only if this lasts for hours, restart this device.',

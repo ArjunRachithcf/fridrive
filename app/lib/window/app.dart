@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
+import '../desktop/desktop.dart';
 import '../look/glass.dart';
 import '../look/key_scroll.dart';
 import '../look/tokens.dart';
@@ -10,19 +11,22 @@ import 'navigation.dart';
 import 'page.dart';
 import 'section.dart';
 import 'status_line.dart';
-import 'this_week.dart';
+import 'told_pills.dart';
+import 'work.dart';
 
 /// The control centre in its window, showing [agent].
 class ControlCentre extends StatelessWidget {
   const ControlCentre({
     super.key,
     required this.agent,
-    required this.readShort,
+    required this.calls,
+    required this.desktop,
     this.clock = DateTime.now,
   });
 
   final ValueListenable<AgentState> agent;
-  final ReadShort readShort;
+  final AgentCalls calls;
+  final Desktop desktop;
   final DateTime Function() clock;
 
   @override
@@ -124,51 +128,107 @@ class _Window extends StatefulWidget {
 class _WindowState extends State<_Window> {
   var _section = Section.week;
 
+  /// Keeps what is typed and picked on a page when the window's size moves
+  /// the page elsewhere.
+  final _page = GlobalKey();
+
+  /// The last [Live] with a Library, shown on while the Agent only restarts:
+  /// what is read or picked then does not go away for a moment.
+  Live? _last;
+
+  late final _work = Work(
+    widget.app.agent,
+    widget.app.calls,
+    widget.app.desktop,
+    go: _go,
+  );
+
+  void _go(Section section) {
+    if (mounted) setState(() => _section = section);
+  }
+
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder(
-    valueListenable: widget.app.agent,
-    builder: (context, state, _) {
-      final now = widget.app.clock();
-      final line = StatusLine.of(state, now);
-      final page = SectionPage(
-        section: _section,
-        state: state,
-        line: line,
-        now: now,
-        readShort: widget.app.readShort,
-      );
-      Widget navigation({required bool flows}) => Padding(
-        padding: const EdgeInsets.all(10),
-        child: Navigation(
-          section: _section,
-          status: line,
-          onPick: (section) => setState(() => _section = section),
-          windowButtons: _isMac,
-          flows: flows,
-        ),
-      );
-      final text = MediaQuery.textScalerOf(context);
-      // Wider for larger text.
-      final width = text.scale(208).clamp(208, 340) + 20.0;
-      // As in the design, the page goes under the navigation where there is
-      // too little room beside it.
-      if (MediaQuery.sizeOf(context).width - width < text.scale(360)) {
-        return KeyScroll(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [navigation(flows: true), page],
-          ),
-        );
-      }
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+  void dispose() {
+    _work.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([widget.app.agent, _work.operations]),
+    builder: (context, _) {
+      final state = widget.app.agent.value;
+      _last = state is Connecting ? _last : SectionPage.usable(state);
+      return Stack(
+        fit: StackFit.expand,
         children: [
-          SizedBox(width: width, child: navigation(flows: false)),
-          Expanded(
-            child: KeyScroll(key: ValueKey(_section), child: page),
+          _sections(context, state),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 28,
+            child: Center(heightFactor: 1, child: ToldPills(_work.operations)),
           ),
         ],
       );
     },
   );
+
+  Widget _sections(BuildContext context, AgentState state) {
+    final now = widget.app.clock();
+    final line = StatusLine.of(state, now);
+    final text = MediaQuery.textScalerOf(context);
+    // Wider for larger text.
+    final width = text.scale(208).clamp(208, 340) + 20.0;
+    final window = MediaQuery.sizeOf(context);
+    // As in the design, the page goes under the navigation where there is
+    // too little room beside it.
+    final under = window.width - width < text.scale(360);
+    final shown = _section == Section.week ? state : _last ?? state;
+    final fills =
+        !under &&
+        _section == Section.search &&
+        SectionPage.usable(shown) != null &&
+        window.width - width > text.scale(700) &&
+        window.height > text.scale(600);
+    final page = SectionPage(
+      key: _page,
+      section: _section,
+      state: shown,
+      line: line,
+      now: now,
+      calls: widget.app.calls,
+      work: _work,
+      fills: fills,
+      // So that what is told over the bottom hides nothing for good.
+      below: _work.operations.told.isEmpty ? 40 : 120,
+    );
+    Widget navigation({required bool flows}) => Padding(
+      padding: const EdgeInsets.all(10),
+      child: Navigation(
+        section: _section,
+        status: line,
+        onPick: _go,
+        windowButtons: _isMac,
+        flows: flows,
+      ),
+    );
+    if (under) {
+      return KeyScroll(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [navigation(flows: true), page],
+        ),
+      );
+    }
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(width: width, child: navigation(flows: false)),
+        Expanded(
+          child: fills ? page : KeyScroll(key: ValueKey(_section), child: page),
+        ),
+      ],
+    );
+  }
 }

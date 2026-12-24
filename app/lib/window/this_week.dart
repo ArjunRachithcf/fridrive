@@ -14,12 +14,6 @@ import 'notice.dart';
 import 'places.dart';
 import 'status_line.dart';
 
-/// Reads a page of the Files short of the Rule.
-typedef ReadShort = Future<ShortFiles> Function({
-  String? after,
-  required int limit,
-});
-
 /// This week: whether every File has its Copies, what there is to do, and
 /// where the Copies are.
 class ThisWeek extends StatelessWidget {
@@ -28,13 +22,17 @@ class ThisWeek extends StatelessWidget {
     required this.state,
     required this.line,
     required this.now,
-    required this.readShort,
+    required this.calls,
+    required this.onPick,
   });
 
   final AgentState state;
   final StatusLine line;
   final DateTime now;
-  final ReadShort readShort;
+  final AgentCalls calls;
+
+  /// Shows the history of the File with this id.
+  final void Function(String file) onPick;
 
   @override
   Widget build(BuildContext context) {
@@ -62,7 +60,7 @@ class ThisWeek extends StatelessWidget {
           // Said once above when no copying could change it.
           if (status.filesShort > 0 && status.unmeetable == null) ...[
             gap,
-            _Waiting(live: live, read: readShort),
+            _Waiting(live: live, calls: calls, onPick: onPick),
           ],
         ],
       ],
@@ -391,9 +389,14 @@ class PillBox extends StatelessWidget {
 /// The Files short of the Rule: the first few, as `status` lists them, and
 /// more a page at a time when asked.
 class _Waiting extends StatefulWidget {
-  const _Waiting({required this.live, required this.read});
+  const _Waiting({
+    required this.live,
+    required this.calls,
+    required this.onPick,
+  });
   final Live live;
-  final ReadShort read;
+  final AgentCalls calls;
+  final void Function(String file) onPick;
 
   @override
   State<_Waiting> createState() => _WaitingState();
@@ -431,7 +434,7 @@ class _WaitingState extends State<_Waiting> {
     var failed = false;
     try {
       do {
-        final page = await widget.read(
+        final page = await widget.calls.shortFiles(
           after: next,
           limit: (count - files.length).clamp(_page, 1000),
         );
@@ -476,7 +479,12 @@ class _WaitingState extends State<_Waiting> {
             'A file you just saved gets its copies within some minutes.',
             style: Type.note.copyWith(color: palette.fg2),
           ),
-        for (final file in files) _ShortRow(file, status.rule, names),
+        for (final file in files)
+          _ShortRow(
+            file,
+            waitsBecause(file, status.rule, names),
+            onPress: () => widget.onPick(file.id),
+          ),
         if (_failed)
           Text(
             'FriDrive did not give more of them. Try again in a moment.',
@@ -506,17 +514,21 @@ class _WaitingState extends State<_Waiting> {
 }
 
 class _ShortRow extends StatelessWidget {
-  const _ShortRow(this.file, this.rule, this.names);
+  const _ShortRow(this.file, this.because, {required this.onPress});
   final ShortFile file;
-  final Rule? rule;
-  final Names names;
+  final String because;
+  final VoidCallback onPress;
 
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     final path = file.path.display;
     final cut = path.lastIndexOf('/') + 1;
-    return MergeSemantics(
+    return Pressable(
+      label:
+          '${path.substring(cut)}, in ${path.substring(0, cut)}. $because '
+          'Shows its versions.',
+      onPress: onPress,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -532,10 +544,7 @@ class _ShortRow extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: Type.small.copyWith(color: palette.fg2),
           ),
-          Text(
-            waitsBecause(file, rule, names),
-            style: Type.note.copyWith(color: palette.fg2),
-          ),
+          Text(because, style: Type.note.copyWith(color: palette.fg2)),
         ],
       ),
     );

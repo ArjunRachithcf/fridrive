@@ -317,6 +317,71 @@ void main() {
     expect(words(notice), contains(r"“fri add '/w/Ada'\''s music'”"));
   });
 
+  test('a path in a command is that path to a terminal, and nothing else', () {
+    WirePath bytes(List<int> bytes) => WirePath.fromBytes(bytes);
+    for (final (path, words) in [
+      (WirePath.fromJson('/w/a-b~c.txt'), '/w/a-b~c.txt'),
+      (WirePath.fromJson('~/w'), "'~/w'"),
+      (WirePath.fromJson('~ada'), "'~ada'"),
+      (WirePath.fromJson('-rf'), './-rf'),
+      (WirePath.fromJson('-r f'), "'./-r f'"),
+      (WirePath.fromJson(r'/w/$(x)'), r"'/w/$(x)'"),
+      (WirePath.fromJson('/w/a\nb'), r"$'/w/a\x0ab'"),
+      (
+        bytes([...'/w/caf'.codeUnits, 0xe9, ...r"'\".codeUnits]),
+        r"$'/w/caf\xe9\x27\x5c'",
+      ),
+      (bytes([0x2d, 0xe9]), r"$'./-\xe9'"),
+    ]) {
+      expect(typed(path), words);
+    }
+  });
+
+  test('a disk whose folder is no text is named by its id', () {
+    final path = WirePath.fromBytes([...'/media/caf'.codeUnits, 0xe9]).json;
+    final notice = said({
+      'stores': [
+        {
+          ..._disk('0a1b2c3d-aaaa', failing: _failing('not_there')),
+          'path': path,
+        },
+      ],
+      'alerts': [
+        _alert(
+          'store_unreached',
+          store: '0a1b2c3d-aaaa',
+          data: {'only_copies': 2},
+        ),
+      ],
+    }).single;
+    expect(words(notice), contains('“fri store remove --lost 0a1b2c3d”'));
+    final missing = said({
+      'health': 'incomplete',
+      'why_incomplete': [
+        {'kind': 'folder_missing', 'path': path, 'what': 'x'},
+      ],
+    }).single;
+    expect(words(missing), contains(r"“fri add $'/media/caf\xe9'” in a"));
+  });
+
+  test('no answer for some ten minutes is no longer just busy', () {
+    for (final (minutes, tone) in [
+      (0, Tone.waiting),
+      (9, Tone.waiting),
+      (10, Tone.trouble),
+    ]) {
+      final silent = line(
+        Down(
+          const NoAnswer(Duration(seconds: 15)),
+          since: now.subtract(Duration(minutes: minutes)),
+        ),
+      );
+      expect((silent.tone, silent.short), (tone, 'No answer from FriDrive'));
+      // Restarting an Agent that reads a large Library only sets it back.
+      expect(silent.details.join(), contains('Only if this lasts for hours'));
+    }
+  });
+
   test('two folders in Proton Drive are told apart', () {
     final shown = places(
       live({

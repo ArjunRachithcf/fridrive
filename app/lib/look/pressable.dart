@@ -111,3 +111,27 @@ class FocusRing extends CustomPainter {
   @override
   bool shouldRepaint(FocusRing old) => color != old.color;
 }
+
+/// The soft band around what is picked or typed in, [width] wide, outside
+/// it.
+class Halo extends CustomPainter {
+  Halo(this.color, {required this.radius, required this.width});
+  final Color color;
+  final double radius;
+  final double width;
+
+  @override
+  void paint(Canvas canvas, Size size) => canvas.drawRRect(
+    RRect.fromRectAndRadius(
+      (Offset.zero & size).inflate(width / 2),
+      Radius.circular(radius + width / 2),
+    ),
+    Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width,
+  );
+
+  @override
+  bool shouldRepaint(Halo old) => color != old.color;
+}

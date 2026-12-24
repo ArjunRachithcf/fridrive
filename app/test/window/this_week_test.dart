@@ -163,7 +163,7 @@ void main() {
       state(1),
       reduceMotion: true,
       size: const Size(1280, 12000),
-      readShort: read,
+      calls: FakeCalls()..short = read,
     );
     int rows() => find.textContaining('.jpg').evaluate().length;
     final more = find.textContaining('Show more');

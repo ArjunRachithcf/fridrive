@@ -18,6 +18,21 @@ import 'harness.dart';
 
 const _down = Down(NotRunning('/tmp/agent.sock'));
 
+/// No word of what is shown is broken over two lines; text cut on purpose is
+/// left out.
+void wholeWords(WidgetTester tester, String where) {
+  for (final paragraph in tester.renderObjectList<RenderParagraph>(
+    find.byType(RichText),
+  )) {
+    if (paragraph.maxLines == 1) continue;
+    expect(
+      paragraph.size.width,
+      greaterThanOrEqualTo(paragraph.getMinIntrinsicWidth(double.infinity)),
+      reason: 'a word of "${paragraph.text.toPlainText()}" is broken on $where',
+    );
+  }
+}
+
 void main() {
   setUpAll(loadFonts);
 
@@ -43,10 +58,14 @@ void main() {
       for (final section in Section.values.reversed) {
         await tester.tap(find.text(section.label).first);
         await tester.pumpAndSettle();
-        expect(title(section.label), findsOne);
+        // Search shows none, as in the design.
+        expect(
+          title(section.label),
+          section == Section.search ? findsNothing : findsOne,
+        );
         expect(
           find.text('${section.label} is not in this app yet'),
-          section == Section.week ? findsNothing : findsOne,
+          section.until == null ? findsNothing : findsOne,
         );
       }
     });
@@ -109,6 +128,47 @@ void main() {
     expect(tester.hasRunningAnimations, isFalse);
   });
 
+  for (final reduceMotion in [false, true]) {
+    testWidgets('Search and History move ${reduceMotion ? 'not at all' : ''}', (
+      tester,
+    ) async {
+      final calls = library();
+      await tester.show(
+        live({'stores': stores, 'files': 9}, names),
+        reduceMotion: reduceMotion,
+        calls: calls,
+      );
+
+      /// Whether something moves; it comes to rest unless it [goesOn].
+      Future<void> moves(String what, {bool goesOn = false}) async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(tester.hasRunningAnimations, !reduceMotion, reason: what);
+        if (!goesOn) await tester.pumpAndSettle();
+      }
+
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText), 'lake');
+      await moves('the file picked comes in');
+      await tester.tap(find.bySemanticsLabel('4 versions'));
+      await moves('the versions come in');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await moves('the dot grows');
+      await tester.tap(find.text('Restore'));
+      await tester.pump(const Duration(seconds: 1));
+      await moves('the sign turns', goesOn: true);
+      calls.started.single.ends({
+        'path': '/home/ada/Pictures/lake 1.jpg',
+        'put_back': false,
+        'already_newest': true,
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Trash'));
+      await moves('the thumb slides');
+    });
+  }
+
   testWidgets('high contrast has plain surfaces', (tester) async {
     await tester.show(live(), highContrast: true, reduceMotion: true);
     expect(find.byType(RawImage), findsNothing);
@@ -144,7 +204,9 @@ void main() {
     expect(reached, [
       'This week',
       for (final section in Section.values.skip(1))
-        '${section.label}, not built yet',
+        section.until == null
+            ? section.label
+            : '${section.label}, not built yet',
       'State: No problems',
     ]);
 
@@ -168,7 +230,7 @@ void main() {
       isSemantics(isButton: true, isSelected: true, hasTapAction: true),
     );
     expect(
-      tester.getSemantics(find.bySemanticsLabel('Search, not built yet')),
+      tester.getSemantics(find.bySemanticsLabel('Review, not built yet')),
       isSemantics(isButton: true, isSelected: false, hasTapAction: true),
     );
     expect(
@@ -185,9 +247,9 @@ void main() {
       'FriDrive is not running',
     ]);
 
-    tester.semantics.tap(find.semantics.byLabel('Search, not built yet'));
+    tester.semantics.tap(find.semantics.byLabel('Review, not built yet'));
     await tester.pump();
-    expect(title('Search'), findsOne);
+    expect(title('Review'), findsOne);
     semantics.dispose();
   });
 
@@ -211,18 +273,7 @@ void main() {
         await tester.ensureVisible(find.text(section.label).first);
         await tester.tap(find.text(section.label).first);
         await tester.pumpAndSettle();
-        for (final paragraph in tester.renderObjectList<RenderParagraph>(
-          find.byType(RichText),
-        )) {
-          if (paragraph.maxLines == 1) continue;
-          expect(
-            paragraph.size.width,
-            greaterThanOrEqualTo(
-              paragraph.getMinIntrinsicWidth(double.infinity),
-            ),
-            reason: 'a word of "${paragraph.text.toPlainText()}" is broken',
-          );
-        }
+        wholeWords(tester, section.label);
       }
 
       for (final section in Section.values) {
@@ -247,7 +298,7 @@ void main() {
       );
       Future<void> tabTo(bool Function() there) async {
         for (var i = 0; !there(); i++) {
-          expect(i, lessThan(12), reason: 'Tab never got there');
+          expect(i, lessThan(24), reason: 'Tab never got there');
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pump();
         }
@@ -281,7 +332,7 @@ void main() {
       // Each round of Tab goes the same way, and what it reaches is seen.
       Future<List<FocusNode>> round() async {
         final reached = <FocusNode>[];
-        for (var i = 0; i < Section.values.length + 3; i++) {
+        for (var i = 0; i < Section.values.length + 3 + 5; i++) {
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pumpAndSettle();
           final at = FocusManager.instance.primaryFocus!;
@@ -299,6 +350,56 @@ void main() {
       expect(await round(), first);
     });
   }
+
+  for (final (size, textScale) in const [
+    (Size(640, 480), 1.0),
+    (Size(640, 480), 2.0),
+    (Size(900, 600), 1.5),
+    (Size(1000, 700), 1.0),
+    (Size(1280, 860), 1.0),
+    (Size(1280, 860), 2.0),
+  ]) {
+    testWidgets('at ${size.width} by ${size.height} and text times $textScale '
+        'Search and History are whole', (tester) async {
+      await tester.show(
+        live({'stores': stores, 'files': 9}, names),
+        reduceMotion: true,
+        textScale: textScale,
+        size: size,
+        calls: library(),
+      );
+      await tester.everyFileScreen((where) async => wholeWords(tester, where));
+    });
+  }
+
+  testWidgets('Tab goes from the search to the results and what to do, each '
+      'seen and once', (tester) async {
+    await tester.show(
+      live({'stores': stores, 'files': 9}, names),
+      reduceMotion: true,
+      calls: library(),
+    );
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'lake');
+    await tester.pumpAndSettle();
+    final reached = <String>[];
+    for (var i = 0; i < 4; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      final ring = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.foregroundPainter is FocusRing,
+      );
+      expect(ring, findsOne);
+      final button = find.ancestor(of: ring, matching: find.byType(Pressable));
+      reached.add(
+        button.evaluate().isEmpty
+            ? 'the results'
+            : tester.widget<Pressable>(button).label,
+      );
+    }
+    expect(reached, ['the results', '4 versions', 'Show in folder', 'Open']);
+  });
 
   testWidgets('a page that fits is no stop for the keyboard', (tester) async {
     await tester.show(live(), reduceMotion: true);
