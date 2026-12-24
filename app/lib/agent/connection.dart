@@ -125,17 +125,14 @@ class AgentConnection {
       _reads(call('status', null, callTimeout), Status.fromJson);
 
   /// Every Device of the Library; none while there is no Library.
-  Future<List<DeviceEntry>> devices() async {
+  Future<DeviceList> devices() async {
     try {
       return await _reads(
         call('devices', null, callTimeout),
-        (reply) => [
-          for (final device in reply['devices']! as List)
-            DeviceEntry.fromJson(device as Json),
-        ],
+        DeviceList.fromJson,
       );
     } on Refused catch (e) {
-      if (e.error.reason == Reason.noLibrary) return const [];
+      if (e.error.reason == Reason.noLibrary) return const DeviceList.none();
       rethrow;
     }
   }
@@ -200,6 +197,26 @@ class AgentConnection {
     }, callTimeout),
     Answered.fromJson,
   );
+
+  /// Makes a ticket for another Device to ask to join with.
+  Future<Invite> invite() =>
+      _reads(call('invite', null, callTimeout), Invite.fromJson);
+
+  /// Turns away the Device [key] asking to join.
+  Future<void> refuse(String key) =>
+      call('refuse', {'device': key}, callTimeout);
+
+  Future<void> renameDevice(String key, String name) =>
+      call('rename_device', {'device': key, 'name': name}, callTimeout);
+
+  /// What [step] with the Device or Store [id] costs.
+  Future<Cost> cost(CostOf step, String id) =>
+      _reads(call('cost', {wireName(step): id}, callTimeout), Cost.fromJson);
+
+  /// Removes the Device [key] for good, at the cost the person saw: refused
+  /// once it is another.
+  Future<void> removeDevice(String key, Cost cost) =>
+      call('remove_device', {'device': key, 'seen': cost.seen}, callTimeout);
 
   /// Starts the long call [method], and gives it once the Agent took it.
   Future<Operation> start(String method, Json params) async {

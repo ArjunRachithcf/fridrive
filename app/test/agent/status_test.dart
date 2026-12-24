@@ -47,7 +47,7 @@ void main() {
       'sync': {'device': 'k', 'held_back': 'ahead'},
     });
     expect(status.syncs.single.heldBack, HeldBack.ahead);
-    take('join_asked', {'device': 'n', 'until_ms': 7});
+    take('join_asked', {'device': 'n', 'code': '123-456', 'until_ms': 7});
     expect(status.joinsAsked.single.untilMs, 7);
     take('join_ask_ended', {'device': 'n'});
     expect(status.joinsAsked, isEmpty);

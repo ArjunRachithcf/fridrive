@@ -9,6 +9,7 @@ import '../look/key_scroll.dart';
 import '../look/tokens.dart';
 import 'navigation.dart';
 import 'page.dart';
+import 'panel.dart';
 import 'section.dart';
 import 'status_line.dart';
 import 'told_pills.dart';
@@ -141,6 +142,7 @@ class _WindowState extends State<_Window> {
     widget.app.calls,
     widget.app.desktop,
     go: _go,
+    clock: widget.app.clock,
   );
 
   void _go(Section section) {
@@ -155,20 +157,43 @@ class _WindowState extends State<_Window> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([widget.app.agent, _work.operations]),
+    listenable: Listenable.merge([
+      widget.app.agent,
+      _work.operations,
+      _work.panel,
+    ]),
     builder: (context, _) {
       final state = widget.app.agent.value;
       _last = state is Connecting ? _last : SectionPage.usable(state);
+      final live = _last;
+      final panel = live == null ? null : _work.panel.value;
       return Stack(
         fit: StackFit.expand,
         children: [
-          _sections(context, state),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 28,
-            child: Center(heightFactor: 1, child: ToldPills(_work.operations)),
+          ExcludeSemantics(
+            excluding: panel != null,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _sections(context, state),
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 28,
+                  child: Center(
+                    heightFactor: 1,
+                    child: ToldPills(_work.operations),
+                  ),
+                ),
+              ],
+            ),
           ),
+          if (panel != null)
+            PanelOver(
+              key: ObjectKey(panel),
+              onClose: _work.closePanel,
+              child: panel(live!),
+            ),
         ],
       );
     },

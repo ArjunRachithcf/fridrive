@@ -6,10 +6,29 @@ import '../agent/wire.dart';
 import 'notice.dart';
 
 class Place {
-  const Place(this.tone, this.name, this.says);
+  const Place(
+    this.tone,
+    this.name,
+    this.says, {
+    required this.short,
+    this.moving = false,
+    this.device,
+    this.kind = StoreKind.vault,
+  });
+
   final Tone tone;
   final String name;
   final String says;
+
+  /// [says] in a few words.
+  final String short;
+
+  /// Whether something goes there or comes from there right now.
+  final bool moving;
+
+  /// The key of the Device it is, if it is one.
+  final String? device;
+  final StoreKind kind;
 }
 
 /// This Device and every other, by the Vault each has, and every other Store,
@@ -36,20 +55,41 @@ Place _device(SyncStatus sync, Names names, DateTime now) {
     final ms? => 'last up to date ${ago(ms, now)}',
     null => 'never up to date yet',
   };
-  final (tone, says) = switch (sync) {
+  final (tone, says, short) = switch (sync) {
     SyncStatus(heldBack: _?) => (
       Tone.trouble,
       'Its changes are not taken in; $last.',
+      'not taken in',
     ),
-    SyncStatus(failing: _?) => (Tone.quiet, 'Asleep or away; $last.'),
-    SyncStatus(catchingUp: true) => (Tone.quiet, 'Catching up with it now.'),
-    SyncStatus(lastSyncMs: null) => (Tone.quiet, 'Not up to date yet.'),
+    SyncStatus(failing: _?) => (
+      Tone.quiet,
+      'Asleep or away; $last.',
+      'asleep or away',
+    ),
+    SyncStatus(catchingUp: true) => (
+      Tone.quiet,
+      'Catching up with it now.',
+      'catching up',
+    ),
+    SyncStatus(lastSyncMs: null) => (
+      Tone.quiet,
+      'Not up to date yet.',
+      'not up to date yet',
+    ),
     SyncStatus(:final lastSyncMs?) => (
       Tone.good,
       'Up to date ${ago(lastSyncMs, now)}.',
+      'up to date',
     ),
   };
-  return Place(tone, names.device(sync.device), says);
+  return Place(
+    tone,
+    names.device(sync.device),
+    says,
+    short: short,
+    moving: sync.catchingUp && sync.failing == null && sync.heldBack == null,
+    device: sync.device,
+  );
 }
 
 Place _store(StoreStatus store, Status status, Names names, DateTime now) {
@@ -84,7 +124,22 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
       last,
     ),
   };
-  return Place(tone, names.shortStore(store), '$where$through$says$toPut');
+  return Place(
+    tone,
+    names.shortStore(store),
+    '$where$through$says$toPut',
+    short: switch (store) {
+      StoreStatus(:final failing?) => mid(
+        whyAway(failing).replaceFirst(RegExp('^It (is )?'), ''),
+      ),
+      StoreStatus(copiesToPut: > 0) => '${copies(store.copiesToPut)} to make',
+      StoreStatus(lastCopyMs: null) => 'no copies yet',
+      _ => 'last copy ${ago(store.lastCopyMs!, now)}',
+    },
+    moving: store.putting && store.failing == null,
+    device: store.kind == StoreKind.vault ? store.device ?? names.self : null,
+    kind: store.kind,
+  );
 }
 
 /// Why a File does not have every Copy.

@@ -399,11 +399,12 @@ class _HerdPainter extends CustomPainter {
 /// The mark of FriDrive: the two file-cows on the alp, the same in either
 /// theme.
 class Mark extends StatelessWidget {
-  const Mark({super.key});
+  const Mark({super.key, this.size = 28});
+  final double size;
 
   @override
   Widget build(BuildContext context) =>
-      const CustomPaint(size: Size.square(28), painter: _MarkPainter());
+      CustomPaint(size: Size.square(size), painter: const _MarkPainter());
 }
 
 class _MarkPainter extends CustomPainter {

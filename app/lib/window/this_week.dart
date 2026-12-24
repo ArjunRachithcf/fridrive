@@ -10,8 +10,10 @@ import '../look/glass.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
+import 'file_parts.dart';
 import 'notice.dart';
 import 'places.dart';
+import 'section.dart';
 import 'status_line.dart';
 
 /// This week: whether every File has its Copies, what there is to do, and
@@ -24,7 +26,7 @@ class ThisWeek extends StatelessWidget {
     required this.now,
     required this.calls,
     required this.onPick,
-    required this.onReview,
+    required this.onGo,
   });
 
   final AgentState state;
@@ -35,8 +37,8 @@ class ThisWeek extends StatelessWidget {
   /// Shows the history of the File with this id.
   final void Function(String file) onPick;
 
-  /// Shows the questions.
-  final VoidCallback onReview;
+  /// Shows a section.
+  final void Function(Section) onGo;
 
   @override
   Widget build(BuildContext context) {
@@ -55,10 +57,10 @@ class ThisWeek extends StatelessWidget {
         _HerdCard(line: line, status: status),
         if (status != null && live != null) ...[
           gap,
-          _Pills(status, onReview: onReview),
+          _Pills(status, onReview: () => onGo(Section.review)),
           gap,
           _Beside(
-            first: line.notices.isEmpty ? null : _Notices(line.notices),
+            first: line.notices.isEmpty ? null : _Notices(line.notices, onGo),
             second: _Places(places(live, now)),
           ),
           // Said once above when no copying could change it.
@@ -202,8 +204,14 @@ class _Beside extends StatelessWidget {
   }
 }
 
-class _Card extends StatelessWidget {
-  const _Card({required this.title, this.inset = 18, required this.children});
+/// A card of a page, with its title.
+class PageCard extends StatelessWidget {
+  const PageCard({
+    super.key,
+    required this.title,
+    this.inset = 18,
+    required this.children,
+  });
   final String title;
 
   /// Left and right of [children].
@@ -265,16 +273,37 @@ class _Item extends StatelessWidget {
 }
 
 class _Notices extends StatelessWidget {
-  const _Notices(this.notices);
+  const _Notices(this.notices, this.onGo);
   final List<Notice> notices;
+  final void Function(Section) onGo;
 
   @override
-  Widget build(BuildContext context) => _Card(
+  Widget build(BuildContext context) => PageCard(
     title: 'What to know and do',
     inset: 16,
     children: [
       for (final notice in notices)
-        _Item(tone: notice.tone, title: notice.title, details: notice.details),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _Item(
+              tone: notice.tone,
+              title: notice.title,
+              details: notice.details,
+            ),
+            if (notice.at case final section?)
+              Padding(
+                padding: const EdgeInsets.only(left: 17, top: 6),
+                child: WordButton(
+                  'Show under ${section.label}',
+                  label: 'Show under ${section.label}: ${notice.title}',
+                  height: 28,
+                  radius: Corner.pill,
+                  onPress: () => onGo(section),
+                ),
+              ),
+          ],
+        ),
     ],
   );
 }
@@ -284,7 +313,7 @@ class _Places extends StatelessWidget {
   final List<Place> places;
 
   @override
-  Widget build(BuildContext context) => _Card(
+  Widget build(BuildContext context) => PageCard(
     title: 'Where your copies are',
     children: [
       for (final place in places)
@@ -479,7 +508,7 @@ class _WaitingState extends State<_Waiting> {
         ? status.filesShort > files.length
         : _next != null;
     final names = Names(widget.live);
-    return _Card(
+    return PageCard(
       title: 'Files that wait for copies',
       children: [
         // Not so while a place is away.

@@ -5,6 +5,7 @@ import '../agent/wire.dart';
 import '../look/glass.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
+import 'devices.dart';
 import 'history.dart';
 import 'notice.dart';
 import 'search.dart';
@@ -61,6 +62,11 @@ class SectionPage extends StatelessWidget {
         live: live,
         now: now,
       ),
+      (Section.devices, final live?) => DevicesPage(
+        work: work,
+        live: live,
+        now: now,
+      ),
       _ => _titled(context),
     },
   );
@@ -103,7 +109,7 @@ class SectionPage extends StatelessWidget {
             now: now,
             calls: calls,
             onPick: work.showHistory,
-            onReview: () => work.go(Section.review),
+            onGo: work.go,
           )
         else
           // Not built yet, or nothing to show while the Agent is not there.

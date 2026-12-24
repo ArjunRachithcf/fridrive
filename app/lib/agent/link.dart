@@ -21,15 +21,20 @@ class Connecting extends AgentState {
 
 /// Connected, and this is what the Agent says.
 class Live extends AgentState {
-  const Live(this.status, {this.names = const {}, this.self, this.read = 0});
+  Live(this.status, {this.devices = const [], this.read = 0})
+    : names = {for (final device in devices) device.key: ?device.name},
+      self = devices.where((d) => d.isThis).firstOrNull?.key;
 
   /// As last read, with every change told since.
   final Status status;
 
-  /// What the person calls each Device, by its key, where known.
+  /// Every Device of the Library, in the order they joined.
+  final List<DeviceEntry> devices;
+
+  /// What the person calls each, by its key, where known.
   final Map<String, String> names;
 
-  /// The key of this Device, where known.
+  /// The key of this Device, once it has a Library.
   final String? self;
 
   /// Counts the reads of [status]: what no event tells, such as the Files
@@ -69,6 +74,21 @@ abstract interface class AgentCalls {
 
   /// See [AgentConnection.answer].
   Future<Answered> answer(SamePath question, {required bool oneFile});
+
+  /// See [AgentConnection.invite].
+  Future<Invite> invite();
+
+  /// See [AgentConnection.refuse].
+  Future<void> refuse(String key);
+
+  /// See [AgentConnection.renameDevice].
+  Future<void> renameDevice(String key, String name);
+
+  /// See [AgentConnection.cost].
+  Future<Cost> cost(CostOf step, String id);
+
+  /// See [AgentConnection.removeDevice].
+  Future<void> removeDevice(String key, Cost cost);
 
   /// See [AgentConnection.start].
   Future<Operation> start(String method, Json params);
@@ -174,6 +194,23 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
       _connected.answer(question, oneFile: oneFile);
 
   @override
+  Future<Invite> invite() async => _connected.invite();
+
+  @override
+  Future<void> refuse(String key) async => _connected.refuse(key);
+
+  @override
+  Future<void> renameDevice(String key, String name) async =>
+      _connected.renameDevice(key, name);
+
+  @override
+  Future<Cost> cost(CostOf step, String id) async => _connected.cost(step, id);
+
+  @override
+  Future<void> removeDevice(String key, Cost cost) async =>
+      _connected.removeDevice(key, cost);
+
+  @override
   Future<Operation> start(String method, Json params) async =>
       _connected.start(method, params);
 
@@ -235,8 +272,7 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
   }) async {
     // What came while `status` was being read, which it may not show.
     final heard = <Pushed>[];
-    final names = <String, String>{};
-    String? self;
+    var known = const DeviceList.none();
     Status? status;
     var shown = false;
     var stale = false;
@@ -244,17 +280,16 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
     void show() {
       if (shown && !_disposed) {
         _silent = null;
-        value = Live(status!, names: {...names}, self: self, read: _reads);
+        value = Live(status!, devices: known.devices, read: _reads);
       }
     }
 
     void take(Pushed event) {
       final now = status!;
       try {
-        if (event.kind == EventKind.deviceChanged) {
+        if (event.kind case EventKind.deviceChanged || EventKind.deviceGone) {
           // `status` names no Device.
-          final device = DeviceEntry.fromJson(event.json['device']! as Json);
-          if (device.name case final name?) names[device.key] = name;
+          known = known.after(event);
         } else if (event.seq != 0 && event.seq <= now.eventsSeq) {
           // `status` shows it already, or something newer.
         } else if (event.kind
@@ -296,15 +331,12 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
     }
 
     await patiently(connection.subscribe());
-    for (final device in await patiently(connection.devices())) {
-      if (device.name case final name?) names[device.key] = name;
-      if (device.isThis) self = device.key;
-    }
     var took = Duration.zero;
     while (true) {
       stale = false;
       status = null;
       final asked = Stopwatch()..start();
+      known = await patiently(connection.devices(), took);
       status = await patiently(connection.status(), took);
       took = asked.elapsed;
       _reads++;

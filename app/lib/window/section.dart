@@ -10,12 +10,7 @@ enum Section {
   search('Search'),
   review('Review'),
   history('History'),
-  devices(
-    'Devices',
-    until:
-        'Until it is, “fri devices” in a terminal lists your devices, and '
-        '“fri status” the places with copies.',
-  ),
+  devices('Devices'),
   rules(
     'Rules',
     until:

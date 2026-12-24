@@ -4,6 +4,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/window/notice.dart';
 import 'package:fridrive/window/places.dart';
+import 'package:fridrive/window/section.dart';
 import 'package:fridrive/window/status_line.dart';
 
 import 'harness.dart' show live, now, past;
@@ -480,18 +481,17 @@ void main() {
     ));
   });
 
-  test('a device asking is let in with the code read off it', () {
+  test('a device asking is looked at under Devices', () {
     final until = DateTime(2026, 12, 23, 14, 38).millisecondsSinceEpoch;
     final one = said({
       'joins_asked': [
         {'device': _laptop, 'code': '123-456', 'until_ms': until},
       ],
     }).single;
-    expect(one.tone, Tone.asks);
+    expect((one.tone, one.at), (Tone.asks, Section.devices));
     expect(one.details, [
-      'To let it in, type “fri approve CODE” in a terminal here, with the '
-          'code the new device shows in place of CODE.',
-      'If you are not setting one up, turn it away: “fri refuse bbbbbbbb”.',
+      'Compare the code it shows under Devices, and let it in there or turn '
+          'it away.',
       'It asks until 14:38.',
     ]);
     final two = said({
@@ -502,17 +502,9 @@ void main() {
     });
     for (final notice in two) {
       expect(notice.details.first, startsWith('More than one device asks'));
-      expect(words(notice), isNot(matches(RegExp(r'\d{3}-\d{3}'))));
+      expect(words(notice), isNot(contains('fri ')));
     }
-    final replacing = two.first;
-    expect(replacing.title, 'A device asks to join in place of studio');
-    expect(
-      replacing.details[1],
-      'Letting it in removes studio from your library for good. This cannot '
-      'be undone.',
-    );
-    expect(replacing.details[2], contains('CODE --replacing aaaaaaaa”'));
-    expect(words(two.last), isNot(contains('for good')));
+    expect(two.first.title, 'A device asks to join in place of studio');
   });
 
   test('what to add for the copies asked for, or to ask for less', () {

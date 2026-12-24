@@ -47,8 +47,15 @@ Live live([
   int read = 0,
 ]) => Live(
   Status.fromJson(statusReply(rest)),
-  names: names,
-  self: 'dddddddd4',
+  devices: [
+    for (final key in {'dddddddd4', ...names.keys})
+      DeviceEntry.fromJson({
+        'device': key,
+        'this': key == 'dddddddd4',
+        'name': ?names[key],
+        'platform': 'linux',
+      }),
+  ],
   read: read,
 );
 
@@ -124,6 +131,76 @@ Json question(
     key: {'version': '$file-v', 'size': size, 'modified_ms': past(ago)},
 };
 
+/// Ten Devices, this one the third, and eight other places, in every state.
+final manyNames = {
+  'dddddddd4': 'laptop',
+  for (var n = 0; n < 9; n++) 'aaaaaaaa$n': 'device number $n',
+};
+final Json manyPlaces = {
+  'files': 1204,
+  'devices': 10,
+  'health': 'incomplete',
+  'why_incomplete': [
+    {'kind': 'not_approved_by', 'device': 'aaaaaaaa5', 'what': 'x'},
+  ],
+  'syncs': [
+    for (var n = 0; n < 9; n++)
+      {
+        'device': 'aaaaaaaa$n',
+        'last_sync_ms': ?(n == 4 ? null : past(Duration(hours: n * 7))),
+        if (n == 1) 'held_back': 'reused',
+        if (n == 2) 'catching_up': true,
+        if (n == 3)
+          'failing': {
+            'since_ms': past(const Duration(hours: 8)),
+            'kind': 'unreachable',
+            'why': 'x',
+          },
+      },
+  ],
+  'stores': [
+    {'id': 'here', 'kind': 'vault', 'last_copy_ms': past(Duration.zero)},
+    for (var n = 0; n < 9; n++)
+      {'id': 'v$n', 'kind': 'vault', 'device': 'aaaaaaaa$n'},
+    for (var n = 0; n < 6; n++)
+      {
+        'id': 'd$n',
+        'kind': 'local_disk',
+        'path': '/media/disk $n with a long name',
+        'last_copy_ms': ?(n == 1 ? null : past(Duration(days: n))),
+        if (n == 2) ...{'copies_to_put': 300, 'putting': true},
+        if (n == 3)
+          'failing': {
+            'since_ms': past(const Duration(hours: 8)),
+            'kind': 'not_there',
+            'why': 'x',
+          },
+      },
+    for (var n = 0; n < 2; n++)
+      {
+        'id': 'p$n',
+        'kind': 'proton',
+        'folder': '/my-files/FriDrive $n',
+        if (n == 1)
+          'failing': {
+            'since_ms': past(const Duration(days: 8)),
+            'kind': 'signed_out',
+            'why': 'x',
+          },
+      },
+  ],
+  'alerts': [
+    {
+      'id': 'store_failing:p1',
+      'kind': 'store_failing',
+      'what': 'x',
+      'why': 'x',
+      'since_ms': past(const Duration(days: 8)),
+      'store': 'p1',
+    },
+  ],
+};
+
 /// What `versions` replies.
 Json history(
   String id,
@@ -139,6 +216,25 @@ Json history(
   'on_disk_version': ?holds,
   if (trashed != null) 'trashed_ms': past(trashed),
   'versions': versions,
+};
+
+/// What `cost` replies.
+Json costing({
+  int copies = 0,
+  int versions = 0,
+  int files = 0,
+  int short = 0,
+  bool unmeetable = false,
+  List<Json> stores = const [],
+  String seen = 'seen',
+}) => {
+  'copies': copies,
+  'versions_lost': versions,
+  'files_lost': files,
+  'files_short': short,
+  'unmeetable': unmeetable,
+  'stores': stores,
+  'seen': seen,
 };
 
 /// The Agent's calls, answered from what the test puts in it.
@@ -237,6 +333,57 @@ class FakeCalls implements AgentCalls {
         if (each['id'] != question.id) each,
     ];
     return Answered.fromJson({'path': question.path.json, 'file': question.id});
+  }
+
+  /// What the next invites give; else a made-up one, for ten minutes.
+  final inviting = <Future<Invite>>[];
+  var invites = 0;
+
+  @override
+  Future<Invite> invite() async {
+    invites++;
+    if (broken case final why?) throw why;
+    if (inviting.isNotEmpty) return inviting.removeAt(0);
+    return Invite.fromJson({
+      'ticket': 'madeup-ticket-$invites',
+      'until_ms': now.add(const Duration(minutes: 10)).millisecondsSinceEpoch,
+    });
+  }
+
+  /// What was asked of Devices, as words.
+  final toDevices = <String>[];
+
+  /// Why the next of those fail, in turn; else each is done.
+  final failing = <AgentFailure>[];
+
+  Future<void> _do(String what) async {
+    toDevices.add(what);
+    if (failing.isNotEmpty) throw failing.removeAt(0);
+  }
+
+  @override
+  Future<void> refuse(String key) => _do('refuse $key');
+
+  @override
+  Future<void> renameDevice(String key, String name) =>
+      _do('rename $key $name');
+
+  @override
+  Future<void> removeDevice(String key, Cost cost) =>
+      _do('remove $key at ${cost.seen}');
+
+  /// What each step costs, and what was asked.
+  Json? cost_ = costing();
+  final costs = <(CostOf, String)>[];
+
+  @override
+  Future<Cost> cost(CostOf step, String id) async {
+    costs.add((step, id));
+    if (broken case final why?) throw why;
+    return switch (cost_) {
+      final cost? => Cost.fromJson(cost),
+      null => throw refused('no_such_device'),
+    };
   }
 
   @override
@@ -477,6 +624,73 @@ extension Shown on WidgetTester {
     await look('all settled');
   }
 
+  /// Goes through what Devices shows of [manyPlaces], and has [look] look at
+  /// each.
+  Future<void> everyDeviceScreen(
+    ValueNotifier<AgentState> agent,
+    Future<void> Function(String where) look,
+  ) async {
+    Future<void> tapOn(Finder finder) async {
+      await ensureVisible(finder);
+      await tap(finder);
+      await pumpAndSettle();
+    }
+
+    final calls =
+        widget<ControlCentre>(find.byType(ControlCentre)).calls as FakeCalls;
+    agent.value = live(manyPlaces, manyNames);
+    await pumpAndSettle();
+    await tapOn(find.text('Devices').first);
+    await look('many devices');
+    await tapOn(find.text('Let a device in'));
+    await look('an invite');
+    await tapOn(find.text('Copy the ticket'));
+    await look('an invite copied');
+    await tapOn(find.text('Hide it'));
+    calls.cost_ = costing(
+      copies: 1204,
+      versions: 12,
+      files: 3,
+      short: 40,
+      unmeetable: true,
+      stores: [
+        {'store': 'x', 'kind': 'local_disk', 'path': '/media/far'},
+        {'store': 'y', 'kind': 'proton', 'folder': '/my-files/FriDrive'},
+      ],
+    );
+    await tapOn(find.text('Remove…').first);
+    await look('what removing one costs');
+    await enterText(find.byType(EditableText), 'yes');
+    await pump(const Duration(seconds: 2));
+    await look('a device to be removed');
+    await tapOn(find.text('Cancel'));
+    await tapOn(find.text('Rename').first);
+    await look('a new name');
+    await sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpAndSettle();
+    agent.value = live({
+      ...manyPlaces,
+      'joins_asked': [
+        {
+          'device': 'cccccccc3',
+          'code': '123-456',
+          'replaces': 'aaaaaaaa1',
+          'until_ms': past(const Duration(minutes: -5)),
+        },
+        {'device': 'cccccccc4', 'code': '222-333', 'recovered': true},
+      ],
+    }, manyNames);
+    await pumpAndSettle();
+    await look('devices that ask, too new');
+    await pump(const Duration(seconds: 2));
+    await look('devices that ask');
+    agent.value = live({
+      'stores': [stores.first],
+    }, names);
+    await pumpAndSettle();
+    await look('one device alone');
+  }
+
   /// Shows the window, as a system set up like this would.
   Future<ValueNotifier<AgentState>> show(
     AgentState state, {
@@ -487,6 +701,7 @@ extension Shown on WidgetTester {
     Size size = const Size(1280, 860),
     AgentCalls? calls,
     Desktop? desktop,
+    DateTime Function()? clock,
   }) async {
     view.devicePixelRatio = 1;
     view.physicalSize = size;
@@ -507,7 +722,7 @@ extension Shown on WidgetTester {
         key: _screen,
         child: ControlCentre(
           agent: agent,
-          clock: () => now,
+          clock: clock ?? () => now,
           calls: calls ?? FakeCalls(),
           desktop: desktop ?? fakeDesktop(),
         ),

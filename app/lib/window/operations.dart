@@ -330,6 +330,118 @@ class Operations extends ChangeNotifier {
     return null;
   }
 
+  /// What [busy] tells what is done to the Device [key] by.
+  static String device(String key) => 'the device $key';
+
+  /// Lets in the Device [asking], at the [cost] the person saw if there is
+  /// any. [changed] is told when it is another by now.
+  Future<void> approve(
+    JoinAsking asking, {
+    Cost? cost,
+    VoidCallback? changed,
+  }) => _toDevice(
+    asking.device,
+    () async {
+      final operation = await _calls.start('approve', {
+        'code': asking.code,
+        'replacing': ?asking.replaces,
+        'seen': ?cost?.seen,
+      });
+      await operation.ended;
+    },
+    going: 'Letting the device in…',
+    done: 'The device is in your library now',
+    failed: 'The device was not let in',
+    changed: changed,
+  );
+
+  Future<void> refuse(JoinAsking asking) => _toDevice(
+    asking.device,
+    () => _calls.refuse(asking.device),
+    going: 'Turning the device away…',
+    done: 'The device was turned away',
+    failed: 'The device was not turned away',
+  );
+
+  /// Calls the Device [key], [before] until now, [name].
+  Future<void> renameDevice(String key, String before, String name) =>
+      _toDevice(
+        key,
+        () => _calls.renameDevice(key, name),
+        going: 'Renaming $before…',
+        done: '${capital(before)} is called $name now',
+        failed: '${capital(before)} was not renamed',
+      );
+
+  /// Removes the Device [key], called [name], at the [cost] the person saw.
+  /// [changed] is told when it is another by now.
+  Future<void> removeDevice(
+    String key,
+    String name,
+    Cost cost, {
+    required VoidCallback changed,
+  }) => _toDevice(
+    key,
+    () => _calls.removeDevice(key, cost),
+    going: 'Removing $name…',
+    done: '${capital(name)} is no longer in your library',
+    failed: '${capital(name)} was not removed',
+    changed: changed,
+  );
+
+  Future<void> _toDevice(
+    String key,
+    Future<void> Function() ask, {
+    required String going,
+    required String done,
+    required String failed,
+    VoidCallback? changed,
+  }) async {
+    final about = device(key);
+    if (busy(about)) return;
+    final told = _begin(about, going);
+    try {
+      await ask();
+      _end(told, Stage.done, done);
+    } on Refused catch (why) {
+      if (why.error.reason == Reason.changedSince && changed != null) {
+        putAway(told);
+        changed();
+        return;
+      }
+      _end(
+        told,
+        Stage.failed,
+        failed,
+        details: switch (why.error.reason) {
+          Reason.noSuchDevice => const ['It is not in your library any more.'],
+          Reason.noSuchJoinRequest => const [
+            'It asks no more. It was let in or turned away elsewhere, or '
+                'stopped asking.',
+          ],
+          Reason.badName => const [
+            'A name has 1 to 64 characters, all on one line.',
+          ],
+          Reason.joinFailed => [
+            'Ask again from that device, with a new invite if it was used. '
+                'FriDrive says: ${why.error.message}',
+          ],
+          _ => _whyNot(why.error),
+        },
+      );
+    } on AgentFailure {
+      _end(
+        told,
+        Stage.failed,
+        'FriDrive stopped answering',
+        details: const [
+          'It may have been done all the same. This window shows it once '
+              'FriDrive answers again.',
+        ],
+      );
+    }
+  }
+
   /// Opens the file at [path] with the system's program for it.
   Future<void> open(WirePath path) async {
     final name = nameOf(path);

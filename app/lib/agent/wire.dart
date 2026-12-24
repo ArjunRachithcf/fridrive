@@ -434,7 +434,8 @@ class StoreStatus {
       device = json['device'] as String?,
       lastCopyMs = json['last_copy_ms'] as int?,
       failing = _failing(json),
-      copiesToPut = json['copies_to_put'] as int? ?? 0;
+      copiesToPut = json['copies_to_put'] as int? ?? 0,
+      putting = json['putting'] == true;
 
   final String id;
   final StoreKind kind;
@@ -452,8 +453,9 @@ class StoreStatus {
   /// Since when this Device cannot use it, if it cannot.
   final Failing? failing;
 
-  /// How many Copies wait to be put in it.
+  /// How many Copies wait to be put in it, and whether one is just now.
   final int copiesToPut;
+  final bool putting;
 }
 
 /// How syncing with another Device goes.
@@ -751,18 +753,22 @@ class JoinAsking {
   JoinAsking.fromJson(Json json)
     : device = _need(json, 'device'),
       replaces = json['replaces'] as String?,
+      code = _need(json, 'code'),
       recovered = json['recovered'] == true,
-      handsOver = (json['gives_up'] as List? ?? const []).length,
       untilMs = json['until_ms'] as int? ?? 0;
 
   final String device;
 
+  /// What it shows too, for the person to compare.
+  final String code;
+
   /// The key of the Device it joins in place of.
   final String? replaces;
+
+  /// Whether it is one that recovered the Library, and takes over Stores.
   final bool recovered;
 
-  /// How many Stores approving it hands over to it.
-  final int handsOver;
+  /// When the request lapses.
   final int untilMs;
 }
 
@@ -779,18 +785,113 @@ class Takeover {
   final List<String> devices;
 }
 
+/// The steps that nothing undoes: removing a Device or a Store, or letting
+/// in a Device that is `joining`.
+enum CostOf { device, store, joining }
+
+/// What a step costs that nothing undoes, as the Agent counts it.
+class Cost {
+  Cost.fromJson(Json json)
+    : copies = _need(json, 'copies'),
+      versionsLost = _need(json, 'versions_lost'),
+      filesLost = _need(json, 'files_lost'),
+      filesShort = _need(json, 'files_short'),
+      unmeetable = json['unmeetable'] == true,
+      stores = _list(json, 'stores', TakenStore.fromJson),
+      seen = _need(json, 'seen');
+
+  final int copies;
+
+  /// How many Versions have no Copy left then, and of how many Files.
+  final int versionsLost;
+  final int filesLost;
+
+  /// How many more Files are short of the Rule then.
+  final int filesShort;
+
+  /// Whether the Stores left cannot meet the Rule.
+  final bool unmeetable;
+
+  /// Those that a Device gives up by it.
+  final List<TakenStore> stores;
+
+  /// Stands for all of this in the call that takes the step.
+  final String seen;
+}
+
+/// A Store that a Device gives up.
+class TakenStore {
+  TakenStore.fromJson(Json json)
+    : kind = _named(StoreKind.values, json['kind'], StoreKind.other),
+      folder = switch (json['path'] ?? json['folder']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      };
+
+  final StoreKind kind;
+  final WirePath? folder;
+}
+
+/// An invite for a Device to ask to join with. Its [ticket] is a secret as
+/// long as it holds.
+class Invite {
+  Invite.fromJson(Json json)
+    : ticket = _need(json, 'ticket'),
+      untilMs = _need(json, 'until_ms');
+
+  final String ticket;
+  final int untilMs;
+}
+
+/// The reply to `devices`.
+class DeviceList {
+  DeviceList.fromJson(Json json)
+    : devices = _list(json, 'devices', DeviceEntry.fromJson),
+      eventsSeq = json['events_seq'] as int? ?? 0;
+
+  const DeviceList._(this.devices, this.eventsSeq);
+
+  /// None, while there is no Library.
+  const DeviceList.none() : devices = const [], eventsSeq = 0;
+
+  final List<DeviceEntry> devices;
+
+  /// The [Pushed.seq] of the last event sent when this was read.
+  final int eventsSeq;
+
+  /// This with what [event] says of a Device put in its place, unless this
+  /// shows it already.
+  DeviceList after(Pushed event) {
+    if (event.seq <= eventsSeq) return this;
+    final changed = event.kind == EventKind.deviceGone
+        ? null
+        : DeviceEntry.fromJson(_need(event.json, 'device'));
+    final key = changed?.key ?? _need<String>(event.json, 'device');
+    final at = devices.indexWhere((d) => d.key == key);
+    return DeviceList._([
+      for (final (i, device) in devices.indexed)
+        if (i != at) device else ?changed,
+      if (at < 0) ?changed,
+    ], eventsSeq);
+  }
+}
+
 /// A Device as `devices` lists it, as far as the app shows it.
 class DeviceEntry {
   DeviceEntry.fromJson(Json json)
     : key = _need(json, 'device'),
       isThis = json['this'] == true,
-      name = json['name'] as String?;
+      name = json['name'] as String?,
+      platform = json['platform'] as String?;
 
   final String key;
 
   /// Whether it is the one this app runs on.
   final bool isThis;
   final String? name;
+
+  /// `linux`, `macos` or another, once it said.
+  final String? platform;
 }
 
 /// The start of a Device's key, enough to tell one's own apart, and to name

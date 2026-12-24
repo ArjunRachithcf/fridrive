@@ -120,6 +120,7 @@ class WordButton extends StatelessWidget {
     this.label,
     this.keys,
     this.main = false,
+    this.grave = false,
     this.early = false,
     this.height = 30,
     this.radius = 8,
@@ -135,6 +136,9 @@ class WordButton extends StatelessWidget {
   /// Whether it is the first thing to do there.
   final bool main;
 
+  /// Whether what it does is never undone.
+  final bool grave;
+
   /// Whether it is too soon to press it. It looks turned off then, but can
   /// have the focus and says why when pressed.
   final bool early;
@@ -149,6 +153,7 @@ class WordButton extends StatelessWidget {
     final palette = Look.of(context).palette;
     final off = onPress == null;
     final lit = main && !off && !early;
+    final fill = grave ? palette.redBg : palette.accentBg;
     final color = off || early
         ? palette.fg2
         : main
@@ -158,9 +163,9 @@ class WordButton extends StatelessWidget {
       constraints: BoxConstraints(minHeight: height),
       padding: EdgeInsets.fromLTRB(14, 3, keys == null || off ? 14 : 6, 3),
       decoration: BoxDecoration(
-        color: lit ? palette.accentBg : palette.cardHi,
+        color: lit ? fill : palette.cardHi,
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: lit ? palette.accentBg : palette.line),
+        border: Border.all(color: lit ? fill : palette.line),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,

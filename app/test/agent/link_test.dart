@@ -248,6 +248,16 @@ void main() {
       'device': {'device': 'k2', 'name': 'laptop'},
     });
     await until<Live>(link, (s) => s.names['k2'] == 'laptop');
+    // One that joins is the last, and one removed is gone.
+    last.event(2, 'device_changed', {
+      'device': {'device': 'k3', 'platform': 'linux'},
+    });
+    last.event(3, 'device_gone', {'device': 'k2'});
+    final then = await until<Live>(link, (s) => s.names['k2'] == null);
+    expect(then.devices.map((d) => (d.key, d.platform)), [
+      ('k1', null),
+      ('k3', 'linux'),
+    ]);
   });
 
   test(

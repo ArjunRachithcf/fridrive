@@ -8,30 +8,38 @@ import 'file_parts.dart';
 import 'files.dart';
 import 'notice.dart';
 import 'operations.dart';
+import 'panel.dart';
 import 'section.dart';
 
 /// What the window keeps while its sections come and go: the search and the
 /// File picked in it, the File whose history is shown, the Trash, and what is
 /// being done.
 class Work {
-  Work(this._agent, AgentCalls calls, Desktop desktop, {required this.go})
-    : found = Found(calls),
-      picked = Picked(calls),
-      history = Picked(calls),
-      trash = Found(calls, onlyTrash: true),
-      questions = Questions(calls) {
+  Work(
+    this.agent,
+    this.calls,
+    Desktop desktop, {
+    required this.go,
+    this.clock = DateTime.now,
+  }) : found = Found(calls),
+       picked = Picked(calls),
+       history = Picked(calls),
+       trash = Found(calls, onlyTrash: true),
+       questions = Questions(calls) {
     operations = Operations(
       calls,
       desktop,
-      () => _agent.value,
+      () => agent.value,
       onEnded: refresh,
       showHistory: showHistory,
     );
-    if (_agent.value case Live(:final read)) _read = read;
-    _agent.addListener(_follow);
+    if (agent.value case Live(:final read)) _read = read;
+    agent.addListener(_follow);
   }
 
-  final ValueListenable<AgentState> _agent;
+  final ValueListenable<AgentState> agent;
+  final AgentCalls calls;
+  final DateTime Function() clock;
 
   /// Shows a section.
   final void Function(Section) go;
@@ -49,10 +57,38 @@ class Work {
   /// The last read of `status` followed.
   int? _read;
 
+  /// What is asked over the window, if anything is.
+  final panel = ValueNotifier<Panel?>(null);
+
+  /// What had the focus before.
+  FocusNode? _before;
+
+  void openPanel(Panel asks) {
+    if (panel.value == null) _before = FocusManager.instance.primaryFocus;
+    panel.value = asks;
+  }
+
+  void closePanel() {
+    if (panel.value == null) return;
+    panel.value = null;
+    // Once the window takes the focus again.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_before?.context != null) _before!.requestFocus();
+      _before = null;
+    });
+  }
+
+  /// Asks for the “yes” to [step], again if its cost [changed].
+  void confirm(Lasting step, {bool changed = false}) =>
+      openPanel((live) => LastingPanel(step, this, live, changed: changed));
+
   /// No event names a File, so those shown are read again whenever `status`
   /// was.
   void _follow() {
-    final state = _agent.value;
+    final state = agent.value;
+    // What was asked is of a Library that may be another by the time it is
+    // back.
+    if (state is Down) closePanel();
     if (state is! Live || state.read == _read) return;
     _read = state.read;
     refresh();
@@ -108,8 +144,16 @@ class Work {
   );
 
   void dispose() {
-    _agent.removeListener(_follow);
-    for (final each in [found, picked, history, trash, questions, operations]) {
+    agent.removeListener(_follow);
+    for (final each in [
+      found,
+      picked,
+      history,
+      trash,
+      questions,
+      operations,
+      panel,
+    ]) {
       each.dispose();
     }
   }
