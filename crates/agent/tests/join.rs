@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Event, Health, JoinState, Reason, RpcError, Rule, socket_path,
+    Client, ClientError, Event, Health, JoinState, Reason, RpcError, Rule, Status, socket_path,
 };
 use iroh::endpoint::{ConnectionError, ReadToEndError, presets::Empty};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
@@ -517,7 +517,12 @@ async fn a_device_not_approved_can_neither_sync_nor_download() {
     let a = first_device(a_home.path()).await;
     let mut client = a.client().await;
     let to = address(&client.invite().await.unwrap().ticket);
-    let before = client.status().await.unwrap();
+    // The room on the disk moves by itself.
+    let roomless = |mut status: Status| {
+        status.stores.iter_mut().for_each(|s| s.space = None);
+        status
+    };
+    let before = roomless(client.status().await.unwrap());
 
     let stranger = endpoint(post_quantum(), Vec::new()).await;
     let answer = send(&stranger, to.clone(), b"fridrive/sync/1", b"anything").await;
@@ -527,7 +532,7 @@ async fn a_device_not_approved_can_neither_sync_nor_download() {
     assert_eq!(answer, Err(2), "refused as not approved");
     let answer = send(&stranger, to, b"fridrive/about/1", &[0]).await;
     assert_eq!(answer, Err(2), "refused as not approved");
-    assert_eq!(client.status().await.unwrap(), before);
+    assert_eq!(roomless(client.status().await.unwrap()), before);
 }
 
 #[tokio::test]
