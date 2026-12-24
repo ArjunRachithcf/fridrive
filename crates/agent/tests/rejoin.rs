@@ -35,12 +35,18 @@ impl RunningAgent {
 
 /// An Agent that syncs often and puts the Catalog's Copies at once.
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+/// `start`, with more of the Agent's environment.
+async fn start_with(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
             .env("FRIDRIVE_SYNC_MS", "200")
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -250,6 +256,7 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
     let approved = a_client.approve_as(approve(&cost.seen)).await.unwrap();
     assert_eq!(approved.replaced.as_deref(), Some(old_b.as_str()));
+    assert_eq!(approved.cost, Some(cost), "as it was shown");
     b_client.join_finish().await.unwrap();
     let new_b = device_of(&b_home);
     assert_ne!(new_b, old_b);
@@ -329,6 +336,60 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rule(&a).await, Some(1));
+}
+
+/// What replacing a Device costs is counted again as it is removed, as the
+/// one joining first has to take the Library.
+#[tokio::test]
+async fn an_approval_says_what_the_device_replaced_cost_in_the_end() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, backup] = ["a", "b", "backup"].map(|name| root.path().join(name));
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    let copies = |min_copies| Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    drop(b);
+    copy(&b_home, &backup);
+    let b = start(&b_home).await;
+    b.client().await.set_rule(copies(3)).await.unwrap();
+    wait_until("A holds B's Rule", async || rule(&a).await == Some(3)).await;
+    drop(b);
+    restore_catalog(&backup, &b_home);
+    let held = root.path().join("held");
+    std::fs::write(&held, b"").unwrap();
+    let env = [("FRIDRIVE_TEST_TAKEN_WAIT_FILE", held.to_str().unwrap())];
+    let b = start_with(&b_home, &env).await;
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+
+    let mut client = a.client().await;
+    let invite = client.invite().await.unwrap();
+    client.invite().await.unwrap();
+    let asked = b.client().await.join(&invite.ticket).await.unwrap();
+    let asking = client.status().await.unwrap().joins_asked.remove(0);
+    assert_eq!(asking.invite, invite.id, "the one of two it asked with");
+    assert!(!invite.id.is_empty());
+    let shown = (client.cost(&CostOf::Joining(asking.device)).await).unwrap();
+    assert!(!shown.unmeetable, "two Vaults never held 3 Copies");
+    let approve = Approve {
+        code: asked.code,
+        replacing: asked.replaces,
+        seen: Some(shown.seen.clone()),
+    };
+    let mut other = a.client().await;
+    let approving = tokio::spawn(async move { other.approve_as(approve).await });
+    let taken = root.path().join("held.waiting");
+    wait_until("B took the Library", async || taken.exists()).await;
+    // One the two Vaults meet, and one alone does not.
+    client.set_rule(copies(2)).await.unwrap();
+    std::fs::remove_file(&held).unwrap();
+    let cost = approving.await.unwrap().unwrap().cost.unwrap();
+    assert!(cost.unmeetable);
+    assert_ne!(cost.seen, shown.seen);
 }
 
 #[tokio::test]

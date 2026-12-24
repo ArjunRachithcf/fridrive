@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, LibraryId, LibraryRule,
-    MergeReport, Origin, Removed, Stopped, Summary,
+    MergeReport, Origin, Removed, Stopped, Summary, View,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -580,33 +580,43 @@ async fn a_device_removed_before_its_approval_arrived_stays_out() {
     }
 }
 
-/// What was decided on what a person saw is recorded only while no change,
-/// this Device's or another's, came after it.
+/// What is decided from the Catalog is recorded in the write that read it,
+/// or not at all.
 #[tokio::test]
-async fn facts_are_recorded_at_the_frontier_they_were_decided_at_or_not_at_all() {
+async fn facts_are_decided_in_the_write_that_records_them() {
     let devices = library(2).await;
-    let (a, b) = (&devices[0], &devices[1]);
-    let set = |min_copies| {
-        vec![Fact::RuleSet {
-            min_copies,
+    let a = &devices[0];
+    let one_more = |view: &View| {
+        let was = view.read(LibraryRule).unwrap().map_or(0, |r| r.min_copies);
+        let rule = Fact::RuleSet {
+            min_copies: was + 1,
             media: 1,
             offsite: 0,
-        }]
+        };
+        Ok::<_, ()>((vec![rule], was + 1))
     };
-    let at = a.catalog.frontier().unwrap();
-    assert!(
-        a.catalog
-            .record_at(&at, Origin::User, set(2))
-            .await
-            .unwrap()
-    );
-    let own_since = a.catalog.record_at(&at, Origin::User, set(3)).await;
-    assert!(!own_since.unwrap());
+    let had = rule_of(a).unwrap_or(0);
+    // Several at once, each from what the one before it left.
+    std::thread::scope(|scope| {
+        for _ in 0..20 {
+            scope.spawn(|| {
+                let here = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let made = here.block_on(a.catalog.decide(Origin::User, one_more));
+                made.unwrap().unwrap()
+            });
+        }
+    });
+    assert_eq!(rule_of(a), Some(had + 20));
 
     let at = a.catalog.frontier().unwrap();
-    add_file(b).await;
-    send(b, a).await;
-    let synced_since = a.catalog.record_at(&at, Origin::User, set(3)).await;
-    assert!(!synced_since.unwrap());
-    assert_eq!(rule_of(a), Some(2));
+    let refused = (a.catalog)
+        .decide(Origin::User, |view| {
+            one_more(view).unwrap();
+            Err::<(Vec<Fact>, ()), _>("no")
+        })
+        .await;
+    assert_eq!(refused.unwrap(), Err("no"));
+    assert_eq!(a.catalog.frontier().unwrap(), at, "nothing recorded");
 }

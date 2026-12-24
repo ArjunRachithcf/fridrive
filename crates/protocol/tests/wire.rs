@@ -266,13 +266,14 @@ fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
             gives_up: Vec::new(),
             asked_ms: 1,
             until_ms: 2,
+            invite: "ef".into(),
         },
     })
     .unwrap();
     assert_eq!(
         said,
         json!({"event": "join_asked", "device": "ab", "code": "123-456",
-               "asked_ms": 1, "until_ms": 2})
+               "asked_ms": 1, "until_ms": 2, "invite": "ef"})
     );
 
     // This Device's own requests, from a newer Agent's states.

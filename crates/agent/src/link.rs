@@ -111,8 +111,9 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileId, Frontier, Heads, LastSent, MergeReport, OpBatch,
-    Origin, Removed, StoreId, VersionId, Versions,
+    Origin, Removed, StoreId, VersionId, Versions, View,
 };
+use fridrive_protocol::Cost;
 use fridrive_vault::Vault;
 use iroh::Watcher;
 use iroh::endpoint::{
@@ -503,6 +504,14 @@ fn read_ticket(ticket: &str) -> Result<(EndpointAddr, [u8; 16]), String> {
     Ok((addr, invite))
 }
 
+/// What an invite is named by, to anyone: its secret does not follow from it.
+fn invite_id(secret: &[u8; 16]) -> String {
+    blake3::derive_key("fridrive 2026-12-24 the id of an invite", secret)[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// An invite `fri invite` opened: a Device that shows its secret may ask
 /// to join until `until`, and join once.
 struct Invite {
@@ -685,8 +694,9 @@ struct Waiting {
 
 /// What the user decided of a request to join.
 enum Decision {
-    /// Approved: takes where to say whether the new Device got the Library.
-    Approve(oneshot::Sender<Result<(), String>>),
+    /// Approved: takes where to say whether the new Device got the Library,
+    /// and what removing the Device it replaces cost.
+    Approve(oneshot::Sender<Result<Option<Cost>, String>>),
     /// Turned away (`Links::refuse`).
     Refuse,
     /// Approved too late: its invite ran out.
@@ -706,6 +716,8 @@ pub struct Asking {
     pub stores: Vec<StoreId>,
     pub asked_ms: u64,
     pub until_ms: u64,
+    /// The invite it came with, by its id.
+    pub invite: String,
 }
 
 /// How a request to join, or a recovered Device's to be approved, ended
@@ -1135,6 +1147,7 @@ impl Links {
                 stores: w.stores.clone(),
                 asked_ms: w.asked_ms,
                 until_ms: w.until_ms,
+                invite: invite_id(&w.invite),
             })
             .collect()
     }
@@ -1542,10 +1555,10 @@ impl Links {
     }
 
     /// Opens an invite, for `JOIN_WAIT` or until a Device joins with it,
-    /// and returns its ticket and until when it holds. Only a Device showing an open invite's
+    /// and returns its ticket. Only a Device showing an open invite's
     /// secret may ask to join. Waits a little for a relay, so a Device on
     /// another network can reach this one.
-    pub async fn invite(&self) -> Result<(String, u64), String> {
+    pub async fn invite(&self) -> Result<fridrive_protocol::Invite, String> {
         let mut secret = [0; 16];
         getrandom::fill(&mut secret).map_err(|e| format!("no randomness available: {e}"))?;
         self.shared
@@ -1560,7 +1573,11 @@ impl Links {
         if !direct() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
-        Ok((ticket(&self.endpoint.addr(), &secret), until_ms))
+        Ok(fridrive_protocol::Invite {
+            ticket: ticket(&self.endpoint.addr(), &secret),
+            until_ms,
+            id: invite_id(&secret),
+        })
     }
 
     /// Lets the Device asking to join with `code` into the Library, once it
@@ -1627,13 +1644,13 @@ impl Links {
         let (done, outcome) = oneshot::channel();
         let gone = || Refusal::Failed("the Device stopped asking to join".into());
         (request.decided.send(Decision::Approve(done))).map_err(|_| gone())?;
-        outcome
-            .await
+        let cost = (outcome.await)
             .map_err(|_| gone())?
             .map_err(Refusal::Failed)?;
         Ok(Approved {
             device: request.device,
             replaced: request.replaces,
+            cost,
             stores: request.stores,
         })
     }
@@ -1744,6 +1761,8 @@ pub struct Approved {
     pub device: DeviceId,
     /// The Device it replaces, now removed, if any.
     pub replaced: Option<DeviceId>,
+    /// What removing that one cost, counted as it was removed, unmarked.
+    pub cost: Option<Cost>,
     /// For a recovered Device, the Stores waiting for its code: it takes
     /// over those this Device reaches.
     pub stores: Vec<StoreId>,
@@ -1976,12 +1995,13 @@ impl Serving {
         };
         let handed = match recovered {
             None => self.hand_over(device, replaces, &mut send, &mut recv).await,
-            Some(_) => self.approve_recovered(device, &mut send).await,
+            Some(_) => (self.approve_recovered(device, &mut send).await).map(|()| None),
         };
-        let _ = done.send(handed.clone());
+        let went = handed.as_ref().map(|_| ()).map_err(String::clone);
+        let _ = done.send(handed);
         // Until the joining Device has read that it is approved and closes.
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
-        handed
+        went
     }
 
     /// Approves `device`, a recovered Device that holds the Library already
@@ -2022,14 +2042,17 @@ impl Serving {
     /// Sends `device` the Library root key and, once it says it holds it,
     /// approves it, removing the Device it `replaces` unless it was
     /// removed already. One this Device does not know is removed too, so
-    /// an approval of it that arrives later lets it in nowhere. It takes the Catalog's changes by syncing afterwards.
+    /// an approval of it that arrives later lets it in nowhere. It takes the
+    /// Catalog's changes by syncing afterwards. Returns what removing it cost,
+    /// counted in the write that did: the one approving saw it counted before
+    /// the joining Device took the Library, which can take a while.
     async fn hand_over(
         &self,
         device: DeviceId,
         replaces: Option<DeviceId>,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Cost>, String> {
         let lost = |e: &dyn std::fmt::Display| {
             format!(
                 "the joining Device was lost before it was approved ({e}), though it may \
@@ -2046,22 +2069,28 @@ impl Serving {
             Ok(Err(e)) => return Err(lost(&e)),
             Err(_) => return Err(lost(&"it did not take the Library in time")),
         }
-        let mut facts = vec![Fact::DeviceApproved { device }];
-        let removed = self.catalog.read(Removed).map_err(|e| e.to_string())?;
-        if let Some(old) = replaces.filter(|old| !removed.contains(old)) {
-            facts.extend(crate::library::removal(&self.catalog, old)?);
-            facts.extend(crate::library::name_carried(&self.catalog, old, device)?);
-        }
-        self.catalog
-            .record(Origin::User, facts)
-            .await
-            .map_err(|e| e.to_string())?;
+        let approved = |view: &View| {
+            let mut facts = vec![Fact::DeviceApproved { device }];
+            let Some(old) = replaces else {
+                return Ok((facts, None));
+            };
+            let removed = view.read(Removed).map_err(|e| e.to_string())?;
+            if removed.contains(&old) {
+                return Ok((facts, Some(Cost::default())));
+            }
+            let cost = crate::without_device(view, old).map_err(|e| e.message)?;
+            facts.extend(crate::library::removal(view, old)?);
+            facts.extend(crate::library::name_carried(view, old, device)?);
+            Ok::<_, String>((facts, Some(cost)))
+        };
+        let cost =
+            (self.catalog.decide(Origin::User, approved).await).map_err(|e| e.to_string())??;
         // The joining Device holds its Library already: one that never
         // hears this learns it was approved at its first sync instead.
         if write_paced(send, b"in").await.is_ok() {
             let _ = send.finish();
         }
-        Ok(())
+        Ok(cost)
     }
 
     /// Whether the Device at the other end of `conn` is approved in the
@@ -2448,6 +2477,7 @@ impl Joining {
                 by: device_of(&self.conn),
             };
             let made = take(handed).await?;
+            crate::wait_for_test("FRIDRIVE_TEST_TAKEN_WAIT_FILE").await;
             // Only in debug builds, which tests use: cuts the Link just before
             // this Device says it holds the key (`before_ok`), or drops the
             // word that it was approved (`lose_in`).

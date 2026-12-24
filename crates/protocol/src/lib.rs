@@ -528,6 +528,9 @@ pub struct Invite {
     /// Device joined with it first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub until_ms: u64,
+    /// Names the invite, as `JoinAsking::invite` does, and is no secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
 
 /// Parameters of the `join` call, on a Device without a Library: ask the
@@ -584,6 +587,7 @@ pub struct Approve {
     /// `Cost::seen` as the person saw it for this request
     /// (`CostOf::Joining`): refused (`Reason::ChangedSince`), with the
     /// request still waiting, if what approving it costs is another by now.
+    /// What changes after that is said in `Approved::cost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
 }
@@ -606,6 +610,13 @@ pub struct Approved {
     /// when it joined again in place of one that stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<String>,
+    /// What removing that one cost, counted in the write that did, as the
+    /// joining Device may take a minute to be ready and more can change by
+    /// then. Its `seen` is that of `CostOf::Joining` while nothing did, so a
+    /// client that showed another says what it was. `None` from an Agent
+    /// before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
     /// When the code was this Device's own `Takeover`'s: the Stores it
     /// reaches from now on, each said in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2391,6 +2402,9 @@ pub struct JoinAsking {
     /// When the request lapses unless approved or refused first.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub until_ms: u64,
+    /// The invite whose ticket it asked with (`Invite::id`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invite: String,
 }
 
 /// A request to join another Device's Library, or to be approved by
