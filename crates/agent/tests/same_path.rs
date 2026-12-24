@@ -503,6 +503,58 @@ async fn a_restore_over_an_older_file_than_the_newest_version_is_undone_to_what_
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B's second");
 }
 
+/// One Device saved every Version, but another one: this Device's disk holds
+/// the older it joined as identical, not the newest.
+#[tokio::test]
+async fn a_restore_over_a_file_only_another_device_saved_names_what_this_disk_held() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"the very same words").await;
+    let b = agents.pop().unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    drop(b);
+    drop(agents);
+    // Each Device has a disk of its own from here on, B's put aside as it is
+    // while A edits the File on its own. That one is unplugged as B hears.
+    let (as_disk, bs_disk) = (
+        dirs.watched.with_file_name("a"),
+        dirs.watched.with_file_name("b"),
+    );
+    std::fs::rename(&dirs.watched, &bs_disk).unwrap();
+    std::fs::create_dir(&dirs.watched).unwrap();
+    std::fs::write(notes(&dirs), b"A's later words").unwrap();
+    let a = start(&dirs.homes[0]).await;
+    wait_until("A records the edit", async || {
+        a.status().await.versions == 2
+    })
+    .await;
+    std::fs::rename(&dirs.watched, &as_disk).unwrap();
+    let b = start(&dirs.homes[1]).await;
+    wait_until("B hears of A's edit", async || {
+        b.status().await.versions == 2
+    })
+    .await;
+    drop(a);
+    std::fs::rename(&bs_disk, &dirs.watched).unwrap();
+    wait_until("B has its disk again", async || {
+        let versions = b.client().await.versions(&notes(&dirs)).await.unwrap();
+        versions.on_disk.is_some()
+    })
+    .await;
+
+    let mut client = b.client().await;
+    let history = client.versions(&notes(&dirs)).await.unwrap();
+    let [held, a_s] = &history.versions[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!(held.device, a_s.device, "A saved both");
+    let restored = client
+        .restore_version(&notes(&dirs), &held.id)
+        .await
+        .unwrap();
+    assert!(!restored.already_newest);
+    assert_eq!(restored.replaced, None, "it held these already");
+}
+
 #[tokio::test]
 async fn two_files_at_one_path_are_each_listed_when_a_page_ends_between_them() {
     let dirs = dirs(2);
