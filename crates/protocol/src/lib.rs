@@ -3925,11 +3925,28 @@ impl Client {
     /// for `None`), read page by page. An Agent from before paging ignores
     /// `query` and lists every File.
     pub async fn search(&mut self, query: Option<&str>) -> Result<FileList, ClientError> {
+        self.all_files(query, false).await
+    }
+
+    /// Every File in the Trash, or those `query` finds as `search` does,
+    /// read page by page. An Agent from before `ListFiles::trashed` lists
+    /// the others, which are left out: none tells when it went there.
+    pub async fn trash(&mut self, query: Option<&str>) -> Result<FileList, ClientError> {
+        let mut all = self.all_files(query, true).await?;
+        all.files.retain(|f| f.trashed_ms.is_some());
+        Ok(all)
+    }
+
+    async fn all_files(
+        &mut self,
+        query: Option<&str>,
+        trashed: bool,
+    ) -> Result<FileList, ClientError> {
         let mut asked = ListFiles {
             after: None,
             limit: Some(PAGE_MOST),
             query: query.map(str::to_owned),
-            trashed: false,
+            trashed,
         };
         let mut all = self.files_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {
