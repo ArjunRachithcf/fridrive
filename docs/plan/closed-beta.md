@@ -1313,7 +1313,7 @@ This list becomes `docs/known-limits.md` (ticket 18) and is kept true at every r
 - Paperless and Apple Photos as Sources. Spaces and sharing. Phones and tablets.
 - Making, joining or recovering a Library inside the app: that is done with `fri` in a terminal.
 - Updating by itself: a new release is installed by hand, on every Device.
-- Rules per Category, and thinning of old Versions: every File follows one Rule, history is never thinned and the Trash never empties, so storage only grows. Large files that change often grow it fastest.
+- Thinning of old Versions: history is never thinned and the Trash never empties, so storage only grows. Large files that change often grow it fastest.
 
 **Keep in mind**
 

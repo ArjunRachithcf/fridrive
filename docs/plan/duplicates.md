@@ -75,7 +75,7 @@ DU1 and DU2 need nothing from the filing plan and should go first. DU3 is the fi
 4. **In a git repository** means: the file's folder or any folder above it, up to the watched folder, holds an entry named `.git` (a folder, or a file as in worktrees and submodules). Looked up once per folder per look, not per file. Such a Version gets no `ContentNamed`.
 5. **Versions recorded before this ticket.** `duplicates.rs` runs one worker on the Agent: for each Version in this Device's Vault that has no content id and whose File is at home here and not in a git repository, it reads the Version from the Vault, computes the id and records `ContentNamed`. Newest Versions first, 50 a batch, sleeping while the folder thread has work. This is not a Catalog Job: only a Vault that holds the bytes can do it, and doing it twice records the same id.
 6. Query `SameBytes`: groups of Files whose newest Version shares a content id and size with another File's newest Version; Files in the Trash are left out. Each entry gives the File, its Version, path, size, the Device that recorded it, and whether its Version's stored blob equals the group's first (stored once) or not (stored twice).
-7. Protocol call `dedupe` with `{ dry_run: true, limit }` returning the report as data (counts, bytes, groups with their Files; ADR 0026 point 6: nothing in words only). Raise `PROTOCOL_VERSION`. `dry_run: false` is refused with a new `Reason` until DU3.
+7. Protocol call `dedupe` with `{ dry_run: true, limit }` returning the report as data (counts, bytes, groups with their Files; ADR 0026 point 6: nothing in words only). `dry_run: false` is refused with a new `Reason` until DU3.
 8. `fri dedupe --dry-run [--all]` prints, with the first 20 groups by size unless `--all`:
 
 ```
@@ -144,7 +144,7 @@ Lines whose count is zero are left out. Until DU2, "Stored once" is always absen
 - [ ] Agent, fake Store that counts puts: a folder of 20 files added, then copied to a second watched folder; after the Rule is met for all 40 Files the Store received no pack after the first 20 were placed, and the Vault's size on disk did not grow by more than its index
 - [ ] `fri dedupe --dry-run` then reports the 40 Files as stored once
 - [ ] Two Devices: B adds a file A already added and synced; B's Version blob equals A's; the Copy in A's offsite Store is recorded for B's Version without a fetch or a put (assert on the fake Store and on the transit folder staying empty)
-- [ ] Forget: Device B releases its Copy of one of two such Versions (`fri` path of ADR 0017); the other still reads back whole from the Vault
+- [ ] Forget: Device B releases its Copy of one of two such Versions (by the Mover's own release of a last-resort Copy); the other still reads back whole from the Vault
 - [ ] Restore and `fri get` of each of the two Files give the right bytes
 - [ ] A file inside a git repository identical to one outside gets its own key
 - [ ] A file of a size no Version has is read once (count reads through a test reader or by the file's access count in the test harness)
@@ -173,14 +173,14 @@ Lines whose count is zero are left out. Until DU2, "Stored once" is always absen
    - the extra's newest Version reads back whole from this Vault;
    - the extra's newest Version and the kept one each meet their Rule with Copies that count: `Rule::missing` is 0 on `Placement::stores`, without `unmapped`. With no Rule set, nothing is merged.
 6. **Carrying it out**, on the folder thread: record `Merged`; remove the extra's file from disk; note in `folders.sqlite` that the File is gone by a Merge, so the look does not record a second `FileTrashed`. If the Agent stops between the record and the removal, the next look finds a file at the path of a File trashed by a Merge: if it still gives exactly `extra_version`, it is removed; if not, it is a new save and ends the Merge (3).
-7. **Undo.** `fri undo <id>` on any Device records `Undone`. The Device where the File is at home then writes `extra_version` back to the path the File has in the Catalog, from its Vault, fetching it first as `get` does if the Vault let it go, through a file beside it renamed into place, never over anything. The modified time is set to the Version's `modified_ms`. If something is at that path now, it is written as `name (put back).ext` and `FileMoved` is recorded. On another Device `fri undo` prints: `Undone. The file is put back on <Device name> the next time it runs.`
+7. **Undo.** `fri undo <id>` on any Device records `Undone`. The Device where the File is at home then writes `extra_version` back to the path the File has in the Catalog, from its Vault, fetching it first as `get` does if the Vault let it go, through a file beside it renamed into place, never over anything. The modified time is set to the Version's `modified_ms`. If something is at that path now, it is written as `name (put back).ext` and `FileMoved` is recorded. Where DR6 of `docs/plan/drive.md` is merged this is its put back: one step, not two. On another Device `fri undo` prints: `Undone. The file is put back on <Device name> the next time it runs.`
 8. **Undo window.** 30 days from the Merge's clock time (F4). After that the File stays in the Trash and follows the Trash's own days.
 9. `dedupe` with `dry_run: false` is still refused: nothing runs on demand, merging runs on its own. `fri dedupe` with no flag now prints the setting, the Merges of the last 30 days with their ids, and what waits and why. The dry-run report gains:
 
 ```
 Would be merged with merging on (it is off; fri dedupe on):
-  keep   /home/u/FriDrive/Tax/2026/2026-03-01 – Canton – Avis de taxation.pdf
-  extra  /home/u/FriDrive/Tax/2026/2026-03-01 – Canton – Avis de taxation (2).pdf  (identical, 212 KB)
+  keep   /home/u/Paperwork/Tax/2026/2026-03-01 – Canton – Avis de taxation.pdf
+  extra  /home/u/Paperwork/Tax/2026/2026-03-01 – Canton – Avis de taxation (2).pdf  (identical, 212 KB)
 Waiting: 2 Files are short of the Rule; they are merged once their Copies are made.
 ```
 
@@ -219,7 +219,7 @@ Waiting: 2 Files are short of the Rule; they are merged once their Copies are ma
 
 **Behaviour.**
 
-1. `JobKind::Prove { a: VersionId, b: VersionId }` with `a < b` by id. Its Job id is the first 16 bytes of BLAKE3 over `"prove"`, `a`, `b`, so two Devices that want the same Job record the same one. The `jobs` table gets `kind` and a second Version column, and `store` may be NULL; a Catalog built before is built again from its log (ADR 0028).
+1. `JobKind::Prove { a: VersionId, b: VersionId }` with `a < b` by id. Its Job id is the first 16 bytes of BLAKE3 over `"prove"`, `a`, `b`, so two Devices that want the same Job record the same one. The `jobs` table gets `kind` and a second Version column, and `store` may be NULL; a Catalog built before is built again from its log (a format step, ticket 11 of the closed-beta plan).
 2. `Catalog::claim_work(pick, lease)`: as `claim`, over open Jobs that have no Store. `renew` and `finish` are unchanged.
 3. New Fact `Fingerprinted { version, print }`, where `print` for this ticket is `Text { hash: [u8; 32], pages: u32 }`: the keyed hash (as the content id, context `"fridrive 2026 text id"`) of the normalised text, and the page count. Each Device computes it for PDF Versions (by the `%PDF-` start, not the name) in its Vault that have a content id and no fingerprint, in the worker of DU1, with `pdftotext -layout` and a 60 s limit. Normalised text: Unicode NFKC, every run of white space one space, trimmed. A PDF whose normalised text is under 200 characters, or that cannot be read, gets no fingerprint: it is a scan, and is never a candidate.
 4. **Candidates stay inside the Catalog** (`docs/design/catalog.md`): when `Fingerprinted` is recorded on this Device and another File's newest Version has the same text hash and page count and another content id, the Catalog records `JobWanted` for the pair in the same write, unless a `Proved` for the pair exists.
@@ -237,7 +237,7 @@ Waiting: 2 Files are short of the Rule; they are merged once their Copies are ma
 
 ```
 Proven the same document, different bytes: 3 pairs
-  /home/u/FriDrive/Insurance/2026/2026-01-10 – Helsana – Police.pdf
+  /home/u/Paperwork/Insurance/2026/2026-01-10 – Example Health – Police.pdf
   /home/u/Documents/police-2026.pdf
     same text, 4 pages, lowest page likeness 0.9987
 Looked alike, proven different: 5 pairs
@@ -275,14 +275,14 @@ To compare: 14 pairs; 3 need both documents on one Device.
 
 1. A pair `Proved` **same content** whose two Files are both filed, at home on one Device and in its Managed area is merged by DU3's rules and checks, with `outcome: same content`. **Which is kept**: the larger file; a tie goes to the one filed first. The kept File keeps its own Filing.
 2. A pair `Proved` **unprovable** under the same conditions is a question in the Review queue. So is nothing else: a pair with a File in the person's own folders is only reported.
-3. The tagged list of questions that F3 of the filing plan made of the `review` reply gains a kind: `same_document { id, a, b, measured, seen }`, each side with path, size, modified time and Device. Raise `PROTOCOL_VERSION`; `fri` changes in this pull request and the app in DU7.
+3. The tagged list of questions that F3 of the filing plan made of the `review` reply gains a kind: `same_document { id, a, b, measured, seen }`, each side with path, size, modified time and Device. A new kind needs no raise: a client leaves out a kind it does not know (ADR 0026 point 12). `fri` shows it here, the app in DU7.
 4. New Fact `PairAnswered { a, b, same: bool }`, earliest by clock kept. **same**: merged as in 1, by the person's word, still listed as an Action that can be undone. **different**: never asked or merged again.
 5. `fri review` shows:
 
 ```
 Two documents may be the same.
-  /home/u/FriDrive/Health/2026/2026-02-03 – CHUV – Facture.pdf            212 KB
-  /home/u/FriDrive/Health/2026/2026-02-03 – CHUV – Facture (2).pdf        1.4 MB
+  /home/u/Paperwork/Health/2026/2026-02-03 – Example Clinic – Facture.pdf            212 KB
+  /home/u/Paperwork/Health/2026/2026-02-03 – Example Clinic – Facture (2).pdf        1.4 MB
   same text, 2 pages, lowest page likeness 0.9871
   one document:  fri review 3f9a2c1e same      (keeps the larger, the other goes to the Trash)
   two documents: fri review 3f9a2c1e different
@@ -302,7 +302,6 @@ Two documents may be the same.
 - [ ] The same pair with one File in a plain watched folder: reported, not merged, not asked
 - [ ] An unprovable filed pair appears in `fri review`; `same` merges it; `different` removes the question for good, on a second Device too
 - [ ] Two Devices answer differently before they sync: both end with the earlier answer
-- [ ] A client speaking the protocol version before this one is told to update (`hello`), not sent a shape it cannot read
 
 ---
 

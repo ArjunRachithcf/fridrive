@@ -126,7 +126,7 @@ DU1 to DU8 are the tickets of `docs/plan/duplicates.md`. Its DU3 needs F1 and F4
 ```
 /home/u/Downloads/facture_2026_11.pdf
   date found:   2026-11-16
-  marks:        iban:ch9300762011623852957  web:ecas.ch
+  marks:        iban:ch9300762011623852957  web:example.ch
   sender:       not known yet
 To file it: fri file <path> --category <Category> --subject <text> [--sender <text>] [--date <YYYY-MM-DD>]
 ```
@@ -167,11 +167,11 @@ To file it: fri file <path> --category <Category> --subject <text> [--sender <te
 4. **Known sender** (`SenderOf`), a date found, and the newest two Filings by the person for that sender agree on Category, Subcategory and subject: FriDrive files it with those and the document's own date, by the move of F1, recording `FileMoved` and `Filed { by: FriDrive { action, sure: true } }` in one write.
 5. **Known sender, but no date, fewer than two Filings by the person, or they disagree**: the file is moved to `<Managed area>/To check/<its own name>` and `Proposed { file, action, from, category, subcategory, date, sender, subject, moved: true }` is recorded with what is known (each field optional), taken from the newest Filing by the person for that sender.
 6. **Unknown sender**: nothing is moved and nothing is asked. `fri inbox` counts them: `12 PDFs from senders FriDrive does not know. File one by hand (fri file) and the next from that sender is filed for you.` F9 changes this case.
-7. **The Review queue.** The `review` reply's `questions` becomes a list of tagged kinds: `same_path` (today's fields, unchanged) and `to_check { id, file, path, from, proposed…, seen }`. Raise `PROTOCOL_VERSION`. `fri review` shows:
+7. **The Review queue.** The `review` reply's `questions` becomes a list of tagged kinds: `same_path` (today's fields, unchanged) and `to_check { id, file, path, from, proposed…, seen }`. In this pull request `wire.dart` reads the tagged list, the Review screen leaves out kinds it does not show yet, and Rust and Dart raise the newest and the oldest protocol version together. `fri review` shows:
 
 ```
 To check: /home/u/Paperwork/To check/scan_0042.pdf   (from /home/u/Downloads)
-  proposed: Insurance / Health / 2026-11-16 – Helsana – Prime mensuelle     date: not found
+  proposed: Insurance / Health / 2026-11-16 – Example Health – Prime mensuelle     date: not found
   file it:        fri file 7c21e0aa --date 2026-11-16      (other fields as proposed)
   not paperwork:  fri review 7c21e0aa leave                (moves it back)
 ```
@@ -181,7 +181,7 @@ To check: /home/u/Paperwork/To check/scan_0042.pdf   (from /home/u/Downloads)
 
 **Edge cases.** The file changed or vanished between the decision and the move: nothing is recorded, and it is looked at again an hour after its next Version. The Managed area's disk is missing: nothing is moved; said in `fri status`. Too little room for a move across volumes: use the room check of the closed-beta plan; the document waits. A browser's unfinished download is excluded by name and is never a recorded File. A file the person moved out of the Inbox location within the hour is no longer in it. Two Devices download the same document: each files its own file in its own Managed area; with DU2 the bytes are stored once; the Library lists two Files. A Device with no Inbox location files nothing. The person's `fri undo` and corrections: F4 and F5.
 
-**ADR to write.** "Filing runs on the Device the document arrived on, with separate reader programs": sets decision 14 aside for Filing in the beta and says why (text would have to be in the Catalog); the one-hour wait; PDFs only outside scanner folders; what counts as sure without a model; that only the person's Filings teach.
+**ADR to write.** "Filing runs on the Device the document arrived on, with separate reader programs": amends ADR 0006 (reading a document is no Job), sets decision 14 aside for Filing in the beta and says why (text would have to be in the Catalog); the one-hour wait; PDFs only outside scanner folders; what counts as sure without a model; that only the person's Filings teach.
 
 **Glossary.** **Inbox location**: add "Nothing is one until the person adds it." Add nothing for `To check`: it is a folder name, not a term.
 
@@ -219,7 +219,7 @@ To check: /home/u/Paperwork/To check/scan_0042.pdf   (from /home/u/Downloads)
 6. `fri actions [--all]`: the Actions of the last 30 days, newest first:
 
 ```
-3f9a2c1e  23 Dec 14:02  filed   facture_2026_11.pdf → Insurance/Health/2026/2026-11-16 – Helsana – Prime mensuelle.pdf   undo until 22 Jan
+3f9a2c1e  23 Dec 14:02  filed   facture_2026_11.pdf → Insurance/Health/2026/2026-11-16 – Example Health – Prime mensuelle.pdf   undo until 22 Jan
 7c21e0aa  23 Dec 09:40  to check  scan_0042.pdf                                                                          undone
 ```
 

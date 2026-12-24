@@ -27,7 +27,7 @@ Every ticket's checklist holds, the manual checks at the end were run by Arjun w
 
 ## Must be merged first (other plans)
 
-From `docs/plan/closed-beta.md`, by name: the Catalog format number and sync version check (T2, T3 and T6 add kinds of record an older FriDrive cannot read; follow what that ticket says a new kind of record must do to the number), honest counting of Copies (a Copy in a new Store must count as that ticket decides), the disk room checks (uploads pass through files in the Agent's home), and packaging and signing (a stable signature is what lets the Agent read the Mac's keychain without a prompt at every update). Nothing here re-plans them.
+From `docs/plan/closed-beta.md`, by name: the Catalog format number (T2, T3, T4 and T6 add kinds of record an older FriDrive cannot read; follow what that ticket says a new kind of record must do to the number), honest counting of Copies (a Copy in a new Store must count as that ticket decides), the disk room checks (uploads pass through files in the Agent's home), and packaging. Signing helps but nothing here waits for it (a stable signature is what lets the Agent read the Mac's keychain without a prompt at every update). Nothing here re-plans them.
 
 ## Facts checked, and not checked
 
@@ -250,7 +250,7 @@ Usage:
 - A new op, `StoreTaken { store, device }`, next free op kind (26 at 91439d8): a Store that is neither a Vault, a local disk nor a Proton Store is now reached by `device`; it keeps its place and its Copies. Only `device` itself records it; signed by another it changes nothing. An unknown or retired Store, or one of the three kinds named, is an error. A FriDrive from before it holds it back.
 - The takeover waits for the code exactly as ADR 0023 decides for Proton Stores (decisions 2 to 5): until then the recovered Device reads the Store (`fri get`, recovery) and writes nothing to it. `<home>/takeover` and `Takeover` name each waiting Store by its `StoreEntry` instead of a Proton folder; a Proton entry reads and writes as before.
 - `get` reads a Version from an S3 Store this Device reaches or waits to take over, after Devices and local disks, in the place Proton has today.
-- A Store whose Device was removed is taken over by `add_s3_store` with `StoreTaken` (the branch T2 refused).
+- A Store whose Device was removed is taken over by `add_s3_store` with `StoreTaken` (the branch T2 refused). From then on its Copies count again, as ticket 03 of the closed-beta plan has it for the other Stores, and the lines that ticket shows in `fri status` name the command of the Store's own kind (`--s3`, `--google`, `--icloud`).
 
 **`fri` wording.** In `recover`'s usage, after the Proton sentence: `with --s3 a bucket, as \`store add --s3\` names it`. The lines about the code say "Store" where they say "Proton folder" only if the Store waiting is not a Proton one.
 
