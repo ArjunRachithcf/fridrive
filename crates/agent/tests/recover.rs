@@ -717,8 +717,13 @@ async fn a_disk_moved_on_the_running_device_since_the_recovery_is_still_the_reco
     let r_id = this_device(&mut r_client).await;
     let elsewhere = t.real.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    for from in names_in(&t.disk) {
-        std::fs::copy(&from, elsewhere.join(from.file_name().unwrap())).unwrap();
+    // Again while an Agent, which still writes there, takes a file away
+    // between the listing and its copy, as a Catalog Copy it replaced.
+    let copied = |from: PathBuf| std::fs::copy(&from, elsewhere.join(from.file_name().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Some(e) = (names_in(&t.disk).into_iter()).find_map(|from| copied(from).err()) {
+        assert!(e.kind() == std::io::ErrorKind::NotFound, "{e}");
+        assert!(Instant::now() < deadline, "never still");
     }
     a_client.add_store(&elsewhere, true).await.unwrap();
 
