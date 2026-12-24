@@ -571,9 +571,9 @@ Also:
 
 **Decided.**
 
-1. **`fri trash [<text>]`** lists the Files in the Trash, or those whose path holds the text: one line each, the time it went to the Trash as `fri versions` shows times, the size, the path. Sorted by path, as the Agent gives them, read page by page. With none: "The Trash is empty." or "No File in the Trash has a path holding {text:?}". A last line when any are listed: "`fri restore <file or folder> --at <time>` puts them back; `--at now` takes each File's newest Version."
+1. **`fri trash [<text>]`** lists the Files in the Trash, or those whose path holds the text: one line each, the time it went to the Trash as `fri versions` shows times, the size, the path. Sorted by path, as the Agent gives them, read page by page. With none: "The Trash is empty." or "No File in the Trash has a path holding {text:?}". A last line when any are listed: "`fri restore <file or folder> --at now` puts them back; a folder restored to a time gets back only what went to the Trash after it."
 2. **`--at now`** is accepted by `fri restore` wherever a time is, and means this moment.
-3. **`fri restore <folder> --at <time>`.** When the path given names no File (the Agent answers `NoSuchFile`) `fri` reads the Files whose path lies below it, both those in the Trash and those not, by paging through `files` with and without `trashed` (give the folder's path as `query` to narrow the pages, then keep only paths that have the folder as a prefix, component by component, compared as bytes). If there are none, today's error stands. Otherwise it restores each in turn with the same `at_ms` and prints one summary:
+3. **`fri restore <folder> --at <time>`.** Unless a regular file stands at the path given, `fri` first reads the Files whose path lies below it, both those in the Trash and those not, by paging through `files` with and without `trashed` (give the folder's path as `query` to narrow the pages, then keep only paths that have the folder as a prefix, component by component, compared as bytes). If there are none, the path is restored as one File, as today, with today's error. A File in the Trash that once had the folder's own path stays there, and the summary says so. A folder above the watched folders restores what lies below it in each of them. A path that now leads elsewhere through a symbolic link is refused, as the Agent would restore another File. A File already in the Trash at the time given (`trashed_ms` at or before it) stays there; `--at now` brings back every File below the folder. It restores each of the others in turn with the same `at_ms` and prints one summary:
 
    ```
    Restored /home/u/Tax to 2026-12-01 09:00:00.000:
@@ -581,13 +581,14 @@ Also:
       12 Files restored to an earlier Version
      180 Files already as they were then
        3 Files first saved after that time, left as they are
+      12 Files already in the Trash then, left there
    2 Files could not be restored:
      /home/u/Tax/a.pdf: <the Agent's reason>
      /home/u/Tax/b.pdf: <the Agent's reason>
    ```
 
    Lines with a count of zero are left out. A File refused with `NoSuchVersion` counts as "first saved after that time". Any other refusal is listed with the Agent's message and counts as could not be restored; `fri` ends with exit status 1 when there is at least one, after trying all. Nothing asks for a yes: a restore never loses anything, as what is there is recorded as a Version first (the module docs of `folders.rs`).
-4. A path that names a File behaves exactly as today.
+4. A path that names a File behaves exactly as today, unless no regular file stands there and other Files lie below it: then it is a folder (point 3).
 
 **Edge cases.**
 
@@ -600,7 +601,7 @@ Also:
 **Tests.** In `crates/agent/tests/restore.rs`, driving the client as `fri` does, and `fri`'s own tests for the rendering:
 
 - A watched folder with a sub-folder of three Files; the sub-folder is deleted; listing the Trash gives the three with their times; restoring the sub-folder `--at now` puts all three back with their contents, and the summary says "3 Files put back from the Trash".
-- One File of the folder edited after time T, one deleted after T, one created after T, one unchanged: restoring the folder at T gives one "restored to an earlier Version", one "put back", one "first saved after that time", one "already as they were", and the created File is untouched on disk.
+- One File of the folder edited after time T, one deleted before T, one deleted after T, one created after T, one unchanged: restoring the folder at T gives one "restored to an earlier Version", one "already in the Trash then", one "put back", one "first saved after that time", one "already as they were", and the created File is untouched on disk; `--at now` then puts back the one deleted before T.
 - A folder with no File below it gives today's error.
 - A File that cannot be restored (make its folder read-only; skip as root) is listed, the others are still restored, and the exit status is 1.
 - `fri trash` with a text narrows the list; an empty Trash prints its line.

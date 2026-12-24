@@ -60,6 +60,9 @@ async fn agent(before: Vec<String>, seq: u64, after: Vec<String>) -> (tempfile::
                         "events_run": "r1",
                     })
                 }
+                "files" => json!({"files": [
+                    {"id": "a", "path": "/w/a", "size": 1, "placeholder": false},
+                ]}),
                 _ => Value::Null,
             };
             out.push_str(&format!(
@@ -122,6 +125,16 @@ async fn an_agent_returning_nothing_for_what_it_added_reads_as_none() {
     assert_eq!(store.unwrap(), None);
     let proton = client.add_proton_store("/my-files/FriDrive").await;
     assert_eq!(proton.unwrap(), None);
+}
+
+/// An Agent from before `ListFiles::trashed` lists the Files not in the
+/// Trash instead; none of them is taken for one in it.
+#[tokio::test]
+async fn an_agent_that_cannot_list_the_trash_puts_no_file_in_it() {
+    let (_dir, socket) = agent(Vec::new(), 0, Vec::new()).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    assert_eq!(client.files().await.unwrap().files.len(), 1);
+    assert!(client.trash(None).await.unwrap().files.is_empty());
 }
 
 /// A stand-in Agent that starts every long call as operation `7` and

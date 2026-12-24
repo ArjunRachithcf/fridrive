@@ -6,6 +6,7 @@
 //! in the browser, the session is the CLI's own, and FriDrive never sees
 //! the password.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -147,12 +148,21 @@ commands:
                  Version; `different` keeps two Files and renames the one
                  found second after its Device. The answer reaches every
                  Device
-  restore <file> --at <time>
+  trash [<text>] list the Files in the Trash, or only those whose path holds
+                 <text>, whatever its case, with when each went there
+  restore <file or folder> --at <time | now>
                  bring back the last Version in history, as `versions`
                  lists it, recorded by that time; the one it has now stays
                  in history. A File in the Trash is put back first. The
                  restored file keeps the permissions of the one it replaces,
-                 not its owner, extended attributes or ACLs.
+                 not its owner, extended attributes or ACLs. `now` takes
+                 the newest Version. A folder brings back every File below
+                 it, but leaves one first saved after that time as it is,
+                 and one already in the Trash then in the Trash; `--at now`
+                 brings everything back. A File moved out of the folder
+                 since is not below it now, and is not touched. A folder
+                 above the watched folders restores every File below it, in
+                 each of them
   service install
                  run the Agent now, at every login, and again after a
                  crash: a systemd user service on Linux, a launchd job on
@@ -259,6 +269,9 @@ fn main() {
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
         Some("files") if args.len() <= 2 => {
             runtime.block_on(files(args.get(1).map(String::as_str)))
+        }
+        Some("trash") if args.len() <= 2 => {
+            runtime.block_on(trash(args.get(1).map(String::as_str)))
         }
         Some("get") if args.len() == 2 || args.len() == 3 => {
             runtime.block_on(get(&paths[1], paths.get(2).map(PathBuf::as_path)))
@@ -1657,6 +1670,35 @@ fn render_files(list: &FileList, text: Option<&str>) -> String {
     out
 }
 
+async fn trash(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    print!("{}", render_trash(&agent.trash(text).await?, text));
+    Ok(())
+}
+
+fn render_trash(list: &FileList, text: Option<&str>) -> String {
+    if list.files.is_empty() {
+        return match text {
+            Some(text) => format!("No File in the Trash has a path holding {text:?}\n"),
+            None => "The Trash is empty.\n".into(),
+        };
+    }
+    let mut out = String::new();
+    for file in &list.files {
+        out.push_str(&format!(
+            "{}  {:>12} bytes  {}\n",
+            shown_time(file.trashed_ms.unwrap_or_default()),
+            file.size,
+            file.path.display()
+        ));
+    }
+    out.push_str(
+        "`fri restore <file or folder> --at now` puts them back; a folder restored to a \
+         time gets back only what went to the Trash after it.\n",
+    );
+    out
+}
+
 async fn get(file: &Path, to: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     // A Library path as `fri files` lists it, kept as given: it may be
     // another Device's.
@@ -1731,10 +1773,193 @@ fn render_versions(file: &FileVersions) -> String {
 
 async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>> {
     let path = resolve(file)?;
-    let at_ms = parse_time(at)?;
+    let (at_ms, shown_ms) = match at {
+        // Each File's newest Version, whatever its time: one saved just now
+        // is recorded, and so timed, only as it is restored, and another
+        // Device's clock may be ahead. By this Device's clock, the Version
+        // before would take its place.
+        "now" => (u64::MAX, Timestamp::now().as_millisecond() as u64),
+        at => parse_time(at).map(|ms| (ms, ms))?,
+    };
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
-    println!("{}", render_restored(&agent.restore(&path, at_ms).await?));
+    // A File in the Trash may have had the path of what was a folder
+    // since: what lies below comes first, unless a file is there now.
+    let mut below = Below::default();
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    if !is_file(&path) {
+        below = Below::of(&mut agent, &path).await?;
+    }
+    if below.files.is_empty() {
+        let not_a_file = match agent.restore(&path, at_ms).await {
+            Err(ClientError::Rpc(e))
+                if matches!(e.reason(), Reason::NoSuchFile | Reason::NotAFile) =>
+            {
+                e
+            }
+            restored => {
+                println!("{}", render_restored(&restored?));
+                return Ok(());
+            }
+        };
+        // The Agent has looked there by now.
+        below = Below::of(&mut agent, &path).await?;
+        if below.files.is_empty() {
+            return Err(ClientError::Rpc(not_a_file).into());
+        }
+    }
+    let mut done = FolderRestored {
+        itself_in_trash: below.itself_in_trash,
+        ..FolderRestored::default()
+    };
+    // As the folder was then: without what was in the Trash already. Now
+    // is asked to bring all of it back.
+    let mut files = below.files;
+    if at != "now" {
+        let all = files.len();
+        files.retain(|_, trashed_ms| trashed_ms.is_none_or(|ms| ms > at_ms));
+        done.in_trash_then = all - files.len();
+    }
+    let mut files = files.into_keys().peekable();
+    while let Some(file) = files.next() {
+        // The file there now keeps its place.
+        if let Some(there) = file.ancestors().skip(1).find(|above| is_file(above)) {
+            let why = format!("a file stands at {}", there.display());
+            done.refused.push((file, why));
+            continue;
+        }
+        // Paths sort with those below one right after it.
+        if !is_file(&file) && files.peek().is_some_and(|next| next.starts_with(&file)) {
+            let why = "other Files lie below this path, which cannot be both a file and a folder";
+            done.refused.push((file, why.into()));
+            continue;
+        }
+        // The Agent follows a symbolic link now in the path to another
+        // File, which is not the one listed here.
+        if let Ok(real) = fridrive_protocol::resolve(&file)
+            && real != file
+        {
+            let why = format!("this path now leads to {}", real.display());
+            done.refused.push((file, why));
+            continue;
+        }
+        match agent.restore(&file, at_ms).await {
+            Ok(r) if r.put_back => done.put_back += 1,
+            Ok(r) if r.already_newest => done.unchanged += 1,
+            Ok(_) => done.restored += 1,
+            Err(ClientError::Rpc(e)) if e.reason() == Reason::NoSuchVersion => done.newer += 1,
+            Err(ClientError::Rpc(e)) => done.refused.push((file, render_error(&e))),
+            // The Agent is gone, for the Files after this one too.
+            Err(e) => return Err(e.into()),
+        }
+    }
+    print!("{}", render_folder_restored(&path, shown_ms, &done));
+    if !done.refused.is_empty() {
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// The Files at a folder's path and below it.
+#[derive(Default)]
+struct Below {
+    /// The paths of those below, each once, as Files can share one, with
+    /// when it went to the Trash, if it is there.
+    files: BTreeMap<PathBuf, Option<u64>>,
+    /// Whether the Trash has a File that was at the folder's own path.
+    itself_in_trash: bool,
+}
+
+impl Below {
+    async fn of(agent: &mut Client, folder: &Path) -> Result<Below, ClientError> {
+        // Finds more than those below it, as in another case.
+        let text = folder.to_string_lossy();
+        let files = agent.search(Some(&text)).await?.files;
+        let trashed = agent.trash(Some(&text)).await?.files;
+        let itself_in_trash = trashed.iter().any(|f| f.path == folder);
+        Ok(Below {
+            // Of two at one path, the later is kept: the one not in the
+            // Trash.
+            files: (trashed.into_iter().chain(files))
+                .filter(|f| f.path != folder && f.path.starts_with(folder))
+                .map(|f| (f.path, f.trashed_ms))
+                .collect(),
+            itself_in_trash,
+        })
+    }
+}
+
+/// What `fri restore` of a folder made of the Files below it.
+#[derive(Default)]
+struct FolderRestored {
+    put_back: usize,
+    restored: usize,
+    unchanged: usize,
+    /// First saved after the time asked for.
+    newer: usize,
+    /// In the Trash by the time asked for.
+    in_trash_then: usize,
+    /// Each with the reason, mostly the Agent's.
+    refused: Vec<(PathBuf, String)>,
+    /// Whether a File that was at the folder's own path is left in the
+    /// Trash.
+    itself_in_trash: bool,
+}
+
+fn render_folder_restored(folder: &Path, at_ms: u64, done: &FolderRestored) -> String {
+    let lines: String = [
+        (
+            done.put_back,
+            "File put back from the Trash",
+            "Files put back from the Trash",
+        ),
+        (
+            done.restored,
+            "File restored to an earlier Version",
+            "Files restored to an earlier Version",
+        ),
+        (
+            done.unchanged,
+            "File already as it was then",
+            "Files already as they were then",
+        ),
+        (
+            done.newer,
+            "File first saved after that time, left as it is",
+            "Files first saved after that time, left as they are",
+        ),
+        (
+            done.in_trash_then,
+            "File already in the Trash then, left there",
+            "Files already in the Trash then, left there",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, one, many)| format!("{count:>5} {}\n", if count == 1 { one } else { many }))
+    .collect();
+    let mut out = String::new();
+    if !lines.is_empty() {
+        out = format!(
+            "Restored {} to {}:\n{lines}",
+            folder.display(),
+            shown_time(at_ms)
+        );
+    }
+    if done.itself_in_trash {
+        out.push_str(&format!(
+            "The File once at {} itself stays in the Trash: other Files lie below that path\n",
+            folder.display()
+        ));
+    }
+    match done.refused.len() {
+        0 => {}
+        1 => out.push_str("1 File could not be restored:\n"),
+        n => out.push_str(&format!("{n} Files could not be restored:\n")),
+    }
+    for (file, why) in &done.refused {
+        out.push_str(&format!("  {}: {why}\n", file.display()));
+    }
+    out
 }
 
 fn render_restored(r: &Restored) -> String {
@@ -2277,7 +2502,47 @@ fn failing(what: &str, failing: Option<&Failing>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::said_yes;
+    use super::*;
+
+    #[test]
+    fn a_folder_restored_counts_its_files_and_names_those_refused() {
+        let done = FolderRestored {
+            put_back: 214,
+            restored: 12,
+            unchanged: 180,
+            newer: 3,
+            in_trash_then: 12,
+            refused: ["a", "b"]
+                .map(|n| (format!("/Tax/{n}.pdf").into(), format!("why {n}")))
+                .to_vec(),
+            itself_in_trash: false,
+        };
+        let said = render_folder_restored(Path::new("/Tax"), 0, &done);
+        let (first, rest) = said.split_once('\n').unwrap();
+        assert_eq!(first, format!("Restored /Tax to {}:", shown_time(0)));
+        assert_eq!(
+            rest,
+            "  214 Files put back from the Trash
+   12 Files restored to an earlier Version
+  180 Files already as they were then
+    3 Files first saved after that time, left as they are
+   12 Files already in the Trash then, left there
+2 Files could not be restored:
+  /Tax/a.pdf: why a
+  /Tax/b.pdf: why b
+"
+        );
+
+        // None restored is not said to be.
+        let none = FolderRestored {
+            refused: vec![("/Tax/a.pdf".into(), "why".into())],
+            ..FolderRestored::default()
+        };
+        assert_eq!(
+            render_folder_restored(Path::new("/Tax"), 0, &none),
+            "1 File could not be restored:\n  /Tax/a.pdf: why\n"
+        );
+    }
 
     #[test]
     fn only_yes_is_a_yes() {
