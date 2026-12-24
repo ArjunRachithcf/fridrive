@@ -227,11 +227,17 @@ List<Notice> notices(Live live, DateTime now) {
     for (final store in status.stores)
       if (store.failing case final failing?
           when !status.alerts.any((a) => a.store == store.id && _away(a.kind)))
-        Notice(Tone.waiting, 'FriDrive cannot use ${names.store(store)} now', [
-          'This began ${ago(failing.sinceMs, now)}. The copies already '
-              'there still count.',
-          remedy(failing, store),
-        ], place: names.shortStore(store)),
+        Notice(
+          Tone.waiting,
+          'FriDrive cannot use ${names.store(store)} now',
+          [
+            'This began ${ago(failing.sinceMs, now)}. The copies already '
+                'there still count.',
+            remedy(failing, store),
+          ],
+          place: names.shortStore(store),
+          at: Section.devices,
+        ),
     ...problems.where((n) => n.tone != Tone.trouble),
     if (status.questions > 0)
       Notice(
@@ -256,6 +262,27 @@ List<Notice> troubleWith(String key, Status status, Names names) => [
   for (final problem in status.problems)
     if (problem.device == key) _problem(problem, names),
 ];
+
+/// What is wrong with [store], beyond what [Place.says] of it, and what to do.
+List<Notice> troubleIn(
+  StoreStatus store,
+  Status status,
+  Names names,
+  DateTime now,
+) {
+  final alerts = [
+    for (final alert in _gravest(status.alerts))
+      if (alert.store == store.id) alert,
+  ];
+  return [
+    for (final alert in alerts) _alert(alert, status, names, now),
+    // Signed out, it has the button to sign in beside it.
+    if (store.failing case final failing?
+        when failing.kind != FailingKind.signedOut &&
+            !alerts.any((a) => _away(a.kind)))
+      Notice(Tone.waiting, remedy(failing, store), const []),
+  ];
+}
 
 /// Whether an Alert of this kind says that its Store is not usable.
 bool _away(AlertKind kind) => switch (kind) {
@@ -396,8 +423,7 @@ String remedy(Failing failing, StoreStatus store) {
           'and that you may write to it.',
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
-      'Proton Drive is signed out. To sign in, type “fri store add --proton '
-          '${typed(store.folder!)}” in a terminal.',
+      'Proton Drive is signed out. Sign in under Devices.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.other =>
@@ -409,12 +435,6 @@ String remedy(Failing failing, StoreStatus store) {
 Notice _alert(Alert alert, Status status, Names names, DateTime now) {
   final store = status.stores.where((s) => s.id == alert.store).firstOrNull;
   final place = store == null ? 'a place with copies' : names.store(store);
-  // By its id where its folder is no text: `fri` takes only text there.
-  final named = switch (store?.folder) {
-    null => null,
-    final folder when folder.isText => typed(folder),
-    _ => shortKey(store!.id),
-  };
   final toDo = switch (store?.failing) {
     final failing? => remedy(failing, store!),
     null => null,
@@ -441,10 +461,8 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
         'It was last reached $since. Once FriDrive reaches it again, they '
             'are safe.',
         toDo ?? 'Connect it to keep them.',
-        if (named != null)
-          'Only if it is gone for good: they are lost with it, and “fri store '
-              'remove --lost $named” in a terminal makes FriDrive '
-              'forget it.',
+        'Only if it is gone for good, remove it under Devices: they are lost '
+            'with it.',
       ],
     ),
     AlertKind.storeRetiring => (
@@ -488,6 +506,9 @@ Notice _alert(Alert alert, Status status, Names names, DateTime now) {
     title,
     details,
     place: store != null && _away(alert.kind) ? names.shortStore(store) : null,
+    at: store != null || alert.kind == AlertKind.ruleUnmeetable
+        ? Section.devices
+        : null,
   );
 }
 
@@ -501,14 +522,15 @@ String copies(int count) => count == 1 ? '1 copy' : '${grouped(count)} copies';
 List<String> _ways(Unmeetable? lacks) => [
   if (lacks != null) ...[
     if (lacks.ways.contains(Next.addProtonStore))
-      'Proton Drive adds a place in another location: “fri store add '
-          '--proton” in a terminal.',
-    if (lacks.ways.contains(Next.addStore))
-      'An external disk adds one: “fri store add” with a folder on it.',
-    if (lacks.ways.contains(Next.invite))
-      'So does another device: let one in under Devices.',
+      'Proton Drive adds a place in another location.',
+    if (lacks.ways.contains(Next.addStore)) 'An external disk adds one.',
+    if (lacks.ways.contains(Next.invite)) 'So does another device.',
     if (lacks.ways.isEmpty || lacks.ways.contains(Next.other))
       'Update this app to see all that would help.',
+    if (lacks.ways.any(
+      const {Next.addProtonStore, Next.addStore, Next.invite}.contains,
+    ))
+      'You add them under Devices.',
     if (lacks.meetable case final most?)
       'Or ask for less: “fri rules --copies ${most.copies}'
           '${most.media > 1 ? ' --media ${most.media}' : ''}'

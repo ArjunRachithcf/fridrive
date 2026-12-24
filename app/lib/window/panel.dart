@@ -207,7 +207,9 @@ class _LastingPanelState extends State<LastingPanel> {
       cost = await widget.work.calls.cost(widget.step.step, widget.step.id);
     } on Refused catch (why) {
       gone = switch (why.error.reason) {
-        Reason.noSuchDevice || Reason.noSuchJoinRequest => true,
+        Reason.noSuchDevice ||
+        Reason.noSuchJoinRequest ||
+        Reason.noSuchStore => true,
         _ => false,
       };
     } on AgentFailure {
@@ -311,7 +313,7 @@ class _LastingPanelState extends State<LastingPanel> {
         const SizedBox(height: 18),
         ListenableBuilder(
           listenable: _text,
-          builder: (context, _) => _Buttons([
+          builder: (context, _) => PanelButtons([
             WordButton(
               _gone ? 'Close' : 'Cancel',
               height: 34,
@@ -365,8 +367,9 @@ class _Said extends StatelessWidget {
   );
 }
 
-class _Buttons extends StatelessWidget {
-  const _Buttons(this.buttons);
+/// The buttons at the end of a panel.
+class PanelButtons extends StatelessWidget {
+  const PanelButtons(this.buttons, {super.key});
   final List<Widget> buttons;
 
   @override
@@ -385,13 +388,13 @@ class FieldBox extends StatelessWidget {
     required this.label,
     required this.text,
     required this.focus,
-    required this.onDone,
+    this.onDone,
   });
 
   final String label;
   final TextEditingController text;
   final FocusNode focus;
-  final VoidCallback onDone;
+  final VoidCallback? onDone;
 
   @override
   Widget build(BuildContext context) {
@@ -477,7 +480,7 @@ class _RenamePanelState extends State<RenamePanel> {
       const SizedBox(height: 18),
       ListenableBuilder(
         listenable: _text,
-        builder: (context, _) => _Buttons([
+        builder: (context, _) => PanelButtons([
           WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
           WordButton(
             'Rename',

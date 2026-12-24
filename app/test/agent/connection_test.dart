@@ -96,6 +96,27 @@ void main() {
     );
   });
 
+  test('a Store is removed with the loss that was shown said', () async {
+    final agent = await FakeAgent.start((asked) => asked.reply(null));
+    final connection = await connect(agent);
+    for (final lost in [0, 2]) {
+      await connection.removeStore(
+        'a',
+        Cost.fromJson({
+          'copies': 3,
+          'versions_lost': lost,
+          'files_lost': lost,
+          'files_short': 0,
+          'seen': 'x$lost',
+        }),
+      );
+    }
+    expect(agent.asked.skip(1).map((asked) => asked['params']), [
+      {'store': 'a', 'lost': false, 'seen': 'x0'},
+      {'store': 'a', 'lost': true, 'seen': 'x2'},
+    ]);
+  });
+
   test('replies find their calls in any order, with events between', () async {
     late Asked first;
     final agent = await FakeAgent.start((asked) {

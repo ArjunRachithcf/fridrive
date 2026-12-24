@@ -90,6 +90,12 @@ abstract interface class AgentCalls {
   /// See [AgentConnection.removeDevice].
   Future<void> removeDevice(String key, Cost cost);
 
+  /// See [AgentConnection.addStore].
+  Future<void> addStore(WirePath folder, {bool sameDisk = false});
+
+  /// See [AgentConnection.removeStore].
+  Future<void> removeStore(String id, Cost cost);
+
   /// See [AgentConnection.start].
   Future<Operation> start(String method, Json params);
 }
@@ -209,6 +215,14 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
   @override
   Future<void> removeDevice(String key, Cost cost) async =>
       _connected.removeDevice(key, cost);
+
+  @override
+  Future<void> addStore(WirePath folder, {bool sameDisk = false}) async =>
+      _connected.addStore(folder, sameDisk: sameDisk);
+
+  @override
+  Future<void> removeStore(String id, Cost cost) async =>
+      _connected.removeStore(id, cost);
 
   @override
   Future<Operation> start(String method, Json params) async =>

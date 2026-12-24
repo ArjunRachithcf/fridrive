@@ -169,6 +169,7 @@ final Json manyPlaces = {
         'path': '/media/disk $n with a long name',
         'last_copy_ms': ?(n == 1 ? null : past(Duration(days: n))),
         if (n == 2) ...{'copies_to_put': 300, 'putting': true},
+        if (n < 3) 'space': {'free': 120000000000, 'total': 500000000000},
         if (n == 3)
           'failing': {
             'since_ms': past(const Duration(hours: 8)),
@@ -372,6 +373,14 @@ class FakeCalls implements AgentCalls {
   Future<void> removeDevice(String key, Cost cost) =>
       _do('remove $key at ${cost.seen}');
 
+  @override
+  Future<void> removeStore(String id, Cost cost) =>
+      _do('remove $id at ${cost.seen}, ${cost.versionsLost} lost');
+
+  @override
+  Future<void> addStore(WirePath folder, {bool sameDisk = false}) =>
+      _do('add ${folder.display}${sameDisk ? ' all the same' : ''}');
+
   /// What each step costs, and what was asked.
   Json? cost_ = costing();
   final costs = <(CostOf, String)>[];
@@ -437,15 +446,19 @@ class FakeOperation implements Operation {
 final ran = <(String, List<String>)>[];
 
 /// A desktop that starts nothing.
-Desktop fakeDesktop({String home = '/nonexistent', bool macOS = false}) =>
-    Desktop(
-      {'HOME': home},
-      macOS: macOS,
-      start: (program, arguments) async {
-        ran.add((program, arguments));
-        return 0;
-      },
-    );
+Desktop fakeDesktop({
+  String home = '/nonexistent',
+  bool macOS = false,
+  Future<String?> Function()? pick,
+}) => Desktop(
+  {'HOME': home},
+  macOS: macOS,
+  start: (program, arguments) async {
+    ran.add((program, arguments));
+    return 0;
+  },
+  pick: pick ?? () async => null,
+);
 
 /// A File short of the Rule.
 Json shortFile(int n) => {
@@ -689,6 +702,27 @@ extension Shown on WidgetTester {
     }, names);
     await pumpAndSettle();
     await look('one device alone');
+    calls.failing.add(refused('same_disk'));
+    await tapOn(find.text('Add a disk…'));
+    await enterText(find.byType(EditableText), '/media/far');
+    await tapOn(find.text('Add'));
+    await pump(const Duration(seconds: 2));
+    await look('a disk to add');
+    await tapOn(find.text('Cancel'));
+    await tapOn(find.text('Add Proton Drive…'));
+    await look('Proton Drive to add');
+    await tapOn(find.text('Add'));
+    calls.started.last.fails(refused('signed_out'));
+    await pumpAndSettle();
+    await tapOn(find.text('Sign in'));
+    calls.started.last.tells({
+      'step': 'signing_in',
+      'url': 'https://account.proton.me/made-up',
+    });
+    await pumpAndSettle();
+    await look('Proton Drive to sign in to');
+    await sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpAndSettle();
   }
 
   /// Shows the window, as a system set up like this would.

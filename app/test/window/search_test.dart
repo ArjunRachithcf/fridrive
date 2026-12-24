@@ -491,10 +491,7 @@ void main() {
         find.textContaining('It is on the disk at /media/disk. Connect'),
         findsOne,
       );
-      expect(
-        find.textContaining('“fri store add --proton /my-files/FriDrive”'),
-        findsOne,
-      );
+      expect(find.textContaining('Sign in under Devices.'), findsOne);
     });
 
     testWidgets('whose Agent stops midway may be there all the same', (

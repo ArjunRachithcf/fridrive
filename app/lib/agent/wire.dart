@@ -435,7 +435,16 @@ class StoreStatus {
       lastCopyMs = json['last_copy_ms'] as int?,
       failing = _failing(json),
       copiesToPut = json['copies_to_put'] as int? ?? 0,
-      putting = json['putting'] == true;
+      putting = json['putting'] == true,
+      ownDisk = json['own_disk'] == true,
+      room = switch (json['space']) {
+        null => null,
+        final Json space => (
+          free: _need<int>(space, 'free'),
+          total: _need<int>(space, 'total'),
+        ),
+        _ => _wrong('space'),
+      };
 
   final String id;
   final StoreKind kind;
@@ -456,6 +465,12 @@ class StoreStatus {
   /// How many Copies wait to be put in it, and whether one is just now.
   final int copiesToPut;
   final bool putting;
+
+  /// Whether it is on this Device's own disk, so that both are lost at once.
+  final bool ownDisk;
+
+  /// The bytes on its disk, where this Device can tell.
+  final ({int free, int total})? room;
 }
 
 /// How syncing with another Device goes.
@@ -741,11 +756,16 @@ class Progress {
   Progress.fromJson(Json json)
     : step = _named(Step.values, json['step'], Step.other),
       done = json['done'] as int?,
-      total = json['total'] as int?;
+      total = json['total'] as int?,
+      url = json['url'] as String?;
 
   final Step step;
   final int? done;
   final int? total;
+
+  /// With [Step.signingIn], the page to sign in at. It stands for this one
+  /// sign-in, so it is shown and never kept.
+  final String? url;
 }
 
 /// A Device asking to join this Library.
@@ -1004,12 +1024,16 @@ class Status {
         json['alert'],
       ),
       EventKind.alertCleared => one('alerts', 'id', json['id']),
-      EventKind.storeChanged => one(
-        'stores',
-        'id',
-        (json['store']! as Json)['id'],
-        json['store'],
-      ),
+      EventKind.storeChanged => switch (json['store']! as Json) {
+        final store => one('stores', 'id', store['id'], {
+          // No event says the room: it is as last read.
+          'space': [
+            for (final was in _json['stores'] as List? ?? const [])
+              if ((was as Json)['id'] == store['id']) was['space'],
+          ].firstOrNull,
+          ...store,
+        }),
+      },
       EventKind.syncChanged => one(
         'syncs',
         'device',
