@@ -8,6 +8,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/window/devices_map.dart';
 import 'package:fridrive/window/file_parts.dart';
+import 'package:fridrive/window/notice.dart' show Tone;
 import 'package:fridrive/window/panel.dart';
 import 'package:fridrive/window/review.dart' show settling;
 
@@ -400,6 +401,16 @@ void main() {
     expect(find.text('Remove studio for good?'), findsOne);
     expect(calls.costs, [(CostOf.device, studio)]);
     expect(find.text('7 copies on studio no longer count.'), findsOne);
+    // What it does not do is said before the “yes”, as trouble.
+    final keeps = find.widgetWithText(
+      Said,
+      'Removing it does not lock it out. It can still read the copies it '
+      'already has, and any place it can still get at. If it was lost or '
+      'stolen, end its session in your Proton account and keep your backup '
+      'disks away from it.',
+    );
+    expect(keeps, findsOne);
+    expect(tester.widget<Said>(keeps).tone, Tone.trouble);
     final field = find.byType(EditableText);
     expect(tester.widget<EditableText>(field).controller.text, isEmpty);
 
