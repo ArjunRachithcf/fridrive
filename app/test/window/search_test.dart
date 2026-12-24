@@ -321,12 +321,19 @@ void main() {
 
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await wait(1);
-    await tester.tap(find.text('Open'));
+    // Held down, a key does each once.
+    Focus.of(tester.element(find.text('Open'))).requestFocus();
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
     await wait(2);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyR);
     await wait(3);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
     await tester.tap(find.text('Show in folder'));
     await wait(4);
     expect(ran.map((r) => r.$1), ['xdg-open', 'xdg-open', 'gdbus', 'gdbus']);

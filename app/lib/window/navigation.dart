@@ -5,6 +5,7 @@ import '../look/glass.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
+import 'notice.dart';
 import 'section.dart';
 import 'status_line.dart';
 
@@ -14,6 +15,7 @@ class Navigation extends StatelessWidget {
     super.key,
     required this.section,
     required this.status,
+    required this.questions,
     required this.onPick,
     required this.windowButtons,
     required this.flows,
@@ -21,6 +23,9 @@ class Navigation extends StatelessWidget {
 
   final Section section;
   final StatusLine status;
+
+  /// How many wait to be answered.
+  final int questions;
   final void Function(Section) onPick;
 
   /// Whether the window's own buttons lie on top, as on a Mac.
@@ -67,6 +72,7 @@ class Navigation extends StatelessWidget {
         _Row(
           section: each,
           selected: each == section,
+          waiting: each == Section.review ? questions : 0,
           onPick: () => onPick(each),
         ),
         const SizedBox(height: 1),
@@ -115,11 +121,15 @@ class _Row extends StatelessWidget {
   const _Row({
     required this.section,
     required this.selected,
+    required this.waiting,
     required this.onPick,
   });
 
   final Section section;
   final bool selected;
+
+  /// How many questions wait there.
+  final int waiting;
   final VoidCallback onPick;
 
   @override
@@ -127,7 +137,11 @@ class _Row extends StatelessWidget {
     final palette = Look.of(context).palette;
     final built = section.until == null;
     return Pressable(
-      label: built ? section.label : '${section.label}, not built yet',
+      label: [
+        section.label,
+        if (!built) 'not built yet',
+        if (waiting > 0) counted(waiting, 'question'),
+      ].join(', '),
       selected: selected,
       onPress: onPick,
       child: AnimatedContainer(
@@ -154,6 +168,26 @@ class _Row extends StatelessWidget {
                 style: selected ? Type.strong : null,
               ),
             ),
+            if (waiting > 0)
+              Container(
+                constraints: const BoxConstraints(minWidth: 20, minHeight: 18),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: palette.accentBg,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Center(
+                  widthFactor: 1,
+                  heightFactor: 1,
+                  child: Text(
+                    grouped(waiting),
+                    style: Type.smallest.copyWith(
+                      color: const Color(0xFFFFFFFF),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
             if (!built)
               Text(
                 'not yet',

@@ -1,5 +1,6 @@
-/// The Files a search finds and the one picked, as the window keeps them
-/// while they are read, and read again as the Library changes.
+/// The Files a search finds, the one picked, and the questions waiting, as
+/// the window keeps them while they are read, and read again as the Library
+/// changes.
 library;
 
 import 'dart:async';
@@ -204,5 +205,133 @@ class Picked extends _Asked {
       if (id != _id) return;
       rethrow;
     }
+  }
+}
+
+/// How a question is.
+enum Asking {
+  waiting,
+
+  /// Answered here.
+  answered,
+
+  /// No longer waiting, though not answered here: answered elsewhere, or a
+  /// File of it is gone.
+  settled,
+}
+
+/// The questions waiting, those found first first, and the one shown. One
+/// that is settled keeps its place until [open] is called again, and the one
+/// shown stays shown until the person goes on.
+class Questions extends _Asked {
+  Questions(super._calls) : first = Picked(_calls), found = Picked(_calls);
+
+  /// The Files of the one shown: the one there first, and the one found
+  /// second.
+  final Picked first;
+  final Picked found;
+
+  static const page = 200;
+
+  List<(SamePath, Asking)> get all => _all;
+  var _all = <(SamePath, Asking)>[];
+
+  /// Whether they were read.
+  bool get known => _known;
+  var _known = false;
+
+  /// Whether there are more than were read.
+  bool get more => _more;
+  var _more = false;
+
+  /// Where the one shown is in [all]; -1 if none is.
+  int get at => _all.indexWhere((q) => q.$1.id == _shown);
+  String? _shown;
+
+  /// Forgets those settled, and reads the others again.
+  void open() {
+    _all = [..._all.where((q) => q.$2 == Asking.waiting)];
+    if (at < 0) _show(0);
+    refresh();
+  }
+
+  void refresh() {
+    unawaited(_load());
+    first.refresh();
+    found.refresh();
+  }
+
+  void show(int at) {
+    _show(at);
+    _told();
+  }
+
+  /// Shows the next one waiting, or else the first, or else none.
+  void next() => show(_nextOf(at));
+
+  int _nextOf(int at) {
+    bool waits((SamePath, Asking) q) => q.$2 == Asking.waiting;
+    final after = _all.indexWhere(waits, at + 1);
+    return after < 0 ? _all.indexWhere(waits) : after;
+  }
+
+  /// The question [id] waits no more. Where it was answered here, the next is
+  /// shown in its place.
+  void settle(String id, Asking how) {
+    final place = _all.indexWhere((q) => q.$1.id == id);
+    if (place < 0) return;
+    _all[place] = (_all[place].$1, how);
+    if (how == Asking.answered && place == at) _show(_nextOf(place));
+    _told();
+  }
+
+  void _show(int at) {
+    final question = at < 0 || at >= _all.length ? null : _all[at].$1;
+    _shown = question?.id;
+    first.pick(question?.thereFirstFile);
+    found.pick(question?.id);
+    if (_more && at + 5 >= _all.length) unawaited(_load());
+  }
+
+  @override
+  Future<void> _read() async {
+    final wanted = page + max(0, at);
+    final read = <String, SamePath>{};
+    String? after;
+    do {
+      final got = await _calls.review(after: after, limit: page);
+      for (final question in got.questions) {
+        read[question.id] = question;
+      }
+      after = got.next;
+    } while (after != null && read.length < wanted);
+    _more = after != null;
+    final last = read.values.lastOrNull;
+    // One further on than was read may well wait still.
+    bool past(SamePath q) =>
+        _more &&
+        last != null &&
+        (q.askedMs > last.askedMs ||
+            q.askedMs == last.askedMs && q.id.compareTo(last.id) > 0);
+    _all = [
+      for (final (question, how) in _all)
+        switch (read.remove(question.id)) {
+          // Answered here since this was asked for.
+          _ when how == Asking.answered => (question, how),
+          final again? => (again, Asking.waiting),
+          null when past(question) => (question, how),
+          null => (question, Asking.settled),
+        },
+      for (final question in read.values) (question, Asking.waiting),
+    ];
+    if (!_known || at < 0) _show(_nextOf(-1));
+    _known = true;
+  }
+
+  @override
+  void dispose() {
+    first.dispose();
+    found.dispose();
+    super.dispose();
   }
 }

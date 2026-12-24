@@ -204,6 +204,7 @@ class _SearchPageState extends State<SearchPage> {
           LogicalKeyboardKey.keyR,
           meta: _isMac,
           control: !_isMac,
+          includeRepeats: false,
         ): _showInFolder,
       },
       child: ListenableBuilder(
@@ -626,9 +627,9 @@ class _Result extends StatelessWidget {
                       children: [
                         Center(child: Sheet(file.path)),
                         if (file.trashedMs != null)
-                          const _Badge('In the Trash')
+                          const Badge('In the Trash')
                         else if (file.placeholder)
-                          const _Badge('Not here'),
+                          const Badge('Not here'),
                       ],
                     ),
                   ),
@@ -656,31 +657,6 @@ class _Result extends StatelessWidget {
               ),
             ),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _Badge extends StatelessWidget {
-  const _Badge(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return Positioned(
-      top: 7,
-      left: 7,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
-        decoration: BoxDecoration(
-          color: palette.window,
-          borderRadius: BorderRadius.circular(Corner.pill),
-        ),
-        child: Text(
-          text,
-          style: Type.smallest.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
     );

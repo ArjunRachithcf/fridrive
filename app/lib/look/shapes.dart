@@ -37,6 +37,13 @@ abstract final class Shapes {
     ..lineTo(15, 13)
     ..lineTo(20, 13);
 
+  /// Two of a kind, one behind the other.
+  static final pair = Path()
+    ..addRect(const Rect.fromLTRB(8, 8, 19, 19))
+    ..moveTo(5, 16)
+    ..lineTo(5, 5)
+    ..lineTo(16, 5);
+
   static final history = Path()
     ..moveTo(3, 12)
     ..arcToPoint(

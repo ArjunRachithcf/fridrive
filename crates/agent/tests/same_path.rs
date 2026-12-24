@@ -7,8 +7,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, FileEntry, ListFiles, Next, Reason, Restore, Restored, ReviewPage,
-    RpcError, Rule, SamePathAnswer, Status, socket_path,
+    AnswerQuestion, Client, ClientError, FileEntry, ListFiles, Next, Reason, Restore, Restored,
+    ReviewPage, RpcError, Rule, SamePathAnswer, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -380,6 +380,54 @@ async fn same_file_makes_one_file_with_the_newer_one_newest() {
     assert_eq!(b.files().await[0].size, 8);
 }
 
+/// An answer is never taken back, so one given to what is no longer so is
+/// refused, and the question waits.
+#[tokio::test]
+async fn an_answer_about_files_that_changed_since_is_refused() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"A's notes").await;
+    let b = agents.pop().unwrap();
+    drop(agents);
+    std::fs::write(notes(&dirs), b"B's own notes").unwrap();
+    let mut client = b.client().await;
+    client.add(&dirs.watched).await.unwrap();
+    let seen = client.review().await.unwrap().questions.remove(0);
+    std::fs::write(notes(&dirs), b"B's own notes, edited").unwrap();
+    wait_until("B records the edit", async || {
+        b.status().await.versions == 3
+    })
+    .await;
+
+    let now = client.review().await.unwrap().questions.remove(0);
+    let own = client.versions_by_id(&now.id).await.unwrap();
+    assert_eq!(now.found.version, own.versions[1].id);
+    assert_eq!(now.on_top, now.found.version);
+    let answer = |seen: &str| AnswerQuestion {
+        id: now.id.clone(),
+        answer: SamePathAnswer::DifferentFiles,
+        seen: Some(seen.to_owned()),
+    };
+    // A file with the name it would get changes what an answer does too.
+    let named = now.apart.clone().unwrap();
+    std::fs::write(&named, b"in the way").unwrap();
+    wait_until("B records the file in the way", async || {
+        b.status().await.files == 3
+    })
+    .await;
+    for stale in [&seen, &now] {
+        match client.answer_as(answer(&stale.seen)).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::ChangedSince),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(b.status().await.questions, 1);
+    }
+    let now = client.review().await.unwrap().questions.remove(0);
+    let answered = client.answer_as(answer(&now.seen)).await.unwrap();
+    assert_eq!(Some(&answered.path), now.apart.as_ref());
+    assert_ne!(answered.path, named);
+    assert_eq!(b.status().await.questions, 0);
+}
+
 #[tokio::test]
 async fn same_file_where_this_device_had_the_older_one_restores_nothing_it_lacks() {
     let dirs = dirs(2);
@@ -501,6 +549,58 @@ async fn a_restore_over_an_older_file_than_the_newest_version_is_undone_to_what_
     };
     client.restore_as(undo).await.unwrap();
     assert_eq!(std::fs::read(notes(&dirs)).unwrap(), b"B's second");
+}
+
+/// One Device saved every Version, but another one: this Device's disk holds
+/// the older it joined as identical, not the newest.
+#[tokio::test]
+async fn a_restore_over_a_file_only_another_device_saved_names_what_this_disk_held() {
+    let dirs = dirs(2);
+    let mut agents = library(&dirs, b"the very same words").await;
+    let b = agents.pop().unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    drop(b);
+    drop(agents);
+    // Each Device has a disk of its own from here on, B's put aside as it is
+    // while A edits the File on its own. That one is unplugged as B hears.
+    let (as_disk, bs_disk) = (
+        dirs.watched.with_file_name("a"),
+        dirs.watched.with_file_name("b"),
+    );
+    std::fs::rename(&dirs.watched, &bs_disk).unwrap();
+    std::fs::create_dir(&dirs.watched).unwrap();
+    std::fs::write(notes(&dirs), b"A's later words").unwrap();
+    let a = start(&dirs.homes[0]).await;
+    wait_until("A records the edit", async || {
+        a.status().await.versions == 2
+    })
+    .await;
+    std::fs::rename(&dirs.watched, &as_disk).unwrap();
+    let b = start(&dirs.homes[1]).await;
+    wait_until("B hears of A's edit", async || {
+        b.status().await.versions == 2
+    })
+    .await;
+    drop(a);
+    std::fs::rename(&bs_disk, &dirs.watched).unwrap();
+    wait_until("B has its disk again", async || {
+        let versions = b.client().await.versions(&notes(&dirs)).await.unwrap();
+        versions.on_disk.is_some()
+    })
+    .await;
+
+    let mut client = b.client().await;
+    let history = client.versions(&notes(&dirs)).await.unwrap();
+    let [held, a_s] = &history.versions[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!(held.device, a_s.device, "A saved both");
+    let restored = client
+        .restore_version(&notes(&dirs), &held.id)
+        .await
+        .unwrap();
+    assert!(!restored.already_newest);
+    assert_eq!(restored.replaced, None, "it held these already");
 }
 
 #[tokio::test]

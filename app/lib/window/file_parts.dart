@@ -120,6 +120,7 @@ class WordButton extends StatelessWidget {
     this.label,
     this.keys,
     this.main = false,
+    this.early = false,
     this.height = 30,
     this.radius = 8,
     required this.onPress,
@@ -133,6 +134,10 @@ class WordButton extends StatelessWidget {
 
   /// Whether it is the first thing to do there.
   final bool main;
+
+  /// Whether it is too soon to press it. It looks turned off then, but can
+  /// have the focus and says why when pressed.
+  final bool early;
   final double height;
   final double radius;
 
@@ -143,7 +148,8 @@ class WordButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     final off = onPress == null;
-    final color = off
+    final lit = main && !off && !early;
+    final color = off || early
         ? palette.fg2
         : main
         ? _white
@@ -152,11 +158,9 @@ class WordButton extends StatelessWidget {
       constraints: BoxConstraints(minHeight: height),
       padding: EdgeInsets.fromLTRB(14, 3, keys == null || off ? 14 : 6, 3),
       decoration: BoxDecoration(
-        color: off || !main ? palette.cardHi : palette.accentBg,
+        color: lit ? palette.accentBg : palette.cardHi,
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(
-          color: off || !main ? palette.line : palette.accentBg,
-        ),
+        border: Border.all(color: lit ? palette.accentBg : palette.line),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -178,7 +182,7 @@ class WordButton extends StatelessWidget {
               decoration: BoxDecoration(
                 // Darker, not lighter as in the design, so that the white
                 // on it stays readable.
-                color: main
+                color: lit
                     ? const Color.fromRGBO(0, 0, 0, 0.18)
                     : palette.track,
                 borderRadius: BorderRadius.circular(5),
@@ -189,7 +193,7 @@ class WordButton extends StatelessWidget {
                 child: Text(
                   keys,
                   style: Type.smallest.copyWith(
-                    color: main ? _white : palette.fg,
+                    color: lit ? _white : palette.fg,
                   ),
                 ),
               ),
@@ -333,6 +337,31 @@ class HeldBy extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class Badge extends StatelessWidget {
+  const Badge(this.text, {super.key});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Positioned(
+      top: 7,
+      left: 7,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+        decoration: BoxDecoration(
+          color: palette.window,
+          borderRadius: BorderRadius.circular(Corner.pill),
+        ),
+        child: Text(
+          text,
+          style: Type.smallest.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
     );

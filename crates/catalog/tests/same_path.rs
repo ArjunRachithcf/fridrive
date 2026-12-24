@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Files, Get, LibraryId, Listed,
-    Origin, Question, ReviewQueue, Summary, VersionId, Versions,
+    Origin, OutlookOf, Question, ReviewQueue, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -798,4 +798,94 @@ async fn a_catalog_made_before_it_kept_who_holds_a_file_learns_it_from_the_log()
 
     let record = open().read(Get(file)).unwrap().unwrap();
     assert_eq!(record.held_by, Some(key().device()));
+}
+
+/// What `review` says each answer does is what it then does, whatever
+/// became of the two Files since they were found.
+#[tokio::test]
+async fn an_outlook_is_what_each_answer_then_does() {
+    let moved = |file, path: &str| Fact::FileMoved {
+        file,
+        path: path.into(),
+    };
+    for case in 0..7 {
+        for answer in [Answer::SameFile, Answer::DifferentFiles] {
+            let (a, b) = two().await;
+            let (f, g) = found_on_both(&a, &b).await;
+            send(&b, &a).await;
+            let short = &b.key.device().to_string()[..8];
+            let z = FileId::new();
+            let since = match case {
+                0 => vec![],
+                // Another File has the name it would get.
+                1 => vec![Fact::FileAdded {
+                    file: FileId::new(),
+                    path: format!("/home/u/notes ({short}).txt").into(),
+                }],
+                2 => vec![moved(f, "/home/u/later.txt")],
+                // Modified at the same time, either recorded last.
+                3 => vec![version(f, NOTES, b"as old as B's", 200)],
+                4 => vec![version(g, NOTES, b"as old as A's", 100)],
+                5 => vec![Fact::FileTrashed { file: f }],
+                // Another File was moved over the one there first.
+                _ => vec![
+                    Fact::FileAdded {
+                        file: z,
+                        path: "/home/u/z.txt".into(),
+                    },
+                    moved(z, NOTES),
+                ],
+            };
+            for fact in since {
+                a.catalog.record(Origin::User, vec![fact]).await.unwrap();
+            }
+
+            let question = a.catalog.read(ReviewQueue).unwrap().remove(0);
+            let outlook = a.catalog.read(OutlookOf(&question)).unwrap();
+            let newest = |file| a.catalog.read(Versions(file)).unwrap().pop().unwrap();
+            assert_eq!(outlook.found.unwrap().version, newest(g).version);
+            assert_eq!(outlook.there_first.unwrap().version, newest(f).version);
+            let seen = outlook.clone();
+            assert!(a.catalog.answer(question, seen, answer).await.unwrap());
+
+            let after = |file| a.catalog.read(Get(file)).unwrap().unwrap();
+            match answer {
+                Answer::SameFile => {
+                    assert_eq!(outlook.on_top, Some(newest(f).version), "{case}");
+                    let at = outlook.there_first_path.or(outlook.path);
+                    assert_eq!(at, after(f).path, "{case}");
+                    let trashed = outlook.found_trashed && outlook.there_first_trashed;
+                    assert_eq!(trashed, after(f).trashed_ms.is_some(), "{case}");
+                }
+                Answer::DifferentFiles => {
+                    let to = outlook.apart.or(outlook.path);
+                    assert_eq!(to, after(g).path, "{case}");
+                    assert_eq!(outlook.there_first_path, after(f).path, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// An answer is never taken back, so it is recorded only in a write that
+/// finds the Files as they were shown.
+#[tokio::test]
+async fn an_answer_to_what_is_no_longer_so_is_not_recorded() {
+    let (a, b) = two().await;
+    let (f, g) = found_on_both(&a, &b).await;
+    let question = b.catalog.read(ReviewQueue).unwrap().remove(0);
+    for since in [
+        version(f, NOTES, b"A's notes, edited", 300),
+        Fact::FileTrashed { file: f },
+        Fact::FileMoved {
+            file: g,
+            path: "/home/u/later.txt".into(),
+        },
+    ] {
+        let seen = b.catalog.read(OutlookOf(&question)).unwrap();
+        b.catalog.record(Origin::User, vec![since]).await.unwrap();
+        let answer = b.catalog.answer(question.clone(), seen, Answer::SameFile);
+        assert!(!answer.await.unwrap());
+        assert_eq!(b.catalog.read(ReviewQueue).unwrap().len(), 1);
+    }
 }

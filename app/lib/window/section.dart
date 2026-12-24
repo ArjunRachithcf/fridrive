@@ -8,12 +8,7 @@ import '../look/shapes.dart';
 enum Section {
   week('This week'),
   search('Search'),
-  review(
-    'Review',
-    until:
-        'Until it is, “fri review” in a terminal lists the questions '
-        'waiting, and answers them.',
-  ),
+  review('Review'),
   history('History'),
   devices(
     'Devices',

@@ -201,13 +201,14 @@ class _WindowState extends State<_Window> {
       work: _work,
       fills: fills,
       // So that what is told over the bottom hides nothing for good.
-      below: _work.operations.told.isEmpty ? 40 : 120,
+      below: _work.operations.told.isEmpty ? 40 : ToldPills.room,
     );
     Widget navigation({required bool flows}) => Padding(
       padding: const EdgeInsets.all(10),
       child: Navigation(
         section: _section,
         status: line,
+        questions: SectionPage.usable(shown)?.status.questions ?? 0,
         onPick: _go,
         windowButtons: _isMac,
         flows: flows,

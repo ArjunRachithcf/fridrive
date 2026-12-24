@@ -24,6 +24,7 @@ class ThisWeek extends StatelessWidget {
     required this.now,
     required this.calls,
     required this.onPick,
+    required this.onReview,
   });
 
   final AgentState state;
@@ -33,6 +34,9 @@ class ThisWeek extends StatelessWidget {
 
   /// Shows the history of the File with this id.
   final void Function(String file) onPick;
+
+  /// Shows the questions.
+  final VoidCallback onReview;
 
   @override
   Widget build(BuildContext context) {
@@ -51,7 +55,7 @@ class ThisWeek extends StatelessWidget {
         _HerdCard(line: line, status: status),
         if (status != null && live != null) ...[
           gap,
-          _Pills(status),
+          _Pills(status, onReview: onReview),
           gap,
           _Beside(
             first: line.notices.isEmpty ? null : _Notices(line.notices),
@@ -290,8 +294,9 @@ class _Places extends StatelessWidget {
 }
 
 class _Pills extends StatelessWidget {
-  const _Pills(this.status);
+  const _Pills(this.status, {required this.onReview});
   final Status status;
+  final VoidCallback onReview;
 
   @override
   Widget build(BuildContext context) {
@@ -307,10 +312,15 @@ class _Pills extends StatelessWidget {
         ),
         if (onTheWay > 0) _Pill(Shapes.cloud, '${copies(onTheWay)} to make'),
         if (status.questions > 0)
-          _Pill(
-            Shapes.review,
-            counted(status.questions, 'question'),
-            asks: true,
+          Pressable(
+            label: counted(status.questions, 'question'),
+            radius: Corner.pill,
+            onPress: onReview,
+            child: _Pill(
+              Shapes.review,
+              counted(status.questions, 'question'),
+              asks: true,
+            ),
           ),
       ],
     );

@@ -8,6 +8,7 @@ import '../look/tokens.dart';
 import 'history.dart';
 import 'notice.dart';
 import 'search.dart';
+import 'review.dart';
 import 'section.dart';
 import 'status_line.dart';
 import 'this_week.dart';
@@ -55,6 +56,11 @@ class SectionPage extends StatelessWidget {
         live: live,
         now: now,
       ),
+      (Section.review, final live?) => ReviewScreen(
+        work: work,
+        live: live,
+        now: now,
+      ),
       _ => _titled(context),
     },
   );
@@ -97,6 +103,7 @@ class SectionPage extends StatelessWidget {
             now: now,
             calls: calls,
             onPick: work.showHistory,
+            onReview: () => work.go(Section.review),
           )
         else
           // Not built yet, or nothing to show while the Agent is not there.

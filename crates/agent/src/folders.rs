@@ -2059,17 +2059,17 @@ impl Source {
     }
 
     /// The one of `versions`, all of one File, that the file at `path` holds,
-    /// once what is there was recorded. That is the newest where one Device
-    /// saved them all. Else the File may have joined another
-    /// (`Answer::SameFile`), and the file is read to tell, once under each
-    /// key they were stored with.
+    /// once what is there was recorded. That is the newest where this Device
+    /// saved them all. Else another Device may have saved the newest, not
+    /// on this disk, as the File joined one here, asked about
+    /// (`Answer::SameFile`) or identical: the file is read to tell, once
+    /// under each key they were stored with.
     fn held_in<'a>(
         &self,
         path: &Path,
         versions: &'a [fridrive_catalog::Version],
     ) -> Result<Option<&'a fridrive_catalog::Version>, RestoreError> {
-        let mut pairs = versions.iter().zip(versions.iter().skip(1));
-        if pairs.all(|(a, b)| a.recorded_by == b.recorded_by) {
+        if versions.iter().all(|v| v.recorded_by == Some(self.device)) {
             return Ok(versions.last());
         }
         let unread = |e| format!("a Version of {} cannot be read: {e}", path.display());

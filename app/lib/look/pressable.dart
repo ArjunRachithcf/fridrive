@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'tokens.dart';
@@ -28,6 +29,21 @@ class Pressable extends StatefulWidget {
 }
 
 class _PressableState extends State<Pressable> {
+  /// The keys that press it. Held down, a key presses once: what it started
+  /// may have put something else in this place.
+  static final _once = {
+    for (final key in const [
+      LogicalKeyboardKey.enter,
+      LogicalKeyboardKey.numpadEnter,
+      LogicalKeyboardKey.space,
+      LogicalKeyboardKey.select,
+      LogicalKeyboardKey.gameButtonA,
+    ]) ...{
+      SingleActivator(key, includeRepeats: false): const ActivateIntent(),
+      SingleActivator(key): const DoNothingIntent(),
+    },
+  };
+
   var _focused = false;
   var _pressed = false;
 
@@ -56,6 +72,7 @@ class _PressableState extends State<Pressable> {
     child: FocusableActionDetector(
       mouseCursor: SystemMouseCursors.click,
       onShowFocusHighlight: _focus,
+      shortcuts: _once,
       actions: {
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) => widget.onPress(),

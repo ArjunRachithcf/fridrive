@@ -870,14 +870,43 @@ pub struct SamePath {
     /// from an Agent before ids.
     #[serde(default)]
     pub there_first_file: String,
+    /// Where the File there first is; none once another took its path.
+    #[serde(
+        default,
+        with = "wire_path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub there_first_path: Option<PathBuf>,
+    /// Answered `SameFile`, the newest Version of the one File, by its id.
+    #[serde(default)]
+    pub on_top: String,
+    /// Answered `DifferentFiles`, the new path of the File found second;
+    /// none if both keep the paths they have.
+    #[serde(
+        default,
+        with = "wire_path::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub apart: Option<PathBuf>,
+    /// Stands for all this says of the two Files and of what each answer
+    /// does; `AnswerQuestion::seen` takes it. It means nothing else.
+    #[serde(default)]
+    pub seen: String,
 }
 
 /// A File's newest Version, as `review` shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Newest {
+    /// Its id (`VersionEntry::id`); empty while there is none, and from an
+    /// Agent before it.
+    #[serde(default)]
+    pub version: String,
     pub size: u64,
     /// The file's modified time, in milliseconds since the Unix epoch.
     pub modified_ms: u64,
+    /// Whether the File is in the Trash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trashed: bool,
 }
 
 /// Parameters of the `answer` call: answers the question `id` names (as
@@ -888,6 +917,11 @@ pub struct Newest {
 pub struct AnswerQuestion {
     pub id: String,
     pub answer: SamePathAnswer,
+    /// `SamePath::seen` of the question as the person saw it: refused
+    /// (`ChangedSince`) if anything it stands for is another by now, as an
+    /// answer is never taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2699,8 +2733,8 @@ pub enum Reason {
     /// The file at `path` changed while it was being written to; try again
     /// (`BUSY`).
     ChangedMeanwhile,
-    /// The File at `path` has a newer Version than the one it was asked to
-    /// have still, or went to the Trash (`BUSY`).
+    /// A File, the one at `path` if given, has a newer Version than the one
+    /// it was asked to have still, or went to the Trash (`BUSY`).
     ChangedSince,
     /// `path` is no longer a file, as when a folder took its place
     /// (`INVALID_PARAMS`).
@@ -3762,7 +3796,13 @@ impl Client {
         let params = AnswerQuestion {
             id: id.to_owned(),
             answer,
+            seen: None,
         };
+        self.answer_as(params).await
+    }
+
+    /// Answers as `params` say.
+    pub async fn answer_as(&mut self, params: AnswerQuestion) -> Result<Answered, ClientError> {
         self.call(
             method::ANSWER,
             serde_json::to_value(params).expect("serialises"),

@@ -18,8 +18,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::log::{self, Body};
 use crate::{
     Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId, Media,
-    PROTON, Result, Rule, StoreId, StoreKind, VAULT, VersionId, holder, holders, joined, place,
-    shown, to_i64,
+    Newest, Outlook, PROTON, Question, Result, Rule, StoreId, StoreKind, VAULT, VersionId, holder,
+    holders, joined, place, shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -540,14 +540,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 // Renamed only while it still shares its path with the
                 // File there first, which may have moved since.
                 Answer::DifferentFiles => {
-                    let first = joined(db, FileId(beside))?;
-                    if let Some(Some(at)) = place(db, *file)?
-                        && holders(db, &at)?.contains(&first)
-                    {
-                        let short = &DeviceId(device).to_string()[..8];
+                    if let Some(to) = apart(db, *file, FileId(beside), DeviceId(device))? {
                         db.execute(
                             "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
-                            params![file.0.as_slice(), free_name(db, &at, short)?],
+                            params![file.0.as_slice(), to],
                         )?;
                     }
                 }
@@ -989,6 +985,78 @@ fn asks(db: &Connection, file: FileId, path: &[u8], beside: FileId) -> Result<bo
     Ok(true)
 }
 
+/// A File's newest Version, and its place among all Versions.
+#[derive(Clone, Copy)]
+struct Top {
+    seq: i64,
+    newest: Newest,
+}
+
+fn newest(db: &Connection, file: FileId) -> Result<Option<Top>> {
+    Ok(db
+        .query_row(
+            "SELECT seq, id, size, modified_ms FROM versions WHERE file = ?1
+             ORDER BY seq DESC LIMIT 1",
+            [file.0.as_slice()],
+            |r| {
+                Ok(Top {
+                    seq: r.get(0)?,
+                    newest: Newest {
+                        version: VersionId(r.get(1)?),
+                        size: r.get::<_, i64>(2)? as u64,
+                        modified_ms: r.get::<_, i64>(3)? as u64,
+                    },
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Which of two Files' newest Versions is the newest of the one File they
+/// become: the one modified last, or on a tie the one recorded last.
+fn on_top(a: Top, b: Top) -> Top {
+    std::cmp::max_by_key(a, b, |top| (top.newest.modified_ms, top.seq))
+}
+
+/// The name `file`, found by `device` beside the File `beside`, gets once
+/// they are two (`Answer::DifferentFiles`); `None` if it keeps its own.
+fn apart(
+    db: &Connection,
+    file: FileId,
+    beside: FileId,
+    device: DeviceId,
+) -> Result<Option<Vec<u8>>> {
+    let first = joined(db, beside)?;
+    match place(db, file)?.flatten() {
+        Some(at) if holders(db, &at)?.contains(&first) => {
+            free_name(db, &at, &device.to_string()[..8]).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// See `Outlook`.
+pub(crate) fn outlook(db: &Connection, of: &Question) -> Result<Outlook> {
+    let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
+    let beside = joined(db, of.beside)?;
+    let trashed = |f: FileId| exists(db, "SELECT 1 FROM trash WHERE file = ?1", &f.0);
+    let (found, first) = (newest(db, of.file)?, newest(db, beside)?);
+    let top = match (found, first) {
+        (Some(a), Some(b)) => Some(on_top(a, b)),
+        (a, b) => a.or(b),
+    };
+    Ok(Outlook {
+        found: found.map(|top| top.newest),
+        there_first: first.map(|top| top.newest),
+        on_top: top.map(|top| top.newest.version),
+        path: place(db, of.file)?.flatten().map(path),
+        there_first_path: place(db, beside)?.flatten().map(path),
+        apart: apart(db, of.file, beside, of.device)?.map(path),
+        found_trashed: trashed(of.file)?,
+        there_first_trashed: trashed(beside)?,
+    })
+}
+
 /// Joins `file` to `into` (`Answer::SameFile`): its Versions become
 /// `into`'s, the one modified last the newest, and it is at no path; if
 /// `into` is at none either, it takes `file`'s. `into` is in the Trash
@@ -997,32 +1065,17 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
     if file == into {
         return Ok(());
     }
-    let newest = |f: FileId| -> Result<Option<(i64, i64)>> {
-        Ok(db
-            .query_row(
-                "SELECT seq, modified_ms FROM versions WHERE file = ?1
-                 ORDER BY seq DESC LIMIT 1",
-                [f.0.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    };
-    let (theirs, ours) = (newest(into)?, newest(file)?);
+    let (theirs, ours) = (newest(db, into)?, newest(db, file)?);
     db.execute(
         "UPDATE versions SET file = ?2 WHERE file = ?1",
         params![file.0.as_slice(), into.0.as_slice()],
     )?;
-    if let (Some((a, a_ms)), Some((b, b_ms))) = (theirs, ours) {
-        // On a tie the one recorded last stays the newest.
-        let behind = match a_ms.cmp(&b_ms) {
-            std::cmp::Ordering::Greater if a < b => Some(a),
-            std::cmp::Ordering::Less if b < a => Some(b),
-            _ => None,
-        };
-        if let Some(seq) = behind {
+    if let (Some(a), Some(b)) = (theirs, ours) {
+        let top = on_top(a, b).seq;
+        if top < a.seq.max(b.seq) {
             db.execute(
                 "UPDATE versions SET seq = (SELECT max(seq) + 1 FROM versions) WHERE seq = ?1",
-                [seq],
+                [top],
             )?;
         }
     }

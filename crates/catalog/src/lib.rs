@@ -1157,6 +1157,48 @@ impl sealed::Run for ReviewQueue {
     }
 }
 
+/// What each answer to a question would make of its two Files, as the
+/// Catalog holds them now.
+pub struct OutlookOf<'a>(pub &'a Question);
+
+/// See `OutlookOf`. An answer is given to exactly this, or not at all
+/// (`Catalog::answer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outlook {
+    /// The newest Version of the File found second, and of the one there
+    /// first.
+    pub found: Option<Newest>,
+    pub there_first: Option<Newest>,
+    /// The newest Version of the one File they would be.
+    pub on_top: Option<VersionId>,
+    /// Where the File found second is.
+    pub path: Option<PathBuf>,
+    /// Where the File there first is; `None` once another took its path.
+    pub there_first_path: Option<PathBuf>,
+    /// Where the File found second would be, were they two; `None` if it
+    /// stays where it is.
+    pub apart: Option<PathBuf>,
+    pub found_trashed: bool,
+    pub there_first_trashed: bool,
+}
+
+/// A File's newest Version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Newest {
+    pub version: VersionId,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+impl Query for OutlookOf<'_> {}
+
+impl sealed::Run for OutlookOf<'_> {
+    type Output = Outlook;
+    fn run(&self, db: &Connection) -> Result<Outlook> {
+        apply::outlook(db, self.0)
+    }
+}
+
 /// Every Store, in the order they were added; a retired one is left out.
 pub struct Stores;
 
@@ -1765,6 +1807,13 @@ enum Write {
         store: StoreId,
         lost: bool,
     },
+    /// `Fact::Answered`, only while the answer still does what `seen` says
+    /// (`Catalog::answer`).
+    IfSeen {
+        question: Question,
+        seen: Outlook,
+        answer: Answer,
+    },
     /// Removes a removed Device again, naming `upto` of its changes.
     Raise {
         device: DeviceId,
@@ -2284,8 +2333,20 @@ impl Catalog {
         Ok(self.write(vec![write])? > 0)
     }
 
+    /// Answers `question` (`Fact::Answered`), only while the Catalog holds
+    /// of its Files what `seen` says, checked in the same write. Returns
+    /// whether it did.
+    pub async fn answer(&self, question: Question, seen: Outlook, answer: Answer) -> Result<bool> {
+        let write = Write::IfSeen {
+            question,
+            seen,
+            answer,
+        };
+        Ok(self.write(vec![write])? > 0)
+    }
+
     /// Records `writes` as `record` documents. Returns how many of its
-    /// `Write::IfKept` found the Copy kept.
+    /// `Write::IfKept` and `Write::IfSeen` found it so.
     fn write(&self, writes: Vec<Write>) -> Result<usize> {
         let me = self.key.device();
         let mut db = self.lock();
@@ -2315,7 +2376,7 @@ impl Catalog {
 
     /// Records `writes` as changes of this Device's in `tx`, uncommitted,
     /// `before` being what counted when `tx` started. Returns how many
-    /// `IfKept` were kept, and whether anything changed.
+    /// `IfKept` and `IfSeen` found it so, and whether anything changed.
     fn write_in(
         &self,
         tx: &Transaction,
@@ -2352,6 +2413,20 @@ impl Catalog {
                         true => body_of(Fact::CopyLost { version, store })?,
                         false => body_of(Fact::CopyGot { version, store })?,
                     }
+                }
+                Write::IfSeen {
+                    question,
+                    seen,
+                    answer,
+                } => {
+                    if apply::outlook(tx, &question)? != seen {
+                        continue;
+                    }
+                    kept += 1;
+                    body_of(Fact::Answered {
+                        file: question.file,
+                        answer,
+                    })?
                 }
                 Write::Raise { device, upto } => log::Body::Removed { device, upto },
             };

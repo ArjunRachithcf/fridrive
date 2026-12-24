@@ -64,6 +64,12 @@ abstract interface class AgentCalls {
   /// See [AgentConnection.versions].
   Future<FileVersions> versions(String file);
 
+  /// See [AgentConnection.review].
+  Future<ReviewPage> review({String? after, required int limit});
+
+  /// See [AgentConnection.answer].
+  Future<Answered> answer(SamePath question, {required bool oneFile});
+
   /// See [AgentConnection.start].
   Future<Operation> start(String method, Json params);
 }
@@ -158,6 +164,14 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
 
   @override
   Future<FileVersions> versions(String file) async => _connected.versions(file);
+
+  @override
+  Future<ReviewPage> review({String? after, required int limit}) async =>
+      _connected.review(after: after, limit: limit);
+
+  @override
+  Future<Answered> answer(SamePath question, {required bool oneFile}) async =>
+      _connected.answer(question, oneFile: oneFile);
 
   @override
   Future<Operation> start(String method, Json params) async =>

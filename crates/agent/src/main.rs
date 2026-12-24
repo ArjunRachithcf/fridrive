@@ -54,9 +54,9 @@ mod wake;
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, Devices, Fact, FileId, Get, HoldersOf,
-    JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Placements,
-    RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, VersionId,
-    Versions, Waiting,
+    JobKind, JobProgress, Jobs, Joined, LastCopies, LastHeard, LibraryRule, Origin, Outlook,
+    OutlookOf, Placements, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores,
+    Summary, VersionId, Versions, Waiting,
 };
 use fridrive_planner::holders_passed_over;
 use library::{Confirm, Library, phrase_check};
@@ -2139,19 +2139,6 @@ impl Agent {
         };
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
-        let newest = |file| -> Result<Newest, RpcError> {
-            let versions = catalog.read(Versions(file)).map_err(internal)?;
-            Ok(versions.last().map_or(
-                Newest {
-                    size: 0,
-                    modified_ms: 0,
-                },
-                |v| Newest {
-                    size: v.size,
-                    modified_ms: v.modified_ms,
-                },
-            ))
-        };
         let mut queue: Vec<_> = (catalog.read(ReviewQueue).map_err(internal)?.into_iter())
             .map(|q| (q.asked_ms, q.file.to_string(), q))
             .filter(|(ms, id, _)| {
@@ -2167,14 +2154,25 @@ impl Agent {
             take,
             queue,
             |(_, id, q)| {
+                let outlook = catalog.read(OutlookOf(&q)).map_err(internal)?;
+                let newest = |newest: Option<fridrive_catalog::Newest>, trashed| Newest {
+                    version: newest.map_or_else(String::new, |v| v.version.to_string()),
+                    size: newest.map_or(0, |v| v.size),
+                    modified_ms: newest.map_or(0, |v| v.modified_ms),
+                    trashed,
+                };
                 Ok::<_, RpcError>(SamePath {
                     id,
-                    path: q.path,
+                    seen: seen(&outlook),
                     device: q.device.to_string(),
                     asked_ms: q.asked_ms,
-                    found: newest(q.file)?,
-                    there_first: newest(q.beside)?,
+                    found: newest(outlook.found, outlook.found_trashed),
+                    there_first: newest(outlook.there_first, outlook.there_first_trashed),
                     there_first_file: q.beside.to_string(),
+                    on_top: outlook.on_top.map_or_else(String::new, |v| v.to_string()),
+                    path: outlook.path.unwrap_or(q.path),
+                    there_first_path: outlook.there_first_path,
+                    apart: outlook.apart,
                 })
             },
             |q| format!("{}.{}", q.asked_ms, q.id),
@@ -2187,7 +2185,11 @@ impl Agent {
 
     /// Answers the question whose id starts with the digits given.
     async fn answer(&self, params: Value) -> Result<Value, RpcError> {
-        let AnswerQuestion { id, answer } = parse(params)?;
+        let AnswerQuestion {
+            id,
+            answer,
+            seen: shown,
+        } = parse(params)?;
         let library = self.library.lock().await;
         let catalog = &library.as_ref().ok_or_else(no_library)?.catalog;
         let start = id.trim().to_lowercase();
@@ -2195,7 +2197,7 @@ impl Agent {
         let matching: Vec<_> = (questions.into_iter())
             .filter(|q| !start.is_empty() && q.file.to_string().starts_with(&start))
             .collect();
-        let file = match &matching[..] {
+        let question = match &matching[..] {
             [] => {
                 return Err(rpc_error(
                     RpcError::NOT_FOUND,
@@ -2203,7 +2205,7 @@ impl Agent {
                     format!("no question waiting in the Review queue starts with {id:?}"),
                 ));
             }
-            [one] => one.file,
+            [one] => one,
             _ => {
                 return Err(invalid(
                     Reason::Ambiguous,
@@ -2212,14 +2214,22 @@ impl Agent {
                 .candidates(matching.iter().map(|q| q.file.to_string()).collect()));
             }
         };
+        let file = question.file;
         let answer = match answer {
             SamePathAnswer::SameFile => Answer::SameFile,
             SamePathAnswer::DifferentFiles => Answer::DifferentFiles,
         };
-        catalog
-            .record(Origin::User, vec![Fact::Answered { file, answer }])
-            .await
-            .map_err(internal)?;
+        let outlook = catalog.read(OutlookOf(question)).map_err(internal)?;
+        // What a scan or a sync changes after this is caught in the write.
+        if shown.is_some_and(|shown| shown != seen(&outlook))
+            || !(catalog.answer(question.clone(), outlook, answer).await).map_err(internal)?
+        {
+            return Err(rpc_error(
+                RpcError::BUSY,
+                Reason::ChangedSince,
+                "one of the two Files changed since; nothing was answered",
+            ));
+        }
         let path = catalog
             .read(Get(file))
             .map_err(internal)?
@@ -2469,6 +2479,11 @@ fn retiring_alerts(
         alerts.push(alert);
     }
     Ok(alerts)
+}
+
+/// `SamePath::seen` of a question with this `outlook`.
+fn seen(outlook: &Outlook) -> String {
+    blake3::hash(format!("{outlook:?}").as_bytes()).to_string()
 }
 
 /// Where `file`, of which the Catalog holds `record`, is on this Device's

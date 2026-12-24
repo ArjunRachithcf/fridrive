@@ -230,7 +230,7 @@ void main() {
       isSemantics(isButton: true, isSelected: true, hasTapAction: true),
     );
     expect(
-      tester.getSemantics(find.bySemanticsLabel('Review, not built yet')),
+      tester.getSemantics(find.bySemanticsLabel('Devices, not built yet')),
       isSemantics(isButton: true, isSelected: false, hasTapAction: true),
     );
     expect(
@@ -247,9 +247,9 @@ void main() {
       'FriDrive is not running',
     ]);
 
-    tester.semantics.tap(find.semantics.byLabel('Review, not built yet'));
+    tester.semantics.tap(find.semantics.byLabel('Devices, not built yet'));
     await tester.pump();
-    expect(title('Review'), findsOne);
+    expect(title('Devices'), findsOne);
     semantics.dispose();
   });
 
@@ -332,7 +332,7 @@ void main() {
       // Each round of Tab goes the same way, and what it reaches is seen.
       Future<List<FocusNode>> round() async {
         final reached = <FocusNode>[];
-        for (var i = 0; i < Section.values.length + 3 + 5; i++) {
+        for (var i = 0; i < Section.values.length + 3 + 6; i++) {
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pumpAndSettle();
           final at = FocusManager.instance.primaryFocus!;
@@ -360,7 +360,7 @@ void main() {
     (Size(1280, 860), 2.0),
   ]) {
     testWidgets('at ${size.width} by ${size.height} and text times $textScale '
-        'Search and History are whole', (tester) async {
+        'Search, History and Review are whole', (tester) async {
       await tester.show(
         live({'stores': stores, 'files': 9}, names),
         reduceMotion: true,
