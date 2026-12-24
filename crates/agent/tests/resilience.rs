@@ -8,8 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_protocol::{
-    Client, ClientError, FailingKind, Health, ProblemKind, Reason, Status, StoreEntry, StoreStatus,
-    SyncStatus, socket_path,
+    Client, ClientError, EXIT_ALREADY_RUNNING, FailingKind, Health, ProblemKind, Reason, Status,
+    StoreEntry, StoreStatus, SyncStatus, socket_path,
 };
 
 struct RunningAgent {
@@ -931,4 +931,36 @@ async fn a_torn_takeover_does_not_keep_the_agent_from_starting_nor_goes_unsaid()
         let status = client.status().await.unwrap();
         assert_eq!(status.health, Health::Ok, "{status:#?}");
     }
+}
+
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn an_agent_started_right_after_another_was_killed_starts() {
+    let d = dirs();
+    // Each Agent is killed while it starts other programs: one just
+    // started may hold the lock a moment longer than the Agent.
+    let children = [("FRIDRIVE_TEST_CHILDREN", "true")];
+    drop(start_with(&d.home, 60_000, &children).await);
+    for _ in 0..50 {
+        drop(start_with(&d.home, 60_000, &children).await);
+    }
+}
+
+#[tokio::test]
+async fn a_second_agent_beside_a_running_one_waits_a_little_and_says_so() {
+    let d = dirs();
+    let first = start(&d.home, 60_000).await;
+    let began = Instant::now();
+    let second = Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
+        .env("FRIDRIVE_HOME", &d.home)
+        .env("FRIDRIVE_LINKS", "direct")
+        .output()
+        .unwrap();
+    let took = began.elapsed();
+    assert_eq!(second.status.code(), Some(EXIT_ALREADY_RUNNING));
+    let said = String::from_utf8(second.stderr).unwrap();
+    assert!(said.contains("another Agent is already running"), "{said}");
+    // It waits about three seconds; a busy machine may make it more.
+    assert!(took >= Duration::from_secs(1), "gave up after {took:?}");
+    first.status().await;
 }
