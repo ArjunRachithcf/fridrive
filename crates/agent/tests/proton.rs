@@ -5665,6 +5665,8 @@ struct Unread {
     home: PathBuf,
     /// The first Version's pack.
     first: String,
+    /// The lost Device's Vault, as in the names of its Catalog Copies.
+    lost: String,
     /// What the Agent logs.
     log: PathBuf,
     _agent: RunningAgent,
@@ -5719,7 +5721,9 @@ impl Unread {
             .await
             .unwrap();
         // The Store is this Device's to check only once the code is typed.
-        spoil(&dirs, catalog_names(&dirs));
+        let names = catalog_names(&dirs);
+        let lost = writer(&names).to_owned();
+        spoil(&dirs, names);
         let code = recovered.takeover.expect("a takeover waiting").code;
         client.approve(&code, None).await.unwrap();
         every_version_has(&home, 2, 1).await;
@@ -5727,6 +5731,7 @@ impl Unread {
             dirs,
             home,
             first,
+            lost,
             log,
             _agent: agent,
         }
@@ -5788,8 +5793,8 @@ async fn a_catalog_copy_a_lost_device_left_half_put_costs_no_more_proton_checks(
     // The Device was lost while it put its Catalog Copy whole again: one of
     // the next generation's two parts is there.
     let half = |dirs: &Dirs, names: &[String]| {
-        let writer = names[0].split('-').nth(1).unwrap();
-        (dirs.proton()).join(format!("catalog-{writer}-00000099-000-001-002.pack"))
+        let lost = writer(names);
+        (dirs.proton()).join(format!("catalog-{lost}-00000099-000-001-002.pack"))
     };
     let t = Unread::recovered(|dirs, names| {
         std::fs::write(half(dirs, &names), b"half").unwrap();
@@ -5802,11 +5807,7 @@ async fn a_catalog_copy_a_lost_device_left_half_put_costs_no_more_proton_checks(
         .find(|name| name.contains("-00000099-"))
         .unwrap();
     std::fs::remove_file(t.dirs.proton().join(left)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while copies(&t.home).iter().sum::<usize>() != 1 {
-        assert!(Instant::now() < deadline, "the Copy still counts");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    one_lost(&t.home).await;
 }
 
 #[tokio::test]
@@ -5820,4 +5821,93 @@ async fn a_proton_store_none_of_whose_catalog_copies_reads_costs_no_more_checks(
     })
     .await;
     t.checks_tell_nothing("a Copy only it could read").await;
+}
+
+/// The id of the lost Device's Vault, as in the `names` of its Catalog
+/// Copies' packs.
+fn writer(names: &[String]) -> &str {
+    names[0].split('-').nth(1).unwrap()
+}
+
+/// Waits until one of the two Copies in Proton Drive is recorded lost.
+async fn one_lost(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies(home).iter().sum::<usize>() != 1 {
+        assert!(Instant::now() < deadline, "the Copy still counts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_copy_proton_fails_to_give_shows_it_failing_and_is_tried_less_often() {
+    let t = Unread::recovered(|dirs, names| {
+        std::fs::write(dirs.account.join("fail-download"), writer(&names)).unwrap();
+    })
+    .await;
+    std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
+    let failing = |s: &Status| {
+        let failing = proton_of(s).failing.as_ref();
+        failing.is_some_and(|f| f.why.contains("no answer"))
+    };
+    let mut client = t._agent.client().await;
+    status_until(&mut client, failing).await;
+
+    // Tried again 200 ms after it first failed, then twice as long each
+    // time: of five tries more the last comes 3.2 s after the fourth, and
+    // that 1.6 s after the third, where one every 200 ms would take 1 s.
+    let read = format!(
+        "filesystem download -f remove /my-files/FriDrive/catalog-{}",
+        t.lost
+    );
+    let refused = || runs(&t.dirs, &read);
+    let kept = t.home.join("checked-stores.json");
+    let store = store_of(&t.home, true).to_string();
+    let checked = kept_check(&kept, &store);
+    let (since, before, lists) = (Instant::now(), refused(), runs(&t.dirs, "filesystem list"));
+    while refused() < before + 5 {
+        assert!(since.elapsed() < Duration::from_secs(60), "not tried again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (took, listed) = (since.elapsed(), runs(&t.dirs, "filesystem list") - lists);
+    assert!(
+        took > Duration::from_millis(4_800) && listed <= 12,
+        "5 more tries and {listed} listings in {took:?}"
+    );
+    // No such check counts as done, and nothing is lost. It is said once.
+    assert_eq!(kept_check(&kept, &store), checked);
+    assert_eq!(copies(&t.home), [1, 1]);
+    assert!(failing(&client.status().await.unwrap()));
+    let said = std::fs::read_to_string(&t.log).unwrap();
+    assert_eq!(said.matches("cannot use Store").count(), 1, "{said}");
+
+    // Once it answers, the check goes through and finds the pack gone.
+    std::fs::remove_file(t.dirs.account.join("fail-download")).unwrap();
+    one_lost(&t.home).await;
+    status_until(&mut client, |s| proton_of(s).failing.is_none()).await;
+}
+
+#[tokio::test]
+async fn a_catalog_copy_of_its_own_half_put_does_not_put_a_proton_check_off() {
+    let t = Unread::recovered(|_, _| {}).await;
+    // This Device is putting its Catalog Copy whole: one of two parts is
+    // there. The lost Device's are read again, as it has one pack more.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let lost = t.lost.clone();
+    let own = loop {
+        let names = catalog_names(&t.dirs);
+        if let Some(name) = names.iter().find(|name| !name.contains(&lost)) {
+            break writer(std::slice::from_ref(name)).to_owned();
+        }
+        assert!(Instant::now() < deadline, "no Catalog Copy of its own");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    for part in [
+        format!("catalog-{own}-00000099-000-001-002.pack"),
+        format!("catalog-{lost}-00000000-000-001-001.pack"),
+    ] {
+        std::fs::write(t.dirs.proton().join(part), b"half").unwrap();
+    }
+    t.checked(2).await;
+    std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
+    one_lost(&t.home).await;
 }

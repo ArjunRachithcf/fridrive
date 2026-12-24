@@ -349,6 +349,18 @@ pub struct Found {
     pub left_out: Vec<String>,
 }
 
+impl Found {
+    /// What of `passed_over` is of other Vaults than `vault`.
+    pub fn passed_over_of_others(&self, vault: &[u8; 16]) -> Vec<String> {
+        // Each names its Vault.
+        let own = hex(vault);
+        (self.passed_over.iter())
+            .filter(|why| !why.contains(&own))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Every part of a Catalog Copy that `store` holds.
 fn held(store: &dyn Store) -> Result<Held> {
     let mut held = Held::new();

@@ -1054,15 +1054,13 @@ impl Shared {
         }
     }
 
-    /// `store` was listed whole by a check: used, unless a put to it
+    /// `store` answered a whole check: used, unless a put to it
     /// failed last and Copies still wait to be put there, which only a put
     /// the Store answers clears. So a Store that lists but takes no uploads
     /// stays failing, and becomes an Alert. Only the Jobs its worker would
     /// take up count: not those `passed_over`, nor those of a Version the
     /// Store holds a different pack for, which no put would clear.
     fn listed(&self, store: StoreId, passed_over: &HashMap<JobId, Instant>) {
-        // Listed, it is there, even while it takes no uploads.
-        self.health.store_seen(store);
         if self.health.put_failing(store) {
             let refused = self.refused_in(store);
             let waiting = (self.catalog.read(Jobs)).map_or(true, |jobs| {
@@ -4219,10 +4217,11 @@ impl Worker {
     fn check_due(&mut self, store: &Reached) -> Duration {
         if matches!(store, Reached::Proton(_)) {
             let left = self.shared.proton_due(self.store, self.check_every);
-            // A check that could not list the Store is tried again after
-            // `RETRY`, not at every step.
+            // A check the Store failed is tried again after `RETRY`, not at
+            // every step, and once the Store is not left out.
             return if left.is_zero() {
-                due(self.checked, self.shared.retry)
+                let out = self.shared.out_for(self.store).unwrap_or_default();
+                due(self.checked, self.shared.retry).max(out)
             } else {
                 left
             };
@@ -4598,6 +4597,11 @@ impl Worker {
                 return;
             }
         };
+        // Not once only listed: a Store that then fails to give a pack each
+        // time would be shown well, and tried again as if it first failed.
+        if whole {
+            self.shared.listed(record.store, &self.skipped);
+        }
         // A Proton check counts as done only once it went through and what
         // it found is recorded: one cut short is tried again after `RETRY`,
         // not a day later.
@@ -4662,7 +4666,8 @@ impl Worker {
                 return Ok((lost, false));
             }
         };
-        shared.listed(record.store, &self.skipped);
+        // Listed, it is there, even if it fails later in the check.
+        shared.health.store_seen(record.store);
         // Those waiting for their Catalog Copy too: one put again now
         // counts once it is there.
         let copies: Vec<&Placement> = placements
@@ -4813,16 +4818,25 @@ impl Worker {
             let (mut maps, passed_over) = match kept {
                 Some((_, maps)) => (maps, Vec::new()),
                 None => match catalog_copies(store, &shared.library_key) {
-                    Ok(found) => (
-                        found.copies.into_iter().map(|c| c.map).collect(),
-                        found.passed_over,
-                    ),
+                    // One of this Vault's own passed over, as while it is
+                    // put, hides nothing: its map is taken from the Vault.
+                    Ok(found) => {
+                        let passed_over = found.passed_over_of_others(&own.vault());
+                        let maps = found.copies.into_iter().map(|c| c.map).collect();
+                        (maps, passed_over)
+                    }
+                    Err(fridrive_store::Error::NoCatalogCopy(_)) if others.is_empty() => {
+                        (Vec::new(), Vec::new())
+                    }
                     // None of them reads: no Copy can be told now, and
                     // reading them again soon would not help.
                     Err(e @ fridrive_store::Error::NoCatalogCopy(_)) => {
                         (Vec::new(), vec![e.to_string()])
                     }
-                    Err(_) => return Ok((lost, false)),
+                    Err(e) => {
+                        shared.store_failed(record.store, store, &e);
+                        return Ok((lost, false));
+                    }
                 },
             };
             // Together with this Vault's own, as a Version may have some

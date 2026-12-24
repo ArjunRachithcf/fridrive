@@ -857,11 +857,13 @@ impl FromTwoDisks {
         let before = stores_of(&mut client, &tax).await;
         let (id, stores) = before.first_key_value().unwrap();
         assert_eq!((before.len(), stores.len()), (1, 2), "{before:?}");
+        // Before any pack of its own is put.
+        let packs = [&disk1, &disk2].map(|disk| data_packs(disk));
         // A File of its own, whose packs tell when a check has run.
         std::fs::write(new_watched.join("photo.jpg"), b"a photo".repeat(1000)).unwrap();
         client.add(&new_watched).await.unwrap();
         FromTwoDisks {
-            packs: [&disk1, &disk2].map(|disk| data_packs(disk)),
+            packs,
             id: id.clone(),
             disks: [disk1, disk2],
             tax,
