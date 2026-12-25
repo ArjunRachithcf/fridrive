@@ -417,7 +417,6 @@ impl Agent {
                 format!("`days` are 1 to {DAYS_MOST} times, the earliest first"),
             ));
         }
-        let here = self.here().await?;
         let done = |done: fridrive_catalog::Done| Done {
             from_ms: done.from_ms,
             versions: done.versions,
@@ -427,9 +426,15 @@ impl Agent {
             path: done.path,
             device: done.device.map(|d| d.to_string()),
         };
-        let activity = (here.catalog)
-            .read(fridrive_catalog::Activity { starts: days })
-            .map_err(internal)?;
+        let here = self.here().await?;
+        // After a first walk that is every File.
+        let activity = tokio::task::spawn_blocking(move || {
+            here.catalog
+                .read(fridrive_catalog::Activity { starts: days })
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
         to_value(Activity {
             all: done(activity.all),
             days: activity.spans.into_iter().map(done).collect(),

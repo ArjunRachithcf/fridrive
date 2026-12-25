@@ -883,6 +883,7 @@ async fn a_catalog_made_before_it_kept_who_recorded_a_copy_lost_finds_it_again()
     // As a Catalog made before it kept who last changed a Copy.
     // Nor who recorded a Version (#267).
     let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DROP INDEX versions_by_time", []).unwrap();
     for table in ["copies", "versions"] {
         db.execute(&format!("ALTER TABLE {table} DROP COLUMN recorded_by"), [])
             .unwrap();

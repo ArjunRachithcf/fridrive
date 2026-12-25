@@ -158,7 +158,7 @@ fn fri_week_shows_what_was_kept_day_by_day() {
     let _agent = start(&home);
     assert!(common::init(&home).status.success());
     let out = text(fri(&home, &["week"]).stdout);
-    assert_eq!(out, "Nothing was kept in the last seven days.\n");
+    assert_eq!(out, "Nothing was kept today or in the six days before.\n");
 
     let watched = std::fs::canonicalize(root.path()).unwrap().join("watched");
     std::fs::create_dir(&watched).unwrap();
@@ -167,7 +167,7 @@ fn fri_week_shows_what_was_kept_day_by_day() {
     let out = text(fri(&home, &["week"]).stdout);
     let done = "1 Version of 1 File kept, 1 File added";
     assert!(
-        out.starts_with(&format!("In the last seven days: {done}.\n  20")),
+        out.starts_with(&format!("Today and in the six days before: {done}.\n  20")),
         "{out}"
     );
     assert!(

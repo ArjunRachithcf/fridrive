@@ -1132,7 +1132,7 @@ impl sealed::Run for FilesFrom {
 
 /// What was recorded in the Library since the first of `starts`, and in each
 /// span from one of them to the next, the last still going on. They are in
-/// rising order, as the starts of days are.
+/// rising order, as the starts of days are, and at most `Activity::MOST`.
 pub struct Activity {
     pub starts: Vec<u64>,
 }
@@ -1168,70 +1168,139 @@ impl Query for Activity {}
 
 impl sealed::Run for Activity {
     type Output = ActivityOutput;
+    /// What it costs follows how much was recorded since the first start,
+    /// not how large the Library is: every write waits for it.
     fn run(&self, db: &Connection) -> Result<ActivityOutput> {
-        let ends = self.starts.iter().skip(1).copied().chain([u64::MAX]);
-        Ok(ActivityOutput {
-            all: match self.starts.first() {
-                Some(&from) => Done::between(db, from, u64::MAX)?,
-                None => Done::default(),
-            },
-            spans: (self.starts.iter().zip(ends))
-                .map(|(&from, to)| Done::between(db, from, to))
-                .collect::<Result<_>>()?,
-        })
+        let Some(&first) = self.starts.first() else {
+            return Ok(ActivityOutput {
+                all: Done::default(),
+                spans: vec![],
+            });
+        };
+        if self.starts.len() > Activity::MOST {
+            return Err(Error(format!("at most {} spans at once", Activity::MOST)));
+        }
+        let ms = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
+        let from = ms(first);
+        let all = self.starts.len();
+        // The one the time `at` is in, as all are in rising order.
+        let span = |at: i64| self.starts.partition_point(|&start| ms(start) <= at) - 1;
+        // Each span, and all of them together last.
+        let mut done: Vec<Done> = (self.starts.iter().chain([&first]))
+            .map(|&from_ms| Done {
+                from_ms,
+                ..Done::default()
+            })
+            .collect();
+        let mut devices: Vec<Option<Option<[u8; 32]>>> = vec![None; all + 1];
+        // Which of `done` the path of a File counts for, a bit for each.
+        let mut told: HashMap<[u8; 16], u64> = HashMap::new();
+
+        let mut stmt = db.prepare_cached(
+            "SELECT recorded_ms, file, recorded_by FROM versions WHERE recorded_ms >= ?1",
+        )?;
+        let mut rows = stmt.query([from])?;
+        while let Some(row) = rows.next()? {
+            let device: Option<[u8; 32]> = row.get(2)?;
+            let told = told.entry(row.get(1)?).or_default();
+            for n in [span(row.get(0)?), all] {
+                done[n].versions += 1;
+                done[n].files += u64::from(*told & 1 << n == 0);
+                *told |= 1 << n;
+                match &mut devices[n] {
+                    Some(one) if *one != device => *one = None,
+                    Some(_) => {}
+                    none => *none = Some(device),
+                }
+            }
+        }
+        for (done, device) in done.iter_mut().zip(devices) {
+            done.device = device.flatten().map(DeviceId);
+        }
+
+        let mut stmt = db.prepare_cached(
+            "SELECT added_at_ms FROM files WHERE added_at_ms >= ?1 AND path IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([from])?;
+        while let Some(row) = rows.next()? {
+            done[span(row.get(0)?)].added += 1;
+            done[all].added += 1;
+        }
+
+        let mut stmt = db.prepare_cached(
+            "SELECT trashed_ms, file FROM trash WHERE trashed_ms >= ?1 AND replaced = 0",
+        )?;
+        let mut rows = stmt.query([from])?;
+        while let Some(row) = rows.next()? {
+            for n in [span(row.get(0)?), all] {
+                done[n].trashed += 1;
+                if done[n].versions == 0 {
+                    *told.entry(row.get(1)?).or_default() |= 1 << n;
+                }
+            }
+        }
+
+        for (done, ends) in done.iter_mut().zip(ends_of(db, told, all + 1)?) {
+            done.path = ends.and_then(|(first, last)| {
+                let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
+                held_by_both(path(first), &path(last))
+            });
+        }
+        let all = done.pop().unwrap_or_default();
+        Ok(ActivityOutput { all, spans: done })
     }
 }
 
-impl Done {
-    fn between(db: &Connection, from: u64, to: u64) -> Result<Done> {
-        let ms = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
-        let span = params![ms(from), ms(to)];
-        // The first and the last path in order: what both start with, every
-        // path between them does.
-        type Ends = (Option<Vec<u8>>, Option<Vec<u8>>);
-        let (versions, files, paths, device): (i64, i64, Ends, Option<[u8; 32]>) = db
-            .prepare_cached(
-                "SELECT count(*), count(DISTINCT v.file),
-                        min(CASE WHEN f.path IS NULL THEN v.path ELSE f.path END),
-                        max(CASE WHEN f.path IS NULL THEN v.path ELSE f.path END),
-                        CASE WHEN count(v.recorded_by) = count(*)
-                              AND min(v.recorded_by) = max(v.recorded_by)
-                             THEN min(v.recorded_by) END
-                 FROM versions v JOIN files f ON f.id = v.file
-                 WHERE v.recorded_ms >= ?1 AND v.recorded_ms < ?2",
-            )?
-            .query_row(span, |r| {
-                Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?), r.get(4)?))
-            })?;
-        let added: i64 = db
-            .prepare_cached(
-                "SELECT count(*) FROM files
-                 WHERE added_at_ms >= ?1 AND added_at_ms < ?2 AND path IS NOT NULL",
-            )?
-            .query_row(span, |r| r.get(0))?;
-        let (trashed, gone): (i64, Ends) = db
-            .prepare_cached(
-                "SELECT count(*), min(f.path), max(f.path)
-                 FROM trash t JOIN files f ON f.id = t.file
-                 WHERE t.trashed_ms >= ?1 AND t.trashed_ms < ?2 AND t.replaced = 0",
-            )?
-            .query_row(span, |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
-        Ok(Done {
-            from_ms: from,
-            versions: versions as u64,
-            files: files as u64,
-            added: added as u64,
-            trashed: trashed as u64,
-            path: match if versions > 0 { paths } else { gone } {
-                (Some(first), Some(last)) => {
-                    let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
-                    held_by_both(path(first), &path(last))
-                }
-                _ => None,
-            },
-            device: device.map(DeviceId),
-        })
+impl Activity {
+    /// The most `starts` there can be.
+    pub const MOST: usize = 63;
+}
+
+/// The first and the last path in order.
+type Ends = Option<(Vec<u8>, Vec<u8>)>;
+
+/// The first and the last path, in order, of the Files in `told` with each
+/// of `count` bits: what both start with, every path between them does.
+fn ends_of(db: &Connection, mut told: HashMap<[u8; 16], u64>, count: usize) -> Result<Vec<Ends>> {
+    let mut ends: Vec<Ends> = vec![None; count];
+    let mut take = |path: Vec<u8>, bits: u64| {
+        for (n, ends) in ends.iter_mut().enumerate() {
+            if bits & 1 << n == 0 {
+                continue;
+            }
+            match ends {
+                None => *ends = Some((path.clone(), path.clone())),
+                Some((first, _)) if path < *first => first.clone_from(&path),
+                Some((_, last)) if path > *last => last.clone_from(&path),
+                Some(_) => {}
+            }
+        }
+    };
+    // Reading every path in order is many times faster for each than
+    // looking one up, so it is that once many are to be looked up.
+    let files: i64 = db.query_row("SELECT ifnull(max(rowid), 0) FROM files", [], |r| r.get(0))?;
+    if told.len() as i64 > files / 8 {
+        let mut stmt =
+            db.prepare_cached("SELECT id, path FROM files WHERE path IS NOT NULL ORDER BY path")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(bits) = told.remove(&row.get::<_, [u8; 16]>(0)?) {
+                take(row.get(1)?, bits);
+            }
+        }
     }
+    // One that joined another File has no path but its Versions'.
+    let mut stmt = db.prepare_cached(
+        "SELECT ifnull(path, (SELECT path FROM versions WHERE file = files.id
+                              ORDER BY seq DESC LIMIT 1))
+         FROM files WHERE id = ?1",
+    )?;
+    for (file, bits) in told {
+        if let Some(path) = stmt.query_row([file], |r| r.get(0)).optional()?.flatten() {
+            take(path, bits);
+        }
+    }
+    Ok(ends)
 }
 
 /// `first`, if `last` is the same, else the deepest folder that holds both.
@@ -2455,7 +2524,19 @@ impl Catalog {
         )?;
         // For `Activity`, which reads the Versions of a few days.
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS versions_by_time ON versions (recorded_ms)",
+            "CREATE INDEX IF NOT EXISTS versions_by_time
+             ON versions (recorded_ms, file, recorded_by)",
+            [],
+        )?;
+        // And the Files added and deleted in them.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS files_by_time ON files (added_at_ms)
+             WHERE path IS NOT NULL",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS trash_by_time ON trash (trashed_ms, file)
+             WHERE replaced = 0",
             [],
         )?;
         // A Catalog made before the change log: log what it holds.

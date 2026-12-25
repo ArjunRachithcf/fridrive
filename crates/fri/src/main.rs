@@ -147,8 +147,8 @@ commands:
                  over anything there; a Placeholder is read first from
                  a Store or downloaded from a Device that holds it, and
                  stays on this Device
-  week           show what was kept in the last seven days, on every
-                 Device, day by day
+  week           show what was kept today and in the six days before, on
+                 every Device, day by day
   versions <file>
                  list a File's Versions, oldest first
   review         list the questions FriDrive could not settle on its own,
@@ -1817,8 +1817,8 @@ async fn week() -> Result<(), Box<dyn std::error::Error>> {
 
 fn render_week(week: &Activity) -> String {
     let mut out = match done(&week.all) {
-        Some(all) => format!("In the last seven days: {all}.\n"),
-        None => return "Nothing was kept in the last seven days.\n".into(),
+        Some(all) => format!("Today and in the six days before: {all}.\n"),
+        None => return "Nothing was kept today or in the six days before.\n".into(),
     };
     for day in week.days.iter().rev() {
         let Some(what) = done(day) else { continue };

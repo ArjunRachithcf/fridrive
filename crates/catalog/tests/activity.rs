@@ -23,15 +23,14 @@ struct Device {
 }
 
 fn device(n: u8) -> Device {
+    on(Db::Memory, n)
+}
+
+fn on(db: Db, n: u8) -> Device {
     let clock = Arc::new(ManualClock(AtomicU64::new(0)));
     let library = LibraryId([3; 16]);
-    let catalog = Catalog::open(
-        Db::Memory,
-        library,
-        DeviceKey::from_bytes(&[n; 32]),
-        clock.clone(),
-    )
-    .unwrap();
+    let catalog =
+        Catalog::open(db, library, DeviceKey::from_bytes(&[n; 32]), clock.clone()).unwrap();
     Device {
         catalog,
         clock,
@@ -145,4 +144,112 @@ async fn versions_of_two_devices_name_neither_and_a_file_is_where_it_is_now() {
     assert_eq!((all.versions, all.files, all.added), (2, 1, 1));
     assert_eq!(all.path.as_deref(), Some(Path::new("/l/b.txt")));
     assert_eq!(all.device, None);
+}
+
+/// Records `files` Files with one Version each, in batches.
+async fn many(d: &Device, under: &str, ms: u64, files: usize) -> Vec<FileId> {
+    let ids: Vec<FileId> = (0..files).map(|_| FileId::new()).collect();
+    for (n, chunk) in ids.chunks(1_000).enumerate() {
+        let facts = (chunk.iter().enumerate())
+            .flat_map(|(i, &file)| added(file, &format!("{under}/{n}/{i}.jpg")))
+            .collect();
+        d.at(ms, facts).await;
+    }
+    ids
+}
+
+#[tokio::test]
+async fn many_files_at_once_are_told_as_a_few_are() {
+    let d = device(1);
+    // More of the Library than are looked up one by one.
+    let old = many(&d, "/l/old", 50, 30).await;
+    let new = many(&d, "/l/new", 100, 20).await;
+    d.at(150, vec![Fact::FileTrashed { file: old[7] }]).await;
+    let (all, days) = d.since(&[100, 140]);
+    assert_eq!((all.versions, all.files, all.added), (20, 20, 20));
+    assert_eq!(all.trashed, 1);
+    assert_eq!(all.path.as_deref(), Some(Path::new("/l/new/0")));
+    assert_eq!(days[0].files, new.len() as u64);
+    assert_eq!(days[1].versions, 0);
+    assert_eq!(days[1].path.as_deref(), Some(Path::new("/l/old/0/7.jpg")));
+    // Fewer.
+    d.at(200, vec![saved(old[3], "/l/old/0/3.jpg")]).await;
+    let (all, _) = d.since(&[200]);
+    assert_eq!(all.path.as_deref(), Some(Path::new("/l/old/0/3.jpg")));
+}
+
+/// Every write waits while the Catalog is read, so no query may go through
+/// the whole Library for what a few days hold.
+#[tokio::test]
+async fn a_catalog_made_before_the_indexes_gets_them_and_reads_only_the_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("catalog.db");
+    let open = || on(Db::File(file.clone()), 1);
+    let d = open();
+    many(&d, "/l", 100, 3).await;
+    drop(d);
+    // As an older Agent made it.
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX versions_by_time; DROP INDEX files_by_time; DROP INDEX trash_by_time;",
+        )
+        .unwrap();
+    let (all, _) = open().since(&[100]);
+    assert_eq!((all.versions, all.added), (3, 3));
+    let db = rusqlite::Connection::open(&file).unwrap();
+    for (query, index) in [
+        (
+            "SELECT recorded_ms, file, recorded_by FROM versions WHERE recorded_ms >= ?1",
+            "COVERING INDEX versions_by_time",
+        ),
+        (
+            "SELECT added_at_ms FROM files WHERE added_at_ms >= ?1 AND path IS NOT NULL",
+            "INDEX files_by_time",
+        ),
+        (
+            "SELECT trashed_ms, file FROM trash WHERE trashed_ms >= ?1 AND replaced = 0",
+            "INDEX trash_by_time",
+        ),
+    ] {
+        let plan: String = db
+            .query_row(&format!("EXPLAIN QUERY PLAN {query}"), [0], |r| r.get(3))
+            .unwrap();
+        assert!(plan.starts_with("SEARCH") && plan.contains(index), "{plan}");
+    }
+}
+
+/// Prints how long a week takes in a Library of 300,000 Files on disk. Run
+/// with `cargo test --release -p fridrive-catalog --test activity --
+/// --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a benchmark: the query plans above catch a lost index"]
+async fn benchmark_a_week_of_a_large_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = on(Db::File(dir.path().join("catalog.db")), 1);
+    let files = many(&d, "/l", 1_000, 300_000).await;
+    let week = |from: u64| (0..7).map(|day| from + day).collect::<Vec<_>>();
+    let time = |what: &str, from: u64| {
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let (all, _) = d.since(&week(from));
+            eprintln!("{what}: {:?}, {} Versions", start.elapsed(), all.versions);
+        }
+    };
+    time("nothing this week", 2_000);
+    time("all on its first day", 1_000);
+    let some = |n: usize, ms| {
+        let facts = files.iter().take(n).map(|&f| saved(f, "/l/x")).collect();
+        d.at(ms, facts)
+    };
+    some(1_000, 3_000).await;
+    time("1,000 saved this week", 3_000);
+    d.at(
+        4_000,
+        (files.iter().take(9_000))
+            .map(|&file| Fact::FileTrashed { file })
+            .collect(),
+    )
+    .await;
+    time("9,000 deleted this week", 4_000);
 }
