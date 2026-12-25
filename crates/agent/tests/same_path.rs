@@ -854,3 +854,66 @@ async fn a_file_whose_note_was_lost_still_asks_once_another_device_changed_it() 
     let question = a.client().await.review().await.unwrap().questions.remove(0);
     assert_eq!((question.found.size, question.there_first.size), (31, 23));
 }
+
+/// The ids and paths of what the Trash lists.
+async fn in_trash(agent: &RunningAgent) -> Vec<(String, PathBuf)> {
+    let listed = agent.client().await.trash(None).await.unwrap().files;
+    listed.into_iter().map(|f| (f.id, f.path)).collect()
+}
+
+/// #356, over a sync: a File deleted on one Device stays in the Trash on
+/// both when the other Device renames another File to its path, also once a
+/// new file is saved there on the first: that one is asked about.
+#[tokio::test]
+async fn a_file_in_the_trash_stays_there_when_another_device_renames_one_to_its_path() {
+    let dirs = dirs(2);
+    // Both would watch the one folder, so B does once A has stopped.
+    let mut agents = library(&dirs, b"deleted on A").await;
+    let (b, a) = (agents.pop().unwrap(), agents.pop().unwrap());
+    let gone = a.files().await.remove(0).id;
+    std::fs::remove_file(notes(&dirs)).unwrap();
+    for agent in [&a, &b] {
+        wait_until("the File is in the Trash", async || {
+            in_trash(agent).await == [(gone.clone(), notes(&dirs))]
+        })
+        .await;
+    }
+    drop(a);
+
+    let other = dirs.watched.join("other.txt");
+    std::fs::write(&other, "B's other file").unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    let moved = b.files().await.remove(0).id;
+    std::fs::rename(&other, notes(&dirs)).unwrap();
+    wait_until("the move is recorded", async || {
+        b.files().await[0].path == notes(&dirs)
+    })
+    .await;
+    assert_eq!(in_trash(&b).await, [(gone.clone(), notes(&dirs))]);
+
+    // The folder is away while A takes in the move, so that neither Device
+    // sees anything deleted or saved in it.
+    let away = dirs.watched.with_extension("away");
+    std::fs::rename(&dirs.watched, &away).unwrap();
+    let a = start(&dirs.homes[0]).await;
+    wait_until("the move reached A", async || {
+        let seen = a.client().await.versions_by_id(&moved).await;
+        seen.is_ok_and(|v| v.path == notes(&dirs))
+    })
+    .await;
+    assert_eq!(in_trash(&a).await, [(gone.clone(), notes(&dirs))]);
+    drop(b);
+
+    // As A's disk is then: another file, saved where A deleted the first.
+    std::fs::remove_file(away.join("notes.txt")).unwrap();
+    std::fs::write(away.join("notes.txt"), "saved anew on A").unwrap();
+    std::fs::rename(&away, &dirs.watched).unwrap();
+    a.client().await.add(&dirs.watched).await.unwrap();
+    wait_until("A asks about its file", async || {
+        a.status().await.questions == 1
+    })
+    .await;
+    assert_eq!(in_trash(&a).await, [(gone.clone(), notes(&dirs))]);
+    let kept = a.client().await.versions_by_id(&gone).await.unwrap();
+    assert_eq!(kept.versions.len(), 1, "no other file's contents");
+}

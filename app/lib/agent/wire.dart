@@ -658,7 +658,7 @@ class SamePath {
   final Newest thereFirst;
 
   /// The id of the File that was there first, and where it is; null once
-  /// another took its path.
+  /// another took its path, so that it is in the Trash.
   final String thereFirstFile;
   final WirePath? thereFirstPath;
 

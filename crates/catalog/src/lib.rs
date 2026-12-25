@@ -320,7 +320,8 @@ pub enum Fact {
     /// A File appeared at `path` (see `FileAt` for which paths are accepted
     /// and how they are compared). Recording the same `file` at the same
     /// path again changes nothing; the same `file` at a different path, or a
-    /// different File at a path another File holds, is an error.
+    /// different File at a path another File not in the Trash holds, is an
+    /// error.
     FileAdded { file: FileId, path: PathBuf },
     /// A File appeared at `path` on this Device where the Catalog holds
     /// `beside`, a File this Device never held, with other contents
@@ -341,8 +342,9 @@ pub enum Fact {
     /// one already answered, is an error.
     Answered { file: FileId, answer: Answer },
     /// A File was renamed or moved; it keeps its identity. `path` follows
-    /// the rules on `FileAt`. A File already at `path` is no longer at any
-    /// path; it keeps its Versions.
+    /// the rules on `FileAt`. A File already at `path` goes to the Trash,
+    /// as if deleted, unless it is moved itself after that; one in the
+    /// Trash already stays there, with its path.
     /// Moving a File the Catalog does not know is an error.
     FileMoved { file: FileId, path: PathBuf },
     /// A new, unchangeable Version of a File. `content` is the opaque blob the
@@ -359,11 +361,13 @@ pub enum Fact {
         modified_ms: u64,
     },
     /// A File was deleted: it goes to the Trash. It keeps its path and its
-    /// Versions, so it can be put back where it was. Trashing a File already
-    /// in the Trash changes nothing; it keeps the time it was first trashed.
+    /// Versions, whatever takes that path later, so it can be put back where
+    /// it was. Trashing a File already in the Trash changes nothing; it keeps
+    /// the time it was first trashed.
     FileTrashed { file: FileId },
-    /// A File in the Trash is back. Putting back a File that is not in the
-    /// Trash changes nothing.
+    /// A File in the Trash is back, at the path it kept, or beside it if
+    /// another File took that path since. Putting back a File that is not in
+    /// the Trash changes nothing.
     FilePutBack { file: FileId },
     /// A new Store. Recording the same Store again changes nothing; its id
     /// with another kind, or a second Store of the same kind for the same
@@ -564,8 +568,7 @@ mod sealed {
 }
 
 /// How many Devices, Files and Versions the Library has. Every File counts,
-/// including one in the Trash or no longer at any path: it still has its
-/// Versions. A File that joined another (`Answer::SameFile`) is that File.
+/// including one in the Trash: it still has its Versions. A File that joined another (`Answer::SameFile`) is that File.
 pub struct Summary;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,7 +783,8 @@ pub enum Stopped {
 }
 
 /// The File now at this path, if any. A File in the Trash keeps its path,
-/// so it is found here too; `Get` tells whether it is in the Trash.
+/// so it is found here too, if no other has that path since, and of several
+/// the last to go there; `Get` tells whether it is in the Trash.
 ///
 /// Every path given to the Catalog must be absolute and must not contain
 /// `..`; any other path is refused. Callers pass the spelling the file
@@ -990,8 +994,9 @@ pub struct Get(pub FileId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {
-    /// Where it is, in canonical form; `None` once another File moved onto
-    /// its path.
+    /// Where it is, or was when it went to the Trash, in canonical form;
+    /// `None` only for one with no Version from a Catalog older than the
+    /// change log.
     pub path: Option<PathBuf>,
     /// When it went to the Trash, by the Catalog's clock, if it is there.
     pub trashed_ms: Option<u64>,
@@ -1062,8 +1067,7 @@ impl sealed::Run for Files {
 /// Files share a path while the Review queue asks about them): those
 /// just past `after`, a path as `Listed` gives it and its File, keeping
 /// only those whose path holds `query` whatever its case, at most `most`.
-/// With `trashed`, the Files in the Trash that still have their path
-/// instead.
+/// With `trashed`, the Files in the Trash instead, each at the path it kept.
 /// It reads no further than it keeps, so a part costs what it holds and
 /// the rows it skips for `query`, not the whole Library.
 pub struct FilesFrom {
@@ -1125,7 +1129,7 @@ impl sealed::Run for FilesFrom {
 
 /// The Review queue: every question waiting for the user, oldest first.
 /// For now each asks whether two Files found at one path are one File
-/// (`FileAddedBeside`, ADR 0011).
+/// (`FileAddedBeside`, ADR 0011), but for one another File replaced since.
 pub struct ReviewQueue;
 
 /// Two Files found at one path; `Fact::Answered` answers it.
@@ -1152,6 +1156,8 @@ impl sealed::Run for ReviewQueue {
             "SELECT asked.file, asked.beside, files.path, asked.device, asked.asked_ms
              FROM asked JOIN files ON files.id = asked.file
              WHERE asked.answer IS NULL AND files.path IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM trash
+                               WHERE trash.file = asked.file AND trash.replaced != 0)
              ORDER BY asked.rowid",
         )?;
         Ok(stmt
@@ -1184,7 +1190,8 @@ pub struct Outlook {
     pub on_top: Option<VersionId>,
     /// Where the File found second is.
     pub path: Option<PathBuf>,
-    /// Where the File there first is; `None` once another took its path.
+    /// Where the File there first is; `None` once another took its path, so
+    /// that it is in the Trash.
     pub there_first_path: Option<PathBuf>,
     /// Where the File found second would be, were they two; `None` if it
     /// stays where it is.
@@ -1775,18 +1782,36 @@ fn shown(path: &[u8]) -> String {
 }
 
 /// The File at a canonical path, if any: of two there (`FileAddedBeside`),
-/// the first.
+/// the first; with only Files in the Trash there, the last to go there.
 fn holder(db: &Connection, path: &[u8]) -> Result<Option<FileId>> {
     Ok(db
-        .prepare_cached("SELECT id FROM files WHERE path = ?1 ORDER BY rowid LIMIT 1")?
+        .prepare_cached(
+            "SELECT id FROM files LEFT JOIN trash ON trash.file = files.id
+             WHERE path = ?1
+             ORDER BY trashed_ms IS NOT NULL, trashed_ms DESC, trash.rowid DESC, files.rowid
+             LIMIT 1",
+        )?
         .query_row([path], |r| r.get(0).map(FileId))
         .optional()?)
 }
 
-/// Every File at a canonical path, the first first.
+/// Every File at a canonical path, in the Trash or not, the first first.
 fn holders(db: &Connection, path: &[u8]) -> Result<Vec<FileId>> {
     Ok(db
         .prepare_cached("SELECT id FROM files WHERE path = ?1 ORDER BY rowid")?
+        .query_map([path], |r| r.get(0).map(FileId))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every File at a canonical path but those in the Trash, which keep no
+/// other from it, the first first.
+fn in_use_at(db: &Connection, path: &[u8]) -> Result<Vec<FileId>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT id FROM files WHERE path = ?1
+               AND NOT EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+             ORDER BY rowid",
+        )?
         .query_map([path], |r| r.get(0).map(FileId))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -1957,8 +1982,9 @@ impl Catalog {
              );
              CREATE TABLE IF NOT EXISTS files (
                  id BLOB PRIMARY KEY,
-                 -- NULL once another File moved onto it. Two Files share a
-                 -- path only while the Review queue asks about them.
+                 -- NULL once it joined another File. Two Files not in the
+                 -- Trash share a path only while the Review queue asks
+                 -- about them.
                  path BLOB,
                  added_at_ms INTEGER NOT NULL,
                  held_by BLOB            -- see `FileRecord::held_by`
@@ -1976,7 +2002,10 @@ impl Catalog {
              );
              CREATE TABLE IF NOT EXISTS trash (
                  file BLOB PRIMARY KEY REFERENCES files (id),
-                 trashed_ms INTEGER NOT NULL
+                 trashed_ms INTEGER NOT NULL,
+                 -- 0 deleted; else another File was moved over it, and it
+                 -- is back once moved itself (`apply::REPLACED`).
+                 replaced INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS stores (
                  id BLOB PRIMARY KEY,
@@ -2248,6 +2277,22 @@ impl Catalog {
             let tx = writing_unchecked(&conn)?;
             tx.execute_batch(
                 "ALTER TABLE versions ADD COLUMN recorded_by BLOB;
+                 DELETE FROM rewind_upto;",
+            )?;
+            tx.commit()?;
+        }
+        // A Catalog made when a File another was moved over had no path,
+        // so that no list had it, though it was in the Trash (#356): the
+        // tables are built again from the log, as above.
+        let has_replaced: bool = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('trash') WHERE name = 'replaced'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_replaced {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch(
+                "ALTER TABLE trash ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;
                  DELETE FROM rewind_upto;",
             )?;
             tx.commit()?;

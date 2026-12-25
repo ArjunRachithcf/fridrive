@@ -326,7 +326,8 @@ void main() {
     expect(
       find.textContaining(
         'The one from studio keeps the name plan (conflict).odt; another file '
-        'took the place of the one from this device',
+        'took the place of the one from this device, so that one is in the '
+        'Trash.',
       ),
       findsOne,
     );
