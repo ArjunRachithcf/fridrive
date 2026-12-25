@@ -1101,6 +1101,12 @@ async fn a_restore_puts_back_a_deleted_file_that_is_still_on_this_disk() {
     let again = b.client().await.restore_as(by_id).await.unwrap();
     assert!(!again.put_back && again.already_newest);
     assert_eq!(versions_of(&b, &notes(&dirs)).await, vec![5]);
+    // And it can be deleted here too.
+    std::fs::remove_file(notes(&dirs)).unwrap();
+    wait_until("B's deletion is recorded", async || {
+        in_trash(&b).await.len() == 1
+    })
+    .await;
 }
 
 /// #372: A deleted the File and has another at its path since, while B still
@@ -1155,8 +1161,19 @@ async fn a_deleted_file_on_this_disk_whose_path_was_taken_is_restored_once_renam
     assert_eq!(b.files().await.len(), 2);
 }
 
-/// The notes of an Agent from before #372 do not say what was deleted here:
-/// a File whose path was seen gone is taken for that, as it was then.
+/// Makes the notes of a stopped Agent those of one from before #372, which
+/// do not say what was deleted here nor which Version a file holds.
+fn notes_of_an_older_agent(home: &Path) {
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    index
+        .execute_batch(
+            "ALTER TABLE seen DROP COLUMN deleted; ALTER TABLE seen DROP COLUMN version;",
+        )
+        .unwrap();
+}
+
+/// A File whose path such an Agent saw gone was deleted here if its file is
+/// not there as it was.
 #[tokio::test]
 async fn a_file_deleted_before_an_upgrade_is_back_when_saved_again_after_it() {
     let dirs = dirs(1);
@@ -1167,13 +1184,7 @@ async fn a_file_deleted_before_an_upgrade_is_back_when_saved_again_after_it() {
     })
     .await;
     drop(agent);
-    let index = rusqlite::Connection::open(dirs.homes[0].join("folders.sqlite")).unwrap();
-    index
-        .execute_batch(
-            "ALTER TABLE seen DROP COLUMN deleted; ALTER TABLE seen DROP COLUMN version;",
-        )
-        .unwrap();
-    drop(index);
+    notes_of_an_older_agent(&dirs.homes[0]);
     std::fs::write(notes(&dirs), "first").unwrap();
 
     let agent = start(&dirs.homes[0]).await;
@@ -1182,4 +1193,148 @@ async fn a_file_deleted_before_an_upgrade_is_back_when_saved_again_after_it() {
     })
     .await;
     assert_eq!(versions_of(&agent, &notes(&dirs)).await, vec![5]);
+}
+
+/// Both Agents are updated while neither disk is there: B's untouched file
+/// puts nothing back, and A, which deleted it, does not do so again.
+#[tokio::test]
+async fn an_upgrade_with_the_disk_out_neither_puts_back_nor_deletes_again() {
+    let dirs = dirs(2);
+    let Deleted {
+        a,
+        b,
+        a_disk,
+        b_disk,
+        id,
+    } = deleted_on_a(&dirs, None, async |_| {}).await;
+    // One after the other, so each knows where the other is.
+    drop(a);
+    notes_of_an_older_agent(&dirs.homes[0]);
+    let a = start(&dirs.homes[0]).await;
+    wait_synced(&a, &b).await;
+    drop(b);
+    notes_of_an_older_agent(&dirs.homes[1]);
+    let b = start(&dirs.homes[1]).await;
+    wait_synced(&a, &b).await;
+    drop(a);
+    std::fs::rename(&b_disk, &dirs.watched).unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    assert_eq!(in_trash(&b).await, [(id, notes(&dirs))]);
+
+    std::fs::write(notes(&dirs), "edited on B").unwrap();
+    wait_until("the edit puts it back", async || {
+        in_trash(&b).await.is_empty()
+    })
+    .await;
+    std::fs::rename(&dirs.watched, &b_disk).unwrap();
+    wait_missing(&b).await;
+    let a = start(&dirs.homes[0]).await;
+    wait_until("A hears of the edit", async || {
+        in_trash(&a).await.is_empty()
+    })
+    .await;
+    drop(b);
+    std::fs::rename(&a_disk, &dirs.watched).unwrap();
+    a.client().await.add(&dirs.watched).await.unwrap();
+    assert_eq!(in_trash(&a).await, []);
+}
+
+/// #372: B had an older Version than A's last. Its file is changed to be
+/// like that one, which is an edit as any other.
+#[tokio::test]
+async fn a_deleted_file_changed_to_be_as_its_newest_version_is_back() {
+    let dirs = dirs(2);
+    let Deleted {
+        a, b, b_disk, id, ..
+    } = deleted_on_a(&dirs, Some(b"second, saved on A"), async |_| {}).await;
+    drop(a);
+    std::fs::rename(&b_disk, &dirs.watched).unwrap();
+    b.client().await.add(&dirs.watched).await.unwrap();
+    assert_eq!(in_trash(&b).await.len(), 1);
+    std::fs::write(notes(&dirs), "second, saved on A").unwrap();
+    wait_until("the edit puts it back", async || {
+        in_trash(&b).await.is_empty()
+    })
+    .await;
+    assert_eq!(b.files().await[0].id, id);
+    assert_eq!(versions_of(&b, &notes(&dirs)).await, vec![5, 18]);
+}
+
+/// Deleted, then written at its path again for longer than a file is given
+/// to settle, as by a slow copy, and deleted before it was read.
+#[tokio::test]
+async fn a_deleted_file_being_written_again_and_deleted_is_in_the_trash() {
+    use std::io::Write;
+    let dirs = dirs(1);
+    let agent = library(&dirs, b"first").await.pop().unwrap();
+    std::fs::remove_file(notes(&dirs)).unwrap();
+    wait_until("the File is in the Trash", async || {
+        in_trash(&agent).await.len() == 1
+    })
+    .await;
+    let mut copy = std::fs::File::create(notes(&dirs)).unwrap();
+    wait_until("the File is back while it is written", async || {
+        copy.write_all(&[7; 4096]).unwrap();
+        in_trash(&agent).await.is_empty()
+    })
+    .await;
+    std::fs::remove_file(notes(&dirs)).unwrap();
+    wait_until("the File is in the Trash again", async || {
+        in_trash(&agent).await.len() == 1
+    })
+    .await;
+    assert_eq!(agent.status().await.versions, 1, "it was never read");
+}
+
+/// The same, once found settled: gone, or changed again and then gone, by
+/// the time it is read. Another File's move, recorded first, waits for the
+/// Catalog and holds the Agent until then.
+#[tokio::test]
+async fn a_deleted_file_saved_again_and_gone_as_it_is_read_is_in_the_trash() {
+    for changed in [false, true] {
+        let dirs = dirs(1);
+        let agent = library(&dirs, b"first").await.pop().unwrap();
+        std::fs::write(dirs.watched.join("other.txt"), "other").unwrap();
+        wait_until("the other is recorded", async || {
+            agent.files().await.len() == 2
+        })
+        .await;
+        std::fs::remove_file(notes(&dirs)).unwrap();
+        wait_until("the File is in the Trash", async || {
+            in_trash(&agent).await.len() == 1
+        })
+        .await;
+        let there = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        let held =
+            rusqlite::Connection::open_with_flags(dirs.homes[0].join("library.sqlite"), there)
+                .unwrap();
+        held.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let moved = dirs.watched.join("moved.txt");
+        std::fs::rename(dirs.watched.join("other.txt"), &moved).unwrap();
+        std::fs::write(notes(&dirs), "saved again").unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        match changed {
+            true => std::fs::write(notes(&dirs), "saved again, then more").unwrap(),
+            false => std::fs::remove_file(notes(&dirs)).unwrap(),
+        }
+        held.execute_batch("ROLLBACK").unwrap();
+        wait_until("the move is recorded", async || {
+            agent.files().await.iter().any(|f| f.path == moved)
+        })
+        .await;
+        if changed {
+            wait_until("the File is back", async || {
+                in_trash(&agent).await.is_empty()
+            })
+            .await;
+            std::fs::remove_file(notes(&dirs)).unwrap();
+        }
+        wait_until("the File is in the Trash again", async || {
+            in_trash(&agent).await.len() == 1
+        })
+        .await;
+        if !changed {
+            assert_eq!(agent.status().await.versions, 2, "it was never read");
+        }
+    }
 }
