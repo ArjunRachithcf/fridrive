@@ -286,7 +286,10 @@ async fn a_store_is_retired_at_the_cost_the_person_saw_or_not_at_all() {
     assert_eq!(client.cost(&of).await.unwrap(), seen);
 
     std::fs::write(dirs.watched.join("later.pdf"), b"later").unwrap();
-    let now = cost_until(&mut client, &of, |c| c.copies == 2).await;
+    // The new Copy counts only once the Store holds the Catalog Copy that
+    // reads it (#197); its File is then short without it, a cost of its own.
+    let settled = |c: &Cost| (c.copies, c.files_short) == (2, 2);
+    let now = cost_until(&mut client, &of, settled).await;
     let retire = |seen: &str| RemoveStore {
         store: store.clone(),
         lost: false,
