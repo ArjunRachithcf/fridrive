@@ -762,6 +762,18 @@ fn volume_of(_path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// The volume id of the file at `path`, or `noted` when the file that looks
+/// like `stat` is not there any more: the id asked for is then not its own.
+/// That is seen after asking, so a disk changed meanwhile is never mistaken
+/// for another, though it may get the same device number.
+fn volume_with(path: &Path, stat: Stat, noted: Option<Volume>) -> Option<Volume> {
+    let volume = volume_of(path);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if Stat::of(&meta) == stat => volume,
+        _ => noted,
+    }
+}
+
 /// The volume id of the nearest of `path` and the folders above it that
 /// is there.
 fn volume_of_nearest(path: &Path) -> Option<Vec<u8>> {
@@ -1921,10 +1933,13 @@ impl Source {
                 && (moved
                     || (seen.path.as_deref() == Some(path) && seen.changed_ns == stat.changed_ns))
         });
+        // As last seen: a file moved by its inode is on the volume it was on.
+        let noted = seen.and_then(|seen| seen.volume);
         if unchanged {
+            let volume = volume_with(path, stat, noted);
             self.record(facts)?;
             self.deferred.remove(path);
-            self.remember(file.expect("seen"), path, stat)?;
+            self.remember(file.expect("seen"), path, stat, volume)?;
             return Ok(Settled::Yes);
         }
 
@@ -1937,13 +1952,14 @@ impl Source {
             // download or a copy is still writing it. Its move, if any, is
             // recorded now, with a change time that makes the next look
             // read it.
+            let volume = volume_with(path, stat, noted);
             self.record(facts)?;
             if let (Some(file), true) = (file, moved) {
                 let unread = Stat {
                     changed_ns: -1,
                     ..stat
                 };
-                self.remember(file, path, unread)?;
+                self.remember(file, path, unread, volume)?;
             }
             self.later.insert(path.to_owned());
             return Ok(Settled::Later);
@@ -1987,6 +2003,8 @@ impl Source {
             .write(&key, content)
             .map_err(|e| e.to_string())?;
         let written = crate::get::Written::new(self.vault.clone(), stored.clone());
+        // The volume first, so it is that of this file if it is still there.
+        let volume = volume_of(path);
         let after = std::fs::symlink_metadata(path).map(|m| Stat::of(&m));
         if after.ok() != Some(stat) {
             // Changed while it was read, so the read may be torn; the next
@@ -2018,7 +2036,7 @@ impl Source {
 
         let file = match file {
             Some(file) if unnoted && last.as_ref() == Some(&stored) => {
-                return self.join(file, path, stat, facts, &written);
+                return self.join(file, path, stat, volume, facts, &written);
             }
             Some(beside) if elsewhere => {
                 let file = FileId::new();
@@ -2061,7 +2079,7 @@ impl Source {
             written.discard();
         }
         self.record(facts)?;
-        self.remember(file, path, stat)?;
+        self.remember(file, path, stat, volume)?;
         Ok(Settled::Yes)
     }
 
@@ -2074,6 +2092,7 @@ impl Source {
         file: FileId,
         path: &Path,
         stat: Stat,
+        volume: Option<Volume>,
         mut facts: Vec<Fact>,
         written: &crate::get::Written,
     ) -> Result<Settled, String> {
@@ -2089,7 +2108,7 @@ impl Source {
             facts.push(Fact::FilePutBack { file });
         }
         self.record(facts)?;
-        self.remember(file, path, stat)?;
+        self.remember(file, path, stat, volume)?;
         Ok(Settled::Yes)
     }
 
@@ -2208,13 +2227,16 @@ impl Source {
             .map_err(|e| e.to_string())
     }
 
-    /// Notes that `file` is recorded at `path` and looks like `stat`.
-    fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
-        // Asked of a folder above it on the same file system if the file was
-        // deleted since: with no volume noted, it would never go to the Trash.
-        let volume = (path.ancestors())
-            .take_while(|p| std::fs::symlink_metadata(p).map_or(true, |m| m.dev() == stat.dev))
-            .find_map(volume_of);
+    /// Notes that `file` is recorded at `path`, looks like `stat` and is on
+    /// `volume`, asked before it was recorded (`volume_with`): once it is, the
+    /// file may be deleted, or its disk be taken out and another put there.
+    fn remember(
+        &mut self,
+        file: FileId,
+        path: &Path,
+        stat: Stat,
+        volume: Option<Volume>,
+    ) -> Result<(), String> {
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
         let (dev, ino) = (stat.dev as i64, stat.ino as i64);
         let tx = self.index.transaction().map_err(|e| e.to_string())?;
@@ -2358,7 +2380,6 @@ impl Source {
             }
         }
         let mut names = Names::default();
-        let mut volumes: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
         let gone: Vec<([u8; 16], Row)> = rows
             .into_iter()
             .filter(|(_, (path, volume, ..))| {
@@ -2371,12 +2392,9 @@ impl Source {
                 let Some(volume) = volume else {
                     return false; // unsure
                 };
-                let dir = path.parent().unwrap_or(path).to_owned();
-                gone && volumes
-                    .entry(dir)
-                    .or_insert_with_key(|dir| volume_of_nearest(dir))
-                    .as_ref()
-                    == Some(volume)
+                // Asked for each once it is gone, never kept from a file before
+                // it: its disk may have been taken out since.
+                gone && volume_of_nearest(path).as_ref() == Some(volume)
             })
             .collect();
         let inode = |(dev, ino): (i64, i64)| (dev as u64, ino as u64);
@@ -2661,6 +2679,8 @@ impl Source {
         }
 
         let stat = self.write_back(&path, chosen, &root, on_disk)?;
+        let noted = self.seen(file)?.and_then(|seen| seen.volume);
+        let volume = volume_with(&path, stat, noted);
         let mut facts = Vec::new();
         if trashed {
             facts.push(Fact::FilePutBack { file });
@@ -2687,7 +2707,7 @@ impl Source {
             restored.newest = Some(version.to_string());
         }
         self.record(facts)?;
-        self.remember(file, &path, stat)?;
+        self.remember(file, &path, stat, volume)?;
         // Restored where nothing is recorded, it is `unrecorded` again.
         if let Some(excluded) = self.excluded_above(&path) {
             self.skip(excluded);

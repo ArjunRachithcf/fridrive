@@ -1001,6 +1001,92 @@ fn size_below(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Writes `path` and holds the Agent between reading it and noting it, until
+/// what is returned is rolled back: it waits for another that writes the
+/// Catalog.
+async fn held_while_recording(home: &Path, path: &Path) -> rusqlite::Connection {
+    let there = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let catalog =
+        rusqlite::Connection::open_with_flags(home.join("library.sqlite"), there).unwrap();
+    catalog.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let before = size_below(&home.join("vault"));
+    std::fs::write(path, "a").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while size_below(&home.join("vault")) == before {
+        assert!(Instant::now() < deadline, "never read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    catalog
+}
+
+/// A disk taken out at the very moment a file on it is recorded, and another
+/// put in its place, which gets its device number: the file is on the first
+/// one, so it is missing, not deleted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_swapped_while_its_file_is_recorded_is_not_taken_for_the_other() {
+    // Disks can be mounted only in a namespace of its own.
+    let mut inside = Command::new("unshare");
+    inside.args(["--user", "--map-root-user", "--mount"]);
+    if !inside
+        .arg("true")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(std::env::var_os("CI").is_none(), "no namespace on CI");
+        eprintln!("not tested: this system gives no namespace to mount in");
+        return;
+    }
+    let out = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "in_a_namespace_a_disk_is_swapped", "--ignored"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run by the test above, in a namespace"]
+async fn in_a_namespace_a_disk_is_swapped() {
+    use std::os::unix::fs::MetadataExt;
+    let run = |program: &str, args: &[&str]| {
+        let status = Command::new(program).args(args).status().unwrap();
+        assert!(status.success(), "{program} {args:?}");
+    };
+    let (_root, home, folder) = dirs();
+    let disk = folder.join("disk");
+    let at = disk.to_str().unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    run("mount", &["-t", "tmpfs", "first", at]);
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    let held = held_while_recording(&home, &disk.join("a.txt")).await;
+    let first = std::fs::metadata(&disk).unwrap().dev();
+    // The lowest free number is given, which another mount may take first.
+    for _ in 0..20 {
+        run("umount", &[at]);
+        run("mount", &["-t", "tmpfs", "second", at]);
+        if std::fs::metadata(&disk).unwrap().dev() == first {
+            break;
+        }
+    }
+    assert_eq!(std::fs::metadata(&disk).unwrap().dev(), first);
+    held.execute_batch("ROLLBACK").unwrap();
+
+    agent.wait_for(1, 1).await;
+    agent.client().await.add(&folder).await.unwrap();
+    wait_for_paths(&agent, &folder, &["disk/a.txt"]).await;
+}
+
 /// A file deleted at the very moment it is recorded, read already but not
 /// yet noted, goes to the Trash as any other.
 #[tokio::test]
@@ -1009,22 +1095,9 @@ async fn a_file_deleted_while_it_is_recorded_goes_to_the_trash() {
     let agent = started_with_library(&home).await;
     agent.client().await.add(&folder).await.unwrap();
 
-    // Holds the Agent between reading the file and noting it: it waits for
-    // another that writes the Catalog.
-    let there = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
-    let catalog =
-        rusqlite::Connection::open_with_flags(home.join("library.sqlite"), there).unwrap();
-    catalog.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let empty = size_below(&home.join("vault"));
-    write(folder.join("a.txt"), "a");
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while size_below(&home.join("vault")) == empty {
-        assert!(Instant::now() < deadline, "never read");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = held_while_recording(&home, &folder.join("a.txt")).await;
     std::fs::remove_file(folder.join("a.txt")).unwrap();
-    catalog.execute_batch("ROLLBACK").unwrap();
+    held.execute_batch("ROLLBACK").unwrap();
 
     wait_for_trash(&agent, &folder, &["a.txt"]).await;
     assert_eq!(agent.paths(false).await, Vec::<PathBuf>::new());
