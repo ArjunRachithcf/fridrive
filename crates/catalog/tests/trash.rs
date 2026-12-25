@@ -108,9 +108,11 @@ fn trash(catalog: &Catalog) -> Vec<(PathBuf, FileId)> {
         after: None,
         query: None,
         trashed: true,
+        newest: false,
         most: 100,
+        within: usize::MAX,
     };
-    let listed = catalog.read(asked).unwrap();
+    let listed = catalog.read(asked).unwrap().files;
     listed.into_iter().map(|l| (l.path, l.file)).collect()
 }
 

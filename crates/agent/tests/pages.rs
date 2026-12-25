@@ -158,7 +158,7 @@ async fn a_query_keeps_the_files_whose_path_holds_it_whatever_its_case() {
         after: first.next,
         limit: Some(1),
         query: Some("notes".into()),
-        trashed: false,
+        ..ListFiles::default()
     }))
     .await
     .unwrap();
@@ -172,6 +172,111 @@ async fn a_query_keeps_the_files_whose_path_holds_it_whatever_its_case() {
             .files
             .is_empty()
     );
+}
+
+/// What a client that shows a long list reads: the newest first, page by
+/// page, and again those it shows (point 25).
+#[tokio::test]
+async fn the_newest_are_read_first_and_those_shown_again_by_their_ids() {
+    let (_root, home, folder) = dirs();
+    for i in 0..5 {
+        std::fs::write(folder.join(format!("{i}.txt")), "first").unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    let newest = |after: Option<String>| ListFiles {
+        after,
+        limit: Some(2),
+        newest: true,
+        ..ListFiles::default()
+    };
+    // Saved again one after the other, each once the one before is recorded.
+    let shown = async |client: &mut Client, first: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = client.files_page(newest(None)).await.unwrap();
+            if page.files[0].path == folder.join(first) {
+                return page;
+            }
+            assert!(Instant::now() < deadline, "{first} never came first");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    for i in [3, 1, 4, 0, 2] {
+        std::fs::write(folder.join(format!("{i}.txt")), "saved again").unwrap();
+        shown(&mut client, &format!("{i}.txt")).await;
+    }
+    let first = client.files_page(newest(None)).await.unwrap();
+    assert_eq!(paths(&first), [folder.join("2.txt"), folder.join("0.txt")]);
+
+    // One still to come changes: the next page goes on without it, and the
+    // front has it.
+    std::fs::write(folder.join("1.txt"), "and once more").unwrap();
+    shown(&mut client, "1.txt").await;
+    let second = client.files_page(newest(first.next)).await.unwrap();
+    assert_eq!(paths(&second), [folder.join("4.txt"), folder.join("3.txt")]);
+    assert_eq!(second.next, None);
+
+    // One of those shown is deleted: it says so, by its id.
+    let gone = &first.files[1];
+    std::fs::remove_file(&gone.path).unwrap();
+    let ids = vec![
+        second.files[0].id.clone(),
+        "00000000-0000-4000-8000-000000000000".into(),
+        gone.id.clone(),
+    ];
+    let named = |after: Option<String>, limit| ListFiles {
+        after,
+        limit,
+        ids: ids.clone(),
+        ..ListFiles::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        let again = client.files_page(named(None, None)).await.unwrap();
+        if again.files[1].trashed_ms.is_some() {
+            break again;
+        }
+        assert!(Instant::now() < deadline, "it never went to the Trash");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(again.files[0], second.files[0]);
+    assert_eq!((&again.files[1].id, again.files.len()), (&gone.id, 2));
+    let one = client.files_page(named(None, Some(1))).await.unwrap();
+    assert_eq!(one.files, again.files[..1]);
+    let other = client.files_page(named(one.next, Some(1))).await.unwrap();
+    assert_eq!(other.files, again.files[1..]);
+    // In the Trash it is the newest.
+    let trash = ListFiles {
+        trashed: true,
+        ..newest(None)
+    };
+    assert_eq!(client.files_page(trash).await.unwrap().files, other.files);
+    let status = client.status().await.unwrap();
+    assert_eq!((status.files, status.trashed), (5, 1));
+
+    for (bad, why) in [
+        (newest(Some("x.2f.y".into())), Reason::BadCursor),
+        (
+            ListFiles {
+                newest: true,
+                ..named(None, None)
+            },
+            Reason::BadParams,
+        ),
+        (
+            ListFiles {
+                ids: vec!["one".into()],
+                ..ListFiles::default()
+            },
+            Reason::BadParams,
+        ),
+    ] {
+        match client.files_page(bad).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), why),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

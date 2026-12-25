@@ -11,12 +11,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
-    Activity, Alert, AlertKind, Client, ClientError, Done, Event, Failing, FailingKind, FileList,
-    FileVersions, Got, Health, HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait,
-    PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason,
-    Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, SkippedEntry,
-    SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched,
-    home, proton_cli, socket_path,
+    Activity, Alert, AlertKind, Client, ClientError, Done, Event, Failing, FailingKind, FileEntry,
+    FileList, FileVersions, Got, Health, HeldBack, JoinState, LeftOutKind, ListFiles, Media, Need,
+    Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind,
+    REMOVAL_START, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile,
+    SkippedEntry, SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus,
+    Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -138,9 +138,12 @@ commands:
                  3650. The
                  wait lets a Catalog restored from a backup show itself
                  first; `never` keeps them for good
-  files [<text>] list every File in the Library, whichever Device saved
+  files [--newest] [<text>]
+                 list every File in the Library, whichever Device saved
                  it, or only those whose path holds <text>, whatever its
-                 case; a Placeholder's contents are not on this Device yet
+                 case; a Placeholder's contents are not on this Device yet.
+                 By path, or with --newest by when each changed, the last
+                 first
   get <file> [<to>]
                  write the newest Version of a File, as `fri files` lists
                  it, to <to> (by default its name in this folder), never
@@ -283,6 +286,9 @@ fn main() {
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("old-chunks") if args.len() <= 2 => runtime.block_on(old_chunks(args.get(1))),
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
+        Some("files") if args.len() <= 3 && args.get(1).is_some_and(|a| a == "--newest") => {
+            runtime.block_on(newest_files(args.get(2).map(String::as_str)))
+        }
         Some("files") if args.len() <= 2 => {
             runtime.block_on(files(args.get(1).map(String::as_str)))
         }
@@ -1784,22 +1790,61 @@ async fn files(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn render_files(list: &FileList, text: Option<&str>) -> String {
-    if list.files.is_empty() {
-        return match text {
-            Some(text) => format!("No File's path holds {text:?}\n"),
-            None => "No Files yet\n".into(),
-        };
-    }
-    let mut out = String::new();
-    for file in &list.files {
-        out.push_str(&format!("{:>12} bytes  {}", file.size, file.path.display()));
-        if file.placeholder {
-            out.push_str("  (Placeholder)");
+/// The Files a page at a time, each printed as it is read: the first of a
+/// large Library are there at once.
+async fn newest_files(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let mut asked = ListFiles {
+        query: text.map(str::to_owned),
+        newest: true,
+        ..ListFiles::default()
+    };
+    let mut out = std::io::stdout().lock();
+    let mut none = true;
+    loop {
+        let page = agent.files_page(asked.clone()).await?;
+        for file in &page.files {
+            let changed = file.changed_ms.map_or("-".into(), shown_time);
+            // Such as `head`, which reads the first alone.
+            match write!(out, "{changed}  {}", file_line(file)) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                written => written?,
+            }
+            none = false;
         }
-        out.push('\n');
+        match page.next {
+            Some(next) => asked.after = Some(next),
+            None => break,
+        }
     }
-    out
+    if none {
+        print!("{}", no_files(text));
+    }
+    Ok(())
+}
+
+fn no_files(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("No File's path holds {text:?}\n"),
+        None => "No Files yet\n".into(),
+    }
+}
+
+fn file_line(file: &FileEntry) -> String {
+    let mut line = format!("{:>12} bytes  {}", file.size, file.path.display());
+    if file.placeholder {
+        line.push_str("  (Placeholder)");
+    }
+    line.push('\n');
+    line
+}
+
+fn render_files(list: &FileList, text: Option<&str>) -> String {
+    match list.files.is_empty() {
+        true => no_files(text),
+        false => list.files.iter().map(file_line).collect(),
+    }
 }
 
 async fn week() -> Result<(), Box<dyn std::error::Error>> {
@@ -2339,8 +2384,13 @@ fn render(status: &Status) -> String {
         }
     }
     out.push_str(&format!(
-        "Files:    {}\nVersions: {}\nHealth:   {health}\n",
-        status.files, status.versions
+        "Files:    {}{}\nVersions: {}\nHealth:   {health}\n",
+        status.files,
+        match status.trashed {
+            0 => String::new(),
+            trashed => format!(", {trashed} of them in the Trash"),
+        },
+        status.versions
     ));
     const SHOWN: usize = 5;
     let problems: Vec<String> = match status.why_incomplete.is_empty() {

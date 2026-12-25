@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 14;
+pub const OLDEST_PROTOCOL: u32 = 15;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -1053,6 +1053,15 @@ pub struct Answered {
 /// `trashed` lists the Files in the Trash instead, each with its
 /// `FileEntry::trashed_ms`, at the path it was deleted from, though another
 /// File may have that path now; an Agent from before it lists the others, which have none.
+/// `newest` lists them by when each changed or, in the Trash, was deleted,
+/// the last first. In that order a File that changes meanwhile goes to the
+/// front, before every cursor: the pages after it neither repeat nor shift,
+/// and a client that shows them reads the front again to find it.
+///
+/// `ids` asks for those Files alone, in the Trash or not, in the order given
+/// and at most `PAGE_MOST`, with none of the others but `after` and `limit`:
+/// what a client that shows a part of a long list reads again when the
+/// Catalog changes. One the Library no longer has is left out.
 ///
 /// A call with none of these, as every client before paging made, is
 /// answered with the whole list, as before, when it fits in one reply;
@@ -1069,11 +1078,16 @@ pub struct ListFiles {
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trashed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
 }
 
 /// Result of the `files` call: every File at a path and not in the Trash
 /// (or, asked with `trashed`, in it),
-/// by path (as bytes) then id, whichever Device saved it; or one page.
+/// by path (as bytes) then id, whichever Device saved it; or one page, or
+/// those of another order, as `ListFiles` says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileList {
     pub files: Vec<FileEntry>,
@@ -2218,7 +2232,11 @@ pub struct Status {
     /// always the one the connection speaks (`Client::protocol`).
     pub protocol: u32,
     pub devices: u64,
+    /// Every File, those in the Trash too.
     pub files: u64,
+    /// How many of `files` are in the Trash.
+    #[serde(default)]
+    pub trashed: u64,
     pub versions: u64,
     pub health: Health,
     /// Every other Device of the Library, in the order they were approved.
@@ -4214,6 +4232,7 @@ impl Client {
             limit: Some(PAGE_MOST),
             query: query.map(str::to_owned),
             trashed,
+            ..ListFiles::default()
         };
         let mut all = self.files_page(asked.clone()).await?;
         while let Some(after) = all.next.take() {

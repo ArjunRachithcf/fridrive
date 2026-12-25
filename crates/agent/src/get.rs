@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, HeldIn, JobKind, Jobs, Listed, Origin,
-    Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, Unreached, VersionById,
-    VersionId, Versions,
+    Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, HeldIn, JobKind, Jobs, Listed, NewestOf,
+    Origin, Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, Unreached, VersionById,
+    VersionId, Versions, View,
 };
 use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -103,16 +103,15 @@ impl GetError {
 }
 
 /// A File as `files` lists it: its newest Version's size, and whether this
-/// Device's Vault holds that Version; and since when it is in the Trash, if
-/// `trashed`. Worked out for one File only, so a page costs its own Files'
-/// reads.
-pub fn entry(here: &Here, listed: Listed, trashed: bool) -> fridrive_catalog::Result<FileEntry> {
-    let newest = here.catalog.read(Versions(listed.file))?.pop();
+/// Device's Vault, the Store `vault`, holds that Version; and since when it is
+/// in the Trash, if it is. Worked out for one File only, so a page costs its
+/// own Files' reads.
+pub fn entry(view: &View, vault: StoreId, listed: Listed) -> fridrive_catalog::Result<FileEntry> {
+    let newest = view.read(NewestOf(listed.file))?;
     let placeholder = match &newest {
-        Some(newest) => here
-            .catalog
+        Some(newest) => view
             .read(HeldIn {
-                store: here.vault_store,
+                store: vault,
                 versions: vec![newest.version],
             })?
             .is_empty(),
@@ -124,10 +123,7 @@ pub fn entry(here: &Here, listed: Listed, trashed: bool) -> fridrive_catalog::Re
         changed_ms: newest.as_ref().map(|v| v.recorded_ms),
         size: newest.map_or(0, |v| v.size),
         placeholder,
-        trashed_ms: match trashed {
-            true => (here.catalog.read(Get(listed.file))?).and_then(|r| r.trashed_ms),
-            false => None,
-        },
+        trashed_ms: view.read(Get(listed.file))?.and_then(|r| r.trashed_ms),
     })
 }
 

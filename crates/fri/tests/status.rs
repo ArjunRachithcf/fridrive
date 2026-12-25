@@ -180,6 +180,41 @@ fn fri_week_shows_what_was_kept_day_by_day() {
 }
 
 #[test]
+fn fri_files_lists_the_newest_first_when_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(common::init(&home).status.success());
+    let newest = |more: &[&str]| text(fri(&home, &[&["files", "--newest"], more].concat()).stdout);
+    assert_eq!(newest(&[]), "No Files yet\n");
+
+    let watched = std::fs::canonicalize(root.path()).unwrap().join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::write(watched.join("a.txt"), "x").unwrap();
+    add(&home, &watched);
+    std::fs::write(watched.join("b.txt"), "xy").unwrap();
+    let line = |name: &str, size| format!("{size:>12} bytes  {}\n", watched.join(name).display());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let out = loop {
+        let out = newest(&[]);
+        if out.lines().count() == 2 {
+            break out;
+        }
+        assert!(std::time::Instant::now() < deadline, "{out}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let (first, second) = out.split_at(out.find('\n').unwrap() + 1);
+    assert!(first.starts_with("20"), "when it changed: {out}");
+    assert!(first.ends_with(&line("b.txt", 2)), "{out}");
+    assert!(second.ends_with(&line("a.txt", 1)), "{out}");
+    assert_eq!(newest(&["A.TXT"]), second);
+    assert_eq!(newest(&["zz"]), "No File's path holds \"zz\"\n");
+    // By path without it.
+    let by_path = [line("a.txt", 1), line("b.txt", 2)].concat();
+    assert_eq!(text(fri(&home, &["files"]).stdout), by_path);
+}
+
+#[test]
 fn a_second_init_refuses() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());

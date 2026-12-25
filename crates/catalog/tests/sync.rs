@@ -1,12 +1,13 @@
+use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Files, Frontier, Get,
-    HeldBack, JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, Media, MergeReport, OpBatch,
-    Origin, Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary,
-    VersionId, Versions,
+    Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Files, FilesById,
+    FilesFrom, Frontier, Get, HeldBack, JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule,
+    Listed, Media, MergeReport, OpBatch, Origin, Placements, Reason, Removed, ReviewQueue, StoreId,
+    StoreKind, Stores, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -108,7 +109,38 @@ fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
     for path in PATHS {
         out += &format!("{:?}\n", catalog.read(FileAt(PathBuf::from(path))).unwrap());
     }
+    for trashed in [false, true] {
+        out += &format!("{:?}\n", newest(catalog, ids, trashed));
+    }
     out
+}
+
+/// The Files as `FilesFrom` lists them, the newest first, which must be as
+/// what is known of each says, however the changes came in.
+fn newest(catalog: &Catalog, ids: &Ids, trashed: bool) -> Vec<Listed> {
+    let mut known: Vec<_> = (ids.files.iter())
+        .filter_map(|&file| {
+            // One that joined another is that one, listed once.
+            let itself = catalog.read(FilesById(vec![file])).unwrap().pop()?;
+            let since = catalog.read(Get(file)).unwrap()?.trashed_ms;
+            let changed = catalog.read(Versions(file)).unwrap().pop();
+            let at_ms = since.or(changed.map(|v| v.recorded_ms)).unwrap_or(0);
+            (since.is_some() == trashed).then_some((at_ms, itself))
+        })
+        .collect();
+    known.sort_by_key(|(at_ms, l)| (Reverse(*at_ms), l.path.clone(), l.file.0));
+    let known: Vec<Listed> = known.into_iter().map(|(_, listed)| listed).collect();
+    let listed = catalog.read(FilesFrom {
+        after: None,
+        query: None,
+        trashed,
+        newest: true,
+        most: usize::MAX,
+        within: usize::MAX,
+    });
+    let listed = listed.unwrap().files;
+    assert_eq!(listed, known);
+    listed
 }
 
 /// What a full rebuild of Device `n`'s `catalog` answers: a new Catalog of

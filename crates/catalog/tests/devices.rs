@@ -34,6 +34,7 @@ fn a_new_catalog_is_empty() {
         SummaryOutput {
             devices: 0,
             files: 0,
+            trashed: 0,
             versions: 0
         }
     );
