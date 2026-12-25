@@ -2203,6 +2203,10 @@ impl Source {
         let volume = (path.ancestors())
             .take_while(|p| std::fs::symlink_metadata(p).map_or(true, |m| m.dev() == stat.dev))
             .find_map(volume_of);
+        let volume = match std::env::var_os("PROBE_OLD") {
+            Some(_) => volume_of(path),
+            None => volume,
+        };
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
         let (dev, ino) = (stat.dev as i64, stat.ino as i64);
         let tx = self.index.transaction().map_err(|e| e.to_string())?;
