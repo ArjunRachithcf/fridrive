@@ -9,6 +9,9 @@ import 'package:fridrive/window/time_line.dart';
 
 import 'harness.dart';
 
+const _isNow = 'This is the file as it is now';
+const _restore = 'Restore this version';
+const _copy = 'Get a copy of it';
 const _lake = '/home/ada/Pictures/lake 1.jpg';
 
 /// A File with a Version from another Device, one from here kept, one that
@@ -36,8 +39,9 @@ void main() {
   /// This week leads there.
   Future<ValueNotifier<AgentState>> open(
     WidgetTester tester,
-    FakeCalls calls,
-  ) async {
+    FakeCalls calls, {
+    Size size = const Size(1280, 1100),
+  }) async {
     final agent = await tester.show(
       live({
         'stores': stores,
@@ -48,8 +52,9 @@ void main() {
       }, names),
       reduceMotion: true,
       calls: calls,
-      size: const Size(1280, 1100),
+      size: size,
     );
+    await tester.ensureVisible(find.text('lake 0.jpg'));
     await tester.tap(find.text('lake 0.jpg'));
     await tester.pumpAndSettle();
     return agent;
@@ -83,12 +88,13 @@ void main() {
     tester,
   ) async {
     await open(tester, _calls());
-    expect(find.text('lake 1.jpg'), findsOne);
-    expect(find.text('Today 14:02'), findsOne);
-    expect(find.text('This device'), findsOne);
+    expect(titled('lake 1.jpg'), findsOne);
+    expect(find.text('Today at 14:02'), findsOne);
+    // Which saved it, and which keeps it.
+    expect(find.text('This device'), findsNWidgets(2));
     expect(find.text('3.0 kB, 1.0 kB less'), findsOne);
-    expect(find.text('Current'), findsOne);
-    expect(find.text('Restore'), findsNothing);
+    expect(find.text(_isNow), findsOne);
+    expect(find.text(_restore), findsNothing);
   });
 
   testWidgets('the arrows go through the versions, and Enter restores one, '
@@ -99,7 +105,7 @@ void main() {
     await press(tester, LogicalKeyboardKey.enter);
     expect(calls.started, isEmpty);
     await press(tester, LogicalKeyboardKey.arrowLeft);
-    expect(find.text('Yesterday 14:30'), findsOne);
+    expect(find.text('Yesterday at 14:30'), findsOne);
     expect(find.textContaining('as a new version'), findsOne);
     // Not twice at once, however fast.
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -145,8 +151,6 @@ void main() {
     calls.started.last.ends(restored(replaced: 'v4'));
     await tester.pumpAndSettle();
     // Pressed from elsewhere, where the Trash was shown last.
-    await tester.tap(find.text('All files'));
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Trash'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Undo'));
@@ -172,7 +176,7 @@ void main() {
       holds: 'v1',
     );
     await open(tester, calls);
-    await tester.tap(find.text('Restore'));
+    await tester.tap(find.text(_restore));
     await tester.pump();
     calls.started.single.ends(restored(already: true, gone: true));
     await tester.pumpAndSettle();
@@ -190,9 +194,9 @@ void main() {
     ];
     calls.histories['f0'] = history('f0', versions, onDisk: _lake, holds: 'v1');
     final agent = await open(tester, calls);
-    expect(find.text('Current'), findsNothing);
+    expect(find.text(_isNow), findsNothing);
     expect(find.textContaining('is not this version'), findsOne);
-    await tester.tap(find.text('Restore'));
+    await tester.tap(find.text(_restore));
     await tester.pump();
     expect(calls.started.single.params['version'], 'v2');
     // No Version is added, but the file here is another.
@@ -203,15 +207,15 @@ void main() {
     expect(find.textContaining('Restored lake 1.jpg'), findsOne);
     expect(find.text('Undo'), findsOne);
     await press(tester, LogicalKeyboardKey.home);
-    expect(find.text('Current'), findsOne);
+    expect(find.text(_isNow), findsOne);
 
     // Where the Agent cannot tell, another Device's is not said to be it.
     calls.histories['f0'] = history('f0', versions, onDisk: _lake);
     agent.value = again(1);
     await tester.pumpAndSettle();
-    expect(find.text('Current'), findsNothing);
+    expect(find.text(_isNow), findsNothing);
     await press(tester, LogicalKeyboardKey.end);
-    expect(find.text('Current'), findsNothing);
+    expect(find.text(_isNow), findsNothing);
   });
 
   testWidgets('versions of one minute are told apart by the second', (
@@ -227,11 +231,11 @@ void main() {
         ], onDisk: _lake),
       };
     await open(tester, calls);
-    expect(find.text('Today 14:29:59'), findsOne);
+    expect(find.text('Today at 14:29:59'), findsOne);
     await press(tester, LogicalKeyboardKey.arrowLeft);
-    expect(find.text('Today 14:29:29'), findsOne);
+    expect(find.text('Today at 14:29:29'), findsOne);
     await press(tester, LogicalKeyboardKey.home);
-    expect(find.text('Today 14:25'), findsOne);
+    expect(find.text('Today at 14:25'), findsOne);
   });
 
   testWidgets('a restore refused says why in plain words', (tester) async {
@@ -253,7 +257,7 @@ void main() {
       ('not_on_device', {}, 'Get a copy of it first'),
       ('something_new', {}, 'FriDrive says: ENGLISH'),
     ]) {
-      await tester.tap(find.text('Restore'));
+      await tester.tap(find.text(_restore));
       await tester.pump();
       calls.started.last.fails(refused(reason, data));
       await tester.pumpAndSettle();
@@ -268,7 +272,7 @@ void main() {
     final calls = _calls();
     final agent = await open(tester, calls);
     await press(tester, LogicalKeyboardKey.arrowLeft);
-    await tester.tap(find.text('Restore'));
+    await tester.tap(find.text(_restore));
     await tester.pump();
     agent.value = const Connecting();
     calls.started.last.fails(const Disconnected('gone'));
@@ -292,10 +296,10 @@ void main() {
     await press(tester, LogicalKeyboardKey.arrowLeft);
     await press(tester, LogicalKeyboardKey.arrowLeft);
     expect(find.textContaining('not on this device yet'), findsOne);
-    await tester.tap(find.text('Restore'));
+    await tester.tap(find.text(_restore));
     await press(tester, LogicalKeyboardKey.enter);
     expect(calls.started, isEmpty);
-    await tester.tap(find.text('Get a copy'));
+    await tester.tap(find.text(_copy));
     await tester.pump();
     final copy = calls.started.single;
     expect((copy.method, copy.params['version']), ('get', 'v2'));
@@ -311,8 +315,8 @@ void main() {
     );
     copy.ends({'to': 'x', 'size': 1});
     await tester.pumpAndSettle();
-    expect(find.text('In /home/ada/Pictures'), findsNWidgets(2));
-    await tester.tap(find.text('Restore'));
+    expect(find.text('In /home/ada/Pictures'), findsOne);
+    await tester.tap(find.text(_restore));
     await tester.pump();
     expect(calls.started.last.params['version'], 'v2');
   });
@@ -328,7 +332,7 @@ void main() {
     ], onDisk: _lake);
     agent.value = again(1);
     await tester.pumpAndSettle();
-    expect(find.text('Today 14:30'), findsOne, reason: 'it followed');
+    expect(find.text('Today at 14:30'), findsOne, reason: 'it followed');
     await press(tester, LogicalKeyboardKey.home);
     calls.histories['f0'] = history('f0', [
       ...before,
@@ -337,9 +341,8 @@ void main() {
     ], onDisk: _lake);
     agent.value = again(2);
     await tester.pumpAndSettle();
-    expect(find.textContaining('24 October'), findsOne);
-    expect(find.text('studio'), findsNothing, reason: 'said as a sentence');
-    expect(find.text('Studio'), findsOne);
+    expect(find.textContaining('24 Oct, '), findsOne);
+    expect(find.text('Studio'), findsOne, reason: 'said as a sentence');
   });
 
   testWidgets('a file the library calls otherwise is shown by both names', (
@@ -348,7 +351,7 @@ void main() {
     final calls = _calls();
     calls.histories['f0']!['path'] = '/home/ada/Pictures/lake 1 (2).jpg';
     await open(tester, calls);
-    expect(find.text('lake 1.jpg'), findsOne);
+    expect(titled('lake 1.jpg'), findsOne);
     expect(
       find.textContaining('called lake 1 (2).jpg in your library'),
       findsOne,
@@ -363,7 +366,7 @@ void main() {
     expect(find.textContaining('only be restored on one'), findsOne);
     await press(tester, LogicalKeyboardKey.enter);
     expect(calls.started, isEmpty);
-    expect(find.text('Get a copy'), findsOne);
+    expect(find.text(_copy), findsOne);
   });
 
   testWidgets('an older Agent is asked for nothing it would do otherwise', (
@@ -379,17 +382,17 @@ void main() {
     await open(tester, calls);
     await press(tester, LogicalKeyboardKey.arrowLeft);
     expect(find.textContaining('older than this app'), findsOne);
-    expect(find.text('Get a copy'), findsNothing);
+    expect(find.text(_copy), findsNothing);
     await press(tester, LogicalKeyboardKey.enter);
     expect(calls.started, isEmpty);
   });
 
   for (final byKey in [false, true]) {
-    testWidgets('it leads back to the files ${byKey ? 'by Escape' : ''}', (
-      tester,
-    ) async {
-      await open(tester, _calls());
+    testWidgets('in a narrow window it leads back to the files '
+        '${byKey ? 'by Escape' : ''}', (tester) async {
+      await open(tester, _calls(), size: const Size(800, 700));
       expect(find.byType(TimeLine), findsOne);
+      expect(find.text('Pages'), findsNothing);
       if (byKey) {
         await press(tester, LogicalKeyboardKey.escape);
       } else {
@@ -397,7 +400,7 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(find.byType(TimeLine), findsNothing);
-      expect(find.text('Find a file by its name or folder'), findsOne);
+      expect(find.text('Pages'), findsOne);
     });
   }
 
@@ -406,9 +409,10 @@ void main() {
     await open(tester, calls);
     expect(find.text('FriDrive did not give the versions'), findsOne);
     calls.broken = null;
-    await tester.tap(find.text('Try again'));
+    // Either asks for all that was not answered.
+    await tester.tap(find.text('Try again').first);
     await tester.pumpAndSettle();
-    expect(find.text('lake 1.jpg'), findsOne);
+    expect(titled('lake 1.jpg'), findsOne);
   });
 
   testWidgets('a file removed for good meanwhile says so', (tester) async {
@@ -451,8 +455,9 @@ void main() {
     testWidgets('lists what was deleted, and puts it back', (tester) async {
       final calls = thrown();
       await show(tester, calls);
-      expect(find.text('Deleted yesterday'), findsOne);
-      expect(find.text('Deleted 13 Nov · Not here'), findsOne);
+      expect(find.text('Deleted yesterday · 3.0 kB'), findsOne);
+      expect(find.text('Deleted 13 Nov · 3.0 kB'), findsOne);
+      expect(find.text('Not here'), findsOne);
       expect(find.bySemanticsLabel('Put back sea.jpg'), findsNothing);
       await tester.tap(find.bySemanticsLabel('Put back lake 1.jpg'));
       await tester.pump();
@@ -481,18 +486,6 @@ void main() {
       await show(tester, FakeCalls());
       expect(find.text('The Trash is empty'), findsOne);
     });
-
-    testWidgets('an Agent that knows none is not said to have it empty', (
-      tester,
-    ) async {
-      await show(
-        tester,
-        FakeCalls()
-          ..old = true
-          ..files_ = [listed('f', _lake)],
-      );
-      expect(find.text('The Trash cannot be shown'), findsOne);
-    });
   });
 
   testWidgets('hundreds of versions each have a place that can be hit', (
@@ -506,7 +499,7 @@ void main() {
         ], onDisk: _lake),
       };
     await open(tester, calls);
-    expect(find.text('Today 14:29'), findsOne, reason: 'the newest is seen');
+    expect(find.text('Today at 14:29'), findsOne, reason: 'the newest is seen');
     final line = tester.getRect(find.byType(TimeLine));
     // The dot before the newest, 22 to its left at least.
     final at = find
@@ -515,11 +508,11 @@ void main() {
           matching: find.byType(CustomPaint),
         )
         .first;
-    await tester.tapAt(Offset(line.right - 11 - 22, line.top + 20));
+    await tester.tapAt(Offset(line.right - 24 - 11 - 22, line.bottom - 24));
     await tester.pumpAndSettle();
-    expect(find.text('Today 14:28'), findsOne);
+    expect(find.text('Today at 14:28'), findsOne);
     await press(tester, LogicalKeyboardKey.home);
-    expect(find.text('Today 09:30'), findsOne);
+    expect(find.text('Today at 09:30'), findsOne);
     expect(
       tester.getSemantics(at),
       isSemantics(

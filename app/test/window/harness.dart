@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -12,8 +13,10 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
+import 'package:fridrive/look/tokens.dart';
 import 'package:fridrive/window/app.dart';
 import 'package:fridrive/window/bar.dart';
+import 'package:fridrive/window/time_line.dart';
 
 import '../agent/fake_agent.dart' show statusReply;
 
@@ -318,9 +321,6 @@ class FakeCalls implements AgentCalls {
   /// Set, `versions` answers once this completes.
   Completer<void>? holdVersions;
 
-  /// Whether it is an Agent that knows no Trash.
-  var old = false;
-
   final asked = <({String query, String? after, int limit, bool trashed})>[];
   final started = <FakeOperation>[];
 
@@ -366,6 +366,9 @@ class FakeCalls implements AgentCalls {
     });
   }
 
+  /// The Files asked for by their ids, each time.
+  final askedById = <List<String>>[];
+
   @override
   Future<FileList> files({
     required String query,
@@ -374,21 +377,45 @@ class FakeCalls implements AgentCalls {
     bool trashed = false,
   }) async {
     asked.add((query: query, after: after, limit: limit, trashed: trashed));
+    // As it was when asked, the newest first; those of one time as they are.
     final all = [
-      for (final file in trashed && !old ? trash : files_)
+      for (final file in trashed ? trash : files_)
         if (FileEntry.fromJson(file).path.display
             .toLowerCase()
             .contains(query.toLowerCase()))
           file,
     ];
+    int time(Json file) =>
+        file[trashed ? 'trashed_ms' : 'changed_ms'] as int? ?? 0;
+    mergeSort(all, compare: (a, b) => time(b).compareTo(time(a)));
     await hold?.future;
     if (broken case final why?) throw why;
-    final from = after == null ? 0 : int.parse(after);
-    final to = (from + limit).clamp(0, all.length);
+    // A place names the File before it, and when that changed.
+    final from = switch (after?.split(' ')) {
+      [final ms, final id] => () {
+        final at = all.indexWhere((f) => f['id'] == id && '${time(f)}' == ms);
+        return at >= 0
+            ? at + 1
+            : all.where((f) => time(f) >= int.parse(ms)).length;
+      }(),
+      _ => 0,
+    };
+    final to = min(from + limit, all.length);
     return FileList.fromJson({
       'files': all.sublist(from, to),
-      if (to < all.length) 'next': '$to',
+      if (to < all.length) 'next': '${time(all[to - 1])} ${all[to - 1]['id']}',
     });
+  }
+
+  @override
+  Future<List<FileEntry>> filesById(List<String> ids) async {
+    askedById.add(ids);
+    if (broken case final why?) throw why;
+    return [
+      for (final id in ids)
+        for (final file in [...files_, ...trash])
+          if (file['id'] == id) FileEntry.fromJson(file),
+    ];
   }
 
   @override
@@ -703,6 +730,12 @@ FakeCalls library() => FakeCalls()
     ], path: '/home/ada/Pictures/lake 2.jpg'),
   };
 
+/// The File picked, by the [name] over its Versions.
+Finder titled(String name) => find.byWidgetPredicate(
+  (widget) =>
+      widget is Text && widget.data == name && widget.style == Type.title,
+);
+
 extension Shown on WidgetTester {
   /// Goes through Files and Questions of [library], as they are when used,
   /// and has [look] look at each.
@@ -720,6 +753,13 @@ extension Shown on WidgetTester {
     await look('something found');
     await sendKeyEvent(LogicalKeyboardKey.escape);
     await pumpAndSettle();
+
+    /// Back to the list, where a File opened took its place.
+    Future<void> back() async {
+      final way = find.textContaining(RegExp('^(All files|Back to the Trash)'));
+      if (way.evaluate().isNotEmpty) await tapOn(way);
+    }
+
     await tapOn(find.text('Files').first);
     await enterText(find.byType(EditableText), 'lake');
     await pumpAndSettle();
@@ -732,12 +772,14 @@ extension Shown on WidgetTester {
     (calls as FakeCalls).started.last.fails(refused('unreachable'));
     await pumpAndSettle();
     await look('a copy that failed');
-    await tapOn(find.text('lake 1.jpg'));
-    await tapOn(find.bySemanticsLabel('4 versions'));
+    await back();
+    await tapOn(find.text('lake 1.jpg').first);
     await look('the versions');
+    widget<TimeLine>(find.byType(TimeLine)).focus!.requestFocus();
+    await pump();
     await sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await pumpAndSettle();
-    await tapOn(find.text('Restore'));
+    await tapOn(find.text('Restore this version'));
     calls.started.last.ends({
       'path': '/home/ada/Pictures/lake 1.jpg',
       'put_back': false,
@@ -748,8 +790,15 @@ extension Shown on WidgetTester {
     await sendKeyEvent(LogicalKeyboardKey.home);
     await pumpAndSettle();
     await look('a version restored');
-    await tapOn(find.text('All files'));
+    await enterText(find.byType(EditableText), '');
+    await pumpAndSettle();
+    await look('the Library');
+    await tapOn(find.text('List'));
+    await look('the Library as a list');
     await tapOn(find.text('Trash'));
+    await look('the Trash as a list');
+    await tapOn(find.text('Pages'));
+    await tapOn(find.text('lake 3.jpg').first);
     await look('the Trash');
     await enterText(find.byType(EditableText), 'nothing like it');
     await pumpAndSettle();

@@ -69,6 +69,9 @@ abstract interface class AgentCalls {
     bool trashed = false,
   });
 
+  /// See [AgentConnection.filesById].
+  Future<List<FileEntry>> filesById(List<String> ids);
+
   /// See [AgentConnection.versions].
   Future<FileVersions> versions(String file);
 
@@ -199,6 +202,10 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
     limit: limit,
     trashed: trashed,
   );
+
+  @override
+  Future<List<FileEntry>> filesById(List<String> ids) async =>
+      _connected.filesById(ids);
 
   @override
   Future<FileVersions> versions(String file) async => _connected.versions(file);

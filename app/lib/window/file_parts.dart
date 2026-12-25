@@ -2,6 +2,8 @@
 /// of all of them.
 library;
 
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -35,83 +37,258 @@ String sized(int bytes) {
   return '${size.toStringAsFixed(1)} TB';
 }
 
-/// A File as a sheet of paper with a corner folded, and on it the ending of
-/// its name: the Agent has no preview to show.
+/// What sort of thing a File is, by the ending of its name.
+enum Kind {
+  picture,
+  words,
+  table,
+  sound,
+  film,
+  packed,
+  other;
+
+  static const _endings = {
+    picture: 'jpg jpeg png gif svg heic heif webp tif tiff bmp raw cr2 nef dng',
+    words: 'pdf txt md odt doc docx rtf tex epub pages html htm',
+    table: 'ods xls xlsx csv tsv numbers',
+    sound: 'mp3 flac ogg opus wav m4a aac aiff',
+    film: 'mp4 mov mkv avi webm m4v',
+    packed: 'zip tar gz xz zst 7z rar bz2',
+  };
+
+  static Kind of(String ending) {
+    final small = ending.toLowerCase();
+    for (final MapEntry(:key, :value) in _endings.entries) {
+      if (value.split(' ').contains(small)) return key;
+    }
+    return other;
+  }
+
+  /// Its sign, in a box of 18.
+  Path? get sign => switch (this) {
+    picture => _picture,
+    words => _words,
+    table => _table,
+    sound => _sound,
+    film => _film,
+    packed => _packed,
+    other => null,
+  };
+
+  static final _picture = drawn(
+    'M2.5 3.5L15.5 3.5L15.5 14.5L2.5 14.5ZM2.5 12L6.5 8L9.5 11L11.5 9L15.5 13',
+  )..addOval(const Rect.fromLTRB(10.6, 5.2, 12.8, 7.4));
+  static final _words = drawn(
+    'M3 4.5L15 4.5M3 7.5L15 7.5M3 10.5L15 10.5M3 13.5L10 13.5',
+  );
+  static final _table = drawn(
+    'M2.5 3.5L15.5 3.5L15.5 14.5L2.5 14.5ZM2.5 7.2L15.5 7.2M2.5 10.9L15.5 10.9'
+    'M7 3.5L7 14.5',
+  );
+  static final _sound = drawn(
+    'M3 7.5L3 10.5M6 5L6 13M9 3L9 15M12 6L12 12M15 7.5L15 10.5',
+  );
+  static final _film = drawn(
+    'M2.5 3.5L15.5 3.5L15.5 14.5L2.5 14.5ZM7.5 6.5L11.5 9L7.5 11.5Z',
+  );
+  static final _packed = drawn(
+    'M2.5 5L15.5 5L15.5 14.5L2.5 14.5ZM2.5 5L4.5 2.8L13.5 2.8L15.5 5M9 5L9 9.5',
+  );
+}
+
+/// A File as a sheet of paper with a corner folded: the ending of its name
+/// and the sign of its kind, as the Agent has no preview to show; and at its
+/// foot its [name] with what [says] more of it.
 class Sheet extends StatelessWidget {
-  const Sheet(this.path, {super.key, this.width = 74});
+  const Sheet(
+    this.path, {
+    super.key,
+    this.width = 74,
+    this.height,
+    this.says,
+    this.badge,
+    this.flat = false,
+  });
   final WirePath path;
   final double width;
+
+  /// As paper is, unless given.
+  final double? height;
+
+  /// Shown under the name; without it neither is.
+  final String? says;
+
+  /// What sets it apart from the others, as [Badge] shows it.
+  final String? badge;
+
+  /// Whether it lies among many, and casts only a small shadow.
+  final bool flat;
 
   @override
   Widget build(BuildContext context) {
     final name = nameOf(path);
     final dot = name.lastIndexOf('.');
     final ending = dot <= 0 ? '' : name.substring(dot + 1).toUpperCase();
-    // As drawn in the design, 112 wide.
-    final scale = width / 112;
+    // The mark is as large on a page as on a large one, and shrinks only on
+    // a small sign of one.
+    final scale = says == null ? width / 112 : 1.0;
+    final sign = Kind.of(ending).sign;
     return ExcludeSemantics(
       child: SizedBox(
         width: width,
-        height: width / 0.74,
+        height: height ?? width / 0.74,
         child: CustomPaint(
-          painter: _SheetPainter(Look.of(context).palette),
-          child: ending.isEmpty || ending.length > 8
-              ? null
-              : Align(
-                  alignment: Alignment.topLeft,
-                  child: Container(
-                    margin: EdgeInsets.fromLTRB(
-                      12 * scale,
-                      14 * scale,
-                      28 * scale,
-                      0,
-                    ),
-                    padding: EdgeInsets.symmetric(
-                      horizontal: 7 * scale,
-                      vertical: 4 * scale,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Palette.paperInk,
-                      borderRadius: BorderRadius.circular(4 * scale),
-                    ),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        ending,
-                        textScaler: TextScaler.noScaling,
-                        style: TextStyle(
-                          fontSize: 17 * scale,
-                          height: 1.2,
-                          letterSpacing: 0.4 * scale,
-                          fontWeight: FontWeight.w600,
-                          color: const Color(0xFFFFFFFF),
-                        ),
-                      ),
-                    ),
+          painter: _SheetPainter(Look.of(context).palette, flat: flat),
+          child: Padding(
+            padding: EdgeInsets.all(12 * scale),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  // Beside the fold.
+                  padding: EdgeInsets.only(right: 22 * scale),
+                  child: SizedBox(
+                    height: 28 * scale,
+                    child: ending.isEmpty || ending.length > 8
+                        ? null
+                        : _ending(ending, scale),
                   ),
                 ),
+                Expanded(
+                  child: CustomPaint(
+                    size: Size.infinite,
+                    painter: sign == null ? null : _SignPainter(sign, scale),
+                  ),
+                ),
+                if (badge case final badge?)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: _PaperMark(badge),
+                  ),
+                if (says case final says?) ...[
+                  Text(
+                    name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.28,
+                      fontWeight: FontWeight.w600,
+                      color: Palette.paperText,
+                    ),
+                  ),
+                  Text(
+                    says,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.28,
+                      color: Palette.paperMuted,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );
   }
+
+  Widget _ending(String ending, double scale) => Container(
+    padding: EdgeInsets.symmetric(horizontal: 5 * scale),
+    decoration: BoxDecoration(
+      color: Palette.paperInk,
+      borderRadius: BorderRadius.circular(4 * scale),
+    ),
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(
+        ending,
+        textScaler: TextScaler.noScaling,
+        style: TextStyle(
+          fontSize: 15.5 * scale,
+          height: 1.2,
+          letterSpacing: 0.6 * scale,
+          fontWeight: FontWeight.w500,
+          color: const Color(0xFFFFFFFF),
+        ),
+      ),
+    ),
+  );
 }
 
-class _SheetPainter extends CustomPainter {
-  const _SheetPainter(this.palette);
-  final Palette palette;
+/// A word on paper, which is light in either look.
+class _PaperMark extends StatelessWidget {
+  const _PaperMark(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(Corner.pill),
+      border: Border.all(color: Palette.paperMuted),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: Type.tiny.copyWith(color: Palette.paperMuted),
+      ),
+    ),
+  );
+}
+
+class _SignPainter extends CustomPainter {
+  const _SignPainter(this.sign, this.scale);
+  final Path sign;
+  final double scale;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final fold = size.width * 0.18;
-    final round = Radius.circular(size.width * 0.03);
+    final side = min(size.width * 0.46, size.height * 0.62);
+    // Too small to be told, it is only a speck.
+    if (side < 14 * scale) return;
+    canvas
+      ..translate((size.width - side) / 2, (size.height - side) / 2)
+      ..scale(side / 18)
+      ..drawPath(sign, stroke(const Color(0xFFB4BBC9), 0.9));
+  }
+
+  @override
+  bool shouldRepaint(_SignPainter old) =>
+      sign != old.sign || scale != old.scale;
+}
+
+class _SheetPainter extends CustomPainter {
+  const _SheetPainter(this.palette, {required this.flat});
+  final Palette palette;
+  final bool flat;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final fold = min(size.width * 0.18, 24.0);
+    final round = Radius.circular(min(size.width * 0.03, 4));
     final sheet = RRect.fromRectAndCorners(
       Offset.zero & size,
       topLeft: round,
-      topRight: Radius.circular(size.width * 0.15),
+      topRight: Radius.circular(fold * 0.9),
       bottomLeft: round,
       bottomRight: round,
     );
-    paintShadows(canvas, sheet, palette.shadowPaper);
+    // Paper hides what is under it, so nothing is to be cut out of these.
+    for (final shadow in flat ? _low : palette.shadowPaper) {
+      canvas.drawRRect(
+        sheet.shift(shadow.offset),
+        Paint()
+          ..color = shadow.color
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, shadow.blurSigma),
+      );
+    }
     canvas
       ..drawRRect(sheet, Paint()..color = palette.paper)
       ..drawRRect(
@@ -133,8 +310,22 @@ class _SheetPainter extends CustomPainter {
       ..restore();
   }
 
+  static const _low = [
+    BoxShadow(
+      color: Color.fromRGBO(20, 28, 50, 0.12),
+      offset: Offset(0, 6),
+      blurRadius: 14,
+    ),
+    BoxShadow(
+      color: Color.fromRGBO(20, 28, 50, 0.12),
+      offset: Offset(0, 1),
+      blurRadius: 2,
+    ),
+  ];
+
   @override
-  bool shouldRepaint(_SheetPainter old) => palette != old.palette;
+  bool shouldRepaint(_SheetPainter old) =>
+      palette != old.palette || flat != old.flat;
 }
 
 /// Keys that do something, as on a keyboard.
@@ -290,10 +481,32 @@ class Tabs extends StatelessWidget {
   final int at;
   final void Function(int) onPick;
 
+  /// How wide each is: as the longest name needs.
+  static double _each(BuildContext context, List<String> names) {
+    var width = 0.0;
+    for (final name in names) {
+      final words = TextPainter(
+        text: TextSpan(
+          text: name,
+          style: DefaultTextStyle.of(context).style.merge(Type.strong),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      width = max(width, words.width.ceilToDouble() + 20);
+      words.dispose();
+    }
+    return width;
+  }
+
+  /// How wide all are together, with their edge.
+  static double widthOf(BuildContext context, List<String> names) =>
+      _each(context, names) * names.length + 8;
+
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final width = MediaQuery.textScalerOf(context).scale(88);
+    final width = _each(context, names);
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
@@ -404,61 +617,72 @@ class PathPill extends StatelessWidget {
   }
 }
 
-/// A Store that holds a Version: ticked, or waiting while it cannot be used.
+/// A Store by its name: filled as a drive is where it [holds] the Version, a
+/// dashed outline where it does not, and with a sign while it cannot be used.
 class HeldBy extends StatelessWidget {
-  const HeldBy(this.store, this.names, {super.key});
+  const HeldBy(this.store, this.names, {super.key, required this.holds});
   final StoreStatus store;
   final Names names;
+  final bool holds;
 
   @override
   Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
+    final look = Look.of(context);
+    final palette = look.palette;
     final away = store.failing != null;
-    final color = away ? palette.warn : palette.good;
+    final name = names.shortStore(store);
+    final color = holds ? palette.onSlab : palette.text;
     return Semantics(
       image: true,
       label:
-          '${names.shortStore(store)}, ${away ? 'cannot be used now' : 'holds a copy'}',
-      child: SizedBox.square(
-        dimension: 38,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Container(
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: palette.well,
-                border: Border.all(color: color, width: 1.5),
-              ),
-              child: Center(
-                child: ShapeIcon(
-                  switch (store.kind) {
-                    StoreKind.proton => Shapes.cloud,
-                    StoreKind.localDisk => Shapes.disk,
-                    _ => Shapes.device,
-                  },
-                  size: 18,
-                  color: palette.text,
+          '$name, ${!holds
+              ? 'has no copy'
+              : away
+              ? 'cannot be used now'
+              : 'holds a copy'}',
+      excludeSemantics: true,
+      child: CustomPaint(
+        painter: SlabPainter(
+          palette,
+          9,
+          face: holds ? SlabFace.filled : SlabFace.dashed,
+          plain: look.plain,
+        ),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 30),
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (holds && away)
+                ShapeIcon(Shapes.warning, size: 13, color: color)
+              else
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: holds ? color : null,
+                    border: Border.all(color: color, width: 2),
+                  ),
                 ),
-              ),
-            ),
-            Positioned(
-              right: -3,
-              bottom: -3,
-              child: Container(
-                width: 16,
-                height: 16,
-                decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-                child: Center(
-                  child: ShapeIcon(
-                    away ? Shapes.warning : Shapes.check,
-                    size: 9,
-                    color: palette.window,
+              const SizedBox(width: 7),
+              Flexible(
+                child: Text(
+                  name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: 'Jost',
+                    fontSize: 15,
+                    height: 1.2,
+                    fontWeight: holds ? FontWeight.w600 : FontWeight.w500,
+                    color: color,
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

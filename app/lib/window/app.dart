@@ -229,10 +229,6 @@ class _WindowState extends State<_Window> {
       _section == Section.files && _last != null
           ? _work.search.focus.requestFocus()
           : _find();
-    } else if (event.logicalKey == LogicalKeyboardKey.escape &&
-        _section == Section.files &&
-        _work.files == FilesView.versions) {
-      _work.leaveVersions();
     } else {
       return KeyEventResult.ignored;
     }
@@ -328,10 +324,8 @@ class _WindowState extends State<_Window> {
     final fills =
         !under &&
         _section == Section.files &&
-        _work.files == FilesView.library &&
         live != null &&
-        window.width - width > text.scale(700) &&
-        window.height > text.scale(600);
+        window.height > text.scale(420);
     final right = narrow ? 16.0 : 28.0;
     final left = under ? 16.0 : 18.0;
     final page = Padding(
@@ -397,10 +391,7 @@ class _WindowState extends State<_Window> {
                 Expanded(
                   child: fills
                       ? page
-                      : KeyScroll(
-                          key: ValueKey((_section, _work.files)),
-                          child: page,
-                        ),
+                      : KeyScroll(key: ValueKey(_section), child: page),
                 ),
               ],
             ),

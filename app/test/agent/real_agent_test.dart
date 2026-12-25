@@ -195,6 +195,13 @@ void main() {
     expect(found.path.display, lake.path);
     expect((found.placeholder, found.trashedMs), (false, null));
     expect((await link.files(query: 'sea', limit: 60)).files, isEmpty);
+    final none = found.id.replaceRange(
+      0,
+      4,
+      found.id[0] == 'f' ? '0000' : 'ffff',
+    );
+    final again = await link.filesById([found.id, none]);
+    expect(again.map((file) => file.path.display), [lake.path]);
 
     /// The File once [there], asked for whenever the Library changed.
     Future<FileVersions> once(bool Function(FileVersions) there) async {
@@ -271,6 +278,18 @@ void main() {
     }
     expect(operations.told.single.details.single, contains('changed or'));
     expect(lake.readAsStringSync(), 'since');
+
+    // The one changed last comes first, and the next page goes on after it.
+    final sea = File('$folder/a sea.txt')..writeAsStringSync('salt');
+    late FileList front;
+    while (true) {
+      final read = (link.value as Live).read;
+      front = await link.files(query: '', limit: 1);
+      if (front.files.single.path.display == sea.path) break;
+      await until<Live>(link, (s) => s.read != read);
+    }
+    final rest = await link.files(query: '', limit: 1, after: front.next);
+    expect(rest.files.single.id, found.id);
 
     lake.deleteSync();
     final thrown = await once((file) => file.trashedMs != null);

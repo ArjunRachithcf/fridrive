@@ -59,6 +59,7 @@ abstract final class Shapes {
   static final search = drawn('M12 12L15.5 15.5')
     ..addOval(const Rect.fromLTRB(3, 3, 13, 13));
   static final left = drawn('M11 3.5L5.5 9L11 14.5');
+  static final right = drawn('M7 3.5L12.5 9L7 14.5');
   static final cross = drawn('M4.5 4.5L13.5 13.5M13.5 4.5L4.5 13.5');
   static final plus = drawn('M9 3.5L9 14.5M3.5 9L14.5 9');
   static final go = drawn('M3.5 9L13.5 9M9.5 4.5L14 9L9.5 13.5');

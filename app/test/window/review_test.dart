@@ -433,7 +433,7 @@ void main() {
     expect(find.textContaining('listed as plan (aaaaaaaa 2).odt'), findsOne);
     await tester.tap(find.text('Show versions'));
     await tester.pumpAndSettle();
-    expect(find.text('All files'), findsOne);
+    expect(find.text('Version 1 of 1, the newest'), findsOne);
   });
 
   for (final size in const [Size(1280, 860), Size(640, 480)]) {

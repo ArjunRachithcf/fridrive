@@ -1,4 +1,4 @@
-/// The Files a search finds, the one picked, and the questions waiting, as
+/// The Files listed, the one picked, and the questions waiting, as
 /// the window keeps them while they are read, and read again as the Library
 /// changes.
 library;
@@ -61,13 +61,19 @@ abstract class _Asked extends ChangeNotifier {
   }
 }
 
-/// The Files whose path holds what was typed, those in the Trash last; or,
-/// [onlyTrash], all of those in the Trash.
+/// The Files whose path holds what is typed, all of them while nothing is,
+/// those changed last first, and after a search those in the Trash; or,
+/// [onlyTrash], those in the Trash alone. They are read a page at a time, as
+/// far as they are looked at.
+///
+/// While the first of them are looked at, the list is as the Agent has it.
+/// Further down, a change moves nothing from under the person: what is looked
+/// at is read again in its place, wherever it belongs by then, and [newer]
+/// says that there is something at the front that is not in the list.
 class Found extends _Asked {
-  Found(super._calls, {this.onlyTrash = false});
+  Found(super._calls, {this.onlyTrash = false, this.page = 120});
   final bool onlyTrash;
-
-  static const page = 60;
+  final int page;
 
   /// What is looked for now.
   String get query => _query;
@@ -81,85 +87,208 @@ class Found extends _Asked {
   bool get current => _answered == _query;
 
   List<FileEntry> get files => _files;
-  var _files = const <FileEntry>[];
+  var _files = <FileEntry>[];
+
+  /// Where each is in [files], by its id.
+  final _places = <String, int>{};
+  int placeOf(String? id) => _places[id] ?? -1;
+
+  /// Whether the Library no longer has the one listed as [id].
+  bool gone(String id) => _gone.contains(id);
+  final _gone = <String>{};
+
+  /// Whether something changed later than the first of [files] had when the
+  /// list was read, which is not at the front of it.
+  bool get newer => _newer;
+  var _newer = false;
+  var _front = -1;
 
   /// Where the next page starts: in the Trash, after this.
   (bool, String?)? _next;
-  var _more = false;
-
   bool get more => _next != null;
 
-  /// Whether the Agent can list the Trash, as far as known.
-  bool get knowsTrash => _knowsTrash;
-  var _knowsTrash = true;
+  /// How far down the list was scrolled when it was shown last.
+  var offset = 0.0;
+
+  /// The places looked at now, from the first to the last.
+  var _first = 0;
+  var _last = 0;
+
+  /// Counts what may have changed a File, and those listed that were read
+  /// since the last of that.
+  var _changes = 0;
+  final _sure = <String>{};
+
+  /// Whether the list is to be read anew, and what is to be looked up of it:
+  /// whether it still starts as it did.
+  var _anew = true;
+  var _unsureOfFront = false;
 
   void ask(String typed) {
     final query = typed.trim();
-    if (query == _query) return;
+    if (query == _query && (_reading || _answered != null)) return;
+    if (query != _query) offset = 0;
     _query = query;
+    _first = _last = 0;
+    _anew = true;
     unawaited(_load());
   }
 
-  void showMore() {
-    _more = true;
+  /// Something may have changed.
+  void refresh() {
+    _changes++;
+    _sure.clear();
+    if (_first == 0) {
+      _anew = true;
+    } else {
+      _unsureOfFront = true;
+    }
     unawaited(_load());
   }
 
-  /// Reads those shown again.
-  void refresh() => unawaited(_load());
+  /// Told which are looked at.
+  void show(int first, int last) {
+    _first = first;
+    _last = last;
+    if (first == 0 && _changes != _listed) _anew = true;
+    // One that did not answer is not asked again at every step.
+    if (!_reading && _failure == null && _wanting) unawaited(_load());
+  }
+
+  /// [_changes] when the list was read anew.
+  var _listed = 0;
+
+  bool get _wanting => _anew || !current || _unsure.isNotEmpty || _short;
+
+  /// Whether the end of what was read is near.
+  bool get _short => _next != null && _last + page ~/ 2 >= _files.length;
+
+  /// Those looked at that may be another by now.
+  List<String> get _unsure => [
+    for (var at = _first; at <= min(_last, _files.length - 1); at++)
+      if (!_sure.contains(_files[at].id)) _files[at].id,
+  ];
 
   @override
   Future<void> _read() async {
-    final query = _query;
-    final same = query == _answered;
-    // Goes on where the last page ended, or from the start after a failure,
-    // as that place may be gone.
-    final goesOn = _more && same && _next != null && _failure == null;
-    final count = _files.length + (_more ? page : 0);
-    _more = false;
-    if (query.isEmpty && !onlyTrash) {
-      _take(query, const [], null);
-      return;
-    }
-    // One that moved while the pages were read is kept as given last.
-    final files = {
-      if (goesOn)
-        for (final file in _files) file.id: file,
-    };
-    final wanted = same ? max(page, count) : page;
-    var next = goesOn ? _next : (onlyTrash, null);
-    while (next != null && files.length < wanted) {
-      final (trashed, after) = next;
-      final got = await _calls.files(
-        query: query,
-        after: after,
-        limit: min(1000, max(page, wanted - files.length)),
-        trashed: trashed,
-      );
-      // Typed on meanwhile.
-      if (query != _query) return;
-      for (final file in got.files) {
-        // An Agent that knows no Trash lists the others again.
-        if (trashed && file.trashedMs == null) continue;
-        files
-          ..remove(file.id)
-          ..[file.id] = file;
+    while (!_disposed) {
+      if (_anew || !current) {
+        await _readAnew();
+      } else if (_unsure case final ids when ids.isNotEmpty) {
+        await _readAgain(ids.take(500).toList());
+      } else if (_unsureOfFront) {
+        await _readFront();
+      } else if (_short) {
+        await _readMore();
+      } else {
+        return;
       }
-      final knows = !trashed || got.files.every((f) => f.trashedMs != null);
-      if (trashed) _knowsTrash = knows;
-      next = switch (got.next) {
-        final after? when knows => (trashed, after),
-        _ when !trashed => (true, null),
-        _ => null,
-      };
     }
-    _take(query, files.values.toList(), next);
   }
 
-  void _take(String query, List<FileEntry> files, (bool, String?)? next) {
+  Future<void> _readAnew() async {
+    final (query, changes) = (_query, _changes);
+    _anew = false;
+    final files = <String, FileEntry>{};
+    (bool, String?)? next = (onlyTrash, null);
+    try {
+      while (next != null && files.length < page) {
+        final (trashed, after) = next;
+        final got = await _calls.files(
+          query: query,
+          after: after,
+          limit: page,
+          trashed: trashed,
+        );
+        // Typed on meanwhile.
+        if (query != _query) return;
+        for (final file in got.files) {
+          files[file.id] = file;
+        }
+        next = _after(trashed, got.next);
+      }
+    } on AgentFailure {
+      _anew = true;
+      rethrow;
+    }
     _answered = query;
-    _files = files;
+    _files = files.values.toList();
     _next = next;
+    _places.clear();
+    for (final (at, file) in _files.indexed) {
+      _places[file.id] = at;
+    }
+    _gone.clear();
+    _sure.clear();
+    if (changes == _changes) _sure.addAll(_places.keys);
+    _listed = changes;
+    _unsureOfFront = _newer = false;
+    _front = switch (_files.firstOrNull) {
+      final first? when onlyTrash || first.trashedMs == null => _timeOf(first),
+      _ => -1,
+    };
+    _told();
+  }
+
+  /// When [file] came to where it is in the list.
+  static int _timeOf(FileEntry file) => file.trashedMs ?? file.changedMs ?? 0;
+
+  /// After the last of the Library those in the Trash follow, in a search.
+  (bool, String?)? _after(bool trashed, String? next) => switch (next) {
+    final next? => (trashed, next),
+    null when !trashed && _query.isNotEmpty => (true, null),
+    null => null,
+  };
+
+  Future<void> _readAgain(List<String> ids) async {
+    final changes = _changes;
+    final now = {for (final file in await _calls.filesById(ids)) file.id: file};
+    for (final id in ids) {
+      if (now[id] case final file?) {
+        _files[_places[id]!] = file;
+        _gone.remove(id);
+      } else {
+        _gone.add(id);
+      }
+    }
+    if (changes == _changes) _sure.addAll(ids);
+    _told();
+  }
+
+  Future<void> _readFront() async {
+    final query = _query;
+    _unsureOfFront = false;
+    try {
+      final got = await _calls.files(
+        query: query,
+        limit: 1,
+        trashed: onlyTrash,
+      );
+      if (query != _query) return;
+      _newer = got.files.isNotEmpty && _timeOf(got.files.first) > _front;
+    } on AgentFailure {
+      _unsureOfFront = true;
+      rethrow;
+    }
+    _told();
+  }
+
+  Future<void> _readMore() async {
+    final (query, changes, (trashed, after)) = (_query, _changes, _next!);
+    final got = await _calls.files(
+      query: query,
+      after: after,
+      limit: page,
+      trashed: trashed,
+    );
+    if (query != _query) return;
+    for (final file in got.files) {
+      // Listed already where it was before: it is that one still.
+      final at = _places.putIfAbsent(file.id, () => _files.length);
+      at < _files.length ? _files[at] = file : _files.add(file);
+      if (changes == _changes) _sure.add(file.id);
+    }
+    _next = _after(trashed, got.next);
     _told();
   }
 }
