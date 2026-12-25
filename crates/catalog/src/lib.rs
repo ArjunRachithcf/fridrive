@@ -1130,6 +1130,120 @@ impl sealed::Run for FilesFrom {
     }
 }
 
+/// What was recorded in the Library since the first of `starts`, and in each
+/// span from one of them to the next, the last still going on. They are in
+/// rising order, as the starts of days are.
+pub struct Activity {
+    pub starts: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityOutput {
+    pub all: Done,
+    /// One for each of `starts`.
+    pub spans: Vec<Done>,
+}
+
+/// What was recorded in one span of time, by the clocks of the Devices that
+/// recorded it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Done {
+    pub from_ms: u64,
+    pub versions: u64,
+    /// How many Files those Versions are of.
+    pub files: u64,
+    /// How many Files were new.
+    pub added: u64,
+    /// How many Files were deleted, and are in the Trash still.
+    pub trashed: u64,
+    /// Where the File is that all of it is about; else the deepest folder
+    /// that held every File the Versions are of, or with none, every File
+    /// deleted.
+    pub path: Option<PathBuf>,
+    /// The Device that recorded every one of the Versions, if one did.
+    pub device: Option<DeviceId>,
+}
+
+impl Query for Activity {}
+
+impl sealed::Run for Activity {
+    type Output = ActivityOutput;
+    fn run(&self, db: &Connection) -> Result<ActivityOutput> {
+        let ends = self.starts.iter().skip(1).copied().chain([u64::MAX]);
+        Ok(ActivityOutput {
+            all: match self.starts.first() {
+                Some(&from) => Done::between(db, from, u64::MAX)?,
+                None => Done::default(),
+            },
+            spans: (self.starts.iter().zip(ends))
+                .map(|(&from, to)| Done::between(db, from, to))
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl Done {
+    fn between(db: &Connection, from: u64, to: u64) -> Result<Done> {
+        let ms = |ms: u64| i64::try_from(ms).unwrap_or(i64::MAX);
+        let span = params![ms(from), ms(to)];
+        // The first and the last path in order: what both start with, every
+        // path between them does.
+        type Ends = (Option<Vec<u8>>, Option<Vec<u8>>);
+        let (versions, files, paths, device): (i64, i64, Ends, Option<[u8; 32]>) = db
+            .prepare_cached(
+                "SELECT count(*), count(DISTINCT v.file),
+                        min(CASE WHEN f.path IS NULL THEN v.path ELSE f.path END),
+                        max(CASE WHEN f.path IS NULL THEN v.path ELSE f.path END),
+                        CASE WHEN count(v.recorded_by) = count(*)
+                              AND min(v.recorded_by) = max(v.recorded_by)
+                             THEN min(v.recorded_by) END
+                 FROM versions v JOIN files f ON f.id = v.file
+                 WHERE v.recorded_ms >= ?1 AND v.recorded_ms < ?2",
+            )?
+            .query_row(span, |r| {
+                Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?), r.get(4)?))
+            })?;
+        let added: i64 = db
+            .prepare_cached(
+                "SELECT count(*) FROM files
+                 WHERE added_at_ms >= ?1 AND added_at_ms < ?2 AND path IS NOT NULL",
+            )?
+            .query_row(span, |r| r.get(0))?;
+        let (trashed, gone): (i64, Ends) = db
+            .prepare_cached(
+                "SELECT count(*), min(f.path), max(f.path)
+                 FROM trash t JOIN files f ON f.id = t.file
+                 WHERE t.trashed_ms >= ?1 AND t.trashed_ms < ?2 AND t.replaced = 0",
+            )?
+            .query_row(span, |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(Done {
+            from_ms: from,
+            versions: versions as u64,
+            files: files as u64,
+            added: added as u64,
+            trashed: trashed as u64,
+            path: match if versions > 0 { paths } else { gone } {
+                (Some(first), Some(last)) => {
+                    let path = |bytes| PathBuf::from(OsString::from_vec(bytes));
+                    held_by_both(path(first), &path(last))
+                }
+                _ => None,
+            },
+            device: device.map(DeviceId),
+        })
+    }
+}
+
+/// `first`, if `last` is the same, else the deepest folder that holds both.
+fn held_by_both(first: PathBuf, last: &Path) -> Option<PathBuf> {
+    if first == last {
+        return Some(first);
+    }
+    (first.ancestors().skip(1))
+        .find(|folder| last.starts_with(folder))
+        .map(Path::to_owned)
+}
+
 /// The Review queue: every question waiting for the user, oldest first.
 /// For now each asks whether two Files found at one path are one File
 /// (`FileAddedBeside`, ADR 0011), but for one another File replaced since.
@@ -2337,6 +2451,11 @@ impl Catalog {
         // For `Versions`, which `fri files` reads once per File.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS versions_by_file ON versions (file, seq)",
+            [],
+        )?;
+        // For `Activity`, which reads the Versions of a few days.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS versions_by_time ON versions (recorded_ms)",
             [],
         )?;
         // A Catalog made before the change log: log what it holds.

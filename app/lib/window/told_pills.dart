@@ -96,6 +96,7 @@ class _Pill extends StatelessWidget {
         ),
         child: Slab(
           radius: 24,
+          high: true,
           padding: const EdgeInsets.fromLTRB(18, 10, 10, 10),
           child: Wrap(
             spacing: 12,

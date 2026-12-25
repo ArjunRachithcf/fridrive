@@ -855,10 +855,7 @@ class _Words extends StatelessWidget {
     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 80),
     child: Column(
       children: [
-        if (herd) ...[
-          const SizedBox(width: 320, child: Herd(home: 4)),
-          const SizedBox(height: 14),
-        ],
+        if (herd) ...[const HerdAtHome(), const SizedBox(height: 14)],
         Text(title, textAlign: TextAlign.center, style: Type.title),
         if (action case (final what, final go)?) ...[
           const SizedBox(height: 14),

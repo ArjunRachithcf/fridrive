@@ -209,6 +209,13 @@ void main() {
     lake.writeAsStringSync('second');
     final file = await once((file) => file.versions.length == 2);
     expect(file.onDisk!.display, lake.path);
+    // Tomorrow is as yet empty.
+    final day = file.versions.first.recordedMs;
+    final done = await link.activity([day, day + 86400000]);
+    final Activity(:all, days: [today, tomorrow]) = done;
+    expect((all.versions, all.files, all.added, all.trashed), (2, 1, 1, 0));
+    expect((today.path!.display, today.device), (lake.path, live.self));
+    expect((today.versions, tomorrow.nothing), (2, true));
     final can = Possible(file, live);
     final first = file.versions.first;
     expect(first.device, live.self);

@@ -251,7 +251,7 @@ void main() {
     final waiting = said({
       'stores': [store],
     }).single;
-    expect((waiting.tone, waiting.place), (Tone.waiting, 'b'));
+    expect(waiting.tone, Tone.waiting);
     expect(waiting.details, [
       'This began 1 minute ago. The copies already there still count.',
       'Connect the disk. FriDrive then copies what is missing by itself.',
@@ -657,11 +657,10 @@ void main() {
       expect((down.tone, down.short), (tone, short));
       expect(down.details, isNotEmpty);
     }
-    expect(
-      line(const Down(NotRunning('/s'))).details.last,
-      'If it should be running, type “fri status” in a terminal to see why it '
-      'is not.',
-    );
+    expect(line(const Down(NotRunning('/s'))).commands.map((c) => c.$2), [
+      'fri service install',
+      'fri status',
+    ]);
     expect(line(const Connecting()).tone, Tone.quiet);
     expect(line(live({'health': 'no_library'})).tone, Tone.quiet);
   });

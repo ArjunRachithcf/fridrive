@@ -401,3 +401,32 @@ async fn stores_and_alerts_are_read_on_their_own_as_status_lists_them() {
         assert!(seq >= status.events_seq);
     }
 }
+
+/// What was kept, day by day, as a client's own days have it (point 24).
+#[tokio::test]
+async fn activity_says_what_was_kept_on_each_day_asked_about() {
+    let (_root, home, folder) = dirs();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let agent = watching(&home, &folder).await;
+    let mut client = agent.client().await;
+    let now = client.files().await.unwrap().files[0].changed_ms.unwrap();
+    const HOUR: u64 = 3_600_000;
+    let activity = client.activity(vec![now - HOUR, now - 1000]).await.unwrap();
+    assert_eq!((activity.all.versions, activity.all.added), (2, 2));
+    let [before, today] = &activity.days[..] else {
+        panic!("{activity:#?}");
+    };
+    assert_eq!((before.from_ms, before.versions), (now - HOUR, 0));
+    assert_eq!((today.files, today.added, today.trashed), (2, 2, 0));
+    assert_eq!(today.path.as_deref(), Some(folder.as_path()));
+    assert!(today.device.is_some());
+
+    for days in [vec![], vec![now, now - 1], vec![now; 32]] {
+        match client.activity(days).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::BadParams),
+            other => panic!("{other:?}"),
+        }
+    }
+}

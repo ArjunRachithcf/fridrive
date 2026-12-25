@@ -1,11 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
-import 'package:fridrive/look/shapes.dart';
+import 'package:fridrive/look/alp.dart';
 import 'package:fridrive/look/tokens.dart';
 
 import 'harness.dart';
@@ -14,52 +15,200 @@ void main() {
   setUpAll(loadFonts);
 
   const files = 'Files that wait for copies';
-  const todo = 'What to know and do';
-  const places = 'Where your copies are';
   const tall = Size(1280, 2400);
+  const rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
+  final sync = <Json>[
+    {'device': 'aaaaaaaa1', 'last_sync_ms': past(const Duration(minutes: 2))},
+  ];
+
+  /// [stores], the last of them with [waiting] Copies to get.
+  List<Json> getting(int waiting, {bool putting = false, bool away = false}) =>
+      [
+        ...stores.take(3),
+        {
+          ...stores.last,
+          'copies_to_put': waiting,
+          'putting': putting,
+          if (away)
+            'failing': {
+              'since_ms': past(const Duration(days: 3)),
+              'kind': 'signed_out',
+              'why': 'x',
+            },
+        },
+      ];
+  Live library4(Json rest, {int read = 0}) => live(
+    {
+      'files': 1204,
+      'devices': 2,
+      'rule': rule,
+      'syncs': sync,
+      'stores': stores,
+      ...rest,
+    },
+    names,
+    read,
+  );
+
+  Herd herd(WidgetTester tester) => tester.widget<Alp>(find.byType(Alp)).herd;
+  Rect rect(WidgetTester tester, String text) =>
+      tester.getRect(find.text(text));
 
   testWidgets('all well: the herd is home, and nothing to do', (tester) async {
     final semantics = tester.ensureSemantics();
-    await tester.show(
-      live({
-        'files': 1204,
-        'devices': 2,
-        'rule': {'min_copies': 1},
-      }),
-      reduceMotion: true,
-    );
+    await tester.show(library4({}), reduceMotion: true);
     expect(find.text('All your files have their copies'), findsOne);
-    final herd = tester.widget<Herd>(find.byType(Herd));
-    expect((herd.home, herd.behind), (1204, null));
-    expect(find.bySemanticsLabel('1,204 files with every copy'), findsOne);
-    expect(find.text('2 devices', findRichText: true), findsOne);
-    expect(find.text(places), findsOne);
-    expect(find.text(todo), findsNothing);
+    expect(herd(tester), const Herd.home(5, says: 'All home'));
+    for (final figure in [
+      '1,204\nfiles',
+      '1,204\nwith every copy',
+      '0\nwaiting',
+    ]) {
+      expect(find.bySemanticsLabel(figure), findsOne, reason: figure);
+    }
+    expect(find.text('Nothing to do'), findsOne);
+    expect(find.text('FriDrive needs nothing from you.'), findsOne);
     expect(find.text(files), findsNothing);
+    // From the foot: this Device, the other, the disk, and what is elsewhere.
+    final order = ['laptop', 'studio', 'disk', 'Proton Drive'];
+    for (final (n, name) in order.indexed.skip(1)) {
+      expect(rect(tester, name).top, lessThan(rect(tester, order[n - 1]).top));
+    }
+    // The herd is on the highest.
+    expect(
+      rect(tester, 'All home').top,
+      lessThan(rect(tester, order.last).top),
+    );
     semantics.dispose();
   });
 
   testWidgets('something of everything has its place', (tester) async {
     await tester.show(live(everything), reduceMotion: true, size: tall);
-    final herd = tester.widget<Herd>(find.byType(Herd));
-    expect((herd.home, herd.behind), (1192, Palette.dark.warn));
+    expect(herd(tester).says, '12 held up');
     for (final text in [
-      '1,192 files',
-      '12 waiting',
-      todo,
-      places,
+      '1,192',
+      'without every copy',
       files,
       'lake 0.jpg',
       'Show more of 12',
+      '2 questions for you',
     ]) {
       expect(find.text(text), findsOne, reason: text);
     }
-    expect(find.text('6 copies to make', findRichText: true), findsOne);
+    expect(find.textContaining('things to do'), findsOne);
     // Not while a place is away.
     expect(find.textContaining('within some minutes'), findsNothing);
-    expect(find.text('2 questions', findRichText: true), findsOne);
-    // The gravest place that is away stands at the top.
-    expect(find.bySemanticsLabel('c cannot be used'), findsOne);
+  });
+
+  testWidgets('each thing to do leads to where it is done', (tester) async {
+    final agent = await tester.show(
+      library4({'questions': 2}),
+      reduceMotion: true,
+      size: tall,
+      calls: library(),
+    );
+    expect(find.text('1 thing to do'), findsOne);
+    await tester.tap(find.text('Answer'));
+    await tester.pumpAndSettle();
+    expect(find.text('Two files'), findsWidgets);
+
+    await tester.tap(find.text('This week').first);
+    agent.value = library4({
+      'alerts': [
+        {
+          'id': 'store_failing:proton',
+          'kind': 'store_failing',
+          'what': 'x',
+          'why': 'x',
+          'since_ms': past(const Duration(days: 3)),
+          'store': 'proton',
+        },
+      ],
+      'stores': getting(12, away: true),
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('1 thing to do'), findsOne);
+    await tester.tap(find.text('Show under Places'));
+    await tester.pumpAndSettle();
+    expect(find.text('Let a device in'), findsOne);
+  });
+
+  testWidgets('a place leads to Places, and says all there is to say', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await tester.show(
+      library4({
+        'stores': [
+          {
+            ...stores.first,
+            'space': {'free': 120000000000, 'total': 500000000000},
+          },
+          ...getting(12, away: true).skip(1),
+        ],
+      }),
+      reduceMotion: true,
+    );
+    expect(find.text('120 GB free'), findsOne);
+    expect(
+      find.bySemanticsLabel(
+        RegExp(r'^laptop\. .*120 GB free of 500 GB\..*under Places\.$'),
+      ),
+      findsOne,
+    );
+    expect(find.textContaining('since 20 Dec', findRichText: true), findsOne);
+    await tester.tap(find.text('laptop'));
+    await tester.pumpAndSettle();
+    expect(find.text('Let a device in'), findsOne);
+    semantics.dispose();
+  });
+
+  testWidgets('many places: some are shown, those that matter among them, and '
+      'the way to all', (tester) async {
+    await tester.show(live(manyPlaces, manyNames), reduceMotion: true);
+    expect(tester.widget<Alp>(find.byType(Alp)).terraces, hasLength(5));
+    expect(find.text('laptop'), findsOne);
+    expect(find.textContaining('Signed out', findRichText: true), findsOne);
+    await tester.tap(find.textContaining('more places, '));
+    await tester.pumpAndSettle();
+    expect(find.text('Let a device in'), findsOne);
+  });
+
+  testWidgets('nine places and more stand clear of each other', (tester) async {
+    for (final (count, width) in [(9, 460.0), (14, 460.0), (9, 340.0)]) {
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Look(
+            palette: Palette.light,
+            plain: false,
+            overcast: false,
+            child: Center(
+              child: SizedBox(
+                width: width,
+                child: Alp(
+                  herd: const Herd(5, says: '12 on their way', climbed: 0.4),
+                  terraces: [
+                    for (var n = 0; n < count; n++)
+                      Terrace(SizedBox(key: ValueKey(n), height: 46)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final slabs = [
+        for (var n = 0; n < count; n++) tester.getRect(find.byKey(ValueKey(n))),
+      ];
+      for (final (n, slab) in slabs.indexed.skip(1)) {
+        expect(slab.bottom, lessThan(slabs[n - 1].top - 20));
+        expect(slab.width, lessThanOrEqualTo(slabs[n - 1].width));
+      }
+      // As wide as its words need.
+      expect(slabs.last.width, greaterThan(width == 340 ? 250 : 280));
+    }
   });
 
   testWidgets('Files short that no copying helps are not listed', (
@@ -75,13 +224,14 @@ void main() {
       }),
       reduceMotion: true,
     );
-    expect(find.text('3 waiting'), findsOne);
+    expect(find.text('without every copy'), findsOne);
     expect(find.text(files), findsNothing);
-    final herd = tester.widget<Herd>(find.byType(Herd));
-    expect((herd.home, herd.behind), (0, Palette.dark.bad));
+    expect(herd(tester), const Herd(3, says: '3 held up'));
   });
 
-  testWidgets('more Files short than counted leave no herd', (tester) async {
+  testWidgets('more Files short than counted are not taken away from them', (
+    tester,
+  ) async {
     await tester.show(
       live({
         'files': 1,
@@ -91,8 +241,8 @@ void main() {
       }),
       reduceMotion: true,
     );
-    expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
-    expect(find.text('2 waiting'), findsOne);
+    expect(herd(tester).climbed, 0);
+    expect(find.text('with every copy'), findsNothing);
     expect(find.textContaining('within some minutes'), findsOne);
     expect(find.text(files), findsOne);
   });
@@ -112,8 +262,8 @@ void main() {
       }),
       reduceMotion: true,
     );
-    expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
-    expect(find.text('9 files'), findsNothing);
+    expect(herd(tester), const Herd(5));
+    expect(find.text('with every copy'), findsNothing);
   });
 
   testWidgets('without a Library, or an Agent, nothing is claimed', (
@@ -128,15 +278,252 @@ void main() {
     ]) {
       agent.value = state;
       await tester.pump();
-      expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
-      expect(find.text(places), findsNothing);
+      expect(find.byType(Alp), findsNothing);
       expect(find.text(files), findsNothing);
+      expect(find.text('Nothing to do'), findsNothing);
     }
     // Catching up: the page is there, but no File is said to be home.
     agent.value = live({'files': 5, 'rule_catching_up': true});
     await tester.pump();
-    expect(tester.widget<Herd>(find.byType(Herd)).home, 0);
-    expect(find.text(places), findsOne);
+    expect(herd(tester), const Herd(5));
+    expect(find.text('with every copy'), findsNothing);
+  });
+
+  testWidgets('what to type is copied', (tester) async {
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    final agent = await tester.show(
+      const Down(NotRunning('/tmp/agent.sock')),
+      reduceMotion: true,
+    );
+    await tester.tap(find.text('Copy').first);
+    await tester.pump();
+    expect(copied, ['fri service install']);
+    expect(find.text('Copied'), findsOne);
+    expect(
+      tester.takeAnnouncements().map((a) => a.message),
+      contains('Copied'),
+    );
+
+    copied.clear();
+    agent.value = live({'health': 'no_library'});
+    await tester.pumpAndSettle();
+    for (var n = 0; n < 3; n++) {
+      await tester.tap(find.text('Copy').first);
+      await tester.pump();
+    }
+    expect(copied, ['fri init', 'fri join', 'fri recover']);
+    agent.value = live({'files': 0});
+    await tester.pumpAndSettle();
+    expect(find.text('No files yet'), findsOne);
+    expect(find.text('fri add ~/Documents'), findsOne);
+    expect(find.text('Nothing done yet'), findsOne);
+  });
+
+  testWidgets('the days on which something was kept, and again when the '
+      'Catalog changed', (tester) async {
+    final calls = FakeCalls()..done = aWeek;
+    final agent = await tester.show(
+      library4({}),
+      reduceMotion: true,
+      size: tall,
+      calls: calls,
+    );
+    await tester.pumpAndSettle();
+    expect(calls.daysAsked.single, [
+      for (var day = 17; day <= 23; day++)
+        DateTime(2026, 12, day).millisecondsSinceEpoch,
+    ]);
+    expect(find.text('73 versions kept this week'), findsOne);
+    expect(find.text('Of 54 files. 41 files added, 3 deleted.'), findsOne);
+    final rows = [
+      ('Today', '3 new versions of thesis.odt kept, from studio.'),
+      (
+        'Tue 22',
+        '41 files added and 5 changed, from laptop. In /home/ada/Pictures.',
+      ),
+      (
+        'Sun 20',
+        '12 new versions of 7 files kept. In /home/ada. 2 files deleted.',
+      ),
+      ('Fri 18', 'old plan.odt deleted.'),
+    ];
+    for (final (n, (day, what)) in rows.indexed) {
+      expect(rect(tester, day).top, closeTo(rect(tester, what).top, 6));
+      if (n > 0) {
+        final before = rect(tester, rows[n - 1].$1);
+        expect(rect(tester, day).top, greaterThan(before.top));
+      }
+    }
+
+    // An event that changed only what it said asks for nothing.
+    agent.value = library4({'files_short': 1});
+    await tester.pumpAndSettle();
+    expect(calls.daysAsked, hasLength(1));
+    calls.done = {};
+    agent.value = library4({}, read: 1);
+    await tester.pumpAndSettle();
+    expect(calls.daysAsked, hasLength(2));
+    expect(find.text('Nothing new this week'), findsOne);
+
+    // What was read last stays when the Agent does not say.
+    calls.broken = const Disconnected('gone');
+    agent.value = library4({}, read: 2);
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing new this week'), findsOne);
+  });
+
+  testWidgets('it says so when what was kept is not known', (tester) async {
+    await tester.show(
+      library4({}),
+      reduceMotion: true,
+      calls: FakeCalls()..broken = const Disconnected('gone'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('This week is not known'), findsOne);
+  });
+
+  group('the herd', () {
+    /// How long something moves, in steps of a tenth of a second.
+    Future<int> rests(WidgetTester tester) async {
+      var steps = 0;
+      while (tester.hasRunningAnimations) {
+        await tester.pump(const Duration(milliseconds: 100));
+        if (++steps > 300) fail('it never comes to rest');
+      }
+      return steps;
+    }
+
+    testWidgets('comes home as the Files get their Copies, hops, and rests', (
+      tester,
+    ) async {
+      final agent = await tester.show(
+        library4({'files_short': 12, 'stores': getting(12)}),
+      );
+      await rests(tester);
+      expect(herd(tester), const Herd(5, says: '12 on their way'));
+      final foot = rect(tester, '12 on their way');
+      expect(foot.top, greaterThan(rect(tester, 'studio').top));
+
+      agent.value = library4({'files_short': 3, 'stores': getting(3)});
+      await tester.pump();
+      await rests(tester);
+      expect(herd(tester).climbed, 0.75);
+      final way = rect(tester, '3 on their way');
+      expect(way.top, lessThan(foot.top));
+      expect(way.top, greaterThan(rect(tester, 'Proton Drive').top));
+
+      agent.value = library4({});
+      await tester.pump();
+      expect(await rests(tester), greaterThan(20), reason: 'it walks');
+      expect(
+        rect(tester, 'All home').top,
+        lessThan(rect(tester, 'Proton Drive').top),
+      );
+      // Said again, the same moves nothing.
+      agent.value = library4({}, read: 1);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.hasRunningAnimations, isFalse);
+    });
+
+    testWidgets('that is home nods once as one looks in', (tester) async {
+      await tester.show(library4({}));
+      await tester.pump(const Duration(milliseconds: 400));
+      final before = await tester.pixels();
+      await tester.pump(const Duration(milliseconds: 370));
+      final during = await tester.pixels();
+      expect(await rests(tester), lessThan(10));
+      final after = await tester.pixels();
+      // Around the head of the first cow, beside the chalet.
+      final chalet = rect(tester, 'All home');
+      bool same(Pixels a, Pixels b) => [
+        for (var x = -20.0; x < 90; x += 2)
+          for (var y = 14.0; y < 50; y += 2) chalet.bottomCenter + Offset(x, y),
+      ].every((at) => a.at(at) == b.at(at));
+      expect(same(before, during), isFalse);
+      expect(same(before, after), isTrue);
+    });
+
+    testWidgets('does not get past a place that is shut', (tester) async {
+      final shut = [
+        stores[0],
+        stores[1],
+        {
+          ...getting(12, away: true).last,
+          'id': 'far',
+          'kind': 'local_disk',
+          'path': '/media/far',
+        },
+        {...stores.last, 'copies_to_put': 2},
+      ];
+      final agent = await tester.show(
+        library4({'files_short': 12, 'stores': shut}),
+        reduceMotion: true,
+      );
+      agent.value = library4({'files_short': 1, 'stores': shut});
+      await tester.pumpAndSettle();
+      expect(
+        rect(tester, '1 on their way').top,
+        greaterThan(rect(tester, 'far').top),
+      );
+    });
+
+    testWidgets('is held up where nothing gets Copies', (tester) async {
+      await tester.show(
+        library4({'files_short': 12, 'stores': getting(12, away: true)}),
+      );
+      await rests(tester);
+      expect(herd(tester).says, '12 held up');
+    });
+
+    testWidgets('does not move for those who ask for less', (tester) async {
+      final agent = await tester.show(
+        library4({'files_short': 12, 'stores': getting(12, putting: true)}),
+        reduceMotion: true,
+      );
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+      agent.value = library4({});
+      await tester.pump();
+      await tester.pump();
+      expect(tester.hasRunningAnimations, isFalse);
+      expect(
+        rect(tester, 'All home').top,
+        lessThan(rect(tester, 'Proton Drive').top),
+      );
+    });
+  });
+
+  testWidgets('a cable moves only while a Copy is on its way through it', (
+    tester,
+  ) async {
+    final agent = await tester.show(
+      library4({'files_short': 12, 'stores': getting(12, putting: true)}),
+    );
+    await tester.pump(const Duration(seconds: 20));
+    expect(tester.hasRunningAnimations, isTrue);
+    agent.value = library4({'files_short': 12, 'stores': getting(12)});
+    await tester.pumpAndSettle();
+    expect(tester.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('nothing is drawn for what is out of sight', (tester) async {
+    await tester.show(
+      library4({'files_short': 12, 'stores': getting(12, putting: true)}),
+      calls: library(),
+    );
+    await tester.tap(find.text('Files'));
+    await tester.pumpAndSettle();
+    expect(tester.hasRunningAnimations, isFalse);
   });
 
   testWidgets('more Files short are read a page at a time, and again when '

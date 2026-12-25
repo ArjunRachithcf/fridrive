@@ -316,11 +316,7 @@ class _StackPainter extends CustomPainter {
       final filled = drive == _Drive.on || drive == _Drive.busy;
       if (filled) canvas.drawRRect(box, Paint()..color = ink);
       if (drive == _Drive.asks) {
-        for (final line in (Path()..addRRect(box)).computeMetrics()) {
-          for (var at = 0.0; at < line.length; at += 5) {
-            canvas.drawPath(line.extractPath(at, at + 3), edge);
-          }
-        }
+        canvas.drawPath(dashed(Path()..addRRect(box), 3, 2), edge);
       } else {
         canvas.drawRRect(box, edge);
       }

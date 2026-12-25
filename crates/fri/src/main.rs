@@ -11,8 +11,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
-    Alert, AlertKind, Client, ClientError, Event, Failing, FailingKind, FileList, FileVersions,
-    Got, Health, HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait,
+    Activity, Alert, AlertKind, Client, ClientError, Done, Event, Failing, FailingKind, FileList,
+    FileVersions, Got, Health, HeldBack, JoinState, LeftOutKind, Media, Need, Next, OldChunkWait,
     PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind, REMOVAL_START, Reason,
     Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile, SkippedEntry,
     SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus, Unmeetable, Watched,
@@ -147,6 +147,8 @@ commands:
                  over anything there; a Placeholder is read first from
                  a Store or downloaded from a Device that holds it, and
                  stays on this Device
+  week           show what was kept in the last seven days, on every
+                 Device, day by day
   versions <file>
                  list a File's Versions, oldest first
   review         list the questions FriDrive could not settle on its own,
@@ -290,6 +292,7 @@ fn main() {
         Some("get") if args.len() == 2 || args.len() == 3 => {
             runtime.block_on(get(&paths[1], paths.get(2).map(PathBuf::as_path)))
         }
+        Some("week") if args.len() == 1 => runtime.block_on(week()),
         Some("versions") if args.len() == 2 => runtime.block_on(versions(&paths[1])),
         Some("review") if args.len() == 1 => runtime.block_on(review()),
         Some("review") if args.len() == 3 => runtime.block_on(answer(&args[1], &args[2])),
@@ -1797,6 +1800,61 @@ fn render_files(list: &FileList, text: Option<&str>) -> String {
         out.push('\n');
     }
     out
+}
+
+async fn week() -> Result<(), Box<dyn std::error::Error>> {
+    let today = Timestamp::now().to_zoned(TimeZone::system()).date();
+    let mut days = Vec::new();
+    for before in (0..7).rev() {
+        let day = today.checked_sub(jiff::Span::new().days(before))?;
+        days.push(day.to_zoned(TimeZone::system())?.timestamp());
+    }
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let ms = days.iter().map(|d| d.as_millisecond() as u64).collect();
+    print!("{}", render_week(&agent.activity(ms).await?));
+    Ok(())
+}
+
+fn render_week(week: &Activity) -> String {
+    let mut out = match done(&week.all) {
+        Some(all) => format!("In the last seven days: {all}.\n"),
+        None => return "Nothing was kept in the last seven days.\n".into(),
+    };
+    for day in week.days.iter().rev() {
+        let Some(what) = done(day) else { continue };
+        let place = match &day.path {
+            Some(path) => format!(": {}", path.display()),
+            None => String::new(),
+        };
+        // The date alone.
+        let date = shown_time(day.from_ms);
+        let date = date.split(' ').next().unwrap_or_default();
+        out.push_str(&format!("  {date}  {what}{place}\n"));
+    }
+    out
+}
+
+/// What was done, in words; none if nothing was.
+fn done(done: &Done) -> Option<String> {
+    let count = |n: u64, one: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    };
+    let mut parts = Vec::new();
+    if done.versions > 0 {
+        parts.push(format!(
+            "{} of {} kept",
+            count(done.versions, "Version"),
+            count(done.files, "File")
+        ));
+    }
+    if done.added > 0 {
+        parts.push(format!("{} added", count(done.added, "File")));
+    }
+    if done.trashed > 0 {
+        parts.push(format!("{} deleted", count(done.trashed, "File")));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 async fn trash(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {

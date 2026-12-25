@@ -130,6 +130,25 @@ Json question(
     key: {'version': '$file-v', 'size': size, 'modified_ms': past(ago)},
 };
 
+/// A week in which something was done.
+final aWeek = <int, Json>{
+  0: {
+    'versions': 3,
+    'files': 1,
+    'path': '/home/ada/Documents/thesis.odt',
+    'device': 'aaaaaaaa1',
+  },
+  1: {
+    'versions': 58,
+    'files': 46,
+    'added': 41,
+    'path': '/home/ada/Pictures',
+    'device': 'dddddddd4',
+  },
+  3: {'versions': 12, 'files': 7, 'trashed': 2, 'path': '/home/ada'},
+  5: {'trashed': 1, 'path': '/home/ada/Documents/old plan.odt'},
+};
+
 /// Ten Devices, this one the third, and eight other places, in every state.
 final manyNames = {
   'dddddddd4': 'laptop',
@@ -313,6 +332,39 @@ class FakeCalls implements AgentCalls {
         after: after,
         limit: limit,
       );
+
+  /// What was kept on days, by how many days ago; nothing on the others.
+  var done = <int, Json>{};
+
+  /// The days asked about, each time.
+  final daysAsked = <List<int>>[];
+
+  @override
+  Future<Activity> activity(List<int> days) async {
+    daysAsked.add(days);
+    if (broken case final why?) throw why;
+    Json on(int day, Json rest) => {
+      'from_ms': day,
+      'versions': 0,
+      'files': 0,
+      'added': 0,
+      'trashed': 0,
+      ...rest,
+    };
+    int sum(String what) =>
+        [for (final day in done.values) day[what] as int? ?? 0]
+            .fold(0, (a, b) => a + b);
+    return Activity.fromJson({
+      'all': on(days.first, {
+        for (final what in ['versions', 'files', 'added', 'trashed'])
+          what: sum(what),
+      }),
+      'days': [
+        for (final (n, day) in days.indexed)
+          on(day, done[days.length - 1 - n] ?? const {}),
+      ],
+    });
+  }
 
   @override
   Future<FileList> files({

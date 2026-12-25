@@ -2,18 +2,15 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/surface.dart';
-import '../look/shapes.dart';
-import '../look/tokens.dart';
 import 'devices.dart';
 import 'file_parts.dart';
 import 'files_page.dart';
-import 'notice.dart';
 import 'review.dart';
 import 'rules.dart';
 import 'section.dart';
 import 'status_line.dart';
 import 'this_week.dart';
+import 'window_state.dart';
 import 'work.dart';
 
 /// The page of a section.
@@ -64,7 +61,16 @@ class SectionPage extends StatelessWidget {
         live: live,
         now: now,
       ),
-      _ => _titled(context),
+      (Section.week, final live?) => ThisWeek(
+        live: live,
+        line: line,
+        now: now,
+        calls: calls,
+        onPick: work.showHistory,
+        onGo: work.go,
+      ),
+      // There is nothing to show while the Agent or the Library is not there.
+      _ => WindowState(state: state, line: line),
     },
   );
 
@@ -76,103 +82,4 @@ class SectionPage extends StatelessWidget {
       live,
     _ => null,
   };
-
-  Widget _titled(BuildContext context) {
-    // As in the design, the place that cannot be used stands at the top.
-    final away = section == Section.week
-        ? line.notices.where((n) => n.place != null).firstOrNull
-        : null;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 10,
-          runSpacing: 8,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(section.label, style: Type.title),
-            ),
-            if (away != null) _Away(away),
-          ],
-        ),
-        const SizedBox(height: 16),
-        if (section == Section.week)
-          ThisWeek(
-            state: state,
-            line: line,
-            now: now,
-            calls: calls,
-            onPick: work.showHistory,
-            onGo: work.go,
-          )
-        else
-          // There is nothing to show while the Agent is not there.
-          _Words(key: ValueKey(section), line.headline, line.details),
-      ],
-    );
-  }
-}
-
-class _Words extends StatelessWidget {
-  const _Words(this.title, this.details, {super.key});
-  final String title;
-  final List<String> details;
-
-  @override
-  Widget build(BuildContext context) => Surface(
-    padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          title,
-          style: Type.statement(MediaQuery.sizeOf(context).width),
-          textScaler: MediaQuery.textScalerOf(context)
-              .clamp(maxScaleFactor: 1.3),
-        ),
-        const SizedBox(height: 10),
-        for (final detail in details) ...[
-          const SizedBox(height: 4),
-          Text(detail, style: TextStyle(color: Look.of(context).palette.muted)),
-        ],
-        const SizedBox(height: 4),
-        const Herd(home: 2),
-      ],
-    ),
-  );
-}
-
-class _Away extends StatelessWidget {
-  const _Away(this.notice);
-  final Notice notice;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final trouble = notice.tone == Tone.trouble;
-    return Semantics(
-      label: '${notice.place} cannot be used',
-      excludeSemantics: true,
-      child: PillBox(
-        color: trouble ? palette.badSoft : palette.warnSoft,
-        height: 32,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ToneMark(notice.tone),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                notice.place!,
-                style: Type.small.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }

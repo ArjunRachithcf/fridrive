@@ -145,6 +145,11 @@ class AgentConnection {
     ShortFiles.fromJson,
   );
 
+  /// What was kept on each of [days], given by when they start, the earliest
+  /// first; the last is still going on.
+  Future<Activity> activity(List<int> days) =>
+      _reads(call('activity', {'days': days}, callTimeout), Activity.fromJson);
+
   /// A page of the Files whose path holds [query], or, [trashed], of those
   /// among them in the Trash.
   Future<FileList> files({

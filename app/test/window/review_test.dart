@@ -9,7 +9,6 @@ import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/files.dart';
 import 'package:fridrive/window/review.dart';
-import 'package:fridrive/window/this_week.dart';
 import 'package:fridrive/window/told_pills.dart';
 
 import 'harness.dart';
@@ -35,12 +34,8 @@ void main() {
       calls: calls,
       size: size,
     );
-    await tester.tap(
-      find.descendant(
-        of: find.byType(PillBox),
-        matching: find.textContaining(' question', findRichText: true),
-      ),
-    );
+    await tester.ensureVisible(find.text('Answer'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
     await tester.pump(settling);
     return agent;
@@ -180,7 +175,7 @@ void main() {
     expect(find.text('All settled'), findsOne);
     await tester.tap(find.text('Back to this week'));
     await tester.pumpAndSettle();
-    expect(find.text('Where your copies are'), findsOne);
+    expect(find.text('1 thing to do'), findsOne);
   });
 
   testWidgets('a key answers only once what it does was in view', (

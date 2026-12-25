@@ -1,27 +1,31 @@
 import 'dart:async';
-import 'dart:math';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/surface.dart';
+import '../look/balanced.dart';
 import '../look/pressable.dart';
-import '../look/shapes.dart';
+import '../look/stage.dart';
+import '../look/surface.dart';
 import '../look/tokens.dart';
+import 'cards.dart';
 import 'file_parts.dart';
 import 'notice.dart';
 import 'places.dart';
 import 'section.dart';
 import 'status_line.dart';
+import 'terraces.dart';
+import 'window_state.dart';
 
-/// This week: whether every File has its Copies, what there is to do, and
-/// where the Copies are.
+/// This week: whether every File has its Copies and where they are, what
+/// there is to do, and what was done.
 class ThisWeek extends StatelessWidget {
   const ThisWeek({
     super.key,
-    required this.state,
+    required this.live,
     required this.line,
     required this.now,
     required this.calls,
@@ -29,7 +33,7 @@ class ThisWeek extends StatelessWidget {
     required this.onGo,
   });
 
-  final AgentState state;
+  final Live live;
   final StatusLine line;
   final DateTime now;
   final AgentCalls calls;
@@ -42,400 +46,644 @@ class ThisWeek extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final live = switch (state) {
-      final Live live
-          when live.status.health != Health.noLibrary &&
-              live.status.health != Health.stopped =>
-        live,
-      _ => null,
-    };
-    final status = live?.status;
-    final known = live == null ? const <Place>[] : places(live, now);
-    const gap = SizedBox(height: 16);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _HerdCard(line: line, status: status),
-        if (status != null && live != null) ...[
-          gap,
-          _Pills(
-            status,
-            places: known.length,
-            onReview: () => onGo(Section.questions),
-          ),
-          gap,
-          Beside(
-            first: line.notices.isEmpty ? null : _Notices(line.notices, onGo),
-            second: _Places(known),
-          ),
-          // Said once above when no copying could change it.
-          if (status.filesShort > 0 && status.unmeetable == null) ...[
-            gap,
-            _Waiting(live: live, calls: calls, onPick: onPick),
-          ],
-        ],
-      ],
-    );
-  }
-}
-
-class _HerdCard extends StatelessWidget {
-  const _HerdCard({required this.line, required this.status});
-  final StatusLine line;
-  final Status? status;
-
-  @override
-  Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    // Not known while catching up.
-    final status = switch (this.status) {
-      Status(ruleCatchingUp: false) && final known => known,
-      _ => null,
+    final toDo = _ToDo.of(line.notices);
+    final (ground, ink) = switch (toDo) {
+      _ToDo.trouble => (palette.fieldInk, palette.onFieldInk),
+      _ToDo.asks => (Palette.fieldBlue, Palette.onFieldBlue),
+      _ToDo.nothing => (palette.fieldMist, palette.onFieldMist),
     };
-    final short = status?.filesShort ?? 0;
-    // The two counts can differ in which Files they take in.
-    final home = status == null || status.copiesUnsure
-        ? 0
-        : max(0, status.files - short);
-    final behind = status?.unmeetable == null ? palette.warn : palette.bad;
-    return Surface(
-      padding: const EdgeInsets.fromLTRB(28, 26, 28, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            line.headline,
-            style: Type.statement(MediaQuery.sizeOf(context).width),
-            // Large as it is, it needs less of what makes text larger.
-            textScaler: MediaQuery.textScalerOf(context)
-                .clamp(maxScaleFactor: 1.3),
+    final first = FieldBox(
+      ground: ground,
+      ink: ink,
+      loud: toDo != _ToDo.nothing,
+      child: _What(
+        live: live,
+        line: line,
+        calls: calls,
+        onPick: onPick,
+        onGo: onGo,
+      ),
+    );
+    final second = FieldBox(
+      // Two calm ones beside each other are told apart.
+      ground: toDo == _ToDo.nothing ? palette.fieldPale : palette.fieldMist,
+      ink: toDo == _ToDo.nothing ? palette.onFieldPale : palette.onFieldMist,
+      child: _Kept(live: live, now: now, calls: calls),
+    );
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1500),
+        child: LayoutBuilder(
+          builder: (context, room) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // The design shows no title here, but one is there to be read.
+              Semantics(
+                header: true,
+                label: Section.week.label,
+                child: const SizedBox(width: 1, height: 1),
+              ),
+              Stage(
+                child: _Hero(live: live, line: line, now: now, onGo: onGo),
+              ),
+              const SizedBox(height: 14),
+              if (Beside.stacked(context, room)) ...[
+                first,
+                const SizedBox(height: 14),
+                second,
+              ] else
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(flex: 5, child: first),
+                    const SizedBox(width: 14),
+                    Expanded(flex: 4, child: second),
+                  ],
+                ),
+            ],
           ),
-          const SizedBox(height: 10),
-          for (final detail in line.details) ...[
-            const SizedBox(height: 4),
-            Text(detail, style: TextStyle(color: palette.muted)),
-          ],
-          const SizedBox(height: 18),
-          Herd(home: home, behind: short > 0 ? behind : null),
-          _HerdLabels(
-            home: home > 0
-                ? Text(
-                    counted(home, 'file'),
-                    semanticsLabel: '${counted(home, 'file')} with every copy',
-                    style: Type.small.copyWith(color: palette.muted),
-                  )
-                : null,
-            middle: Herd.middle(home),
-            behind: short > 0
-                ? Text(
-                    '${grouped(short)} waiting',
-                    semanticsLabel:
-                        '${counted(short, 'file')} without every copy',
-                    style: Type.small.copyWith(
-                      color: behind,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  )
-                : null,
-          ),
-        ],
+        ),
       ),
     );
   }
 }
 
-/// The words under the herd, each under what it is about; one under the
-/// other where there is no room.
-class _HerdLabels extends StatelessWidget {
-  const _HerdLabels({
-    required this.home,
-    required this.middle,
-    required this.behind,
+/// The gravest there is to do.
+enum _ToDo {
+  nothing,
+  asks,
+  trouble;
+
+  static _ToDo of(List<Notice> notices) =>
+      notices.any((n) => n.tone == Tone.trouble)
+      ? trouble
+      : notices.any((n) => n.tone == Tone.asks)
+      ? asks
+      : nothing;
+}
+
+/// The statement with its figures, and the alp.
+class _Hero extends StatelessWidget {
+  const _Hero({
+    required this.live,
+    required this.line,
+    required this.now,
+    required this.onGo,
   });
 
-  final Widget? home;
-  final double middle;
-  final Widget? behind;
+  final Live live;
+  final StatusLine line;
+  final DateTime now;
+  final void Function(Section) onGo;
+
+  /// The most places shown here; Places shows them all.
+  static const _most = 5;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, room) {
-      final narrow =
-          room.maxWidth < MediaQuery.textScalerOf(context).scale(520);
-      return ConstrainedBox(
-        constraints: BoxConstraints(minHeight: room.maxWidth * 36 / 960),
-        child: narrow
-            ? Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [?home, ?behind],
-              )
-            : Stack(
+      final beside =
+          room.maxWidth >= MediaQuery.textScalerOf(context).scale(940);
+      final words = Words(line, small: !beside, under: _figures(context));
+      final alp = _alp(context);
+      return Padding(
+        padding: beside
+            ? const EdgeInsets.fromLTRB(32, 36, 30, 28)
+            : const EdgeInsets.fromLTRB(24, 26, 18, 24),
+        child: beside
+            ? _OnGround(least: 406, children: [words, alp])
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (behind case final behind?)
-                    Align(alignment: Alignment.topLeft, child: behind),
-                  if (home case final home?)
-                    Align(
-                      alignment: Alignment(middle * 2 - 1, -1),
-                      child: home,
+                  words,
+                  const SizedBox(height: 4),
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 800),
+                      child: alp,
                     ),
+                  ),
                 ],
               ),
       );
     },
   );
-}
 
-/// Two cards side by side as the design has them, or one under the other
-/// where there is no room.
-class Beside extends StatelessWidget {
-  const Beside({
-    super.key,
-    required this.first,
-    required this.second,
-    this.wide = false,
-  });
-  final Widget? first;
-  final Widget second;
-
-  /// Whether it is [second] that is the wider one.
-  final bool wide;
-
-  /// Whether there is no room for them beside each other.
-  static bool stacked(BuildContext context, BoxConstraints room) =>
-      room.maxWidth < MediaQuery.textScalerOf(context).scale(700);
-
-  @override
-  Widget build(BuildContext context) {
-    final first = this.first;
-    if (first == null) return second;
-    return LayoutBuilder(
-      builder: (context, room) => stacked(context, room)
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [first, const SizedBox(height: 16), second],
-            )
-          : Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(flex: wide ? 2 : 3, child: first),
-                const SizedBox(width: 16),
-                Expanded(flex: wide ? 3 : 2, child: second),
-              ],
-            ),
+  Widget? _figures(BuildContext context) {
+    final status = live.status;
+    final short = status.filesShort;
+    // Not known while catching up, and none while there is nothing to count.
+    if (status.ruleCatchingUp || status.files == 0) return null;
+    final going = status.stores.any(
+      (s) => s.copiesToPut > 0 && s.failing == null,
     );
+    return Wrap(
+      spacing: 26,
+      runSpacing: 10,
+      children: [
+        _Figure(status.files, status.files == 1 ? 'file' : 'files'),
+        // The two counts can differ in which Files they take in.
+        if (status.rule != null &&
+            !status.copiesUnsure &&
+            short <= status.files)
+          _Figure(status.files - short, 'with every copy'),
+        if (status.rule != null)
+          _Figure(
+            short,
+            short == 0 || going ? 'waiting' : 'without every copy',
+          ),
+      ],
+    );
+  }
+
+  Widget _alp(BuildContext context) {
+    final all = rising(places(live, now), Names(live));
+    final shown = _shown(all, Names(live).self);
+    final hidden = [
+      for (final place in all)
+        if (!shown.contains(place)) place,
+    ];
+    final away = hidden.where((p) => !p.usable).length;
+    final more =
+        'and ${counted(hidden.length, 'more place')}, '
+        '${away == 0 ? 'all reached' : '$away of them asleep or away'}';
+    final palette = Look.of(context).palette;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        PlacesAlp(
+          live: live,
+          places: shown,
+          now: now,
+          onPress: (_) => onGo(Section.places),
+        ),
+        if (hidden.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(40, 14, 0, 0),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Pressable(
+                label: '$more. Shows Places.',
+                onPress: () => onGo(Section.places),
+                child: Text(
+                  more,
+                  style: Type.small.copyWith(
+                    color: palette.accentStrong,
+                    fontWeight: FontWeight.w600,
+                    decoration: TextDecoration.underline,
+                    decorationColor: palette.accentStrong,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// All of a few; else what cannot be used or still gets Copies, and as many
+  /// others as there is room for.
+  static List<Place> _shown(List<Place> all, String? self) {
+    if (all.length <= _most) return all;
+    bool matters(Place place) =>
+        place.toMake > 0 || (!place.usable && place.tone != Tone.quiet);
+    final shown = {
+      ...all.where(matters).take(_most),
+      // One of each kind before a second.
+      for (final height in Height.values)
+        ?all
+            .where((p) => !matters(p) && Height.of(p, self) == height)
+            .firstOrNull,
+      ...all.where((place) => !matters(place)),
+    }.take(_most).toSet();
+    return [
+      for (final place in all)
+        if (shown.contains(place)) place,
+    ];
   }
 }
 
-/// A card of a page, with its title.
-class PageCard extends StatelessWidget {
-  const PageCard({
-    super.key,
-    required this.title,
-    this.inset = 20,
-    required this.children,
-  });
-  final String title;
-
-  /// Left and right of [children].
-  final double inset;
-  final List<Widget> children;
+class _Figure extends StatelessWidget {
+  const _Figure(this.count, this.of);
+  final int count;
+  final String of;
 
   @override
-  Widget build(BuildContext context) => Surface(
-    padding: EdgeInsets.symmetric(vertical: 18, horizontal: inset),
+  Widget build(BuildContext context) => MergeSemantics(
     child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          // Where the words below start, whatever is around those.
-          padding: EdgeInsets.symmetric(horizontal: 20 - inset),
-          child: Semantics(
-            header: true,
-            child: Text(title, style: Type.heading),
-          ),
+        Text(
+          grouped(count),
+          style: Type.figure(MediaQuery.sizeOf(context).width),
         ),
-        for (final child in children) ...[const SizedBox(height: 12), child],
+        const SizedBox(height: 2),
+        Text(of, style: const TextStyle(fontSize: 14, height: 1.4)),
       ],
     ),
   );
 }
 
-/// A line with the dot of its [Tone], and more about it below.
-class _Item extends StatelessWidget {
-  const _Item({required this.tone, required this.title, required this.details});
-  final Tone tone;
-  final String title;
-  final List<String> details;
+/// Two side by side, the first a little narrower: it hangs from the top, and
+/// the second stands on the ground, at least [least] below.
+class _OnGround extends MultiChildRenderObjectWidget {
+  const _OnGround({required this.least, required super.children});
+  final double least;
 
   @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return MergeSemantics(
-      child: Marked(
-        tone,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: Type.strong),
-            for (final detail in details)
-              Text(detail, style: Type.small.copyWith(color: palette.muted)),
-          ],
-        ),
-      ),
-    );
-  }
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderOnGround(least);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderOnGround box) =>
+      box.least = least;
 }
 
-class _Notices extends StatelessWidget {
-  const _Notices(this.notices, this.onGo);
-  final List<Notice> notices;
+class _Part extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderOnGround extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _Part>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _Part> {
+  _RenderOnGround(this._least);
+
+  double _least;
+  set least(double least) {
+    if (least == _least) return;
+    _least = least;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _Part) child.parentData = _Part();
+  }
+
+  @override
+  void performLayout() {
+    const gap = 24.0;
+    final words = firstChild!, alp = lastChild!;
+    final width = constraints.maxWidth - gap;
+    words.layout(
+      BoxConstraints.tightFor(width: width * 0.45),
+      parentUsesSize: true,
+    );
+    alp.layout(
+      BoxConstraints.tightFor(width: width * 0.55),
+      parentUsesSize: true,
+    );
+    final high = [
+      _least,
+      words.size.height,
+      alp.size.height,
+    ].reduce((a, b) => a > b ? a : b);
+    size = constraints.constrain(Size(constraints.maxWidth, high));
+    (words.parentData! as _Part).offset = Offset.zero;
+    (alp.parentData! as _Part).offset = Offset(
+      width * 0.45 + gap,
+      size.height - alp.size.height,
+    );
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+}
+
+/// The line between two rows of a field.
+class _Rule extends StatelessWidget {
+  const _Rule();
+
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+    color: Look.of(context).palette.panelEdge,
+    child: const SizedBox(height: 1),
+  );
+}
+
+class _Big extends StatelessWidget {
+  const _Big(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: LayoutBuilder(
+      builder: (context, room) => Balanced(
+        text,
+        style: room.maxWidth < 330
+            ? Type.big.copyWith(fontSize: 34, letterSpacing: 34 * -0.038)
+            : Type.big,
+      ),
+    ),
+  );
+}
+
+/// What there is to know and do, and the Files that wait for Copies.
+class _What extends StatelessWidget {
+  const _What({
+    required this.live,
+    required this.line,
+    required this.calls,
+    required this.onPick,
+    required this.onGo,
+  });
+
+  final Live live;
+  final StatusLine line;
+  final AgentCalls calls;
+  final void Function(String file) onPick;
   final void Function(Section) onGo;
 
   @override
-  Widget build(BuildContext context) => PageCard(
-    title: 'What to know and do',
-
-    children: [
-      for (final notice in notices)
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _Item(
-              tone: notice.tone,
-              title: notice.title,
-              details: notice.details,
-            ),
-            if (notice.at case final section?)
-              Padding(
-                padding: const EdgeInsets.only(left: 14, top: 2),
-                child: WordButton(
-                  'Show under ${section.label}',
-                  label: 'Show under ${section.label}: ${notice.title}',
-                  quiet: true,
-                  onPress: () => onGo(section),
-                ),
-              ),
-          ],
-        ),
-    ],
-  );
-}
-
-class _Places extends StatelessWidget {
-  const _Places(this.places);
-  final List<Place> places;
-
-  @override
-  Widget build(BuildContext context) => PageCard(
-    title: 'Where your copies are',
-    children: [
-      for (final place in places)
-        _Item(tone: place.tone, title: place.name, details: [place.says]),
-    ],
-  );
-}
-
-class _Pills extends StatelessWidget {
-  const _Pills(this.status, {required this.places, required this.onReview});
-  final Status status;
-
-  /// How many hold Copies.
-  final int places;
-  final VoidCallback onReview;
-
-  @override
   Widget build(BuildContext context) {
-    final onTheWay = status.stores.fold(0, (sum, s) => sum + s.copiesToPut);
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
+    final status = live.status;
+    final notices = line.notices;
+    // What only waits settles by itself.
+    final count = notices.where((n) => n.tone != Tone.waiting).length;
+    // Said once above when no copying could change it.
+    final waits = status.filesShort > 0 && status.unmeetable == null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Pill(Shapes.device, counted(status.devices, 'device')),
-        _Pill(Shapes.folder, '${counted(places, 'place')} with copies'),
-        if (onTheWay > 0) _Pill(Shapes.cloud, '${copies(onTheWay)} to make'),
-        if (status.questions > 0)
-          Pressable(
-            label: counted(status.questions, 'question'),
-            radius: Corner.pill,
-            onPress: onReview,
-            child: _Pill(
-              Shapes.questions,
-              counted(status.questions, 'question'),
-              asks: true,
+        _Big(
+          count == 0
+              ? (notices.isEmpty ? 'Nothing to do' : 'Nothing to do now')
+              : '${counted(count, 'thing')} to do',
+        ),
+        if (notices.isEmpty && !waits)
+          const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(
+              'FriDrive needs nothing from you.',
+              style: TextStyle(fontSize: 16),
             ),
           ),
+        if (notices.isNotEmpty) const SizedBox(height: 20),
+        for (final (n, notice) in notices.indexed) ...[
+          const _Rule(),
+          _NoticeRow(
+            notice,
+            main: n == 0 && notice.tone != Tone.waiting,
+            onGo: onGo,
+          ),
+        ],
+        if (waits) ...[
+          if (notices.isEmpty) const SizedBox(height: 20),
+          const _Rule(),
+          const SizedBox(height: 16),
+          _Waiting(live: live, calls: calls, onPick: onPick),
+        ],
       ],
     );
   }
 }
 
-class _Pill extends StatelessWidget {
-  const _Pill(this.icon, this.text, {this.asks = false});
-  final Path icon;
-
-  /// A number, and of what.
-  final String text;
-  final bool asks;
+class _NoticeRow extends StatelessWidget {
+  const _NoticeRow(this.notice, {required this.main, required this.onGo});
+  final Notice notice;
+  final bool main;
+  final void Function(Section) onGo;
 
   @override
   Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final color = asks ? palette.accent : palette.text;
-    final space = text.indexOf(' ');
-    return PillBox(
-      color: asks ? palette.accentSoft : palette.panel,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ShapeIcon(icon, size: 16, color: color),
-          const SizedBox(width: 7),
-          Flexible(
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text: text.substring(0, space),
-                    style: TextStyle(fontWeight: FontWeight.w700, color: color),
-                  ),
-                  TextSpan(
-                    text: text.substring(space),
-                    style: TextStyle(color: palette.muted),
-                  ),
-                ],
+    final words = MergeSemantics(
+      child: Marked(
+        notice.tone,
+        style: Type.heading,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(notice.title, style: Type.heading),
+            for (final detail in notice.details)
+              Text(
+                detail,
+                style: TextStyle(color: Look.of(context).palette.muted),
               ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
+    );
+    final button = switch (notice.at) {
+      final section? => WordButton(
+        notice.tone == Tone.asks ? 'Answer' : 'Show under ${section.label}',
+        label:
+            '${notice.tone == Tone.asks ? 'Answer' : 'Show'} under '
+            '${section.label}: ${notice.title}',
+        main: main,
+        onPress: () => onGo(section),
+      ),
+      null => null,
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: button == null
+          ? words
+          : LayoutBuilder(
+              builder: (context, room) =>
+                  room.maxWidth < MediaQuery.textScalerOf(context).scale(440)
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        words,
+                        Padding(
+                          padding: const EdgeInsets.only(left: 26, top: 10),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: button,
+                          ),
+                        ),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: words),
+                        const SizedBox(width: 20),
+                        button,
+                      ],
+                    ),
+            ),
     );
   }
 }
 
-/// The rounded box of a pill or a button.
-class PillBox extends StatelessWidget {
-  const PillBox({
-    super.key,
-    required this.color,
-    this.height = 36,
-    required this.child,
-  });
-  final Color color;
-
-  /// The least it is high.
-  final double height;
-  final Widget child;
+/// What was kept in the last seven days, and on each.
+class _Kept extends StatefulWidget {
+  const _Kept({required this.live, required this.now, required this.calls});
+  final Live live;
+  final DateTime now;
+  final AgentCalls calls;
 
   @override
-  Widget build(BuildContext context) => Container(
-    constraints: BoxConstraints(minHeight: height),
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-    decoration: BoxDecoration(
-      color: color,
-      borderRadius: BorderRadius.circular(Corner.pill),
-      border: Border.all(color: Look.of(context).palette.panelEdge),
-    ),
-    child: Align(widthFactor: 1, heightFactor: 1, child: child),
-  );
+  State<_Kept> createState() => _KeptState();
+}
+
+class _KeptState extends State<_Kept> {
+  Activity? _activity;
+  var _reading = false;
+  var _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_Kept old) {
+    super.didUpdateWidget(old);
+    // `status` is read again whenever the Catalog changed.
+    if (widget.live.read != old.live.read) unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (_reading) return;
+    _reading = true;
+    final since = widget.live.read;
+    final now = widget.now;
+    final days = [
+      // By the calendar, as a day can have 23 or 25 hours.
+      for (var ago = 6; ago >= 0; ago--)
+        DateTime(now.year, now.month, now.day - ago).millisecondsSinceEpoch,
+    ];
+    Activity? activity;
+    try {
+      activity = await widget.calls.activity(days);
+    } on AgentFailure {
+      // What was read last stays.
+    }
+    _reading = false;
+    if (!mounted) return;
+    setState(() {
+      _failed = activity == null;
+      _activity = activity ?? _activity;
+    });
+    if (activity != null && widget.live.read != since) unawaited(_load());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activity = _activity;
+    final (title, sub) = switch (activity) {
+      null when _failed => (
+        'This week is not known',
+        'FriDrive did not say what it kept. It is asked again by itself.',
+      ),
+      null => ('This week', 'Reading what was kept…'),
+      Activity(:final all) when all.nothing => (
+        widget.live.status.files == 0
+            ? 'Nothing done yet'
+            : 'Nothing new this week',
+        'What FriDrive keeps shows here, day by day.',
+      ),
+      Activity(:final all) when all.versions == 0 => (
+        '${counted(all.trashed, 'file')} deleted this week',
+        'No new version was kept.',
+      ),
+      Activity(:final all) => (
+        '${counted(all.versions, 'version')} kept this week',
+        [
+          'Of ${counted(all.files, 'file')}.',
+          if (all.added > 0 || all.trashed > 0)
+            '${[if (all.added > 0) '${counted(all.added, 'file')} added', if (all.trashed > 0) '${grouped(all.trashed)} deleted'].join(', ')}.',
+        ].join(' '),
+      ),
+    };
+    final names = Names(widget.live);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Big(title),
+        const SizedBox(height: 8),
+        Text(sub, style: const TextStyle(fontSize: 16)),
+        if (activity != null && !activity.all.nothing) ...[
+          const SizedBox(height: 18),
+          for (final day in activity.days.reversed)
+            if (!day.nothing) ...[
+              const _Rule(),
+              _Day(day, _done(day, names), widget.now),
+            ],
+        ],
+      ],
+    );
+  }
+
+  /// What was kept on a day, in a sentence.
+  String _done(Done day, Names names) {
+    final path = day.path;
+    // Another Device's is worth saying where there is one.
+    final from = switch (day.device) {
+      final key? when names.others => ', from ${names.device(key)}',
+      _ => '',
+    };
+    final gone = day.trashed == 0
+        ? ''
+        : ' ${counted(day.trashed, 'file')} deleted.';
+    if (day.versions == 0) {
+      return day.trashed == 1 && path != null
+          ? '${nameOf(path)} deleted.'
+          : '${gone.trim()}${_in(path)}';
+    }
+    if (day.files == 1 && path != null) {
+      final what = day.versions == 1
+          ? '${nameOf(path)} ${day.added > 0 ? 'added' : 'changed'}'
+          : '${grouped(day.versions)} new versions of ${nameOf(path)} kept';
+      return '$what$from.$gone';
+    }
+    final changed = day.files - day.added;
+    final what = day.added == 0
+        ? '${counted(day.versions, 'new version')} of '
+              '${counted(day.files, 'file')} kept'
+        : changed <= 0
+        ? '${counted(day.added, 'file')} added'
+        : '${counted(day.added, 'file')} added and ${grouped(changed)} changed';
+    return '$what$from.${_in(path)}$gone';
+  }
+
+  static String _in(WirePath? folder) =>
+      folder == null || folder.display == '/' ? '' : ' In ${folder.display}.';
+}
+
+class _Day extends StatelessWidget {
+  const _Day(this.day, this.text, this.now);
+  final Done day;
+  final String text;
+  final DateTime now;
+
+  static const _names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+  @override
+  Widget build(BuildContext context) {
+    final date = DateTime.fromMillisecondsSinceEpoch(day.fromMs);
+    final today = date.day == now.day && date.month == now.month;
+    return MergeSemantics(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 13),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            SizedBox(
+              width: MediaQuery.textScalerOf(context).scale(64),
+              child: Text(
+                today ? 'Today' : '${_names[date.weekday - 1]} ${date.day}',
+                style: Type.small.copyWith(
+                  color: Look.of(context).palette.muted,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(child: Text(text)),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// The Files short of the Rule: the first few, as `status` lists them, and
@@ -521,9 +769,14 @@ class _WaitingState extends State<_Waiting> {
         ? status.filesShort > files.length
         : _next != null;
     final names = Names(widget.live);
-    return PageCard(
-      title: 'Files that wait for copies',
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 12,
       children: [
+        Semantics(
+          header: true,
+          child: const Text('Files that wait for copies', style: Type.heading),
+        ),
         // Not so while a place is away.
         if (!status.copiesUnsure &&
             status.stores.every((s) => s.failing == null))

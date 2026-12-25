@@ -45,7 +45,7 @@ void main() {
           brightness: brightness,
           highContrast: highContrast,
           reduceMotion: true,
-          calls: library(),
+          calls: library()..done = aWeek,
           // High enough that nothing is scrolled out of sight.
           size: const Size(1280, 2600),
         );
@@ -87,15 +87,20 @@ void main() {
               texts++;
             }
           }
-          final palette = Look.of(tester.element(find.byType(Mark).first))
-              .palette;
           for (final icon in all<ShapeIcon>()) {
-            final color = (icon.widget as ShapeIcon).color ?? palette.accent;
+            final color =
+                (icon.widget as ShapeIcon).color ??
+                Look.of(icon).palette.accent;
             check('an icon', color, icon, 3);
           }
           for (final dot in all<ToneMark>()) {
             final tone = (dot.widget as ToneMark).tone;
-            check('the ${tone.name} dot', palette.of(tone), dot, 3);
+            check(
+              'the ${tone.name} dot',
+              Look.of(dot).palette.of(tone),
+              dot,
+              3,
+            );
           }
         }
 
@@ -104,6 +109,9 @@ void main() {
           (Section.week, live(everything)),
           (Section.week, const Down(NotRunning('/tmp/agent.sock'))),
           (Section.week, const Connecting()),
+          (Section.week, live({'health': 'no_library'})),
+          (Section.week, live(manyPlaces, manyNames)),
+          (Section.week, live({'files': 9, 'questions': 1})),
         ]) {
           agent.value = state;
           await tester.tap(find.text(section.label).first);

@@ -91,7 +91,7 @@ Nothing needs `BackdropFilter`, a shader or a plugin (ADR 0031).
 
 ## What it asks of the Agent
 
-Not in the protocol (ADR 0026) when the design was chosen: what was done this week as a list, with what can be undone; Files without a search, newest first, in pages; the free and total room of a Device's own disk. Previews of a File's content are not assumed: the prototype's lines and landscapes on its sheets stand in for them.
+In the protocol (ADR 0026) since the design was chosen: what was done this week, day by day (`activity`), and the free and total room of this Device's own disk. Not in it: undoing what that list says, or a restore named as one; Files without a search, newest first, in pages; the room of another Device's disk, which its slab leaves out. Previews of a File's content are not assumed: the prototype's lines and landscapes on its sheets stand in for them.
 
 ## Known limits
 

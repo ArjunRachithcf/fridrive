@@ -58,6 +58,9 @@ abstract interface class AgentCalls {
   /// See [AgentConnection.shortFiles].
   Future<ShortFiles> shortFiles({String? after, required int limit});
 
+  /// See [AgentConnection.activity].
+  Future<Activity> activity(List<int> days);
+
   /// See [AgentConnection.files].
   Future<FileList> files({
     required String query,
@@ -176,6 +179,9 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
 
   /// Since when the Agent has not answered, if it has not.
   DateTime? _silent;
+
+  @override
+  Future<Activity> activity(List<int> days) async => _connected.activity(days);
 
   @override
   Future<ShortFiles> shortFiles({String? after, required int limit}) async =>

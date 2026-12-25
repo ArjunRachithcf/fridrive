@@ -6,6 +6,7 @@ library;
 
 import 'package:flutter/widgets.dart';
 
+import 'shapes.dart';
 import 'tokens.dart';
 
 /// The window's ground: the light of the sky, with [child] on it.
@@ -182,17 +183,26 @@ void paintShadows(Canvas canvas, RRect shape, List<BoxShadow> shadows) {
   canvas.restore();
 }
 
-/// The face of a drive, lit from above: black in either look, for what is
-/// told over the window.
+/// How the face of a drive looks: lit from above and black in either look,
+/// or only its outline, or that in dashes.
+enum SlabFace { filled, hollow, dashed }
+
+/// The face of a drive, for a place and for what is told over the window.
 class Slab extends StatelessWidget {
   const Slab({
     super.key,
     this.radius = Corner.slab,
+    this.face = SlabFace.filled,
+    this.high = false,
     required this.padding,
     required this.child,
   });
 
   final double radius;
+  final SlabFace face;
+
+  /// Whether it floats over everything else.
+  final bool high;
   final EdgeInsets padding;
   final Widget child;
 
@@ -200,17 +210,31 @@ class Slab extends StatelessWidget {
   Widget build(BuildContext context) {
     final look = Look.of(context);
     return CustomPaint(
-      painter: _SlabPainter(look.palette, radius, edged: look.plain),
+      painter: SlabPainter(
+        look.palette,
+        radius,
+        face: face,
+        high: high,
+        plain: look.plain,
+      ),
       child: Padding(padding: padding, child: child),
     );
   }
 }
 
-class _SlabPainter extends CustomPainter {
-  const _SlabPainter(this.palette, this.radius, {required this.edged});
+class SlabPainter extends CustomPainter {
+  const SlabPainter(
+    this.palette,
+    this.radius, {
+    required this.face,
+    this.high = false,
+    required this.plain,
+  });
   final Palette palette;
   final double radius;
-  final bool edged;
+  final SlabFace face;
+  final bool high;
+  final bool plain;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -219,7 +243,25 @@ class _SlabPainter extends CustomPainter {
       all,
       Radius.circular(radius),
     ).scaleRadii();
-    paintShadows(canvas, shape, palette.shadowHigh);
+    switch (face) {
+      case SlabFace.hollow:
+        canvas
+          ..drawRRect(
+            shape,
+            Paint()
+              ..color = palette.panelSolid.withValues(alpha: plain ? 1 : 0.55),
+          )
+          ..drawRRect(shape.deflate(1), stroke(palette.ink, 2));
+        return;
+      case SlabFace.dashed:
+        canvas.drawPath(
+          dashed(Path()..addRRect(shape.deflate(1)), 5, 5),
+          stroke(palette.edge, 2)..strokeCap = StrokeCap.butt,
+        );
+        return;
+      case SlabFace.filled:
+    }
+    paintShadows(canvas, shape, high ? palette.shadowHigh : palette.shadowSlab);
     canvas.drawRRect(
       shape,
       Paint()
@@ -233,13 +275,60 @@ class _SlabPainter extends CustomPainter {
     canvas.drawRRect(
       shape.deflate(0.5),
       Paint()
-        ..color = edged ? palette.edge : palette.slabEdge
+        ..color = plain ? palette.edge : palette.slabEdge
         ..style = PaintingStyle.stroke,
     );
     paintShine(canvas, shape, palette.slabShine);
   }
 
   @override
-  bool shouldRepaint(_SlabPainter old) =>
-      palette != old.palette || radius != old.radius || edged != old.edged;
+  bool shouldRepaint(SlabPainter old) =>
+      palette != old.palette ||
+      radius != old.radius ||
+      face != old.face ||
+      high != old.high ||
+      plain != old.plain;
+}
+
+/// A large flat field whose tone says what it is of. What is on it takes its
+/// colours from [Look] as anywhere.
+class FieldBox extends StatelessWidget {
+  const FieldBox({
+    super.key,
+    required this.ground,
+    required this.ink,
+    this.loud = false,
+    required this.child,
+  });
+
+  final Color ground;
+  final Color ink;
+
+  /// Whether it is so strong that nothing on it is blue.
+  final bool loud;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final look = Look.of(context);
+    return Look(
+      palette: look.palette.on(ground, ink, loud: loud),
+      plain: look.plain,
+      overcast: look.overcast,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: ground,
+          borderRadius: BorderRadius.circular(Corner.field),
+          border: look.plain ? Border.all(color: look.palette.edge) : null,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(28, 26, 28, 28),
+          child: DefaultTextStyle.merge(
+            style: TextStyle(color: ink),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
 }

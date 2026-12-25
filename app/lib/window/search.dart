@@ -13,7 +13,7 @@ import '../look/tokens.dart';
 import 'file_parts.dart';
 import 'files.dart';
 import 'notice.dart';
-import 'this_week.dart' show PillBox;
+import 'cards.dart';
 import 'work.dart';
 
 /// The Library in Files: those whose name or folder holds what is typed, and beside

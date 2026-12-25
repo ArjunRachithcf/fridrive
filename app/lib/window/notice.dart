@@ -23,16 +23,13 @@ enum Tone {
 }
 
 class Notice {
-  const Notice(this.tone, this.title, this.details, {this.place, this.at});
+  const Notice(this.tone, this.title, this.details, {this.at});
 
   final Tone tone;
   final String title;
 
   /// Why, and what to do.
   final List<String> details;
-
-  /// The short name of the place it is about, if it cannot be used.
-  final String? place;
 
   /// Where the person can do something about it in this app.
   final Section? at;
@@ -127,6 +124,12 @@ class Names {
 
   /// The key of this Device.
   String? get self => _live.self;
+
+  /// Whether it is known what [key] is called.
+  bool knows(String key) => _live.names.containsKey(key);
+
+  /// Whether there are other Devices than this one.
+  bool get others => _live.status.devices > 1;
 
   String device(String key) => switch (_live.names[key]) {
     null => 'device ${shortKey(key)}',
@@ -237,7 +240,6 @@ List<Notice> notices(Live live, DateTime now) {
                 'there still count.',
             remedy(failing, store),
           ],
-          place: names.shortStore(store),
           at: Section.places,
         ),
     ...problems.where((n) => n.tone != Tone.trouble),
@@ -252,6 +254,7 @@ List<Notice> notices(Live live, DateTime now) {
               'until you say under Questions whether they are one file, and '
               'nothing waits on it.',
         ],
+        at: Section.questions,
       ),
   ];
 }
@@ -524,7 +527,6 @@ Notice _alert(
     Tone.trouble,
     title,
     details,
-    place: store != null && _away(alert.kind) ? names.shortStore(store) : null,
     at: alert.kind == AlertKind.ruleUnmeetable
         ? Section.rules
         : store != null

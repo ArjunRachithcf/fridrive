@@ -15,6 +15,7 @@ class Place {
     this.moving = false,
     this.usable = true,
     this.toMake = 0,
+    this.room,
     this.device,
     this.store,
   });
@@ -34,6 +35,9 @@ class Place {
 
   /// How many Copies it still gets.
   final int toMake;
+
+  /// The bytes on its disk, where this Device can tell.
+  final ({int free, int total})? room;
 
   /// The key of the Device it is, if it is one.
   final String? device;
@@ -169,6 +173,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
     moving: store.putting && store.failing == null,
     usable: store.failing == null && !left,
     toMake: store.copiesToPut,
+    room: store.room,
     device: store.kind == StoreKind.vault ? names.self : null,
     store: store.kind == StoreKind.vault ? null : store,
   );
