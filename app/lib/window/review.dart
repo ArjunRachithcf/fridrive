@@ -185,7 +185,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final position = Scrollable.of(context).position;
     final note = _note.currentContext!.findRenderObject()!;
     final end = RenderAbstractViewport.of(note).getOffsetToReveal(note, 1);
-    final covered = _work.operations.told.isEmpty ? 0 : ToldPills.room;
+    final covered = ToldPills.room(_work.operations);
     return position.pixels + 1 >=
         min(end.offset + covered, position.maxScrollExtent);
   }

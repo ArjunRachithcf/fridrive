@@ -100,8 +100,11 @@ class _Count extends StatelessWidget {
       final found = work.found;
       return ExcludeSemantics(
         child: Text(
-          found.files.isEmpty || !found.current
+          // With none to show, the page itself says so.
+          found.files.isEmpty || (!found.current && found.failure != null)
               ? ''
+              : !found.current
+              ? 'Looking…'
               : '${found.more ? 'More than ' : ''}'
                     '${counted(found.files.length, 'file')} found',
           style: Type.small.copyWith(color: Look.of(context).palette.muted),

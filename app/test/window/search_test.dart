@@ -256,6 +256,20 @@ void main() {
     expect(find.text('In the Trash'), findsOne);
   });
 
+  testWidgets('it says while it still looks', (tester) async {
+    final calls = holding(3);
+    await search(tester, calls, query: 'lake');
+    calls.hold = Completer();
+    await tester.enterText(find.byType(EditableText), 'lake 1');
+    await tester.pumpAndSettle();
+    expect(find.text('Looking…'), findsOne);
+    expect(find.text('3 files found'), findsNothing);
+    calls.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Looking…'), findsNothing);
+    expect(find.text('1 file found'), findsOne);
+  });
+
   testWidgets('an Agent that knows no Trash lists nothing twice', (
     tester,
   ) async {

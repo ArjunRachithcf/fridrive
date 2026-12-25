@@ -9,6 +9,7 @@ import 'files.dart';
 import 'notice.dart';
 import 'operations.dart';
 import 'panel.dart';
+import 'page.dart';
 import 'section.dart';
 
 /// What Files shows.
@@ -106,8 +107,8 @@ class Work {
   void _follow() {
     final state = agent.value;
     // What was asked is of a Library that may be another by the time it is
-    // back.
-    if (state is Down) closePanel();
+    // back. Nor is anything asked where there is none.
+    if (state is! Connecting && SectionPage.usable(state) == null) closePanel();
     if (state is! Live || state.read == _read) return;
     _read = state.read;
     refresh();

@@ -1,8 +1,11 @@
+import 'dart:math';
+
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
+import '../agent/wire.dart';
 import '../look/field.dart';
 import '../look/shapes.dart';
 import '../look/surface.dart';
@@ -11,6 +14,7 @@ import 'add_place.dart';
 import 'bar.dart';
 import 'file_parts.dart';
 import 'files.dart';
+import 'page.dart';
 import 'section.dart';
 import 'work.dart';
 
@@ -23,7 +27,9 @@ class _Item {
   /// The folder of a File, and whether it is in the Trash.
   final String where;
   final String? keys;
-  final VoidCallback run;
+
+  /// None while it cannot be taken.
+  final VoidCallback? run;
 }
 
 /// Finds a File or something to do, by typing a part of its name. The arrows
@@ -32,15 +38,13 @@ class FindPanel extends StatefulWidget {
   const FindPanel({
     super.key,
     required this.work,
-    required this.live,
+    required this.state,
     required this.onClose,
   });
 
   final Work work;
 
-  /// None while there is no Library to look in: then only the sections are
-  /// found.
-  final Live? live;
+  final AgentState state;
 
   /// Told before something found is done.
   final VoidCallback onClose;
@@ -55,6 +59,14 @@ class _FindPanelState extends State<FindPanel> {
   final _shown = GlobalKey();
   late final _found = Found(widget.work.calls);
   var _at = 0;
+  var _typed = '';
+
+  /// What [_found] answered when it was heard last.
+  String? _answered;
+
+  /// None while there is no Library to look in: then only the sections are
+  /// found.
+  Live? get _live => SectionPage.usable(widget.state);
 
   /// The most Files shown here; Files shows the others.
   static const _most = 6;
@@ -63,10 +75,31 @@ class _FindPanelState extends State<FindPanel> {
   void initState() {
     super.initState();
     _text.addListener(() {
-      if (_text.text.trim() == _found.query) return;
+      if (_text.text.trim() == _typed) return;
+      _typed = _text.text.trim();
       _at = 0;
-      _found.ask(_text.text);
+      _ask();
     });
+    _found.addListener(() {
+      if (_found.answered == _answered) return;
+      _answered = _found.answered;
+      // Another File may be where the one picked was.
+      _at = min(_at, _toDo().length);
+    });
+  }
+
+  @override
+  void didUpdateWidget(FindPanel old) {
+    super.didUpdateWidget(old);
+    // What was typed while there was no Library is looked for once there is
+    // one; not while this is built, as it tells those that listen.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ask();
+    });
+  }
+
+  void _ask() {
+    if (_live != null) _found.ask(_typed);
   }
 
   @override
@@ -77,9 +110,10 @@ class _FindPanelState extends State<FindPanel> {
     super.dispose();
   }
 
+  /// What can be done whose name holds what is typed.
   List<_Item> _toDo() {
     final work = widget.work;
-    return [
+    final all = [
       for (final (n, section) in Section.values.indexed)
         _Item(
           section.icon,
@@ -87,7 +121,7 @@ class _FindPanelState extends State<FindPanel> {
           () => work.go(section),
           keys: '${isMac ? '⌥' : 'Alt '}${n + 1}',
         ),
-      if (widget.live != null) ...[
+      if (_live != null) ...[
         _Item(Shapes.plus, 'Let a device in', work.letDeviceIn),
         _Item(Shapes.plus, 'Add a disk for copies', () {
           work.go(Section.places);
@@ -109,21 +143,26 @@ class _FindPanelState extends State<FindPanel> {
         ),
       ],
     ];
+    return [
+      for (final item in all)
+        if (item.text.toLowerCase().contains(_typed.toLowerCase())) item,
+    ];
   }
 
   List<_Item> _files() {
-    // What is typed on goes with the Files found before until it is answered.
     final query = _found.answered;
-    if (widget.live == null || query == null || _found.query.isEmpty) {
-      return const [];
-    }
+    if (_live == null || query == null || _typed.isEmpty) return const [];
+    // Those found before stay until what is typed on is answered, but none is
+    // taken: it may not be what is looked for now.
+    if (!_found.current && _found.failure != null) return const [];
+    VoidCallback? once(VoidCallback run) => _found.current ? run : null;
     final files = _found.files;
     return [
       for (final file in files.take(_most))
         _Item(
           Shapes.files,
           nameOf(file.path),
-          () => widget.work.find(query, pick: file.id),
+          once(() => widget.work.find(query, pick: file.id)),
           where:
               'in ${folderNameOf(file.path)}'
               '${file.trashedMs == null ? '' : ', in the Trash'}',
@@ -132,14 +171,16 @@ class _FindPanelState extends State<FindPanel> {
         _Item(
           Shapes.go,
           'Show all files with “$query”',
-          () => widget.work.find(query),
+          once(() => widget.work.find(query)),
         ),
     ];
   }
 
   void _run(_Item item) {
+    final run = item.run;
+    if (run == null) return;
     widget.onClose();
-    item.run();
+    run();
   }
 
   void _pick(int at, List<_Item> items) {
@@ -185,11 +226,7 @@ class _FindPanelState extends State<FindPanel> {
     listenable: Listenable.merge([_found, _text]),
     builder: (context, _) {
       final palette = Look.of(context).palette;
-      final query = _text.text.trim().toLowerCase();
-      final toDo = [
-        for (final item in _toDo())
-          if (item.text.toLowerCase().contains(query)) item,
-      ];
+      final toDo = _toDo();
       final files = _files();
       final items = [...toDo, ...files];
       if (_at >= items.length) _at = 0;
@@ -246,10 +283,11 @@ class _FindPanelState extends State<FindPanel> {
                     children: [
                       if (toDo.isNotEmpty) const _Group('Do'),
                       for (var at = 0; at < toDo.length; at++) row(at),
-                      if (files.isNotEmpty) const _Group('Files'),
+                      if (files.isNotEmpty)
+                        _Group(_found.current ? 'Files' : 'Files, looking…'),
                       for (var at = toDo.length; at < items.length; at++)
                         row(at),
-                      if (_note(items) case final note?)
+                      if (_note(items, files) case final note?)
                         Padding(
                           padding: const EdgeInsets.symmetric(
                             vertical: 14,
@@ -271,15 +309,22 @@ class _FindPanelState extends State<FindPanel> {
     },
   );
 
-  String? _note(List<_Item> items) {
-    if (_text.text.trim().isEmpty) return null;
-    if (widget.live == null) {
-      return 'FriDrive does not answer, so no file can be looked for now.';
+  String? _note(List<_Item> items, List<_Item> files) {
+    if (_typed.isEmpty) return null;
+    if (_live == null) {
+      return switch (widget.state) {
+        Live(status: Status(health: Health.noLibrary)) =>
+          'This device has no library yet, so there is no file to find.',
+        Live() =>
+          'FriDrive has stopped on this device, so no file can be looked for '
+              'now.',
+        _ => 'FriDrive does not answer, so no file can be looked for now.',
+      };
     }
     if (_found.failure != null) return 'FriDrive did not answer this search.';
-    if (!_found.current) return items.isEmpty ? 'Looking…' : null;
+    if (!_found.current) return files.isEmpty ? 'Looking…' : null;
     return items.isEmpty
-        ? 'Nothing fits “${_text.text.trim()}”. File names and folders are '
+        ? 'Nothing fits “$_typed”. File names and folders are '
               'searched, not what is in files.'
         : null;
   }
@@ -313,7 +358,8 @@ class _Row extends StatelessWidget {
       button: true,
       selected: picked,
       label: [item.text, item.where].join(' ').trim(),
-      onTap: onPress,
+      enabled: item.run != null,
+      onTap: item.run == null ? null : onPress,
       excludeSemantics: true,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,

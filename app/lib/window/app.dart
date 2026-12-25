@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -301,7 +303,7 @@ class _WindowState extends State<_Window> {
             onClose: _stopFinding,
             child: FindPanel(
               work: _work,
-              live: live,
+              state: state is Connecting && live != null ? live : state,
               onClose: () => _stopFinding(goBack: false),
             ),
           ),
@@ -338,11 +340,7 @@ class _WindowState extends State<_Window> {
         16,
         right,
         // So that what is told over the bottom hides nothing for good.
-        fills
-            ? 14
-            : _work.operations.told.isEmpty
-            ? 40
-            : ToldPills.room,
+        max(fills ? 14 : 40, ToldPills.room(_work.operations)),
       ),
       child: SectionPage(
         key: _page,

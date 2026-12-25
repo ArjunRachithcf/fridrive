@@ -10,6 +10,7 @@ import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/files.dart';
 import 'package:fridrive/window/review.dart';
 import 'package:fridrive/window/this_week.dart';
+import 'package:fridrive/window/told_pills.dart';
 
 import 'harness.dart';
 
@@ -439,6 +440,27 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('All files'), findsOne);
   });
+
+  for (final size in const [Size(1280, 860), Size(640, 480)]) {
+    testWidgets('at ${size.width} by ${size.height} the answers can be '
+        'scrolled clear of what is told', (tester) async {
+      await open(tester, asking(), size: size);
+      await tester.ensureVisible(find.text('Two files').last);
+      await tester.tap(find.text('Two files').last);
+      await tester.pumpAndSettle();
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      final told = find.byType(ToldPills);
+      expect(tester.getSize(told).height, greaterThan(0));
+      final answer = find.widgetWithText(WordButton, 'Two files');
+      final position = Scrollable.of(tester.element(answer)).position;
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(answer).bottom,
+        lessThanOrEqualTo(tester.getRect(told).top),
+      );
+    });
+  }
 
   testWidgets('the arrows go from one to the next, and many are read as one '
       'goes on', (tester) async {

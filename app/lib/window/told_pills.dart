@@ -17,8 +17,11 @@ class ToldPills extends StatefulWidget {
   const ToldPills(this.operations, {super.key});
   final Operations operations;
 
-  /// How much of the bottom it covers, for a page to leave free.
-  static const room = 120.0;
+  /// How much of the bottom those told cover, for a page to leave free.
+  static double room(Operations operations) => switch (operations.told.length) {
+    0 => 0,
+    final count => 50 + 70.0 * count,
+  };
 
   @override
   State<ToldPills> createState() => _ToldPillsState();
@@ -63,7 +66,11 @@ class _ToldPillsState extends State<ToldPills> {
           Padding(
             key: ObjectKey(told),
             padding: const EdgeInsets.only(top: 8),
-            child: _Pill(told, () => widget.operations.putAway(told)),
+            child: _Pill(
+              told,
+              () => widget.operations.putAway(told),
+              byKeys: told == widget.operations.last,
+            ),
           ),
       ],
     ),
@@ -72,9 +79,12 @@ class _ToldPillsState extends State<ToldPills> {
 
 /// On the face of a drive, dark in either look.
 class _Pill extends StatelessWidget {
-  const _Pill(this.told, this.putAway);
+  const _Pill(this.told, this.putAway, {required this.byKeys});
   final Told told;
   final VoidCallback putAway;
+
+  /// Whether it is the one [undoKeys] take back.
+  final bool byKeys;
 
   @override
   Widget build(BuildContext context) {
@@ -126,11 +136,7 @@ class _Pill extends StatelessWidget {
                 children: [
                   if (told.cancel case final cancel?) _Button('Cancel', cancel),
                   if (told.next case (final what, final go)?)
-                    _Button(
-                      what,
-                      go,
-                      keys: what == Told.undo ? undoKeys : null,
-                    ),
+                    _Button(what, go, keys: byKeys ? undoKeys : null),
                   if (told.stage != Stage.going) ...[
                     const SizedBox(width: 6),
                     Pressable(
