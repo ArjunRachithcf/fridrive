@@ -908,6 +908,152 @@ async fn a_skipped_folder_deleted_from_its_mark_on_is_not_recorded() {
     }
 }
 
+/// A Python environment deleted with its mark first and one of its folders
+/// last, which sits untouched while another is deleted slowly.
+#[tokio::test]
+async fn the_folders_of_a_python_environment_are_waited_for_as_one() {
+    let (_root, home, folder) = dirs();
+    let env = folder.join("env");
+    for n in 0..80 {
+        write(env.join(format!("lib/{n}.py")), "x");
+    }
+    write(env.join("bin/activate"), "x");
+    write(env.join("include/x.h"), "x");
+    write(env.join("pyvenv.cfg"), "home = /usr/bin");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.status().await.skipped, 3);
+
+    std::fs::remove_file(env.join("pyvenv.cfg")).unwrap();
+    for n in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_file(env.join(format!("lib/{n}.py"))).unwrap();
+    }
+    std::fs::remove_dir_all(&env).unwrap();
+    wait_for_trash(&agent, &folder, &["env/pyvenv.cfg"]).await;
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(agent.paths(true).await, [env.join("pyvenv.cfg")]);
+    assert_eq!(agent.status().await.versions, 1);
+}
+
+/// A folder renamed while it is copied, as `proj.part` once a program is
+/// nearly done, is still waited for.
+#[tokio::test]
+async fn a_folder_renamed_while_it_is_copied_is_still_waited_for() {
+    let (_root, home, folder) = dirs();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let mut to = folder.join("proj.part");
+    for n in 0..60 {
+        write(to.join(format!("lib/{n}.py")), "x");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if n == 20 {
+            std::fs::rename(&to, folder.join("proj")).unwrap();
+            to = folder.join("proj");
+        }
+    }
+    write(to.join("pyvenv.cfg"), "home = /usr/bin");
+    agent.wait_until(|s| s.skipped == 1).await;
+    wait_for_paths(&agent, &folder, &["proj/pyvenv.cfg"]).await;
+}
+
+/// Changes something in `folder` every 50 ms, until dropped.
+struct Busy(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Busy {
+    fn in_folder(folder: &Path) -> Busy {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, log) = (stop.clone(), folder.join("log.txt"));
+        std::thread::spawn(move || {
+            for n in 0.. {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = std::fs::write(&log, n.to_string());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Busy(stop)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A new folder that never settles is recorded all the same, after a time.
+#[tokio::test]
+async fn a_new_folder_that_never_settles_is_recorded_all_the_same() {
+    let (_root, home, folder) = dirs();
+    let agent = start_with(&home, &[("FRIDRIVE_SETTLE_MS", Path::new("4000"))]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+
+    let new = folder.join("new");
+    write(new.join("a.txt"), "a");
+    let _busy = Busy::in_folder(&new);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(agent.paths(false).await, Vec::<PathBuf>::new());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !agent.paths(false).await.contains(&new.join("a.txt")) {
+        assert!(Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Only a new folder is waited for: macOS may report one as created again
+/// with a later change of it.
+#[tokio::test]
+async fn a_folder_that_holds_files_already_is_not_waited_for() {
+    let (_root, home, folder) = dirs();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let dir = folder.join("dir");
+    write(dir.join("a.txt"), "a");
+    agent.wait_for(1, 1).await;
+
+    let _busy = Busy::in_folder(&dir);
+    for n in 0..5 {
+        // A change of the folder itself, which is what is reported.
+        chmod(&dir, if n % 2 == 0 { 0o700 } else { 0o755 });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let new = dir.join("new.txt");
+    write(new.clone(), "new");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.paths(false).await.contains(&new) {
+        assert!(Instant::now() < deadline, "waited for");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A folder watched on its own does not wait for the one it is in.
+#[tokio::test]
+async fn a_watched_folder_in_one_that_settles_is_recorded_at_once() {
+    let (_root, home, folder) = dirs();
+    let inner = folder.join("built/inner");
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    write(inner.join("a.txt"), "a");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    agent.wait_for(1, 1).await;
+
+    let _busy = Busy::in_folder(&folder.join("built"));
+    std::fs::remove_file(folder.join("built/CACHEDIR.TAG")).unwrap();
+    // Has it noticed on Linux too, where the folder is not watched.
+    write(folder.join("touch.txt"), "x");
+    agent.client().await.add(&folder).await.unwrap();
+    write(inner.join("b.txt"), "b");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.paths(false).await.contains(&inner.join("b.txt")) {
+        assert!(Instant::now() < deadline, "waited for");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A file in a skipped folder is a File moved there only if it is the same
 /// file, not one that got its inode after it was deleted.
 #[tokio::test]

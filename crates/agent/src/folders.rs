@@ -79,9 +79,11 @@
 //! A mark may come after what it is about, as `cp -r` copies in any order, and
 //! go before it, as `rm -r` deletes. So two folders are given time to settle
 //! (`Source::settling`), until nothing in them changed for `SETTLED`: in one
-//! made while watched, no new File is recorded until then, for `LONGEST_WAIT`
+//! made while watched, no new File is recorded until then, for `LONGEST_SETTLE`
 //! at most, while a File moved into it is still followed at once; and one
 //! whose mark went stays skipped until then, for `LONGEST_UNMARKED` at most.
+//! The folders of a Python environment wait until all of it settled, as they
+//! go one after the other. A folder renamed meanwhile goes on being waited for.
 //! Each file is also looked for in a skipped folder just before it is read.
 //!
 //! # The Trash and restoring
@@ -179,11 +181,16 @@ fn cache_folder(dir: &Path) -> bool {
     };
     CACHE_FOLDERS.iter().any(|name| named(Some(dir), name))
         || (named(Some(dir), "Caches") && named(dir.parent(), "Library"))
-        || (PYVENV_FOLDERS.iter().any(|name| named(Some(dir), name))
+        || (dir.file_name().is_some_and(in_pyvenv)
             && dir
                 .parent()
                 .is_some_and(|env| is_file(env.join(PYVENV_CFG))))
         || tagged()
+}
+
+/// Whether a folder with this name is one tools fill in a Python environment.
+fn in_pyvenv(name: &OsStr) -> bool {
+    PYVENV_FOLDERS.iter().any(|folder| name == *folder)
 }
 
 /// Files never recorded: editors' temporary, swap and lock files (JetBrains
@@ -233,6 +240,9 @@ const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
 /// How long nothing in a folder must have changed for it to have settled:
 /// longer than a copy or a deletion pauses between two files.
 const SETTLED: Duration = Duration::from_secs(2);
+/// How long new Files in a new folder wait for it to settle at most.
+/// `FRIDRIVE_SETTLE_MS` overrides it.
+const LONGEST_SETTLE: Duration = LONGEST_WAIT;
 /// How long a folder whose mark went is waited for at most, to settle or be
 /// gone. Longer than `LONGEST_WAIT`: deleting a large one takes its time, and
 /// what is in it was not recorded before either.
@@ -961,6 +971,19 @@ impl Seen {
 const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume, \
      unrecorded IS NOT NULL";
 
+/// A folder given time to settle.
+struct Settling {
+    /// The folder that must settle: itself, or the Python environment it is
+    /// one of the `PYVENV_FOLDERS` of.
+    whole: PathBuf,
+    /// Its device and inode, by which it is found again once renamed.
+    inode: (u64, u64),
+    /// When to ask next whether it has settled.
+    next: Instant,
+    /// When to wait no longer.
+    end: Instant,
+}
+
 struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
     home: PathBuf,
@@ -1002,9 +1025,8 @@ struct Source {
     renamed: BTreeSet<PathBuf>,
     /// Paths in the current burst that the watcher reported deleted.
     deleted: BTreeSet<PathBuf>,
-    /// Folders given time to settle (see the module docs): when to ask next
-    /// whether each has, and when to wait no longer.
-    settling: BTreeMap<PathBuf, (Instant, Instant)>,
+    /// Folders given time to settle (see the module docs).
+    settling: BTreeMap<PathBuf, Settling>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -1124,9 +1146,16 @@ impl Source {
                     if deleted {
                         self.deleted.extend(paths.iter().cloned());
                     }
+                    if renamed {
+                        for path in &paths {
+                            self.settle_renamed(path);
+                        }
+                    }
                     if created {
+                        let longest =
+                            crate::mover::ms_from_env("FRIDRIVE_SETTLE_MS", LONGEST_SETTLE);
                         for path in paths.iter().filter(|p| p.is_dir()) {
-                            self.settle(path, LONGEST_WAIT);
+                            self.settle(path, path, longest);
                         }
                     }
                     paths.extend(marked);
@@ -1383,39 +1412,76 @@ impl Source {
         let unwatched = self.watcher.is_none() && !self.folders.is_empty();
         let missing = (!self.missing.is_empty() || unwatched).then_some(RETRY);
         let settled = (self.settling.values())
-            .map(|(next, _)| next.saturating_duration_since(Instant::now()))
+            .map(|settling| (settling.next).saturating_duration_since(Instant::now()))
             .min();
         due.into_iter().chain(missing).chain(settled).min()
     }
 
-    /// Gives `folder` time to settle, for `longest` at most, unless it, or a
-    /// folder it is in, already has it.
-    fn settle(&mut self, folder: &Path, longest: Duration) {
-        if !self.is_settling(folder) {
-            let now = Instant::now();
-            (self.settling).insert(folder.to_owned(), (now + QUIET, now + longest));
+    /// Gives `folder` time, until `whole` settled, for `longest` at most,
+    /// unless it, or a folder it is in, already has it.
+    fn settle(&mut self, folder: &Path, whole: &Path, longest: Duration) {
+        if self.is_settling(folder) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+            return;
+        };
+        let now = Instant::now();
+        let settling = Settling {
+            whole: whole.to_owned(),
+            inode: (meta.dev(), meta.ino()),
+            next: now + QUIET,
+            end: now + longest,
+        };
+        self.settling.insert(folder.to_owned(), settling);
+    }
+
+    /// Goes on waiting for the folder now at `path` if it was given time to
+    /// settle where it was before.
+    fn settle_renamed(&mut self, path: &Path) {
+        if self.settling.is_empty() || self.settling.contains_key(path) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let inode = (meta.dev(), meta.ino());
+        let was = (self.settling.iter())
+            .find(|(_, settling)| settling.inode == inode)
+            .map(|(was, _)| was.clone());
+        if let Some(mut settling) = was.and_then(|was| self.settling.remove(&was)) {
+            settling.whole = path.to_owned();
+            self.settling.insert(path.to_owned(), settling);
         }
     }
 
-    /// Whether `path` is, or is in, a folder given time to settle.
+    /// Whether `path` is, or is in, a folder given time to settle. A folder
+    /// watched on its own does not wait for one it is in.
     fn is_settling(&self, path: &Path) -> bool {
         !self.settling.is_empty()
-            && (path.ancestors()).any(|above| self.settling.contains_key(above))
+            && (path.ancestors())
+                .scan(false, |past_root, above| {
+                    let within = !*past_root;
+                    *past_root |= self.folders.iter().any(|f| f == above);
+                    within.then_some(above)
+                })
+                .any(|above| self.settling.contains_key(above))
     }
 
     /// Has the folders that settled, or took too long to, looked at next. One
     /// that was skipped is so no longer, unless it is marked again.
     fn look_at_settled(&mut self) {
         let now = Instant::now();
-        let due: Vec<(PathBuf, Instant)> = (self.settling.iter())
-            .filter(|(_, (next, _))| *next <= now)
-            .map(|(folder, (_, end))| (folder.clone(), *end))
+        let due: Vec<PathBuf> = (self.settling.iter())
+            .filter(|(_, settling)| settling.next <= now)
+            .map(|(folder, _)| folder.clone())
             .collect();
-        for (folder, end) in due {
-            if let Some(wait) = unsettled(&folder).filter(|_| now < end) {
+        for folder in due {
+            let settling = self.settling.get_mut(&folder).expect("just listed");
+            let asked = Instant::now();
+            if let Some(wait) = unsettled(&settling.whole).filter(|_| now < settling.end) {
                 // Never more time spent asking than waiting.
-                let wait = wait.max(now.elapsed()).max(QUIET);
-                (self.settling).insert(folder, (Instant::now() + wait, end));
+                settling.next = Instant::now() + wait.max(asked.elapsed()).max(QUIET);
                 continue;
             }
             self.settling.remove(&folder);
@@ -1512,7 +1578,11 @@ impl Source {
             return;
         }
         if !cache_folder(&path) {
-            self.settle(&path, LONGEST_UNMARKED);
+            let whole = match path.parent() {
+                Some(env) if path.file_name().is_some_and(in_pyvenv) => env,
+                _ => &path,
+            };
+            self.settle(&path, whole, LONGEST_UNMARKED);
         }
         // A folder in it may be watched on its own.
         let watched =
