@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, HeldIn, JobKind, Jobs, Listed, Origin,
-    Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, VersionById, VersionId,
-    Versions,
+    Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, Unreached, VersionById,
+    VersionId, Versions,
 };
 use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -215,7 +215,16 @@ pub async fn get(
         .find(|p| p.version == chosen.version)
         .ok_or_else(|| failed(&"the Catalog has no Placement for this Version"))?;
     op.gate.until(wait_for_test(&to)).await?;
-    let (from, store) = if placement.stores.contains(&here.vault_store) {
+    // Held, whether that counts or not: once this Device was removed it does
+    // not, and what stops this is then that it records nothing (`got`), not
+    // that no Store holds the Version.
+    let held = (here.catalog)
+        .read(HeldIn {
+            store: here.vault_store,
+            versions: vec![chosen.version],
+        })
+        .map_err(|e| failed(&e))?;
+    let (from, store) = if !held.is_empty() {
         (None, None)
     } else {
         let download = here
@@ -683,10 +692,17 @@ async fn read_from_stores(
     why: &mut Vec<String>,
 ) -> Result<Option<PathBuf>, GetError> {
     let stores = (here.catalog.read(Stores)).map_err(|e| GetError::Failed(e.to_string()))?;
+    // Those whose Device was removed count for nothing, but may still read,
+    // as from the Proton Store a Library is recovered from (ADR 0023).
+    let unreached = (here.catalog.read(Unreached)).map_err(|e| GetError::Failed(e.to_string()))?;
     // One waiting for its Catalog Copy too: it reads while its map is
     // there (#197).
     let holders = (stores.into_iter())
-        .filter(|s| placement.stores.contains(&s.store) || placement.unmapped.contains(&s.store))
+        .filter(|s| {
+            placement.stores.contains(&s.store)
+                || placement.unmapped.contains(&s.store)
+                || unreached.contains(&(placement.version, s.store))
+        })
         .filter_map(|s| match s.kind {
             StoreKind::LocalDisk { device, path } if near && device == here.device => {
                 let store = local_disk(&here.library, s.store, path.clone());

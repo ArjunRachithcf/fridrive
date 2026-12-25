@@ -543,6 +543,15 @@ async fn invite() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    // Read while the Library this Device had is still here: joining again
+    // in its own place, it reaches none of its Stores any more.
+    let reached: Vec<String> = match agent.status().await {
+        Ok(status) => (status.stores.iter())
+            .filter(|s| s.device.is_none())
+            .filter_map(add_again)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     let asked = agent.join(ticket).await?;
     let code = asked.code;
     let approve = match &asked.replaces {
@@ -575,6 +584,12 @@ async fn join(ticket: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Joined: what follows only tells, and never fails the join.
     if let Err(e) = joined_rule(&mut agent).await {
         eprintln!("fri: cannot show the Library's Rule yet ({e}); `fri rules` shows it");
+    }
+    if asked.replaces.is_some() && !reached.is_empty() {
+        println!(
+            "The Stores this Device reached before do not count until it adds them again:\n  {}",
+            reached.join("\n  ")
+        );
     }
     Ok(())
 }
@@ -797,8 +812,9 @@ fn synced(sync: &fridrive_protocol::SyncStatus) -> String {
 fn removal_question(named: &str) -> String {
     format!(
         "Remove {named} from the Library for good? Nothing it does from then on counts, its \
-         Vault's Copies are counted lost, and it can come back only by joining again as a \
-         new Device.\n\n\
+         Vault's Copies are counted lost, those in its other Stores do not count until \
+         another Device adds them, and it can come back only by joining again as a new \
+         Device.\n\n\
          Removing it does not lock it out of what it already has. It keeps the Library's \
          key, so whoever holds it can still read the Copies in its own Vault and in any \
          Store it can still get at. If it was lost or stolen: sign it out of Proton Drive \
@@ -853,7 +869,8 @@ async fn remove_device(device: &str, yes: bool) -> Result<(), Box<dyn std::error
     let removed = agent.remove_device(&device).await?;
     println!(
         "Removed Device {} from the Library for good: nothing it does from now on \
-         counts, its Vault's Copies are counted lost, and it can come back only by \
+         counts, its Vault's Copies are counted lost, those in its other Stores do not \
+         count until another Device adds them, and it can come back only by \
          joining again as a new Device (`fri join`). If it removed this Device \
          unaware, both are removed.\n\
          It still holds the Library's key. If it was lost or stolen, end its Proton Drive \
@@ -1226,6 +1243,19 @@ fn store_named(store: &StoreStatus) -> String {
     format!("the Store {place} (of {device}, id {id})")
 }
 
+/// The `fri` command that adds the Store again, or takes it over from a
+/// Device removed (ADR 0024); none for a Vault, which no Device can add.
+fn add_again(store: &StoreStatus) -> Option<String> {
+    match &store.kind {
+        StoreEntry::LocalDisk { path } => {
+            let same_disk = if store.own_disk { "--same-disk " } else { "" };
+            Some(format!("fri store add {same_disk}{}", path.display()))
+        }
+        StoreEntry::Proton { folder } => Some(format!("fri store add --proton {folder}")),
+        StoreEntry::Vault | StoreEntry::Other => None,
+    }
+}
+
 /// Retires the Store `named` (ADR 0024); with `lost`, once the person said
 /// yes to the Versions lost with it (#223).
 async fn remove_store(
@@ -1279,6 +1309,21 @@ async fn remove_store(
         result => result,
     };
     let removed = match result {
+        // One of a Device removed is kept by adding it on another.
+        Err(ClientError::Rpc(e))
+            if e.reason() == Reason::OnlyCopies
+                && e.data.as_ref().is_some_and(|d| d.device.is_some()) =>
+        {
+            let id = e.data.as_ref().and_then(|d| d.store.as_ref());
+            let stores = agent.status().await?.stores;
+            let add = (stores.iter().find(|s| Some(&s.id) == id)).and_then(add_again);
+            let add = add.map_or(String::new(), |add| format!(": `{add}`"));
+            return Err(format!(
+                "{}{add}. Retire it with --lost only if it is gone for good (code {})",
+                e.message, e.code
+            )
+            .into());
+        }
         // Worded with the name the user gave.
         Err(ClientError::Rpc(e)) if matches!(e.next_step(), Some(Next::RemoveStoreLost { .. })) => {
             return Err(format!(
@@ -2185,6 +2230,9 @@ fn render(status: &Status) -> String {
         for store in status.stores.iter().filter(|s| s.device.as_deref() == of) {
             out.push_str(indent);
             render_store(&mut out, store);
+            if store.device_removed {
+                render_device_removed(&mut out, &format!("{indent}  "), store);
+            }
         }
     }
     render_rule_status(&mut out, status);
@@ -2354,6 +2402,8 @@ fn render_store(out: &mut String, store: &StoreStatus) {
     }
     match store.last_copy_ms {
         Some(ms) => out.push_str(&format!(": last Copy {}", shown_time(ms))),
+        // Those there are said with why they do not count.
+        None if store.device_removed => {}
         None => out.push_str(": no Copies yet"),
     }
     match (store.copies_to_put, store.putting) {
@@ -2374,6 +2424,27 @@ fn render_store(out: &mut String, store: &StoreStatus) {
     out.push_str(&store_failing(store));
     if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
         out.push_str(&format!("; trying again {}", shown_time(ms)));
+    }
+    out.push('\n');
+}
+
+/// Under the Store of a Device removed, each line after `indent`: that its
+/// Copies do not count, and what to do about it (ADR 0024).
+fn render_device_removed(out: &mut String, indent: &str, store: &StoreStatus) {
+    let copies = match store.copies_unreached {
+        0 => "Copies do".to_owned(),
+        1 => "1 Copy does".to_owned(),
+        n => format!("{n} Copies do"),
+    };
+    out.push_str(&format!(
+        "{indent}its Device was removed: its {copies} not count"
+    ));
+    if let Some(add) = add_again(store) {
+        out.push_str(&format!(
+            " until a Device takes it over\n\
+             {indent}(`{add}` on the Device it is connected to), or it is retired\n\
+             {indent}(`fri store remove`)"
+        ));
     }
     out.push('\n');
 }
@@ -2608,8 +2679,9 @@ mod tests {
         assert_eq!(
             removal_question("Device studio (key abababab)"),
             "Remove Device studio (key abababab) from the Library for good? Nothing it does \
-             from then on counts, its Vault's Copies are counted lost, and it can come back \
-             only by joining again as a new Device.\n\n\
+             from then on counts, its Vault's Copies are counted lost, those in its other \
+             Stores do not count until another Device adds them, and it can come back only by \
+             joining again as a new Device.\n\n\
              Removing it does not lock it out of what it already has. It keeps the Library's \
              key, so whoever holds it can still read the Copies in its own Vault and in any \
              Store it can still get at. If it was lost or stolen: sign it out of Proton Drive \

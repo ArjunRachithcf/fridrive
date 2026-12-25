@@ -2958,6 +2958,26 @@ async fn killed_before_the_put_the_version_is_fetched_again_on_restart_and_put()
     assert_eq!(read, noise(100_000, 7));
 }
 
+/// A Copy in a removed Device's Proton Store counts for nothing, but a
+/// Device whose CLI reads the folder still gets the Version from it.
+#[tokio::test]
+async fn a_version_only_a_removed_devices_proton_store_holds_is_still_got_from_it() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+    drop(a);
+    let mut client = b.client().await;
+    client.remove_device(&device_of(&a_home)).await.unwrap();
+    let now = client.status().await.unwrap();
+    assert_eq!((now.files_short, proton_of(&now).copies_unreached), (1, 1));
+    let to = dirs.home.with_file_name("got.pdf");
+    let got = client.get(&dirs.watched.join("tax.pdf"), &to).await;
+    assert_eq!(got.unwrap().store, Some(FOLDER.into()));
+    assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
+}
+
 #[tokio::test]
 async fn a_transit_pack_holding_a_copy_is_checked_after_the_version_is_got_into_the_vault() {
     let dirs = dirs();
