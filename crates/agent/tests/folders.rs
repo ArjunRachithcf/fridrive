@@ -1016,7 +1016,15 @@ async fn held_while_recording(home: &Path, path: &Path) -> rusqlite::Connection 
         assert!(Instant::now() < deadline, "never read");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Stored in steps, each synced, which a slow disk takes its time for.
+    let (mut size, mut since) = (0, Instant::now());
+    while since.elapsed() < Duration::from_secs(1) {
+        let now = size_below(&home.join("vault"));
+        if now != size {
+            (size, since) = (now, Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     catalog
 }
 
