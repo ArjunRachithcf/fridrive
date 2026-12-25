@@ -1904,8 +1904,8 @@ pub struct Restored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest: Option<String>,
     /// Whether no file was at `path`, so that one is there again. So it is
-    /// for a File in the Trash, and for one whose file went from a folder
-    /// that is skipped. False from an Agent before it.
+    /// for a File in the Trash, unless only another Device deleted its file,
+    /// and for one whose file went from a folder that is skipped. False from an Agent before it.
     #[serde(default)]
     pub was_gone: bool,
 }

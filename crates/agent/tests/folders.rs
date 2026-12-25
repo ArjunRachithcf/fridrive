@@ -1016,7 +1016,15 @@ async fn held_while_recording(home: &Path, path: &Path) -> rusqlite::Connection 
         assert!(Instant::now() < deadline, "never read");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Stored in steps, each synced, which a slow disk takes its time for.
+    let (mut size, mut since) = (0, Instant::now());
+    while since.elapsed() < Duration::from_secs(1) {
+        let now = size_below(&home.join("vault"));
+        if now != size {
+            (size, since) = (now, Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     catalog
 }
 
@@ -1056,6 +1064,19 @@ fn a_disk_swapped_while_its_file_is_recorded_is_not_taken_for_the_other() {
 #[tokio::test]
 #[ignore = "run by the test above, in a namespace"]
 async fn in_a_namespace_a_disk_is_swapped() {
+    // The lowest free device number is given, which another mount on this
+    // machine may take first, for long: then all of it is done again.
+    for _ in 0..10 {
+        if a_disk_is_swapped().await {
+            return;
+        }
+    }
+    panic!("the second disk never got the first one's device number");
+}
+
+/// False, with nothing tested, when the second disk got another device number.
+#[cfg(target_os = "linux")]
+async fn a_disk_is_swapped() -> bool {
     use std::os::unix::fs::MetadataExt;
     let run = |program: &str, args: &[&str]| {
         let status = Command::new(program).args(args).status().unwrap();
@@ -1071,7 +1092,6 @@ async fn in_a_namespace_a_disk_is_swapped() {
 
     let held = held_while_recording(&home, &disk.join("a.txt")).await;
     let first = std::fs::metadata(&disk).unwrap().dev();
-    // The lowest free number is given, which another mount may take first.
     for _ in 0..20 {
         run("umount", &[at]);
         run("mount", &["-t", "tmpfs", "second", at]);
@@ -1079,12 +1099,16 @@ async fn in_a_namespace_a_disk_is_swapped() {
             break;
         }
     }
-    assert_eq!(std::fs::metadata(&disk).unwrap().dev(), first);
+    if std::fs::metadata(&disk).unwrap().dev() != first {
+        run("umount", &[at]);
+        return false;
+    }
     held.execute_batch("ROLLBACK").unwrap();
 
     agent.wait_for(1, 1).await;
     agent.client().await.add(&folder).await.unwrap();
     wait_for_paths(&agent, &folder, &["disk/a.txt"]).await;
+    true
 }
 
 /// A file deleted at the very moment it is recorded, read already but not

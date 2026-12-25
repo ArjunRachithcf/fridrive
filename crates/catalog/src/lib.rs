@@ -351,7 +351,10 @@ pub enum Fact {
     /// Vault returns; the Catalog keeps it without reading it. `path` is
     /// where the File was when this Version was made, so history shows what
     /// it was called; it follows the rules on `FileAt`. Recording the same Version again changes nothing;
-    /// recording its id with any field different is an error.
+    /// recording its id with any field different is an error. A File in the
+    /// Trash is back with it, as with `FilePutBack`: it was edited where a
+    /// Device still held it. By clock, as ever: one edited before it was
+    /// deleted stays in the Trash.
     VersionAdded {
         file: FileId,
         version: VersionId,
@@ -2295,6 +2298,15 @@ impl Catalog {
                 "ALTER TABLE trash ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;
                  DELETE FROM rewind_upto;",
             )?;
+            tx.commit()?;
+        }
+        // A Catalog made when a File edited after it was deleted stayed in
+        // the Trash (#372): the tables are built again from the log, as
+        // above. They look the same, so a number says it was done.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            let tx = writing_unchecked(&conn)?;
+            tx.execute_batch("PRAGMA user_version = 1; DELETE FROM rewind_upto;")?;
             tx.commit()?;
         }
         // For `Waiting`, which every planning round reads.
