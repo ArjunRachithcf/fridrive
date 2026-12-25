@@ -401,6 +401,7 @@ impl Folders {
             renamed: BTreeSet::new(),
             deleted: BTreeSet::new(),
             settling: BTreeMap::new(),
+            released: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -857,6 +858,13 @@ fn being_written(stat: Stat) -> bool {
     (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
 }
 
+/// Between which two every path in `seen` below `folder` is, those that start
+/// with `<folder>/`, for the index on `path` to find.
+fn below(folder: &Path) -> [Vec<u8>; 2] {
+    let folder = folder.as_os_str().as_bytes();
+    [[folder, b"/"].concat(), [folder, b"0"].concat()]
+}
+
 /// How long until nothing at or below `folder` changed for `SETTLED`, by the
 /// first change found that is newer; `None` when there is none.
 fn unsettled(folder: &Path) -> Option<Duration> {
@@ -1027,6 +1035,8 @@ struct Source {
     deleted: BTreeSet<PathBuf>,
     /// Folders given time to settle (see the module docs).
     settling: BTreeMap<PathBuf, Settling>,
+    /// Those waited for long enough, until they are looked at.
+    released: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -1135,6 +1145,10 @@ impl Source {
                         }
                     });
                     if paths.is_empty() && marked.is_empty() {
+                        // Nor do they keep what changed elsewhere waiting.
+                        if !changed.is_empty() && since.elapsed() >= MOST_DELAY {
+                            self.look_at_changes(&mut changed);
+                        }
                         continue;
                     }
                     if changed.is_empty() {
@@ -1155,7 +1169,9 @@ impl Source {
                         let longest =
                             crate::mover::ms_from_env("FRIDRIVE_SETTLE_MS", LONGEST_SETTLE);
                         for path in paths.iter().filter(|p| p.is_dir()) {
-                            self.settle(path, path, longest);
+                            if !self.released.contains(path) && !self.holds_files(path) {
+                                self.settle(path, path, longest);
+                            }
                         }
                     }
                     paths.extend(marked);
@@ -1347,6 +1363,7 @@ impl Source {
         let mut files = Vec::new();
         for path in &here {
             self.collect(path, renamed.contains(path), &mut files);
+            self.released.remove(path);
         }
         self.record_all(files);
         // Done last, so a File moved away has already claimed its inode
@@ -1488,8 +1505,35 @@ impl Source {
             if !cache_folder(&folder) {
                 lock(&self.skipped).remove(&folder);
             }
+            self.released.insert(folder.clone());
             self.later.insert(folder);
         }
+    }
+
+    /// Whether a File recorded below `folder` is still there: `folder` is not
+    /// new then, though macOS may report it as created again.
+    fn holds_files(&self, folder: &Path) -> bool {
+        let there = || -> rusqlite::Result<bool> {
+            let mut stmt = (self.index).prepare_cached(
+                "SELECT path, dev, ino FROM seen
+                 WHERE path > ?1 AND path < ?2 AND dev IS NOT NULL AND unrecorded IS NULL",
+            )?;
+            let mut rows = stmt.query(below(folder))?;
+            while let Some(row) = rows.next()? {
+                let path: Vec<u8> = row.get(0)?;
+                let inode: (i64, i64) = (row.get(1)?, row.get(2)?);
+                if std::fs::symlink_metadata(OsStr::from_bytes(&path))
+                    .is_ok_and(|m| (m.dev() as i64, m.ino() as i64) == inode)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        there().unwrap_or_else(|e| {
+            eprintln!("fridrive-agent: cannot read folders.sqlite: {e}");
+            false
+        })
     }
 
     /// Whether a File was last seen with this inode at another path.
@@ -1604,10 +1648,6 @@ impl Source {
         watched: impl Fn(&Path) -> bool,
     ) -> Result<(), String> {
         let fail = |e: rusqlite::Error| format!("cannot update folders.sqlite: {e}");
-        // Everything that starts with `<folder>/`, found by the index on
-        // `path`, as this runs for every skipped folder at every look.
-        let from = [folder.as_os_str().as_bytes(), b"/"].concat();
-        let to = [folder.as_os_str().as_bytes(), b"0"].concat();
         let mut stmt = (self.index)
             .prepare_cached(
                 "SELECT file, path FROM seen
@@ -1615,7 +1655,7 @@ impl Source {
             )
             .map_err(fail)?;
         let rows: Vec<([u8; 16], Vec<u8>)> = stmt
-            .query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(below(folder), |r| Ok((r.get(0)?, r.get(1)?)))
             .and_then(|rows| rows.collect())
             .map_err(fail)?;
         (rows.into_iter())

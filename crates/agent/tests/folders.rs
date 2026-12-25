@@ -957,19 +957,20 @@ async fn a_folder_renamed_while_it_is_copied_is_still_waited_for() {
     wait_for_paths(&agent, &folder, &["proj/pyvenv.cfg"]).await;
 }
 
-/// Changes something in `folder` every 50 ms, until dropped.
+/// Changes `folder` itself and a file in it every 50 ms, until dropped.
 struct Busy(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Busy {
     fn in_folder(folder: &Path) -> Busy {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stopped, log) = (stop.clone(), folder.join("log.txt"));
+        let (stopped, folder) = (stop.clone(), folder.to_owned());
         std::thread::spawn(move || {
             for n in 0.. {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let _ = std::fs::write(&log, n.to_string());
+                let _ = std::fs::write(folder.join("log.txt"), n.to_string());
+                chmod(&folder, if n % 2 == 0 { 0o700 } else { 0o755 });
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
@@ -1015,11 +1016,7 @@ async fn a_folder_that_holds_files_already_is_not_waited_for() {
     agent.wait_for(1, 1).await;
 
     let _busy = Busy::in_folder(&dir);
-    for n in 0..5 {
-        // A change of the folder itself, which is what is reported.
-        chmod(&dir, if n % 2 == 0 { 0o700 } else { 0o755 });
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let new = dir.join("new.txt");
     write(new.clone(), "new");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1052,6 +1049,24 @@ async fn a_watched_folder_in_one_that_settles_is_recorded_at_once() {
         assert!(Instant::now() < deadline, "waited for");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// A program that never stops writing in a skipped folder, as a build, keeps
+/// nothing else from being recorded.
+#[tokio::test]
+async fn a_busy_skipped_folder_holds_nothing_else_up() {
+    let (_root, home, folder) = dirs();
+    let built = folder.join("built");
+    write(built.join("a.txt"), "a");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    write(built.join("CACHEDIR.TAG"), CACHE_TAG);
+    agent.wait_until(|s| s.skipped == 1).await;
+
+    let _busy = Busy::in_folder(&built);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    write(folder.join("notes.txt"), "notes");
+    agent.wait_for(2, 2).await;
 }
 
 /// A file in a skipped folder is a File moved there only if it is the same
