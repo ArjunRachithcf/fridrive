@@ -520,7 +520,7 @@ Also:
    - `bin`, `include`, `lib` and `lib64` directly in a folder holding a file `pyvenv.cfg` (a Python environment, whatever it is called and whatever the file holds): what tools put there. Everything else in that folder is recorded, the `pyvenv.cfg` too;
    - a folder named `Caches` directly inside a folder named `Library` (the Mac's).
 3. Files skipped: unchanged (`excluded_file`). They are files that programs write while they work.
-4. FriDrive's own storage and the leftovers of its own restores and gets are skipped as today and are not reported.
+4. FriDrive's own storage and the leftovers of its own restores and gets are skipped as today and are not reported. Nor are the `.DS_Store` files Finder leaves in every folder: they hold nothing of the person's, and would hide what does.
 
 *Said.*
 
@@ -538,7 +538,8 @@ Also:
 **Edge cases.**
 
 - `excluded` is asked for any changed path and looks at every folder above it. The checks of point 2 read the file system for each of those folders. That is a few `stat` calls per change; do not add a cache of them unless a test shows the need.
-- A `CACHEDIR.TAG` that comes into a watched folder, or goes from it, makes the Agent look at that folder again, and a `pyvenv.cfg` at the four folders beside it: they are skipped and listed, or recorded again and off the list, the Files found there with the ids and history they had. On Linux a folder skipped whole since it was first looked at is not watched, so there a `CACHEDIR.TAG` that goes is seen at the next look at a folder above it, or at the next start. Accept that.
+- A `CACHEDIR.TAG` that comes into a watched folder, or goes from it, makes the Agent look at that folder again, and a `pyvenv.cfg` at the four folders beside it: they are skipped and listed, or, once they settled (next point), recorded again and off the list, the Files found there with the ids and history they had. On Linux a folder skipped whole since it was first looked at is not watched, so there a `CACHEDIR.TAG` that goes is seen at the next look at a folder above it, or at the next start. Accept that.
+- **A mark may come after what it is about, and go before it**: `cp -r`, `rsync`, `tar` and `unzip` write in any order, and `rm -r` deletes in any. So a folder made while watched records no new File until nothing in it changed for 2 seconds, for a minute at most (a File moved into it is followed at once), and one whose mark went stays skipped until nothing in it changed for 2 seconds, for ten minutes at most, or it is gone. Just before a file is read, the folders above it are asked once more whether they are skipped. Edits in folders already there wait for none of this. What is still recorded before a mark comes (a copy that pauses longer or takes over a minute, or that runs while the Agent starts or the folder is added) follows the next point but one: it stays listed.
 - Restoring a File that changed since its folder became skipped is refused (`folder_skipped`): what is there now is not recorded, so it is not overwritten. The refusal names `fri get`. Restoring one whose file was deleted there writes it back and says so (`was_gone`), as it was not in the Trash.
 - **Nothing that happens in a skipped folder makes a File count as deleted** (decided by Arjun). A File recorded before its folder became skipped stays in the Library with its history and gets no new Versions, also when its file is deleted there, or when that folder or one above it is renamed or moved: no Trash, no question in the Review queue. A File whose file the person moves into a skipped folder on the same disk stays too, as it is still on disk: before a File gone from its path goes to the Trash, the Agent looks for its inode in the skipped folders, once per look for all such Files, unless the watcher said its file was deleted. That a folder was deleted says nothing of a file moved out of it before.
 - The Source keeps that as a mark, `unrecorded`, on the File's row in `seen` (last seen where nothing is recorded), so it holds across a stop of the Agent and missed events. `trash_gone_below`, the one place that trashes, leaves marked rows alone, and they keep their inode. Only recording the File again takes the mark away. Another file moved to the path of a marked File is that File's next Version, as for any file renamed over another: the path keeps its File, or that File would be at no path in the Library.
@@ -555,6 +556,7 @@ Also:
 - A skipped file that is deleted leaves the list after the next look; `status.skipped` follows.
 - A folder recorded first and then given a `CACHEDIR.TAG`: after a restart its Files are still in the Library and not in the Trash, also once deleted there, and once the folder or one above it is renamed, with the Agent running and stopped; with the tag gone, those found keep their ids.
 - A File renamed and edited in the moment a folder elsewhere loses its mark keeps its id.
+- A folder copied slowly with its mark last records nothing of what is skipped, and a skipped folder deleted slowly with its mark first puts nothing of it in the Library or the Trash.
 - A File moved into `node_modules` stays; one deleted in the same moment goes to the Trash, also where the folder both were in is deleted.
 - With the first file moved into `node_modules`, or both in a folder skipped meanwhile, one file renamed to the path of another leaves both Files in the Library or its Trash.
 - A `folders.sqlite` without the mark gets it at the start, with its Files kept.
@@ -1339,7 +1341,8 @@ This list becomes `docs/known-limits.md` (ticket 18) and is kept true at every r
 
 **Known gaps**
 
-- Some folders and files are never recorded (caches, temporary files, symbolic links); `fri skipped` lists them, and there is no way yet to include one or to skip one of your own. A File recorded before its folder was skipped, or moved into one, stays in the Library even once its file is deleted there.
+- Some folders and files are never recorded (caches, temporary files, symbolic links); `fri skipped` lists them, and there is no way yet to include one or to skip one of your own. A File recorded before its folder was skipped, or moved into one, stays in the Library even once its file is deleted there. So may some files of a cache or a Python environment that was copied into a watched folder slowly (over a minute, or with pauses of more than 2 seconds), or while the Agent started or that folder was added, if what marks it as one was copied last; nothing removes such Files yet.
+- When a file is moved away, or is found gone after the Agent was stopped, FriDrive looks through every skipped folder for it each time, which takes longer the more files they hold.
 - `fri add` of `/`, of a whole home folder, or of a folder with network mounts in it is not guarded against; add the folders you mean.
 - A restored file gets back its contents, its mode and its modified time, not its owner, ACLs or extended attributes. A mode changed without the contents changing is recorded at the next change of contents.
 - A File whose newest Version lost every Copy, while the file is still in its folder, is not stored again by itself; change and save it.

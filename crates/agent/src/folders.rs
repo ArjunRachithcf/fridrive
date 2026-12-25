@@ -57,7 +57,8 @@
 //! kept in a list, in memory, with why (`Folders::skipped`), as it was when
 //! last looked at or changed; a skipped folder is one entry, whatever is in
 //! it. FriDrive's own storage and the leftovers of its restores and gets
-//! are left out of the list, as are sockets, pipes and devices.
+//! are left out of the list, as are the `.DS_Store` files Finder leaves
+//! everywhere, sockets, pipes and devices.
 //!
 //! In a Python environment, a folder with a `pyvenv.cfg`, only what tools
 //! put there is skipped: its own `bin`, `include`, `lib` and `lib64`.
@@ -71,9 +72,17 @@
 //! look that finds it where Files are recorded takes the mark away. It then
 //! keeps its identity, by its path or, moved, as after a stop of the Agent.
 //!
-//! Once a folder's mark is gone, it is looked at again: at once in a folder
-//! that is watched; on Linux, one skipped whole since it was first looked at
-//! is not, and waits for the next look at a folder it is in.
+//! Once a folder's mark is gone, it is looked at again: in a folder that is
+//! watched, as soon as it settles (below); on Linux, one skipped whole since it
+//! was first looked at is not, and waits for the next look at a folder it is in.
+//!
+//! A mark may come after what it is about, as `cp -r` copies in any order, and
+//! go before it, as `rm -r` deletes. So two folders are given time to settle
+//! (`Source::settling`), until nothing in them changed for `SETTLED`: in one
+//! made while watched, no new File is recorded until then, for `LONGEST_WAIT`
+//! at most, while a File moved into it is still followed at once; and one
+//! whose mark went stays skipped until then, for `LONGEST_UNMARKED` at most.
+//! Each file is also looked for in a skipped folder just before it is read.
 //!
 //! # The Trash and restoring
 //!
@@ -221,6 +230,13 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// a file that could not be recorded, or a file that never stops changing.
 /// Waits start at `RETRY` (`LONGEST_WAIT` for changing files) and double.
 const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// How long nothing in a folder must have changed for it to have settled:
+/// longer than a copy or a deletion pauses between two files.
+const SETTLED: Duration = Duration::from_secs(2);
+/// How long a folder whose mark went is waited for at most, to settle or be
+/// gone. Longer than `LONGEST_WAIT`: deleting a large one takes its time, and
+/// what is in it was not recorded before either.
+const LONGEST_UNMARKED: Duration = Duration::from_secs(10 * 60);
 /// How often an added folder that is missing is looked for, and a watcher
 /// the system gave none of asked for again.
 const RETRY: Duration = Duration::from_secs(2);
@@ -243,8 +259,8 @@ enum Problem {
 
 /// Why nothing at a path is recorded.
 enum Excluded {
-    /// It is outside every watched folder, FriDrive's own, or a special
-    /// file: not told.
+    /// It is outside every watched folder, FriDrive's own, Finder's folder
+    /// settings, or a special file: not told.
     Untold,
     /// It is, or is in, this folder, file or link, which is told.
     Skipped(PathBuf, SkippedKind),
@@ -272,10 +288,11 @@ pub struct Folders {
 
 enum Msg {
     /// Paths the watcher reported; `renamed` when they were renamed or moved,
-    /// `deleted` when they were deleted.
+    /// `created` when they were made, `deleted` when they were deleted.
     Changed {
         paths: Vec<PathBuf>,
         renamed: bool,
+        created: bool,
         deleted: bool,
     },
     /// The watcher lost events; look at every watched folder again.
@@ -373,6 +390,7 @@ impl Folders {
             retry: BTreeMap::new(),
             renamed: BTreeSet::new(),
             deleted: BTreeSet::new(),
+            settling: BTreeMap::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -829,6 +847,31 @@ fn being_written(stat: Stat) -> bool {
     (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
 }
 
+/// How long until nothing at or below `folder` changed for `SETTLED`, by the
+/// first change found that is newer; `None` when there is none.
+fn unsettled(folder: &Path) -> Option<Duration> {
+    let mut paths = vec![folder.to_owned()];
+    while let Some(path) = paths.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let changed = Duration::from_nanos(Stat::of(&meta).changed_ns.max(0) as u64);
+        // Asked for each, as they change meanwhile. One in the future, by
+        // another clock, says nothing.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        if let Some(age) = now.ok().and_then(|now| now.checked_sub(changed))
+            && age < SETTLED
+        {
+            return Some(SETTLED - age);
+        }
+        if meta.is_dir() {
+            let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+            paths.extend(entries.map(|entry| entry.path()));
+        }
+    }
+    None
+}
+
 /// Whether the file `meta` is of was made after `changed_ns`, when another
 /// with its inode was last seen, so it only reuses that inode. Unknown, as on
 /// a file system that keeps no such time, is no.
@@ -959,6 +1002,9 @@ struct Source {
     renamed: BTreeSet<PathBuf>,
     /// Paths in the current burst that the watcher reported deleted.
     deleted: BTreeSet<PathBuf>,
+    /// Folders given time to settle (see the module docs): when to ask next
+    /// whether each has, and when to wait no longer.
+    settling: BTreeMap<PathBuf, (Instant, Instant)>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -979,6 +1025,7 @@ impl Source {
                 Ok(event) if event.need_rescan() => Msg::Rescan,
                 Ok(event) => Msg::Changed {
                     renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    created: matches!(event.kind, EventKind::Create(_)),
                     deleted: matches!(event.kind, EventKind::Remove(_)),
                     paths: event.paths,
                 },
@@ -1017,6 +1064,7 @@ impl Source {
         let mut changed = BTreeSet::new();
         let mut since = Instant::now();
         loop {
+            self.look_at_settled();
             if !self.later.is_empty() {
                 if changed.is_empty() {
                     since = Instant::now();
@@ -1034,6 +1082,7 @@ impl Source {
                 Ok(Msg::Changed {
                     mut paths,
                     renamed,
+                    created,
                     deleted,
                 }) => {
                     // What a mark is about is looked at again when it may
@@ -1074,6 +1123,11 @@ impl Source {
                     }
                     if deleted {
                         self.deleted.extend(paths.iter().cloned());
+                    }
+                    if created {
+                        for path in paths.iter().filter(|p| p.is_dir()) {
+                            self.settle(path, LONGEST_WAIT);
+                        }
                     }
                     paths.extend(marked);
                     changed.extend(paths);
@@ -1162,13 +1216,17 @@ impl Source {
         // changing; those are recorded once they stop.
         let deadline = Instant::now() + MOST_DELAY;
         loop {
+            self.look_at_settled();
             let mut pending: BTreeSet<PathBuf> = self
                 .later
                 .range(folder.clone()..)
                 .take_while(|p| p.starts_with(&folder))
                 .cloned()
                 .collect();
-            if pending.is_empty() || Instant::now() >= deadline {
+            let settling = (self.settling.keys()).any(|p| p.starts_with(&folder));
+            if (pending.is_empty() && !settling && !self.is_settling(&folder))
+                || Instant::now() >= deadline
+            {
                 break;
             }
             self.later.retain(|p| !pending.contains(p));
@@ -1324,7 +1382,48 @@ impl Source {
             .min();
         let unwatched = self.watcher.is_none() && !self.folders.is_empty();
         let missing = (!self.missing.is_empty() || unwatched).then_some(RETRY);
-        due.into_iter().chain(missing).min()
+        let settled = (self.settling.values())
+            .map(|(next, _)| next.saturating_duration_since(Instant::now()))
+            .min();
+        due.into_iter().chain(missing).chain(settled).min()
+    }
+
+    /// Gives `folder` time to settle, for `longest` at most, unless it, or a
+    /// folder it is in, already has it.
+    fn settle(&mut self, folder: &Path, longest: Duration) {
+        if !self.is_settling(folder) {
+            let now = Instant::now();
+            (self.settling).insert(folder.to_owned(), (now + QUIET, now + longest));
+        }
+    }
+
+    /// Whether `path` is, or is in, a folder given time to settle.
+    fn is_settling(&self, path: &Path) -> bool {
+        !self.settling.is_empty()
+            && (path.ancestors()).any(|above| self.settling.contains_key(above))
+    }
+
+    /// Has the folders that settled, or took too long to, looked at next. One
+    /// that was skipped is so no longer, unless it is marked again.
+    fn look_at_settled(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(PathBuf, Instant)> = (self.settling.iter())
+            .filter(|(_, (next, _))| *next <= now)
+            .map(|(folder, (_, end))| (folder.clone(), *end))
+            .collect();
+        for (folder, end) in due {
+            if let Some(wait) = unsettled(&folder).filter(|_| now < end) {
+                // Never more time spent asking than waiting.
+                let wait = wait.max(now.elapsed()).max(QUIET);
+                (self.settling).insert(folder, (Instant::now() + wait, end));
+                continue;
+            }
+            self.settling.remove(&folder);
+            if !cache_folder(&folder) {
+                lock(&self.skipped).remove(&folder);
+            }
+            self.later.insert(folder);
+        }
     }
 
     /// Whether a File was last seen with this inode at another path.
@@ -1366,7 +1465,7 @@ impl Source {
             .collect();
         above.reverse();
         (above.into_iter())
-            .find(|dir| cache_folder(dir))
+            .find(|dir| cache_folder(dir) || self.noted_folder(dir))
             .map(|dir| Excluded::Skipped(dir.to_owned(), SkippedKind::CacheFolder))
     }
 
@@ -1380,21 +1479,28 @@ impl Source {
         }
         let skipped = |why| Some(Excluded::Skipped(path.to_owned(), why));
         match kind {
-            Some(kind) if kind.is_dir() => match cache_folder(path) {
+            Some(kind) if kind.is_dir() => match cache_folder(path) || self.noted_folder(path) {
                 true => skipped(SkippedKind::CacheFolder),
                 false => None,
             },
             Some(kind) if !kind.is_file() && !kind.is_symlink() => Some(Excluded::Untold),
             _ if restore_leftover(path) || get_leftover(path) => Some(Excluded::Untold),
+            _ if path.file_name() == Some(OsStr::new(".DS_Store")) => Some(Excluded::Untold),
             _ if path.file_name().is_some_and(excluded_file) => skipped(SkippedKind::TemporaryFile),
             Some(kind) if kind.is_symlink() => skipped(SkippedKind::Link),
             _ => None,
         }
     }
 
+    /// Whether `dir` is noted as a folder that is skipped. It is so until it
+    /// is gone or, its mark gone, has settled.
+    fn noted_folder(&self, dir: &Path) -> bool {
+        lock(&self.skipped).get(dir) == Some(&SkippedKind::CacheFolder)
+    }
+
     /// Notes what is skipped, or forgets it if it is gone. What was noted
     /// or wrong in a folder now skipped itself is no longer told.
-    fn skip(&self, excluded: Excluded) {
+    fn skip(&mut self, excluded: Excluded) {
         let Excluded::Skipped(path, why) = excluded else {
             return;
         };
@@ -1405,6 +1511,9 @@ impl Source {
         if why != SkippedKind::CacheFolder {
             return;
         }
+        if !cache_folder(&path) {
+            self.settle(&path, LONGEST_UNMARKED);
+        }
         // A folder in it may be watched on its own.
         let watched =
             |p: &Path| (self.folders.iter()).any(|f| f.starts_with(&path) && p.starts_with(f));
@@ -1412,8 +1521,8 @@ impl Source {
             eprintln!("fridrive-agent: {e}");
         }
         if first {
-            self.forget_skipped(&path);
             lock(&self.problems).retain(|(p, _), _| !p.starts_with(&path) || watched(p));
+            self.forget_skipped(&path);
         }
     }
 
@@ -1679,6 +1788,11 @@ impl Source {
             Some(file) => self.seen(file)?,
             None => None,
         };
+        // Recorded once its folder settled, which is looked at then.
+        let known = seen.as_ref().is_some_and(|seen| !seen.unrecorded);
+        if !known && self.is_settling(path) {
+            return Ok(Settled::Later);
+        }
         // Never seen here, or the note of it was lost.
         let unnoted = file.is_some() && seen.is_none();
         // Seen gone, so maybe in the Trash; saved here again, it is back.
@@ -1717,6 +1831,13 @@ impl Source {
             }
             self.later.insert(path.to_owned());
             return Ok(Settled::Later);
+        }
+
+        // Marked since it was found, as while many files are recorded.
+        if let Some(excluded) = self.excluded_above(path) {
+            self.skip(excluded);
+            self.deferred.remove(path);
+            return Ok(Settled::Yes);
         }
 
         let last = match file {

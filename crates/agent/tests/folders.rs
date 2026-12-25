@@ -293,7 +293,9 @@ async fn what_is_skipped_is_listed_with_why() {
     write(folder.join("draft.docx"), "kept");
     write(root.path().join("outside/a.txt"), "never followed");
     std::os::unix::fs::symlink(root.path().join("outside"), folder.join("link")).unwrap();
-    // Neither FriDrive's own leftovers nor special files are told.
+    // Neither FriDrive's own leftovers, nor Finder's folder settings, nor
+    // special files are told.
+    write(folder.join(".DS_Store"), "x");
     write(folder.join(".x.0123456789abcdef.fridrive-get.tmp"), "x");
     let _socket = std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap();
     let other = folder.with_file_name("other");
@@ -798,6 +800,198 @@ async fn a_folder_no_longer_marked_changes_nothing_for_files_elsewhere() {
         after[&folder.join("report.txt")],
         before[&folder.join("draft.txt")]
     );
+}
+
+/// Waits until exactly `paths`, below `folder`, are in the Trash.
+async fn wait_for_trash(agent: &RunningAgent, folder: &Path, paths: &[&str]) {
+    let wanted: Vec<PathBuf> = paths.iter().map(|p| folder.join(p)).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let trashed = agent.paths(true).await;
+        if trashed == wanted {
+            break;
+        }
+        assert!(Instant::now() < deadline, "in the Trash: {trashed:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A folder copied slowly, with what marks it as skipped copied last, as
+/// `cp -r` may: nothing of what is skipped then is recorded first.
+#[tokio::test]
+async fn a_folder_copied_before_its_mark_is_not_recorded() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("moved.txt"), "moved");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let before = ids(&agent).await;
+
+    std::fs::create_dir(folder.join("proj")).unwrap();
+    // A File moved into the new folder meanwhile stays that File.
+    std::fs::rename(folder.join("moved.txt"), folder.join("proj/moved.txt")).unwrap();
+    for n in 0..60 {
+        write(folder.join(format!("proj/lib/{n}.py")), "x");
+        write(folder.join(format!("proj/built/{n}.o")), "x");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    write(folder.join("proj/built/CACHEDIR.TAG"), CACHE_TAG);
+    write(folder.join("proj/pyvenv.cfg"), "home = /usr/bin");
+    write(folder.join("proj/app.py"), "x");
+
+    agent.wait_until(|s| s.skipped == 2).await;
+    let kept = ["proj/app.py", "proj/moved.txt", "proj/pyvenv.cfg"];
+    wait_for_paths(&agent, &folder, &kept).await;
+    agent.client().await.add(&folder).await.unwrap();
+    wait_for_paths(&agent, &folder, &kept).await;
+    assert_eq!(agent.status().await.versions, 3);
+    assert_eq!(
+        ids(&agent).await[&folder.join("proj/moved.txt")],
+        before[&folder.join("moved.txt")]
+    );
+}
+
+/// A mark that comes while the files beside it are being recorded, as in a
+/// large folder added while it is copied, stops that at once.
+#[tokio::test]
+async fn a_mark_that_comes_while_its_folder_is_recorded_stops_that() {
+    const FILES: u64 = 2000;
+    let (_root, home, folder) = dirs();
+    for n in 0..FILES {
+        write(folder.join(format!("built/{n}.o")), &n.to_string());
+    }
+    // Else they are put off as still being written.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    let added = folder.clone();
+    let adding = tokio::spawn(async move { client.add(&added).await });
+    agent.wait_until(|s| s.versions > 0).await;
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    adding.await.unwrap().unwrap();
+    let status = agent.status().await;
+    assert_eq!(status.skipped, 1);
+    assert!(status.versions < FILES, "all were recorded");
+}
+
+/// A skipped folder deleted slowly, its mark first, as `rm -r` may: what is
+/// left in it is neither recorded nor taken for deleted.
+#[tokio::test]
+async fn a_skipped_folder_deleted_from_its_mark_on_is_not_recorded() {
+    for (mark, text, place) in [
+        ("env/CACHEDIR.TAG", CACHE_TAG, "env"),
+        ("env/pyvenv.cfg", "home = /usr/bin", "env/lib"),
+    ] {
+        let (_root, home, folder) = dirs();
+        let (mark, dir) = (folder.join(mark), folder.join(place));
+        write(dir.join("a.txt"), "a");
+        write(dir.join("b.txt"), "b");
+        let agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        write(mark.clone(), text);
+        agent.wait_until(|s| s.skipped == 1).await;
+        for n in 0..80 {
+            write(dir.join(format!("{n}.o")), "x");
+        }
+
+        std::fs::remove_file(&mark).unwrap();
+        for n in 0..80 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::remove_file(dir.join(format!("{n}.o"))).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        agent.wait_until(|s| s.skipped == 0).await;
+        agent.client().await.add(&folder).await.unwrap();
+        let listed = agent.paths(false).await;
+        assert_eq!(listed, ["a.txt", "b.txt"].map(|p| dir.join(p)));
+        let trashed = agent.paths(true).await;
+        assert!(trashed.iter().all(|p| *p == mark), "{trashed:?}");
+    }
+}
+
+/// A file in a skipped folder is a File moved there only if it is the same
+/// file, not one that got its inode after it was deleted.
+#[tokio::test]
+async fn a_new_file_in_a_skipped_folder_is_not_taken_for_one_moved_there() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("a.txt"), "a");
+    write(folder.join("node_modules/old.js"), "x");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    drop(agent);
+
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    // The clock a file system stamps with moves in steps.
+    std::thread::sleep(Duration::from_millis(20));
+    let new = folder.join("node_modules/new.js");
+    write(new.clone(), "x");
+    let meta = std::fs::metadata(&new).unwrap();
+    if meta.created().is_err() {
+        return; // Not told when a file was made, so not told apart.
+    }
+    // As ext4 may give it.
+    use std::os::unix::fs::MetadataExt;
+    rusqlite::Connection::open(home.join("folders.sqlite"))
+        .unwrap()
+        .execute("UPDATE seen SET ino = ?1", [meta.ino() as i64])
+        .unwrap();
+    let agent = start(&home).await;
+    wait_for_trash(&agent, &folder, &["a.txt"]).await;
+}
+
+/// A file seen deleted was deleted, though a hard link to it is in a
+/// skipped folder.
+#[tokio::test]
+async fn a_file_seen_deleted_is_not_looked_for() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("a.txt"), "a");
+    write(folder.join("node_modules/index.js"), "x");
+    std::fs::hard_link(folder.join("a.txt"), folder.join("node_modules/a.txt")).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    wait_for_trash(&agent, &folder, &["a.txt"]).await;
+}
+
+/// What happened to a file while it was in a skipped folder is not known,
+/// so one of its inode with other contents is a File of its own.
+#[tokio::test]
+async fn a_file_edited_in_a_skipped_folder_and_moved_out_is_a_new_file() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("a.txt"), "a");
+    write(folder.join("node_modules/index.js"), "x");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let away = folder.join("node_modules/a.txt");
+    std::fs::rename(folder.join("a.txt"), &away).unwrap();
+    // Looked at, so noted as last seen where nothing is recorded.
+    write(folder.join("b.txt"), "b");
+    wait_for_paths(&agent, &folder, &["a.txt", "b.txt"]).await;
+
+    std::fs::write(&away, "edited there").unwrap();
+    std::fs::rename(&away, folder.join("c.txt")).unwrap();
+    wait_for_paths(&agent, &folder, &["a.txt", "b.txt", "c.txt"]).await;
+}
+
+/// A File put back in a skipped folder is again one whose deletion there
+/// says nothing.
+#[tokio::test]
+async fn a_file_restored_into_a_skipped_folder_stays_once_that_is_deleted() {
+    let (_root, home, folder) = dirs();
+    let file = folder.join("built/a.txt");
+    write(file.clone(), "a");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    drop(agent);
+    // Skipped before it is looked at, so on Linux it is never watched.
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    std::fs::remove_file(&file).unwrap();
+    let agent = start(&home).await;
+    agent.wait_until(|s| s.skipped == 1).await;
+    agent.client().await.restore(&file, u64::MAX).await.unwrap();
+    std::fs::remove_dir_all(folder.join("built")).unwrap();
+    agent.wait_until(|s| s.skipped == 0).await;
+    write(folder.join("b.txt"), "b");
+    wait_for_paths(&agent, &folder, &["b.txt", "built/a.txt"]).await;
 }
 
 /// The inotify watches a process holds, from /proc.
