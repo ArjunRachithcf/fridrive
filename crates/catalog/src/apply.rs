@@ -19,7 +19,7 @@ use crate::log::{self, Body};
 use crate::{
     Answer, DeviceId, DeviceKey, Error, Fact, FileId, JobId, JobKind, LOCAL_DISK, LibraryId, Media,
     Newest, Outlook, PROTON, Question, Result, Rule, StoreId, StoreKind, VAULT, VersionId, holder,
-    holders, joined, place, shown, to_i64,
+    holders, in_use_at, joined, place, shown, to_i64,
 };
 
 /// Refuses a Fact this Device may not record, as documented on `Fact`.
@@ -74,7 +74,7 @@ pub(crate) fn check(db: &Connection, fact: &Fact, by: DeviceId) -> Result<()> {
                     )));
                 }
                 None => {
-                    if let Some(other) = holder(db, path)? {
+                    if let Some(other) = in_use_at(db, path)?.first() {
                         return Err(Error(format!(
                             "path {} is held by File {other}",
                             shown(path)
@@ -387,16 +387,20 @@ pub(crate) fn body(db: &Connection, fact: Fact, by: DeviceId) -> Result<Body> {
                      JOIN files AS first ON first.id = asked.beside
                      WHERE asked.device = ?2
                        AND ((asked.answer IS NULL AND found.path = ?1)
-                            OR (asked.answer = 1 AND first.path = ?1))
+                            OR (asked.answer = 1 AND first.path = ?1
+                                AND first.id NOT IN (SELECT file FROM trash)))
                      ORDER BY asked.rowid DESC LIMIT 1",
                     params![bytes(&path), by.0.as_slice()],
                     |r| r.get(0).map(FileId),
                 )
                 .optional()?;
-            let replaces = match found {
-                Some(found) => Some(found),
-                None => holder(db, bytes(&path))?,
-            };
+            let mut replaces = found;
+            for other in in_use_at(db, bytes(&path))? {
+                // One another Device found beside a File is on its disk only.
+                if replaces.is_none() && !asked(db, other)? {
+                    replaces = Some(other);
+                }
+            }
             Body::Moved {
                 replaces: replaces.filter(|other| *other != file),
                 file,
@@ -421,6 +425,9 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 "INSERT OR IGNORE INTO files (id, path, added_at_ms) VALUES (?1, NULL, ?2)",
                 params![file.0.as_slice(), at],
             )?;
+            if n > 0 {
+                into_trash(db, *file, at, KEPT)?;
+            }
             return Ok(n > 0);
         }
         Body::Moved {
@@ -431,7 +438,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             let file = joined(db, *file)?;
             let n = match place(db, file)? {
                 None => 0,
-                Some(at) => put(db, file, at, bytes(path), *replaces, by)?,
+                Some(from) => put(db, file, from, bytes(path), *replaces, at, by)?,
             };
             return Ok(n > 0);
         }
@@ -469,19 +476,17 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     // a File at this path, unaware of the other. The newer
                     // takes it; the older moves aside, still reachable, and
                     // so does a File waiting beside it (`FileAddedBeside`):
-                    // two Files share a path only while a question waits.
-                    for older in holders(db, path)? {
-                        db.execute(
-                            "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
-                            params![older.0.as_slice(), free_name(db, path, "conflict")?],
-                        )?;
+                    // two Files not in the Trash share a path only while a
+                    // question waits.
+                    for older in in_use_at(db, path)? {
+                        aside(db, older, path)?;
                     }
                     db.execute(
                         "INSERT INTO files (id, path, added_at_ms, held_by) VALUES (?1, ?2, ?3, ?4)",
                         params![file.0.as_slice(), path, at, by.0.as_slice()],
                     )?
                 }
-                Some(at) => put(db, *file, at, path, None, by)?,
+                Some(from) => put(db, *file, from, path, None, at, by)?,
             }
         }
         Fact::FileAddedBeside { file, path, beside } => {
@@ -497,11 +502,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 // unaware of it: this one is a File added unaware too, as
                 // in `FileAdded`. The newer takes the path; the others move
                 // aside, so no two Files share a path unasked.
-                for older in holders(db, path)? {
-                    db.execute(
-                        "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
-                        params![older.0.as_slice(), free_name(db, path, "conflict")?],
-                    )?;
+                for older in in_use_at(db, path)? {
+                    aside(db, older, path)?;
                 }
             }
             db.execute(
@@ -555,7 +557,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             let file = joined(db, *file)?;
             match place(db, file)? {
                 None => 0,
-                Some(at) => put(db, file, at, bytes(path), None, by)?,
+                Some(from) => put(db, file, from, bytes(path), None, at, by)?,
             }
         }
         Fact::VersionAdded {
@@ -594,6 +596,19 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                      WHERE id = ?1 AND held_by IS NOT CASE WHEN path = ?2 THEN ?3 END",
                     params![file.0.as_slice(), bytes(path), by.0.as_slice()],
                 )?;
+                // Of a File a Catalog from before the log had at no path,
+                // the newest Version tells where it was, and until when at
+                // least.
+                let kept = db.execute(
+                    "UPDATE trash SET trashed_ms = ?2 WHERE file = ?1 AND replaced = ?3",
+                    params![file.0.as_slice(), at, KEPT],
+                )?;
+                if kept > 0 {
+                    db.execute(
+                        "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
+                        params![file.0.as_slice(), bytes(path)],
+                    )?;
+                }
             }
             added
         }
@@ -602,15 +617,17 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if place(db, file)?.is_none() {
                 return Ok(false);
             }
-            db.execute(
-                "INSERT OR IGNORE INTO trash (file, trashed_ms) VALUES (?1, ?2)",
-                params![file.0.as_slice(), at],
-            )?
+            into_trash(db, file, at, DELETED)?
         }
-        Fact::FilePutBack { file } => db.execute(
-            "DELETE FROM trash WHERE file = ?1",
-            [joined(db, *file)?.0.as_slice()],
-        )?,
+        Fact::FilePutBack { file } => {
+            let file = joined(db, *file)?;
+            // Another took its path since, unaware of this: that one keeps
+            // it, and this one is listed beside it.
+            if let Some(path) = path_taken(db, file)? {
+                aside(db, file, &path)?;
+            }
+            db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
+        }
         Fact::StoreAdded { store, kind } => {
             let (name, device, path, vault) = columns(kind);
             db.execute(
@@ -922,34 +939,98 @@ pub(crate) fn log_existing(
     Ok(())
 }
 
-/// Puts a known File at `path`, where `at` is where it is now. The File
-/// at `path` is no longer at any path if it is `replaces`, the one the move
-/// overwrote where it was made; any other, one that got there concurrently
-/// or one waiting beside it (`FileAddedBeside`), moves aside, still
-/// reachable. Returns how many Files changed.
+/// Why a File is in the Trash (`trash.replaced`). It was deleted:
+const DELETED: i64 = 0;
+/// another File was moved over it, so if it is moved after that, it was not
+/// deleted, and is back;
+const REPLACED: i64 = 1;
+/// or the same, in a Catalog from before the log, which kept neither its
+/// path nor when (`Body::FileKept`): its newest Version tells them.
+const KEPT: i64 = 2;
+
+/// Puts `file` in the Trash. One in it as deleted stays as it is; one there
+/// for another reason is deleted from now on.
+fn into_trash(db: &Connection, file: FileId, at: i64, why: i64) -> Result<usize> {
+    Ok(db.execute(
+        "INSERT INTO trash (file, trashed_ms, replaced) VALUES (?1, ?2, ?3)
+         ON CONFLICT (file) DO UPDATE
+         SET trashed_ms = excluded.trashed_ms, replaced = excluded.replaced
+         WHERE replaced != 0 AND excluded.replaced = 0",
+        params![file.0.as_slice(), at, why],
+    )?)
+}
+
+/// Moves `file` off `path`, which another File takes: to a name beside it.
+fn aside(db: &Connection, file: FileId, path: &[u8]) -> Result<()> {
+    db.execute(
+        "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
+        params![file.0.as_slice(), free_name(db, path, "conflict")?],
+    )?;
+    Ok(())
+}
+
+/// The path of `file` if it is in the Trash and another File, not in the
+/// Trash, has that path since. Not one that shares it while the Review queue
+/// asks about the two (`FileAddedBeside`).
+fn path_taken(db: &Connection, file: FileId) -> Result<Option<Vec<u8>>> {
+    if !exists(db, "SELECT 1 FROM trash WHERE file = ?1", &file.0)? {
+        return Ok(None);
+    }
+    let Some(path) = place(db, file)?.flatten() else {
+        return Ok(None);
+    };
+    // The File there first that a File waits beside, or else itself.
+    let first = |file: FileId| -> Result<FileId> {
+        let beside = db
+            .prepare_cached("SELECT beside FROM asked WHERE file = ?1 AND answer IS NULL")?
+            .query_row([file.0.as_slice()], |r| r.get(0).map(FileId))
+            .optional()?;
+        beside.map_or(Ok(file), |beside| joined(db, beside))
+    };
+    for other in in_use_at(db, &path)? {
+        if other != file && first(other)? != first(file)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Puts a known File at `path`, where `from` is where it is now. Files in
+/// the Trash stay there, with the path they have. Of the others at `path`,
+/// `replaces`, the one the move overwrote where it was made, goes to the
+/// Trash; any other, one that got there concurrently or one waiting beside
+/// it (`FileAddedBeside`), moves aside, still reachable. A File that was
+/// itself only replaced is back from the Trash. Returns how many Files
+/// changed.
 fn put(
     db: &Connection,
     file: FileId,
-    at: Option<Vec<u8>>,
+    from: Option<Vec<u8>>,
     path: &[u8],
     replaces: Option<FileId>,
+    at: i64,
     by: DeviceId,
 ) -> Result<usize> {
-    if at.as_deref() == Some(path) {
+    let back = db.execute(
+        "DELETE FROM trash WHERE file = ?1 AND replaced != 0",
+        [file.0.as_slice()],
+    )?;
+    if back == 0 && from.as_deref() == Some(path) {
         return Ok(0);
     }
-    for other in holders(db, path)?
-        .into_iter()
-        .filter(|other| *other != file)
-    {
-        let to = match replaces == Some(other) {
-            true => None,
-            false => Some(free_name(db, path, "conflict")?),
-        };
-        db.execute(
-            "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
-            params![other.0.as_slice(), to],
-        )?;
+    for other in in_use_at(db, path)? {
+        if other == file {
+            continue;
+        }
+        if replaces == Some(other) {
+            into_trash(db, other, at, REPLACED)?;
+            db.execute(
+                "UPDATE files SET held_by = NULL WHERE id = ?1",
+                [other.0.as_slice()],
+            )?;
+        } else {
+            aside(db, other, path)?;
+        }
     }
     Ok(db.execute(
         "UPDATE files SET path = ?2, held_by = CASE WHEN held_by = ?3 THEN held_by END
@@ -960,17 +1041,19 @@ fn put(
 
 /// Whether `file`, found at `path` beside `beside`, is asked about: only
 /// beside another File, known before it, that is at `path` with no File
-/// there but those waiting beside it. Never beside itself, so `joined`
-/// never meets a File joined to itself.
+/// there but those waiting beside it and those in the Trash. Never beside
+/// itself, so `joined` never meets a File joined to itself.
 fn asks(db: &Connection, file: FileId, path: &[u8], beside: FileId) -> Result<bool> {
     if file == beside {
         return Ok(false);
     }
-    let holders = holders(db, path)?;
-    if !holders.contains(&beside) {
+    if !holders(db, path)?.contains(&beside) {
         return Ok(false);
     }
-    for other in holders.into_iter().filter(|other| *other != beside) {
+    for other in in_use_at(db, path)? {
+        if other == beside {
+            continue;
+        }
         let waiting = db
             .prepare_cached(
                 "SELECT 1 FROM asked WHERE file = ?1 AND beside = ?2 AND answer IS NULL",
@@ -1059,7 +1142,10 @@ pub(crate) fn outlook(db: &Connection, of: &Question) -> Result<Outlook> {
         there_first: first.map(|top| top.newest),
         on_top: top.map(|top| top.newest.version),
         path: place(db, of.file)?.flatten().map(path),
-        there_first_path: place(db, beside)?.flatten().map(path),
+        there_first_path: match path_taken(db, beside)? {
+            Some(_) => None,
+            None => place(db, beside)?.flatten().map(path),
+        },
         apart: apart(db, of.file, beside, of.device)?.map(path),
         found_trashed: trashed(of.file)?,
         there_first_trashed: trashed(beside)?,
@@ -1068,8 +1154,8 @@ pub(crate) fn outlook(db: &Connection, of: &Question) -> Result<Outlook> {
 
 /// Joins `file` to `into` (`Answer::SameFile`): its Versions become
 /// `into`'s, the one modified last the newest, and it is at no path; if
-/// `into` is at none either, it takes `file`'s. `into` is in the Trash
-/// only if both were.
+/// another File took `into`'s path, `into` takes `file`'s. `into` is in the
+/// Trash only if both were.
 fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
     if file == into {
         return Ok(());
@@ -1088,18 +1174,19 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
             )?;
         }
     }
+    let taken = path_taken(db, into)?.is_some();
     let trashed = |f: FileId| exists(db, "SELECT 1 FROM trash WHERE file = ?1", &f.0);
     if !trashed(file)? {
         db.execute("DELETE FROM trash WHERE file = ?1", [into.0.as_slice()])?;
     }
     db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
-    // A File moved off its path meanwhile takes this one's, so the one
+    // A File whose path another took meanwhile takes this one's, so the one
     // File is still at a path. Either Device may hold the newest Version.
     db.execute(
-        "UPDATE files SET path = coalesce(path, (SELECT path FROM files WHERE id = ?2)),
-             held_by = NULL
+        "UPDATE files SET held_by = NULL,
+             path = CASE WHEN ?3 THEN (SELECT path FROM files WHERE id = ?2) ELSE path END
          WHERE id = ?1",
-        params![into.0.as_slice(), file.0.as_slice()],
+        params![into.0.as_slice(), file.0.as_slice(), taken],
     )?;
     db.execute(
         "UPDATE files SET path = NULL, held_by = NULL WHERE id = ?1",

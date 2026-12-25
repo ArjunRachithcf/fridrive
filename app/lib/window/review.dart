@@ -541,7 +541,7 @@ class _Pair {
     return switch ((question.thereFirstPath, question.apart)) {
       (null, _) =>
         '$both. ${_capital(_theFound)} keeps the name $name; another file '
-            'took the place of $_theFirst, so that one has no name any more.',
+            'took the place of $_theFirst, so that one is in the Trash.',
       (final first?, null) =>
         '$both, under the names they have now: ${nameOf(first)} and $name.',
       (_, final to?) =>

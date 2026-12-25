@@ -163,7 +163,8 @@ commands:
   restore <file or folder> --at <time | now>
                  bring back the last Version in history, as `versions`
                  lists it, recorded by that time; the one it has now stays
-                 in history. A File in the Trash is put back first. The
+                 in history. A File in the Trash is put back first, unless
+                 another File has its path now: that one is restored. The
                  restored file keeps the permissions of the one it replaces,
                  not its owner, extended attributes or ACLs. `now` takes
                  the newest Version. A folder brings back every File below
@@ -1924,10 +1925,21 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
             {
                 e
             }
-            restored => {
-                println!("{}", render_restored(&restored?));
+            Ok(restored) => {
+                println!("{}", render_restored(&restored));
+                if let Some(others) = others_in_trash(&mut agent, &path).await? {
+                    println!("{others}");
+                }
                 return Ok(());
             }
+            Err(ClientError::Rpc(e)) => {
+                let others = others_in_trash(&mut agent, &path).await?;
+                return Err(match others {
+                    Some(others) => format!("{}\n{others}", render_error(&e)).into(),
+                    None => ClientError::Rpc(e).into(),
+                });
+            }
+            Err(e) => return Err(e.into()),
         };
         // The Agent has looked there by now.
         below = Below::of(&mut agent, &path).await?;
@@ -1946,6 +1958,12 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
         let all = files.len();
         files.retain(|_, trashed_ms| trashed_ms.is_none_or(|ms| ms > at_ms));
         done.in_trash_then = all - files.len();
+    }
+    for ms in below.path_taken {
+        match at != "now" && ms <= at_ms {
+            true => done.in_trash_then += 1,
+            false => done.path_taken += 1,
+        }
     }
     let mut files = files.into_keys().peekable();
     while let Some(file) = files.next() {
@@ -1988,12 +2006,35 @@ async fn restore(file: &Path, at: &str) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// What to say of the Files in the Trash deleted from `path`, if another
+/// File has that path now.
+async fn others_in_trash(agent: &mut Client, path: &Path) -> Result<Option<String>, ClientError> {
+    let taken = matches!(agent.versions(path).await, Ok(there) if there.trashed_ms.is_none());
+    let trashed = agent.trash(Some(&path.to_string_lossy())).await?.files;
+    let count = trashed.iter().filter(|f| f.path == path).count();
+    if !taken || count == 0 {
+        return Ok(None);
+    }
+    let (files, stay, it) = match count {
+        1 => ("File", "stays", "it"),
+        _ => ("Files", "stay", "the last of them"),
+    };
+    let path = path.display();
+    Ok(Some(format!(
+        "{count} other {files} deleted from {path} {stay} in the Trash, as its path is taken: \
+         to put {it} back, move or rename the file there now, then restore {path} again"
+    )))
+}
+
 /// The Files at a folder's path and below it.
 #[derive(Default)]
 struct Below {
     /// The paths of those below, each once, as Files can share one, with
     /// when it went to the Trash, if it is there.
     files: BTreeMap<PathBuf, Option<u64>>,
+    /// When each other File below it went to the Trash, whose path one of
+    /// `files` has.
+    path_taken: Vec<u64>,
     /// Whether the Trash has a File that was at the folder's own path.
     itself_in_trash: bool,
 }
@@ -2003,17 +2044,21 @@ impl Below {
         // Finds more than those below it, as in another case.
         let text = folder.to_string_lossy();
         let files = agent.search(Some(&text)).await?.files;
-        let trashed = agent.trash(Some(&text)).await?.files;
-        let itself_in_trash = trashed.iter().any(|f| f.path == folder);
-        Ok(Below {
-            // Of two at one path, the later is kept: the one not in the
-            // Trash.
-            files: (trashed.into_iter().chain(files))
-                .filter(|f| f.path != folder && f.path.starts_with(folder))
-                .map(|f| (f.path, f.trashed_ms))
-                .collect(),
-            itself_in_trash,
-        })
+        let mut trashed = agent.trash(Some(&text)).await?.files;
+        let mut below = Below {
+            itself_in_trash: trashed.iter().any(|f| f.path == folder),
+            ..Below::default()
+        };
+        // Of those at one path, the Agent restores the one not in the Trash,
+        // or else the last to go there: the last here.
+        trashed.sort_by_key(|f| f.trashed_ms);
+        for f in trashed.into_iter().chain(files) {
+            if f.path != folder && f.path.starts_with(folder) {
+                let other = below.files.insert(f.path, f.trashed_ms);
+                below.path_taken.extend(other.flatten());
+            }
+        }
+        Ok(below)
     }
 }
 
@@ -2029,6 +2074,8 @@ struct FolderRestored {
     newer: usize,
     /// In the Trash by the time asked for.
     in_trash_then: usize,
+    /// In the Trash, with another File at their path.
+    path_taken: usize,
     /// Each with the reason, mostly the Agent's.
     refused: Vec<(PathBuf, String)>,
     /// Whether a File that was at the folder's own path is left in the
@@ -2067,6 +2114,11 @@ fn render_folder_restored(folder: &Path, at_ms: u64, done: &FolderRestored) -> S
             done.in_trash_then,
             "File already in the Trash then, left there",
             "Files already in the Trash then, left there",
+        ),
+        (
+            done.path_taken,
+            "File left in the Trash, as another has its path now",
+            "Files left in the Trash, as others have their paths now",
         ),
     ]
     .into_iter()
@@ -2715,6 +2767,7 @@ mod tests {
             unchanged: 180,
             newer: 3,
             in_trash_then: 12,
+            path_taken: 4,
             refused: ["a", "b"]
                 .map(|n| (format!("/Tax/{n}.pdf").into(), format!("why {n}")))
                 .to_vec(),
@@ -2731,6 +2784,7 @@ mod tests {
   180 Files already as they were then
     3 Files first saved after that time, left as they are
    12 Files already in the Trash then, left there
+    4 Files left in the Trash, as others have their paths now
 2 Files could not be restored:
   /Tax/a.pdf: why a
   /Tax/b.pdf: why b

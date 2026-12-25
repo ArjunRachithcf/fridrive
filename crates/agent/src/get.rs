@@ -365,16 +365,17 @@ fn find(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option<F
 }
 
 /// The File at `path` in the Library, as `files` lists it. Where a File
-/// found on this Device waits beside another there (ADR 0011), it is the
-/// one this Device holds there, `held`: the one on its disk.
+/// found on one Device waits beside another there (ADR 0011), it is the one
+/// of the two this Device holds there, or held last, `held`.
 pub fn at(catalog: &Catalog, path: &Path, held: Option<FileId>) -> Result<Option<FileId>, String> {
     let fail = |e: fridrive_catalog::Error| e.to_string();
     let first = catalog.read(FileAt(path.to_owned())).map_err(fail)?;
     let Some(held) = held.filter(|held| first.is_some_and(|first| first != *held)) else {
         return Ok(first);
     };
-    let waiting = (catalog.read(ReviewQueue).map_err(fail)?.into_iter())
-        .any(|q| q.file == held && Some(q.beside) == first);
+    let waiting = (catalog.read(ReviewQueue).map_err(fail)?.into_iter()).any(|q| {
+        (q.file == held && Some(q.beside) == first) || (Some(q.file) == first && q.beside == held)
+    });
     if !waiting {
         return Ok(first);
     }

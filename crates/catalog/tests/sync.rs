@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Frontier, Get, HeldBack,
-    JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, Media, MergeReport, OpBatch, Origin,
-    Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId,
-    Versions,
+    Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Files, Frontier, Get,
+    HeldBack, JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule, Media, MergeReport, OpBatch,
+    Origin, Placements, Reason, Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary,
+    VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -437,6 +437,23 @@ async fn run(steps: Vec<Step>) {
             rebuilt(&device.catalog, n, &ids).await
         );
     }
+    // Every File is in one of the two lists, and those not in the Trash
+    // share a path only while a question about them waits.
+    let catalog = &devices[0].catalog;
+    let asked: Vec<FileId> = (catalog.read(ReviewQueue).unwrap().iter())
+        .map(|q| q.file)
+        .collect();
+    let mut taken = std::collections::HashSet::new();
+    for listed in catalog.read(Files).unwrap() {
+        if !asked.contains(&listed.file) {
+            assert!(taken.insert(listed.path.clone()), "{listed:?} shares it");
+        }
+    }
+    for file in &ids.files {
+        if let Some(record) = catalog.read(Get(*file)).unwrap() {
+            assert!(record.path.is_some(), "{file} is in no list");
+        }
+    }
     let first = snapshot(&devices[0].catalog, &ids);
     for other in &devices[1..] {
         assert_eq!(snapshot(&other.catalog, &ids), first);
@@ -835,9 +852,11 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
         key,
     };
     let before = snapshot(&old.catalog, &ids);
+    // Where it was when it went to the Trash, as its Versions tell.
+    let kept = old.catalog.read(Get(ids.files[0])).unwrap().unwrap();
     assert_eq!(
-        old.catalog.read(Get(ids.files[0])).unwrap().unwrap().path,
-        None
+        (kept.path, kept.trashed_ms),
+        (Some("/l/a".into()), Some(400))
     );
 
     let new = device(2);
@@ -863,6 +882,32 @@ async fn a_catalog_from_before_the_log_shares_all_it_holds() {
         before.replace("devices: 1", "devices: 2")
     );
     assert_eq!(snapshot(&new.catalog, &ids), snapshot(&old.catalog, &ids));
+}
+
+/// One not in the Trash either was in no list: another File was moved over
+/// it, so it goes there, as of its newest Version.
+#[tokio::test]
+async fn a_file_a_catalog_from_before_the_log_has_at_no_path_is_in_the_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let key = || DeviceKey::from_bytes(&[1; 32]);
+    let ids = Ids {
+        files: vec![FileId::new(), FileId::new()],
+        versions: vec![VersionId::new(), VersionId::new()],
+        stores: vec![StoreId::new(), StoreId::new()],
+        ..Ids::default()
+    };
+    catalog_from_before_the_log(&path, &key(), &ids);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM trash", []).unwrap();
+    drop(db);
+    let clock = Arc::new(ManualClock(AtomicU64::new(9_000)));
+    let catalog = Catalog::open(Db::File(path), LIBRARY, key(), clock).unwrap();
+    let kept = catalog.read(Get(ids.files[0])).unwrap().unwrap();
+    assert_eq!(
+        (kept.path, kept.trashed_ms),
+        (Some("/l/a".into()), Some(250))
+    );
 }
 
 #[tokio::test]
@@ -1147,7 +1192,9 @@ async fn a_move_over_a_file_this_device_knew_replaces_it_everywhere() {
     a.catalog.record(Origin::User, vec![mv]).await.unwrap();
     send(a, b).await;
     for d in &devices {
-        assert_eq!(d.catalog.read(Get(replaced)).unwrap().unwrap().path, None);
+        let replaced = d.catalog.read(Get(replaced)).unwrap().unwrap();
+        assert_eq!(replaced.path, Some("/l/b.tar.gz".into()));
+        assert!(replaced.trashed_ms.is_some());
         let aside = FileAt(PathBuf::from("/l/b (conflict).tar.gz"));
         assert_eq!(d.catalog.read(aside).unwrap(), None);
     }

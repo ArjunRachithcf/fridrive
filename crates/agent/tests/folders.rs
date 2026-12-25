@@ -651,6 +651,39 @@ async fn a_file_renamed_over_another_in_a_skipped_folder_leaves_both_files() {
     }
 }
 
+/// A File in the Trash before its folder was skipped is one deleted, as in
+/// any folder: another renamed to its path is still itself.
+#[tokio::test]
+async fn a_file_trashed_before_its_folder_was_skipped_gives_way_to_one_renamed_there() {
+    let (_root, home, folder) = dirs();
+    let built = folder.join("built");
+    write(built.join("report.txt"), "report");
+    write(built.join("kept.txt"), "kept");
+    write(folder.join("draft.txt"), "draft");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let before = ids(&agent).await;
+    std::fs::remove_file(built.join("report.txt")).unwrap();
+    wait_for_trash(&agent, &folder, &["built/report.txt"]).await;
+
+    write(built.join("CACHEDIR.TAG"), CACHE_TAG);
+    agent.wait_until(|s| s.skipped == 1).await;
+    std::fs::remove_file(built.join("CACHEDIR.TAG")).unwrap();
+    agent.wait_until(|s| s.skipped == 0).await;
+    std::fs::rename(folder.join("draft.txt"), built.join("report.txt")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while agent.paths(false).await != ["kept.txt", "report.txt"].map(|n| built.join(n)) {
+        assert!(Instant::now() < deadline, "{:?}", agent.paths(false).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_for_trash(&agent, &folder, &["built/report.txt"]).await;
+    assert_eq!(
+        ids(&agent).await[&built.join("report.txt")],
+        before[&folder.join("draft.txt")]
+    );
+    assert_eq!(agent.status().await.versions, 3);
+}
+
 /// The folder a File was moved out of is deleted at once after: that says
 /// nothing of the File.
 #[tokio::test]
