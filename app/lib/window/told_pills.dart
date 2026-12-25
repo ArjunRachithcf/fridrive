@@ -1,13 +1,13 @@
 import 'dart:math';
-import 'dart:ui' as ui;
 
 import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
+import 'file_parts.dart';
 import 'operations.dart';
 
 /// What was asked for and how it goes, over the bottom of whichever section
@@ -17,8 +17,11 @@ class ToldPills extends StatefulWidget {
   const ToldPills(this.operations, {super.key});
   final Operations operations;
 
-  /// How much of the bottom it covers, for a page to leave free.
-  static const room = 120.0;
+  /// How much of the bottom those told cover, for a page to leave free.
+  static double room(Operations operations) => switch (operations.told.length) {
+    0 => 0,
+    final count => 50 + 70.0 * count,
+  };
 
   @override
   State<ToldPills> createState() => _ToldPillsState();
@@ -63,166 +66,141 @@ class _ToldPillsState extends State<ToldPills> {
           Padding(
             key: ObjectKey(told),
             padding: const EdgeInsets.only(top: 8),
-            child: _Pill(told, () => widget.operations.putAway(told)),
+            child: _Pill(
+              told,
+              () => widget.operations.putAway(told),
+              byKeys: told == widget.operations.last,
+            ),
           ),
       ],
     ),
   );
 }
 
-/// On its own dark glass in either theme, as in the design.
+/// On the face of a drive, dark in either look.
 class _Pill extends StatelessWidget {
-  const _Pill(this.told, this.putAway);
+  const _Pill(this.told, this.putAway, {required this.byKeys});
   final Told told;
   final VoidCallback putAway;
 
-  static const _radius = 24.0;
+  /// Whether it is the one [undoKeys] take back.
+  final bool byKeys;
 
   @override
   Widget build(BuildContext context) {
-    final plain = Look.of(context).plain;
-    final ground = plain ? _dark.withValues(alpha: 1) : _dark;
-    final pill = DecoratedBox(
-      decoration: BoxDecoration(
-        color: ground,
-        borderRadius: BorderRadius.circular(_radius),
-        border: Border.all(
-          color: Color.fromRGBO(255, 255, 255, plain ? 0.5 : 0.14),
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-        child: Wrap(
-          spacing: 12,
-          runSpacing: 6,
-          alignment: WrapAlignment.end,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Semantics(
-              container: true,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _Sign(told),
-                  const SizedBox(width: 12),
-                  Flexible(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(told.text, style: const TextStyle(color: _text)),
-                        for (final detail in told.details)
-                          Text(
-                            detail,
-                            style: Type.note.copyWith(color: _quiet),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (told.cancel case final cancel?) _Button('Cancel', cancel),
-                if (told.next case (final what, final go)?) _Button(what, go),
-                if (told.stage != Stage.going) ...[
-                  const SizedBox(width: 6),
-                  Pressable(
-                    label: 'Put this message away',
-                    radius: 15,
-                    onPress: putAway,
-                    child: const SizedBox.square(
-                      dimension: 30,
-                      child: Center(child: _Cross()),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
+    final palette = Look.of(context).palette;
     return _Rise(
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.textScalerOf(context).scale(560),
+          maxWidth: MediaQuery.textScalerOf(context).scale(640),
         ),
-        child: CustomPaint(
-          painter: const _ShadowPainter(_radius),
-          child: plain
-              ? pill
-              : ClipRRect(
-                  borderRadius: BorderRadius.circular(_radius),
-                  // The page moves under it, unlike under any other glass.
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 30, sigmaY: 30),
-                    child: pill,
-                  ),
+        child: Slab(
+          radius: 24,
+          padding: const EdgeInsets.fromLTRB(18, 10, 10, 10),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Semantics(
+                container: true,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _Sign(told),
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            told.text,
+                            style: Type.strong.copyWith(color: palette.onSlab),
+                          ),
+                          for (final detail in told.details)
+                            Text(
+                              detail,
+                              style: Type.small.copyWith(
+                                color: palette.onSlabMuted,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (told.cancel case final cancel?) _Button('Cancel', cancel),
+                  if (told.next case (final what, final go)?)
+                    _Button(what, go, keys: byKeys ? undoKeys : null),
+                  if (told.stage != Stage.going) ...[
+                    const SizedBox(width: 6),
+                    Pressable(
+                      label: 'Put this message away',
+                      radius: 15,
+                      onPress: putAway,
+                      child: SizedBox.square(
+                        dimension: 30,
+                        child: Center(
+                          child: ShapeIcon(
+                            Shapes.cross,
+                            size: 16,
+                            color: palette.onSlabMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _ShadowPainter extends CustomPainter {
-  const _ShadowPainter(this.radius);
-  final double radius;
-
-  @override
-  void paint(Canvas canvas, Size size) => paintShadow(
-    canvas,
-    RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(radius)),
-    Palette.dark.shadow,
-  );
-
-  @override
-  bool shouldRepaint(_ShadowPainter old) => false;
-}
-
-const _dark = Color.fromRGBO(30, 30, 34, 0.72);
-const _text = Color(0xFFF5F5F7);
-const _quiet = Color(0xFFDCDCE2);
-
-class _Cross extends StatelessWidget {
-  const _Cross();
-  @override
-  Widget build(BuildContext context) =>
-      ShapeIcon(Shapes.cross, size: 14, color: _text);
-}
+/// The keys that take back what was just done.
+String get undoKeys => isMac ? '⌘Z' : 'Ctrl Z';
 
 class _Button extends StatelessWidget {
-  const _Button(this.text, this.onPress);
+  const _Button(this.text, this.onPress, {this.keys});
   final String text;
   final VoidCallback onPress;
+  final String? keys;
 
   @override
-  Widget build(BuildContext context) => Pressable(
-    label: text,
-    radius: Corner.pill,
-    onPress: onPress,
-    child: Container(
-      constraints: const BoxConstraints(minHeight: 30),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-      decoration: BoxDecoration(
-        color: const Color.fromRGBO(255, 255, 255, 0.14),
-        borderRadius: BorderRadius.circular(Corner.pill),
-      ),
-      child: Center(
-        widthFactor: 1,
-        heightFactor: 1,
-        child: Text(
-          text,
-          style: Type.note.copyWith(
-            color: const Color(0xFFFFFFFF),
-            fontWeight: FontWeight.w600,
-          ),
+  Widget build(BuildContext context) {
+    final color = Look.of(context).palette.onSlab;
+    return Pressable(
+      label: text,
+      radius: 17,
+      fill: const Color.fromRGBO(255, 255, 255, 0.14),
+      hover: const Color.fromRGBO(255, 255, 255, 0.24),
+      onPress: onPress,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 34),
+        padding: EdgeInsets.fromLTRB(16, 4, keys == null ? 16 : 8, 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(text, style: Type.strong.copyWith(color: color)),
+            ),
+            if (keys case final keys?) ...[
+              const SizedBox(width: 10),
+              Keys(keys, on: color),
+            ],
+          ],
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// Well, not well, or how far it is.
@@ -232,11 +210,11 @@ class _Sign extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => switch (told.stage) {
-    Stage.done => ShapeIcon(Shapes.check, size: 16, color: Palette.dark.green),
+    Stage.done => ShapeIcon(Shapes.check, size: 16, color: Palette.dark.good),
     Stage.failed => ShapeIcon(
       Shapes.warning,
       size: 16,
-      color: Palette.dark.red,
+      color: Palette.dark.bad,
     ),
     Stage.going => switch (told.done) {
       final done? => Semantics(
@@ -259,7 +237,7 @@ class _Turning extends StatefulWidget {
 
 class _TurningState extends State<_Turning>
     with SingleTickerProviderStateMixin {
-  late final _turn = AnimationController(vsync: this, duration: Motion.pulse);
+  late final _turn = AnimationController(vsync: this, duration: Motion.travel);
 
   @override
   void didChangeDependencies() {
@@ -324,11 +302,11 @@ class _Rise extends StatelessWidget {
       ? child
       : TweenAnimationBuilder(
           tween: Tween(begin: 0.0, end: 1.0),
-          duration: Motion.hud,
-          curve: Motion.hudCurve,
+          duration: Motion.move,
+          curve: Motion.spring,
           builder: (context, t, child) => Transform.translate(
-            offset: Offset(0, 24 * (1 - t)),
-            child: Transform.scale(scale: 0.92 + 0.08 * t, child: child),
+            offset: Offset(0, 16 * (1 - t)),
+            child: Transform.scale(scale: 0.97 + 0.03 * t, child: child),
           ),
           child: child,
         );

@@ -238,7 +238,7 @@ List<Notice> notices(Live live, DateTime now) {
             remedy(failing, store),
           ],
           place: names.shortStore(store),
-          at: Section.devices,
+          at: Section.places,
         ),
     ...problems.where((n) => n.tone != Tone.trouble),
     if (status.questions > 0)
@@ -249,7 +249,7 @@ List<Notice> notices(Live live, DateTime now) {
             : '${counted(status.questions, 'question')} for you',
         [
           'Two devices had different files under the same name. Both are kept '
-              'until you say under Review whether they are one file, and '
+              'until you say under Questions whether they are one file, and '
               'nothing waits on it.',
         ],
       ),
@@ -318,10 +318,10 @@ List<Alert> _gravest(List<Alert> alerts) {
 Notice _join(JoinAsking asking, Names names, {required bool several}) =>
     Notice(Tone.asks, asksToJoin(asking, names), [
       if (several) onlyYourOwn,
-      'Compare the code it shows under Devices, and let it in there or turn it '
+      'Compare the code it shows under Places, and let it in there or turn it '
           'away.',
       if (asking.untilMs > 0) 'It asks until ${clock(asking.untilMs)}.',
-    ], at: Section.devices);
+    ], at: Section.places);
 
 /// What a Device that asks to join wants.
 String asksToJoin(JoinAsking asking, Names names) => switch ((
@@ -366,7 +366,7 @@ Notice _heldBack(String key, HeldBack why, Names names, {bool here = false}) {
       HeldBack.reused => [
         'Its record of your files went back in time, as after restoring a '
             'backup. It has to join again as a new device.',
-        '${here ? 'L' : 'Under Devices, l'}et a device in, and type “fri '
+        '${here ? 'L' : 'Under Places, l'}et a device in, and type “fri '
             'join” with the ticket there. It then asks here to take its old '
             'place.',
       ],
@@ -376,7 +376,7 @@ Notice _heldBack(String key, HeldBack why, Names names, {bool here = false}) {
       ],
       HeldBack.other => ['Update FriDrive here to see why.'],
     },
-    at: Section.devices,
+    at: Section.places,
   );
 }
 
@@ -429,7 +429,7 @@ String remedy(Failing failing, StoreStatus store, {bool here = false}) {
           'and that you may write to it.',
     FailingKind.full => 'It is full. Free some space there.',
     FailingKind.signedOut =>
-      'Proton Drive is signed out. Sign in ${here ? 'here' : 'under Devices'}.',
+      'Proton Drive is signed out. Sign in ${here ? 'here' : 'under Places'}.',
     FailingKind.unreachable =>
       'It cannot be reached. FriDrive tries again by itself.',
     FailingKind.unchecked =>
@@ -477,7 +477,7 @@ Notice _alert(
             'are safe.',
         toDo ?? 'Connect it to keep them.',
         'Only if it is gone for good, remove it '
-            '${here ? 'here' : 'under Devices'}: they are lost with it.',
+            '${here ? 'here' : 'under Places'}: they are lost with it.',
       ],
     ),
     AlertKind.storeRetiring => (
@@ -528,7 +528,7 @@ Notice _alert(
     at: alert.kind == AlertKind.ruleUnmeetable
         ? Section.rules
         : store != null
-        ? Section.devices
+        ? Section.places
         : null,
   );
 }
@@ -627,6 +627,6 @@ Notice _problem(Problem problem, Names names) {
     problem.kind == ProblemKind.keepsChanging ? Tone.waiting : Tone.trouble,
     title,
     details,
-    at: problem.device == null ? null : Section.devices,
+    at: problem.device == null ? null : Section.places,
   );
 }

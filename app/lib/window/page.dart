@@ -2,13 +2,13 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
 import 'devices.dart';
-import 'history.dart';
+import 'file_parts.dart';
+import 'files_page.dart';
 import 'notice.dart';
-import 'search.dart';
 import 'review.dart';
 import 'rules.dart';
 import 'section.dart';
@@ -27,7 +27,6 @@ class SectionPage extends StatelessWidget {
     required this.calls,
     required this.work,
     this.fills = false,
-    this.below = 40,
   });
 
   final Section section;
@@ -40,30 +39,22 @@ class SectionPage extends StatelessWidget {
   /// Whether it is as high as the window, and does not scroll as a whole.
   final bool fills;
 
-  /// The room left under it.
-  final double below;
-
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.fromLTRB(20, 22, 30, below),
+  Widget build(BuildContext context) => SwapIn(
+    key: ValueKey(section),
     child: switch ((section, usable(state))) {
-      (Section.search, final live?) => SearchPage(
+      (Section.files, final live?) => FilesPage(
         work: work,
         live: live,
         now: now,
         fills: fills,
       ),
-      (Section.history, final live?) => HistoryPage(
+      (Section.questions, final live?) => ReviewScreen(
         work: work,
         live: live,
         now: now,
       ),
-      (Section.review, final live?) => ReviewScreen(
-        work: work,
-        live: live,
-        now: now,
-      ),
-      (Section.devices, final live?) => DevicesPage(
+      (Section.places, final live?) => DevicesPage(
         work: work,
         live: live,
         now: now,
@@ -131,16 +122,21 @@ class _Words extends StatelessWidget {
   final List<String> details;
 
   @override
-  Widget build(BuildContext context) => Glass(
-    radius: Corner.mainCard,
-    padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
+  Widget build(BuildContext context) => Surface(
+    padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(title, style: Type.headline),
+        Text(
+          title,
+          style: Type.statement(MediaQuery.sizeOf(context).width),
+          textScaler: MediaQuery.textScalerOf(context)
+              .clamp(maxScaleFactor: 1.3),
+        ),
+        const SizedBox(height: 10),
         for (final detail in details) ...[
           const SizedBox(height: 4),
-          Text(detail, style: TextStyle(color: Look.of(context).palette.fg2)),
+          Text(detail, style: TextStyle(color: Look.of(context).palette.muted)),
         ],
         const SizedBox(height: 4),
         const Herd(home: 2),
@@ -161,20 +157,17 @@ class _Away extends StatelessWidget {
       label: '${notice.place} cannot be used',
       excludeSemantics: true,
       child: PillBox(
-        color: trouble ? palette.redSoft : palette.amberSoft,
+        color: trouble ? palette.badSoft : palette.warnSoft,
         height: 32,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            StatusDot(notice.tone),
+            ToneMark(notice.tone),
             const SizedBox(width: 8),
             Flexible(
               child: Text(
                 notice.place!,
-                style: Type.note.copyWith(
-                  color: palette.of(notice.tone),
-                  fontWeight: FontWeight.w600,
-                ),
+                style: Type.small.copyWith(fontWeight: FontWeight.w600),
               ),
             ),
           ],

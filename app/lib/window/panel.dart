@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
@@ -11,7 +12,8 @@ import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../look/field.dart';
-import '../look/glass.dart';
+import '../look/pressable.dart';
+import '../look/surface.dart';
 import '../look/tokens.dart';
 import 'file_parts.dart';
 import 'notice.dart';
@@ -22,10 +24,21 @@ import 'work.dart';
 /// Makes a panel for how the Library is now.
 typedef Panel = Widget Function(Live live);
 
-/// [child] in the middle, over a window that takes no press meanwhile.
-/// Escape puts it away.
+/// [child] over a window that takes no press meanwhile. Escape puts it away.
 class PanelOver extends StatefulWidget {
-  const PanelOver({super.key, required this.onClose, required this.child});
+  const PanelOver({
+    super.key,
+    this.width = 520,
+    this.light = false,
+    required this.onClose,
+    required this.child,
+  });
+
+  final double width;
+
+  /// Whether nothing is lost with it, so that a press beside it puts it away
+  /// too.
+  final bool light;
   final VoidCallback onClose;
   final Widget child;
 
@@ -63,29 +76,33 @@ class _PanelOverState extends State<PanelOver> {
         },
         child: FocusScope(
           node: _scope,
-          // A press beside it does nothing: it may be the second of a double
-          // click on what opened it.
+          // Unless [light], a press beside it does nothing: it may be the
+          // second of a double click on what opened it.
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () {},
+            excludeFromSemantics: true,
+            onTap: widget.light ? widget.onClose : () {},
             child: ColoredBox(
-              color: const Color.fromRGBO(0, 0, 0, 0.45),
-              child: Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(16),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: MediaQuery.textScalerOf(context).scale(480),
-                    ),
-                    child: SlideIn(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: palette.window,
-                          borderRadius: BorderRadius.circular(Corner.mainCard),
-                        ),
-                        child: Glass(
-                          radius: Corner.mainCard,
-                          padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
+              color: palette.scrim,
+              child: LayoutBuilder(
+                builder: (context, room) => Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    min(room.maxHeight * 0.09, 80),
+                    16,
+                    16,
+                  ),
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: MediaQuery.textScalerOf(context)
+                            .scale(widget.width),
+                      ),
+                      child: SlideIn(
+                        child: GestureDetector(
+                          excludeFromSemantics: true,
+                          onTap: () {},
                           child: widget.child,
                         ),
                       ),
@@ -101,6 +118,21 @@ class _PanelOverState extends State<PanelOver> {
   }
 }
 
+/// The box of what is asked, which scrolls where it does not fit.
+class Dialog extends StatelessWidget {
+  const Dialog({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Surface(
+    solid: true,
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(22),
+      child: child,
+    ),
+  );
+}
+
 /// [child] as it slides in from a little above, once.
 class SlideIn extends StatelessWidget {
   const SlideIn({super.key, required this.child});
@@ -111,13 +143,13 @@ class SlideIn extends StatelessWidget {
       ? child
       : TweenAnimationBuilder(
           tween: Tween(begin: 0.0, end: 1.0),
-          duration: Motion.sheet,
-          curve: Motion.sheetCurve,
+          duration: Motion.move,
+          curve: Motion.spring,
           builder: (context, t, child) => Opacity(
             opacity: t.clamp(0, 1),
             child: Transform.translate(
-              offset: Offset(0, -22 * (1 - t)),
-              child: Transform.scale(scale: 0.97 + 0.03 * t, child: child),
+              offset: Offset(0, -14 * (1 - t)),
+              child: Transform.scale(scale: 0.98 + 0.02 * t, child: child),
             ),
           ),
           child: child,
@@ -289,11 +321,11 @@ class _LastingPanelState extends State<LastingPanel> {
     final palette = Look.of(context).palette;
     final step = widget.step;
     final cost = _cost;
-    final quiet = TextStyle(color: palette.fg2);
+    final quiet = TextStyle(color: palette.muted);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Semantics(header: true, child: Text(step.title, style: Type.headline)),
+        Semantics(header: true, child: Text(step.title, style: Type.title)),
         const SizedBox(height: 8),
         if (_gone)
           Text(step.gone, style: quiet)
@@ -303,7 +335,7 @@ class _LastingPanelState extends State<LastingPanel> {
           if (_changed) ...[
             Text(
               _changedWords,
-              style: Type.strong.copyWith(color: palette.amber),
+              style: Type.strong.copyWith(color: palette.warn),
             ),
             const SizedBox(height: 10),
           ],
@@ -322,7 +354,7 @@ class _LastingPanelState extends State<LastingPanel> {
             'This cannot be undone. It is counted from what this device knows '
             'now: what another device changed since they last synced is not '
             'in it.',
-            style: Type.note.copyWith(color: palette.fg2),
+            style: Type.small.copyWith(color: palette.muted),
           ),
           const SizedBox(height: 16),
           Text('To ${step.toDoIt}, type yes', style: Type.strong),
@@ -340,15 +372,13 @@ class _LastingPanelState extends State<LastingPanel> {
           builder: (context, _) => PanelButtons([
             WordButton(
               _gone ? 'Close' : 'Cancel',
-              height: 34,
               onPress: widget.work.closePanel,
             ),
             if (_failed && cost == null)
-              WordButton('Try again', height: 34, onPress: _count),
+              WordButton('Try again', onPress: _count),
             if (!_gone)
               WordButton(
                 step.action,
-                height: 34,
                 main: true,
                 grave: true,
                 onPress: _ready ? _take : null,
@@ -369,25 +399,14 @@ class Said extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: EdgeInsets.only(
-            top: MediaQuery.textScalerOf(context).scale(13.5) * 1.45 / 2 - 3.5,
-          ),
-          child: StatusDot(tone, still: true),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            words,
-            style: tone == Tone.trouble
-                ? Type.strong.copyWith(color: Look.of(context).palette.red)
-                : null,
-          ),
-        ),
-      ],
+    child: Marked(
+      tone,
+      child: Text(
+        words,
+        style: tone == Tone.trouble
+            ? Type.strong.copyWith(color: Look.of(context).palette.bad)
+            : null,
+      ),
     ),
   );
 }
@@ -426,24 +445,25 @@ class FieldBox extends StatelessWidget {
     final palette = Look.of(context).palette;
     return ListenableBuilder(
       listenable: focus,
-      builder: (context, child) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: palette.cardHi,
-          borderRadius: BorderRadius.circular(Corner.row),
-          border: Border.all(
-            color: focus.hasFocus ? palette.accent : palette.line2,
-            width: 1.5,
-          ),
-        ),
+      builder: (context, child) => CustomPaint(
+        foregroundPainter: focus.hasFocus ? FocusRing(palette.accent) : null,
         child: child,
       ),
-      child: Field(
-        label: label,
-        text: text,
-        focus: focus,
-        first: true,
-        onDone: onDone,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 40),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: palette.surface,
+          borderRadius: BorderRadius.circular(Corner.control),
+          border: Border.all(color: palette.edge),
+        ),
+        child: Field(
+          label: label,
+          text: text,
+          focus: focus,
+          first: true,
+          onDone: onDone,
+        ),
       ),
     );
   }
@@ -492,13 +512,13 @@ class _RenamePanelState extends State<RenamePanel> {
     children: [
       Semantics(
         header: true,
-        child: Text('Rename ${widget.name}', style: Type.headline),
+        child: Text('Rename ${widget.name}', style: Type.title),
       ),
       const SizedBox(height: 8),
       Text(
         'Your other devices show the new name once they synced. It has 64 '
         'letters at most.',
-        style: TextStyle(color: Look.of(context).palette.fg2),
+        style: TextStyle(color: Look.of(context).palette.muted),
       ),
       const SizedBox(height: 14),
       FieldBox(label: 'New name', text: _text, focus: _focus, onDone: _take),
@@ -506,13 +526,8 @@ class _RenamePanelState extends State<RenamePanel> {
       ListenableBuilder(
         listenable: _text,
         builder: (context, _) => PanelButtons([
-          WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
-          WordButton(
-            'Rename',
-            height: 34,
-            main: true,
-            onPress: _ready ? _take : null,
-          ),
+          WordButton('Cancel', onPress: widget.work.closePanel),
+          WordButton('Rename', main: true, onPress: _ready ? _take : null),
         ]),
       ),
     ],

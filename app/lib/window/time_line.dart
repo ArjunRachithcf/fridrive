@@ -65,7 +65,7 @@ class _TimeLineState extends State<TimeLine>
   final _scroll = ScrollController();
   late final _grow = AnimationController(
     vsync: this,
-    duration: Motion.spring,
+    duration: Motion.move,
     value: 1,
   );
   var _focused = false;
@@ -150,7 +150,7 @@ class _TimeLineState extends State<TimeLine>
     final palette = Look.of(context).palette;
     final scaler = MediaQuery.textScalerOf(context);
     final last = widget.versions.length - 1;
-    final style = Type.smallest.copyWith(fontSize: 11.5, color: palette.fg3);
+    final style = Type.tiny.copyWith(fontSize: 11.5, color: palette.muted);
     return LayoutBuilder(
       builder: (context, room) {
         const gap = 4.0;
@@ -282,12 +282,7 @@ class _LinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final colors = [
-      palette.track,
-      palette.track,
-      palette.cardHi,
-      palette.accentSoft,
-    ];
+    final colors = [palette.well, palette.well, palette.well, palette.selected];
     for (final (b, width) in widths.indexed) {
       canvas.drawRRect(
         RRect.fromRectAndRadius(
@@ -306,17 +301,17 @@ class _LinePainter extends CustomPainter {
 
     for (var i = 0; i < places.length; i++) {
       if (i != at) {
-        dot(i, 14, i == places.length - 1 ? palette.green : palette.fg2);
+        dot(i, 14, i == places.length - 1 ? palette.good : palette.muted);
       }
     }
     if (at >= places.length) return;
-    final across = 14 + 10 * Motion.over.transform(grow.value);
+    final across = 14 + 10 * Motion.spring.transform(grow.value);
     canvas.drawCircle(
       Offset(places[at], 20),
       across / 2 + 4,
-      Paint()..color = palette.accentSoft,
+      Paint()..color = palette.selected,
     );
-    dot(at, across, at == places.length - 1 ? palette.green : palette.accentBg);
+    dot(at, across, at == places.length - 1 ? palette.good : palette.accent);
   }
 
   @override

@@ -93,8 +93,8 @@ void main() {
             final color = (icon.widget as ShapeIcon).color ?? palette.accent;
             check('an icon', color, icon, 3);
           }
-          for (final dot in all<StatusDot>()) {
-            final tone = (dot.widget as StatusDot).tone;
+          for (final dot in all<ToneMark>()) {
+            final tone = (dot.widget as ToneMark).tone;
             check('the ${tone.name} dot', palette.of(tone), dot, 3);
           }
         }

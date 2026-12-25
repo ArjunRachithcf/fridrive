@@ -131,19 +131,19 @@ class _DiskPanelState extends State<DiskPanel> {
             alignment: Alignment.centerLeft,
             child: WordButton(
               'Choose a folder…',
+              icon: Shapes.folder,
               onPress: _busy ? null : _pick,
             ),
           ),
         ],
         buttons: [
-          WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
+          WordButton('Cancel', onPress: widget.work.closePanel),
           WordButton(
             _busy
                 ? 'Adding…'
                 : anyway
                 ? 'Add it all the same'
                 : 'Add',
-            height: 34,
             main: !anyway,
             early: anyway && (_settling?.isActive ?? false),
             onPress: _busy || _text.text.isEmpty ? null : _add,
@@ -272,7 +272,7 @@ class _ProtonPanelState extends State<ProtonPanel> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _text,
     builder: (context, _) {
-      final quiet = TextStyle(color: Look.of(context).palette.fg2);
+      final quiet = TextStyle(color: Look.of(context).palette.muted);
       final page = _page;
       return _Panel(
         title: widget.adds ? 'Add Proton Drive' : 'Sign in to Proton Drive',
@@ -315,7 +315,6 @@ class _ProtonPanelState extends State<ProtonPanel> {
                 child: WordButton(
                   'Open ${uri.host}',
                   label: 'Open the sign-in page at ${uri.host}',
-                  height: 34,
                   main: true,
                   onPress: () => _open(page),
                 ),
@@ -330,11 +329,10 @@ class _ProtonPanelState extends State<ProtonPanel> {
           ],
         },
         buttons: [
-          WordButton('Cancel', height: 34, onPress: widget.work.closePanel),
+          WordButton('Cancel', onPress: widget.work.closePanel),
           if (_stage case _Stage.asks || _Stage.adding)
             WordButton(
               _stage == _Stage.adding ? 'Adding…' : 'Add',
-              height: 34,
               main: true,
               onPress: _stage == _Stage.adding || _text.text.isEmpty
                   ? null
@@ -343,7 +341,6 @@ class _ProtonPanelState extends State<ProtonPanel> {
           else
             WordButton(
               _stage == _Stage.signingIn ? 'Signing in…' : 'Sign in',
-              height: 34,
               main: true,
               onPress: _stage == _Stage.signingIn ? null : _signIn,
             ),
@@ -375,25 +372,14 @@ class _Panel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Semantics(header: true, child: Text(title, style: Type.headline)),
+        Semantics(header: true, child: Text(title, style: Type.title)),
         const SizedBox(height: 8),
-        Text(lead, style: TextStyle(color: palette.fg2)),
+        Text(lead, style: TextStyle(color: palette.muted)),
         const SizedBox(height: 14),
         ...body,
         if (failed case final failed?) ...[
           const SizedBox(height: 12),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ShapeIcon(
-                Shapes.warning,
-                size: 18,
-                color: palette.of(Tone.waiting),
-              ),
-              const SizedBox(width: 8),
-              Expanded(child: Text(failed, style: Type.strong)),
-            ],
-          ),
+          Marked(Tone.waiting, child: Text(failed, style: Type.strong)),
         ],
         const SizedBox(height: 18),
         PanelButtons(buttons),

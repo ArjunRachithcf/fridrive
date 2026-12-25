@@ -1,14 +1,12 @@
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/field.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
@@ -18,9 +16,7 @@ import 'notice.dart';
 import 'this_week.dart' show PillBox;
 import 'work.dart';
 
-bool get _isMac => defaultTargetPlatform == TargetPlatform.macOS;
-
-/// Search: the Files whose name or folder holds what is typed, and beside
+/// The Library in Files: those whose name or folder holds what is typed, and beside
 /// them the one picked.
 class SearchPage extends StatefulWidget {
   const SearchPage({
@@ -44,12 +40,12 @@ class SearchPage extends StatefulWidget {
 }
 
 class _SearchPageState extends State<SearchPage> {
-  late final _text = TextEditingController(text: widget.work.found.query);
-  final _field = FocusNode();
   final _results = FocusNode();
   final _shown = GlobalKey();
   var _columns = 1;
 
+  TextEditingController get _text => widget.work.search.text;
+  FocusNode get _field => widget.work.search.focus;
   Found get _found => widget.work.found;
   Picked get _picked => widget.work.picked;
   String? _answered;
@@ -59,7 +55,7 @@ class _SearchPageState extends State<SearchPage> {
     super.initState();
     _answered = _found.answered;
     _found.addListener(_follow);
-    _text.addListener(() => _found.ask(_text.text));
+    widget.work.search.onKey = _fieldKey;
     // Where typing goes, once this is shown.
     _field.requestFocus();
   }
@@ -67,19 +63,15 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void dispose() {
     _found.removeListener(_follow);
-    _text.dispose();
-    _field.dispose();
+    if (widget.work.search.onKey == _fieldKey) widget.work.search.onKey = null;
     _results.dispose();
     super.dispose();
   }
 
-  /// With another answer, its first File is the one picked; read again, the
-  /// one picked stays, wherever it went.
   void _follow() {
     final files = _found.files;
     if (_found.answered != _answered) {
       _answered = _found.answered;
-      _picked.pick(files.firstOrNull?.id);
       if (_found.query.isNotEmpty && _found.current) {
         _say(
           files.isEmpty
@@ -89,8 +81,6 @@ class _SearchPageState extends State<SearchPage> {
               : '${counted(files.length, 'file')} found',
         );
       }
-    } else if (_picked.id == null && files.isNotEmpty) {
-      _picked.pick(files.first.id);
     }
   }
 
@@ -140,9 +130,20 @@ class _SearchPageState extends State<SearchPage> {
     return KeyEventResult.handled;
   }
 
+  static final _folderKeys = SingleActivator(
+    LogicalKeyboardKey.keyR,
+    meta: isMac,
+    control: !isMac,
+    includeRepeats: false,
+  );
+
   KeyEventResult _fieldKey(FocusNode node, KeyEvent event) {
     if (event is KeyUpEvent || _text.value.isComposingRangeValid) {
       return KeyEventResult.ignored;
+    }
+    if (_folderKeys.accepts(event, HardwareKeyboard.instance)) {
+      _showInFolder();
+      return KeyEventResult.handled;
     }
     switch (event.logicalKey) {
       case LogicalKeyboardKey.arrowDown when _found.files.isNotEmpty:
@@ -200,14 +201,7 @@ class _SearchPageState extends State<SearchPage> {
   Widget build(BuildContext context) {
     final work = widget.work;
     return CallbackShortcuts(
-      bindings: {
-        SingleActivator(
-          LogicalKeyboardKey.keyR,
-          meta: _isMac,
-          control: !_isMac,
-          includeRepeats: false,
-        ): _showInFolder,
-      },
+      bindings: {_folderKeys: _showInFolder},
       child: ListenableBuilder(
         listenable: Listenable.merge([_found, _picked, work.operations]),
         builder: (context, _) {
@@ -229,29 +223,11 @@ class _SearchPageState extends State<SearchPage> {
                   small: !widget.fills,
                 );
           final results = files.isEmpty ? _none() : _grid(files);
-          final field = _Field(
-            text: _text,
-            focus: _field,
-            onKey: _fieldKey,
-            count: _found.query.isEmpty
-                ? ''
-                : !_found.current
-                ? '…'
-                : '${grouped(files.length)}${_found.more ? '+' : ''}',
-          );
           return FocusTraversalGroup(
             policy: OrderedTraversalPolicy(),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // The design shows no title here, but one is there to be read.
-                Semantics(
-                  header: true,
-                  label: 'Search',
-                  child: const SizedBox(width: 1, height: 1),
-                ),
-                _part(1, field),
-                const SizedBox(height: 14),
                 if (!widget.fills) ...[
                   // What is picked first, or it would lie under every result.
                   if (aside != null) ...[
@@ -296,7 +272,7 @@ class _SearchPageState extends State<SearchPage> {
     final query = _found.query;
     final (title, details) = switch (_found) {
       _ when query.isEmpty => (
-        'Type a part of a file’s name, or of its folder',
+        'Find a file by its name or folder',
         [
           'The names of ${counted(widget.live.status.files, 'file')} are '
               'searched, on all your devices, not what is in them.',
@@ -315,19 +291,18 @@ class _SearchPageState extends State<SearchPage> {
         ],
       ),
     };
-    return Glass(
-      quiet: true,
-      radius: Corner.card,
+    return Surface(
+      radius: Corner.panel,
       padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 20),
       child: Column(
         children: [
-          Text(title, textAlign: TextAlign.center, style: Type.cardTitle),
+          Text(title, textAlign: TextAlign.center, style: Type.heading),
           for (final detail in details) ...[
             const SizedBox(height: 4),
             Text(
               detail,
               textAlign: TextAlign.center,
-              style: TextStyle(color: Look.of(context).palette.fg2),
+              style: TextStyle(color: Look.of(context).palette.muted),
             ),
           ],
           if (_found.failure != null) ...[
@@ -399,7 +374,9 @@ class _SearchPageState extends State<SearchPage> {
               child: Text(
                 'FriDrive did not answer the last time. What is shown may be '
                 'out of date.',
-                style: Type.note.copyWith(color: Look.of(context).palette.fg2),
+                style: Type.small.copyWith(
+                  color: Look.of(context).palette.muted,
+                ),
               ),
             ),
           if (_found.more)
@@ -410,8 +387,6 @@ class _SearchPageState extends State<SearchPage> {
                 child: WordButton(
                   _found.reading ? 'Reading…' : 'Show more',
                   label: 'Show more files found',
-                  radius: Corner.pill,
-                  height: 36,
                   onPress: _found.showMore,
                 ),
               ),
@@ -451,92 +426,6 @@ String _words(FileEntry file, DateTime now) => [
     'not on this device',
 ].join(', ');
 
-class _Field extends StatelessWidget {
-  const _Field({
-    required this.text,
-    required this.focus,
-    required this.onKey,
-    required this.count,
-  });
-
-  final TextEditingController text;
-  final FocusNode focus;
-  final FocusOnKeyEventCallback onKey;
-  final String count;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return ListenableBuilder(
-      listenable: focus,
-      builder: (context, child) => CustomPaint(
-        painter: focus.hasFocus
-            ? Halo(palette.accentSoft, radius: 26, width: 4)
-            : null,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(26),
-            border: focus.hasFocus
-                ? Border.all(color: palette.accent, width: 1.5)
-                : null,
-          ),
-          position: DecorationPosition.foreground,
-          child: child,
-        ),
-      ),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.text,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: focus.requestFocus,
-          child: Glass(
-            radius: 26,
-            padding: const EdgeInsets.fromLTRB(17, 4, 9, 4),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 42),
-              child: Row(
-                children: [
-                  ShapeIcon(Shapes.search, size: 19),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Focus(
-                      canRequestFocus: false,
-                      skipTraversal: true,
-                      onKeyEvent: onKey,
-                      child: DefaultTextStyle.merge(
-                        style: const TextStyle(fontSize: 18, height: 1.3),
-                        // Enter opens a File, and typing goes on.
-                        child: Field(
-                          label: 'Search files by name or folder',
-                          text: text,
-                          focus: focus,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: ExcludeSemantics(
-                      child: Text(
-                        count,
-                        style: Type.small.copyWith(
-                          color: palette.fg3,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _Result extends StatelessWidget {
   const _Result(
     this.file, {
@@ -569,7 +458,7 @@ class _Result extends StatelessWidget {
           onTap: onPick,
           child: CustomPaint(
             painter: picked
-                ? Halo(palette.accentSoft, radius: 16, width: 3)
+                ? Halo(palette.selected, radius: 16, width: 3)
                 : null,
             foregroundPainter: focused
                 ? FocusRing(palette.accent, radius: 13)
@@ -577,7 +466,7 @@ class _Result extends StatelessWidget {
             child: Container(
               padding: const EdgeInsets.fromLTRB(5, 5, 5, 9),
               decoration: BoxDecoration(
-                color: picked ? palette.accentSoft : null,
+                color: picked ? palette.selected : null,
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
                   color: picked
@@ -591,7 +480,7 @@ class _Result extends StatelessWidget {
                   Container(
                     height: 128,
                     decoration: BoxDecoration(
-                      color: palette.cardHi,
+                      color: palette.well,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Stack(
@@ -609,7 +498,7 @@ class _Result extends StatelessWidget {
                     nameOf(file.path),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Type.note.copyWith(fontWeight: FontWeight.w500),
+                    style: Type.strong,
                   ),
                   const SizedBox(height: 6),
                   Text(
@@ -619,10 +508,7 @@ class _Result extends StatelessWidget {
                     ].join(' · '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Type.smallest.copyWith(
-                      fontSize: 11.5,
-                      color: palette.fg2,
-                    ),
+                    style: Type.tiny.copyWith(color: palette.muted),
                   ),
                 ],
               ),
@@ -668,7 +554,7 @@ class _Aside extends StatelessWidget {
     final file = gone ? null : this.file;
     final newest = file?.versions.lastOrNull;
     final names = Names(live);
-    final note = Type.note.copyWith(color: palette.fg2);
+    final note = Type.small.copyWith(color: palette.muted);
     final holders = newest?.stores;
     final where = switch (holders) {
       null => null,
@@ -682,11 +568,11 @@ class _Aside extends StatelessWidget {
       container: true,
       explicitChildNodes: true,
       label: 'The file picked',
-      child: Glass(
-        radius: Corner.mainCard,
+      child: Surface(
+        radius: Corner.panel,
         padding: EdgeInsets.zero,
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(Corner.mainCard - 1),
+          borderRadius: BorderRadius.circular(Corner.panel - 1),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -699,7 +585,7 @@ class _Aside extends StatelessWidget {
                       padding: const EdgeInsets.fromLTRB(15, 15, 15, 0),
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: palette.card,
+                          color: palette.well,
                           borderRadius: BorderRadius.circular(16),
                         ),
                         child: Center(
@@ -731,11 +617,7 @@ class _Aside extends StatelessWidget {
                         nameOf(path),
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.2,
-                        ),
+                        style: Type.heading,
                       ),
                       const SizedBox(height: 6),
                       PathPill(folderNameOf(path)),
@@ -770,7 +652,7 @@ class _Aside extends StatelessWidget {
                             radius: Corner.pill,
                             onPress: () => work.showHistory(id),
                             child: PillBox(
-                              color: palette.card,
+                              color: palette.well,
                               height: 30,
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
@@ -778,12 +660,12 @@ class _Aside extends StatelessWidget {
                                   ShapeIcon(
                                     Shapes.history,
                                     size: 14,
-                                    color: palette.fg,
+                                    color: palette.text,
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
                                     grouped(file.versions.length),
-                                    style: Type.note,
+                                    style: Type.small,
                                   ),
                                 ],
                               ),
@@ -814,8 +696,8 @@ class _Aside extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
       decoration: BoxDecoration(
-        color: palette.card,
-        border: Border(top: BorderSide(color: palette.line)),
+        color: palette.well,
+        border: Border(top: BorderSide(color: palette.panelEdge)),
       ),
       child: Wrap(
         alignment: WrapAlignment.end,
@@ -824,14 +706,14 @@ class _Aside extends StatelessWidget {
         children: [
           if (file.onDisk case final path?)
             WordButton(
-              _isMac ? 'Show in Finder' : 'Show in folder',
-              keys: _isMac ? '⌘R' : 'Ctrl R',
+              isMac ? 'Show in Finder' : 'Show in folder',
+              keys: isMac ? '⌘R' : 'Ctrl R',
               onPress: () => work.operations.show(path),
             ),
           if (first case (final what, final go)?)
             WordButton(
               what,
-              keys: file.onDisk == null ? null : '↵',
+              keys: file.onDisk == null ? null : 'Enter',
               main: true,
               onPress: go,
             )

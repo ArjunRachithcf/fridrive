@@ -59,12 +59,17 @@ class PlaceRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = Type.note.copyWith(color: palette.fg2);
+    final quiet = Type.small.copyWith(color: palette.muted);
     final words = MergeSemantics(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          IconSquare(icon, size: 34, color: palette.cardHi, ink: palette.fg),
+          IconSquare(
+            icon,
+            size: 34,
+            color: palette.button,
+            ink: palette.onButton,
+          ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -72,29 +77,16 @@ class PlaceRow extends StatelessWidget {
               children: [
                 Text(name, style: Type.strong),
                 if (what case final what?) Text(what, style: quiet),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      // In the middle of the first line.
-                      padding: EdgeInsets.only(
-                        top:
-                            MediaQuery.textScalerOf(context).scale(12.5) *
-                                1.45 /
-                                2 -
-                            3.5,
-                      ),
-                      child: StatusDot(place.tone, still: true),
-                    ),
-                    const SizedBox(width: 7),
-                    Expanded(child: Text(place.says, style: quiet)),
-                  ],
+                Marked(
+                  place.tone,
+                  style: quiet,
+                  child: Text(place.says, style: quiet),
                 ),
                 for (final trouble in trouble) ...[
                   const SizedBox(height: 4),
                   Text(
                     trouble.title,
-                    style: Type.note.copyWith(fontWeight: FontWeight.w600),
+                    style: Type.small.copyWith(fontWeight: FontWeight.w600),
                   ),
                   for (final detail in trouble.details)
                     Text(detail, style: quiet),
@@ -115,7 +107,7 @@ class PlaceRow extends StatelessWidget {
                 words,
                 if (buttons.isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(left: 46, top: 8),
+                    padding: const EdgeInsets.only(left: 34, top: 2),
                     child: all,
                   ),
               ],

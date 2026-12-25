@@ -1,13 +1,18 @@
-/// What Search and History show of a File in the same way.
+/// What the screens show of a File in the same way, and the buttons and keys
+/// of all of them.
 library;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/wire.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
+import '../look/surface.dart';
 import '../look/tokens.dart';
 import 'notice.dart';
+
+bool get isMac => defaultTargetPlatform == TargetPlatform.macOS;
 
 String nameOf(WirePath path) =>
     path.display.substring(path.display.lastIndexOf('/') + 1);
@@ -30,8 +35,8 @@ String sized(int bytes) {
   return '${size.toStringAsFixed(1)} TB';
 }
 
-/// Drawn on in place of a preview, which the Agent has none of: a sheet with
-/// the ending of the File's name.
+/// A File as a sheet of paper with a corner folded, and on it the ending of
+/// its name: the Agent has no preview to show.
 class Sheet extends StatelessWidget {
   const Sheet(this.path, {super.key, this.width = 74});
   final WirePath path;
@@ -42,88 +47,143 @@ class Sheet extends StatelessWidget {
     final name = nameOf(path);
     final dot = name.lastIndexOf('.');
     final ending = dot <= 0 ? '' : name.substring(dot + 1).toUpperCase();
+    // As drawn in the design, 112 wide.
+    final scale = width / 112;
     return ExcludeSemantics(
       child: SizedBox(
         width: width,
-        height: width * 96 / 74,
+        height: width / 0.74,
         child: CustomPaint(
-          painter: const _SheetPainter(),
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              width * 0.1,
-              width * 0.5,
-              width * 0.1,
-              width * 0.12,
-            ),
-            child: ending.isEmpty || ending.length > 8
-                ? null
-                : FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      ending,
-                      style: TextStyle(
-                        fontSize: width * 0.24,
-                        fontWeight: FontWeight.w700,
-                        color: _ink,
+          painter: _SheetPainter(Look.of(context).palette),
+          child: ending.isEmpty || ending.length > 8
+              ? null
+              : Align(
+                  alignment: Alignment.topLeft,
+                  child: Container(
+                    margin: EdgeInsets.fromLTRB(
+                      12 * scale,
+                      14 * scale,
+                      28 * scale,
+                      0,
+                    ),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 7 * scale,
+                      vertical: 4 * scale,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Palette.paperInk,
+                      borderRadius: BorderRadius.circular(4 * scale),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        ending,
+                        textScaler: TextScaler.noScaling,
+                        style: TextStyle(
+                          fontSize: 17 * scale,
+                          height: 1.2,
+                          letterSpacing: 0.4 * scale,
+                          fontWeight: FontWeight.w600,
+                          color: const Color(0xFFFFFFFF),
+                        ),
                       ),
                     ),
                   ),
-          ),
+                ),
         ),
       ),
     );
   }
 }
 
-const _ink = Color(0xFF1F3A63);
-
 class _SheetPainter extends CustomPainter {
-  const _SheetPainter();
+  const _SheetPainter(this.palette);
+  final Palette palette;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final fold = size.width * 0.26;
-    final sheet = Path()
-      ..moveTo(0, 0)
-      ..lineTo(size.width - fold, 0)
-      ..lineTo(size.width, fold)
-      ..lineTo(size.width, size.height)
-      ..lineTo(0, size.height)
-      ..close();
+    final fold = size.width * 0.18;
+    final round = Radius.circular(size.width * 0.03);
+    final sheet = RRect.fromRectAndCorners(
+      Offset.zero & size,
+      topLeft: round,
+      topRight: Radius.circular(size.width * 0.15),
+      bottomLeft: round,
+      bottomRight: round,
+    );
+    paintShadows(canvas, sheet, palette.shadowPaper);
     canvas
-      ..drawPath(
-        sheet.shift(const Offset(0, 6)),
+      ..drawRRect(sheet, Paint()..color = palette.paper)
+      ..drawRRect(
+        sheet.deflate(0.5),
         Paint()
-          ..color = const Color.fromRGBO(0, 0, 0, 0.3)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8),
+          ..color = palette.paperEdge
+          ..style = PaintingStyle.stroke,
       )
-      ..drawPath(sheet, Paint()..color = const Color(0xFFFFFFFF))
+      ..save()
+      ..clipRRect(sheet)
       ..drawPath(
         Path()
           ..moveTo(size.width - fold, 0)
-          ..lineTo(size.width - fold, fold)
           ..lineTo(size.width, fold)
+          ..lineTo(size.width - fold, fold)
           ..close(),
-        Paint()..color = const Color(0xFFDADAD4),
-      );
+        Paint()..color = palette.paperEdge,
+      )
+      ..restore();
   }
 
   @override
-  bool shouldRepaint(_SheetPainter old) => false;
+  bool shouldRepaint(_SheetPainter old) => palette != old.palette;
 }
 
-/// A button with words on it, and the [keys] that press it too.
+/// Keys that do something, as on a keyboard.
+class Keys extends StatelessWidget {
+  const Keys(this.keys, {super.key, this.on});
+  final String keys;
+
+  /// The colour of the words of the button they are on, if they are.
+  final Color? on;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Container(
+      constraints: const BoxConstraints(minWidth: 22, minHeight: 20),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: on == null ? palette.well : null,
+        borderRadius: BorderRadius.circular(Corner.mark),
+        border: Border.all(
+          color: on?.withValues(alpha: 0.6) ?? palette.panelEdge,
+        ),
+      ),
+      child: Center(
+        widthFactor: 1,
+        heightFactor: 1,
+        child: Text(
+          keys,
+          maxLines: 1,
+          style: Type.tiny.copyWith(color: on ?? palette.text),
+        ),
+      ),
+    );
+  }
+}
+
+/// A button with words on it, and the [keys] that press it too: a filled
+/// pill, blue for the one thing to do there, or words alone when [quiet].
 class WordButton extends StatelessWidget {
   const WordButton(
     this.text, {
     super.key,
     this.label,
+    this.icon,
     this.keys,
     this.main = false,
     this.grave = false,
+    this.quiet = false,
     this.early = false,
-    this.height = 30,
-    this.radius = 8,
     required this.onPress,
   });
 
@@ -131,6 +191,7 @@ class WordButton extends StatelessWidget {
 
   /// For a screen reader, where [text] alone does not say of what.
   final String? label;
+  final Path? icon;
   final String? keys;
 
   /// Whether it is the first thing to do there.
@@ -139,11 +200,12 @@ class WordButton extends StatelessWidget {
   /// Whether what it does is never undone.
   final bool grave;
 
+  /// Whether it is one of many, or leads away.
+  final bool quiet;
+
   /// Whether it is too soon to press it. It looks turned off then, but can
   /// have the focus and says why when pressed.
   final bool early;
-  final double height;
-  final double radius;
 
   /// None when it cannot be done now.
   final VoidCallback? onPress;
@@ -151,58 +213,46 @@ class WordButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final off = onPress == null;
-    final lit = main && !off && !early;
-    final fill = grave ? palette.redBg : palette.accentBg;
-    final color = off || early
-        ? palette.fg2
-        : main
-        ? _white
-        : palette.fg;
+    final off = onPress == null || early;
+    final (fill, hover, color) = switch (this) {
+      _ when off => (quiet ? null : palette.well, palette.well, palette.muted),
+      WordButton(grave: true) => (palette.bad, palette.bad, palette.surface),
+      WordButton(main: true) => (
+        palette.accent,
+        palette.accentStrong,
+        palette.onAccent,
+      ),
+      WordButton(quiet: true) => (null, palette.hover, palette.text),
+      _ => (palette.button, palette.buttonHover, palette.onButton),
+    };
     final words = Container(
-      constraints: BoxConstraints(minHeight: height),
-      padding: EdgeInsets.fromLTRB(14, 3, keys == null || off ? 14 : 6, 3),
-      decoration: BoxDecoration(
-        color: lit ? fill : palette.cardHi,
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: lit ? fill : palette.line),
+      constraints: BoxConstraints(minHeight: quiet ? 34 : 40),
+      padding: EdgeInsets.fromLTRB(
+        quiet ? 12 : 18,
+        4,
+        keys != null && onPress != null
+            ? 10
+            : quiet
+            ? 12
+            : 18,
+        4,
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (icon case final icon?) ...[
+            ShapeIcon(icon, size: 16, color: color),
+            const SizedBox(width: 6),
+          ],
           Flexible(
             child: Text(
               text,
-              style: Type.note.copyWith(
-                color: color,
-                fontWeight: main ? FontWeight.w600 : null,
-              ),
+              style: Type.strong.copyWith(color: color, height: 1.3),
             ),
           ),
-          if (keys case final keys? when !off) ...[
-            const SizedBox(width: 8),
-            Container(
-              constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
-              padding: const EdgeInsets.symmetric(horizontal: 5),
-              decoration: BoxDecoration(
-                // Darker, not lighter as in the design, so that the white
-                // on it stays readable.
-                color: lit
-                    ? const Color.fromRGBO(0, 0, 0, 0.18)
-                    : palette.track,
-                borderRadius: BorderRadius.circular(5),
-              ),
-              child: Center(
-                widthFactor: 1,
-                heightFactor: 1,
-                child: Text(
-                  keys,
-                  style: Type.smallest.copyWith(
-                    color: lit ? _white : palette.fg,
-                  ),
-                ),
-              ),
-            ),
+          if (keys case final keys? when onPress != null) ...[
+            const SizedBox(width: 10),
+            Keys(keys, on: color),
           ],
         ],
       ),
@@ -210,7 +260,9 @@ class WordButton extends StatelessWidget {
     if (onPress case final onPress?) {
       return Pressable(
         label: label ?? text,
-        radius: radius,
+        radius: Corner.panel,
+        fill: fill,
+        hover: hover,
         onPress: onPress,
         child: words,
       );
@@ -220,12 +272,77 @@ class WordButton extends StatelessWidget {
       enabled: false,
       label: label ?? text,
       excludeSemantics: true,
-      child: words,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(Corner.panel),
+        ),
+        child: words,
+      ),
     );
   }
 }
 
-const _white = Color(0xFFFFFFFF);
+/// Two or more names side by side, the one shown on a thumb that slides.
+class Tabs extends StatelessWidget {
+  const Tabs(this.names, {super.key, required this.at, required this.onPick});
+  final List<String> names;
+  final int at;
+  final void Function(int) onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final width = MediaQuery.textScalerOf(context).scale(88);
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: palette.well,
+        borderRadius: BorderRadius.circular(Corner.control + 3),
+        border: Border.all(color: palette.edge),
+      ),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: AnimatedAlign(
+              alignment: Alignment(-1 + 2 * at / (names.length - 1), 0),
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : Motion.move,
+              curve: Motion.spring,
+              child: Container(
+                width: width,
+                decoration: BoxDecoration(
+                  color: palette.panelSolid,
+                  borderRadius: BorderRadius.circular(Corner.control),
+                  border: Border.all(color: palette.panelEdge),
+                  boxShadow: palette.shadowLow,
+                ),
+              ),
+            ),
+          ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (i, name) in names.indexed)
+                Pressable(
+                  label: name,
+                  selected: i == at,
+                  onPress: () => onPick(i),
+                  child: Container(
+                    width: width,
+                    constraints: const BoxConstraints(minHeight: 30),
+                    alignment: Alignment.center,
+                    child: Text(name, style: Type.strong),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 /// [child] as it comes in when something else took its place, told by its
 /// key.
@@ -238,12 +355,12 @@ class SwapIn extends StatelessWidget {
       ? child
       : TweenAnimationBuilder(
           tween: Tween(begin: 0.0, end: 1.0),
-          duration: Motion.swap,
-          curve: Motion.curve,
+          duration: Motion.move,
+          curve: Motion.out,
           builder: (context, t, child) => Opacity(
             opacity: t.clamp(0, 1),
             child: Transform.translate(
-              offset: Offset(0, 6 * (1 - t)),
+              offset: Offset(0, 12 * (1 - t)),
               child: child,
             ),
           ),
@@ -262,14 +379,14 @@ class PathPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.fromLTRB(8, 3, 10, 3),
       decoration: BoxDecoration(
-        color: palette.card,
+        color: palette.well,
         borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: palette.line),
+        border: Border.all(color: palette.panelEdge),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          ShapeIcon(Shapes.folder, size: 13, color: palette.fg2),
+          ShapeIcon(Shapes.folder, size: 13, color: palette.muted),
           const SizedBox(width: 6),
           Flexible(
             child: Text(
@@ -278,7 +395,7 @@ class PathPill extends StatelessWidget {
               semanticsLabel: 'In $folder',
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
-              style: Type.small.copyWith(color: palette.fg2),
+              style: Type.small.copyWith(color: palette.muted),
             ),
           ),
         ],
@@ -297,7 +414,7 @@ class HeldBy extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     final away = store.failing != null;
-    final color = away ? palette.amber : palette.green;
+    final color = away ? palette.warn : palette.good;
     return Semantics(
       image: true,
       label:
@@ -310,7 +427,7 @@ class HeldBy extends StatelessWidget {
             Container(
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: palette.card,
+                color: palette.well,
                 border: Border.all(color: color, width: 1.5),
               ),
               child: Center(
@@ -318,10 +435,10 @@ class HeldBy extends StatelessWidget {
                   switch (store.kind) {
                     StoreKind.proton => Shapes.cloud,
                     StoreKind.localDisk => Shapes.disk,
-                    _ => Shapes.devices,
+                    _ => Shapes.device,
                   },
                   size: 18,
-                  color: palette.fg,
+                  color: palette.text,
                 ),
               ),
             ),
@@ -356,7 +473,7 @@ class Badge extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     return Positioned(
-      top: 7,
+      bottom: 7,
       left: 7,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
@@ -366,7 +483,7 @@ class Badge extends StatelessWidget {
         ),
         child: Text(
           text,
-          style: Type.smallest.copyWith(fontWeight: FontWeight.w600),
+          style: Type.tiny.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
     );

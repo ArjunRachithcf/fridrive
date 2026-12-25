@@ -31,7 +31,7 @@ void main() {
       size: size,
       desktop: fakeDesktop(home: home),
     );
-    await tester.tap(find.text('Search'));
+    await tester.tap(find.text('Files'));
     await tester.pumpAndSettle();
     if (query.isNotEmpty) {
       await tester.enterText(find.byType(EditableText), query);
@@ -85,7 +85,7 @@ void main() {
     await search(tester, calls, query: 'LAKE');
     expect(find.text('lake 2.jpg'), findsOne);
     expect(picked('lake 1.jpg'), findsOne);
-    expect(find.text('3'), findsOne, reason: 'how many');
+    expect(find.text('3 files found'), findsOne, reason: 'how many');
     expect(find.text('Kept on this device and Proton Drive.'), findsOne);
     expect(find.bySemanticsLabel('Proton Drive, holds a copy'), findsOne);
     expect(find.bySemanticsLabel('1 version'), findsOne);
@@ -162,7 +162,7 @@ void main() {
     for (final (typed, first) in [('far', 'Get a copy'), ('old', 'Put back')]) {
       await search(tester, calls, query: typed);
       expect(find.text(first), findsOne);
-      expect(find.text('↵'), findsNothing);
+      expect(find.text('Enter'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(calls.started, isEmpty);
@@ -244,16 +244,30 @@ void main() {
         ),
       ];
     await search(tester, calls, query: 'lake');
-    expect(find.text('60+'), findsOne);
+    expect(find.text('More than 60 files found'), findsOne);
     expect(calls.asked.map((a) => (a.after, a.trashed)), [(null, false)]);
-    for (final count in ['120+', '131']) {
+    for (final count in ['More than 120', '131']) {
       await tester.ensureVisible(find.text('Show more'));
       await tester.tap(find.text('Show more'));
       await tester.pumpAndSettle();
-      expect(find.text(count), findsOne);
+      expect(find.text('$count files found'), findsOne);
     }
     expect(find.text('Show more'), findsNothing);
     expect(find.text('In the Trash'), findsOne);
+  });
+
+  testWidgets('it says while it still looks', (tester) async {
+    final calls = holding(3);
+    await search(tester, calls, query: 'lake');
+    calls.hold = Completer();
+    await tester.enterText(find.byType(EditableText), 'lake 1');
+    await tester.pumpAndSettle();
+    expect(find.text('Looking…'), findsOne);
+    expect(find.text('3 files found'), findsNothing);
+    calls.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Looking…'), findsNothing);
+    expect(find.text('1 file found'), findsOne);
   });
 
   testWidgets('an Agent that knows no Trash lists nothing twice', (
@@ -261,7 +275,7 @@ void main() {
   ) async {
     final calls = holding(3)..old = true;
     await search(tester, calls, query: 'lake');
-    expect(find.text('3'), findsOne);
+    expect(find.text('3 files found'), findsOne);
     expect(find.text('In the Trash'), findsNothing);
   });
 
@@ -491,7 +505,7 @@ void main() {
         find.textContaining('It is on the disk at /media/disk. Connect'),
         findsOne,
       );
-      expect(find.textContaining('Sign in under Devices.'), findsOne);
+      expect(find.textContaining('Sign in under Places.'), findsOne);
     });
 
     testWidgets('whose Agent stops midway may be there all the same', (
@@ -573,7 +587,7 @@ void main() {
     calls.broken = null;
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
-    expect(find.text('2'), findsOne);
+    expect(find.text('2 files found'), findsOne);
     calls.broken = const Disconnected('gone');
     agent.value = live({'stores': stores}, names, 5);
     await tester.pumpAndSettle();

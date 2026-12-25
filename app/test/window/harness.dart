@@ -13,6 +13,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
 import 'package:fridrive/window/app.dart';
+import 'package:fridrive/window/bar.dart';
 
 import '../agent/fake_agent.dart' show statusReply;
 
@@ -22,15 +23,13 @@ final _screen = GlobalKey();
 
 /// The app's own fonts, which tests otherwise draw as boxes.
 Future<void> loadFonts() async {
-  for (final (family, files) in const [
-    ('Inter', ['Inter-Regular', 'Inter-SemiBold', 'Inter-Bold']),
-    ('Space Grotesk', ['SpaceGrotesk-Regular', 'SpaceGrotesk-Bold']),
+  for (final (family, file) in const [
+    ('Jost', 'Jost'),
+    ('Red Hat Text', 'RedHatText'),
   ]) {
-    final loader = FontLoader(family);
-    for (final file in files) {
-      final bytes = File('fonts/$file.ttf').readAsBytesSync();
-      loader.addFont(Future.value(ByteData.sublistView(bytes)));
-    }
+    final bytes = File('fonts/$file.ttf').readAsBytesSync();
+    final loader = FontLoader(family)
+      ..addFont(Future.value(ByteData.sublistView(bytes)));
     await loader.load();
   }
 }
@@ -653,7 +652,7 @@ FakeCalls library() => FakeCalls()
   };
 
 extension Shown on WidgetTester {
-  /// Goes through Search and History of [library], as they are when used,
+  /// Goes through Files and Questions of [library], as they are when used,
   /// and has [look] look at each.
   Future<void> everyFileScreen(Future<void> Function(String where) look) async {
     Future<void> tapOn(Finder finder) async {
@@ -662,7 +661,14 @@ extension Shown on WidgetTester {
       await pumpAndSettle();
     }
 
-    await tapOn(find.text('Search').first);
+    await tapOn(find.bySemanticsLabel(FindBar.label));
+    await look('something to do');
+    await enterText(find.byType(EditableText), 'la');
+    await pumpAndSettle();
+    await look('something found');
+    await sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpAndSettle();
+    await tapOn(find.text('Files').first);
     await enterText(find.byType(EditableText), 'lake');
     await pumpAndSettle();
     await look('a search');
@@ -690,13 +696,13 @@ extension Shown on WidgetTester {
     await sendKeyEvent(LogicalKeyboardKey.home);
     await pumpAndSettle();
     await look('a version restored');
+    await tapOn(find.text('All files'));
     await tapOn(find.text('Trash'));
     await look('the Trash');
-    await tapOn(find.text('Search').first);
     await enterText(find.byType(EditableText), 'nothing like it');
     await pumpAndSettle();
     await look('nothing found');
-    await tapOn(find.text('Review').first);
+    await tapOn(find.text('Questions').first);
     await look('a question');
     await pump(const Duration(seconds: 2));
     await tapOn(find.text('Two files').last);
@@ -708,7 +714,7 @@ extension Shown on WidgetTester {
     await look('all settled');
   }
 
-  /// Goes through what Devices shows of [manyPlaces], and has [look] look at
+  /// Goes through what Places shows of [manyPlaces], and has [look] look at
   /// each.
   Future<void> everyDeviceScreen(
     ValueNotifier<AgentState> agent,
@@ -724,7 +730,7 @@ extension Shown on WidgetTester {
         widget<ControlCentre>(find.byType(ControlCentre)).calls as FakeCalls;
     agent.value = live(manyPlaces, manyNames);
     await pumpAndSettle();
-    await tapOn(find.text('Devices').first);
+    await tapOn(find.text('Places').first);
     await look('many devices');
     await tapOn(find.text('Let a device in'));
     await look('an invite');

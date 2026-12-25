@@ -25,6 +25,9 @@ static void my_application_activate(GApplication* application) {
   gtk_window_set_default_size(window, 1280, 860);
 
   gtk_window_set_title(window, "FriDrive");
+  // The icon packaging/linux/install.sh puts in the icon theme. Wayland finds
+  // it by the .desktop file, X11 by this.
+  gtk_window_set_icon_name(window, APPLICATION_ID);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
@@ -32,7 +35,7 @@ static void my_application_activate(GApplication* application) {
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
-  gdk_rgba_parse(&background_color, "#141416");
+  gdk_rgba_parse(&background_color, "#0c0d11");
   fl_view_set_background_color(view, &background_color);
   // The smallest the window gets.
   gtk_widget_set_size_request(GTK_WIDGET(view), 640, 480);

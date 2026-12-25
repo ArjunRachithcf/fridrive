@@ -42,7 +42,7 @@ class _KeyScrollState extends State<KeyScroll> {
     if (MediaQuery.disableAnimationsOf(context)) {
       _scroll.jumpTo(target);
     } else {
-      _scroll.animateTo(target, duration: Motion.quick, curve: Motion.curve);
+      _scroll.animateTo(target, duration: Motion.quick, curve: Motion.out);
     }
   }
 
