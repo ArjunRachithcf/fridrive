@@ -771,6 +771,34 @@ async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
     }
 }
 
+/// A File renamed and edited at once keeps its history, also when a folder
+/// elsewhere stops being skipped in the same moment.
+#[tokio::test]
+async fn a_folder_no_longer_marked_changes_nothing_for_files_elsewhere() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("built/CACHEDIR.TAG"), CACHE_TAG);
+    write(folder.join("built/kept.txt"), "kept");
+    write(folder.join("env/pyvenv.cfg"), "home = /usr/bin");
+    write(folder.join("env/lib/kept.txt"), "kept");
+    write(folder.join("draft.txt"), "draft");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let before = ids(&agent).await;
+    assert_eq!(agent.status().await.skipped, 2);
+
+    std::fs::remove_file(folder.join("env/pyvenv.cfg")).unwrap();
+    std::fs::rename(folder.join("draft.txt"), folder.join("report.txt")).unwrap();
+    std::fs::write(folder.join("report.txt"), "draft, edited").unwrap();
+    agent.wait_until(|s| s.skipped == 1).await;
+    agent.client().await.add(&folder).await.unwrap();
+    let after = ids(&agent).await;
+    assert_eq!(
+        after.get(&folder.join("report.txt")),
+        before.get(&folder.join("draft.txt")),
+        "{after:?}"
+    );
+}
+
 /// The inotify watches a process holds, from /proc.
 #[cfg(target_os = "linux")]
 fn inotify_watches(pid: u32) -> usize {

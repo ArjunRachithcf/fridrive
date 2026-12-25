@@ -71,10 +71,9 @@
 //! look that finds it where Files are recorded takes the mark away. It then
 //! keeps its identity, by its path or, moved, as after a stop of the Agent.
 //!
-//! Once a folder's mark is gone, it is looked at again as one that changed
-//! unwatched. That is noticed at once in a folder that is watched; on Linux,
-//! one skipped whole since it was first looked at is not, and waits for the
-//! next look at a folder it is in.
+//! Once a folder's mark is gone, it is looked at again: at once in a folder
+//! that is watched; on Linux, one skipped whole since it was first looked at
+//! is not, and waits for the next look at a folder it is in.
 //!
 //! # The Trash and restoring
 //!
@@ -1259,47 +1258,22 @@ impl Source {
             }
         }
         let mut files = Vec::new();
-        let skipped = self.skipped_folders(&here);
         for path in &here {
             self.collect(path, renamed.contains(path), &mut files);
         }
-        // What is in a folder skipped until now changed unwatched.
-        let now = self.skipped_folders(&here);
-        let kept: Vec<PathBuf> = skipped.difference(&now).cloned().collect();
-        self.after_a_gap = !kept.is_empty();
         self.record_all(files);
-        self.after_a_gap = false;
         // Done last, so a File moved away has already claimed its inode
         // and is not taken for deleted.
-        let below = [kept.as_slice(), gone.as_slice()].concat();
         // A folder deleted says nothing of a file moved out of it before.
         let seen_deleted = |path: &Path| {
             path.ancestors().any(|above| deleted.contains(above))
                 && !path.ancestors().any(|above| renamed.contains(above))
         };
-        if let Err(e) = (self.trash_gone_below(&below, seen_deleted))
-            .and_then(|()| {
-                (kept.iter()).try_for_each(|folder| self.forget_inodes_gone_below(folder))
-            })
+        if let Err(e) = (self.trash_gone_below(&gone, seen_deleted))
             .and_then(|()| (gone.iter()).try_for_each(|path| self.forget_inodes_below(path)))
         {
             eprintln!("fridrive-agent: {e}");
         }
-    }
-
-    /// The folders at or below `paths` noted as skipped.
-    fn skipped_folders(&self, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
-        let skipped = lock(&self.skipped);
-        let mut folders = BTreeSet::new();
-        for path in paths {
-            folders.extend(
-                (skipped.range(path.clone()..))
-                    .take_while(|(noted, _)| noted.starts_with(path))
-                    .filter(|(_, why)| **why == SkippedKind::CacheFolder)
-                    .map(|(noted, _)| noted.clone()),
-            );
-        }
-        folders
     }
 
     /// Notes that an added folder is gone; it is looked for again every
@@ -2046,7 +2020,8 @@ impl Source {
             .index
             .prepare(
                 "SELECT file, path, dev, ino FROM seen
-                 WHERE dev IS NOT NULL AND unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
+                 WHERE dev IS NOT NULL AND unrecorded IS NULL
+                   AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
         let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = stmt

@@ -554,6 +554,7 @@ Also:
 - A `CACHEDIR.TAG` with other content does not make its folder skipped.
 - A skipped file that is deleted leaves the list after the next look; `status.skipped` follows.
 - A folder recorded first and then given a `CACHEDIR.TAG`: after a restart its Files are still in the Library and not in the Trash, also once deleted there, and once the folder or one above it is renamed, with the Agent running and stopped; with the tag gone, those found keep their ids.
+- A File renamed and edited in the moment a folder elsewhere loses its mark keeps its id.
 - A File moved into `node_modules` stays; one deleted in the same moment goes to the Trash, also where the folder both were in is deleted.
 - With the first file moved into `node_modules`, or both in a folder skipped meanwhile, one file renamed to the path of another leaves both Files in the Library or its Trash.
 - A `folders.sqlite` without the mark gets it at the start, with its Files kept.
