@@ -21,7 +21,7 @@ import 'place_row.dart';
 import 'places.dart';
 import 'review.dart' show settling;
 import 'section.dart';
-import 'this_week.dart' show Beside, PageCard;
+import 'cards.dart';
 import 'work.dart';
 
 /// Devices: how each is, which asks to join, and the way to let one in, to

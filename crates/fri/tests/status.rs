@@ -152,6 +152,34 @@ fn fri_devices_shows_each_device_by_name_and_renames_it() {
 }
 
 #[test]
+fn fri_week_shows_what_was_kept_day_by_day() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _agent = start(&home);
+    assert!(common::init(&home).status.success());
+    let out = text(fri(&home, &["week"]).stdout);
+    assert_eq!(out, "Nothing was kept today or in the six days before.\n");
+
+    let watched = std::fs::canonicalize(root.path()).unwrap().join("watched");
+    std::fs::create_dir(&watched).unwrap();
+    std::fs::write(watched.join("plan.odt"), "x").unwrap();
+    add(&home, &watched);
+    let out = text(fri(&home, &["week"]).stdout);
+    let done = "1 Version of 1 File kept, 1 File added";
+    assert!(
+        out.starts_with(&format!("Today and in the six days before: {done}.\n  20")),
+        "{out}"
+    );
+    assert!(
+        out.ends_with(&format!(
+            "  {done}: {}\n",
+            watched.join("plan.odt").display()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_second_init_refuses() {
     let home = tempfile::tempdir().unwrap();
     let _agent = start(home.path());

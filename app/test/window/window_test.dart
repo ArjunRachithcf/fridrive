@@ -18,6 +18,15 @@ import 'harness.dart';
 
 const _down = Down(NotRunning('/tmp/agent.sock'));
 
+/// A Library whose Files all have their Copies.
+const _home = {
+  'files': 9,
+  'rule': {'min_copies': 1},
+  'stores': [
+    {'id': 'here', 'kind': 'vault'},
+  ],
+};
+
 /// No word of what is shown is broken over two lines; text cut on purpose is
 /// left out.
 void wholeWords(WidgetTester tester, String where) {
@@ -54,14 +63,15 @@ void main() {
       );
       final palette = Look.of(tester.element(find.byType(Mark))).palette;
       expect(palette.brightness, brightness);
-      expect(title('This week'), findsOne);
       for (final section in Section.values.reversed) {
         await tester.tap(find.text(section.label).first);
         await tester.pumpAndSettle();
-        // Files shows none, as in the design.
+        // This week and Files show none, as in the design.
         expect(
           title(section.label),
-          section == Section.files ? findsNothing : findsOne,
+          section == Section.files || section == Section.week
+              ? findsNothing
+              : findsOne,
         );
       }
     });
@@ -95,10 +105,10 @@ void main() {
     expect(light.at(corner).computeLuminance(), greaterThan(0.6));
   });
 
-  testWidgets('with motion, the cows walk in and come to rest', (tester) async {
-    final agent = await tester.show(live({'files': 9}));
+  testWidgets('with motion, the herd comes to rest', (tester) async {
+    final agent = await tester.show(live(_home));
     await tester.pump(const Duration(milliseconds: 600));
-    expect(tester.hasRunningAnimations, isTrue, reason: 'the cows walk');
+    expect(tester.hasRunningAnimations, isTrue, reason: 'the first cow nods');
     await tester.pumpAndSettle();
     // Nothing goes on moving, not even where something is wrong.
     agent.value = _down;
@@ -107,14 +117,20 @@ void main() {
   });
 
   testWidgets('with reduced motion nothing moves', (tester) async {
-    await tester.show(live({'files': 1}), reduceMotion: true);
+    await tester.show(live(_home), reduceMotion: true);
+    await tester.pump();
     expect(tester.hasRunningAnimations, isFalse);
     final first = await tester.pixels();
     // The cow that leads is there from the first frame.
-    final herd = tester.getRect(find.byType(Herd));
-    // On its back, right behind the shoulder.
-    final spot = herd.topLeft + const Offset(796, 62) * (herd.width / 960);
-    expect(first.at(spot), Palette.dark.ink);
+    // Beside the chalet, which the words are over.
+    final chalet = tester.getRect(find.text('All home')).bottomCenter;
+    expect(
+      [
+        for (var x = -80.0; x < -40; x++)
+          first.at(chalet + Offset(x, 26)).computeLuminance(),
+      ].reduce(max),
+      greaterThan(0.8),
+    );
     await tester.tap(find.text('Files'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 1));
@@ -232,7 +248,7 @@ void main() {
       isSemantics(isButton: true, isSelected: false, hasTapAction: true),
     );
     expect(
-      tester.getSemantics(title('This week')),
+      tester.getSemantics(find.bySemanticsLabel('This week').last),
       isSemantics(isHeader: true),
     );
     expect(find.bySemanticsLabel('FriDrive sections'), findsOne);
@@ -247,7 +263,10 @@ void main() {
 
     tester.semantics.tap(find.semantics.byLabel('Rules'));
     await tester.pump();
-    expect(title('Rules'), findsOne);
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('Rules')),
+      isSemantics(isButton: true, isSelected: true, hasTapAction: true),
+    );
     semantics.dispose();
   });
 
@@ -265,6 +284,7 @@ void main() {
         reduceMotion: true,
         textScale: textScale,
         size: size,
+        calls: FakeCalls()..done = aWeek,
       );
       Future<void> look(Section section, AgentState state) async {
         agent.value = state;
@@ -278,6 +298,9 @@ void main() {
         await look(section, agent.value);
       }
       await look(Section.week, live({'health': 'no_library'}));
+      await look(Section.week, const Connecting());
+      await look(Section.week, live(_home));
+      await look(Section.week, live(manyPlaces, manyNames));
       await look(Section.week, live(everything));
       // Beside the navigation only where the lines stay long enough to read.
       expect(
@@ -330,7 +353,8 @@ void main() {
       // Each round of Tab goes the same way, and what it reaches is seen.
       Future<List<FocusNode>> round() async {
         final reached = <FocusNode>[];
-        for (var i = 0; i < Section.values.length + 4 + 9; i++) {
+        do {
+          expect(reached.length, lessThan(60));
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pumpAndSettle();
           final at = FocusManager.instance.primaryFocus!;
@@ -338,7 +362,7 @@ void main() {
           final window = (Offset.zero & size).inflate(0.01);
           expect(window.expandToInclude(at.rect), window);
           reached.add(at);
-        }
+        } while (reached.last != more);
         return reached;
       }
 
@@ -437,9 +461,10 @@ void main() {
   });
 
   testWidgets('a page that fits is no stop for the keyboard', (tester) async {
-    await tester.show(live(), reduceMotion: true);
-    // The sections, the state and the bar, then the first section again.
-    for (var i = 0; i < Section.values.length + 3; i++) {
+    await tester.show(live(_home), reduceMotion: true);
+    // The sections, the state, the bar and the one place, then the first
+    // section again.
+    for (var i = 0; i < Section.values.length + 4; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     }
     await tester.pump();
@@ -472,7 +497,7 @@ void main() {
     addTearDown(
       () => messenger.setMockDecodedMessageHandler<Object?>(channel, null),
     );
-    await tester.show(live({'files': 9}));
+    await tester.show(live(_home));
     await tester.pump(const Duration(milliseconds: 600));
     bool plain() => Look.of(tester.element(find.byType(Mark))).plain;
     expect(tester.hasRunningAnimations, isTrue);

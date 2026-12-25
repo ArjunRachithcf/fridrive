@@ -694,7 +694,7 @@ void main() {
       reduceMotion: true,
       calls: FakeCalls(),
     );
-    await tester.tap(find.text('Show under Places'));
+    await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
     expect(find.text('123-456'), findsOne);
   });

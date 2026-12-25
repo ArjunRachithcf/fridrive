@@ -16,6 +16,7 @@ class Pressable extends StatefulWidget {
     this.radius = Corner.control,
     this.fill,
     this.hover,
+    this.lifts = false,
   });
 
   /// What a screen reader says in place of what [child] shows.
@@ -29,6 +30,9 @@ class Pressable extends StatefulWidget {
   /// What it is filled with, and while it is pointed at.
   final Color? fill;
   final Color? hover;
+
+  /// Whether it comes up a little, instead, while it is pointed at.
+  final bool lifts;
   final Widget child;
 
   @override
@@ -108,8 +112,11 @@ class _PressableState extends State<Pressable> {
               child: AnimatedContainer(
                 duration: still ? Duration.zero : Motion.quick,
                 curve: Motion.out,
+                transform: widget.lifts
+                    ? Matrix4.translationValues(0, _hovered ? -3 : 0, 0)
+                    : null,
                 decoration: BoxDecoration(
-                  color: _hovered
+                  color: _hovered && !widget.lifts
                       ? hover
                       : widget.fill ?? hover.withValues(alpha: 0),
                   borderRadius: BorderRadius.circular(widget.radius),

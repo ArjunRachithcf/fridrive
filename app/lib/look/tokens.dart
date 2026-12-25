@@ -124,6 +124,69 @@ class Palette {
   /// Of a surface, of what is over the others, of a drive and of a sheet.
   final List<BoxShadow> shadowLow, shadowHigh, shadowSlab, shadowPaper;
 
+  /// The same on a large flat field of the colour [ground], where all that is
+  /// drawn is in [ink]. On a [loud] one, so is the one thing to do; on a calm
+  /// one it stays blue.
+  Palette on(Color ground, Color ink, {required bool loud}) {
+    Color mixed(double part) =>
+        Color.alphaBlend(ink.withValues(alpha: part), ground);
+    final soft = mixed(0.86), faint = mixed(0.18), line = mixed(0.24);
+    return Palette._(
+      brightness: brightness,
+      text: ink,
+      muted: soft,
+      disabled: soft,
+      edge: soft,
+      accent: loud ? ink : accent,
+      accentStrong: loud ? soft : accentStrong,
+      accentSoft: faint,
+      onAccent: loud ? ground : onAccent,
+      button: loud ? faint : button,
+      buttonHover: loud ? line : buttonHover,
+      onButton: loud ? ink : onButton,
+      hover: ink.withValues(alpha: 0.1),
+      selected: faint,
+      good: ink,
+      goodSoft: faint,
+      warn: ink,
+      warnSoft: faint,
+      bad: ink,
+      badSoft: faint,
+      surface: ground,
+      scrim: scrim,
+      window: window,
+      clear: clear,
+      overcast: overcast,
+      panel: faint,
+      panelSolid: ground,
+      panelEdge: line,
+      panelShine: panelShine,
+      well: ink.withValues(alpha: 0.08),
+      slabTop: slabTop,
+      slab: slab,
+      slabShine: slabShine,
+      slabEdge: slabEdge,
+      onSlab: onSlab,
+      onSlabMuted: onSlabMuted,
+      slabLight: slabLight,
+      ink: ink,
+      paper: paper,
+      paperEdge: paperEdge,
+      fieldInk: fieldInk,
+      onFieldInk: onFieldInk,
+      fieldInk2: fieldInk2,
+      onFieldInk2: onFieldInk2,
+      fieldPale: fieldPale,
+      onFieldPale: onFieldPale,
+      fieldMist: fieldMist,
+      onFieldMist: onFieldMist,
+      shadowLow: shadowLow,
+      shadowHigh: shadowHigh,
+      shadowSlab: shadowSlab,
+      shadowPaper: shadowPaper,
+    );
+  }
+
   static const light = Palette._(
     brightness: Brightness.light,
     text: Color(0xFF17171A),
@@ -373,6 +436,21 @@ class Sky {
     required this.cloud,
   });
 
+  /// Between [a] and [b], as the weather changes.
+  static Sky lerp(Sky a, Sky b, double t) {
+    Color mix(Color a, Color b) => Color.lerp(a, b, t)!;
+    return Sky(
+      top: mix(a.top, b.top),
+      far: mix(a.far, b.far),
+      glow: mix(a.glow, b.glow),
+      ridge: mix(a.ridge, b.ridge),
+      ridgeNear: mix(a.ridgeNear, b.ridgeNear),
+      snow: mix(a.snow, b.snow),
+      sun: mix(a.sun, b.sun),
+      cloud: mix(a.cloud, b.cloud),
+    );
+  }
+
   final Color top, far, glow, ridge, ridgeNear, snow, sun, cloud;
 }
 
@@ -410,6 +488,20 @@ abstract final class Type {
     height: 1,
     letterSpacing: 44 * -0.038,
   );
+
+  /// A figure under the statement, in a window [width] wide.
+  static TextStyle figure(double width) {
+    final size = (width * 0.026).clamp(28, 40).toDouble();
+    return TextStyle(
+      fontFamily: 'Jost',
+      fontSize: size,
+      fontWeight: FontWeight.w700,
+      height: 1,
+      letterSpacing: size * -0.035,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+  }
+
   static const title = TextStyle(
     fontFamily: 'Jost',
     fontSize: 30,

@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 13;
+pub const OLDEST_PROTOCOL: u32 = 14;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -316,6 +316,9 @@ pub mod method {
     /// Every File short of the Rule; paged (`ShortFilesPage`);
     /// `NO_LIBRARY` on a Device with no Library yet.
     pub const SHORT_FILES: &str = "short_files";
+    /// What was kept, day by day (`ActivitySince`, `Activity`);
+    /// `NO_LIBRARY` on a Device with no Library yet.
+    pub const ACTIVITY: &str = "activity";
     /// What the watched folders hold that is not recorded; paged
     /// (`SkippedPage`).
     pub const SKIPPED: &str = "skipped";
@@ -1930,6 +1933,61 @@ pub struct Watched {
     /// How many entries `skipped` lists for this folder.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: u64,
+}
+
+/// Parameters of the `activity` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySince {
+    /// When each day asked about starts, in milliseconds since the Unix
+    /// epoch, the earliest first; the last goes on until now. Given by the
+    /// client, as days start by the clock of who reads them. One at least
+    /// and `DAYS_MOST` at most; others are refused (`INVALID_PARAMS`,
+    /// `bad_params`).
+    pub days: Vec<u64>,
+}
+
+/// The most days `activity` is asked about at once.
+pub const DAYS_MOST: usize = 31;
+
+/// Result of the `activity` call: what the Library kept on every Device,
+/// as this one knows it. It changes with the Catalog
+/// (`Event::CatalogChanged`), after which a client showing it reads it
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// Since the start of the first day.
+    pub all: Done,
+    /// One for each day asked about, in the same order, also when nothing
+    /// was done.
+    pub days: Vec<Done>,
+}
+
+/// What was kept in a span of time, by the clocks of the Devices that kept
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Done {
+    /// When the span starts, as asked.
+    pub from_ms: u64,
+    /// How many Versions were recorded, and of how many Files.
+    pub versions: u64,
+    pub files: u64,
+    /// How many Files were new.
+    pub added: u64,
+    /// How many Files went to the Trash, and are there still.
+    pub trashed: u64,
+    /// Where the File is that all the Versions are of; of several Files,
+    /// the deepest folder that holds them all. With no Versions, the same
+    /// of the Files in `trashed`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
+    pub path: Option<PathBuf>,
+    /// The key of the Device that recorded every one of the Versions, if
+    /// one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Parameters of the `skipped` call, always read a page at a time as
@@ -3955,6 +4013,15 @@ impl Client {
         all.files.retain(|f| seen.insert(f.id.clone()));
         all.files.reverse();
         Ok(all)
+    }
+
+    /// What was kept since the first of `days`, and on each.
+    pub async fn activity(&mut self, days: Vec<u64>) -> Result<Activity, ClientError> {
+        self.call(
+            method::ACTIVITY,
+            serde_json::to_value(ActivitySince { days }).expect("serialises"),
+        )
+        .await
     }
 
     /// What is not recorded in the watched folders, or in `folder`, one of

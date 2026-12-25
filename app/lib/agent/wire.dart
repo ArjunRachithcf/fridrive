@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 13;
-const oldestProtocol = 13;
+const protocolVersion = 14;
+const oldestProtocol = 14;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -580,6 +580,49 @@ class ShortFiles {
 
   /// Where the next page starts, when more follow.
   final String? next;
+}
+
+/// What was kept since the first of some days, and on each.
+class Activity {
+  Activity.fromJson(Json json)
+    : all = Done.fromJson(_need(json, 'all')),
+      days = _list(json, 'days', Done.fromJson);
+
+  final Done all;
+  final List<Done> days;
+}
+
+/// What was kept in a span of time.
+class Done {
+  Done.fromJson(Json json)
+    : fromMs = _need(json, 'from_ms'),
+      versions = _need(json, 'versions'),
+      files = _need(json, 'files'),
+      added = _need(json, 'added'),
+      trashed = _need(json, 'trashed'),
+      path = switch (json['path']) {
+        null => null,
+        final path => WirePath.fromJson(path),
+      },
+      device = json['device'] as String?;
+
+  final int fromMs;
+
+  /// How many Versions were recorded, and of how many Files.
+  final int versions;
+  final int files;
+
+  /// How many Files were new, and how many went to the Trash.
+  final int added;
+  final int trashed;
+
+  /// The one File it is about, or the folder that holds them all.
+  final WirePath? path;
+
+  /// The key of the Device that recorded every Version, if one did.
+  final String? device;
+
+  bool get nothing => versions + added + trashed == 0;
 }
 
 /// A File, as `files` lists it.

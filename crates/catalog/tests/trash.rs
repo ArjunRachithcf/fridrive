@@ -353,7 +353,8 @@ async fn a_catalog_that_lost_files_from_the_trash_gets_them_back_when_opened() {
     drop(d);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "ALTER TABLE trash DROP COLUMN replaced;
+        "DROP INDEX trash_by_time;
+         ALTER TABLE trash DROP COLUMN replaced;
          UPDATE files SET path = NULL WHERE id NOT IN
              (SELECT id FROM files ORDER BY rowid DESC LIMIT 1);",
     )

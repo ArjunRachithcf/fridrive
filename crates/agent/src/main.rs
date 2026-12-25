@@ -10,17 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_protocol::{
-    Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList, AnswerQuestion,
-    Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DeviceEntry, DeviceList,
-    DeviceRemoved, FailingKind, FileList, FileVersions, GetFile, HELLO_WITHOUT_RANGE, Health,
-    Hello, HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line, ListFiles, Media, Need,
-    Newest, Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed,
-    REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice,
-    Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED,
-    SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles, ShortFilesPage, Skipped, SkippedPage,
-    Space, Status, Step, Stop, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus,
-    SyncStatus, TakenStore, Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor,
-    Watched, home, method, read_line, socket_path,
+    Activity, ActivitySince, Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList,
+    AnswerQuestion, Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DAYS_MOST,
+    DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileList, FileVersions, GetFile,
+    HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line,
+    ListFiles, Media, Need, Newest, Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind,
+    ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice,
+    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect,
+    RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
+    ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StoreAdded, StoreEntry,
+    StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
+    VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -165,6 +165,7 @@ impl Agent {
             method::STORES => self.stores().await,
             method::ALERTS => self.alert_list().await,
             method::SHORT_FILES => self.short_files(params).await,
+            method::ACTIVITY => self.activity(params).await,
             method::COST => self.cost(params).await,
             method::REMOVE_DEVICE => self.remove_device(params).await,
             method::RENAME_DEVICE => self.rename_device(params).await,
@@ -404,6 +405,39 @@ impl Agent {
             next: page.next,
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
+        })
+    }
+
+    /// What was kept, day by day (ADR 0026, point 24).
+    async fn activity(&self, params: Value) -> Result<Value, RpcError> {
+        let ActivitySince { days } = parse(params)?;
+        if days.is_empty() || days.len() > DAYS_MOST || !days.is_sorted() {
+            return Err(invalid(
+                Reason::BadParams,
+                format!("`days` are 1 to {DAYS_MOST} times, the earliest first"),
+            ));
+        }
+        let done = |done: fridrive_catalog::Done| Done {
+            from_ms: done.from_ms,
+            versions: done.versions,
+            files: done.files,
+            added: done.added,
+            trashed: done.trashed,
+            path: done.path,
+            device: done.device.map(|d| d.to_string()),
+        };
+        let here = self.here().await?;
+        // After a first walk that is every File.
+        let activity = tokio::task::spawn_blocking(move || {
+            here.catalog
+                .read(fridrive_catalog::Activity { starts: days })
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        to_value(Activity {
+            all: done(activity.all),
+            days: activity.spans.into_iter().map(done).collect(),
         })
     }
 

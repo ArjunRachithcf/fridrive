@@ -18,7 +18,7 @@ import 'panel.dart';
 import 'review.dart' show settling;
 import 'section.dart';
 import 'status_line.dart';
-import 'this_week.dart' show Beside, PageCard, PillBox;
+import 'cards.dart';
 import 'work.dart';
 
 /// Rules: how many Copies each File should have, and where; whether it is so;

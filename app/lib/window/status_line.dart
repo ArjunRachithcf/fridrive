@@ -16,6 +16,7 @@ class StatusLine {
     this.headline, [
     this.details = const [],
     this.notices = const [],
+    this.commands = const [],
   ]);
 
   /// [state] in words, as of [now].
@@ -24,6 +25,7 @@ class StatusLine {
       Tone.quiet,
       'Connecting',
       'Looking at how your files are',
+      ['This window fills in by itself once FriDrive answers.'],
     ),
     Down(:final why, :final since) => _down(
       why,
@@ -39,6 +41,9 @@ class StatusLine {
   final String headline;
   final List<String> details;
 
+  /// What to type in a terminal, each after what is said of it.
+  final List<(String, String)> commands;
+
   /// What there is to know or do, what matters most first.
   final List<Notice> notices;
 }
@@ -52,11 +57,17 @@ StatusLine _down(AgentFailure why, Duration silent) => switch (why) {
     'FriDrive is not running',
     'FriDrive is not running on this device',
     [
-      'Until it runs, it keeps no new versions or copies of your files here.',
-      'To run it now and at every login, type “fri service install” in a '
-          'terminal. This window then connects by itself.',
-      'If it should be running, type “fri status” in a terminal to see why it '
-          'is not.',
+      'Until it runs, it keeps no new versions or copies of your files here. '
+          'Your files themselves are as they are.',
+    ],
+    [],
+    [
+      (
+        'To run it now and at every login, type this in a terminal. This '
+            'window then connects by itself.',
+        'fri service install',
+      ),
+      ('If it should be running, this says why it is not:', 'fri status'),
     ],
   ),
   WrongProtocol(update: Update.agent) => const StatusLine(
@@ -107,9 +118,8 @@ StatusLine _live(Live live, DateTime now) {
         'No library yet',
         'This device has no library yet',
         [
-          'To make one, type “fri init” in a terminal. To join the library of '
-              'another device, type “fri invite” there, and “fri join” with '
-              'the ticket it shows here.',
+          'A library is all your files, on all your devices. Pick how this '
+              'device gets one. Each way is started in a terminal.',
         ],
       );
     case Health.stopped:
@@ -152,7 +162,10 @@ StatusLine _live(Live live, DateTime now) {
     ),
     _ => ('No problems', Tone.good),
   };
-  return StatusLine(tone, short, _headline(status), _copies(status), all);
+  return StatusLine(tone, short, _headline(status), _copies(status), all, [
+    if (status.files == 0 && status.filesShort == 0 && !status.ruleCatchingUp)
+      ('You add one in a terminal, by its name:', 'fri add ~/Documents'),
+  ]);
 }
 
 StatusLine _stopped(Status status) {
@@ -228,8 +241,7 @@ List<String> _copies(Status status) => [
   if (status.ruleCatchingUp)
     'What this window shows may be out of date until then.'
   else if (status.files == 0 && status.filesShort == 0)
-    'To keep the files of a folder, type “fri add” with the folder in a '
-        'terminal.'
+    'FriDrive keeps the files of the folders you give it.'
   else if (status.rule case final rule?)
     ruleInWords(rule)
   else
