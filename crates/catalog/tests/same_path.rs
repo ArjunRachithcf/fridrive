@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Answer, Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Files, Get, LibraryId, Listed,
-    Origin, OutlookOf, Question, ReviewQueue, Summary, VersionId, Versions,
+    Answer, Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, Files, FilesFrom, Get, LibraryId,
+    Listed, Origin, OutlookOf, Question, ReviewQueue, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -514,8 +514,20 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
     }
     // As an older Agent made it: one File to a path.
     let db = rusqlite::Connection::open(&path).unwrap();
+    let triggers: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for trigger in triggers {
+        db.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .unwrap();
+    }
     db.execute_batch(
         "PRAGMA foreign_keys = OFF;
+         DROP TABLE listed;
          DROP INDEX files_by_path_and_id;
          CREATE TABLE old_files (id BLOB PRIMARY KEY, path BLOB UNIQUE,
                                  added_at_ms INTEGER NOT NULL);
@@ -540,6 +552,20 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
         Some(f)
     );
     assert_eq!(contents(&catalog, f), vec![b"old".to_vec()]);
+    let newest = || {
+        let part = catalog
+            .read(FilesFrom {
+                after: None,
+                query: None,
+                trashed: false,
+                newest: true,
+                most: 9,
+                within: 9,
+            })
+            .unwrap();
+        part.files.iter().map(|l| l.file).collect::<Vec<_>>()
+    };
+    assert_eq!(newest(), [f], "it is listed as any is made now");
     let g = FileId::new();
     catalog
         .record(
@@ -553,6 +579,7 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
         .await
         .unwrap();
     assert_eq!(catalog.read(ReviewQueue).unwrap().len(), 1);
+    assert_eq!(newest(), [f, g]);
 }
 
 #[tokio::test]
