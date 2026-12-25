@@ -13,6 +13,8 @@ class Place {
     this.says, {
     required this.short,
     this.moving = false,
+    this.usable = true,
+    this.toMake = 0,
     this.device,
     this.store,
   });
@@ -26,6 +28,12 @@ class Place {
 
   /// Whether something goes there or comes from there right now.
   final bool moving;
+
+  /// Whether FriDrive can use it now.
+  final bool usable;
+
+  /// How many Copies it still gets.
+  final int toMake;
 
   /// The key of the Device it is, if it is one.
   final String? device;
@@ -89,6 +97,7 @@ Place _device(SyncStatus sync, Names names, DateTime now) {
     names.device(sync.device),
     says,
     short: short,
+    usable: sync.failing == null && sync.heldBack == null,
     moving: sync.catchingUp && sync.failing == null && sync.heldBack == null,
     device: sync.device,
   );
@@ -158,6 +167,8 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
       _ => 'last copy ${ago(store.lastCopyMs!, now)}',
     },
     moving: store.putting && store.failing == null,
+    usable: store.failing == null && !left,
+    toMake: store.copiesToPut,
     device: store.kind == StoreKind.vault ? names.self : null,
     store: store.kind == StoreKind.vault ? null : store,
   );

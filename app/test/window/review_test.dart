@@ -97,7 +97,7 @@ void main() {
       findsOne,
     );
     expect(find.textContaining('cannot be taken back'), findsOne);
-    expect(find.bySemanticsLabel('Review, 2 questions'), findsOne);
+    expect(find.bySemanticsLabel('Questions, 2 questions'), findsOne);
 
     // Each File is acted on by its id: the one here is opened, the other
     // got.
@@ -437,7 +437,7 @@ void main() {
     expect(find.textContaining('listed as plan (aaaaaaaa 2).odt'), findsOne);
     await tester.tap(find.text('Show versions'));
     await tester.pumpAndSettle();
-    expect(find.text('Versions'), findsOne);
+    expect(find.text('All files'), findsOne);
   });
 
   testWidgets('the arrows go from one to the next, and many are read as one '

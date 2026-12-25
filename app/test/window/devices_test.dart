@@ -63,7 +63,7 @@ void main() {
       calls: calls,
       size: const Size(1280, 1200),
     );
-    await tester.tap(find.text('Devices').first);
+    await tester.tap(find.text('Places').first);
     await tester.pumpAndSettle();
     await tester.pump(settling);
     return agent;
@@ -200,7 +200,7 @@ void main() {
     tester,
   ) async {
     final agent = await tester.show(library(), calls: FakeCalls());
-    await tester.tap(find.text('Devices').first);
+    await tester.tap(find.text('Places').first);
     await tester.pumpAndSettle();
     expect(find.byType(DevicesMap), findsOne);
     agent.value = library(const [], {
@@ -607,7 +607,7 @@ void main() {
         calls: FakeCalls(),
         clock: () => time,
       );
-      await tester.tap(find.text('Devices').first);
+      await tester.tap(find.text('Places').first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Let a device in'));
       await tester.pumpAndSettle();
@@ -655,7 +655,7 @@ void main() {
       Future<void> away() async {
         await tester.tap(find.text('This week').first);
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Devices').first);
+        await tester.tap(find.text('Places').first);
         await tester.pumpAndSettle();
       }
 
@@ -694,7 +694,7 @@ void main() {
       reduceMotion: true,
       calls: FakeCalls(),
     );
-    await tester.tap(find.text('Show under Devices'));
+    await tester.tap(find.text('Show under Places'));
     await tester.pumpAndSettle();
     expect(find.text('123-456'), findsOne);
   });

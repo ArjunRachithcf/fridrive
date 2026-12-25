@@ -58,10 +58,10 @@ void main() {
       for (final section in Section.values.reversed) {
         await tester.tap(find.text(section.label).first);
         await tester.pumpAndSettle();
-        // Search shows none, as in the design.
+        // Files shows none, as in the design.
         expect(
           title(section.label),
-          section == Section.search ? findsNothing : findsOne,
+          section == Section.files ? findsNothing : findsOne,
         );
       }
     });
@@ -95,19 +95,15 @@ void main() {
     expect(light.at(corner).computeLuminance(), greaterThan(0.6));
   });
 
-  testWidgets('with motion, trouble pulses and the cows walk in', (
-    tester,
-  ) async {
-    final agent = await tester.show(live());
-    await tester.pump(const Duration(milliseconds: 100));
+  testWidgets('with motion, the cows walk in and come to rest', (tester) async {
+    final agent = await tester.show(live({'files': 9}));
+    await tester.pump(const Duration(milliseconds: 600));
     expect(tester.hasRunningAnimations, isTrue, reason: 'the cows walk');
     await tester.pumpAndSettle();
+    // Nothing goes on moving, not even where something is wrong.
     agent.value = _down;
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 5));
-    expect(tester.hasRunningAnimations, isTrue, reason: 'the dot pulses');
-    agent.value = live();
     await tester.pumpAndSettle();
+    expect(tester.hasRunningAnimations, isFalse);
   });
 
   testWidgets('with reduced motion nothing moves', (tester) async {
@@ -116,16 +112,17 @@ void main() {
     final first = await tester.pixels();
     // The cow that leads is there from the first frame.
     final herd = tester.getRect(find.byType(Herd));
-    final spot = herd.topLeft + const Offset(606, 134) * (herd.width / 960);
-    expect(first.at(spot), Palette.dark.lead);
-    await tester.tap(find.text('Search'));
+    // On its back, right behind the shoulder.
+    final spot = herd.topLeft + const Offset(796, 62) * (herd.width / 960);
+    expect(first.at(spot), Palette.dark.ink);
+    await tester.tap(find.text('Files'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 1));
     expect(tester.hasRunningAnimations, isFalse);
   });
 
   for (final reduceMotion in [false, true]) {
-    testWidgets('Search and History move ${reduceMotion ? 'not at all' : ''}', (
+    testWidgets('Files moves ${reduceMotion ? 'not at all' : ''}', (
       tester,
     ) async {
       final calls = library();
@@ -143,7 +140,7 @@ void main() {
         if (!goesOn) await tester.pumpAndSettle();
       }
 
-      await tester.tap(find.text('Search'));
+      await tester.tap(find.text('Files'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(EditableText), 'lake');
       await moves('the file picked comes in');
@@ -160,6 +157,8 @@ void main() {
         'already_newest': true,
       });
       await tester.pumpAndSettle();
+      await tester.tap(find.text('All files'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Trash'));
       await moves('the thumb slides');
     });
@@ -167,12 +166,12 @@ void main() {
 
   testWidgets('high contrast has plain surfaces', (tester) async {
     await tester.show(live(), highContrast: true, reduceMotion: true);
-    expect(find.byType(RawImage), findsNothing);
     final pixels = await tester.pixels();
-    // Where the backdrop's sun and hill would show, and on the glass there.
+    // Where the light of the sky and the ground would show, and on surfaces
+    // there.
     expect(pixels.at(const Offset(900, 700)), Palette.dark.window);
     expect(
-      pixels.at(const Offset(1100, 85)),
+      pixels.at(const Offset(1100, 180)),
       pixels.at(const Offset(100, 600)),
     );
   });
@@ -192,7 +191,7 @@ void main() {
     expect(ring(), findsNothing);
 
     final reached = <String>[];
-    for (var i = 0; i < Section.values.length + 1; i++) {
+    for (var i = 0; i < Section.values.length + 2; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
       reached.add(focused());
@@ -201,7 +200,13 @@ void main() {
       'This week',
       for (final section in Section.values.skip(1)) section.label,
       'State: No problems',
+      'Find a file, or something to do',
     ]);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+    await tester.pump();
+    expect(focused(), 'State: No problems');
 
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
@@ -212,7 +217,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pump();
-    expect(title('Devices'), findsOne);
+    expect(title('Places'), findsOne);
   });
 
   testWidgets('a screen reader is told what is shown', (tester) async {
@@ -277,7 +282,7 @@ void main() {
       // Beside the navigation only where the lines stay long enough to read.
       expect(
         tester.getSize(find.byType(SectionPage)).width,
-        greaterThanOrEqualTo(min(size.width, 360 * textScale)),
+        greaterThanOrEqualTo(min(size.width - 32, 310 * textScale)),
       );
       // The arrows move the focus into the page, or scroll it.
       final page = find.byType(KeyScroll);
@@ -325,14 +330,13 @@ void main() {
       // Each round of Tab goes the same way, and what it reaches is seen.
       Future<List<FocusNode>> round() async {
         final reached = <FocusNode>[];
-        for (var i = 0; i < Section.values.length + 3 + 9; i++) {
+        for (var i = 0; i < Section.values.length + 4 + 9; i++) {
           await tester.sendKeyEvent(LogicalKeyboardKey.tab);
           await tester.pumpAndSettle();
           final at = FocusManager.instance.primaryFocus!;
-          expect(
-            (Offset.zero & size).expandToInclude(at.rect),
-            Offset.zero & size,
-          );
+          // By more than a scroll's rounding.
+          final window = (Offset.zero & size).inflate(0.01);
+          expect(window.expandToInclude(at.rect), window);
           reached.add(at);
         }
         return reached;
@@ -353,7 +357,7 @@ void main() {
     (Size(1280, 860), 2.0),
   ]) {
     testWidgets('at ${size.width} by ${size.height} and text times $textScale '
-        'Devices is whole', (tester) async {
+        'Places is whole', (tester) async {
       final agent = await tester.show(
         live(manyPlaces, manyNames),
         reduceMotion: true,
@@ -383,7 +387,7 @@ void main() {
     });
 
     testWidgets('at ${size.width} by ${size.height} and text times $textScale '
-        'Search, History and Review are whole', (tester) async {
+        'Files and Questions are whole', (tester) async {
       await tester.show(
         live({'stores': stores, 'files': 9}, names),
         reduceMotion: true,
@@ -402,12 +406,12 @@ void main() {
       reduceMotion: true,
       calls: library(),
     );
-    await tester.tap(find.text('Search'));
+    await tester.tap(find.text('Files'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(EditableText), 'lake');
     await tester.pumpAndSettle();
     final reached = <String>[];
-    for (var i = 0; i < 4; i++) {
+    for (var i = 0; i < 7; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pumpAndSettle();
       final ring = find.byWidgetPredicate(
@@ -421,13 +425,21 @@ void main() {
             : tester.widget<Pressable>(button).label,
       );
     }
-    expect(reached, ['the results', '4 versions', 'Show in folder', 'Open']);
+    expect(reached, [
+      'Do something',
+      'Library',
+      'Trash',
+      'the results',
+      '4 versions',
+      'Show in folder',
+      'Open',
+    ]);
   });
 
   testWidgets('a page that fits is no stop for the keyboard', (tester) async {
     await tester.show(live(), reduceMotion: true);
-    // The sections and the state, then the first section again.
-    for (var i = 0; i < Section.values.length + 2; i++) {
+    // The sections, the state and the bar, then the first section again.
+    for (var i = 0; i < Section.values.length + 3; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     }
     await tester.pump();
@@ -460,10 +472,11 @@ void main() {
     addTearDown(
       () => messenger.setMockDecodedMessageHandler<Object?>(channel, null),
     );
-    await tester.show(_down);
-    await tester.pump(const Duration(seconds: 2));
+    await tester.show(live({'files': 9}));
+    await tester.pump(const Duration(milliseconds: 600));
+    bool plain() => Look.of(tester.element(find.byType(Mark))).plain;
     expect(tester.hasRunningAnimations, isTrue);
-    expect(find.byType(RawImage), findsOne);
+    expect(plain(), isFalse);
 
     await messenger.handlePlatformMessage(
       channel.name,
@@ -473,7 +486,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(tester.hasRunningAnimations, isFalse);
-    expect(find.byType(RawImage), findsNothing);
+    expect(plain(), isTrue);
     debugDefaultTargetPlatformOverride = null;
   });
 }

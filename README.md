@@ -19,7 +19,7 @@ flutter test
 flutter run -d linux            # or macos
 ```
 
-It bundles the fonts [Inter](https://github.com/rsms/inter) and [Space Grotesk](https://github.com/floriankarsten/space-grotesk) under the SIL Open Font License; the licences are in `app/fonts/`.
+It bundles the fonts [Jost](https://github.com/indestructible-type/Jost) and [Red Hat Text](https://github.com/RedHatOfficial/RedHatFont) under the SIL Open Font License; the licences are in `app/fonts/`.
 
 ## Licence
 

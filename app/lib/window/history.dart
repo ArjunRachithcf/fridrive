@@ -4,142 +4,14 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
 import 'file_parts.dart';
 import 'notice.dart';
-import 'section.dart';
 import 'time_line.dart';
 import 'work.dart';
-
-/// History: the Versions of the File picked, and the Trash.
-class HistoryPage extends StatefulWidget {
-  const HistoryPage({
-    super.key,
-    required this.work,
-    required this.live,
-    required this.now,
-  });
-
-  final Work work;
-  final Live live;
-  final DateTime now;
-
-  @override
-  State<HistoryPage> createState() => _HistoryPageState();
-}
-
-class _HistoryPageState extends State<HistoryPage> {
-  @override
-  void initState() {
-    super.initState();
-    widget.work.showsTrash = false;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final HistoryPage(:work, :live, :now) = widget;
-    final trash = work.showsTrash;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 14,
-          runSpacing: 8,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(Section.history.label, style: Type.title),
-            ),
-            _Tabs(
-              const ['Versions', 'Trash'],
-              at: trash ? 1 : 0,
-              onPick: (at) => setState(() => work.showsTrash = at == 1),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        SwapIn(
-          key: ValueKey(trash),
-          child: trash
-              ? _Trash(work: work, now: now, onPick: work.showHistory)
-              : _Versions(work: work, live: live, now: now),
-        ),
-      ],
-    );
-  }
-}
-
-/// Two or more names side by side, the one shown on a thumb that slides.
-class _Tabs extends StatelessWidget {
-  const _Tabs(this.names, {required this.at, required this.onPick});
-  final List<String> names;
-  final int at;
-  final void Function(int) onPick;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final width = MediaQuery.textScalerOf(context).scale(96);
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: palette.card,
-        borderRadius: BorderRadius.circular(Corner.pill),
-        border: Border.all(color: palette.line),
-      ),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: AnimatedAlign(
-              alignment: Alignment(-1 + 2 * at / (names.length - 1), 0),
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : Motion.slide,
-              curve: Motion.over,
-              child: Container(
-                width: width,
-                decoration: BoxDecoration(
-                  color: palette.cardHi,
-                  borderRadius: BorderRadius.circular(Corner.pill),
-                  border: Border.all(color: palette.line2),
-                ),
-              ),
-            ),
-          ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final (i, name) in names.indexed)
-                Pressable(
-                  label: name,
-                  selected: i == at,
-                  radius: Corner.pill,
-                  onPress: () => onPick(i),
-                  child: Container(
-                    width: width,
-                    constraints: const BoxConstraints(minHeight: 30),
-                    alignment: Alignment.center,
-                    child: Text(
-                      name,
-                      style: Type.note.copyWith(
-                        fontWeight: i == at ? FontWeight.w600 : null,
-                        color: i == at ? palette.fg : palette.fg2,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
 
 /// Words where there is nothing to show, with what to do.
 class _Message extends StatelessWidget {
@@ -149,19 +21,19 @@ class _Message extends StatelessWidget {
   final Widget? action;
 
   @override
-  Widget build(BuildContext context) => Glass(
-    radius: Corner.mainCard,
+  Widget build(BuildContext context) => Surface(
+    radius: Corner.panel,
     padding: const EdgeInsets.fromLTRB(24, 22, 24, 22),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(title, style: Type.headline),
+        Text(title, style: Type.title),
         const SizedBox(height: 4),
         SizedBox(
           width: double.infinity,
           child: Text(
             details,
-            style: TextStyle(color: Look.of(context).palette.fg2),
+            style: TextStyle(color: Look.of(context).palette.muted),
           ),
         ),
         if (action case final action?) ...[const SizedBox(height: 14), action],
@@ -170,17 +42,23 @@ class _Message extends StatelessWidget {
   );
 }
 
-class _Versions extends StatefulWidget {
-  const _Versions({required this.work, required this.live, required this.now});
+/// The Versions of the File picked, on a line of time.
+class VersionsCard extends StatefulWidget {
+  const VersionsCard({
+    super.key,
+    required this.work,
+    required this.live,
+    required this.now,
+  });
   final Work work;
   final Live live;
   final DateTime now;
 
   @override
-  State<_Versions> createState() => _VersionsState();
+  State<VersionsCard> createState() => _VersionsCardState();
 }
 
-class _VersionsState extends State<_Versions> {
+class _VersionsCardState extends State<VersionsCard> {
   /// The id of the Version picked; the newest, whichever that is, if none.
   String? _version;
 
@@ -194,19 +72,9 @@ class _VersionsState extends State<_Versions> {
       final find = WordButton(
         'Find a file',
         main: true,
-        radius: Corner.pill,
-        height: 36,
-        onPress: () => _work.go(Section.search),
+        onPress: () => _work.showFiles(FilesView.library),
       );
       final file = picked.file;
-      if (picked.id == null) {
-        return _Message(
-          'Pick a file to see its versions',
-          'FriDrive keeps a version each time a file is saved. Find a file, '
-              'then press the number of its versions.',
-          action: find,
-        );
-      }
       if (picked.gone) {
         return _Message(
           'This file is no longer in your library',
@@ -223,8 +91,6 @@ class _VersionsState extends State<_Versions> {
                 action: WordButton(
                   'Try again',
                   main: true,
-                  radius: Corner.pill,
-                  height: 36,
                   onPress: picked.refresh,
                 ),
               );
@@ -272,67 +138,31 @@ class _VersionsState extends State<_Versions> {
               setState(() => _version = null);
             }
           };
-    final note = Type.note.copyWith(color: palette.fg2);
+    final note = Type.small.copyWith(color: palette.muted);
     final holders = names.all(version.stores ?? const {});
-    return Glass(
-      radius: Corner.mainCard,
+    return Surface(
+      radius: Corner.panel,
       padding: const EdgeInsets.fromLTRB(24, 20, 24, 22),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _Tile(path),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      nameOf(path),
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    Text(
-                      [
-                        'In ${folderNameOf(path)}',
-                        // Another file took its name on another Device.
-                        if (path.display != file.path.display)
-                          'called ${nameOf(file.path)} in your library',
-                        if (file.trashedMs case final ms?)
-                          'in the Trash since ${mid(moment(ms, widget.now))}'
-                        else if (file.onDisk == null &&
-                            Possible.known(versions.last))
-                          'not on this device',
-                      ].join(', '),
-                      style: note,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              Pressable(
-                label: 'Pick another file',
-                radius: 16,
-                onPress: () => _work.go(Section.search),
-                child: Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: palette.card,
-                    border: Border.all(color: palette.line),
-                  ),
-                  child: Center(
-                    child: ShapeIcon(
-                      Shapes.search,
-                      size: 15,
-                      color: palette.fg,
-                    ),
-                  ),
-                ),
+              Text(nameOf(path), style: Type.title),
+              const SizedBox(height: 2),
+              Text(
+                [
+                  'In ${folderNameOf(path)}',
+                  // Another file took its name on another Device.
+                  if (path.display != file.path.display)
+                    'called ${nameOf(file.path)} in your library',
+                  if (file.trashedMs case final ms?)
+                    'in the Trash since ${mid(moment(ms, widget.now))}'
+                  else if (file.onDisk == null && Possible.known(versions.last))
+                    'not on this device',
+                ].join(', '),
+                style: note,
               ),
             ],
           ),
@@ -353,27 +183,27 @@ class _VersionsState extends State<_Versions> {
           _Beside(
             sheet: Container(
               width: 220,
-              height: 150,
+              height: 176,
               decoration: BoxDecoration(
-                color: palette.card,
+                color: palette.well,
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Center(child: Sheet(version.path, width: 84)),
+              child: Center(child: Sheet(version.path, width: 104)),
             ),
             details: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(when(at), style: Type.headline),
+                Text(when(at), style: Type.title),
                 if (version.device case final device?) ...[
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      ShapeIcon(Shapes.devices, size: 16, color: palette.fg2),
+                      ShapeIcon(Shapes.device, size: 16, color: palette.muted),
                       const SizedBox(width: 8),
                       Flexible(
                         child: Text(
                           names.savedOn(device),
-                          style: TextStyle(color: palette.fg2),
+                          style: TextStyle(color: palette.muted),
                         ),
                       ),
                     ],
@@ -392,9 +222,9 @@ class _VersionsState extends State<_Versions> {
                         ),
                         decoration: BoxDecoration(
                           color: palette.accentSoft,
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(Corner.pill),
                         ),
-                        child: Text(change, style: Type.note),
+                        child: Text(change, style: Type.small),
                       ),
                   ],
                 ),
@@ -415,18 +245,14 @@ class _VersionsState extends State<_Versions> {
                     ? 'Current'
                     : '${at == last && can.trashed ? 'Put back' : 'Restore'} '
                           'the version of ${mid(when(at))}',
-                keys: '↵',
+                keys: 'Enter',
                 main: true,
-                radius: Corner.pill,
-                height: 36,
                 onPress: restore,
               ),
               if (can.copy(version))
                 WordButton(
                   'Get a copy',
                   label: 'Get a copy of the version of ${mid(when(at))}',
-                  radius: Corner.pill,
-                  height: 36,
                   onPress: busy ? null : () => _work.copy(file, version),
                 ),
             ],
@@ -495,43 +321,6 @@ List<String> changes(List<VersionEntry> versions, int at) {
   ];
 }
 
-/// The ending of a File's name on a small tile.
-class _Tile extends StatelessWidget {
-  const _Tile(this.path);
-  final WirePath path;
-
-  @override
-  Widget build(BuildContext context) {
-    final name = nameOf(path);
-    final dot = name.lastIndexOf('.');
-    final ending = dot <= 0 ? '' : name.substring(dot + 1).toUpperCase();
-    return ExcludeSemantics(
-      child: Container(
-        width: 30,
-        height: 36,
-        padding: const EdgeInsets.fromLTRB(2, 0, 2, 4),
-        alignment: Alignment.bottomCenter,
-        decoration: BoxDecoration(
-          color: Look.of(context).palette.accentBg,
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: ending.length > 5
-            ? null
-            : FittedBox(
-                child: Text(
-                  ending,
-                  style: const TextStyle(
-                    fontSize: 9,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFFFFFFFF),
-                  ),
-                ),
-              ),
-      ),
-    );
-  }
-}
-
 /// The sheet, what is told of it and what to do, in a row, or under each
 /// other where there is no room.
 class _Beside extends StatelessWidget {
@@ -582,17 +371,17 @@ class _Beside extends StatelessWidget {
   );
 }
 
-class _Trash extends StatefulWidget {
-  const _Trash({required this.work, required this.now, required this.onPick});
+/// The Files in the Trash.
+class TrashList extends StatefulWidget {
+  const TrashList({super.key, required this.work, required this.now});
   final Work work;
   final DateTime now;
-  final void Function(String file) onPick;
 
   @override
-  State<_Trash> createState() => _TrashState();
+  State<TrashList> createState() => _TrashListState();
 }
 
-class _TrashState extends State<_Trash> {
+class _TrashListState extends State<TrashList> {
   @override
   void initState() {
     super.initState();
@@ -608,13 +397,7 @@ class _TrashState extends State<_Trash> {
     builder: (context, _) {
       final trash = widget.work.trash;
       final files = trash.files;
-      final again = WordButton(
-        'Try again',
-        main: true,
-        radius: Corner.pill,
-        height: 36,
-        onPress: trash.refresh,
-      );
+      final again = WordButton('Try again', main: true, onPress: trash.refresh);
       if (files.isEmpty) {
         return switch (trash) {
           _ when trash.failure != null => _Message(
@@ -659,7 +442,7 @@ class _TrashState extends State<_Trash> {
                       child: _Thrown(
                         file,
                         now: widget.now,
-                        onPick: () => widget.onPick(file.id),
+                        onPick: () => widget.work.showHistory(file.id),
                         // Its contents are on another Device or place: its
                         // history says how to get them.
                         onPutBack:
@@ -678,8 +461,6 @@ class _TrashState extends State<_Trash> {
                     : WordButton(
                         trash.reading ? 'Reading…' : 'Show more',
                         label: 'Show more files in the Trash',
-                        radius: Corner.pill,
-                        height: 36,
                         onPress: trash.showMore,
                       ),
               ],
@@ -721,9 +502,9 @@ class _Thrown extends StatelessWidget {
               Container(
                 height: 130,
                 decoration: BoxDecoration(
-                  color: palette.card,
+                  color: palette.well,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: palette.line),
+                  border: Border.all(color: palette.panelEdge),
                 ),
                 child: Center(child: Sheet(file.path, width: 70)),
               ),
@@ -732,16 +513,13 @@ class _Thrown extends StatelessWidget {
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: Type.note.copyWith(fontWeight: FontWeight.w500),
+                style: Type.small.copyWith(fontWeight: FontWeight.w500),
               ),
               Text(
                 file.placeholder ? '$since · Not here' : since,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: Type.smallest.copyWith(
-                  fontSize: 11.5,
-                  color: palette.fg3,
-                ),
+                style: Type.tiny.copyWith(color: palette.muted),
               ),
             ],
           ),
@@ -759,13 +537,13 @@ class _Thrown extends StatelessWidget {
                 height: 30,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: palette.accentBg,
+                  color: palette.accent,
                 ),
                 child: Center(
                   child: ShapeIcon(
                     Shapes.back,
                     size: 14,
-                    color: const Color(0xFFFFFFFF),
+                    color: palette.onAccent,
                   ),
                 ),
               ),

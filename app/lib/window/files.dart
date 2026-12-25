@@ -6,7 +6,7 @@ library;
 import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../agent/failure.dart';
 import '../agent/link.dart';
@@ -161,6 +161,21 @@ class Found extends _Asked {
     _files = files;
     _next = next;
     _told();
+  }
+}
+
+/// The field over Files: what is typed to search for, kept while other
+/// sections are shown.
+class FileSearch {
+  final text = TextEditingController();
+  final focus = FocusNode();
+
+  /// Told of the keys pressed in the field, while results are shown.
+  FocusOnKeyEventCallback? onKey;
+
+  void dispose() {
+    text.dispose();
+    focus.dispose();
   }
 }
 

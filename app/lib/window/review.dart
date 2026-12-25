@@ -1,14 +1,13 @@
 import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
@@ -18,8 +17,6 @@ import 'notice.dart';
 import 'section.dart';
 import 'told_pills.dart';
 import 'work.dart';
-
-bool get _isMac => defaultTargetPlatform == TargetPlatform.macOS;
 
 /// How long a question is shown before it can be answered: a key pressed for
 /// the one before, or for how this one was, answers nothing. An answer is
@@ -173,7 +170,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
           : position.animateTo(
               position.maxScrollExtent,
               duration: Motion.quick,
-              curve: Motion.curve,
+              curve: Motion.out,
             );
     } else if (_new) {
       _say('Not answered. Look at the two files, then press again');
@@ -199,7 +196,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final at = _questions.at;
     switch (event.logicalKey) {
       case LogicalKeyboardKey.digit1
-          when _isMac ? keys.isMetaPressed : keys.isControlPressed:
+          when isMac ? keys.isMetaPressed : keys.isControlPressed:
         // Held down, a key answers once.
         if (event is KeyDownEvent) _answer(oneFile: true);
       case _ when !node.hasPrimaryFocus:
@@ -233,7 +230,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
           children: [
             Semantics(
               header: true,
-              child: Text(Section.review.label, style: Type.title),
+              child: Text(Section.questions.label, style: Type.title),
             ),
             if (_shown != null) _Strip(_questions),
           ],
@@ -284,7 +281,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
             foregroundPainter: focused
                 ? FocusRing(palette.accent, radius: _corner)
                 : null,
-            child: Glass(
+            child: Surface(
               radius: _corner,
               padding: EdgeInsets.zero,
               child: ClipRRect(
@@ -303,10 +300,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                               child: Text(
                                 _asks(question),
                                 textAlign: TextAlign.center,
-                                style: Type.headline.copyWith(
-                                  fontSize: 24,
-                                  letterSpacing: -0.4,
-                                ),
+                                style: Type.title,
                               ),
                             ),
                             const SizedBox(height: 8),
@@ -332,7 +326,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                                     ? 'FriDrive did not say more about the '
                                           'two files.'
                                     : 'Reading the two files…',
-                                style: TextStyle(color: palette.fg2),
+                                style: TextStyle(color: palette.muted),
                               ),
                               if (failed) ...[
                                 const SizedBox(height: 12),
@@ -367,8 +361,8 @@ class _ReviewScreenState extends State<ReviewScreen> {
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
       decoration: BoxDecoration(
-        color: palette.card,
-        border: Border(top: BorderSide(color: palette.line)),
+        color: palette.well,
+        border: Border(top: BorderSide(color: palette.panelEdge)),
       ),
       child: Wrap(
         alignment: WrapAlignment.spaceBetween,
@@ -379,7 +373,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
           Text(
             _place(),
             semanticsLabel: 'Question ${_place()}',
-            style: Type.small.copyWith(color: palette.fg3),
+            style: Type.small.copyWith(color: palette.muted),
           ),
           Wrap(
             spacing: 6,
@@ -388,15 +382,13 @@ class _ReviewScreenState extends State<ReviewScreen> {
                 ? [
                     WordButton(
                       'One file',
-                      height: 32,
-                      keys: _isMac ? '⌘1' : 'Ctrl 1',
+                      keys: isMac ? '⌘1' : 'Ctrl 1',
                       early: _new,
                       onPress: ready ? () => _answer(oneFile: true) : null,
                     ),
                     WordButton(
                       'Two files',
-                      height: 32,
-                      keys: '↵',
+                      keys: 'Enter',
                       main: true,
                       early: _new,
                       onPress: ready ? () => _answer(oneFile: false) : null,
@@ -405,8 +397,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
                 : [
                     WordButton(
                       more ? 'Next question' : 'Done',
-                      height: 32,
-                      keys: '↵',
+                      keys: 'Enter',
                       main: true,
                       onPress: _questions.next,
                     ),
@@ -417,7 +408,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     );
   }
 
-  static const _corner = 28.0;
+  static const _corner = Corner.stage;
 }
 
 /// The questions around the one shown, to go to each.
@@ -436,9 +427,9 @@ class _Strip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(5),
       decoration: BoxDecoration(
-        color: palette.card,
+        color: palette.well,
         borderRadius: BorderRadius.circular(Corner.pill),
-        border: Border.all(color: palette.line),
+        border: Border.all(color: palette.panelEdge),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -454,7 +445,7 @@ class _Strip extends StatelessWidget {
               onPress: () => questions.show(i),
               child: CustomPaint(
                 painter: i == questions.at
-                    ? Halo(palette.accentSoft, radius: 15, width: 3)
+                    ? Halo(palette.selected, radius: 15, width: 3)
                     : null,
                 child: Container(
                   width: 30,
@@ -462,20 +453,20 @@ class _Strip extends StatelessWidget {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: i == questions.at
-                        ? palette.accentBg
+                        ? palette.accent
                         : how == Asking.waiting
-                        ? palette.cardHi
-                        : palette.greenSoft,
+                        ? palette.well
+                        : palette.goodSoft,
                   ),
                   child: Center(
                     child: ShapeIcon(
                       how == Asking.waiting ? Shapes.pair : Shapes.check,
                       size: 14,
                       color: i == questions.at
-                          ? const Color(0xFFFFFFFF)
+                          ? palette.onAccent
                           : how == Asking.waiting
-                          ? palette.fg2
-                          : palette.green,
+                          ? palette.muted
+                          : palette.good,
                     ),
                   ),
                 ),
@@ -649,7 +640,7 @@ class _Asked extends StatelessWidget {
               'name.',
               key: note,
               textAlign: TextAlign.center,
-              style: Type.note.copyWith(color: palette.fg2),
+              style: Type.small.copyWith(color: palette.muted),
             ),
           ],
         );
@@ -693,7 +684,7 @@ class _Side extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = Type.small.copyWith(color: palette.fg3);
+    final quiet = Type.small.copyWith(color: palette.muted);
     final can = Possible(file, of.live);
     final version = file.versions.lastOrNull;
     final here = can.current != null && can.current == version?.id
@@ -707,7 +698,7 @@ class _Side extends StatelessWidget {
         Container(
           height: 212,
           decoration: BoxDecoration(
-            color: palette.card,
+            color: palette.well,
             borderRadius: BorderRadius.circular(18),
           ),
           child: Stack(
@@ -715,7 +706,7 @@ class _Side extends StatelessWidget {
               Center(
                 child: Transform.rotate(
                   angle: tilted ? -3 * pi / 180 : 0,
-                  child: Sheet(file.path, width: 124),
+                  child: Sheet(file.path, width: 118),
                 ),
               ),
               if (newest.trashed)
@@ -729,7 +720,7 @@ class _Side extends StatelessWidget {
         Text(
           device,
           textAlign: TextAlign.center,
-          style: Type.label.copyWith(fontWeight: FontWeight.w600),
+          style: Type.small.copyWith(fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 2),
         Text(
@@ -772,26 +763,23 @@ class _Check extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: same ? palette.greenSoft : palette.amberSoft,
-        borderRadius: BorderRadius.circular(Corner.card),
+        color: same ? palette.goodSoft : palette.warnSoft,
+        borderRadius: BorderRadius.circular(Corner.panel),
       ),
       child: Text.rich(
         TextSpan(
           children: [
             TextSpan(
               text: '$value ',
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                color: same ? palette.green : palette.amber,
-              ),
+              style: TextStyle(fontWeight: FontWeight.w700),
             ),
             TextSpan(
               text: label,
-              style: TextStyle(color: palette.fg2),
+              style: TextStyle(color: palette.muted),
             ),
           ],
         ),
-        style: Type.note,
+        style: Type.small,
       ),
     );
   }
@@ -812,7 +800,7 @@ class _Outcome extends StatelessWidget {
         const SizedBox(height: 2),
         Text(
           does,
-          style: Type.note.copyWith(color: Look.of(context).palette.fg2),
+          style: Type.small.copyWith(color: Look.of(context).palette.muted),
         ),
       ],
     ),
@@ -833,7 +821,7 @@ class _Settled extends StatelessWidget {
     children: [
       Text(
         answered ? 'You answered this one' : 'This question was settled',
-        style: Type.cardTitle,
+        style: Type.heading,
       ),
       const SizedBox(height: 4),
       Text(
@@ -848,7 +836,7 @@ class _Settled extends StatelessWidget {
                 : 'They are not one file.',
         ].join(' '),
         textAlign: TextAlign.center,
-        style: TextStyle(color: Look.of(context).palette.fg2),
+        style: TextStyle(color: Look.of(context).palette.muted),
       ),
     ],
   );
@@ -862,8 +850,8 @@ class _Words extends StatelessWidget {
   final bool herd;
 
   @override
-  Widget build(BuildContext context) => Glass(
-    radius: 28,
+  Widget build(BuildContext context) => Surface(
+    radius: Corner.stage,
     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 80),
     child: Column(
       children: [
@@ -871,10 +859,10 @@ class _Words extends StatelessWidget {
           const SizedBox(width: 320, child: Herd(home: 4)),
           const SizedBox(height: 14),
         ],
-        Text(title, textAlign: TextAlign.center, style: Type.headline),
+        Text(title, textAlign: TextAlign.center, style: Type.title),
         if (action case (final what, final go)?) ...[
           const SizedBox(height: 14),
-          WordButton(what, radius: Corner.pill, height: 36, onPress: go),
+          WordButton(what, onPress: go),
         ],
       ],
     ),

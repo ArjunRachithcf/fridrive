@@ -239,82 +239,137 @@ List<String> _copies(Status status) => [
 
 extension ToneColour on Palette {
   Color of(Tone tone) => switch (tone) {
-    Tone.good => green,
-    Tone.quiet => fg3,
-    Tone.waiting => amber,
+    Tone.good => good,
+    Tone.quiet => muted,
+    Tone.waiting => warn,
     Tone.asks => accent,
-    Tone.trouble => red,
+    Tone.trouble => bad,
   };
 }
 
-/// The dot that stands for a [Tone], pulsing when in trouble.
-class StatusDot extends StatefulWidget {
-  const StatusDot(this.tone, {super.key, this.still = false});
+/// The mark that stands for a [Tone]: a shape of its own for each, so that
+/// colour is never the only sign.
+class ToneMark extends StatelessWidget {
+  const ToneMark(this.tone, {super.key, this.size = 16});
   final Tone tone;
-
-  /// Never pulses, as one of many.
-  final bool still;
+  final double size;
 
   @override
-  State<StatusDot> createState() => _StatusDotState();
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.square(size),
+    painter: _MarkPainter(tone, Look.of(context).palette),
+  );
 }
 
-class _StatusDotState extends State<StatusDot>
-    with SingleTickerProviderStateMixin {
-  late final _pulse = AnimationController(vsync: this, duration: Motion.pulse);
+class _MarkPainter extends CustomPainter {
+  const _MarkPainter(this.tone, this.palette);
+  final Tone tone;
+  final Palette palette;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _set();
+  void paint(Canvas canvas, Size size) {
+    canvas.scale(size.width / 16);
+    final color = palette.of(tone);
+    final fill = Paint()..color = color;
+    Paint line(Color color, [double width = 1.8]) => Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    const middle = Offset(8, 8);
+    switch (tone) {
+      case Tone.good:
+        canvas
+          ..drawCircle(middle, 7.2, fill)
+          ..drawPath(
+            Path()
+              ..moveTo(4.7, 8.3)
+              ..lineTo(6.9, 10.5)
+              ..lineTo(11.2, 5.8),
+            line(palette.surface),
+          );
+      case Tone.quiet:
+        canvas.drawCircle(middle, 6.3, line(color));
+      case Tone.waiting:
+        canvas
+          ..drawCircle(middle, 6.3, line(color))
+          ..drawPath(
+            Path()
+              ..moveTo(8, 4.7)
+              ..lineTo(8, 8)
+              ..lineTo(10.3, 9.5),
+            line(color),
+          );
+      case Tone.trouble:
+        final sign = Path()
+          ..moveTo(8, 1.2)
+          ..lineTo(15.4, 14.2)
+          ..lineTo(0.6, 14.2)
+          ..close();
+        canvas
+          ..drawPath(sign, fill)
+          ..drawPath(sign, line(color, 1))
+          ..drawPath(
+            Path()
+              ..moveTo(8, 6)
+              ..lineTo(8, 9.8)
+              ..moveTo(8, 12)
+              ..lineTo(8, 12.2),
+            line(palette.surface),
+          );
+      case Tone.asks:
+        canvas
+          ..drawRRect(
+            RRect.fromLTRBR(1, 1, 15, 15, const Radius.circular(4)),
+            fill,
+          )
+          ..drawPath(
+            Path()
+              ..moveTo(6.2, 6.3)
+              ..arcToPoint(
+                const Offset(9.1, 7.9),
+                radius: const Radius.circular(1.9),
+                largeArc: true,
+              )
+              ..quadraticBezierTo(8, 8.7, 8, 9.4)
+              ..moveTo(8, 11.9)
+              ..lineTo(8, 12.1),
+            line(palette.surface, 1.7),
+          );
+    }
   }
 
   @override
-  void didUpdateWidget(StatusDot old) {
-    super.didUpdateWidget(old);
-    _set();
-  }
+  bool shouldRepaint(_MarkPainter old) =>
+      tone != old.tone || palette != old.palette;
+}
 
-  void _set() {
-    final pulses =
-        !widget.still &&
-        widget.tone == Tone.trouble &&
-        !MediaQuery.disableAnimationsOf(context);
-    if (pulses == _pulse.isAnimating) return;
-    pulses ? _pulse.repeat() : _pulse.reset();
-  }
+/// [child] with the mark of [tone] beside its first line, which is of
+/// [style].
+class Marked extends StatelessWidget {
+  const Marked(this.tone, {super.key, this.style, required this.child});
+  final Tone tone;
 
-  @override
-  void dispose() {
-    _pulse.dispose();
-    super.dispose();
-  }
+  /// That of the text around unless given.
+  final TextStyle? style;
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return RepaintBoundary(
-      child: CustomPaint(
-        size: const Size.square(7),
-        painter: _DotPainter(_pulse, palette.of(widget.tone)),
-      ),
+    final style = DefaultTextStyle.of(context).style.merge(this.style);
+    final line =
+        MediaQuery.textScalerOf(context).scale(style.fontSize!) * style.height!;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(top: line > 16 ? (line - 16) / 2 : 0),
+          child: ToneMark(tone),
+        ),
+        const SizedBox(width: 10),
+        Expanded(child: child),
+      ],
     );
   }
-}
-
-class _DotPainter extends CustomPainter {
-  _DotPainter(this.pulse, this.color) : super(repaint: pulse);
-  final Animation<double> pulse;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) => canvas.drawCircle(
-    size.center(Offset.zero),
-    size.width / 2,
-    Paint()
-      ..color = color.withValues(alpha: color.a * Motion.pulsing(pulse.value)),
-  );
-
-  @override
-  bool shouldRepaint(_DotPainter old) => color != old.color;
 }

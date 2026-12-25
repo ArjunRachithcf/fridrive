@@ -1,239 +1,498 @@
-/// The control centre design as values: colours, type, sizes and motion.
+/// The design of `docs/design/app` as values: colours, type, sizes and
+/// motion.
 library;
-
-import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/widgets.dart';
 
-/// The colours of one theme. Each surface is translucent and lies on
-/// [window] with the backdrop's colours showing through.
+/// The colours of one look, all drawn from the black, the white and the blue.
 class Palette {
   const Palette._({
     required this.brightness,
-    required this.fg,
-    required this.fg2,
-    required this.fg3,
-    required this.line,
-    required this.line2,
-    required this.window,
-    required this.glass,
-    required this.card,
-    required this.cardHi,
-    required this.hi,
+    required this.text,
+    required this.muted,
+    required this.disabled,
+    required this.edge,
     required this.accent,
-    required this.accentBg,
+    required this.accentStrong,
     required this.accentSoft,
-    required this.lead,
+    required this.onAccent,
+    required this.button,
+    required this.buttonHover,
+    required this.onButton,
+    required this.hover,
+    required this.selected,
+    required this.good,
+    required this.goodSoft,
+    required this.warn,
+    required this.warnSoft,
+    required this.bad,
+    required this.badSoft,
+    required this.surface,
+    required this.scrim,
+    required this.window,
+    required this.clear,
+    required this.overcast,
+    required this.panel,
+    required this.panelSolid,
+    required this.panelEdge,
+    required this.panelShine,
+    required this.well,
+    required this.slabTop,
+    required this.slab,
+    required this.slabShine,
+    required this.slabEdge,
+    required this.onSlab,
+    required this.onSlabMuted,
+    required this.slabLight,
     required this.ink,
-    required this.green,
-    required this.greenSoft,
-    required this.red,
-    required this.redBg,
-    required this.redSoft,
-    required this.amber,
-    required this.amberSoft,
-    required this.track,
-    required this.node,
-    required this.shadow,
-    required this.art1,
-    required this.art2,
-    required this.artOpacity,
+    required this.paper,
+    required this.paperEdge,
+    required this.fieldInk,
+    required this.onFieldInk,
+    required this.fieldInk2,
+    required this.onFieldInk2,
+    required this.fieldPale,
+    required this.onFieldPale,
+    required this.fieldMist,
+    required this.onFieldMist,
+    required this.shadowLow,
+    required this.shadowHigh,
+    required this.shadowSlab,
+    required this.shadowPaper,
   });
 
   final Brightness brightness;
 
-  /// Text: the main, the second and the quietest.
-  final Color fg, fg2, fg3;
+  /// Words: the main ones, the quieter ones, and those of what is turned off.
+  final Color text, muted, disabled;
 
-  /// The edges of surfaces, and stronger ones.
-  final Color line, line2;
+  /// The boundary of something to type in.
+  final Color edge;
 
-  /// Behind everything.
+  /// The blue of the one thing to do, the same pressed or pointed at, and as
+  /// a ground for words; [onAccent] goes on the first two.
+  final Color accent, accentStrong, accentSoft, onAccent;
+
+  /// Every other button.
+  final Color button, buttonHover, onButton;
+
+  /// Over what is pointed at, and under what is picked.
+  final Color hover, selected;
+
+  /// Well, waiting and in trouble, each also as a ground for words.
+  final Color good, goodSoft, warn, warnSoft, bad, badSoft;
+
+  /// What is typed on; also words on [bad].
+  final Color surface;
+
+  /// Over the window while something is asked over it.
+  final Color scrim;
+
+  /// The window under the light, and that light by the weather: grey when
+  /// something is wrong.
   final Color window;
+  final Sky clear, overcast;
 
-  /// Surfaces: the navigation and the main cards, the cards on the page, and
-  /// what stands out on those.
-  final Color glass, card, cardHi;
+  /// A surface that floats on the light, the same where it must hide what is
+  /// under it, its edge, and the light along its top.
+  final Color panel, panelSolid, panelEdge, panelShine;
 
-  /// The light along a surface's top edge.
-  final Color hi;
+  /// A sunk area inside a surface.
+  final Color well;
 
-  /// Links, icons and focus; white text goes on [accentBg].
-  final Color accent, accentBg, accentSoft;
+  /// A drive's face, lit from above, and what is on it.
+  final Color slabTop, slab, slabShine, slabEdge;
+  final Color onSlab, onSlabMuted, slabLight;
 
-  /// The cow that leads, and the legs of the others.
-  final Color lead, ink;
+  /// The herd, the chalet and the cables.
+  final Color ink;
 
-  /// Well, in trouble, and waiting. White text goes on [redBg].
-  final Color green, greenSoft, red, redBg, redSoft, amber, amberSoft;
+  /// A File as a sheet; what is on it is the same in either look.
+  final Color paper, paperEdge;
+  static const paperInk = Color(0xFF1F3A63);
+  static const paperText = Color(0xFF17171A);
+  static const paperMuted = Color(0xFF5B5B62);
 
-  /// The empty part of a bar.
-  final Color track;
+  /// Large flat fields whose tone says what they are: this Device and what
+  /// is wrong, the other Devices, a place in another location, and what is
+  /// calm. What asks is [fieldBlue].
+  final Color fieldInk, onFieldInk, fieldInk2, onFieldInk2;
+  final Color fieldPale, onFieldPale, fieldMist, onFieldMist;
+  static const fieldBlue = Color(0xFF2F5FB0);
+  static const onFieldBlue = Color(0xFFFFFFFF);
 
-  /// A circle in the picture of the devices, on the lines that meet there.
-  final Color node;
-
-  final Color shadow;
-
-  /// The backdrop's shapes, and how much of them shows.
-  final Color art1, art2;
-  final double artOpacity;
-
-  static const dark = Palette._(
-    brightness: Brightness.dark,
-    fg: Color(0xFFF5F5F7),
-    fg2: Color.fromRGBO(235, 235, 245, 0.72),
-    fg3: Color.fromRGBO(235, 235, 245, 0.6),
-    line: Color.fromRGBO(255, 255, 255, 0.1),
-    line2: Color.fromRGBO(255, 255, 255, 0.18),
-    window: Color(0xFF141416),
-    glass: Color.fromRGBO(38, 38, 42, 0.6),
-    card: Color.fromRGBO(255, 255, 255, 0.055),
-    cardHi: Color.fromRGBO(255, 255, 255, 0.1),
-    hi: Color.fromRGBO(255, 255, 255, 0.12),
-    accent: Color(0xFF8DB2EE),
-    accentBg: Color(0xFF3A6FC4),
-    accentSoft: Color.fromRGBO(91, 139, 214, 0.24),
-    lead: Color(0xFF5B8BD6),
-    ink: Color(0xFFF5F5F7),
-    green: Color(0xFFA3D184),
-    greenSoft: Color.fromRGBO(140, 192, 107, 0.16),
-    red: Color(0xFFFF8A7E),
-    redBg: Color(0xFFD2372C),
-    redSoft: Color.fromRGBO(255, 107, 94, 0.14),
-    amber: Color(0xFFF2BD5E),
-    amberSoft: Color.fromRGBO(242, 185, 87, 0.15),
-    track: Color.fromRGBO(255, 255, 255, 0.08),
-    node: Color(0xFF222226),
-    shadow: Color.fromRGBO(0, 0, 0, 0.45),
-    art1: Color(0xFF3A6FC4),
-    art2: Color(0xFF4F7F3A),
-    artOpacity: 0.42,
-  );
+  /// Of a surface, of what is over the others, of a drive and of a sheet.
+  final List<BoxShadow> shadowLow, shadowHigh, shadowSlab, shadowPaper;
 
   static const light = Palette._(
     brightness: Brightness.light,
-    fg: Color(0xFF1D1D1F),
-    fg2: Color.fromRGBO(60, 60, 67, 0.85),
-    // 0.72 in the design, a little short of AA on glass.
-    fg3: Color.fromRGBO(60, 60, 67, 0.74),
-    line: Color.fromRGBO(0, 0, 0, 0.09),
-    line2: Color.fromRGBO(0, 0, 0, 0.16),
-    window: Color(0xFFECECEF),
-    glass: Color.fromRGBO(250, 250, 252, 0.7),
-    card: Color.fromRGBO(255, 255, 255, 0.6),
-    cardHi: Color.fromRGBO(255, 255, 255, 0.9),
-    hi: Color.fromRGBO(255, 255, 255, 0.95),
-    // 1F5BB8 in the design, a little short of AA on its soft self.
-    accent: Color(0xFF1C54AB),
-    accentBg: Color(0xFF1F5BB8),
-    accentSoft: Color.fromRGBO(31, 91, 184, 0.13),
-    lead: Color(0xFF1F3A63),
-    ink: Color(0xFF141414),
-    green: Color(0xFF2F6B1E),
-    greenSoft: Color.fromRGBO(79, 127, 58, 0.14),
-    // B3261E in the design, a little short of AA on its soft self.
-    red: Color(0xFFAC241C),
-    redBg: Color(0xFFC4302B),
-    redSoft: Color.fromRGBO(179, 38, 30, 0.09),
-    amber: Color(0xFF7F5300),
-    amberSoft: Color.fromRGBO(242, 170, 60, 0.2),
-    track: Color.fromRGBO(0, 0, 0, 0.07),
-    node: Color(0xFFFFFFFF),
-    shadow: Color.fromRGBO(30, 30, 50, 0.14),
-    art1: Color(0xFF8DB2EE),
-    art2: Color(0xFFA3D184),
-    artOpacity: 0.55,
+    text: Color(0xFF17171A),
+    muted: Color(0xFF5B5B62),
+    disabled: Color(0xFF8A8A91),
+    edge: Color(0xFF6C6C75),
+    accent: Color(0xFF2F5FB0),
+    accentStrong: Color(0xFF274F94),
+    accentSoft: Color(0xFFDFE7F5),
+    onAccent: Color(0xFFFFFFFF),
+    button: Color(0xFF17171A),
+    buttonHover: Color(0xFF33343B),
+    onButton: Color(0xFFFFFFFF),
+    hover: Color.fromRGBO(23, 23, 26, 0.06),
+    selected: Color.fromRGBO(47, 95, 176, 0.14),
+    good: Color(0xFF207E5F),
+    goodSoft: Color(0xFFE2EFEA),
+    warn: Color(0xFFAD5700),
+    warnSoft: Color(0xFFF7EADA),
+    bad: Color(0xFF782611),
+    badSoft: Color(0xFFF4E3DE),
+    surface: Color(0xFFFFFFFF),
+    scrim: Color.fromRGBO(23, 27, 40, 0.38),
+    window: Color(0xFFECEEF3),
+    clear: Sky(
+      top: Color(0xFFC9D8F1),
+      far: Color(0xFFE9EDF5),
+      glow: Color.fromRGBO(47, 95, 176, 0.2),
+      ridge: Color(0xFFD6DEEB),
+      ridgeNear: Color(0xFFC5D0E2),
+      snow: Color(0xFFF6F8FC),
+      sun: Color(0xFFFFFFFF),
+      cloud: Color(0xFFE9EDF5),
+    ),
+    overcast: Sky(
+      top: Color(0xFFD5D8DE),
+      far: Color(0xFFE9EAEE),
+      glow: Color.fromRGBO(90, 96, 110, 0.14),
+      ridge: Color(0xFFDADDE3),
+      ridgeNear: Color(0xFFCDD1D9),
+      snow: Color(0xFFECEEF2),
+      sun: Color(0xFFEEF0F4),
+      cloud: Color(0xFFF7F8FA),
+    ),
+    panel: Color.fromRGBO(255, 255, 255, 0.68),
+    panelSolid: Color(0xFFFBFBFC),
+    panelEdge: Color.fromRGBO(23, 27, 40, 0.09),
+    panelShine: Color.fromRGBO(255, 255, 255, 0.9),
+    well: Color.fromRGBO(23, 27, 40, 0.045),
+    slabTop: Color(0xFF2B2B31),
+    slab: Color(0xFF17171A),
+    slabShine: Color.fromRGBO(255, 255, 255, 0.18),
+    slabEdge: Color.fromRGBO(255, 255, 255, 0.05),
+    onSlab: Color(0xFFFFFFFF),
+    onSlabMuted: Color(0xFFC4C4C9),
+    slabLight: Color(0xFF8FB2F0),
+    ink: Color(0xFF17171A),
+    paper: Color(0xFFFFFFFF),
+    paperEdge: Color(0xFFD9DBE2),
+    fieldInk: Color(0xFF17171A),
+    onFieldInk: Color(0xFFFFFFFF),
+    fieldInk2: Color(0xFF2C2F3A),
+    onFieldInk2: Color(0xFFFFFFFF),
+    fieldPale: Color(0xFFC3D3EF),
+    onFieldPale: Color(0xFF17171A),
+    fieldMist: Color(0xFFDDE6F5),
+    onFieldMist: Color(0xFF17171A),
+    shadowLow: [
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.07),
+        offset: Offset(0, 8),
+        blurRadius: 24,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.06),
+        offset: Offset(0, 1),
+        blurRadius: 2,
+      ),
+    ],
+    shadowHigh: [
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.14),
+        offset: Offset(0, 18),
+        blurRadius: 44,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.08),
+        offset: Offset(0, 2),
+        blurRadius: 4,
+      ),
+    ],
+    shadowSlab: [
+      BoxShadow(
+        color: Color.fromRGBO(10, 14, 30, 0.22),
+        offset: Offset(0, 12),
+        blurRadius: 22,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(10, 14, 30, 0.2),
+        offset: Offset(0, 2),
+        blurRadius: 3,
+      ),
+    ],
+    shadowPaper: [
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.18),
+        offset: Offset(0, 14),
+        blurRadius: 30,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(20, 28, 50, 0.12),
+        offset: Offset(0, 1),
+        blurRadius: 2,
+      ),
+    ],
+  );
+
+  static const dark = Palette._(
+    brightness: Brightness.dark,
+    text: Color(0xFFF2F1EE),
+    muted: Color(0xFFA5A5AD),
+    disabled: Color(0xFF74747C),
+    edge: Color(0xFF7B7B84),
+    accent: Color(0xFF8FB2F0),
+    accentStrong: Color(0xFFA9C4F5),
+    accentSoft: Color(0xFF1C2942),
+    onAccent: Color(0xFF0E1220),
+    button: Color(0xFFF2F1EE),
+    buttonHover: Color(0xFFFFFFFF),
+    onButton: Color(0xFF121214),
+    hover: Color.fromRGBO(255, 255, 255, 0.07),
+    selected: Color.fromRGBO(143, 178, 240, 0.18),
+    good: Color(0xFF15A4C1),
+    goodSoft: Color(0xFF0F282E),
+    warn: Color(0xFFE57300),
+    warnSoft: Color(0xFF33200C),
+    bad: Color(0xFFF06570),
+    badSoft: Color(0xFF361A1D),
+    surface: Color(0xFF1D1D21),
+    scrim: Color.fromRGBO(0, 0, 0, 0.6),
+    window: Color(0xFF0C0D11),
+    clear: Sky(
+      top: Color(0xFF1A2B50),
+      far: Color(0xFF10141F),
+      glow: Color.fromRGBO(72, 110, 190, 0.2),
+      ridge: Color(0xFF151B2A),
+      ridgeNear: Color(0xFF1B2336),
+      snow: Color(0xFF2A3550),
+      sun: Color(0xFFE9EEFB),
+      cloud: Color(0xFF10141F),
+    ),
+    overcast: Sky(
+      top: Color(0xFF23262E),
+      far: Color(0xFF121318),
+      glow: Color.fromRGBO(150, 156, 170, 0.07),
+      ridge: Color(0xFF181A20),
+      ridgeNear: Color(0xFF1E2027),
+      snow: Color(0xFF2A2D36),
+      sun: Color(0xFFB9BCC6),
+      cloud: Color(0xFF3D414D),
+    ),
+    panel: Color.fromRGBO(255, 255, 255, 0.06),
+    panelSolid: Color(0xFF1A1B21),
+    panelEdge: Color.fromRGBO(255, 255, 255, 0.1),
+    panelShine: Color.fromRGBO(255, 255, 255, 0.13),
+    well: Color.fromRGBO(255, 255, 255, 0.05),
+    slabTop: Color(0xFF3A3A43),
+    slab: Color(0xFF26262D),
+    slabShine: Color.fromRGBO(255, 255, 255, 0.2),
+    slabEdge: Color.fromRGBO(255, 255, 255, 0.36),
+    onSlab: Color(0xFFF2F1EE),
+    onSlabMuted: Color(0xFFB4B4BC),
+    slabLight: Color(0xFF8FB2F0),
+    ink: Color(0xFFF2F1EE),
+    paper: Color(0xFFECEBE7),
+    paperEdge: Color(0xFFC9C9C4),
+    fieldInk: Color(0xFFF2F1EE),
+    onFieldInk: Color(0xFF121214),
+    fieldInk2: Color(0xFFC6C8D0),
+    onFieldInk2: Color(0xFF121214),
+    fieldPale: Color(0xFF24365C),
+    onFieldPale: Color(0xFFF2F1EE),
+    fieldMist: Color(0xFF1A2540),
+    onFieldMist: Color(0xFFF2F1EE),
+    shadowLow: [
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.3),
+        offset: Offset(0, 8),
+        blurRadius: 24,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.3),
+        offset: Offset(0, 1),
+        blurRadius: 2,
+      ),
+    ],
+    shadowHigh: [
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.5),
+        offset: Offset(0, 18),
+        blurRadius: 44,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.35),
+        offset: Offset(0, 2),
+        blurRadius: 4,
+      ),
+    ],
+    shadowSlab: [
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.45),
+        offset: Offset(0, 12),
+        blurRadius: 22,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.4),
+        offset: Offset(0, 2),
+        blurRadius: 3,
+      ),
+    ],
+    shadowPaper: [
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.5),
+        offset: Offset(0, 14),
+        blurRadius: 30,
+      ),
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.4),
+        offset: Offset(0, 1),
+        blurRadius: 2,
+      ),
+    ],
   );
 }
 
-/// The type of the design. On a Mac it asks for the system's own font first.
+/// The light of the sky, high and far, the glow over the ground, and the
+/// mountains and what hangs over them in that light.
+class Sky {
+  const Sky({
+    required this.top,
+    required this.far,
+    required this.glow,
+    required this.ridge,
+    required this.ridgeNear,
+    required this.snow,
+    required this.sun,
+    required this.cloud,
+  });
+
+  final Color top, far, glow, ridge, ridgeNear, snow, sun, cloud;
+}
+
+/// The type of the design: Jost for statements, figures and names, Red Hat
+/// Text for the rest.
 abstract final class Type {
-  static TextStyle body(Palette palette, {required bool macOS}) => TextStyle(
-    fontFamily: macOS ? '.AppleSystemUIFont' : 'Inter',
-    fontSize: 13.5,
-    height: 1.45,
+  static TextStyle body(Palette palette) => TextStyle(
+    fontFamily: 'Red Hat Text',
+    fontSize: 15,
+    fontWeight: FontWeight.w400,
+    height: 1.47,
+    leadingDistribution: TextLeadingDistribution.even,
     letterSpacing: 0,
-    color: palette.fg,
+    color: palette.text,
     decoration: TextDecoration.none,
   );
 
+  /// The one large sentence that leads, in a window [width] wide.
+  static TextStyle statement(double width) {
+    final size = (width * 0.037).clamp(40, 60).toDouble();
+    return TextStyle(
+      fontFamily: 'Jost',
+      fontSize: size,
+      fontWeight: FontWeight.w700,
+      height: 0.98,
+      letterSpacing: size * -0.038,
+    );
+  }
+
+  /// The big line of a field.
+  static const big = TextStyle(
+    fontFamily: 'Jost',
+    fontSize: 44,
+    fontWeight: FontWeight.w700,
+    height: 1,
+    letterSpacing: 44 * -0.038,
+  );
   static const title = TextStyle(
-    fontSize: 28,
+    fontFamily: 'Jost',
+    fontSize: 30,
     fontWeight: FontWeight.w700,
-    letterSpacing: -0.5,
-    height: 1.15,
+    height: 1.1,
+    letterSpacing: 30 * -0.028,
   );
-  static const headline = TextStyle(
-    fontSize: 22,
+  static const heading = TextStyle(
+    fontFamily: 'Jost',
+    fontSize: 18,
     fontWeight: FontWeight.w700,
-    letterSpacing: -0.3,
+    height: 1.25,
+    letterSpacing: 18 * -0.01,
   );
-  static const cardTitle = TextStyle(fontSize: 15, fontWeight: FontWeight.w600);
-  static const note = TextStyle(fontSize: 12.5);
-  static const label = TextStyle(fontSize: 13);
-  static const wordmark = TextStyle(
-    fontFamily: 'Space Grotesk',
-    fontSize: 19,
-    letterSpacing: -0.5,
+  static const name = TextStyle(
+    fontFamily: 'Jost',
+    fontSize: 21,
+    height: 1,
+    letterSpacing: 21 * -0.01,
   );
-  static const small = TextStyle(fontSize: 12);
-  static const smallest = TextStyle(fontSize: 11);
+  static const small = TextStyle(fontSize: 13, height: 1.4);
+
+  /// Of a count, and of the keys that press something.
+  static const tiny = TextStyle(
+    fontSize: 12,
+    height: 1.2,
+    fontWeight: FontWeight.w500,
+    fontFeatures: [FontFeature.tabularFigures()],
+  );
   static const strong = TextStyle(fontWeight: FontWeight.w600);
 }
 
 /// Corner radii.
 abstract final class Corner {
-  static const row = 10.0;
-  static const navigation = 22.0;
-  static const mainCard = 24.0;
-  static const card = 20.0;
+  static const mark = 5.0;
+  static const control = 10.0;
+  static const slab = 14.0;
+  static const panel = 20.0;
+  static const stage = 26.0;
+  static const field = 28.0;
   static const pill = 999.0;
 }
 
 /// How long things take, and their curves.
 abstract final class Motion {
-  static const quick = Duration(milliseconds: 180);
-  static const press = Duration(milliseconds: 140);
-  static const walk = Duration(milliseconds: 900);
-  static const pulse = Duration(milliseconds: 1600);
-  static const swap = Duration(milliseconds: 350);
-  static const spring = Duration(milliseconds: 250);
-  static const slide = Duration(milliseconds: 420);
-  static const hud = Duration(milliseconds: 500);
-  static const sheet = Duration(milliseconds: 550);
+  static const press = Duration(milliseconds: 90);
+  static const quick = Duration(milliseconds: 160);
+  static const move = Duration(milliseconds: 300);
+  static const settle = Duration(milliseconds: 480);
+  static const travel = Duration(milliseconds: 900);
 
-  /// How long a dash takes to its next place on a line in use.
-  static const flow = Duration(milliseconds: 600);
-  static const curve = Cubic(0.2, 0.8, 0.2, 1);
+  static const out = Cubic(0.2, 0.8, 0.2, 1);
+  static const inOut = Cubic(0.6, 0, 0.4, 1);
 
-  /// Past its end a little, and back.
-  static const over = Cubic(0.3, 1.35, 0.5, 1);
-  static const sheetCurve = Cubic(0.2, 1.1, 0.3, 1);
-  static const hudCurve = Cubic(0.2, 1.2, 0.3, 1);
+  /// Past its end a little, and back: for what is picked up.
+  static const spring = Cubic(0.3, 1.3, 0.5, 1);
 
-  /// How visible something pulsing is, [t] of the way through a pulse.
-  static double pulsing(double t) =>
-      lerpDouble(1, 0.35, Curves.easeInOut.transform(1 - (2 * t - 1).abs()))!;
+  /// The same with weight: for what lands.
+  static const drop = Cubic(0.34, 1.56, 0.64, 1);
 }
 
-/// The look under this widget: its colours, and whether surfaces are
-/// [plain], opaque without the backdrop, for those who ask for it.
+/// The look under this widget: its colours, whether the light is [overcast],
+/// as something is wrong, and whether surfaces are [plain], opaque and
+/// without the light, for those who ask for it.
 class Look extends InheritedWidget {
   const Look({
     super.key,
     required this.palette,
     required this.plain,
+    required this.overcast,
     required super.child,
   });
 
   final Palette palette;
   final bool plain;
+  final bool overcast;
+
+  Sky get sky => overcast ? palette.overcast : palette.clear;
 
   static Look of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<Look>()!;
 
   @override
   bool updateShouldNotify(Look old) =>
-      palette != old.palette || plain != old.plain;
+      palette != old.palette || plain != old.plain || overcast != old.overcast;
 }

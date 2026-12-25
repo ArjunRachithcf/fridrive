@@ -4,12 +4,17 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../desktop/desktop.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/key_scroll.dart';
 import '../look/tokens.dart';
+import 'bar.dart';
+import 'file_parts.dart';
+import 'find.dart';
 import 'navigation.dart';
+import 'notice.dart';
 import 'page.dart';
 import 'panel.dart';
+import 'places.dart';
 import 'section.dart';
 import 'status_line.dart';
 import 'told_pills.dart';
@@ -33,7 +38,7 @@ class ControlCentre extends StatelessWidget {
   @override
   Widget build(BuildContext context) => WidgetsApp(
     title: 'FriDrive',
-    color: Palette.dark.accentBg,
+    color: Palette.fieldBlue,
     debugShowCheckedModeBanner: false,
     builder: (context, _) => _MacDisplay(
       child: Builder(
@@ -42,16 +47,17 @@ class ControlCentre extends StatelessWidget {
               MediaQuery.platformBrightnessOf(context) == Brightness.dark
               ? Palette.dark
               : Palette.light;
-          return Look(
-            palette: palette,
-            plain: MediaQuery.highContrastOf(context),
+          return ValueListenableBuilder(
+            valueListenable: agent,
+            builder: (context, state, child) => Look(
+              palette: palette,
+              plain: MediaQuery.highContrastOf(context),
+              overcast: StatusLine.of(state, clock()).tone == Tone.trouble,
+              child: child!,
+            ),
             child: DefaultTextStyle(
-              style: Type.body(palette, macOS: _isMac),
-              // Holds the focus from the start, so the first Tab is heard.
-              child: FocusScope(
-                autofocus: true,
-                child: Backdrop(child: _Window(this)),
-              ),
+              style: Type.body(palette),
+              child: Light(child: _Window(this)),
             ),
           );
         },
@@ -59,8 +65,6 @@ class ControlCentre extends StatelessWidget {
     ),
   );
 }
-
-bool get _isMac => defaultTargetPlatform == TargetPlatform.macOS;
 
 /// What a Mac's accessibility settings say, which Flutter's engine does not
 /// tell on macOS as it does on Linux; the Runner does
@@ -85,7 +89,7 @@ class _MacDisplayState extends State<_MacDisplay> {
   @override
   void initState() {
     super.initState();
-    if (!_isMac) return;
+    if (!isMac) return;
     // Told at every change, and once when asked.
     _channel.setMessageHandler((message) async => _set(message));
     _channel.send(null).then(_set);
@@ -101,7 +105,7 @@ class _MacDisplayState extends State<_MacDisplay> {
 
   @override
   void dispose() {
-    if (_isMac) _channel.setMessageHandler(null);
+    if (isMac) _channel.setMessageHandler(null);
     super.dispose();
   }
 
@@ -149,6 +153,90 @@ class _WindowState extends State<_Window> {
     if (mounted) setState(() => _section = section);
   }
 
+  /// A press on the section one is in leads to its start.
+  void _pick(Section section) =>
+      section == Section.files && _section == Section.files
+      ? _work.showFiles(FilesView.library)
+      : _go(section);
+
+  /// Whether a File or something to do is looked for, over the window.
+  var _finding = false;
+
+  /// What had the focus before.
+  FocusNode? _before;
+
+  void _find() {
+    _before = FocusManager.instance.primaryFocus;
+    setState(() => _finding = true);
+  }
+
+  void _stopFinding({bool goBack = true}) {
+    setState(() => _finding = false);
+    if (!goBack) return;
+    // Once the window takes the focus again.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_before?.context != null) _before!.requestFocus();
+    });
+  }
+
+  static final _findKeys = SingleActivator(
+    LogicalKeyboardKey.keyK,
+    meta: isMac,
+    control: !isMac,
+    includeRepeats: false,
+  );
+  static final _undoKeys = SingleActivator(
+    LogicalKeyboardKey.keyZ,
+    meta: isMac,
+    control: !isMac,
+    includeRepeats: false,
+  );
+  static const _sectionKeys = {
+    SingleActivator(LogicalKeyboardKey.digit1, alt: true): Section.week,
+    SingleActivator(LogicalKeyboardKey.digit2, alt: true): Section.files,
+    SingleActivator(LogicalKeyboardKey.digit3, alt: true): Section.questions,
+    SingleActivator(LogicalKeyboardKey.digit4, alt: true): Section.places,
+    SingleActivator(LogicalKeyboardKey.digit5, alt: true): Section.rules,
+  };
+
+  /// The keys that work in every section; none while something is asked over
+  /// the window.
+  KeyEventResult _key(FocusNode node, KeyEvent event) {
+    bool pressed(SingleActivator keys) =>
+        keys.accepts(event, HardwareKeyboard.instance);
+    if (_work.panel.value != null) return KeyEventResult.ignored;
+    if (pressed(_findKeys)) {
+      _finding ? _stopFinding() : _find();
+      return KeyEventResult.handled;
+    }
+    if (_finding) return KeyEventResult.ignored;
+    for (final MapEntry(:key, :value) in _sectionKeys.entries) {
+      if (pressed(key)) {
+        _go(value);
+        return KeyEventResult.handled;
+      }
+    }
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final typing =
+        FocusManager.instance.primaryFocus?.context
+            ?.findAncestorWidgetOfExactType<EditableText>() !=
+        null;
+    if (!typing && pressed(_undoKeys)) {
+      _work.operations.undo();
+    } else if (!typing && event.character == '/') {
+      _section == Section.files && _last != null
+          ? _work.search.focus.requestFocus()
+          : _find();
+    } else if (event.logicalKey == LogicalKeyboardKey.escape &&
+        _section == Section.files &&
+        _work.files == FilesView.versions) {
+      _work.leaveVersions();
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
   @override
   void dispose() {
     _work.dispose();
@@ -156,105 +244,171 @@ class _WindowState extends State<_Window> {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([
-      widget.app.agent,
-      _work.operations,
-      _work.panel,
-    ]),
-    builder: (context, _) {
-      final state = widget.app.agent.value;
-      _last = state is Connecting ? _last : SectionPage.usable(state);
-      final live = _last;
-      final panel = live == null ? null : _work.panel.value;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          ExcludeSemantics(
-            excluding: panel != null,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                _sections(context, state),
-                Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: 28,
-                  child: Center(
-                    heightFactor: 1,
-                    child: ToldPills(_work.operations),
-                  ),
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    skipTraversal: true,
+    onKeyEvent: _key,
+    // Holds the focus from the start, so the first key is heard.
+    child: FocusScope(
+      autofocus: true,
+      child: ListenableBuilder(
+        listenable: Listenable.merge([
+          widget.app.agent,
+          _work.operations,
+          _work.panel,
+        ]),
+        builder: (context, _) => _all(context),
+      ),
+    ),
+  );
+
+  Widget _all(BuildContext context) {
+    final state = widget.app.agent.value;
+    _last = state is Connecting ? _last : SectionPage.usable(state);
+    final live = _last;
+    final panel = live == null ? null : _work.panel.value;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ExcludeSemantics(
+          excluding: panel != null || _finding,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _sections(context, state),
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 22,
+                child: Center(
+                  heightFactor: 1,
+                  child: ToldPills(_work.operations),
                 ),
-              ],
+              ),
+            ],
+          ),
+        ),
+        if (panel != null)
+          PanelOver(
+            key: ObjectKey(panel),
+            onClose: _work.closePanel,
+            child: Dialog(child: panel(live!)),
+          )
+        else if (_finding)
+          PanelOver(
+            width: 620,
+            light: true,
+            onClose: _stopFinding,
+            child: FindPanel(
+              work: _work,
+              live: live,
+              onClose: () => _stopFinding(goBack: false),
             ),
           ),
-          if (panel != null)
-            PanelOver(
-              key: ObjectKey(panel),
-              onClose: _work.closePanel,
-              child: panel(live!),
-            ),
-        ],
-      );
-    },
-  );
+      ],
+    );
+  }
 
   Widget _sections(BuildContext context, AgentState state) {
     final now = widget.app.clock();
     final line = StatusLine.of(state, now);
     final text = MediaQuery.textScalerOf(context);
-    // Wider for larger text.
-    final width = text.scale(208).clamp(208, 340) + 20.0;
     final window = MediaQuery.sizeOf(context);
-    // As in the design, the page goes under the navigation where there is
-    // too little room beside it.
+    final narrow = window.width <= 900;
+    // Wider for larger text.
+    final least = narrow ? 186.0 : 226.0;
+    final width = text.scale(least).clamp(least, 340.0) + 10;
+    // The page goes under the navigation where there is too little room
+    // beside it.
     final under = window.width - width < text.scale(360);
     final shown = _section == Section.week ? state : _last ?? state;
+    final live = SectionPage.usable(shown);
     final fills =
         !under &&
-        _section == Section.search &&
-        SectionPage.usable(shown) != null &&
+        _section == Section.files &&
+        _work.files == FilesView.library &&
+        live != null &&
         window.width - width > text.scale(700) &&
         window.height > text.scale(600);
-    final page = SectionPage(
-      key: _page,
-      section: _section,
-      state: shown,
-      line: line,
-      now: now,
-      calls: widget.app.calls,
-      work: _work,
-      fills: fills,
-      // So that what is told over the bottom hides nothing for good.
-      below: _work.operations.told.isEmpty ? 40 : ToldPills.room,
+    final right = narrow ? 16.0 : 28.0;
+    final left = under ? 16.0 : 18.0;
+    final page = Padding(
+      padding: EdgeInsets.fromLTRB(
+        left,
+        16,
+        right,
+        // So that what is told over the bottom hides nothing for good.
+        fills
+            ? 14
+            : _work.operations.told.isEmpty
+            ? 40
+            : ToldPills.room,
+      ),
+      child: SectionPage(
+        key: _page,
+        section: _section,
+        state: shown,
+        line: line,
+        now: now,
+        calls: widget.app.calls,
+        work: _work,
+        fills: fills,
+      ),
     );
-    Widget navigation({required bool flows}) => Padding(
-      padding: const EdgeInsets.all(10),
+    final bar = Padding(
+      padding: EdgeInsets.fromLTRB(left, 14, right, 0),
+      child: FindBar(
+        search: _section == Section.files && live != null ? _work.search : null,
+        onFind: _find,
+      ),
+    );
+    final navigation = Padding(
+      padding: EdgeInsets.fromLTRB(10, 10, under ? 10 : 0, under ? 0 : 10),
       child: Navigation(
         section: _section,
         status: line,
-        questions: SectionPage.usable(shown)?.status.questions ?? 0,
-        onPick: _go,
-        windowButtons: _isMac,
-        flows: flows,
+        questions: live?.status.questions ?? 0,
+        places: live == null ? const [] : places(live, now),
+        asking: live?.status.joinsAsked.length ?? 0,
+        onPick: _pick,
+        windowButtons: isMac,
+        flows: under,
       ),
     );
     if (under) {
       return KeyScroll(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [navigation(flows: true), page],
+          children: [navigation, bar, page],
         ),
       );
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SizedBox(width: width, child: navigation(flows: false)),
-        Expanded(
-          child: fills ? page : KeyScroll(key: ValueKey(_section), child: page),
-        ),
-      ],
+    // Tab goes through the navigation, then the bar, then the page, and not by
+    // what lies higher in the window.
+    return FocusTraversalGroup(
+      policy: WidgetOrderTraversalPolicy(),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(width: width, child: navigation),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                bar,
+                Expanded(
+                  child: fills
+                      ? page
+                      : KeyScroll(
+                          key: ValueKey((_section, _work.files)),
+                          child: page,
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

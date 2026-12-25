@@ -4,7 +4,8 @@ import 'package:flutter/widgets.dart';
 import 'tokens.dart';
 
 /// Something to press, by pointer or, once focused, by Enter or Space. It
-/// shows its focus as the design does, and gives a little when pressed.
+/// shows its focus and that it is pointed at as the design does, and gives a
+/// little when pressed.
 class Pressable extends StatefulWidget {
   const Pressable({
     super.key,
@@ -12,7 +13,9 @@ class Pressable extends StatefulWidget {
     required this.onPress,
     required this.child,
     this.selected,
-    this.radius = Corner.row,
+    this.radius = Corner.control,
+    this.fill,
+    this.hover,
   });
 
   /// What a screen reader says in place of what [child] shows.
@@ -22,6 +25,10 @@ class Pressable extends StatefulWidget {
 
   /// Of [child]'s corners, which the ring follows.
   final double radius;
+
+  /// What it is filled with, and while it is pointed at.
+  final Color? fill;
+  final Color? hover;
   final Widget child;
 
   @override
@@ -46,6 +53,7 @@ class _PressableState extends State<Pressable> {
 
   var _focused = false;
   var _pressed = false;
+  var _hovered = false;
 
   void _focus(bool shown) {
     setState(() => _focused = shown);
@@ -63,52 +71,63 @@ class _PressableState extends State<Pressable> {
   void _press(bool pressed) => setState(() => _pressed = pressed);
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    button: true,
-    label: widget.label,
-    selected: widget.selected,
-    onTap: widget.onPress,
-    excludeSemantics: true,
-    child: FocusableActionDetector(
-      mouseCursor: SystemMouseCursors.click,
-      onShowFocusHighlight: _focus,
-      shortcuts: _once,
-      actions: {
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (_) => widget.onPress(),
-        ),
-      },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onPress,
-        onTapDown: (_) => _press(true),
-        onTapUp: (_) => _press(false),
-        onTapCancel: () => _press(false),
-        child: AnimatedScale(
-          scale: _pressed ? 0.97 : 1,
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : Motion.press,
-          curve: Motion.curve,
-          child: CustomPaint(
-            foregroundPainter: _focused
-                ? FocusRing(
-                    Look.of(context).palette.accent,
-                    radius: widget.radius,
-                  )
-                : null,
-            child: widget.child,
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final hover = widget.hover ?? palette.hover;
+    final still = MediaQuery.disableAnimationsOf(context);
+    return Semantics(
+      button: true,
+      label: widget.label,
+      selected: widget.selected,
+      onTap: widget.onPress,
+      excludeSemantics: true,
+      child: FocusableActionDetector(
+        mouseCursor: SystemMouseCursors.click,
+        onShowFocusHighlight: _focus,
+        onShowHoverHighlight: (shown) => setState(() => _hovered = shown),
+        shortcuts: _once,
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) => widget.onPress(),
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPress,
+          onTapDown: (_) => _press(true),
+          onTapUp: (_) => _press(false),
+          onTapCancel: () => _press(false),
+          child: AnimatedScale(
+            scale: _pressed ? 0.97 : 1,
+            duration: still ? Duration.zero : Motion.press,
+            curve: Motion.out,
+            child: CustomPaint(
+              foregroundPainter: _focused
+                  ? FocusRing(palette.accent, radius: widget.radius)
+                  : null,
+              child: AnimatedContainer(
+                duration: still ? Duration.zero : Motion.quick,
+                curve: Motion.out,
+                decoration: BoxDecoration(
+                  color: _hovered
+                      ? hover
+                      : widget.fill ?? hover.withValues(alpha: 0),
+                  borderRadius: BorderRadius.circular(widget.radius),
+                ),
+                child: widget.child,
+              ),
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 /// The ring around what has the focus: 2 wide, 2 away, or just [inside] what
 /// fills the window.
 class FocusRing extends CustomPainter {
-  FocusRing(this.color, {this.radius = Corner.row, this.inside = false});
+  FocusRing(this.color, {this.radius = Corner.control, this.inside = false});
   final Color color;
   final double radius;
   final bool inside;

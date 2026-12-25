@@ -4,7 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
 import 'notice.dart';
@@ -50,7 +50,7 @@ class _Node {
 
 class _DevicesMapState extends State<DevicesMap>
     with SingleTickerProviderStateMixin {
-  late final _flow = AnimationController(vsync: this, duration: Motion.flow);
+  late final _flow = AnimationController(vsync: this, duration: Motion.travel);
 
   @override
   void dispose() {
@@ -77,13 +77,13 @@ class _DevicesMapState extends State<DevicesMap>
       for (final place in widget.places)
         if (place.device case final key?)
           _Node(
-            Shapes.devices,
+            Shapes.device,
             names.called(key),
             key == self ? 'this device' : place.short,
             _line(place),
           ),
       for (final _ in widget.live.status.joinsAsked)
-        _Node(Shapes.devices, 'A device', 'asks to join', _Line.asking),
+        _Node(Shapes.device, 'A device', 'asks to join', _Line.asking),
     ];
     final stores = [
       for (final place in widget.places)
@@ -122,8 +122,8 @@ class _DevicesMapState extends State<DevicesMap>
         if (size.tooNarrow) return const SizedBox.shrink();
         return Padding(
           padding: const EdgeInsets.only(top: 16),
-          child: Glass(
-            radius: Corner.mainCard,
+          child: Surface(
+            radius: Corner.panel,
             padding: const EdgeInsets.symmetric(
               vertical: 10,
               horizontal: _inset,
@@ -301,11 +301,11 @@ class _LinesPainter extends CustomPainter {
 }
 
 Color _colour(Palette palette, _Line line) => switch (line) {
-  _Line.well => palette.green,
+  _Line.well => palette.good,
   _Line.moving => palette.accent,
-  _Line.waiting => palette.amber,
-  _Line.down => palette.red,
-  _Line.still || _Line.asking => palette.fg3,
+  _Line.waiting => palette.warn,
+  _Line.down => palette.bad,
+  _Line.still || _Line.asking => palette.muted,
 };
 
 class _Hub extends StatelessWidget {
@@ -318,8 +318,8 @@ class _Hub extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: palette.node,
-        border: Border.all(color: palette.line2),
+        color: palette.panelSolid,
+        border: Border.all(color: palette.edge),
       ),
       child: Center(child: Mark(size: radius * 60 / 46)),
     );
@@ -336,7 +336,7 @@ class _Circle extends StatelessWidget {
     final palette = Look.of(context).palette;
     return CustomPaint(
       painter: _CirclePainter(
-        palette.node,
+        palette.panelSolid,
         _colour(palette, node.line),
         dashed: node.line == _Line.asking,
       ),
@@ -344,7 +344,7 @@ class _Circle extends StatelessWidget {
         child: ShapeIcon(
           node.icon,
           size: radius > 20 ? 24 : 16,
-          color: node.line == _Line.asking ? palette.fg3 : palette.fg,
+          color: node.line == _Line.asking ? palette.muted : palette.text,
         ),
       ),
     );
@@ -401,7 +401,7 @@ class _Label extends StatelessWidget {
           textAlign: align,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: Type.note.copyWith(color: palette.fg2),
+          style: Type.small.copyWith(color: palette.muted),
         ),
         Text(
           node.says,
@@ -410,7 +410,7 @@ class _Label extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 11.5,
-            color: grave ? palette.red : palette.fg3,
+            color: grave ? palette.bad : palette.muted,
             fontWeight: grave ? FontWeight.w600 : null,
           ),
         ),

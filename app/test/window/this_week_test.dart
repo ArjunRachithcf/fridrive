@@ -42,7 +42,7 @@ void main() {
   testWidgets('something of everything has its place', (tester) async {
     await tester.show(live(everything), reduceMotion: true, size: tall);
     final herd = tester.widget<Herd>(find.byType(Herd));
-    expect((herd.home, herd.behind), (1192, Palette.dark.amber));
+    expect((herd.home, herd.behind), (1192, Palette.dark.warn));
     for (final text in [
       '1,192 files',
       '12 waiting',
@@ -78,7 +78,7 @@ void main() {
     expect(find.text('3 waiting'), findsOne);
     expect(find.text(files), findsNothing);
     final herd = tester.widget<Herd>(find.byType(Herd));
-    expect((herd.home, herd.behind), (0, Palette.dark.red));
+    expect((herd.home, herd.behind), (0, Palette.dark.bad));
   });
 
   testWidgets('more Files short than counted leave no herd', (tester) async {

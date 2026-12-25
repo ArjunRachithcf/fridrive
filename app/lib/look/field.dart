@@ -10,6 +10,7 @@ class Field extends StatefulWidget {
     required this.label,
     required this.text,
     required this.focus,
+    this.placeholder,
     this.first = false,
     this.onDone,
   });
@@ -18,6 +19,9 @@ class Field extends StatefulWidget {
   final String label;
   final TextEditingController text;
   final FocusNode focus;
+
+  /// Shown while nothing is typed.
+  final String? placeholder;
 
   /// Whether it has the focus from the start.
   final bool first;
@@ -43,7 +47,7 @@ class _FieldState extends State<Field>
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    return Semantics(
+    final field = Semantics(
       label: widget.label,
       child: _gestures.buildGestureDetector(
         behavior: HitTestBehavior.translucent,
@@ -54,14 +58,32 @@ class _FieldState extends State<Field>
           autofocus: widget.first,
           style: DefaultTextStyle.of(context).style,
           cursorColor: palette.accent,
-          backgroundCursorColor: palette.fg3,
-          selectionColor: palette.accentBg.withValues(alpha: 0.4),
+          backgroundCursorColor: palette.muted,
+          selectionColor: palette.accent.withValues(alpha: 0.3),
           rendererIgnoresPointer: true,
           autocorrect: false,
           enableSuggestions: false,
           onEditingComplete: () => widget.onDone?.call(),
         ),
       ),
+    );
+    final placeholder = widget.placeholder;
+    if (placeholder == null) return field;
+    return Stack(
+      children: [
+        ListenableBuilder(
+          listenable: widget.text,
+          builder: (context, _) => ExcludeSemantics(
+            child: Text(
+              widget.text.text.isEmpty ? placeholder : '',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: palette.muted),
+            ),
+          ),
+        ),
+        field,
+      ],
     );
   }
 }

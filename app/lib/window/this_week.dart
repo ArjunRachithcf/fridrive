@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
@@ -61,7 +61,7 @@ class ThisWeek extends StatelessWidget {
           _Pills(
             status,
             places: known.length,
-            onReview: () => onGo(Section.review),
+            onReview: () => onGo(Section.questions),
           ),
           gap,
           Beside(
@@ -97,26 +97,32 @@ class _HerdCard extends StatelessWidget {
     final home = status == null || status.copiesUnsure
         ? 0
         : max(0, status.files - short);
-    final behind = status?.unmeetable == null ? palette.amber : palette.red;
-    return Glass(
-      radius: Corner.mainCard,
-      padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
+    final behind = status?.unmeetable == null ? palette.warn : palette.bad;
+    return Surface(
+      padding: const EdgeInsets.fromLTRB(28, 26, 28, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(line.headline, style: Type.headline),
+          Text(
+            line.headline,
+            style: Type.statement(MediaQuery.sizeOf(context).width),
+            // Large as it is, it needs less of what makes text larger.
+            textScaler: MediaQuery.textScalerOf(context)
+                .clamp(maxScaleFactor: 1.3),
+          ),
+          const SizedBox(height: 10),
           for (final detail in line.details) ...[
             const SizedBox(height: 4),
-            Text(detail, style: TextStyle(color: palette.fg2)),
+            Text(detail, style: TextStyle(color: palette.muted)),
           ],
-          const SizedBox(height: 4),
+          const SizedBox(height: 18),
           Herd(home: home, behind: short > 0 ? behind : null),
           _HerdLabels(
             home: home > 0
                 ? Text(
                     counted(home, 'file'),
                     semanticsLabel: '${counted(home, 'file')} with every copy',
-                    style: Type.label.copyWith(color: palette.fg3),
+                    style: Type.small.copyWith(color: palette.muted),
                   )
                 : null,
             middle: Herd.middle(home),
@@ -125,7 +131,7 @@ class _HerdCard extends StatelessWidget {
                     '${grouped(short)} waiting',
                     semanticsLabel:
                         '${counted(short, 'file')} without every copy',
-                    style: Type.label.copyWith(
+                    style: Type.small.copyWith(
                       color: behind,
                       fontWeight: FontWeight.w600,
                     ),
@@ -225,7 +231,7 @@ class PageCard extends StatelessWidget {
   const PageCard({
     super.key,
     required this.title,
-    this.inset = 18,
+    this.inset = 20,
     required this.children,
   });
   final String title;
@@ -235,19 +241,17 @@ class PageCard extends StatelessWidget {
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => Glass(
-    quiet: true,
-    radius: Corner.card,
-    padding: EdgeInsets.symmetric(vertical: 16, horizontal: inset),
+  Widget build(BuildContext context) => Surface(
+    padding: EdgeInsets.symmetric(vertical: 18, horizontal: inset),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
           // Where the words below start, whatever is around those.
-          padding: EdgeInsets.symmetric(horizontal: 18 - inset),
+          padding: EdgeInsets.symmetric(horizontal: 20 - inset),
           child: Semantics(
             header: true,
-            child: Text(title, style: Type.cardTitle),
+            child: Text(title, style: Type.heading),
           ),
         ),
         for (final child in children) ...[const SizedBox(height: 12), child],
@@ -267,29 +271,16 @@ class _Item extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     return MergeSemantics(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            // In the middle of the first line.
-            padding: EdgeInsets.only(
-              top:
-                  MediaQuery.textScalerOf(context).scale(13.5) * 1.45 / 2 - 3.5,
-            ),
-            child: StatusDot(tone, still: true),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: Type.strong),
-                for (final detail in details)
-                  Text(detail, style: Type.note.copyWith(color: palette.fg2)),
-              ],
-            ),
-          ),
-        ],
+      child: Marked(
+        tone,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: Type.strong),
+            for (final detail in details)
+              Text(detail, style: Type.small.copyWith(color: palette.muted)),
+          ],
+        ),
       ),
     );
   }
@@ -303,7 +294,7 @@ class _Notices extends StatelessWidget {
   @override
   Widget build(BuildContext context) => PageCard(
     title: 'What to know and do',
-    inset: 16,
+
     children: [
       for (final notice in notices)
         Column(
@@ -316,12 +307,11 @@ class _Notices extends StatelessWidget {
             ),
             if (notice.at case final section?)
               Padding(
-                padding: const EdgeInsets.only(left: 17, top: 6),
+                padding: const EdgeInsets.only(left: 14, top: 2),
                 child: WordButton(
                   'Show under ${section.label}',
                   label: 'Show under ${section.label}: ${notice.title}',
-                  height: 28,
-                  radius: Corner.pill,
+                  quiet: true,
                   onPress: () => onGo(section),
                 ),
               ),
@@ -360,7 +350,7 @@ class _Pills extends StatelessWidget {
       spacing: 8,
       runSpacing: 8,
       children: [
-        _Pill(Shapes.devices, counted(status.devices, 'device')),
+        _Pill(Shapes.device, counted(status.devices, 'device')),
         _Pill(Shapes.folder, '${counted(places, 'place')} with copies'),
         if (onTheWay > 0) _Pill(Shapes.cloud, '${copies(onTheWay)} to make'),
         if (status.questions > 0)
@@ -369,7 +359,7 @@ class _Pills extends StatelessWidget {
             radius: Corner.pill,
             onPress: onReview,
             child: _Pill(
-              Shapes.review,
+              Shapes.questions,
               counted(status.questions, 'question'),
               asks: true,
             ),
@@ -390,10 +380,10 @@ class _Pill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final color = asks ? palette.accent : palette.fg;
+    final color = asks ? palette.accent : palette.text;
     final space = text.indexOf(' ');
     return PillBox(
-      color: asks ? palette.accentSoft : palette.card,
+      color: asks ? palette.accentSoft : palette.panel,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -409,7 +399,7 @@ class _Pill extends StatelessWidget {
                   ),
                   TextSpan(
                     text: text.substring(space),
-                    style: TextStyle(color: palette.fg2),
+                    style: TextStyle(color: palette.muted),
                   ),
                 ],
               ),
@@ -442,7 +432,7 @@ class PillBox extends StatelessWidget {
     decoration: BoxDecoration(
       color: color,
       borderRadius: BorderRadius.circular(Corner.pill),
-      border: Border.all(color: Look.of(context).palette.line),
+      border: Border.all(color: Look.of(context).palette.panelEdge),
     ),
     child: Align(widthFactor: 1, heightFactor: 1, child: child),
   );
@@ -539,7 +529,7 @@ class _WaitingState extends State<_Waiting> {
             status.stores.every((s) => s.failing == null))
           Text(
             'A file you just saved gets its copies within some minutes.',
-            style: Type.note.copyWith(color: palette.fg2),
+            style: Type.small.copyWith(color: palette.muted),
           ),
         for (final file in files)
           _ShortRow(
@@ -550,7 +540,7 @@ class _WaitingState extends State<_Waiting> {
         if (_failed)
           Text(
             'FriDrive did not give more of them. Try again in a moment.',
-            style: Type.note.copyWith(color: palette.fg2),
+            style: Type.small.copyWith(color: palette.muted),
           ),
         if (more)
           Align(
@@ -561,7 +551,7 @@ class _WaitingState extends State<_Waiting> {
               // After a failure from the first, as the place may be gone.
               onPress: () => _load(again: _failed && _read != null),
               child: PillBox(
-                color: palette.cardHi,
+                color: palette.well,
                 child: Text(
                   _reading
                       ? 'Reading…'
@@ -604,9 +594,9 @@ class _ShortRow extends StatelessWidget {
             'In ${path.substring(0, cut)}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: Type.small.copyWith(color: palette.fg2),
+            style: Type.small.copyWith(color: palette.muted),
           ),
-          Text(because, style: Type.note.copyWith(color: palette.fg2)),
+          Text(because, style: Type.small.copyWith(color: palette.muted)),
         ],
       ),
     );

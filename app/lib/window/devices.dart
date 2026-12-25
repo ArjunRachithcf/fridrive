@@ -7,7 +7,7 @@ import 'package:flutter/widgets.dart';
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
@@ -70,11 +70,13 @@ class _DevicesPageState extends State<DevicesPage> {
   void initState() {
     super.initState();
     _work.agent.addListener(_follow);
+    _takeWish();
   }
 
   @override
   void didUpdateWidget(DevicesPage old) {
     super.didUpdateWidget(old);
+    _takeWish();
     final asked = _asked(old.live);
     final asks = _asked(widget.live);
     if (asks.length == asked.length && asks.containsAll(asked)) return;
@@ -84,6 +86,15 @@ class _DevicesPageState extends State<DevicesPage> {
         when widget.live.status.joinsAsked.any((a) => a.invite == invite.id)) {
       _drop('A device asks with this ticket now.');
     }
+  }
+
+  /// Makes an invite where one was asked for elsewhere.
+  void _takeWish() {
+    if (!_work.wantsInvite) return;
+    _work.wantsInvite = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _letIn();
+    });
   }
 
   static Set<(String, String, String?)> _asked(Live live) => {
@@ -398,12 +409,10 @@ class _DevicesPageState extends State<DevicesPage> {
             children: [
               Semantics(
                 header: true,
-                child: Text(Section.devices.label, style: Type.title),
+                child: Text(Section.places.label, style: Type.title),
               ),
               WordButton(
                 _inviting ? 'Making a ticket…' : 'Let a device in',
-                height: 32,
-                radius: Corner.pill,
                 main: true,
                 // Keeps the focus, and makes no second ticket.
                 early: _inviting || _invite != null,
@@ -452,8 +461,8 @@ class _DevicesPageState extends State<DevicesPage> {
                   Text(
                     'A disk or Proton Drive keeps copies even when every '
                     'device is lost.',
-                    style: Type.note.copyWith(
-                      color: Look.of(context).palette.fg2,
+                    style: Type.small.copyWith(
+                      color: Look.of(context).palette.muted,
                     ),
                   ),
                 Wrap(
@@ -462,15 +471,11 @@ class _DevicesPageState extends State<DevicesPage> {
                   children: [
                     WordButton(
                       'Add a disk…',
-                      height: 32,
-                      radius: Corner.pill,
                       onPress: () =>
                           _work.openPanel((live) => DiskPanel(_work, live)),
                     ),
                     WordButton(
                       'Add Proton Drive…',
-                      height: 32,
-                      radius: Corner.pill,
                       onPress: () => _work.openPanel(
                         (_) => ProtonPanel(_work, adds: true),
                       ),
@@ -492,7 +497,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final name = names.device(key);
     final busy = _work.operations.busy(Operations.device(key));
     return PlaceRow(
-      icon: Shapes.devices,
+      icon: Shapes.device,
       name: names.called(key),
       what: [
         if (here) 'This device',
@@ -509,8 +514,7 @@ class _DevicesPageState extends State<DevicesPage> {
         WordButton(
           'Rename',
           label: 'Rename $name',
-          height: 28,
-          radius: Corner.pill,
+          quiet: true,
           onPress: busy
               ? null
               : () => _work.openPanel((_) => RenamePanel(key, name, _work)),
@@ -519,8 +523,7 @@ class _DevicesPageState extends State<DevicesPage> {
           WordButton(
             'Remove…',
             label: 'Remove $name',
-            height: 28,
-            radius: Corner.pill,
+            quiet: true,
             onPress: busy ? null : () => _remove(key),
           ),
       ],
@@ -542,8 +545,6 @@ class _DevicesPageState extends State<DevicesPage> {
           WordButton(
             'Sign in…',
             label: 'Sign in to $name',
-            height: 28,
-            radius: Corner.pill,
             main: true,
             onPress: () => _work.openPanel((_) => ProtonPanel(_work)),
           ),
@@ -551,8 +552,7 @@ class _DevicesPageState extends State<DevicesPage> {
           WordButton(
             'Remove…',
             label: 'Remove $name',
-            height: 28,
-            radius: Corner.pill,
+            quiet: true,
             onPress: busy ? null : () => _removeStore(store),
           ),
       ],
@@ -580,8 +580,6 @@ class _Device {
   final DeviceEntry? entry;
   final Place place;
 }
-
-const _white = Color(0xFFFFFFFF);
 
 /// A Device asking to join, beside the code it shows.
 class _Asks extends StatelessWidget {
@@ -619,10 +617,9 @@ class _Asks extends StatelessWidget {
     final lasts = asking.replaces != null || asking.recovered;
     return SlideIn(
       child: CustomPaint(
-        painter: Halo(palette.accentSoft, radius: 22, width: 4),
-        child: Glass(
-          radius: 22,
-          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+        painter: Halo(palette.accent, radius: Corner.panel, width: 2),
+        child: Surface(
+          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 20),
           child: LayoutBuilder(
             builder: (context, room) {
               final words = Column(
@@ -630,7 +627,7 @@ class _Asks extends StatelessWidget {
                 children: [
                   Text(
                     '${asksToJoin(asking, names)}. Does it show this code?',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                    style: Type.heading,
                   ),
                   const SizedBox(height: 8),
                   Container(
@@ -639,17 +636,16 @@ class _Asks extends StatelessWidget {
                       vertical: 4,
                     ),
                     decoration: BoxDecoration(
-                      color: palette.card,
+                      color: palette.well,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: palette.line),
+                      border: Border.all(color: palette.panelEdge),
                     ),
                     child: Text(
                       code,
                       semanticsLabel: 'Code ${code.split('').join(' ')}',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                      style: Type.title.copyWith(
+                        letterSpacing: 1,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
@@ -683,16 +679,16 @@ class _Asks extends StatelessWidget {
                   ])
                     Text(
                       line,
-                      style: Type.note.copyWith(
-                        color: grave ? palette.red : palette.fg2,
+                      style: Type.small.copyWith(
+                        color: grave ? palette.bad : palette.muted,
                         fontWeight: grave ? FontWeight.w600 : null,
                       ),
                     ),
                   if (tooSoon)
                     Text(
                       tooSoonWords,
-                      style: Type.note.copyWith(
-                        color: palette.amber,
+                      style: Type.small.copyWith(
+                        color: palette.warn,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -706,16 +702,12 @@ class _Asks extends StatelessWidget {
                   WordButton(
                     'Turn away',
                     label: 'Turn away the device with the code $code',
-                    height: 36,
-                    radius: Corner.pill,
                     early: early,
                     onPress: busy ? null : onRefuse,
                   ),
                   WordButton(
                     lasts ? 'Approve…' : 'Approve',
                     label: 'Approve the device with the code $code',
-                    height: 36,
-                    radius: Corner.pill,
                     main: true,
                     early: early,
                     onPress: busy ? null : onApprove,
@@ -723,10 +715,10 @@ class _Asks extends StatelessWidget {
                 ],
               );
               final icon = IconSquare(
-                Shapes.devices,
+                Shapes.device,
                 size: 40,
-                color: palette.accentBg,
-                ink: _white,
+                color: palette.accent,
+                ink: palette.onAccent,
               );
               return room.maxWidth < MediaQuery.textScalerOf(context).scale(560)
                   ? Column(
@@ -771,12 +763,11 @@ class _Ticket extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = Type.note.copyWith(color: palette.fg2);
+    final quiet = Type.small.copyWith(color: palette.muted);
     final invite = this.invite;
     return SlideIn(
-      child: Glass(
-        radius: 22,
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 18),
+      child: Surface(
+        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: invite == null
@@ -791,10 +782,7 @@ class _Ticket extends StatelessWidget {
               : [
                   Semantics(
                     header: true,
-                    child: const Text(
-                      'Let a device in',
-                      style: TextStyle(fontWeight: FontWeight.w700),
-                    ),
+                    child: const Text('Let a device in', style: Type.heading),
                   ),
                   const SizedBox(height: 4),
                   Text(
@@ -809,14 +797,14 @@ class _Ticket extends StatelessWidget {
                       vertical: 8,
                     ),
                     decoration: BoxDecoration(
-                      color: palette.card,
+                      color: palette.well,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: palette.line),
+                      border: Border.all(color: palette.panelEdge),
                     ),
                     child: Text(
                       invite.ticket,
                       semanticsLabel: 'The ticket: ${invite.ticket}',
-                      style: Type.note.copyWith(
+                      style: Type.small.copyWith(
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
@@ -833,7 +821,7 @@ class _Ticket extends StatelessWidget {
                       'It is on the clipboard now. Other programs can read it '
                       'there until something else is copied.',
                       style: quiet.copyWith(
-                        color: palette.amber,
+                        color: palette.warn,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -844,10 +832,9 @@ class _Ticket extends StatelessWidget {
                     children: [
                       WordButton(
                         copied ? 'Copy again' : 'Copy the ticket',
-                        height: 32,
                         onPress: onCopy,
                       ),
-                      WordButton('Hide it', height: 32, onPress: onHide),
+                      WordButton('Hide it', onPress: onHide),
                     ],
                   ),
                 ],

@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/glass.dart';
+import '../look/surface.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
@@ -332,7 +332,7 @@ class _RulesPageState extends State<RulesPage> {
 
   Widget _list() => PageCard(
     title: 'What to ask for',
-    inset: 6,
+    inset: 8,
     children: [
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -352,7 +352,7 @@ class _RulesPageState extends State<RulesPage> {
 
   Widget _editor(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = Type.note.copyWith(color: palette.fg2);
+    final quiet = Type.small.copyWith(color: palette.muted);
     final at = _chosen ?? _rule ?? _usual;
 
     Widget group(
@@ -396,15 +396,15 @@ class _RulesPageState extends State<RulesPage> {
     ];
     final arrow = Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
-      child: ShapeIcon(Shapes.down, size: 20, color: palette.fg3),
+      child: ShapeIcon(Shapes.down, size: 20, color: palette.muted),
     );
-    return Glass(
-      radius: Corner.mainCard,
+    return Surface(
+      radius: Corner.panel,
       padding: const EdgeInsets.fromLTRB(22, 22, 22, 24),
       child: Column(
         children: [
           PillBox(
-            color: palette.card,
+            color: palette.well,
             height: 34,
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -477,7 +477,7 @@ class _RulesPageState extends State<RulesPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (_told case final told?) ...[
-              Text(told, style: Type.strong.copyWith(color: palette.amber)),
+              Text(told, style: Type.strong.copyWith(color: palette.warn)),
               const SizedBox(height: 8),
             ],
             if (chosen == null || chosen == _saved)
@@ -527,21 +527,20 @@ class _Now extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = TextStyle(color: palette.fg2);
+    final quiet = TextStyle(color: palette.muted);
     final status = live.status;
     final line = StatusLine.of(live, now);
     final lacks = status.ruleCatchingUp ? null : status.unmeetable;
     final short = status.ruleCatchingUp ? 0 : status.filesShort;
     WordButton pill(String text, VoidCallback onPress) =>
-        WordButton(text, height: 32, radius: Corner.pill, onPress: onPress);
-    return Glass(
-      radius: Corner.mainCard,
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+        WordButton(text, onPress: onPress);
+    return Surface(
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 22),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (status.rule case final rule? when !status.ruleCatchingUp) ...[
-            Text(ruleInWords(rule), style: Type.headline),
+            Text(ruleInWords(rule), style: Type.title),
             const SizedBox(height: 10),
           ],
           Said(
@@ -566,7 +565,7 @@ class _Now extends StatelessWidget {
             ),
             for (final need in lacks.needs)
               Padding(
-                padding: const EdgeInsets.fromLTRB(17, 0, 0, 10),
+                padding: const EdgeInsets.fromLTRB(26, 0, 0, 10),
                 child: Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 8,
@@ -620,7 +619,7 @@ class _Now extends StatelessWidget {
       'Add Proton Drive…',
       () => work.openPanel((_) => ProtonPanel(work, adds: true)),
     ),
-    Next.invite => ('Let a device in', () => work.go(Section.devices)),
+    Next.invite => ('Let a device in', () => work.go(Section.places)),
     _ => null,
   };
 }
@@ -644,6 +643,7 @@ class _Choice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
+    final color = selected ? palette.onAccent : palette.text;
     return Pressable(
       label: '$name. $why',
       selected: selected,
@@ -652,9 +652,7 @@ class _Choice extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-          color: palette.accentSoft.withValues(
-            alpha: selected ? palette.accentSoft.a : 0,
-          ),
+          color: selected ? palette.accent : null,
           borderRadius: BorderRadius.circular(14),
         ),
         child: Row(
@@ -663,8 +661,13 @@ class _Choice extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(name, style: Type.strong),
-                  Text(why, style: Type.note.copyWith(color: palette.fg2)),
+                  Text(name, style: Type.heading.copyWith(color: color)),
+                  Text(
+                    why,
+                    style: Type.small.copyWith(
+                      color: selected ? color : palette.muted,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -676,7 +679,9 @@ class _Choice extends StatelessWidget {
                 margin: const EdgeInsets.only(left: 3),
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: n < rule.copies ? palette.accent : palette.track,
+                  color: n < rule.copies
+                      ? color
+                      : color.withValues(alpha: 0.25),
                 ),
               ),
           ],
@@ -709,7 +714,7 @@ class _Tile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final color = selected ? const Color(0xFFFFFFFF) : palette.fg2;
+    final color = selected ? palette.onAccent : palette.muted;
     final still = MediaQuery.disableAnimationsOf(context);
     return Pressable(
       label: label,
@@ -721,9 +726,11 @@ class _Tile extends StatelessWidget {
         constraints: const BoxConstraints(minWidth: 74, minHeight: 64),
         padding: const EdgeInsets.all(6),
         decoration: BoxDecoration(
-          color: selected ? palette.accentBg : palette.card,
+          color: selected ? palette.accent : palette.well,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: selected ? palette.accentBg : palette.line),
+          border: Border.all(
+            color: selected ? palette.accent : palette.panelEdge,
+          ),
         ),
         child: DefaultTextStyle.merge(
           style: TextStyle(color: color),
@@ -739,15 +746,12 @@ class _Tile extends StatelessWidget {
                     final shape? => ShapeIcon(shape, size: 22, color: color),
                     null => Text(
                       '$value',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: Type.heading.copyWith(color: color),
                     ),
                   },
                 ),
               ),
-              Text(says, style: Type.smallest),
+              Text(says, style: Type.tiny.copyWith(color: color)),
             ],
           ),
         ),

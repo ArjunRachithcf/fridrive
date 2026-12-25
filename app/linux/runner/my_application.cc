@@ -32,7 +32,7 @@ static void my_application_activate(GApplication* application) {
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
-  gdk_rgba_parse(&background_color, "#141416");
+  gdk_rgba_parse(&background_color, "#0c0d11");
   fl_view_set_background_color(view, &background_color);
   // The smallest the window gets.
   gtk_widget_set_size_request(GTK_WIDGET(view), 640, 480);

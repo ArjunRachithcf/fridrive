@@ -145,6 +145,8 @@ void main() {
     calls.started.last.ends(restored(replaced: 'v4'));
     await tester.pumpAndSettle();
     // Pressed from elsewhere, where the Trash was shown last.
+    await tester.tap(find.text('All files'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Trash'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Undo'));
@@ -382,18 +384,22 @@ void main() {
     expect(calls.started, isEmpty);
   });
 
-  testWidgets('without a file it says to pick one, and leads to Search', (
-    tester,
-  ) async {
-    final calls = _calls();
-    await tester.show(again(0), reduceMotion: true, calls: calls);
-    await tester.tap(find.text('History'));
-    await tester.pumpAndSettle();
-    expect(find.text('Pick a file to see its versions'), findsOne);
-    await tester.tap(find.text('Find a file'));
-    await tester.pumpAndSettle();
-    expect(find.byType(EditableText), findsOne);
-  });
+  for (final byKey in [false, true]) {
+    testWidgets('it leads back to the files ${byKey ? 'by Escape' : ''}', (
+      tester,
+    ) async {
+      await open(tester, _calls());
+      expect(find.byType(TimeLine), findsOne);
+      if (byKey) {
+        await press(tester, LogicalKeyboardKey.escape);
+      } else {
+        await tester.tap(find.text('All files'));
+        await tester.pumpAndSettle();
+      }
+      expect(find.byType(TimeLine), findsNothing);
+      expect(find.text('Find a file by its name or folder'), findsOne);
+    });
+  }
 
   testWidgets('versions not answered for are asked again', (tester) async {
     final calls = _calls()..broken = const Disconnected('gone');
@@ -436,7 +442,7 @@ void main() {
 
     Future<void> show(WidgetTester tester, FakeCalls calls) async {
       await tester.show(again(0), reduceMotion: true, calls: calls);
-      await tester.tap(find.text('History'));
+      await tester.tap(find.text('Files'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Trash'));
       await tester.pumpAndSettle();

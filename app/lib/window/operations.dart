@@ -22,6 +22,9 @@ enum Stage { going, done, failed }
 class Told {
   Told._(this.file, this.text);
 
+  /// What [next] is called where it takes back what was done.
+  static const undo = 'Undo';
+
   /// The id of the File it is about.
   final String? file;
   Stage stage = Stage.going;
@@ -65,6 +68,13 @@ class Operations extends ChangeNotifier {
   /// Whether something is being done to this File.
   bool busy(String file) =>
       _told.any((t) => t.file == file && t.stage == Stage.going);
+
+  /// Takes back the last thing done, where that can be.
+  void undo() {
+    for (final told in _told) {
+      if (told.next case (Told.undo, final undo)?) return undo();
+    }
+  }
 
   void putAway(Told told) {
     _told.remove(told);
@@ -114,7 +124,7 @@ class Operations extends ChangeNotifier {
             : done,
         next: switch ((restored.replaced, restored.newest)) {
           (final before?, final newest?) when !undoes && !restored.putBack => (
-            'Undo',
+            Told.undo,
             () => _restore(
               file,
               restored.path,

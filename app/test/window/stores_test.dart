@@ -47,7 +47,7 @@ void main() {
       desktop: desktop,
       size: const Size(1280, 1200),
     );
-    await tester.tap(find.text('Devices').first);
+    await tester.tap(find.text('Places').first);
     await tester.pumpAndSettle();
     return agent;
   }
@@ -131,7 +131,7 @@ void main() {
     );
     expect(find.text('Sign in…'), findsOne);
     expect(find.textContaining('Sign in here.'), findsOne);
-    expect(find.textContaining('under Devices'), findsNothing);
+    expect(find.textContaining('under Places'), findsNothing);
     expect(
       find.text(
         'FriDrive gives up on the disk at /media/old on 20 January 2027 at '

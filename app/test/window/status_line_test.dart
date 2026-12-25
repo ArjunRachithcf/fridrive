@@ -299,7 +299,7 @@ void main() {
   test('what would save a Store is said first, however grave it is', () {
     for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
       for (final (why, remedy) in [
-        ('signed_out', 'Sign in under Devices.'),
+        ('signed_out', 'Sign in under Places.'),
         ('unreachable', 'FriDrive tries again by itself'),
         ('another_store', 'put the right folder back'),
       ]) {
@@ -485,16 +485,16 @@ void main() {
     ));
   });
 
-  test('a device asking is looked at under Devices', () {
+  test('a device asking is looked at under Places', () {
     final until = DateTime(2026, 12, 23, 14, 38).millisecondsSinceEpoch;
     final one = said({
       'joins_asked': [
         {'device': _laptop, 'code': '123-456', 'until_ms': until},
       ],
     }).single;
-    expect((one.tone, one.at), (Tone.asks, Section.devices));
+    expect((one.tone, one.at), (Tone.asks, Section.places));
     expect(one.details, [
-      'Compare the code it shows under Devices, and let it in there or turn '
+      'Compare the code it shows under Places, and let it in there or turn '
           'it away.',
       'It asks until 14:38.',
     ]);
