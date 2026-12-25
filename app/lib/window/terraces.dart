@@ -89,13 +89,10 @@ class _PlacesAlpState extends State<PlacesAlp> {
     final short = status.filesShort;
     final cows = min(5, max(status.files, short));
     if (short > 0 && !status.ruleCatchingUp) {
-      final going =
-          status.unmeetable == null &&
-          status.stores.any((s) => s.copiesToPut > 0 && s.failing == null);
       return Herd(
         cows,
         climbed: 1 - short / _setOut,
-        says: '${grouped(short)} ${going ? 'on their way' : 'held up'}',
+        says: '${grouped(short)} ${Way.of(status).words}',
       );
     }
     return cows == 0 || !haveTheirCopies(status)
@@ -125,6 +122,34 @@ class _PlacesAlpState extends State<PlacesAlp> {
           ),
       ],
     );
+  }
+}
+
+/// How the Files short of Copies get on. The Agent says how many there are and
+/// how many Copies each Store waits for, not which File waits for which Store.
+enum Way {
+  /// Every Store that is to get Copies can.
+  going('on their way'),
+
+  /// Some cannot, or it is not planned yet where the Copies go.
+  waiting('waiting'),
+
+  /// None can, or no copying would help.
+  held('held up');
+
+  const Way(this.words);
+  final String words;
+
+  static Way of(Status status) {
+    final due = status.stores.where((s) => s.copiesToPut > 0);
+    final shut = due.where((s) => s.failing != null).length;
+    if (status.unmeetable != null) return held;
+    if (due.isEmpty) return waiting;
+    return shut == 0
+        ? going
+        : shut == due.length
+        ? held
+        : waiting;
   }
 }
 

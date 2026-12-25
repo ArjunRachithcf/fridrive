@@ -374,11 +374,98 @@ void main() {
     expect(calls.daysAsked, hasLength(2));
     expect(find.text('Nothing new this week'), findsOne);
 
-    // What was read last stays when the Agent does not say.
+    // What was read last stays when the Agent does not say, and it is asked
+    // again by itself.
     calls.broken = const Disconnected('gone');
     agent.value = library4({}, read: 2);
     await tester.pumpAndSettle();
     expect(find.text('Nothing new this week'), findsOne);
+    expect(find.textContaining('may be missing'), findsOne);
+    calls
+      ..broken = null
+      ..done = aWeek;
+    await tester.pump(const Duration(seconds: 30));
+    await tester.pumpAndSettle();
+    expect(find.text('73 versions kept this week'), findsOne);
+    expect(find.textContaining('may be missing'), findsNothing);
+  });
+
+  testWidgets('a new day is asked about though nothing changed', (
+    tester,
+  ) async {
+    var clock = DateTime(2026, 12, 23, 23, 59);
+    final calls = FakeCalls()..done = {0: aWeek[0]!};
+    final agent = await tester.show(
+      library4({}),
+      reduceMotion: true,
+      size: tall,
+      calls: calls,
+      clock: () => clock,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Today'), findsOne);
+    clock = DateTime(2026, 12, 24, 0, 5);
+    calls.done = {1: aWeek[0]!};
+    agent.value = library4({'questions': 1});
+    await tester.pumpAndSettle();
+    expect(
+      calls.daysAsked.last.last,
+      DateTime(2026, 12, 24).millisecondsSinceEpoch,
+    );
+    expect(find.text('Today'), findsNothing);
+    expect(find.text('Wed 23'), findsOne);
+  });
+
+  testWidgets('Files added with no version kept yet are said so', (
+    tester,
+  ) async {
+    await tester.show(
+      library4({}),
+      reduceMotion: true,
+      calls: FakeCalls()
+        ..done = {
+          0: {'added': 3},
+        },
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('3 files added this week'), findsOne);
+    expect(find.text('3 files added.'), findsOne);
+  });
+
+  testWidgets('Files short are on their way only if every place that is to '
+      'get Copies can', (tester) async {
+    final agent = await tester.show(library4({}), reduceMotion: true);
+    final shut = getting(9, away: true).last;
+    for (final (rest, says, figure) in [
+      ({'stores': getting(12)}, '12 on their way', 'waiting'),
+      // Just saved: nothing is planned yet.
+      (<String, Object>{}, '12 waiting', 'waiting'),
+      (
+        {
+          'stores': [
+            ...stores.take(2),
+            {...stores[2], 'copies_to_put': 3},
+            shut,
+          ],
+        },
+        '12 waiting',
+        'waiting',
+      ),
+      ({'stores': getting(12, away: true)}, '12 held up', 'without every copy'),
+      (
+        {
+          'stores': getting(12),
+          'unmeetable': {'ways': <Object>[]},
+        },
+        '12 held up',
+        'without every copy',
+      ),
+    ]) {
+      agent.value = library4({'files_short': 12, ...rest});
+      await tester.pumpAndSettle();
+      expect(herd(tester).says, says);
+      expect(find.text(figure), findsOne, reason: says);
+    }
   });
 
   testWidgets('it says so when what was kept is not known', (tester) async {
@@ -472,7 +559,7 @@ void main() {
       agent.value = library4({'files_short': 1, 'stores': shut});
       await tester.pumpAndSettle();
       expect(
-        rect(tester, '1 on their way').top,
+        rect(tester, '1 waiting').top,
         greaterThan(rect(tester, 'far').top),
       );
     });
@@ -512,6 +599,18 @@ void main() {
     await tester.pump(const Duration(seconds: 20));
     expect(tester.hasRunningAnimations, isTrue);
     agent.value = library4({'files_short': 12, 'stores': getting(12)});
+    await tester.pumpAndSettle();
+    expect(tester.hasRunningAnimations, isFalse);
+
+    // The lowest has no cable.
+    agent.value = library4({
+      'files_short': 3,
+      'stores': [
+        {...stores.first, 'copies_to_put': 3, 'putting': true},
+        ...stores.skip(1),
+      ],
+    });
+    await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
     expect(tester.hasRunningAnimations, isFalse);
   });

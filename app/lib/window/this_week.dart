@@ -175,9 +175,6 @@ class _Hero extends StatelessWidget {
     final short = status.filesShort;
     // Not known while catching up, and none while there is nothing to count.
     if (status.ruleCatchingUp || status.files == 0) return null;
-    final going = status.stores.any(
-      (s) => s.copiesToPut > 0 && s.failing == null,
-    );
     return Wrap(
       spacing: 26,
       runSpacing: 10,
@@ -191,7 +188,9 @@ class _Hero extends StatelessWidget {
         if (status.rule != null)
           _Figure(
             short,
-            short == 0 || going ? 'waiting' : 'without every copy',
+            short > 0 && Way.of(status) == Way.held
+                ? 'without every copy'
+                : 'waiting',
           ),
       ],
     );
@@ -512,7 +511,7 @@ class _NoticeRow extends StatelessWidget {
   }
 }
 
-/// What was kept in the last seven days, and on each.
+/// What was kept today and in the six days before, and on each.
 class _Kept extends StatefulWidget {
   const _Kept({required this.live, required this.now, required this.calls});
   final Live live;
@@ -528,6 +527,11 @@ class _KeptState extends State<_Kept> {
   var _reading = false;
   var _failed = false;
 
+  /// Asks again after a failure.
+  Timer? _again;
+
+  static DateTime _day(DateTime now) => DateTime(now.year, now.month, now.day);
+
   @override
   void initState() {
     super.initState();
@@ -535,15 +539,25 @@ class _KeptState extends State<_Kept> {
   }
 
   @override
+  void dispose() {
+    _again?.cancel();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(_Kept old) {
     super.didUpdateWidget(old);
     // `status` is read again whenever the Catalog changed.
-    if (widget.live.read != old.live.read) unawaited(_load());
+    if (widget.live.read != old.live.read ||
+        _day(widget.now) != _day(old.now)) {
+      unawaited(_load());
+    }
   }
 
   Future<void> _load() async {
     if (_reading) return;
     _reading = true;
+    _again?.cancel();
     final since = widget.live.read;
     final now = widget.now;
     final days = [
@@ -563,7 +577,11 @@ class _KeptState extends State<_Kept> {
       _failed = activity == null;
       _activity = activity ?? _activity;
     });
-    if (activity != null && widget.live.read != since) unawaited(_load());
+    if (activity == null) {
+      _again = Timer(const Duration(seconds: 30), () => unawaited(_load()));
+    } else if (widget.live.read != since || _day(widget.now) != _day(now)) {
+      unawaited(_load());
+    }
   }
 
   @override
@@ -581,9 +599,16 @@ class _KeptState extends State<_Kept> {
             : 'Nothing new this week',
         'What FriDrive keeps shows here, day by day.',
       ),
-      Activity(:final all) when all.versions == 0 => (
+      Activity(:final all) when all.versions == 0 && all.added == 0 => (
         '${counted(all.trashed, 'file')} deleted this week',
         'No new version was kept.',
+      ),
+      Activity(:final all) when all.versions == 0 => (
+        '${counted(all.added, 'file')} added this week',
+        [
+          'No version of them is kept yet.',
+          if (all.trashed > 0) '${counted(all.trashed, 'file')} deleted.',
+        ].join(' '),
       ),
       Activity(:final all) => (
         '${counted(all.versions, 'version')} kept this week',
@@ -601,6 +626,12 @@ class _KeptState extends State<_Kept> {
         _Big(title),
         const SizedBox(height: 8),
         Text(sub, style: const TextStyle(fontSize: 16)),
+        if (_failed && activity != null)
+          const Text(
+            'Newer changes may be missing: FriDrive did not say what it kept. '
+            'It is asked again by itself.',
+            style: TextStyle(fontSize: 16),
+          ),
         if (activity != null && !activity.all.nothing) ...[
           const SizedBox(height: 18),
           for (final day in activity.days.reversed)
@@ -624,6 +655,9 @@ class _KeptState extends State<_Kept> {
     final gone = day.trashed == 0
         ? ''
         : ' ${counted(day.trashed, 'file')} deleted.';
+    if (day.versions == 0 && day.added > 0) {
+      return '${counted(day.added, 'file')} added.$gone';
+    }
     if (day.versions == 0) {
       return day.trashed == 1 && path != null
           ? '${nameOf(path)} deleted.'

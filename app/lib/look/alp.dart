@@ -64,7 +64,8 @@ class Herd {
 }
 
 /// The alp of [terraces], the lowest first. When [herd] changes, it walks to
-/// where it is then; it never gets past a terrace that is not open. It hops
+/// where it is then. On its way it never gets past a terrace that is not
+/// open; home it is at the chalet, whatever became of a terrace since. It hops
 /// once when it comes home, and its first cow nods once when it is home as
 /// the alp is first seen. Nothing moves otherwise, but the dots in a cable
 /// while something flows there.
@@ -243,7 +244,10 @@ class _RenderAlp extends RenderBox
   double _flow = 0;
 
   bool get _walking => _at != null && (_target - _at!).abs() >= 0.5;
-  bool get _flowing => !_still && _cables.any((c) => c.flows);
+
+  /// Whether dots move in a cable; none comes up into the lowest terrace.
+  bool get _flowing =>
+      !_still && _cables.skip(1).any((c) => c.waits && c.flows);
 
   /// Stands where it is to be at once.
   void _arrive() {
