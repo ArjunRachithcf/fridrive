@@ -899,3 +899,86 @@ async fn a_file_changed_since_its_folder_became_skipped_is_not_overwritten() {
     agent.client().await.get(&file, &to).await.unwrap();
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "recorded");
 }
+
+/// What the Trash lists, by path and id.
+async fn in_trash(agent: &RunningAgent) -> Vec<(PathBuf, String)> {
+    let listed = agent.client().await.trash(None).await.unwrap().files;
+    listed.into_iter().map(|f| (f.path, f.id)).collect()
+}
+
+/// #356: a File in the Trash stays there when another is renamed to its
+/// path, and comes back once that path is free.
+#[tokio::test]
+async fn a_file_in_the_trash_stays_there_when_another_is_renamed_to_its_path() {
+    let (_root, home, folder) = dirs();
+    let (a, b) = (folder.join("a.txt"), folder.join("b.txt"));
+    std::fs::write(&a, "a's contents").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let agent = watching(&home, &folder).await;
+    let b_id = agent.versions(&b).await.id;
+    std::fs::remove_file(&a).unwrap();
+    let deleted = agent.wait_for(&a, |v| v.trashed_ms.is_some()).await;
+    std::fs::rename(&b, &a).unwrap();
+    agent.wait_for(&a, |v| v.id == b_id).await;
+
+    assert_eq!(in_trash(&agent).await, [(a.clone(), deleted.id.clone())]);
+    let mut client = agent.client().await;
+    // With its Versions, each in the Stores that held it.
+    let kept = client.versions_by_id(&deleted.id).await.unwrap();
+    assert_eq!(kept, deleted);
+    assert_eq!(kept.versions[0].stores.as_ref().unwrap().len(), 1);
+
+    let put_back = Restore {
+        file: a.clone(),
+        id: Some(deleted.id.clone()),
+        version: Some(deleted.versions[0].id.clone()),
+        ..Restore::default()
+    };
+    let Err(ClientError::Rpc(refused)) = client.restore_as(put_back.clone()).await else {
+        panic!("restored over another File");
+    };
+    assert_eq!(refused.reason(), Reason::FileNotThere);
+    assert!(refused.message.contains("is taken"), "{}", refused.message);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "b");
+
+    std::fs::rename(&a, &b).unwrap();
+    agent.wait_for(&b, |v| v.id == b_id).await;
+    let restored = client.restore_as(put_back).await.unwrap();
+    assert!(restored.put_back && restored.already_newest);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a's contents");
+    assert_eq!(agent.versions(&a).await.id, deleted.id);
+    assert_eq!(in_trash(&agent).await, []);
+}
+
+/// Two Files deleted from one path are both in the Trash; by its id, either
+/// is put back.
+#[tokio::test]
+async fn each_of_two_files_deleted_from_one_path_can_be_put_back() {
+    let (_root, home, folder) = dirs();
+    let (a, b) = (folder.join("a.txt"), folder.join("b.txt"));
+    std::fs::write(&a, "first there").unwrap();
+    std::fs::write(&b, "there after it").unwrap();
+    let agent = watching(&home, &folder).await;
+    let b_id = agent.versions(&b).await.id;
+    std::fs::remove_file(&a).unwrap();
+    let first = agent.wait_for(&a, |v| v.trashed_ms.is_some()).await;
+    std::fs::rename(&b, &a).unwrap();
+    agent.wait_for(&a, |v| v.id == b_id).await;
+    std::fs::remove_file(&a).unwrap();
+    // The path alone means the one deleted last.
+    let last = agent.wait_for(&a, |v| v.trashed_ms.is_some()).await;
+    assert_eq!(last.id, b_id);
+    assert_eq!(in_trash(&agent).await.len(), 2);
+
+    let put_back = Restore {
+        file: a.clone(),
+        id: Some(first.id.clone()),
+        version: Some(first.versions[0].id.clone()),
+        ..Restore::default()
+    };
+    let restored = (agent.client().await).restore_as(put_back).await.unwrap();
+    assert!(restored.put_back);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "first there");
+    assert_eq!(agent.versions(&a).await.id, first.id);
+    assert_eq!(in_trash(&agent).await, [(a, b_id)]);
+}

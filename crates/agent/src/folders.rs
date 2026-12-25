@@ -89,7 +89,8 @@
 //! # The Trash and restoring
 //!
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
-//! it goes to the Trash. Anything saved at its path again puts it back.
+//! it goes to the Trash. Anything saved at its path again puts it back, but
+//! a File moved there is itself, and the one in the Trash stays there.
 //!
 //! A disk that is not connected is missing, not deleted, and when unsure,
 //! nothing goes to the Trash. Nor does one last seen in a skipped folder (see
@@ -1870,13 +1871,17 @@ impl Source {
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
         // So does one last seen here `unrecorded`, wherever its file is now:
-        // a File whose path another takes is at no path in the Library.
+        // a File whose path another takes goes to the Trash, and nothing in
+        // a skipped folder says it was deleted. One in the Trash was, here
+        // or on another Device, and gives way.
         // Whether a File held here is still there is unknown without its
         // note, so a File known by its inode takes its path.
         let held_here = match held {
-            Some(file) => self
-                .seen(file)?
-                .map_or(elsewhere, |seen| seen.present || seen.unrecorded),
+            Some(file) => match self.seen(file)? {
+                Some(seen) if seen.present => true,
+                Some(seen) => seen.unrecorded && !self.trashed(file)?,
+                None => elsewhere && !self.trashed(file)?,
+            },
             None => false,
         };
         let moved_file = match held_here {
@@ -1893,6 +1898,7 @@ impl Source {
             }
             None => (held, false),
         };
+        let elsewhere = elsewhere && !moved;
 
         let seen = match file {
             Some(file) => self.seen(file)?,
@@ -2101,14 +2107,20 @@ impl Source {
     }
 
     /// The File at `path` on this Device: the one it last saw there, or
-    /// else the one the Catalog has there.
+    /// else the one the Catalog has there. One deleted there since gives way
+    /// to the File the Catalog has at that path now, as when another Device
+    /// moved one there.
     fn file_at(&self, path: &Path) -> Result<Option<FileId>, String> {
-        match seen_at(&self.index, path)? {
-            Some(file) => Ok(Some(file)),
-            None => self
-                .catalog
-                .read(FileAt(path.to_owned()))
-                .map_err(|e| e.to_string()),
+        let fail = |e: fridrive_catalog::Error| e.to_string();
+        let Some(file) = seen_at(&self.index, path)? else {
+            return self.catalog.read(FileAt(path.to_owned())).map_err(fail);
+        };
+        let deleted = !self.seen(file)?.is_some_and(|seen| seen.present)
+            && (self.catalog.read(Get(file)).map_err(fail)?)
+                .is_some_and(|r| r.trashed_ms.is_some() && r.path.as_deref() == Some(path));
+        match deleted {
+            true => crate::get::at(&self.catalog, path, Some(file)),
+            false => Ok(Some(file)),
         }
     }
 
@@ -2391,12 +2403,38 @@ impl Source {
         let catalog = |e: fridrive_catalog::Error| RestoreError::Failed(e.to_string());
         let there = self.file_at(&path)?;
         let joined = |file| self.catalog.read(Joined(file)).map_err(catalog);
-        let is_there = match (only.id.map(|id| id.parse::<FileId>()), there) {
+        let asked = (only.id.as_ref()).map(|id| id.parse::<FileId>().ok());
+        let is_there = match (asked, there) {
             (None, _) => true,
-            (Some(Ok(asked)), Some(there)) => joined(asked)? == joined(there)?,
+            (Some(Some(asked)), Some(there)) => joined(asked)? == joined(there)?,
             _ => false,
         };
-        if !is_there {
+        // In the Trash with this very path, which others may have had since.
+        let deleted_here = |file| -> Result<bool, RestoreError> {
+            let record = self.catalog.read(Get(file)).map_err(catalog)?;
+            Ok(record.is_some_and(|r| r.trashed_ms.is_some() && r.path.as_ref() == Some(&path)))
+        };
+        // Asked for by its id, one goes back where all the others were
+        // deleted too.
+        let by_id = match (asked.flatten(), there) {
+            (Some(asked), Some(there)) if !is_there && deleted_here(asked)? => {
+                if !deleted_here(there)? {
+                    return Err(refused(
+                        RpcError::NOT_FOUND,
+                        Reason::FileNotThere,
+                        &path,
+                        format!(
+                            "the path {} is taken by another File, so the one deleted from there \
+                             stays in the Trash; move or rename the other, then restore again",
+                            path.display()
+                        ),
+                    ));
+                }
+                Some(asked)
+            }
+            _ => None,
+        };
+        if !is_there && by_id.is_none() {
             return Err(refused(
                 RpcError::NOT_FOUND,
                 Reason::FileNotThere,
@@ -2407,7 +2445,7 @@ impl Source {
                 ),
             ));
         }
-        let file = there.ok_or_else(|| {
+        let file = by_id.or(there).ok_or_else(|| {
             refused(
                 RpcError::NOT_FOUND,
                 Reason::NoSuchFile,
@@ -2419,7 +2457,8 @@ impl Source {
         // them; restore only where that is the File on this disk, so the
         // history the user picked a time from is the one restored.
         let listed = crate::get::at(&self.catalog, &path, Some(file))?;
-        if let Some(listed) = listed
+        if by_id.is_none()
+            && let Some(listed) = listed
             && joined(listed)? != joined(file)?
         {
             let named = match self

@@ -191,7 +191,7 @@ async fn files_and_versions_survive_reopening() {
 }
 
 #[tokio::test]
-async fn a_file_moved_onto_a_held_path_leaves_the_other_at_no_path() {
+async fn a_file_moved_onto_a_held_path_puts_the_other_in_the_trash() {
     let (catalog, _) = catalog();
     let (old, new) = (FileId::new(), FileId::new());
     let kept = VersionId::new();
@@ -221,6 +221,9 @@ async fn a_file_moved_onto_a_held_path_leaves_the_other_at_no_path() {
     let at = |p: &str| catalog.read(FileAt(PathBuf::from(p))).unwrap();
     assert_eq!(at("/docs/report.txt"), Some(new));
     assert_eq!(at("/docs/.report.txt.tmp"), None);
+    let replaced = catalog.read(Get(old)).unwrap().unwrap();
+    assert_eq!(replaced.path, Some(PathBuf::from("/docs/report.txt")));
+    assert!(replaced.trashed_ms.is_some());
     let versions = catalog.read(Versions(old)).unwrap();
     assert_eq!(
         versions.iter().map(|v| v.version).collect::<Vec<_>>(),
@@ -509,7 +512,7 @@ async fn a_version_of_an_unknown_file_is_refused() {
 }
 
 #[tokio::test]
-async fn re_adding_a_file_that_is_at_no_path_says_to_record_a_move() {
+async fn re_adding_a_file_another_replaced_says_to_record_a_move() {
     let (catalog, _) = catalog();
     let (old, new) = (FileId::new(), FileId::new());
     catalog
@@ -529,7 +532,7 @@ async fn re_adding_a_file_that_is_at_no_path_says_to_record_a_move() {
     let refused = catalog.record(Origin::User, vec![added(old, "/b")]).await;
     assert_eq!(
         refused.unwrap_err().to_string(),
-        format!("catalog: File {old} is no longer at any path; record a move to place it")
+        format!("catalog: File {old} is already at /a; record a move to change it")
     );
     assert_eq!(catalog.read(Summary).unwrap().files, 2);
 }

@@ -951,7 +951,8 @@ pub struct SamePath {
     /// from an Agent before ids.
     #[serde(default)]
     pub there_first_file: String,
-    /// Where the File there first is; none once another took its path.
+    /// Where the File there first is; none once another took its path, so
+    /// that it is in the Trash.
     #[serde(
         default,
         with = "wire_path::option",
@@ -1047,8 +1048,8 @@ pub struct Answered {
 ///
 /// `query` keeps only the Files whose path holds it, whatever its case.
 /// `trashed` lists the Files in the Trash instead, each with its
-/// `FileEntry::trashed_ms`, but for one whose path another File took since;
-/// an Agent from before it lists the others, which have none.
+/// `FileEntry::trashed_ms`, at the path it was deleted from, though another
+/// File may have that path now; an Agent from before it lists the others, which have none.
 ///
 /// A call with none of these, as every client before paging made, is
 /// answered with the whole list, as before, when it fits in one reply;
@@ -1756,8 +1757,8 @@ impl AlertData {
     }
 }
 
-/// Parameters of the `versions` call: the File now (or, if it is in the
-/// Trash, last) at this absolute path, or, given `id`, the File with that
+/// Parameters of the `versions` call: the File now (or, if only Files in
+/// the Trash were there, the one deleted last) at this absolute path, or, given `id`, the File with that
 /// id (`FileEntry::id`) wherever it is, and `file` is left out. An Agent
 /// before ids reads only `file`. Read a page at a time with `after` and
 /// `limit`, as `ListFiles` says; with neither, the whole history.
@@ -2944,7 +2945,8 @@ pub enum Reason {
     /// which is at the path as said in words, if any (`NOT_FOUND`).
     NotTheListedFile,
     /// The File asked for by its id is not at `path` now: another took its
-    /// place, or it was renamed or moved (`NOT_FOUND`).
+    /// place, also while it is in the Trash, or it was renamed or moved
+    /// (`NOT_FOUND`).
     FileNotThere,
     /// The Version asked for is not on this Device (`NOT_FOUND`):
     /// `version` and `recorded_ms`.

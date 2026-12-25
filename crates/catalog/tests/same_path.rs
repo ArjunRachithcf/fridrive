@@ -429,7 +429,7 @@ async fn a_file_moved_off_its_path_and_joined_takes_the_path_of_the_one_joining(
     let (a, b) = two().await;
     let (f, g) = found_on_both(&a, &b).await;
     send(&b, &a).await;
-    // On A, another File is moved over F's path: F is at no path, and G,
+    // On A, another File is moved over F's path: F is in the Trash, and G,
     // waiting beside it, moves aside.
     let z = FileId::new();
     a.clock.0.store(9_000, Ordering::SeqCst);
@@ -453,7 +453,8 @@ async fn a_file_moved_off_its_path_and_joined_takes_the_path_of_the_one_joining(
         )
         .await
         .unwrap();
-    assert_eq!(a.catalog.read(Get(f)).unwrap().unwrap().path, None);
+    let replaced = a.catalog.read(Get(f)).unwrap().unwrap();
+    assert!(replaced.trashed_ms.is_some());
     assert_eq!(shared_paths(&a.catalog), Vec::<PathBuf>::new());
     let aside = a.catalog.read(Get(g)).unwrap().unwrap().path.unwrap();
     assert_ne!(aside, PathBuf::from(NOTES));
@@ -661,7 +662,9 @@ async fn a_file_moved_over_the_one_this_device_found_replaces_that_one() {
         .unwrap();
     send(&b, &a).await;
     for catalog in [&a.catalog, &b.catalog] {
-        assert_eq!(catalog.read(Get(g)).unwrap().unwrap().path, None);
+        let replaced = catalog.read(Get(g)).unwrap().unwrap();
+        assert_eq!(replaced.path, Some(NOTES.into()));
+        assert!(replaced.trashed_ms.is_some());
         assert_eq!(catalog.read(FileAt(NOTES.into())).unwrap(), Some(z));
         // A's File, which B never held, moves aside: kept, at a path.
         let aside = catalog.read(Get(f)).unwrap().unwrap().path.unwrap();
@@ -860,7 +863,11 @@ async fn an_outlook_is_what_each_answer_then_does() {
                 Answer::DifferentFiles => {
                     let to = outlook.apart.or(outlook.path);
                     assert_eq!(to, after(g).path, "{case}");
-                    assert_eq!(outlook.there_first_path, after(f).path, "{case}");
+                    match outlook.there_first_path {
+                        Some(at) => assert_eq!(Some(at), after(f).path, "{case}"),
+                        // Another took its path: it stays in the Trash.
+                        None => assert!(after(f).trashed_ms.is_some(), "{case}"),
+                    }
                 }
             }
         }

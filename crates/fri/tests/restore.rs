@@ -697,3 +697,50 @@ fn a_file_standing_where_a_folder_was_is_restored_and_those_below_it_refused() {
     assert_eq!(code, Some(1));
     assert_eq!(std::fs::read_to_string(&tax).unwrap(), "first");
 }
+
+/// #356: `fri trash` goes on listing a File whose path another took, and
+/// restoring that path, or its folder, says why it stays there.
+#[test]
+fn a_file_in_the_trash_whose_path_is_taken_is_listed_and_said_to_stay_there() {
+    let (_root, home, _folder, tax) = with_tax(&["a.pdf", "b.pdf"]);
+    let (a, b) = (tax.join("a.pdf"), tax.join("b.pdf"));
+    let _agent = watching(&home, &tax);
+    std::fs::remove_file(&a).unwrap();
+    let listed = wait_until(&home, &["trash"], |said| said.lines().count() == 2);
+    std::fs::rename(&b, &a).unwrap();
+    wait_until(&home, &["files"], |said| said.contains("a.pdf"));
+    assert_eq!(ok(fri(&home, &["trash"])), listed);
+
+    let path = a.to_str().unwrap();
+    let (code, said) = restored_now(&home, &a);
+    assert_eq!(code, Some(0), "{said}");
+    let stays = format!(
+        "1 other File deleted from {path} stays in the Trash, as its path is taken: to put it \
+         back, move or rename the file there now, then restore {path} again\n"
+    );
+    assert!(said.ends_with(&stays), "{said}");
+    // Also where the File there now is no answer.
+    let (code, said) = restored(&home, &a, "2001-01-01");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(stays.trim_end()), "{said}");
+    let (code, said) = restored_now(&home, &tax);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.ends_with(
+            "    1 File already as it was then\n    \
+             1 File left in the Trash, as another has its path now\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(ok(fri(&home, &["trash"])), listed);
+
+    std::fs::rename(&a, &b).unwrap();
+    wait_until(&home, &["files"], |said| said.contains("b.pdf"));
+    let said = ok(fri(&home, &["restore", path, "--at", "now"]));
+    assert!(said.starts_with(&format!("Put {path} back from the Trash")));
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        format!("{path} at first")
+    );
+}
