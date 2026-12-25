@@ -370,3 +370,109 @@ async fn a_catalog_that_lost_files_from_the_trash_gets_them_back_when_opened() {
     let trashed_ms = |file| d.catalog.read(Get(file)).unwrap().unwrap().trashed_ms;
     assert_eq!((trashed_ms(a), trashed_ms(b)), (Some(2_000), Some(4_000)));
 }
+
+/// #372: the newest change wins, as for any two (ADR 0003). An edit made on
+/// a Device that still holds the file is of a File in use, whether or not
+/// that Device knew of the deletion, and whichever change arrives first.
+#[tokio::test]
+async fn a_version_recorded_after_the_deletion_puts_the_file_back_on_every_device() {
+    for (edited_ms, aware, back) in [
+        (6_000, false, true),
+        (6_000, true, true),
+        (4_000, false, false),
+    ] {
+        let devices = library(4).await;
+        let [one, two, three, four] = &devices[..] else {
+            unreachable!()
+        };
+        let a = FileId::new();
+        one.record(added(a, A)).await;
+        for d in &devices[1..] {
+            send(one, d).await;
+        }
+        one.record_at(5_000, vec![Fact::FileTrashed { file: a }])
+            .await;
+        if aware {
+            send(one, two).await;
+        }
+        two.record_at(edited_ms, vec![version(a, A)]).await;
+
+        send(one, three).await;
+        assert_eq!(trash(&three.catalog), [at(A, a)]);
+        send(two, three).await;
+        send(two, four).await;
+        send(one, four).await;
+        send(one, two).await;
+        send(two, one).await;
+        for d in &devices {
+            let (in_use, in_trash) = match back {
+                true => (vec![at(A, a)], vec![]),
+                false => (vec![], vec![at(A, a)]),
+            };
+            assert_eq!(files(&d.catalog), in_use, "edited at {edited_ms}");
+            assert_eq!(trash(&d.catalog), in_trash, "edited at {edited_ms}");
+            assert_eq!(d.catalog.read(Versions(a)).unwrap().len(), 2);
+        }
+        // Deleted again, it is in the Trash again.
+        if back {
+            two.record_at(7_000, vec![Fact::FileTrashed { file: a }])
+                .await;
+            assert_eq!(trash(&two.catalog), [at(A, a)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_edited_after_another_took_its_path_is_listed_beside_it() {
+    let d = opened(Db::Memory, 1);
+    for deleted in [true, false] {
+        let (a, b) = (FileId::new(), FileId::new());
+        let dir = format!("/l/{deleted}");
+        let (at_a, at_b) = (format!("{dir}/a.txt"), format!("{dir}/b.txt"));
+        d.record(added(a, &at_a)).await;
+        d.record(added(b, &at_b)).await;
+        if deleted {
+            d.record(vec![Fact::FileTrashed { file: a }]).await;
+        }
+        d.record(vec![moved(b, &at_a)]).await;
+        assert_eq!(trash(&d.catalog), [at(&at_a, a)]);
+        d.record(vec![version(a, &at_a)]).await;
+        assert_eq!(trash(&d.catalog), []);
+        assert_eq!(file_at(&d.catalog, &at_a), Some(b));
+        assert_eq!(
+            file_at(&d.catalog, &format!("{dir}/a (conflict).txt")),
+            Some(a)
+        );
+    }
+}
+
+/// As an Agent from before this left it: edited, but still in the Trash.
+#[tokio::test]
+async fn a_file_edited_while_in_the_trash_is_back_when_an_older_catalog_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let (a, b) = (FileId::new(), FileId::new());
+    let d = opened(Db::File(path.clone()), 1);
+    d.record(added(a, A)).await;
+    d.record(added(b, B)).await;
+    d.record_at(2_000, vec![Fact::FileTrashed { file: a }])
+        .await;
+    d.record(vec![Fact::FileTrashed { file: b }]).await;
+    d.record_at(3_000, vec![version(a, A)]).await;
+    drop(d);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM trash WHERE file = ?1", [a.0.as_slice()])
+        .unwrap();
+    db.execute(
+        "INSERT INTO trash (file, trashed_ms) VALUES (?1, 2000)",
+        [a.0.as_slice()],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA user_version = 0").unwrap();
+    drop(db);
+
+    let d = opened(Db::File(path), 1);
+    assert_eq!(files(&d.catalog), [at(A, a)]);
+    assert_eq!(trash(&d.catalog), [at(B, b)]);
+    assert_eq!(d.catalog.read(Versions(a)).unwrap().len(), 2);
+}

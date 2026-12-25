@@ -22,7 +22,7 @@ impl Catalog {
 Settled with it:
 
 - **One write method.** `Origin` is `User` or `Automatic`; only automatic writes become **Actions** in the Undo window. A user's own edits are reversed through Versions and the Trash.
-- **The Trash holds no path.** A File in the Trash keeps the path it was deleted from, but any File may take that path; a File another is moved over goes to the Trash (ADR 0011, #356). No File is ever in neither list.
+- **The Trash holds no path.** A File in the Trash keeps the path it was deleted from, but any File may take that path; a File another is moved over goes to the Trash (ADR 0011, #356). No File is ever in neither list. A Version recorded after the deletion takes a File out of the Trash (#372).
 - **Duplicate candidates stay inside.** When a Version is written, the Catalog finds candidates (same content hash, same text hash, perceptual hash within a distance) and queues Prove **Jobs** itself; there is no `Candidates` query.
 - **Notification is a stream.** The Planner and the JSON-RPC push both listen to `changes()`; a listener that falls behind gets `Lagged` and re-reads.
 - **Meaning-based search, v1.** Only text-bearing Files get embeddings, searched by direct comparison in Rust; leave a comment at that code naming the limit (about 200,000 vectors) and the upgrade (a proper index).

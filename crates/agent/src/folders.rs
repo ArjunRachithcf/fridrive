@@ -38,7 +38,8 @@
 //!
 //! A file is read only when its size, modified time or change time (ctime)
 //! differ from when it was last looked at, and reading it records a Version
-//! only when its contents differ from its last one. A file that changed in
+//! only when its contents differ from its last one, and from the one it held
+//! here: a mere touch of an older one is no edit. A file that changed in
 //! the last `QUIET` is still being written; it is read once it stops, so a
 //! long download is stored once, not again every few seconds. Watching
 //! resumes when the Agent restarts; the first scan reads nothing that is
@@ -90,7 +91,9 @@
 //!
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
 //! it goes to the Trash. Anything saved at its path again puts it back, but
-//! a File moved there is itself, and the one in the Trash stays there.
+//! a File moved there is itself, and the one in the Trash stays there. One
+//! deleted on another Device stays in the Trash though its file is still
+//! here, until it is edited: a new Version puts it back (#372).
 //!
 //! A disk that is not connected is missing, not deleted, and when unsure,
 //! nothing goes to the Trash. Nor does one last seen in a skipped folder (see
@@ -661,26 +664,48 @@ fn open_index(path: &Path) -> Result<Connection, String> {
                  -- skipped folder, else NULL: that it is gone from its path
                  -- does not say it was deleted, and its dev and ino are kept.
                  unrecorded  INTEGER,
+                 -- 1 once it was deleted from here, else NULL. That its dev
+                 -- and ino are cleared does not say so: its disk may be out.
+                 deleted     INTEGER,
+                 -- The Version it held, by its id, or NULL when a FriDrive
+                 -- from before this noted it.
+                 version     BLOB,
                  UNIQUE (dev, ino)
              );",
         )
-        .and_then(|()| add_column(&index, "folders", "volume", "BLOB"))
-        .and_then(|()| add_column(&index, "seen", "volume", "BLOB"))
-        .and_then(|()| add_column(&index, "seen", "unrecorded", "INTEGER"))
+        .and_then(|()| add_column(&index, "folders", "volume", "BLOB", ""))
+        .and_then(|()| add_column(&index, "seen", "volume", "BLOB", ""))
+        .and_then(|()| add_column(&index, "seen", "unrecorded", "INTEGER", ""))
+        // Notes from before it do not tell the two apart: all those seen
+        // gone count as deleted, as they did then.
+        .and_then(|()| {
+            let gone = "UPDATE seen SET deleted = 1 WHERE dev IS NULL;";
+            add_column(&index, "seen", "deleted", "INTEGER", gone)
+        })
+        .and_then(|()| add_column(&index, "seen", "version", "BLOB", ""))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(index)
 }
 
 /// Adds a column to a table made before it existed, leaving its rows as they
-/// are. Rows from before it hold NULL.
-fn add_column(index: &Connection, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
+/// are but for what `then` does in the same transaction. Rows from before it
+/// hold NULL.
+fn add_column(
+    index: &Connection,
+    table: &str,
+    column: &str,
+    kind: &str,
+    then: &str,
+) -> rusqlite::Result<()> {
     let has: bool = index.query_row(
         &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
         [column],
         |r| r.get(0),
     )?;
     if !has {
-        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        index.execute_batch(&format!(
+            "BEGIN; ALTER TABLE {table} ADD COLUMN {column} {kind}; {then} COMMIT;"
+        ))?;
     }
     Ok(())
 }
@@ -965,6 +990,10 @@ struct Seen {
     volume: Option<Vec<u8>>,
     /// Whether it was last where nothing is recorded.
     unrecorded: bool,
+    /// Whether it was deleted from here, and no look found it since.
+    deleted: bool,
+    /// The Version it held, if known.
+    version: Option<VersionId>,
 }
 
 impl Seen {
@@ -981,6 +1010,8 @@ impl Seen {
             present: r.get(5)?,
             volume: r.get(6)?,
             unrecorded: r.get(7)?,
+            deleted: r.get(8)?,
+            version: r.get::<_, Option<[u8; 16]>>(9)?.map(VersionId),
         })
     }
 
@@ -990,7 +1021,7 @@ impl Seen {
 }
 
 const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume, \
-     unrecorded IS NOT NULL";
+     unrecorded IS NOT NULL, deleted IS NOT NULL, version";
 
 /// A folder given time to settle.
 struct Settling {
@@ -1923,8 +1954,8 @@ impl Source {
         }
         // Never seen here, or the note of it was lost.
         let unnoted = file.is_some() && seen.is_none();
-        // Seen gone, so maybe in the Trash; saved here again, it is back.
-        if let (Some(file), Some(false)) = (file, seen.as_ref().map(|s| s.present)) {
+        // Deleted from here, so in the Trash; saved here again, it is back.
+        if let (Some(file), Some(true)) = (file, seen.as_ref().map(|s| s.deleted)) {
             facts.push(Fact::FilePutBack { file });
         }
         // A rename moves the ctime on but leaves the contents be.
@@ -1933,13 +1964,15 @@ impl Source {
                 && (moved
                     || (seen.path.as_deref() == Some(path) && seen.changed_ns == stat.changed_ns))
         });
+        // What it held, unless it was deleted: then it is saved anew.
+        let held = (seen.as_ref()).and_then(|seen| seen.version.filter(|_| !seen.deleted));
         // As last seen: a file moved by its inode is on the volume it was on.
         let noted = seen.and_then(|seen| seen.volume);
         if unchanged {
             let volume = volume_with(path, stat, noted);
             self.record(facts)?;
             self.deferred.remove(path);
-            self.remember(file.expect("seen"), path, stat, volume)?;
+            self.remember(file.expect("seen"), path, stat, volume, held)?;
             return Ok(Settled::Yes);
         }
 
@@ -1959,7 +1992,7 @@ impl Source {
                     changed_ns: -1,
                     ..stat
                 };
-                self.remember(file, path, unread, volume)?;
+                self.remember(file, path, unread, volume, held)?;
             }
             self.later.insert(path.to_owned());
             return Ok(Settled::Later);
@@ -1972,10 +2005,15 @@ impl Source {
             return Ok(Settled::Yes);
         }
 
-        let last = match file {
-            Some(file) => self.last(file)?,
-            None => None,
+        let versions = match file {
+            Some(file) => (self.catalog.read(Versions(file))).map_err(|e| e.to_string())?,
+            None => Vec::new(),
         };
+        let stored_as = |version: &fridrive_catalog::Version| {
+            serde_json::from_slice::<fridrive_vault::Version>(&version.content)
+                .map_err(|e| format!("Version {} cannot be read: {e}", version.version))
+        };
+        let last = versions.last().map(stored_as).transpose()?;
         // A new file read while it changed keeps its key for the next try,
         // so the tries share their chunks.
         let key = match (&last, self.new_keys.remove(path)) {
@@ -2047,12 +2085,7 @@ impl Source {
                 });
                 file
             }
-            Some(file) => {
-                if unnoted && self.trashed(file)? {
-                    facts.push(Fact::FilePutBack { file });
-                }
-                file
-            }
+            Some(file) => file,
             None => {
                 let file = FileId::new();
                 facts.push(Fact::FileAdded {
@@ -2062,7 +2095,18 @@ impl Source {
                 file
             }
         };
-        if last.as_ref() != Some(&stored) {
+        // Only touched since it was last looked at, or written again as it
+        // was: no edit, though another Device may have saved a newer Version
+        // since, or deleted the File (#372).
+        let held = match held.and_then(|held| versions.iter().find(|v| v.version == held)) {
+            Some(version) if stored_as(version)? == stored => held,
+            _ => None,
+        };
+        let version = if last.as_ref() == Some(&stored) {
+            versions.last().map(|v| v.version)
+        } else if held.is_some() {
+            held
+        } else {
             let version = VersionId::new();
             written.recorded(version);
             facts.push(Fact::VersionAdded {
@@ -2073,13 +2117,15 @@ impl Source {
                 size: stat.size,
                 modified_ms: stat.modified_ms,
             });
-        } else {
-            // Read again unchanged: the File's newest Version, recorded by
-            // the write that first stored it, so this one keeps nothing.
-            written.discard();
-        }
+            self.record(facts)?;
+            self.remember(file, path, stat, volume, Some(version))?;
+            return Ok(Settled::Yes);
+        };
+        // Read again unchanged: a Version recorded by the write that first
+        // stored it, so this one keeps nothing.
+        written.discard();
         self.record(facts)?;
-        self.remember(file, path, stat, volume)?;
+        self.remember(file, path, stat, volume, version)?;
         Ok(Settled::Yes)
     }
 
@@ -2108,7 +2154,7 @@ impl Source {
             facts.push(Fact::FilePutBack { file });
         }
         self.record(facts)?;
-        self.remember(file, path, stat, volume)?;
+        self.remember(file, path, stat, volume, Some(newest.version))?;
         Ok(Settled::Yes)
     }
 
@@ -2134,7 +2180,7 @@ impl Source {
         let Some(file) = seen_at(&self.index, path)? else {
             return self.catalog.read(FileAt(path.to_owned())).map_err(fail);
         };
-        let deleted = !self.seen(file)?.is_some_and(|seen| seen.present)
+        let deleted = self.seen(file)?.is_some_and(|seen| seen.deleted)
             && (self.catalog.read(Get(file)).map_err(fail)?)
                 .is_some_and(|r| r.trashed_ms.is_some() && r.path.as_deref() == Some(path));
         match deleted {
@@ -2191,20 +2237,6 @@ impl Source {
             .map_err(|e| e.to_string())
     }
 
-    /// The Vault's record of a File's newest Version, as the Catalog holds it.
-    fn last(&self, file: FileId) -> Result<Option<fridrive_vault::Version>, String> {
-        let versions = self
-            .catalog
-            .read(Versions(file))
-            .map_err(|e| e.to_string())?;
-        let Some(version) = versions.last() else {
-            return Ok(None);
-        };
-        serde_json::from_slice(&version.content)
-            .map(Some)
-            .map_err(|e| format!("a Version of File {file} cannot be read: {e}"))
-    }
-
     /// Records `facts`, and that each new Version is a Copy in the Vault.
     fn record(&self, mut facts: Vec<Fact>) -> Result<(), String> {
         if facts.is_empty() {
@@ -2230,12 +2262,14 @@ impl Source {
     /// Notes that `file` is recorded at `path`, looks like `stat` and is on
     /// `volume`, asked before it was recorded (`volume_with`): once it is, the
     /// file may be deleted, or its disk be taken out and another put there.
+    /// `version` is the one it holds, if known.
     fn remember(
         &mut self,
         file: FileId,
         path: &Path,
         stat: Stat,
         volume: Option<Volume>,
+        version: Option<VersionId>,
     ) -> Result<(), String> {
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
         let (dev, ino) = (stat.dev as i64, stat.ino as i64);
@@ -2254,13 +2288,13 @@ impl Source {
         .and_then(|_| {
             tx.execute(
                 "INSERT INTO seen
-                     (file, path, dev, ino, size, modified_ms, changed_ns, volume)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (file, path, dev, ino, size, modified_ms, changed_ns, volume, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT (file) DO UPDATE
                  SET path = excluded.path, dev = excluded.dev, ino = excluded.ino,
                      size = excluded.size, modified_ms = excluded.modified_ms,
                      changed_ns = excluded.changed_ns, volume = excluded.volume,
-                     unrecorded = NULL",
+                     unrecorded = NULL, deleted = NULL, version = excluded.version",
                 params![
                     file,
                     path,
@@ -2269,7 +2303,8 @@ impl Source {
                     stat.size as i64,
                     stat.modified_ms as i64,
                     stat.changed_ns,
-                    volume
+                    volume,
+                    version.map(|v| v.0)
                 ],
             )
         })
@@ -2336,8 +2371,8 @@ impl Source {
     /// module docs): a watched folder at, above or below that one is missing, the
     /// File's volume is unknown, or the nearest folder still there is on
     /// another volume. A path that cannot be looked at (in a folder without
-    /// permission) is not taken for gone. Files already in the Trash stay
-    /// there unchanged.
+    /// permission) is not taken for gone. A File deleted from here before is
+    /// left as it is: another Device may have put it back since.
     ///
     /// Files `unrecorded` never go to the Trash; unless `deleted` says that
     /// a File's path was seen deleted, those found in a skipped folder are
@@ -2353,7 +2388,8 @@ impl Source {
             .index
             .prepare(
                 "SELECT file, path, volume, dev, ino, changed_ns FROM seen
-                 WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
+                 WHERE unrecorded IS NULL AND deleted IS NULL
+                   AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
         type Row = (Vec<u8>, Option<Volume>, Option<(i64, i64)>, i64);
@@ -2403,15 +2439,26 @@ impl Source {
             .filter_map(|(_, (.., at, changed_ns))| Some((inode((*at)?), *changed_ns)))
             .collect();
         let moved = self.in_skipped_folders(&wanted);
-        let mut facts = Vec::new();
+        let (mut facts, mut trashed) = (Vec::new(), Vec::new());
         for (file, (_, _, at, _)) in gone {
             let file = FileId(file);
             match at.is_some_and(|at| moved.contains(&inode(at))) {
                 true => self.mark_unrecorded(file)?,
-                false => facts.push(Fact::FileTrashed { file }),
+                false => {
+                    trashed.push(file);
+                    facts.push(Fact::FileTrashed { file });
+                }
             }
         }
-        self.record(facts)
+        self.record(facts)?;
+        // Noted once recorded, so none is taken for deleted that is not.
+        for file in trashed {
+            (self.index)
+                .prepare_cached("UPDATE seen SET deleted = 1 WHERE file = ?1")
+                .and_then(|mut stmt| stmt.execute([file.0.as_slice()]))
+                .map_err(|e| format!("cannot update folders.sqlite: {e}"))?;
+        }
+        Ok(())
     }
 
     /// See `Folders::restore`.
@@ -2483,6 +2530,19 @@ impl Source {
             && let Some(listed) = listed
             && joined(listed)? != joined(file)?
         {
+            if deleted_here(file)? {
+                return Err(refused(
+                    RpcError::NOT_FOUND,
+                    Reason::FileNotThere,
+                    &path,
+                    format!(
+                        "the path {} is taken by another File, so the one deleted from there, \
+                         which is still on this Device's disk, stays in the Trash; rename it \
+                         here, then restore it at its new path",
+                        path.display()
+                    ),
+                ));
+            }
             let named = match self
                 .catalog
                 .read(Get(file))
@@ -2637,6 +2697,10 @@ impl Source {
             && on_disk.is_some_and(|stat| stat.size == newest.size)
             && self.holds(&path, &newest.content)?
         {
+            // Deleted on another Device only, so its file is still here.
+            if trashed {
+                self.record(vec![Fact::FilePutBack { file }])?;
+            }
             return Ok(restored);
         }
         // Held, whether that counts or not, as once this Device was removed.
@@ -2685,6 +2749,7 @@ impl Source {
         if trashed {
             facts.push(Fact::FilePutBack { file });
         }
+        let mut held = newest.version;
         if !already_newest {
             // The same contents as the chosen Version, so the same chunks:
             // nothing new goes into the Vault, but they are now held for
@@ -2705,9 +2770,10 @@ impl Source {
                 modified_ms: stat.modified_ms,
             });
             restored.newest = Some(version.to_string());
+            held = version;
         }
         self.record(facts)?;
-        self.remember(file, &path, stat, volume)?;
+        self.remember(file, &path, stat, volume, Some(held))?;
         // Restored where nothing is recorded, it is `unrecorded` again.
         if let Some(excluded) = self.excluded_above(&path) {
             self.skip(excluded);

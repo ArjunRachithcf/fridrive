@@ -589,6 +589,16 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 ],
             )?;
             if added > 0 {
+                // Saved where it still is after it was deleted, it is a File
+                // in use (#372). One `KEPT` is not: its Versions are logged
+                // after it, whatever became of it.
+                if exists(
+                    db,
+                    "SELECT 1 FROM trash WHERE file = ?1 AND replaced != 2",
+                    &file.0,
+                )? {
+                    put_back(db, *file)?;
+                }
                 // Its newest Version is at its path on this Device, or not
                 // if `Answer::DifferentFiles` renamed it in the Library only.
                 db.execute(
@@ -621,12 +631,7 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         }
         Fact::FilePutBack { file } => {
             let file = joined(db, *file)?;
-            // Another took its path since, unaware of this: that one keeps
-            // it, and this one is listed beside it.
-            if let Some(path) = path_taken(db, file)? {
-                aside(db, file, &path)?;
-            }
-            db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?
+            put_back(db, file)?
         }
         Fact::StoreAdded { store, kind } => {
             let (name, device, path, vault) = columns(kind);
@@ -958,6 +963,15 @@ fn into_trash(db: &Connection, file: FileId, at: i64, why: i64) -> Result<usize>
          WHERE replaced != 0 AND excluded.replaced = 0",
         params![file.0.as_slice(), at, why],
     )?)
+}
+
+/// Takes `file` out of the Trash. If another File took its path since, that
+/// one keeps it, and this one is listed beside it.
+fn put_back(db: &Connection, file: FileId) -> Result<usize> {
+    if let Some(path) = path_taken(db, file)? {
+        aside(db, file, &path)?;
+    }
+    Ok(db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?)
 }
 
 /// Moves `file` off `path`, which another File takes: to a name beside it.
