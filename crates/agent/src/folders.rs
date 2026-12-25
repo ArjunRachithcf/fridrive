@@ -2198,7 +2198,11 @@ impl Source {
 
     /// Notes that `file` is recorded at `path` and looks like `stat`.
     fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
-        let volume = volume_of(path);
+        // Asked of a folder above it on the same file system if the file was
+        // deleted since: with no volume noted, it would never go to the Trash.
+        let volume = (path.ancestors())
+            .take_while(|p| std::fs::symlink_metadata(p).map_or(true, |m| m.dev() == stat.dev))
+            .find_map(volume_of);
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
         let (dev, ino) = (stat.dev as i64, stat.ino as i64);
         let tx = self.index.transaction().map_err(|e| e.to_string())?;

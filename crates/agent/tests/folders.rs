@@ -957,6 +957,46 @@ async fn a_folder_renamed_while_it_is_copied_is_still_waited_for() {
     wait_for_paths(&agent, &folder, &["proj/pyvenv.cfg"]).await;
 }
 
+/// The bytes of all files below `dir`.
+fn size_below(dir: &Path) -> u64 {
+    (std::fs::read_dir(dir).into_iter().flatten().flatten())
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => size_below(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// A file deleted at the very moment it is recorded, read already but not
+/// yet noted, goes to the Trash as any other.
+#[tokio::test]
+async fn a_file_deleted_while_it_is_recorded_goes_to_the_trash() {
+    let (_root, home, folder) = dirs();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    // Holds the Agent between reading the file and noting it: it waits for
+    // another that writes the Catalog.
+    let there = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let catalog =
+        rusqlite::Connection::open_with_flags(home.join("library.sqlite"), there).unwrap();
+    catalog.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let empty = size_below(&home.join("vault"));
+    write(folder.join("a.txt"), "a");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while size_below(&home.join("vault")) == empty {
+        assert!(Instant::now() < deadline, "never read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    catalog.execute_batch("ROLLBACK").unwrap();
+
+    wait_for_trash(&agent, &folder, &["a.txt"]).await;
+    assert_eq!(agent.paths(false).await, Vec::<PathBuf>::new());
+}
+
 /// Changes `folder` itself and a file in it every 50 ms, until dropped.
 struct Busy(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
