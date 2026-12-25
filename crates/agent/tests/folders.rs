@@ -746,27 +746,7 @@ async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let kept = ["deleted.txt", "edited.txt", "new/new.txt", "same.txt"];
         while agent.paths(false).await != kept.map(|p| place.join(p)) {
-            if Instant::now() >= deadline {
-                let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
-                let rows: Vec<String> = (index.prepare(
-                    "SELECT path, volume IS NULL, dev IS NULL, unrecorded IS NULL FROM seen",
-                ))
-                .unwrap()
-                .query_map([], |r| {
-                    let path = String::from_utf8(r.get(0)?).unwrap();
-                    let name = path.rsplit('/').next().unwrap().to_owned();
-                    let (v, d, u): (bool, bool, bool) = (r.get(1)?, r.get(2)?, r.get(3)?);
-                    Ok(format!(
-                        "{name} volume_unknown={v} seen_gone={d} recorded_place={u}"
-                    ))
-                })
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-                agent.client().await.add(&folder).await.unwrap();
-                let still = agent.paths(false).await.contains(&mark);
-                panic!("PROBE mark listed after a full look: {still}; {rows:?}");
-            }
+            assert!(Instant::now() < deadline, "{:?}", agent.paths(false).await);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(agent.status().await.skipped, 0);
