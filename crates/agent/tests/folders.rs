@@ -90,12 +90,14 @@ impl RunningAgent {
     }
 }
 
-/// A folder to watch and a home for the Agent, side by side.
+/// A folder to watch, as the Agent names it (`/var` is a link on macOS), and
+/// a home for the Agent, side by side.
 fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let folder = root.path().join("watched");
     std::fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
     (root, home, folder)
 }
 
@@ -294,7 +296,7 @@ async fn what_is_skipped_is_listed_with_why() {
     // Neither FriDrive's own leftovers nor special files are told.
     write(folder.join(".x.0123456789abcdef.fridrive-get.tmp"), "x");
     let _socket = std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap();
-    let other = root.path().join("other");
+    let other = folder.with_file_name("other");
     write(other.join("a.tmp"), "x");
 
     let agent = started_with_library(&home).await;
@@ -793,9 +795,8 @@ async fn a_folder_no_longer_marked_changes_nothing_for_files_elsewhere() {
     agent.client().await.add(&folder).await.unwrap();
     let after = ids(&agent).await;
     assert_eq!(
-        after.get(&folder.join("report.txt")),
-        before.get(&folder.join("draft.txt")),
-        "{after:?}"
+        after[&folder.join("report.txt")],
+        before[&folder.join("draft.txt")]
     );
 }
 

@@ -874,6 +874,8 @@ async fn a_file_changed_since_its_folder_became_skipped_is_not_overwritten() {
     let (home, folder) = (root.path().join("home"), root.path().join("watched"));
     let built = folder.join("built");
     std::fs::create_dir_all(&built).unwrap();
+    // As the Agent names it: `/var` is a link on macOS.
+    let built = built.canonicalize().unwrap();
     let file = built.join("a.txt");
     std::fs::write(&file, "recorded").unwrap();
     let agent = watching(&home, &folder).await;
