@@ -155,6 +155,7 @@ enum Reason {
   fileNotThere,
   notOnDevice,
   beingWritten,
+  folderSkipped,
   watchedFolderMissing,
   diskMissing,
   changedMeanwhile,
@@ -774,6 +775,7 @@ class Restored {
     : path = WirePath.fromJson(json['path']),
       putBack = _need(json, 'put_back'),
       alreadyNewest = _need(json, 'already_newest'),
+      wasGone = json['was_gone'] as bool? ?? false,
       replaced = json['replaced'] as String?,
       newest = json['newest'] as String?;
 
@@ -782,6 +784,9 @@ class Restored {
   /// Whether the File came back from the Trash.
   final bool putBack;
   final bool alreadyNewest;
+
+  /// Whether no file was at [path], so that one is there again.
+  final bool wasGone;
 
   /// The id of the Version the file on this Device held until then, if it
   /// held other contents.

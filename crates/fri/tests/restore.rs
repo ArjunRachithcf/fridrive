@@ -149,6 +149,70 @@ fn restore_before_the_file_existed_or_at_a_bad_time_fails_clearly() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
 }
 
+#[test]
+fn restore_into_a_folder_skipped_now_says_so_and_names_get() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, folder) = (root.path().join("home"), root.path().join("watched"));
+    let env = folder.join("env/bin");
+    std::fs::create_dir_all(&env).unwrap();
+    let env = env.canonicalize().unwrap();
+    let file = env.join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let _agent = watching(&home, &folder);
+    std::fs::write(folder.join("env/pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::write(&file, "changed since").unwrap();
+
+    let (path, dir) = (file.display(), env.display());
+    let out = fri(&home, &["restore", &path.to_string(), "--at", "2100-01-01"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "fri: {dir} is skipped, so what is at {path} now is not recorded, and nothing was \
+             overwritten; its newest Version can be written to another place: `fri get {path} \
+             <to>` (code -32602)\n"
+        )
+    );
+}
+
+/// A File whose file was deleted in a folder skipped now is not in the
+/// Trash, and is put back all the same.
+#[test]
+fn a_file_gone_from_a_skipped_folder_is_said_to_be_put_back() {
+    let (_root, home, folder, tax) = with_tax(&["deleted", "same"]);
+    let _agent = watching(&home, &folder);
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+    std::fs::write(tax.join("CACHEDIR.TAG"), tag).unwrap();
+    wait_until(&home, &["skipped"], |said| {
+        said.contains(tax.to_str().unwrap())
+    });
+    let file = tax.join("deleted");
+    let path = file.to_str().unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    let said = ok(fri(&home, &["restore", path, "--at", "now"]));
+    assert!(
+        said.starts_with(&format!(
+            "No file was at {path}; put it back, with its Version from 20"
+        )),
+        "{said}"
+    );
+    assert!(file.exists());
+    let said = ok(fri(&home, &["restore", path, "--at", "now"]));
+    assert!(said.ends_with("; nothing changed\n"), "{said}");
+
+    std::fs::remove_file(&file).unwrap();
+    let tax = tax.to_str().unwrap();
+    let said = ok(fri(&home, &["restore", tax, "--at", "now"]));
+    assert!(
+        said.ends_with(
+            ":\n    1 File put back where no file was\n    1 File already as it was then\n"
+        ),
+        "{said}"
+    );
+    assert!(file.exists());
+}
+
 /// A File whose name is not UTF-8, as an old Latin-1 name on Linux, is
 /// listed with U+FFFD in place of what is not, and restored by its name as
 /// the shell gives it (ADR 0026, point 17).

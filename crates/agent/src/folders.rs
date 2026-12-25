@@ -47,13 +47,53 @@
 //! without one, says so in `fri status` and asks again every `RETRY`; once
 //! it has one, it looks at every folder.
 //!
+//! # What is skipped
+//!
+//! Caches, files programs write while they work, and symbolic links are not
+//! recorded: a folder with a name only tools give (`CACHE_FOLDERS`), or
+//! that a tool marked as its own (`cache_folder`), wherever it is below a
+//! watched folder; a file named as `excluded_file` says; and any link, which
+//! is never followed. A folder watched itself is never skipped. Each is
+//! kept in a list, in memory, with why (`Folders::skipped`), as it was when
+//! last looked at or changed; a skipped folder is one entry, whatever is in
+//! it. FriDrive's own storage and the leftovers of its restores and gets
+//! are left out of the list, as are the `.DS_Store` files Finder leaves
+//! everywhere, sockets, pipes and devices.
+//!
+//! In a Python environment, a folder with a `pyvenv.cfg`, only what tools
+//! put there is skipped: its own `bin`, `include`, `lib` and `lib64`.
+//!
+//! Nothing that happens in a skipped folder makes a File count as deleted.
+//! A File recorded before its folder was skipped stays in the Library as it
+//! is and gets no new Versions, also once its file is deleted there, or the
+//! folder, or one above it, is renamed; so does one whose file was moved into
+//! a skipped folder, which is looked for there by its inode before it is
+//! taken for deleted. Its row in `seen` is marked `unrecorded`, and only a
+//! look that finds it where Files are recorded takes the mark away. It then
+//! keeps its identity, by its path or, moved, as after a stop of the Agent.
+//!
+//! Once a folder's mark is gone, it is looked at again: in a folder that is
+//! watched, as soon as it settles (below); on Linux, one skipped whole since it
+//! was first looked at is not, and waits for the next look at a folder it is in.
+//!
+//! A mark may come after what it is about, as `cp -r` copies in any order, and
+//! go before it, as `rm -r` deletes. So two folders are given time to settle
+//! (`Source::settling`), until nothing in them changed for `SETTLED`: in one
+//! made while watched, no new File is recorded until then, for `LONGEST_SETTLE`
+//! at most, while a File moved into it is still followed at once; and one
+//! whose mark went stays skipped until then, for `LONGEST_UNMARKED` at most.
+//! The folders of a Python environment wait until all of it settled, as they
+//! go one after the other. A folder renamed meanwhile goes on being waited for.
+//! Each file is also looked for in a skipped folder just before it is read.
+//!
 //! # The Trash and restoring
 //!
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
 //! it goes to the Trash. Anything saved at its path again puts it back.
 //!
 //! A disk that is not connected is missing, not deleted, and when unsure,
-//! nothing goes to the Trash. Disks are told apart by their volume id (see
+//! nothing goes to the Trash. Nor does one last seen in a skipped folder (see
+//! above). Disks are told apart by their volume id (see
 //! `volume_of`), never by device numbers, which change across reboots and
 //! with plug order:
 //!
@@ -76,9 +116,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::Metadata;
+use std::fs::{FileType, Metadata};
+use std::io::Read;
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -88,7 +130,7 @@ use fridrive_catalog::{
     Catalog, DeviceId, Fact, FileAt, FileId, Get, HeldIn, Joined, Origin, StoreId, VersionId,
     Versions,
 };
-use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError};
+use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, SkippedEntry, SkippedKind};
 use fridrive_vault::{FileKey, Vault};
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
@@ -97,23 +139,59 @@ use tokio::sync::oneshot;
 
 use crate::shown_time;
 
-/// Folders never looked into, wherever they are below a watched folder:
-/// caches, temporary folders, and package and build folders. FriDrive's own
-/// storage is skipped too, by its path.
-const EXCLUDED_FOLDERS: &[&str] = &[
-    ".cache",
-    "Caches",
-    "__pycache__",
+/// Folders skipped by their name alone: only tools make them.
+const CACHE_FOLDERS: &[&str] = &[
     "node_modules",
-    "target",
-    ".venv",
-    "venv",
+    "__pycache__",
+    ".cache",
     ".next",
     ".gradle",
     "DerivedData",
-    "tmp",
     ".tmp",
 ];
+
+/// How a `CACHEDIR.TAG` starts, by which cargo (in `target`) and other tools
+/// mark the folder it is in as a cache (<https://bford.info/cachedir/>).
+const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The files that mark the folder they are in as a cache, or as a Python
+/// environment (`cache_folder`).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+const PYVENV_CFG: &str = "pyvenv.cfg";
+/// The folders of a Python environment that tools fill.
+const PYVENV_FOLDERS: &[&str] = &["bin", "include", "lib", "lib64"];
+
+/// Whether the folder `dir` is skipped: by its name, as the Mac's
+/// `Library/Caches`, as one of `PYVENV_FOLDERS` in a Python environment, or as
+/// one marked with `CACHE_TAG`.
+fn cache_folder(dir: &Path) -> bool {
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.and_then(Path::file_name)
+            .is_some_and(|n| n == OsStr::new(name))
+    };
+    // Only a file is opened: a pipe would never answer.
+    let is_file = |path: PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let tagged = || {
+        let mut start = Vec::new();
+        is_file(dir.join(CACHEDIR_TAG))
+            && std::fs::File::open(dir.join(CACHEDIR_TAG))
+                .and_then(|tag| tag.take(CACHE_TAG.len() as u64).read_to_end(&mut start))
+                .is_ok()
+            && start == CACHE_TAG
+    };
+    CACHE_FOLDERS.iter().any(|name| named(Some(dir), name))
+        || (named(Some(dir), "Caches") && named(dir.parent(), "Library"))
+        || (dir.file_name().is_some_and(in_pyvenv)
+            && dir
+                .parent()
+                .is_some_and(|env| is_file(env.join(PYVENV_CFG))))
+        || tagged()
+}
+
+/// Whether a folder with this name is one tools fill in a Python environment.
+fn in_pyvenv(name: &OsStr) -> bool {
+    PYVENV_FOLDERS.iter().any(|folder| name == *folder)
+}
 
 /// Files never recorded: editors' temporary, swap and lock files (JetBrains
 /// IDEs save through `___jb_tmp___` and `___jb_old___` files), downloads
@@ -159,6 +237,16 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// a file that could not be recorded, or a file that never stops changing.
 /// Waits start at `RETRY` (`LONGEST_WAIT` for changing files) and double.
 const LONGEST_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// How long nothing in a folder must have changed for it to have settled:
+/// longer than a copy or a deletion pauses between two files.
+const SETTLED: Duration = Duration::from_secs(2);
+/// How long new Files in a new folder wait for it to settle at most.
+/// `FRIDRIVE_SETTLE_MS` overrides it.
+const LONGEST_SETTLE: Duration = LONGEST_WAIT;
+/// How long a folder whose mark went is waited for at most, to settle or be
+/// gone. Longer than `LONGEST_WAIT`: deleting a large one takes its time, and
+/// what is in it was not recorded before either.
+const LONGEST_UNMARKED: Duration = Duration::from_secs(10 * 60);
 /// How often an added folder that is missing is looked for, and a watcher
 /// the system gave none of asked for again.
 const RETRY: Duration = Duration::from_secs(2);
@@ -179,6 +267,18 @@ enum Problem {
     KeepsChanging,
 }
 
+/// Why nothing at a path is recorded.
+enum Excluded {
+    /// It is outside every watched folder, FriDrive's own, Finder's folder
+    /// settings, or a special file: not told.
+    Untold,
+    /// It is, or is in, this folder, file or link, which is told.
+    Skipped(PathBuf, SkippedKind),
+}
+
+/// What is skipped, by its path; see the module docs.
+type Skipped = Arc<Mutex<BTreeMap<PathBuf, SkippedKind>>>;
+
 type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
 
 /// Every folder added to be watched.
@@ -191,15 +291,19 @@ pub struct Folders {
     /// `folders.sqlite`.
     index: Arc<PathBuf>,
     problems: Problems,
+    skipped: Skipped,
     added: Added,
     thread: Arc<std::thread::JoinHandle<()>>,
 }
 
 enum Msg {
-    /// Paths the watcher reported; `renamed` when they were renamed or moved.
+    /// Paths the watcher reported; `renamed` when they were renamed or moved,
+    /// `created` when they were made, `deleted` when they were deleted.
     Changed {
         paths: Vec<PathBuf>,
         renamed: bool,
+        created: bool,
+        deleted: bool,
     },
     /// The watcher lost events; look at every watched folder again.
     Rescan,
@@ -272,6 +376,7 @@ impl Folders {
         let index = open_index(&index_path)?;
         let (tx, rx) = mpsc::channel();
         let problems = Arc::new(Mutex::new(BTreeMap::new()));
+        let skipped = Skipped::default();
         let added = Arc::new(Mutex::new(Vec::new()));
         let source = Source {
             home,
@@ -287,12 +392,16 @@ impl Folders {
             folder_volumes: HashMap::new(),
             watched: BTreeSet::new(),
             problems: problems.clone(),
+            skipped: skipped.clone(),
             missing: BTreeSet::new(),
             later: BTreeSet::new(),
             new_keys: HashMap::new(),
             deferred: HashMap::new(),
             retry: BTreeMap::new(),
             renamed: BTreeSet::new(),
+            deleted: BTreeSet::new(),
+            settling: BTreeMap::new(),
+            released: BTreeSet::new(),
             after_a_gap: false,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -319,6 +428,7 @@ impl Folders {
             tx,
             index: index_path,
             problems,
+            skipped,
             added,
             thread: Arc::new(thread),
         })
@@ -435,6 +545,37 @@ impl Folders {
         lock(&self.added).clone()
     }
 
+    /// How much is skipped (see the module docs), in `folder` or in every
+    /// watched folder.
+    pub fn skipped_count(&self, folder: Option<&Path>) -> u64 {
+        let skipped = lock(&self.skipped);
+        match folder {
+            None => skipped.len() as u64,
+            Some(folder) => (skipped.keys())
+                .filter(|path| path.starts_with(folder))
+                .count() as u64,
+        }
+    }
+
+    /// The first `most` skipped after the path `after`, by path, in
+    /// `folder` or in every watched folder.
+    pub fn skipped(
+        &self,
+        folder: Option<&Path>,
+        after: Option<PathBuf>,
+        most: usize,
+    ) -> Vec<SkippedEntry> {
+        let after = after.map_or(Bound::Unbounded, Bound::Excluded);
+        (lock(&self.skipped).range((after, Bound::Unbounded)))
+            .filter(|(path, _)| folder.is_none_or(|folder| path.starts_with(folder)))
+            .take(most)
+            .map(|(path, kind)| SkippedEntry {
+                path: path.clone(),
+                kind: *kind,
+            })
+            .collect()
+    }
+
     /// What is not being watched or recorded, and why.
     pub fn problems(&self) -> Vec<fridrive_protocol::Problem> {
         let said = |kind, path: &Path, what: &str| fridrive_protocol::Problem {
@@ -515,25 +656,30 @@ fn open_index(path: &Path) -> Result<Connection, String> {
                  modified_ms INTEGER NOT NULL,
                  changed_ns  INTEGER NOT NULL,
                  volume      BLOB,
+                 -- 1 when it was last where nothing is recorded, as in a
+                 -- skipped folder, else NULL: that it is gone from its path
+                 -- does not say it was deleted, and its dev and ino are kept.
+                 unrecorded  INTEGER,
                  UNIQUE (dev, ino)
              );",
         )
-        .and_then(|()| add_column(&index, "folders", "volume"))
-        .and_then(|()| add_column(&index, "seen", "volume"))
+        .and_then(|()| add_column(&index, "folders", "volume", "BLOB"))
+        .and_then(|()| add_column(&index, "seen", "volume", "BLOB"))
+        .and_then(|()| add_column(&index, "seen", "unrecorded", "INTEGER"))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(index)
 }
 
-/// Adds a BLOB column to a table made before it existed. Rows from
-/// before it hold NULL: unknown.
-fn add_column(index: &Connection, table: &str, column: &str) -> rusqlite::Result<()> {
+/// Adds a column to a table made before it existed, leaving its rows as they
+/// are. Rows from before it hold NULL.
+fn add_column(index: &Connection, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
     let has: bool = index.query_row(
         &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
         [column],
         |r| r.get(0),
     )?;
     if !has {
-        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} BLOB"))?;
+        index.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
     }
     Ok(())
 }
@@ -712,6 +858,47 @@ fn being_written(stat: Stat) -> bool {
     (0..QUIET.as_nanos() as i64).contains(&(now - stat.changed_ns))
 }
 
+/// Between which two every path in `seen` below `folder` is, those that start
+/// with `<folder>/`, for the index on `path` to find.
+fn below(folder: &Path) -> [Vec<u8>; 2] {
+    let folder = folder.as_os_str().as_bytes();
+    [[folder, b"/"].concat(), [folder, b"0"].concat()]
+}
+
+/// How long until nothing at or below `folder` changed for `SETTLED`, by the
+/// first change found that is newer; `None` when there is none.
+fn unsettled(folder: &Path) -> Option<Duration> {
+    let mut paths = vec![folder.to_owned()];
+    while let Some(path) = paths.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let changed = Duration::from_nanos(Stat::of(&meta).changed_ns.max(0) as u64);
+        // Asked for each, as they change meanwhile. One in the future, by
+        // another clock, says nothing.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        if let Some(age) = now.ok().and_then(|now| now.checked_sub(changed))
+            && age < SETTLED
+        {
+            return Some(SETTLED - age);
+        }
+        if meta.is_dir() {
+            let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+            paths.extend(entries.map(|entry| entry.path()));
+        }
+    }
+    None
+}
+
+/// Whether the file `meta` is of was made after `changed_ns`, when another
+/// with its inode was last seen, so it only reuses that inode. Unknown, as on
+/// a file system that keeps no such time, is no.
+fn made_after(meta: &Metadata, changed_ns: i64) -> bool {
+    (meta.created().ok())
+        .and_then(|made| made.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|made| changed_ns >= 0 && made.as_nanos() as i64 > changed_ns)
+}
+
 /// A regular file found by a look.
 struct Found {
     path: PathBuf,
@@ -763,6 +950,8 @@ struct Seen {
     present: bool,
     /// The id of the volume it was last seen on, if known.
     volume: Option<Vec<u8>>,
+    /// Whether it was last where nothing is recorded.
+    unrecorded: bool,
 }
 
 impl Seen {
@@ -778,6 +967,7 @@ impl Seen {
             changed_ns: r.get(4)?,
             present: r.get(5)?,
             volume: r.get(6)?,
+            unrecorded: r.get(7)?,
         })
     }
 
@@ -786,7 +976,21 @@ impl Seen {
     }
 }
 
-const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume";
+const SEEN_COLUMNS: &str = "file, path, size, modified_ms, changed_ns, dev IS NOT NULL, volume, \
+     unrecorded IS NOT NULL";
+
+/// A folder given time to settle.
+struct Settling {
+    /// The folder that must settle: itself, or the Python environment it is
+    /// one of the `PYVENV_FOLDERS` of.
+    whole: PathBuf,
+    /// Its device and inode, by which it is found again once renamed.
+    inode: (u64, u64),
+    /// When to ask next whether it has settled.
+    next: Instant,
+    /// When to wait no longer.
+    end: Instant,
+}
 
 struct Source {
     /// Resolved, so it compares with the paths the watcher reports.
@@ -812,6 +1016,8 @@ struct Source {
     /// With `FOLDER_BY_FOLDER`, every folder being watched.
     watched: BTreeSet<PathBuf>,
     problems: Problems,
+    /// What the watched folders hold that is not recorded.
+    skipped: Skipped,
     /// Added folders that are gone.
     missing: BTreeSet<PathBuf>,
     /// Files still being written, to look at again once they stop.
@@ -825,6 +1031,12 @@ struct Source {
     retry: BTreeMap<PathBuf, (Instant, Duration)>,
     /// Paths in the current burst that the watcher reported renamed.
     renamed: BTreeSet<PathBuf>,
+    /// Paths in the current burst that the watcher reported deleted.
+    deleted: BTreeSet<PathBuf>,
+    /// Folders given time to settle (see the module docs).
+    settling: BTreeMap<PathBuf, Settling>,
+    /// Those waited for long enough, until they are looked at.
+    released: BTreeSet<PathBuf>,
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
@@ -845,6 +1057,8 @@ impl Source {
                 Ok(event) if event.need_rescan() => Msg::Rescan,
                 Ok(event) => Msg::Changed {
                     renamed: matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))),
+                    created: matches!(event.kind, EventKind::Create(_)),
+                    deleted: matches!(event.kind, EventKind::Remove(_)),
                     paths: event.paths,
                 },
                 Err(e) => {
@@ -882,6 +1096,7 @@ impl Source {
         let mut changed = BTreeSet::new();
         let mut since = Instant::now();
         loop {
+            self.look_at_settled();
             if !self.later.is_empty() {
                 if changed.is_empty() {
                     since = Instant::now();
@@ -896,14 +1111,44 @@ impl Source {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
             match msg {
-                Ok(Msg::Changed { mut paths, renamed }) => {
+                Ok(Msg::Changed {
+                    mut paths,
+                    renamed,
+                    created,
+                    deleted,
+                }) => {
+                    // What a mark is about is looked at again when it may
+                    // have come or gone.
+                    let marked: Vec<PathBuf> = (paths.iter())
+                        .filter_map(|p| Some((p.file_name()?, p.parent()?)))
+                        .flat_map(|(name, dir)| match name {
+                            name if name == CACHEDIR_TAG => vec![dir.to_owned()],
+                            name if name == PYVENV_CFG => {
+                                PYVENV_FOLDERS.iter().map(|f| dir.join(f)).collect()
+                            }
+                            _ => Vec::new(),
+                        })
+                        .filter(|dir| {
+                            !self.folders.contains(dir) && std::fs::symlink_metadata(dir).is_ok()
+                        })
+                        .collect();
                     // Excluded paths, such as a build writing into
                     // `target`, never start or prolong a burst.
                     paths.retain(|p| {
-                        let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-                        !self.excluded(p, is_dir)
+                        let there = std::fs::symlink_metadata(p).ok();
+                        match self.excluded(p, there.map(|m| m.file_type())) {
+                            None => true,
+                            Some(excluded) => {
+                                self.skip(excluded);
+                                false
+                            }
+                        }
                     });
-                    if paths.is_empty() {
+                    if paths.is_empty() && marked.is_empty() {
+                        // Nor do they keep what changed elsewhere waiting.
+                        if !changed.is_empty() && since.elapsed() >= MOST_DELAY {
+                            self.look_at_changes(&mut changed);
+                        }
                         continue;
                     }
                     if changed.is_empty() {
@@ -912,6 +1157,24 @@ impl Source {
                     if renamed {
                         self.renamed.extend(paths.iter().cloned());
                     }
+                    if deleted {
+                        self.deleted.extend(paths.iter().cloned());
+                    }
+                    if renamed {
+                        for path in &paths {
+                            self.settle_renamed(path);
+                        }
+                    }
+                    if created {
+                        let longest =
+                            crate::mover::ms_from_env("FRIDRIVE_SETTLE_MS", LONGEST_SETTLE);
+                        for path in paths.iter().filter(|p| p.is_dir()) {
+                            if !self.released.contains(path) && !self.holds_files(path) {
+                                self.settle(path, path, longest);
+                            }
+                        }
+                    }
+                    paths.extend(marked);
                     changed.extend(paths);
                     if since.elapsed() >= MOST_DELAY {
                         self.look_at_changes(&mut changed);
@@ -998,13 +1261,17 @@ impl Source {
         // changing; those are recorded once they stop.
         let deadline = Instant::now() + MOST_DELAY;
         loop {
+            self.look_at_settled();
             let mut pending: BTreeSet<PathBuf> = self
                 .later
                 .range(folder.clone()..)
                 .take_while(|p| p.starts_with(&folder))
                 .cloned()
                 .collect();
-            if pending.is_empty() || Instant::now() >= deadline {
+            let settling = (self.settling.keys()).any(|p| p.starts_with(&folder));
+            if (pending.is_empty() && !settling && !self.is_settling(&folder))
+                || Instant::now() >= deadline
+            {
                 break;
             }
             self.later.retain(|p| !pending.contains(p));
@@ -1067,19 +1334,17 @@ impl Source {
         self.record_all(files);
         // Files deleted unwatched give up their inodes, which new files may
         // reuse; done last, so Files moved unwatched have claimed theirs.
-        for folder in present {
-            if let Err(e) = self
-                .trash_gone_below(&folder)
-                .and_then(|()| self.forget_inodes_gone_below(&folder))
-            {
-                eprintln!("fridrive-agent: {e}");
-            }
+        if let Err(e) = self.trash_gone_below(&present, |_| false).and_then(|()| {
+            (present.iter()).try_for_each(|folder| self.forget_inodes_gone_below(folder))
+        }) {
+            eprintln!("fridrive-agent: {e}");
         }
         self.after_a_gap = false;
     }
 
     fn look_at_changes(&mut self, changed: &mut BTreeSet<PathBuf>) {
         let renamed = std::mem::take(&mut self.renamed);
+        let deleted = std::mem::take(&mut self.deleted);
         let mut names = Names::default();
         let (here, gone): (Vec<_>, Vec<_>) = std::mem::take(changed)
             .into_iter()
@@ -1098,17 +1363,20 @@ impl Source {
         let mut files = Vec::new();
         for path in &here {
             self.collect(path, renamed.contains(path), &mut files);
+            self.released.remove(path);
         }
         self.record_all(files);
         // Done last, so a File moved away has already claimed its inode
         // and is not taken for deleted.
-        for path in &gone {
-            if let Err(e) = self
-                .trash_gone_below(path)
-                .and_then(|()| self.forget_inodes_below(path))
-            {
-                eprintln!("fridrive-agent: {e}");
-            }
+        // A folder deleted says nothing of a file moved out of it before.
+        let seen_deleted = |path: &Path| {
+            path.ancestors().any(|above| deleted.contains(above))
+                && !path.ancestors().any(|above| renamed.contains(above))
+        };
+        if let Err(e) = (self.trash_gone_below(&gone, seen_deleted))
+            .and_then(|()| (gone.iter()).try_for_each(|path| self.forget_inodes_below(path)))
+        {
+            eprintln!("fridrive-agent: {e}");
         }
     }
 
@@ -1160,7 +1428,112 @@ impl Source {
             .min();
         let unwatched = self.watcher.is_none() && !self.folders.is_empty();
         let missing = (!self.missing.is_empty() || unwatched).then_some(RETRY);
-        due.into_iter().chain(missing).min()
+        let settled = (self.settling.values())
+            .map(|settling| (settling.next).saturating_duration_since(Instant::now()))
+            .min();
+        due.into_iter().chain(missing).chain(settled).min()
+    }
+
+    /// Gives `folder` time, until `whole` settled, for `longest` at most,
+    /// unless it, or a folder it is in, already has it.
+    fn settle(&mut self, folder: &Path, whole: &Path, longest: Duration) {
+        if self.is_settling(folder) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+            return;
+        };
+        let now = Instant::now();
+        let settling = Settling {
+            whole: whole.to_owned(),
+            inode: (meta.dev(), meta.ino()),
+            next: now + QUIET,
+            end: now + longest,
+        };
+        self.settling.insert(folder.to_owned(), settling);
+    }
+
+    /// Goes on waiting for the folder now at `path` if it was given time to
+    /// settle where it was before.
+    fn settle_renamed(&mut self, path: &Path) {
+        if self.settling.is_empty() || self.settling.contains_key(path) {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let inode = (meta.dev(), meta.ino());
+        let was = (self.settling.iter())
+            .find(|(_, settling)| settling.inode == inode)
+            .map(|(was, _)| was.clone());
+        if let Some(mut settling) = was.and_then(|was| self.settling.remove(&was)) {
+            settling.whole = path.to_owned();
+            self.settling.insert(path.to_owned(), settling);
+        }
+    }
+
+    /// Whether `path` is, or is in, a folder given time to settle. A folder
+    /// watched on its own does not wait for one it is in.
+    fn is_settling(&self, path: &Path) -> bool {
+        !self.settling.is_empty()
+            && (path.ancestors())
+                .scan(false, |past_root, above| {
+                    let within = !*past_root;
+                    *past_root |= self.folders.iter().any(|f| f == above);
+                    within.then_some(above)
+                })
+                .any(|above| self.settling.contains_key(above))
+    }
+
+    /// Has the folders that settled, or took too long to, looked at next. One
+    /// that was skipped is so no longer, unless it is marked again.
+    fn look_at_settled(&mut self) {
+        let now = Instant::now();
+        let due: Vec<PathBuf> = (self.settling.iter())
+            .filter(|(_, settling)| settling.next <= now)
+            .map(|(folder, _)| folder.clone())
+            .collect();
+        for folder in due {
+            let settling = self.settling.get_mut(&folder).expect("just listed");
+            let asked = Instant::now();
+            if let Some(wait) = unsettled(&settling.whole).filter(|_| now < settling.end) {
+                // Never more time spent asking than waiting.
+                settling.next = Instant::now() + wait.max(asked.elapsed()).max(QUIET);
+                continue;
+            }
+            self.settling.remove(&folder);
+            if !cache_folder(&folder) {
+                lock(&self.skipped).remove(&folder);
+            }
+            self.released.insert(folder.clone());
+            self.later.insert(folder);
+        }
+    }
+
+    /// Whether a File recorded below `folder` is still there: `folder` is not
+    /// new then, though macOS may report it as created again.
+    fn holds_files(&self, folder: &Path) -> bool {
+        let there = || -> rusqlite::Result<bool> {
+            let mut stmt = (self.index).prepare_cached(
+                "SELECT path, dev, ino FROM seen
+                 WHERE path > ?1 AND path < ?2 AND dev IS NOT NULL AND unrecorded IS NULL",
+            )?;
+            let mut rows = stmt.query(below(folder))?;
+            while let Some(row) = rows.next()? {
+                let path: Vec<u8> = row.get(0)?;
+                let inode: (i64, i64) = (row.get(1)?, row.get(2)?);
+                if std::fs::symlink_metadata(OsStr::from_bytes(&path))
+                    .is_ok_and(|m| (m.dev() as i64, m.ino() as i64) == inode)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        there().unwrap_or_else(|e| {
+            eprintln!("fridrive-agent: cannot read folders.sqlite: {e}");
+            false
+        })
     }
 
     /// Whether a File was last seen with this inode at another path.
@@ -1181,65 +1554,211 @@ impl Source {
             .unwrap_or(false)
     }
 
+    /// Why nothing at `path`, a `kind` of file (`None`: gone), is recorded,
+    /// if so, for where it is or for itself.
+    fn excluded(&self, path: &Path, kind: Option<FileType>) -> Option<Excluded> {
+        self.excluded_above(path)
+            .or_else(|| self.excluded_itself(path, kind))
+    }
+
     /// Whether `path` is outside every watched folder, inside FriDrive's
-    /// own storage, or excluded by its name or a folder it is in.
-    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
-        if path.starts_with(&self.home) {
-            return true;
-        }
-        let Some(root) = self
-            .folders
-            .iter()
+    /// own storage, or in a folder that is skipped.
+    fn excluded_above(&self, path: &Path) -> Option<Excluded> {
+        let root = (self.folders.iter())
             .filter(|f| path.starts_with(f))
-            .max_by_key(|f| f.as_os_str().len())
-        else {
-            return true;
+            .max_by_key(|f| f.as_os_str().len());
+        let Some(root) = root.filter(|_| !path.starts_with(&self.home)) else {
+            return Some(Excluded::Untold);
         };
-        let below = path.strip_prefix(root).expect("checked above");
-        let excluded_folder = |name: &OsStr| EXCLUDED_FOLDERS.iter().any(|f| OsStr::new(f) == name);
-        let mut names: Vec<&OsStr> = below.iter().collect();
-        let Some(last) = names.pop() else {
-            return false; // the watched folder itself
+        let mut above: Vec<&Path> = (path.ancestors().skip(1))
+            .take_while(|dir| dir.starts_with(root) && dir != root)
+            .collect();
+        above.reverse();
+        (above.into_iter())
+            .find(|dir| cache_folder(dir) || self.noted_folder(dir))
+            .map(|dir| Excluded::Skipped(dir.to_owned(), SkippedKind::CacheFolder))
+    }
+
+    /// `excluded`, for a path whose folder is not.
+    fn excluded_itself(&self, path: &Path, kind: Option<FileType>) -> Option<Excluded> {
+        if path == self.home {
+            return Some(Excluded::Untold);
+        }
+        if self.folders.iter().any(|f| f == path) {
+            return None;
+        }
+        let skipped = |why| Some(Excluded::Skipped(path.to_owned(), why));
+        match kind {
+            Some(kind) if kind.is_dir() => match cache_folder(path) || self.noted_folder(path) {
+                true => skipped(SkippedKind::CacheFolder),
+                false => None,
+            },
+            Some(kind) if !kind.is_file() && !kind.is_symlink() => Some(Excluded::Untold),
+            _ if restore_leftover(path) || get_leftover(path) => Some(Excluded::Untold),
+            _ if path.file_name() == Some(OsStr::new(".DS_Store")) => Some(Excluded::Untold),
+            _ if path.file_name().is_some_and(excluded_file) => skipped(SkippedKind::TemporaryFile),
+            Some(kind) if kind.is_symlink() => skipped(SkippedKind::Link),
+            _ => None,
+        }
+    }
+
+    /// Whether `dir` is noted as a folder that is skipped. It is so until it
+    /// is gone or, its mark gone, has settled.
+    fn noted_folder(&self, dir: &Path) -> bool {
+        lock(&self.skipped).get(dir) == Some(&SkippedKind::CacheFolder)
+    }
+
+    /// Notes what is skipped, or forgets it if it is gone. What was noted
+    /// or wrong in a folder now skipped itself is no longer told.
+    fn skip(&mut self, excluded: Excluded) {
+        let Excluded::Skipped(path, why) = excluded else {
+            return;
         };
-        names.into_iter().any(excluded_folder)
-            || if is_dir {
-                excluded_folder(last)
-            } else {
-                excluded_file(last)
+        if std::fs::symlink_metadata(&path).is_err() {
+            return self.forget_skipped(&path);
+        }
+        let first = lock(&self.skipped).insert(path.clone(), why) != Some(why);
+        if why != SkippedKind::CacheFolder {
+            return;
+        }
+        if !cache_folder(&path) {
+            let whole = match path.parent() {
+                Some(env) if path.file_name().is_some_and(in_pyvenv) => env,
+                _ => &path,
+            };
+            self.settle(&path, whole, LONGEST_UNMARKED);
+        }
+        // A folder in it may be watched on its own.
+        let watched =
+            |p: &Path| (self.folders.iter()).any(|f| f.starts_with(&path) && p.starts_with(f));
+        if let Err(e) = self.mark_unrecorded_below(&path, watched) {
+            eprintln!("fridrive-agent: {e}");
+        }
+        if first {
+            lock(&self.problems).retain(|(p, _), _| !p.starts_with(&path) || watched(p));
+            self.forget_skipped(&path);
+        }
+    }
+
+    /// Marks the Files last seen below the skipped folder `folder` as
+    /// `unrecorded`, but those in a folder `watched` on its own.
+    fn mark_unrecorded_below(
+        &self,
+        folder: &Path,
+        watched: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        let fail = |e: rusqlite::Error| format!("cannot update folders.sqlite: {e}");
+        let mut stmt = (self.index)
+            .prepare_cached(
+                "SELECT file, path FROM seen
+                 WHERE path > ?1 AND path < ?2 AND unrecorded IS NULL",
+            )
+            .map_err(fail)?;
+        let rows: Vec<([u8; 16], Vec<u8>)> = stmt
+            .query_map(below(folder), |r| Ok((r.get(0)?, r.get(1)?)))
+            .and_then(|rows| rows.collect())
+            .map_err(fail)?;
+        (rows.into_iter())
+            .filter(|(_, path)| !watched(Path::new(OsStr::from_bytes(path))))
+            .try_for_each(|(file, _)| self.mark_unrecorded(FileId(file)))
+    }
+
+    /// Marks `file` as last seen where nothing is recorded; `remember` takes
+    /// the mark away.
+    fn mark_unrecorded(&self, file: FileId) -> Result<(), String> {
+        (self.index)
+            .prepare_cached("UPDATE seen SET unrecorded = 1 WHERE file = ?1")
+            .and_then(|mut stmt| stmt.execute([file.0.as_slice()]))
+            .map(drop)
+            .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+    }
+
+    /// Which of `wanted`, files by their device and inode with the change
+    /// time each was last seen with, are in a skipped folder now. Reads
+    /// the names in every skipped folder, so only asked when a File's path
+    /// is gone and it may have been moved.
+    fn in_skipped_folders(&self, wanted: &HashMap<(u64, u64), i64>) -> HashSet<(u64, u64)> {
+        let inodes: HashSet<u64> = wanted.keys().map(|(_, ino)| *ino).collect();
+        let mut folders: Vec<PathBuf> = (lock(&self.skipped).iter())
+            .filter(|(_, why)| **why == SkippedKind::CacheFolder)
+            .map(|(folder, _)| folder.clone())
+            .collect();
+        let mut found = HashSet::new();
+        while found.len() < wanted.len()
+            && let Some(folder) = folders.pop()
+        {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                } else if inodes.contains(&entry.ino())
+                    && let Ok(meta) = entry.metadata()
+                    && let Some(&changed_ns) = wanted.get(&(meta.dev(), meta.ino()))
+                    && !made_after(&meta, changed_ns)
+                {
+                    found.insert((meta.dev(), meta.ino()));
+                }
             }
+        }
+        found
+    }
+
+    /// Forgets each path at or below `path` noted as skipped, unless it is
+    /// there and still is.
+    fn forget_skipped(&self, path: &Path) {
+        let noted: Vec<PathBuf> = (lock(&self.skipped).range(path.to_owned()..))
+            .map(|(noted, _)| noted.clone())
+            .take_while(|noted| noted.starts_with(path))
+            .collect();
+        for noted in noted {
+            let still = std::fs::symlink_metadata(&noted).is_ok_and(|meta| {
+                matches!(
+                    self.excluded(&noted, Some(meta.file_type())),
+                    Some(Excluded::Skipped(path, _)) if path == noted
+                )
+            });
+            if !still {
+                lock(&self.skipped).remove(&noted);
+            }
+        }
     }
 
     /// Adds the file at `path`, or every file below it if it is a folder,
-    /// to `files`, and watches the folders it finds. A path that is gone,
-    /// excluded, a symbolic link or a special file adds nothing.
+    /// to `files`, watches the folders it finds, and notes what is skipped.
+    /// A path that is gone, excluded, a symbolic link or a special file adds
+    /// nothing.
     fn collect(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
+        self.forget_skipped(path);
+        match self.excluded_above(path) {
+            None => self.collect_below(path, renamed, files),
+            Some(excluded) => self.skip(excluded),
+        }
+    }
+
+    /// `collect`, for a path whose folder is not excluded.
+    fn collect_below(&mut self, path: &Path, renamed: bool, files: &mut Vec<Found>) {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
         };
         // Restores run on this thread, so none is writing it now.
-        if meta.is_file()
-            && restore_leftover(path)
-            && self.folders.iter().any(|f| path.starts_with(f))
-        {
+        if meta.is_file() && restore_leftover(path) {
             let _ = std::fs::remove_file(path);
             return;
         }
         // Never recorded (its name ends in `.tmp`). A `get` may be filling
-        // it on another thread: only an old one goes, and only from a
-        // watched folder that is not excluded.
+        // it on another thread: only an old one goes.
         if meta.is_file() && get_leftover(path) {
             let stale = meta
                 .modified()
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|age| age > GET_STALE);
-            let watched = path.parent().is_some_and(|p| !self.excluded(p, true));
-            if stale && watched {
+            if stale {
                 let _ = std::fs::remove_file(path);
             }
             return;
         }
-        if self.excluded(path, meta.is_dir()) {
+        if let Some(excluded) = self.excluded_itself(path, Some(meta.file_type())) {
+            self.skip(excluded);
             return;
         }
         if meta.is_file() {
@@ -1250,6 +1769,8 @@ impl Source {
             });
             return;
         }
+        // Not a link nor a special file, unless put where a watched folder
+        // was.
         if !meta.is_dir() {
             return;
         }
@@ -1260,7 +1781,7 @@ impl Source {
             Ok(entries) => {
                 self.settled(path, Problem::List);
                 for entry in entries.flatten() {
-                    self.collect(&entry.path(), renamed, files);
+                    self.collect_below(&entry.path(), renamed, files);
                 }
             }
             Err(e) => self.failed(
@@ -1331,6 +1852,7 @@ impl Source {
             }
             self.watched.remove(&dir);
         }
+        self.forget_skipped(path);
         lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
         self.retry.retain(|p, _| !p.starts_with(path));
     }
@@ -1347,10 +1869,14 @@ impl Source {
         // A path keeps the File it holds while that File is there; only a
         // free path, or one whose File was seen gone, can be a File's new
         // place. A file renamed over a path never reports that path gone.
+        // So does one last seen here `unrecorded`, wherever its file is now:
+        // a File whose path another takes is at no path in the Library.
         // Whether a File held here is still there is unknown without its
         // note, so a File known by its inode takes its path.
         let held_here = match held {
-            Some(file) => self.seen(file)?.map_or(elsewhere, |seen| seen.present),
+            Some(file) => self
+                .seen(file)?
+                .map_or(elsewhere, |seen| seen.present || seen.unrecorded),
             None => false,
         };
         let moved_file = match held_here {
@@ -1372,6 +1898,11 @@ impl Source {
             Some(file) => self.seen(file)?,
             None => None,
         };
+        // Recorded once its folder settled, which is looked at then.
+        let known = seen.as_ref().is_some_and(|seen| !seen.unrecorded);
+        if !known && self.is_settling(path) {
+            return Ok(Settled::Later);
+        }
         // Never seen here, or the note of it was lost.
         let unnoted = file.is_some() && seen.is_none();
         // Seen gone, so maybe in the Trash; saved here again, it is back.
@@ -1410,6 +1941,13 @@ impl Source {
             }
             self.later.insert(path.to_owned());
             return Ok(Settled::Later);
+        }
+
+        // Marked since it was found, as while many files are recorded.
+        if let Some(excluded) = self.excluded_above(path) {
+            self.skip(excluded);
+            self.deferred.remove(path);
+            return Ok(Settled::Yes);
         }
 
         let last = match file {
@@ -1577,7 +2115,8 @@ impl Source {
     /// The File last seen elsewhere with this inode, whose old path is gone.
     /// Unless the watcher reported this path renamed, its size and modified
     /// time must match too: the inode may have been freed and reused, by a
-    /// file deleted and another created, or while the Agent was stopped.
+    /// file deleted and another created, while the Agent was stopped or in
+    /// a folder that is skipped.
     fn moved_here(&self, path: &Path, stat: Stat, renamed: bool) -> Result<Option<FileId>, String> {
         let seen = self
             .index
@@ -1591,6 +2130,7 @@ impl Source {
         let Some(seen) = seen else {
             return Ok(None);
         };
+        let mut unwatched = self.after_a_gap || seen.unrecorded;
         if let Some(was) = &seen.path {
             if was == path {
                 return Ok(None);
@@ -1601,8 +2141,9 @@ impl Source {
             if still_there {
                 return Ok(None);
             }
+            unwatched |= self.excluded(was, None).is_some();
         }
-        if (self.after_a_gap || !renamed) && !seen.same_size_and_time(stat) {
+        if (unwatched || !renamed) && !seen.same_size_and_time(stat) {
             return Ok(None);
         }
         Ok(Some(seen.file))
@@ -1655,7 +2196,7 @@ impl Source {
             .map_err(|e| e.to_string())
     }
 
-    /// Notes that `file` is at `path` and looks like `stat`.
+    /// Notes that `file` is recorded at `path` and looks like `stat`.
     fn remember(&mut self, file: FileId, path: &Path, stat: Stat) -> Result<(), String> {
         let volume = volume_of(path);
         let (file, path) = (file.0.as_slice(), path.as_os_str().as_bytes());
@@ -1680,7 +2221,8 @@ impl Source {
                  ON CONFLICT (file) DO UPDATE
                  SET path = excluded.path, dev = excluded.dev, ino = excluded.ino,
                      size = excluded.size, modified_ms = excluded.modified_ms,
-                     changed_ns = excluded.changed_ns, volume = excluded.volume",
+                     changed_ns = excluded.changed_ns, volume = excluded.volume,
+                     unrecorded = NULL",
                 params![
                     file,
                     path,
@@ -1698,7 +2240,8 @@ impl Source {
     }
 
     /// Files last seen at or below `folder` whose path no longer holds
-    /// their inode give it up: they were deleted or moved unwatched.
+    /// their inode give it up: they were deleted or moved unwatched. Those
+    /// `unrecorded` keep it, as they may be found again.
     fn forget_inodes_gone_below(&self, folder: &Path) -> Result<(), String> {
         let exact = folder.as_os_str().as_bytes();
         let mut prefix = exact.to_vec();
@@ -1708,7 +2251,8 @@ impl Source {
             .index
             .prepare(
                 "SELECT file, path, dev, ino FROM seen
-                 WHERE dev IS NOT NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
+                 WHERE dev IS NOT NULL AND unrecorded IS NULL
+                   AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
         let rows: Vec<(Vec<u8>, Vec<u8>, i64, i64)> = stmt
@@ -1733,7 +2277,8 @@ impl Source {
     }
 
     /// Files whose path at or below `path` is gone, and that no look has
-    /// found elsewhere, give up their inode: a new file may reuse it.
+    /// found elsewhere, give up their inode: a new file may reuse it. Those
+    /// `unrecorded` keep it, as they may be found again.
     fn forget_inodes_below(&self, path: &Path) -> Result<(), String> {
         let exact = path.as_os_str().as_bytes();
         let mut prefix = exact.to_vec();
@@ -1741,50 +2286,66 @@ impl Source {
         self.index
             .execute(
                 "UPDATE seen SET dev = NULL, ino = NULL
-                 WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
+                 WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
                 params![exact, prefix.len() as i64, prefix],
             )
             .map(drop)
             .map_err(|e| format!("cannot update folders.sqlite: {e}"))
     }
 
-    /// Files last seen at or below `path` whose path is now gone go to the
-    /// Trash, unless they may be missing rather than deleted (see the module
-    /// docs): a watched folder at, above or below `path` is missing, the
+    /// Files last seen at or below one of `paths` whose path is now gone go
+    /// to the Trash, unless they may be missing rather than deleted (see the
+    /// module docs): a watched folder at, above or below that one is missing, the
     /// File's volume is unknown, or the nearest folder still there is on
     /// another volume. A path that cannot be looked at (in a folder without
     /// permission) is not taken for gone. Files already in the Trash stay
     /// there unchanged.
-    fn trash_gone_below(&self, path: &Path) -> Result<(), String> {
-        if self
-            .folders
-            .iter()
-            .any(|f| (f.starts_with(path) || path.starts_with(f)) && !self.present(f))
-        {
-            return Ok(());
-        }
-        let exact = path.as_os_str().as_bytes();
-        let mut prefix = exact.to_vec();
-        prefix.push(b'/');
+    ///
+    /// Files `unrecorded` never go to the Trash; unless `deleted` says that
+    /// a File's path was seen deleted, those found in a skipped folder are
+    /// marked so. All `paths` of a look are given at once, as that reads
+    /// every skipped folder.
+    fn trash_gone_below(
+        &self,
+        paths: &[PathBuf],
+        deleted: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
         let fail = |e: rusqlite::Error| format!("cannot read folders.sqlite: {e}");
         let mut stmt = self
             .index
             .prepare(
-                "SELECT file, path, volume FROM seen
-                 WHERE path = ?1 OR substr(path, 1, ?2) = ?3",
+                "SELECT file, path, volume, dev, ino, changed_ns FROM seen
+                 WHERE unrecorded IS NULL AND (path = ?1 OR substr(path, 1, ?2) = ?3)",
             )
             .map_err(fail)?;
-        let rows: Vec<(Vec<u8>, Vec<u8>, Option<Volume>)> = stmt
-            .query_map(params![exact, prefix.len() as i64, prefix], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .and_then(|rows| rows.collect())
-            .map_err(fail)?;
+        type Row = (Vec<u8>, Option<Volume>, Option<(i64, i64)>, i64);
+        // By File, as one may be below several of `paths`.
+        let mut rows: BTreeMap<[u8; 16], Row> = BTreeMap::new();
+        for path in paths {
+            if (self.folders.iter())
+                .any(|f| (f.starts_with(path) || path.starts_with(f)) && !self.present(f))
+            {
+                continue;
+            }
+            let exact = path.as_os_str().as_bytes();
+            let mut prefix = exact.to_vec();
+            prefix.push(b'/');
+            let below = stmt
+                .query_map(params![exact, prefix.len() as i64, prefix], |r| {
+                    let inode = r.get::<_, Option<i64>>(3)?.zip(r.get(4)?);
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, inode, r.get(5)?)))
+                })
+                .map_err(fail)?;
+            for row in below {
+                let (file, row) = row.map_err(fail)?;
+                rows.insert(file, row);
+            }
+        }
         let mut names = Names::default();
         let mut volumes: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-        let facts = rows
+        let gone: Vec<([u8; 16], Row)> = rows
             .into_iter()
-            .filter(|(_, path, volume)| {
+            .filter(|(_, (path, volume, ..))| {
                 let path = Path::new(OsStr::from_bytes(path));
                 let gone = match std::fs::symlink_metadata(path) {
                     // On a case-insensitive volume, another spelling.
@@ -1801,10 +2362,21 @@ impl Source {
                     .as_ref()
                     == Some(volume)
             })
-            .map(|(file, _, _)| Fact::FileTrashed {
-                file: FileId(file.try_into().unwrap_or([0; 16])),
-            })
             .collect();
+        let inode = |(dev, ino): (i64, i64)| (dev as u64, ino as u64);
+        let wanted: HashMap<(u64, u64), i64> = (gone.iter())
+            .filter(|(_, (path, ..))| !deleted(Path::new(OsStr::from_bytes(path))))
+            .filter_map(|(_, (.., at, changed_ns))| Some((inode((*at)?), *changed_ns)))
+            .collect();
+        let moved = self.in_skipped_folders(&wanted);
+        let mut facts = Vec::new();
+        for (file, (_, _, at, _)) in gone {
+            let file = FileId(file);
+            match at.is_some_and(|at| moved.contains(&inode(at))) {
+                true => self.mark_unrecorded(file)?,
+                false => facts.push(Fact::FileTrashed { file }),
+            }
+        }
         self.record(facts)
     }
 
@@ -1914,6 +2486,20 @@ impl Source {
                     && seen.same_size_and_time(stat)
                     && seen.changed_ns == stat.changed_ns
             });
+            if !recorded && let Some(Excluded::Skipped(folder, _)) = self.excluded_above(&path) {
+                let why = format!(
+                    "{} is skipped, so what is at {} now is not recorded, and nothing was \
+                     overwritten; its newest Version can be written to another place",
+                    folder.display(),
+                    path.display()
+                );
+                return Err(RestoreError::Refused(
+                    RpcError::new(RpcError::INVALID_PARAMS, why)
+                        .because(Reason::FolderSkipped)
+                        .path(&path)
+                        .next(Next::Get { file: path }),
+                ));
+            }
             if !recorded {
                 return Err(refused(
                     RpcError::BUSY,
@@ -1981,6 +2567,7 @@ impl Source {
             already_newest,
             replaced: None,
             newest: Some(newest.version.to_string()),
+            was_gone: on_disk.is_none(),
         };
         // What is on disk was recorded above, so it is the newest Version,
         // unless this File joined another (`Answer::SameFile`) whose newest
@@ -2058,6 +2645,10 @@ impl Source {
         }
         self.record(facts)?;
         self.remember(file, &path, stat)?;
+        // Restored where nothing is recorded, it is `unrecorded` again.
+        if let Some(excluded) = self.excluded_above(&path) {
+            self.skip(excluded);
+        }
         Ok(restored)
     }
 

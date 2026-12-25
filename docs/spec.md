@@ -202,7 +202,7 @@ The user's folders stay where they are; only the managed area is renamed and fil
 
 **Exclusions (editable)**
 
-- Never indexed: operating system, installed applications, caches and temporary folders, package and build folders (`node_modules`, `target`, `.venv`), other apps' internal databases, FriDrive's own storage.
+- Never indexed: operating system, installed applications, caches and temporary folders, package and build folders (`node_modules`, folders a tool marked as its cache with a `CACHEDIR.TAG`, as cargo's `target`, and the `bin`, `include`, `lib` and `lib64` of a Python environment), other apps' internal databases, FriDrive's own storage.
 - Disk images and virtual machines: indexed by name and size only.
 
 **Paperless-ngx integration**

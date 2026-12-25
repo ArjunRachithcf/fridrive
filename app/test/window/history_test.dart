@@ -65,6 +65,7 @@ void main() {
   Json restored({
     bool putBack = false,
     bool already = false,
+    bool gone = false,
     String? replaced,
     String? newest = 'v5',
   }) => {
@@ -73,6 +74,7 @@ void main() {
     'from_ms': 1,
     'put_back': putBack,
     'already_newest': already,
+    'was_gone': gone,
     'replaced': ?replaced,
     'newest': ?newest,
   };
@@ -156,6 +158,26 @@ void main() {
     expect(find.byType(TimeLine), findsOne);
   });
 
+  testWidgets('a file that was gone is said to be restored', (tester) async {
+    final calls = _calls();
+    calls.histories['f0'] = history(
+      'f0',
+      [
+        version('v1', const Duration(days: 2)),
+        version('v2', const Duration(hours: 1), device: 'aaaaaaaa1'),
+      ],
+      onDisk: _lake,
+      holds: 'v1',
+    );
+    await open(tester, calls);
+    await tester.tap(find.text('Restore'));
+    await tester.pump();
+    calls.started.single.ends(restored(already: true, gone: true));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Restored lake 1.jpg'), findsOne);
+    expect(find.textContaining('like this already'), findsNothing);
+  });
+
   testWidgets('the current one is what the disk here holds, not the newest', (
     tester,
   ) async {
@@ -216,6 +238,7 @@ void main() {
     await press(tester, LogicalKeyboardKey.arrowLeft);
     for (final (reason, data, words) in <(String, Json, String)>[
       ('being_written', {}, 'being written right now'),
+      ('folder_skipped', {}, 'Get a copy of this version instead'),
       (
         'watched_folder_missing',
         {'path': '/media/usb'},

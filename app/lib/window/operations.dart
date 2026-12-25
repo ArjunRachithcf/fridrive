@@ -106,7 +106,10 @@ class Operations extends ChangeNotifier {
       _end(
         told,
         Stage.done,
-        restored.alreadyNewest && !restored.putBack && restored.replaced == null
+        restored.alreadyNewest &&
+                !restored.putBack &&
+                !restored.wasGone &&
+                restored.replaced == null
             ? '$name is like this already'
             : done,
         next: switch ((restored.replaced, restored.newest)) {
@@ -598,6 +601,11 @@ class Operations extends ChangeNotifier {
     ...switch (error.reason) {
       Reason.beingWritten || Reason.changedMeanwhile => const [
         'It is being written right now. Try again once that is over.',
+      ],
+      Reason.folderSkipped => const [
+        'FriDrive no longer keeps the folder it is in, so what is there now '
+            'is not saved and was left as it is. Get a copy of this version '
+            'instead.',
       ],
       Reason.changedSince => const [
         'It was changed or deleted since, and that was left as it is. All its '

@@ -1322,6 +1322,84 @@ fn a_disk_an_approval_hands_over_is_said_before_and_after() {
     );
 }
 
+#[test]
+fn what_is_not_recorded_is_counted_and_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let folder = root.path().join("watched");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    std::fs::write(folder.join("report.docx"), "kept").unwrap();
+    let _agent = start(&home);
+    assert!(common::init(&home).status.success());
+    let named = folder.to_str().unwrap();
+    let ok = |args: &[&str]| {
+        let out = fri(&home, args);
+        assert!(out.status.success(), "{}", text(out.stderr));
+        text(out.stdout)
+    };
+
+    assert_eq!(ok(&["add", named]), format!("Watching {named}: 1 File.\n"));
+    assert_eq!(
+        ok(&["skipped"]),
+        "Nothing in the watched folders is skipped.\n"
+    );
+    assert_eq!(
+        ok(&["skipped", named]),
+        format!("Nothing in {named} is skipped.\n")
+    );
+    let shown = ok(&["status"]);
+    assert!(!shown.contains("Skipped:"), "{shown}");
+
+    std::fs::write(folder.join("report.docx~"), "x").unwrap();
+    assert_eq!(
+        ok(&["add", named]),
+        format!(
+            "Watching {named}: 1 File.\nNot recorded: 1 item that looks like a cache, a temporary \
+             file or a link. `fri skipped` lists it.\n"
+        )
+    );
+    let shown = ok(&["status"]);
+    assert!(
+        shown.contains(
+            "Skipped:  1 item in watched folders is not recorded; `fri skipped` lists it\n"
+        ),
+        "{shown}"
+    );
+
+    std::fs::create_dir_all(folder.join("app/node_modules/pkg")).unwrap();
+    std::os::unix::fs::symlink(&home, folder.join("z")).unwrap();
+    assert_eq!(
+        ok(&["add", named]),
+        format!(
+            "Watching {named}: 1 File.\nNot recorded: 3 items that look like caches, temporary \
+             files or links. `fri skipped` lists them.\n"
+        )
+    );
+    let listed = format!(
+        "{named}/app/node_modules (cache folder)\n{named}/report.docx~ (temporary file)\n\
+         {named}/z (link)\n"
+    );
+    assert_eq!(ok(&["skipped"]), listed);
+    // Named as `add` takes it, through a link too.
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    assert_eq!(ok(&["skipped", link.to_str().unwrap()]), listed);
+    let shown = ok(&["status"]);
+    assert!(
+        shown.contains(
+            "Health:   ok\nSkipped:  3 items in watched folders are not recorded; `fri skipped` \
+             lists them\n"
+        ),
+        "{shown}"
+    );
+
+    let out = fri(&home, &["skipped", folder.join("app").to_str().unwrap()]);
+    assert!(!out.status.success());
+    let err = text(out.stderr);
+    assert!(err.contains("app is not a watched folder"), "{err}");
+}
+
 /// A Store whose Device was removed is said to count for nothing, with what
 /// to do about it, and retiring it, with how to keep the only Copies there.
 #[test]
