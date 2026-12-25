@@ -1399,3 +1399,77 @@ fn what_is_not_recorded_is_counted_and_listed() {
     let err = text(out.stderr);
     assert!(err.contains("app is not a watched folder"), "{err}");
 }
+
+/// A Store whose Device was removed is said to count for nothing, with what
+/// to do about it, and retiring it, with how to keep the only Copies there.
+#[test]
+fn a_store_whose_device_was_removed_is_said_with_what_to_do() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let removed = "0123456789abcdef";
+    let store = |id: &str, kind: &str, at: &str, copies: u64| {
+        let field = if kind == "proton" { "folder" } else { "path" };
+        json!({"id": id, "kind": kind, field: at, "media": "external_disk", "device": removed,
+               "device_removed": true, "copies_unreached": copies})
+    };
+    let only_copies = |id: &str, place: &str| {
+        json!({"error": {
+            "code": -32602,
+            "message": format!("3 Versions have their only Copy in {place}, which Device Old \
+                                laptop reached before it was removed. To keep them, add it on a \
+                                Device it is connected to"),
+            "data": {"reason": "only_copies", "store": id, "versions": 3, "device": removed,
+                     "next": {"step": "remove_store_lost", "store": id}},
+        }})
+    };
+    fake_agent_answering(
+        home.path(),
+        json!({
+            "health": "ok",
+            "stores": [
+                store("a1b2c3d4e5f6", "local_disk", "/media/backup", 214),
+                store("b1b2c3d4e5f6", "proton", "/FriDrive", 1),
+                store("c1b2c3d4e5f6", "local_disk", "/media/empty", 0),
+            ],
+        }),
+        json!({"remove_store": [
+            only_copies("a1b2c3d4e5f6", "/media/backup"),
+            only_copies("b1b2c3d4e5f6", "/FriDrive in Proton Drive"),
+        ]}),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    let lines = "  Device 01234567:
+    /media/backup (local disk, external disk)
+      its Device was removed: its 214 Copies do not count until a Device takes it over
+      (`fri store add /media/backup` on the Device it is connected to), or it is retired
+      (`fri store remove`)
+    /FriDrive (Proton Drive, external disk)
+      its Device was removed: its 1 Copy does not count until a Device takes it over
+      (`fri store add --proton /FriDrive` on the Device it is connected to), or it is retired
+      (`fri store remove`)
+    /media/empty (local disk, external disk)
+      its Device was removed: its Copies do not count until a Device takes it over
+      (`fri store add /media/empty` on the Device it is connected to), or it is retired
+      (`fri store remove`)
+";
+    assert!(shown.contains(lines), "{shown}");
+
+    for (named, place, add) in [
+        ("/media/backup", "/media/backup", "/media/backup"),
+        (
+            "/FriDrive",
+            "/FriDrive in Proton Drive",
+            "--proton /FriDrive",
+        ),
+    ] {
+        let out = fri(home.path(), &["store", "remove", named]);
+        assert!(!out.status.success());
+        let why = text(out.stderr);
+        let said = format!(
+            "3 Versions have their only Copy in {place}, which Device Old laptop reached before \
+             it was removed. To keep them, add it on a Device it is connected to: `fri store add \
+             {add}`. Retire it with --lost only if it is gone for good (code -32602)"
+        );
+        assert!(why.contains(&said), "{why}");
+    }
+}

@@ -185,6 +185,23 @@ void main() {
     );
   });
 
+  testWidgets('a place of a removed device is kept by adding it elsewhere', (
+    tester,
+  ) async {
+    final calls = FakeCalls()..cost_ = costing(copies: 1, versions: 1);
+    final left = disk({'device': 'aaaaaaaa', 'device_removed': true});
+    await open(tester, calls, state: places([left]));
+    await tester.tap(find.bySemanticsLabel(RegExp('^Remove .*/media/disk')));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Add it on another device to keep them. Remove it only if it is gone '
+        'for good.',
+      ),
+      findsOne,
+    );
+  });
+
   testWidgets('a place removed elsewhere meanwhile cannot be removed', (
     tester,
   ) async {

@@ -2,7 +2,8 @@
 //! phrase and the Stores give back every File, its Versions and their
 //! contents, on a new Device.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use fridrive_catalog::{
     Stores, SystemClock,
 };
 use fridrive_protocol::{
-    Approve, Client, ClientError, CostOf, Health, RpcError, Rule, Status, StoreEntry, StoreStatus,
-    socket_path,
+    AlertKind, Approve, Client, ClientError, CostOf, FailingKind, Health, RpcError, Rule, Status,
+    StoreEntry, StoreStatus, socket_path,
 };
 use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
@@ -48,15 +49,15 @@ async fn start_with(home: &Path, catalog_wait_ms: &str) -> RunningAgent {
 }
 
 /// Starts an Agent that closes packs and puts the Catalog's Copies at
-/// once, with more of its environment.
+/// once, with more of its environment, or other values.
 async fn start_env(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .envs(env.iter().copied())
             .env("FRIDRIVE_HOME", home)
             .env("FRIDRIVE_LINKS", "direct")
-            .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -124,6 +125,19 @@ async fn until_both_hold(disks: [&Path; 2], key: &[u8; 32], versions: usize) {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+/// Waits until the Catalog Copies in `disk` hold `versions` Versions with two
+/// Copies each.
+async fn until_held(disk: &Path, key: &[u8; 32], versions: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while versions_in(disk, key, 2).await != versions {
+        assert!(
+            Instant::now() < deadline,
+            "no Catalog Copy with {versions} came"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -605,11 +619,7 @@ async fn recovered_from_a_disk_while_a_runs() -> FromDisk {
         .unwrap()
         .try_into()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while versions_in(&disk, &key, 2).await != 1 {
-        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    until_held(&disk, &key, 1).await;
     let r = start_env(&r_home, &OFTEN).await;
     let mut r_client = r.client().await;
     let recovered = r_client
@@ -754,4 +764,511 @@ async fn a_disk_moved_on_the_running_device_since_the_recovery_is_still_the_reco
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(there(&r_client.status().await.unwrap(), None));
+}
+
+/// A new Device's environment: it checks its Stores often, and its disk has
+/// no room to keep Versions as a last resort, so its Vault holds only what
+/// it is asked to `get`.
+const CHECKS_OFTEN: [(&str, &str); 3] = [
+    ("FRIDRIVE_CHECK_MS", "100"),
+    ("FRIDRIVE_RETRY_MS", "100"),
+    ("FRIDRIVE_KEEP_FREE_PERCENT", "100"),
+];
+
+/// The Stores counted as holding each Version of the File at `path`, by the
+/// Version's id.
+async fn stores_of(client: &mut Client, path: &Path) -> BTreeMap<String, Vec<String>> {
+    let versions = client.versions(path).await.unwrap().versions;
+    (versions.into_iter())
+        .map(|v| (v.id, v.stores.unwrap()))
+        .collect()
+}
+
+/// Waits until the Store in `disk` counts as holding none of Version `id`.
+async fn until_lost(client: &mut Client, path: &Path, id: &str, disk: &Path) {
+    let status = client.status().await.unwrap();
+    let store = &disk_in(&status, disk).unwrap().id;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while stores_of(client, path).await[id].contains(store) {
+        assert!(
+            Instant::now() < deadline,
+            "the Copy in {} still counts, its packs gone",
+            disk.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A Library recovered from two disks, each holding a Copy of the one
+/// Version of `tax`, on a Device that never fetched it.
+struct FromTwoDisks {
+    _root: tempfile::TempDir,
+    disks: [PathBuf; 2],
+    tax: PathBuf,
+    /// The id of its Version.
+    id: String,
+    /// The packs of the Version in each disk.
+    packs: [BTreeSet<PathBuf>; 2],
+    /// The packs of the lost Device's Catalog Copies in each disk.
+    catalog: [Vec<(PathBuf, Vec<u8>)>; 2],
+    client: Client,
+    _agent: RunningAgent,
+}
+
+impl FromTwoDisks {
+    async fn recovered() -> FromTwoDisks {
+        FromTwoDisks::recovered_with(&[]).await
+    }
+
+    /// With `more` of the new Device's environment.
+    async fn recovered_with(more: &[(&str, &str)]) -> FromTwoDisks {
+        let root = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let [home, watched, disk1, disk2, new_home, new_watched] =
+            ["home", "watched", "disk1", "disk2", "new", "new-watched"].map(|name| real.join(name));
+        for dir in [&watched, &disk1, &disk2, &new_watched] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let tax = watched.join("tax.pdf");
+        let agent = start(&home).await;
+        let mut client = agent.client().await;
+        let phrase = client.init().await.unwrap().recovery_phrase;
+        client.confirm_phrase().await.unwrap();
+        client.add_store(&disk1, true).await.unwrap();
+        client.add_store(&disk2, true).await.unwrap();
+        let rule = Rule {
+            min_copies: 3,
+            media: 1,
+            offsite: 0,
+        };
+        client.set_rule(rule).await.unwrap();
+        std::fs::write(&tax, b"as filed".repeat(1000)).unwrap();
+        client.add(&watched).await.unwrap();
+        let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        until_both_hold([&disk1, &disk2], &key, 1).await;
+        drop(client);
+        drop(agent);
+        std::fs::remove_dir_all(&home).unwrap();
+
+        let catalog = [&disk1, &disk2].map(|disk| catalog_packs(disk));
+        let agent = start_env(&new_home, &[&CHECKS_OFTEN, more].concat()).await;
+        let mut client = agent.client().await;
+        client
+            .recover(&phrase, &[disk1.clone(), disk2.clone()])
+            .await
+            .unwrap();
+        let before = stores_of(&mut client, &tax).await;
+        let (id, stores) = before.first_key_value().unwrap();
+        assert_eq!((before.len(), stores.len()), (1, 2), "{before:?}");
+        // Before any pack of its own is put.
+        let packs = [&disk1, &disk2].map(|disk| data_packs(disk));
+        // A File of its own, whose packs tell when a check has run.
+        std::fs::write(new_watched.join("photo.jpg"), b"a photo".repeat(1000)).unwrap();
+        client.add(&new_watched).await.unwrap();
+        FromTwoDisks {
+            packs,
+            id: id.clone(),
+            disks: [disk1, disk2],
+            tax,
+            catalog,
+            client,
+            _agent: agent,
+            _root: root,
+        }
+    }
+
+    /// Waits until a check of each disk has run: a pack of the Device's own
+    /// File, lost from it, is put back.
+    async fn checked(&self) {
+        for (disk, packs) in self.disks.iter().zip(&self.packs) {
+            for pack in put_beyond(disk, packs).await {
+                std::fs::remove_file(pack).unwrap();
+            }
+            put_beyond(disk, packs).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch() {
+    let mut t = FromTwoDisks::recovered().await;
+    // While the packs are there the Copies count, check after check.
+    let before = stores_of(&mut t.client, &t.tax).await;
+    for _ in 0..3 {
+        t.checked().await;
+        assert_eq!(stores_of(&mut t.client, &t.tax).await, before);
+    }
+    // One Copy is enough, so none is put again from the other disk.
+    let rule = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    t.client.set_rule(rule).await.unwrap();
+    status_until(&mut t.client, |s| s.files == 2 && s.files_short == 0).await;
+
+    // The packs of the Version go from one disk; nobody tells the Agent.
+    // The Copy in the other still counts.
+    for pack in &t.packs[0] {
+        std::fs::remove_file(pack).unwrap();
+    }
+    until_lost(&mut t.client, &t.tax, &t.id, &t.disks[0]).await;
+    let status = t.client.status().await.unwrap();
+    let other = disk_in(&status, &t.disks[1]).unwrap().id.clone();
+    assert_eq!(
+        stores_of(&mut t.client, &t.tax).await[&t.id],
+        [other],
+        "only the emptied disk's Copy is lost"
+    );
+    assert_eq!(status.files_short, 0);
+
+    // Then from the other.
+    for pack in &t.packs[1] {
+        std::fs::remove_file(pack).unwrap();
+    }
+    until_lost(&mut t.client, &t.tax, &t.id, &t.disks[1]).await;
+    let status = status_until(&mut t.client, |s| s.files_short == 1).await;
+    assert_eq!(
+        (&status.short[0].path, status.short[0].copies),
+        (&t.tax, 0),
+        "{status:#?}"
+    );
+}
+
+/// A lost Device's second disk, not given to the recovery: once the Device
+/// is removed its Copies count for nothing, and once this one takes it over
+/// they count again, but for those whose packs are gone, which its checks
+/// tell though no Version was ever in this Vault.
+#[tokio::test]
+async fn a_disk_taken_over_from_a_removed_device_after_a_recovery_counts_only_what_it_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, watched, disk, other, new_home] =
+        ["home", "watched", "disk", "other", "new"].map(|name| real.join(name));
+    for dir in [&watched, &disk, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.add_store(&other, true).await.unwrap();
+    let rule = |min_copies| Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(rule(3)).await.unwrap();
+    client.add(&watched).await.unwrap();
+    let key = std::fs::read(home.join("keys/library.key")).unwrap();
+    let key: [u8; 32] = key.try_into().unwrap();
+    // Each File in packs of its own.
+    let [gone, kept] = ["gone.pdf", "kept.pdf"].map(|name| watched.join(name));
+    std::fs::write(&gone, b"as filed".repeat(1000)).unwrap();
+    until_both_hold([&disk, &other], &key, 1).await;
+    let packs = data_packs(&other);
+    std::fs::write(&kept, b"rent".repeat(1000)).unwrap();
+    until_both_hold([&disk, &other], &key, 2).await;
+    drop((client, agent));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let agent = start_env(&new_home, &CHECKS_OFTEN).await;
+    let mut client = agent.client().await;
+    (client.recover(&phrase, std::slice::from_ref(&disk)).await).unwrap();
+    client.set_rule(rule(2)).await.unwrap();
+    let status = client.status().await.unwrap();
+    let lost = disk_in(&status, &other).unwrap().device.clone().unwrap();
+    client.remove_device(&lost).await.unwrap();
+    let status = client.status().await.unwrap();
+    let store = disk_in(&status, &other).unwrap();
+    assert!(store.device_removed);
+    assert_eq!((store.copies_unreached, status.files_short), (2, 2));
+
+    // Nobody tells the Agent what is gone from the disk it adds.
+    for pack in &packs {
+        std::fs::remove_file(pack).unwrap();
+    }
+    let added = client.add_store(&other, true).await.unwrap().unwrap().store;
+    assert_eq!((added.device_removed, added.copies_unreached), (false, 0));
+    let id = stores_of(&mut client, &gone).await.into_keys().next();
+    until_lost(&mut client, &gone, &id.unwrap(), &other).await;
+    let stores = stores_of(&mut client, &kept).await;
+    let both = stores.into_values().next().unwrap();
+    assert_eq!(both.len(), 2, "the Copy that is there counts");
+    let status = client.status().await.unwrap();
+    assert_eq!((status.files_short, &status.short[0].path), (1, &gone));
+    assert!(disk_in(&status, &other).unwrap().failing.is_none());
+}
+
+#[tokio::test]
+async fn catalog_copies_in_a_store_are_not_read_again_while_it_lists_the_same() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.checked().await;
+    // The lost Device's Catalog Copies are cut short under their names: a
+    // check that read them again could tell nothing of the Copies.
+    for (pack, bytes) in t.catalog.iter().flatten() {
+        std::fs::write(pack, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    t.checked().await;
+    for pack in t.packs.iter().flatten() {
+        std::fs::remove_file(pack).unwrap();
+    }
+    until_lost(&mut t.client, &t.tax, &t.id, &t.disks[0]).await;
+    until_lost(&mut t.client, &t.tax, &t.id, &t.disks[1]).await;
+}
+
+/// Writes the last 1000 bytes of the file at `path` again, all `byte`.
+fn write_end(path: &Path, byte: u8) {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::End(-1000)).unwrap();
+    file.write_all(&[byte; 1000]).unwrap();
+}
+
+#[tokio::test]
+async fn a_version_with_chunks_in_packs_of_two_vaults_is_checked_in_both() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, watched, disk, new_home] =
+        ["home", "watched", "disk", "new"].map(|name| real.join(name));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let film = watched.join("film.mov");
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(TWO_COPIES).await.unwrap();
+    // Three Versions that share all their chunks but the last ones: the
+    // first one's packs hold those they share, too.
+    let mut content = vec![0; 16 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut content);
+    std::fs::write(&film, &content).unwrap();
+    client.add(&watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let mut versions: Vec<(String, BTreeSet<PathBuf>)> = Vec::new();
+    for n in 1..=3 {
+        if n > 1 {
+            write_end(&film, n);
+        }
+        until_held(&disk, &key, n.into()).await;
+        let mut packs = data_packs(&disk);
+        let mut ids = stores_of(&mut client, &film).await;
+        for (id, earlier) in &versions {
+            ids.remove(id);
+            packs.retain(|pack| !earlier.contains(pack));
+        }
+        let [id] = &ids.into_keys().collect::<Vec<_>>()[..] else {
+            panic!("not one new Version");
+        };
+        assert!(!packs.is_empty());
+        versions.push((id.clone(), packs));
+    }
+    let [first, second, third] = &versions[..] else {
+        unreachable!()
+    };
+    drop(client);
+    drop(agent);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // The new Device gets the third Version, so its Vault holds the chunks
+    // all share, and not the last ones of the others.
+    let agent = start_env(&new_home, &CHECKS_OFTEN).await;
+    let mut client = agent.client().await;
+    client
+        .recover(&phrase, std::slice::from_ref(&disk))
+        .await
+        .unwrap();
+    client.get(&film, &real.join("out")).await.unwrap();
+
+    // Without a pack of its own the third is put again, from this Vault.
+    // The others still read from the lost Vault's packs.
+    let remove = |packs: &BTreeSet<PathBuf>| {
+        for pack in packs {
+            std::fs::remove_file(pack).unwrap();
+        }
+    };
+    let recovered = data_packs(&disk);
+    remove(&third.1);
+    put_beyond(&disk, &recovered).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stores = stores_of(&mut client, &film).await;
+        assert_eq!((stores[&first.0].len(), stores[&second.0].len()), (1, 1));
+        if stores[&third.0].len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never put again: {stores:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The first one's packs go. The second has its last chunks in the lost
+    // Vault's pack, and the rest in what this Vault put.
+    remove(&first.1);
+    until_lost(&mut client, &film, &first.0, &disk).await;
+    let stores = stores_of(&mut client, &film).await;
+    assert_eq!((stores[&second.0].len(), stores[&third.0].len()), (1, 2));
+
+    // Its own pack goes: all the packs this Vault knows for it are there,
+    // but none with its last chunks.
+    remove(&second.1);
+    until_lost(&mut client, &film, &second.0, &disk).await;
+    assert_eq!(stores_of(&mut client, &film).await[&third.0].len(), 2);
+}
+
+#[tokio::test]
+async fn a_pack_cut_short_costs_only_the_copy_whose_chunk_is_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [home, watched, disk, new_home] =
+        ["home", "watched", "disk", "new"].map(|name| real.join(name));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // Two small Files, saved long before their pack closes, share it.
+    let agent = start_env(&home, &[("FRIDRIVE_PACK_WAIT_MS", "3000")]).await;
+    let mut client = agent.client().await;
+    let phrase = client.init().await.unwrap().recovery_phrase;
+    client.confirm_phrase().await.unwrap();
+    client.add_store(&disk, true).await.unwrap();
+    client.set_rule(TWO_COPIES).await.unwrap();
+    let files = ["tax.pdf", "rent.pdf"].map(|name| watched.join(name));
+    for file in &files {
+        let name = file.file_name().unwrap().as_encoded_bytes();
+        std::fs::write(file, name.repeat(1000)).unwrap();
+    }
+    client.add(&watched).await.unwrap();
+    let key: [u8; 32] = std::fs::read(home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    until_held(&disk, &key, 2).await;
+    let packs = Vec::from_iter(data_packs(&disk));
+    let [pack] = &packs[..] else {
+        panic!("not one pack: {packs:?}")
+    };
+    drop(client);
+    drop(agent);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let agent = start_env(&new_home, &CHECKS_OFTEN).await;
+    let mut client = agent.client().await;
+    client
+        .recover(&phrase, std::slice::from_ref(&disk))
+        .await
+        .unwrap();
+    let whole = std::fs::read(pack).unwrap();
+    std::fs::write(pack, &whole[..whole.len() - 1]).unwrap();
+
+    // Whichever File was written last has its end cut off. The other's Copy
+    // counts, and gives it back.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (kept, lost) = loop {
+        let mut counted = Vec::new();
+        for file in &files {
+            let stores = stores_of(&mut client, file).await;
+            counted.push(stores.into_values().map(|s| s.len()).sum::<usize>());
+        }
+        match counted[..] {
+            [1, 0] => break (&files[0], &files[1]),
+            [0, 1] => break (&files[1], &files[0]),
+            [1, 1] => {}
+            _ => panic!("{counted:?}"),
+        }
+        assert!(Instant::now() < deadline, "no Copy was found cut short");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let out = real.join("out.pdf");
+    client.get(kept, &out).await.unwrap();
+    let name = kept.file_name().unwrap().as_encoded_bytes();
+    assert_eq!(std::fs::read(&out).unwrap(), name.repeat(1000));
+    client.get(lost, &real.join("lost.pdf")).await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whatever_is_put() {
+    let mut t = FromTwoDisks::recovered_with(&[("FRIDRIVE_ALERT_MS", "2000")]).await;
+    // The lost Device's newest Catalog Copy there is no pack a Store takes,
+    // so it fails to be read, as one on a bad sector does.
+    let disk = t.disks[0].clone();
+    let name = t.catalog[0][0].0.file_name().unwrap().to_str().unwrap();
+    let lost = name.split('-').nth(1).unwrap();
+    let unread = disk.join(format!("catalog-{lost}-00000099-000-001-001.pack"));
+    let file = std::fs::File::create(&unread).unwrap();
+    file.set_len(20_000_000).unwrap();
+    let failing = |s: &Status| {
+        let failing = disk_in(s, &disk).unwrap().failing.clone()?;
+        (failing.kind == FailingKind::Unchecked).then_some(failing)
+    };
+    let status = status_until(&mut t.client, |s| failing(s).is_some()).await;
+    let since_ms = failing(&status).unwrap().since_ms;
+    let id = disk_in(&status, &disk).unwrap().id.clone();
+    // A pack of the lost Device's goes, which no check can tell now.
+    for pack in &t.packs[0] {
+        std::fs::remove_file(pack).unwrap();
+    }
+
+    // Packs are put there all the same, and what fails stays shown since the
+    // same time, check after check.
+    let folder = disk.with_file_name("new-watched");
+    let mut tries = Vec::new();
+    for n in 1..=3 {
+        let there = data_packs(&disk);
+        let since = Instant::now();
+        std::fs::write(folder.join(format!("{n}.jpg")), [n; 5000]).unwrap();
+        put_beyond(&disk, &there).await;
+        assert!(since.elapsed() < Duration::from_secs(15), "put only late");
+        // Each check that fails says anew when the next one is.
+        let mut next = None;
+        while tries.len() < usize::from(n) {
+            assert!(since.elapsed() < Duration::from_secs(60), "not tried again");
+            let status = t.client.status().await.unwrap();
+            let failing = failing(&status).expect("still failing");
+            assert_eq!(failing.since_ms, since_ms);
+            if let Some(ms) = failing.retry_ms.filter(|&ms| next != Some(ms))
+                && next.replace(ms).is_some()
+            {
+                tries.push(ms);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    // They come after 100 ms, then twice the wait each time: the last of
+    // these is the fourth at least.
+    let [.., before, last] = tries[..] else {
+        unreachable!()
+    };
+    assert!(last - before >= 800, "{tries:?}");
+    // It is an Alert by now, that says what does not work.
+    let status = status_until(&mut t.client, |s| !s.alerts.is_empty()).await;
+    let [alert] = &status.alerts[..] else {
+        panic!("{:#?}", status.alerts)
+    };
+    assert_eq!(
+        (alert.kind, alert.since_ms),
+        (AlertKind::StoreFailing, since_ms)
+    );
+    let what = format!(
+        "The Copies in {} (local disk) cannot be checked",
+        disk.display()
+    );
+    assert_eq!(alert.what, what);
+    assert!(stores_of(&mut t.client, &t.tax).await[&t.id].contains(&id));
+
+    // It reads again: a check goes through, shows it well, and finds the
+    // Copy lost.
+    std::fs::remove_file(&unread).unwrap();
+    until_lost(&mut t.client, &t.tax, &t.id, &disk).await;
+    status_until(&mut t.client, |s| {
+        disk_in(s, &disk).unwrap().failing.is_none()
+    })
+    .await;
 }

@@ -364,8 +364,8 @@ impl CatalogCopies {
         let Ok(listed) = store.list() else {
             return Vec::new();
         };
-        let held: HashSet<String> = (listed.into_iter())
-            .map(|l| l.name.as_str().to_owned())
+        let held: HashMap<String, u64> = (listed.into_iter())
+            .map(|l| (l.name.as_str().to_owned(), l.len))
             .collect();
         let mut versions = Vec::new();
         for w in here {
@@ -381,7 +381,7 @@ impl CatalogCopies {
         let mut copies = Vec::new();
         let read = |versions: &[(&WaitingCopy, fridrive_vault::Version)], maps: &[PackMap]| {
             let all: Vec<&fridrive_vault::Version> = versions.iter().map(|(_, v)| v).collect();
-            fridrive_vault::all_mapped_into(&all, maps, |n| held.contains(n))
+            fridrive_vault::all_mapped_into(&all, maps, |n| held.get(n).copied())
         };
         let own = std::slice::from_ref(&now.map);
         let mut rest = Vec::new();

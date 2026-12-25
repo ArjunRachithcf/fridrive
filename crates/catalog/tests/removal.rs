@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
-    Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, LibraryId, LibraryRule,
-    MergeReport, Origin, Removed, Stopped, Summary, View,
+    Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, HeldIn, HoldersOf, JobId,
+    JobKind, KeptInVaults, LastCopies, LibraryId, LibraryRule, MergeReport, Origin, Placements,
+    Removed, Stopped, StoreId, StoreKind, Stores, Summary, Unreached, VersionId, View, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -619,4 +620,218 @@ async fn facts_are_decided_in_the_write_that_records_them() {
         .await;
     assert_eq!(refused.unwrap(), Err("no"));
     assert_eq!(a.catalog.frontier().unwrap(), at, "nothing recorded");
+}
+
+/// Three Devices that approved each other, the second with a Vault and a
+/// disk, the first with a Vault, each holding all of it; the Vaults, and
+/// the disk.
+async fn three_with_stores() -> ([Device; 3], [StoreId; 2], StoreId) {
+    let devices = [device(1), device(2), device(3)];
+    for d in &devices {
+        let all = (devices.iter())
+            .map(|d| Fact::DeviceApproved {
+                device: d.key.device(),
+            })
+            .collect();
+        d.catalog.record(Origin::User, all).await.unwrap();
+    }
+    let [a, b, _] = &devices;
+    let (vaults, disk) = ([StoreId::new(), StoreId::new()], StoreId::new());
+    for (d, store) in [(a, vaults[0]), (b, vaults[1])] {
+        let kind = StoreKind::Vault {
+            device: d.key.device(),
+            vault: store.0,
+        };
+        let added = Fact::StoreAdded { store, kind };
+        d.catalog.record(Origin::User, vec![added]).await.unwrap();
+    }
+    let kind = StoreKind::LocalDisk {
+        device: b.key.device(),
+        path: "/media/backup".into(),
+    };
+    let added = Fact::StoreAdded { store: disk, kind };
+    b.catalog.record(Origin::User, vec![added]).await.unwrap();
+    rule(a, 1).await;
+    gossip(&devices.each_ref()).await;
+    (devices, vaults, disk)
+}
+
+/// A File saved on `device`, its Version put in `stores`.
+async fn save(device: &Device, stores: &[StoreId]) -> (FileId, VersionId) {
+    let (file, version) = (FileId::new(), VersionId::new());
+    let path = PathBuf::from(format!("/l/{file:?}"));
+    let mut facts = vec![
+        Fact::FileAdded {
+            file,
+            path: path.clone(),
+        },
+        Fact::VersionAdded {
+            file,
+            version,
+            path,
+            content: b"x".to_vec(),
+            size: 1,
+            modified_ms: 1,
+        },
+    ];
+    facts.extend((stores.iter()).map(|&store| Fact::CopyAdded { version, store }));
+    device.catalog.record(Origin::User, facts).await.unwrap();
+    (file, version)
+}
+
+/// B's newest File reaches only C before A removes B: wherever it arrives
+/// later, its Copy in B's Vault does not count.
+#[tokio::test]
+async fn a_copy_in_a_removed_devices_vault_the_remover_had_not_heard_of_does_not_count() {
+    let ([a, b, c], [_, vault], _) = three_with_stores().await;
+    let (file, version) = save(&b, &[vault]).await;
+    send(&b, &c).await;
+    // A removes B knowing of no Copy in B's Vault.
+    remove(&a, &b).await;
+    gossip(&[&a, &c]).await;
+    for d in [&a, &c] {
+        let placements = d.catalog.read(Placements).unwrap();
+        let stores = d.catalog.read(Stores).unwrap();
+        let rule = d.catalog.read(LibraryRule).unwrap().unwrap();
+        assert_eq!(placements.len(), 1, "the File itself is kept");
+        assert!(
+            placements[0].stores.is_empty(),
+            "the Copy in the removed Device's Vault counts"
+        );
+        assert_eq!(rule.missing(&placements[0], &stores), 1);
+        assert!(d.catalog.read(HoldersOf(file)).unwrap().is_empty());
+        assert_eq!(d.catalog.read(LastCopies).unwrap().get(&vault), None);
+        let unreached = d.catalog.read(Unreached).unwrap();
+        assert_eq!(unreached, [(version, vault)]);
+    }
+}
+
+/// Nor does one kept there as a last resort.
+#[tokio::test]
+async fn a_copy_a_removed_devices_vault_kept_is_not_among_those_kept() {
+    let ([a, b, _], [_, vault], _) = three_with_stores().await;
+    let (_, version) = save(&a, &[]).await;
+    let job = JobId::new();
+    let kind = JobKind::Copy {
+        version,
+        store: vault,
+    };
+    let wanted = Fact::JobWanted { job, kind };
+    a.catalog.record(Origin::User, vec![wanted]).await.unwrap();
+    send(&a, &b).await;
+    let lease = (b.catalog)
+        .claim(vault, |_| true, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let copied = Fact::CopyAdded {
+        version,
+        store: vault,
+    };
+    assert!(b.catalog.finish(lease, vec![copied]).await.unwrap());
+    send(&b, &a).await;
+    let kept = a.catalog.read(KeptInVaults).unwrap();
+    assert_eq!(kept, [(version, vault)]);
+    remove(&a, &b).await;
+    assert_eq!(a.catalog.read(KeptInVaults).unwrap(), []);
+}
+
+/// A Copy on a removed Device's disk, waiting for its Catalog Copy or not,
+/// counts from the moment another Device reaches the disk, with nothing put
+/// again.
+#[tokio::test]
+async fn a_copy_in_a_removed_devices_disk_counts_once_another_device_reaches_it() {
+    let ([a, b, _], _, disk) = three_with_stores().await;
+    let (file, counted) = save(&b, &[disk]).await;
+    let waiting = b.catalog.read(Waiting).unwrap().remove(0);
+    let mapped = Fact::CopiesMapped {
+        store: disk,
+        copies: vec![(counted, waiting.recorded_ms)],
+    };
+    b.catalog.record(Origin::User, vec![mapped]).await.unwrap();
+    let (_, waits) = save(&b, &[disk]).await;
+    send(&b, &a).await;
+    let placed = |stores: &[StoreId], unmapped: &[StoreId]| {
+        let placements = a.catalog.read(Placements).unwrap();
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].stores, stores);
+        assert_eq!(placements[1].unmapped, unmapped);
+        assert!(placements[0].unmapped.is_empty() && placements[1].stores.is_empty());
+        let waiting = a.catalog.read(Waiting).unwrap();
+        assert_eq!(waiting.len(), unmapped.len());
+        let holders = a.catalog.read(HoldersOf(file)).unwrap();
+        assert_eq!(holders.contains_key(&counted), !stores.is_empty());
+        let last = a.catalog.read(LastCopies).unwrap();
+        assert_eq!(last.contains_key(&disk), !stores.is_empty());
+    };
+    placed(&[disk], &[disk]);
+    assert_eq!(a.catalog.read(Unreached).unwrap(), []);
+
+    remove(&a, &b).await;
+    placed(&[], &[]);
+    let unreached = a.catalog.read(Unreached).unwrap();
+    assert_eq!(unreached, [(counted, disk), (waits, disk)]);
+    let held = HeldIn {
+        store: disk,
+        versions: vec![counted, waits],
+    };
+    assert_eq!(a.catalog.read(held).unwrap().len(), 2, "it holds them");
+
+    let reached = Fact::StoreReached {
+        store: disk,
+        device: a.key.device(),
+        path: "/mnt/backup".into(),
+    };
+    a.catalog.record(Origin::User, vec![reached]).await.unwrap();
+    placed(&[disk], &[disk]);
+    assert_eq!(a.catalog.read(Unreached).unwrap(), []);
+}
+
+/// Every Device with the same changes counts the same Copies, whichever
+/// order they came in.
+#[tokio::test]
+async fn which_copies_of_a_removed_device_count_does_not_depend_on_the_order_changes_came_in() {
+    let ([a, b, c], [_, vault], disk) = three_with_stores().await;
+    let (d, e) = (device(4), device(5));
+    let approved = [&d, &e].map(|new| Fact::DeviceApproved {
+        device: new.key.device(),
+    });
+    let approved = a.catalog.record(Origin::User, approved.to_vec());
+    approved.await.unwrap();
+    let (_, version) = save(&b, &[vault, disk]).await;
+    send(&b, &c).await;
+    remove(&a, &b).await;
+    // D hears of the removal first and the Copies after, E the other way.
+    let first = Fact::DeviceApproved {
+        device: a.key.device(),
+    };
+    for new in [&d, &e] {
+        let facts = vec![first.clone()];
+        new.catalog.record(Origin::User, facts).await.unwrap();
+    }
+    send(&a, &d).await;
+    send(&c, &d).await;
+    send(&c, &e).await;
+    send(&a, &e).await;
+    // E removes B again, naming what it held of B's by then.
+    send(&e, &d).await;
+    let of = |on: &Device| {
+        let placements = on.catalog.read(Placements).unwrap();
+        (placements, on.catalog.read(Unreached).unwrap())
+    };
+    assert_eq!(of(&d), of(&e));
+    assert!(of(&d).0[0].stores.is_empty() && of(&d).0[0].unmapped.is_empty());
+    assert_eq!(of(&d).1, [(version, vault), (version, disk)]);
+
+    let reached = Fact::StoreReached {
+        store: disk,
+        device: a.key.device(),
+        path: "/mnt/backup".into(),
+    };
+    a.catalog.record(Origin::User, vec![reached]).await.unwrap();
+    send(&a, &d).await;
+    send(&a, &e).await;
+    assert_eq!(of(&d), of(&e));
+    assert_eq!(of(&d).0[0].unmapped, [disk]);
+    assert_eq!(of(&d).1, [(version, vault)]);
 }

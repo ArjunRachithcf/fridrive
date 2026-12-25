@@ -274,6 +274,13 @@ class _DevicesPageState extends State<DevicesPage> {
         ..._costs(cost, on: name),
         if (cost.stores.isNotEmpty)
           (Tone.trouble, _unreached(cost.stores, names)),
+        (
+          Tone.trouble,
+          'Removing it does not lock it out. It can still read the copies it '
+              'already has, and any place it can still get at. If it was lost '
+              'or stolen, end its session in your Proton account and keep '
+              'your backup disks away from it.',
+        ),
       ],
       toDoIt: 'remove it',
       action: 'Remove $name',
@@ -304,7 +311,9 @@ class _DevicesPageState extends State<DevicesPage> {
       costs: (cost) => _costs(
         cost,
         on: name,
-        keeping: store.kind == StoreKind.localDisk
+        keeping: store.deviceRemoved
+            ? 'Add it on another device to keep them.'
+            : store.kind == StoreKind.localDisk
             ? 'Connect it to keep them.'
             : 'Leave it as it is to keep them.',
       ),
@@ -325,9 +334,9 @@ class _DevicesPageState extends State<DevicesPage> {
       stores.map(names.taken).join(', ');
 
   static String _unreached(List<TakenStore> stores, Names names) =>
-      'No device reaches ${_all(stores, names)} then, until you add '
-      '${stores.length == 1 ? 'it' : 'each'} on another one. The copies there '
-      'still count.';
+      'No device reaches ${_all(stores, names)} then. The copies there do not '
+      'count until you add ${stores.length == 1 ? 'it' : 'each'} on another '
+      'one.';
 
   /// What [cost] says of Copies, those lost being [on] a Device or a Store,
   /// and how [keeping] the only ones goes, where they need not be lost.

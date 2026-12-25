@@ -117,7 +117,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileAt, FileId, Get, Joined, Origin, Placements, StoreId, VersionId,
+    Catalog, DeviceId, Fact, FileAt, FileId, Get, HeldIn, Joined, Origin, StoreId, VersionId,
     Versions,
 };
 use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, SkippedEntry, SkippedKind};
@@ -2372,11 +2372,14 @@ impl Source {
         {
             return Ok(restored);
         }
-        let placements = self.catalog.read(Placements).map_err(catalog)?;
-        let here = (placements.iter())
-            .find(|p| p.version == chosen.version)
-            .is_some_and(|p| p.stores.contains(&self.vault_store));
-        if !here {
+        // Held, whether that counts or not, as once this Device was removed.
+        let here = (self.catalog)
+            .read(HeldIn {
+                store: self.vault_store,
+                versions: vec![chosen.version],
+            })
+            .map_err(catalog)?;
+        if here.is_empty() {
             let (how, next) = match already_newest {
                 true => (
                     "; download it, then restore again",

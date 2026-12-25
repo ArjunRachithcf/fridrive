@@ -276,6 +276,26 @@ void main() {
     );
   });
 
+  test('a Store whose copies cannot be checked is not said to be away', () {
+    final store = _disk('b', failing: _failing('unchecked'));
+    final waiting = said({
+      'stores': [store],
+    }).single;
+    expect(
+      waiting.title,
+      'FriDrive cannot check the copies on the disk at /media/b now',
+    );
+    expect(waiting.details.last, contains('New copies are still put there'));
+    final alerted = said({
+      'stores': [store],
+      'alerts': [_alert('store_failing', store: 'b')],
+    }).single;
+    expect(
+      alerted.title,
+      'The copies on the disk at /media/b cannot be checked',
+    );
+  });
+
   test('what would save a Store is said first, however grave it is', () {
     for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
       for (final (why, remedy) in [

@@ -249,6 +249,7 @@ fn look(
             }
         }
     };
+    let stores = crate::listed(library, stores)?;
     Ok(Now {
         alerts,
         stores: agent.store_statuses(library, stores, &jobs, now_ms, own_disk)?,
