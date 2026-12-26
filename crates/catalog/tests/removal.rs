@@ -835,3 +835,228 @@ async fn which_copies_of_a_removed_device_count_does_not_depend_on_the_order_cha
     assert_eq!(of(&d).0[0].unmapped, [disk]);
     assert_eq!(of(&d).1, [(version, vault)]);
 }
+
+/// Shows `to` what `from` holds that shows it was removed.
+async fn show(from: &Device, to: &Device) -> usize {
+    let shown = from.catalog.removal_of(to.key.device()).unwrap();
+    let n = shown.0.len();
+    to.catalog.merge(shown).await.unwrap();
+    n
+}
+
+/// A removal is shown to the Device removed without the changes before it
+/// that it lacks, and it is given none of those (#367).
+#[tokio::test]
+async fn a_device_shown_its_removal_stops_and_is_given_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let devices = library(3).await;
+    let (a, c) = (&devices[0], &devices[2]);
+    // B's Catalog, in a file, so it can be opened again.
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(200_000)));
+        let db = Db::File(root.path().join("library.sqlite"));
+        let key = DeviceKey::from_bytes(&[2; 32]);
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[2; 32]),
+        }
+    };
+    let b = open();
+    let first = Fact::DeviceApproved {
+        device: a.key.device(),
+    };
+    let first = b.catalog.record(Origin::User, vec![first]);
+    first.await.unwrap();
+    send(a, &b).await;
+    add_file(a).await;
+    rule(a, 5).await;
+    // By C, which holds changes of A's that B lacks.
+    send(a, c).await;
+    add_file(c).await;
+    remove(c, &b).await;
+    add_file(c).await;
+    send(c, a).await;
+
+    let held = b.catalog.frontier().unwrap();
+    // Twice over in one batch, as changes may arrive.
+    let mut twice = a.catalog.removal_of(b.key.device()).unwrap();
+    twice.0.extend(twice.0.clone());
+    b.catalog.merge(twice).await.unwrap();
+    assert!(show(a, &b).await > 0);
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!((files_of(&b), rule_of(&b)), (0, None));
+    assert_eq!(
+        b.catalog.frontier().unwrap(),
+        held,
+        "no change came with it"
+    );
+    let refused = Fact::RuleSet {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    let refused = b.catalog.record(Origin::User, vec![refused]).await;
+    assert!(refused.is_err());
+    drop(b);
+    let b = open();
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    // Nor once the changes before it do arrive.
+    send(a, &b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!(b.catalog.read(Removed).unwrap(), vec![b.key.device()]);
+    for other in [a, c] {
+        assert_eq!(show(a, other).await, 0, "nothing for one not removed");
+        assert_eq!(other.catalog.stopped().unwrap(), None);
+    }
+}
+
+/// The Device that signed it may be one the Device removed never heard of:
+/// the approvals that lead to it are shown too.
+#[tokio::test]
+async fn a_removal_by_a_device_not_heard_of_is_shown_with_what_approved_it() {
+    let devices = library(2).await;
+    let (a, b, d) = (&devices[0], &devices[1], device(4));
+    add_file(a).await;
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&d)).await.unwrap();
+    d.catalog.record(Origin::User, approve(a)).await.unwrap();
+    send(a, &d).await;
+    remove(&d, b).await;
+    send(&d, a).await;
+    show(a, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    let mut known = vec![a.key.device(), b.key.device()];
+    known.sort();
+    let mut listed = b.catalog.read(Devices).unwrap();
+    listed.sort();
+    assert_eq!(listed, known);
+}
+
+/// No one but a Device of the Library makes another believe it was removed:
+/// neither one never approved, nor one of another Library.
+#[tokio::test]
+async fn a_removal_by_a_device_not_of_the_library_shows_nothing() {
+    let devices = library(2).await;
+    let b = &devices[1];
+    let removes_b = || {
+        vec![Fact::DeviceRemoved {
+            device: b.key.device(),
+        }]
+    };
+    let stranger = device(9);
+    let approves_b = vec![Fact::DeviceApproved {
+        device: b.key.device(),
+    }];
+    let of_stranger = stranger.catalog.record(Origin::User, approves_b);
+    of_stranger.await.unwrap();
+    let of_stranger = stranger.catalog.record(Origin::User, removes_b());
+    of_stranger.await.unwrap();
+    show(&stranger, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    // The first Device's own key, in another Library.
+    let elsewhere = Catalog::open(
+        Db::Memory,
+        LibraryId([4; 16]),
+        DeviceKey::from_bytes(&[1; 32]),
+        Arc::new(ManualClock(AtomicU64::new(1))),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let file = FileId::new();
+        let path = PathBuf::from(format!("/l/{file:?}"));
+        let added = vec![Fact::FileAdded { file, path }];
+        elsewhere.record(Origin::User, added).await.unwrap();
+    }
+    elsewhere.record(Origin::User, removes_b()).await.unwrap();
+    for from in [&stranger.catalog, &elsewhere] {
+        let all = from.ops_after(&Frontier::default()).unwrap();
+        b.catalog.merge(all).await.unwrap();
+        assert_eq!(b.catalog.stopped().unwrap(), None);
+    }
+}
+
+/// A Device removed before can show no other that it was removed: not with
+/// a removal it signs after, nor one under a number it used before.
+#[tokio::test]
+async fn a_removed_device_cannot_show_another_that_it_was_removed() {
+    let devices = library(3).await;
+    let (a, b, x) = (&devices[0], &devices[1], &devices[2]);
+    add_file(x).await;
+    add_file(x).await;
+    send(x, a).await;
+    remove(a, x).await;
+    send(a, b).await;
+    let held = b.catalog.frontier().unwrap();
+    // With a change B lacks before it, so it does not follow on.
+    add_file(x).await;
+    remove(x, b).await;
+    assert!(show(x, b).await > 0);
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    // From a second start of X's Catalog, which signs other changes under
+    // the numbers B holds.
+    let again = device(3);
+    let first = vec![Fact::DeviceApproved {
+        device: a.key.device(),
+    }];
+    again.catalog.record(Origin::User, first).await.unwrap();
+    remove(&again, b).await;
+    let forked = again.catalog.ops_after(&Frontier::default()).unwrap();
+    b.catalog.merge(forked).await.unwrap();
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    assert_eq!(b.catalog.frontier().unwrap(), held);
+}
+
+/// A Device stopped by one whose own removal had not reached it yet goes on
+/// once it has: whether a removal counts is worked out from all of them.
+#[tokio::test]
+async fn a_removal_shown_counts_no_more_once_its_signer_was_removed_before() {
+    let devices = library(3).await;
+    let (a, b, x) = (&devices[0], &devices[1], &devices[2]);
+    remove(a, x).await;
+    add_file(x).await;
+    remove(x, b).await;
+    show(x, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!(show(a, b).await, 0, "A knows of no removal of B");
+    send(a, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    rule(b, 4).await;
+}
+
+/// Two Devices that removed each other are both shown it, and one that
+/// joined again under a new key is not stopped by the removal of its old one.
+#[tokio::test]
+async fn both_that_removed_each_other_are_shown_it_and_a_new_key_is_not() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    add_file(a).await;
+    remove(a, b).await;
+    add_file(b).await;
+    remove(b, a).await;
+    let (of_a, of_b) = (
+        b.catalog.removal_of(a.key.device()).unwrap(),
+        a.catalog.removal_of(b.key.device()).unwrap(),
+    );
+    b.catalog.merge(of_b.clone()).await.unwrap();
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+
+    let new = device(5);
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&new)).await.unwrap();
+    new.catalog.record(Origin::User, approve(a)).await.unwrap();
+    new.catalog.merge(of_b).await.unwrap();
+    send(a, &new).await;
+    assert_eq!(new.catalog.stopped().unwrap(), None);
+
+    a.catalog.merge(of_a).await.unwrap();
+    assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::Removed));
+}

@@ -18,8 +18,8 @@ use fridrive_protocol::{
     Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse,
     RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule,
     RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
-    ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StoreAdded, StoreEntry,
-    StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
+    ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StopKind, StoreAdded,
+    StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
     VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
@@ -298,7 +298,14 @@ impl Agent {
     /// still waits for its code.
     fn health(&self, library: &Library) -> Result<(HealthNow, Option<Takeover>), String> {
         let mut problems = library.folders.problems();
-        for by in library.links.removed_by() {
+        let (stopped, why_stopped) = library.stopped()?.unzip();
+        // Said only until the removal itself was shown here.
+        let known = (why_stopped.as_ref()).is_some_and(|s: &Stop| s.kind == StopKind::Removed);
+        let removed_by = match known {
+            true => Vec::new(),
+            false => library.links.removed_by(),
+        };
+        for by in removed_by {
             problems.push(Problem {
                 kind: ProblemKind::RemovedBy,
                 path: None,
@@ -310,7 +317,6 @@ impl Agent {
                 ),
             });
         }
-        let (stopped, why_stopped) = library.stopped()?.unzip();
         let takeover = match library.pending_takeover() {
             Ok(pending) => {
                 let takeover = library.takeover(pending)?;

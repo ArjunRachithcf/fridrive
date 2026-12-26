@@ -6,7 +6,7 @@
 //! post-quantum key exchange X25519MLKEM768; any other is closed before a
 //! byte is read or written (ADR 0008).
 //!
-//! Three protocols run over a Link:
+//! These protocols run over a Link:
 //!
 //! - `fridrive/join/2`: a Device without a Library asks to join (`join`
 //!   and the invite secret from the ticket; a request without an open
@@ -42,13 +42,18 @@
 //!   (its File's id and its own id) and the Device asked sends them from
 //!   its Vault. The asker writes them into its own Vault and checks they
 //!   make the very Version the Catalog records.
+//! - `fridrive/about/1`: an approved Device asks another what it is.
+//! - `fridrive/removed/1`: a Device shows one it was in sync with, removed
+//!   since, the signed removal, and hears `ok` once it was taken in.
 //!
-//! A Device not approved in the Library is refused on either before it
+//! A Device not approved in the Library is refused on any before it
 //! sends or is sent anything. A removed one may still sync to hand over
 //! its changes, so a removal it made itself reaches the Library, but is
-//! sent none and is then told it was removed (`REMOVED`). That word alone,
-//! unsigned, never stops it: `fri status` shows it, and it stops only once
-//! a signed removal of it is in its Catalog.
+//! sent only the signed removal of it (`Catalog::removal_of`) in place of
+//! changes, no address, and of what is held here only which of its own
+//! changes are lacking. It is then told it was removed (`REMOVED`). That
+//! word alone, unsigned, never stops it: `fri status` shows it, and it
+//! stops only once its Catalog was shown a signed removal of it (ADR 0010).
 //!
 //! # Keeping in sync
 //!
@@ -134,6 +139,12 @@ const GET_ALPN: &[u8] = b"fridrive/get/1";
 /// Asks an approved Device what it is (`About`); an Agent from before it
 /// refuses the connection, and the Device is shown without.
 const ABOUT_ALPN: &[u8] = b"fridrive/about/1";
+/// Shows a Device the signed removal of it; an Agent from before it refuses
+/// the connection, and learns it as it syncs.
+const REMOVED_ALPN: &[u8] = b"fridrive/removed/1";
+/// How long at most a Device tries to reach one removed to show it so; that
+/// one learns it at its next sync after.
+const SHOW_REMOVAL_FOR: Duration = Duration::from_secs(60 * 60);
 /// How many Devices may ask this one what it is at once.
 const MAX_ABOUTS: usize = 4;
 
@@ -889,6 +900,7 @@ impl Links {
             SYNC_ALPN.to_vec(),
             GET_ALPN.to_vec(),
             ABOUT_ALPN.to_vec(),
+            REMOVED_ALPN.to_vec(),
         ];
         let endpoint = bind(device_key, alpns, Some(&home.join(PORT))).await?;
         let shared: Arc<Shared> = Arc::default();
@@ -984,32 +996,64 @@ impl Links {
 
     /// Syncs with `device` each time it is woken, one sync at a time; a
     /// wake during a sync makes one more. Says when `device` stops or
-    /// starts being reached, not at every try.
+    /// starts being reached, not at every try. Once `device` is removed,
+    /// shows it so, and ends.
     async fn sync_worker(self, device: DeviceId, mut woken: tokio::sync::watch::Receiver<()>) {
         let mut failing = false;
+        let mut removed: Option<Instant> = None;
         let mut stop = self.stop.clone();
         loop {
             woken.borrow_and_update();
-            if !self.current(device) {
-                return;
+            if self.current(device) {
+                removed = None;
+                match self.sync(device).await {
+                    Ok(()) if failing => {
+                        failing = false;
+                        eprintln!("fridrive-agent: in sync with Device {device} again");
+                    }
+                    Ok(()) => {}
+                    Err(e) if !failing => {
+                        failing = true;
+                        eprintln!("fridrive-agent: cannot sync with Device {device}: {e}");
+                    }
+                    Err(_) => {}
+                }
             }
-            match self.sync(device).await {
-                Ok(()) if failing => {
-                    failing = false;
-                    eprintln!("fridrive-agent: in sync with Device {device} again");
+            // Asked again, as it may have been removed during that sync.
+            if !self.current(device) {
+                let since = *removed.get_or_insert_with(Instant::now);
+                if self.show_removal(device).await.is_ok() || since.elapsed() > SHOW_REMOVAL_FOR {
+                    return;
                 }
-                Ok(()) => {}
-                Err(e) if !failing => {
-                    failing = true;
-                    eprintln!("fridrive-agent: cannot sync with Device {device}: {e}");
-                }
-                Err(_) => {}
             }
             tokio::select! {
                 woke = woken.changed() => if woke.is_err() { return },
                 _ = stop.changed() => return,
             }
         }
+    }
+
+    /// Shows `device`, removed, the signed removal of it, so it learns it
+    /// at once if it runs, even where it cannot reach this one. Ok once it
+    /// took it in, or there is none it would count.
+    async fn show_removal(&self, device: DeviceId) -> Result<(), String> {
+        let removal = (self.catalog.removal_of(device)).map_err(|e| e.to_string())?;
+        if removal.0.is_empty() {
+            return Ok(());
+        }
+        let conn = connect(&self.endpoint, self.addresses.of(device)?, REMOVED_ALPN).await?;
+        let shown = async {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            write_blob(&mut send, &removal.to_bytes()).await?;
+            send.finish().map_err(|e| e.to_string())?;
+            match read_paced(&mut recv, 2).await? == b"ok" {
+                true => Ok(()),
+                false => Err("the other Device answered otherwise".to_owned()),
+            }
+        }
+        .await;
+        conn.close(0u32.into(), b"done");
+        shown
     }
 
     /// The Devices that, at their last sync with this one, said it was
@@ -1444,21 +1488,32 @@ impl Links {
         recv: &mut RecvStream,
     ) -> Result<(usize, bool, Frontier, Option<Sent>), String> {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
-        let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
-        write_blob(send, &addr).await.map_err(|e| failed(&e))?;
-        write_blob(send, &ours.to_bytes())
-            .await
-            .map_err(|e| failed(&e))?;
+        // A removed Device asking is told less, once it said what it holds.
+        // Neither then waits for the other: the one asking writes first.
+        let removed = !asking && !self.current(device_of(conn));
+        if !removed {
+            let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
+            write_blob(send, &addr).await.map_err(|e| failed(&e))?;
+            write_blob(send, &ours.to_bytes())
+                .await
+                .map_err(|e| failed(&e))?;
+        }
         let addr = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         if let Ok(addr) = serde_json::from_slice(&addr) {
             self.addresses.learn(device_of(conn), addr);
         }
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
+        if removed {
+            write_blob(send, b"").await.map_err(|e| failed(&e))?;
+            write_blob(send, &ours.within(&theirs).to_bytes())
+                .await
+                .map_err(|e| failed(&e))?;
+        }
         // Checked here, just before choosing what to send: a Device removed,
-        // even while this sync was under way, is sent nothing, though its
-        // own changes are taken in.
+        // even while this sync was under way, is sent only what shows it so,
+        // though its own changes are taken in.
         let key = (device_of(conn), asking);
         let mut noted = None;
         let lacking = match self.current(device_of(conn)) {
@@ -1481,7 +1536,8 @@ impl Links {
                 let mut sent = self.shared.sent.lock().expect("never poisoned");
                 sent.remove(&(key.0, true));
                 sent.remove(&(key.0, false));
-                OpBatch::default()
+                drop(sent);
+                (self.catalog.removal_of(key.0)).map_err(|e| failed(&e))?
             }
         };
         let sent_new = theirs.lacks(&lacking) > 0;
@@ -1841,6 +1897,13 @@ impl Serving {
                             Ok(())
                         }
                     },
+                    REMOVED_ALPN => match serving.shared.syncs.clone().try_acquire_owned() {
+                        Ok(_serving_one) => serving.removed(&conn).await,
+                        Err(_) => {
+                            conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
+                            Ok(())
+                        }
+                    },
                     ABOUT_ALPN => match serving.shared.abouts.clone().try_acquire_owned() {
                         Ok(_serving_one) => serving.about(&conn).await,
                         Err(_) => {
@@ -2142,8 +2205,29 @@ impl Serving {
         Ok(removed.contains(&device_of(conn)))
     }
 
+    /// Takes in the signed removal of this Device that another shows it, one
+    /// of the Library or removed from it: two that removed each other are
+    /// both removed. `merge` counts only what the Library's Devices signed.
+    async fn removed(&self, conn: &Connection) -> Result<(), String> {
+        if !self.was_removed(conn)? && !self.approved(conn)? {
+            return Ok(());
+        }
+        if self.links.held_from(device_of(conn)) {
+            conn.close(TOO_MANY_REQUESTS.into(), HELD);
+            return Ok(());
+        }
+        let (mut send, mut recv) = accept(conn).await?;
+        let removal = read_blob(&mut recv, MAX_SMALL).await?;
+        let removal = OpBatch::from_bytes(&removal).map_err(|e| e.to_string())?;
+        (self.catalog.merge(removal).await).map_err(|e| e.to_string())?;
+        write_paced(&mut send, b"ok").await?;
+        send.finish().map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
+        Ok(())
+    }
+
     /// Syncs with an approved Device that asked to. A removed one hands
-    /// over its changes, is sent none, and is told it was removed.
+    /// over its changes, is shown its removal, and is told it was removed.
     async fn sync(&self, conn: &Connection) -> Result<(), String> {
         // Whoever asks, approved or not, may hold a change this Catalog
         // lacks (ADR 0027): kept for this run, without the Vault.
@@ -2171,6 +2255,10 @@ impl Serving {
             .exchange(conn, false, &mut send, &mut recv)
             .await?;
         if removed {
+            // Closing drops what is still under way, so only once the
+            // removal shown has arrived.
+            let _ = send.finish();
+            let _ = tokio::time::timeout(CLOSE_WAIT, send.stopped()).await;
             tell_removed(conn);
             return Ok(());
         }

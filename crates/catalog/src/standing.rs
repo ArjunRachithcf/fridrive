@@ -33,8 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
-use crate::log::{self, Body, Position};
-use crate::{DeviceId, Fact, Result};
+use crate::log::{self, Body, OpBatch, Position, SignedOp};
+use crate::{DeviceId, Fact, LibraryId, Result};
 
 /// The ops a partial index keeps apart: approvals (kind 0) and removals
 /// (kind 14), so the standing is read without going through the whole log.
@@ -69,15 +69,106 @@ pub(crate) fn grants(db: &Connection) -> Result<Vec<Grant>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut grants = Vec::new();
     for (by, seq) in keys {
-        let what = match log::get(db, by, seq)?.map(|op| op.body()) {
-            Some(Ok(Body::Fact(Fact::DeviceApproved { device }))) => What::Approves(device),
-            Some(Ok(Body::Removed { device, upto })) => What::Removes { device, upto },
-            // An op that cannot be read is never taken in.
-            _ => continue,
-        };
-        grants.push(Grant { by, seq, what });
+        grants.extend(log::get(db, by, seq)?.as_ref().and_then(grant));
     }
     Ok(grants)
+}
+
+/// The grant `op` makes, if it does; one that cannot be read makes none, and
+/// is never taken in.
+fn grant(op: &SignedOp) -> Option<Grant> {
+    let what = match op.body() {
+        Ok(Body::Fact(Fact::DeviceApproved { device })) => What::Approves(device),
+        Ok(Body::Removed { device, upto }) => What::Removes { device, upto },
+        _ => return None,
+    };
+    let (by, seq) = (op.device(), op.seq());
+    Some(Grant { by, seq, what })
+}
+
+/// The ops of the log that show `device`, by its own standing, that it was
+/// removed: every removal of it that counts there, and the approvals that
+/// lead from `device` to the Devices that signed them. None if it was not
+/// removed, or no approval leads there.
+///
+/// A Device that joined approved the one that let it in first, which this
+/// log may not hold yet: so it is taken to have, under a number no op has.
+pub(crate) fn removal_of(db: &Connection, device: DeviceId) -> Result<OpBatch> {
+    let mut grants = grants(db)?;
+    let by: Vec<DeviceId> = (grants.iter())
+        .filter(|g| matches!(g.what, What::Approves(d) if d == device))
+        .map(|g| g.by)
+        .collect();
+    grants.extend(by.into_iter().map(|by| Grant {
+        by: device,
+        seq: 0,
+        what: What::Approves(by),
+    }));
+    let there = Standing::of(&grants, device);
+    let through = let_in(&grants, device, &there.authority);
+    let mut showing = BTreeSet::new();
+    for removal in &grants {
+        let of_it = matches!(removal.what, What::Removes { device: d, .. } if d == device);
+        if !of_it || !there.weighs(removal.by, removal.seq) {
+            continue;
+        }
+        let mut next = Some((removal.by, removal.seq));
+        while let Some((by, seq)) = next {
+            next = match showing.insert((by, seq)) {
+                true => through.get(&by).copied(),
+                false => None,
+            };
+        }
+    }
+    let mut ops = Vec::new();
+    for (by, seq) in showing {
+        ops.extend(log::get(db, by, seq)?);
+    }
+    Ok(OpBatch(ops))
+}
+
+/// Whether `ops`, which need not follow on from the log, show together with
+/// it that `me` was removed. One under a number the log holds says nothing:
+/// the log has what that Device signed there, so a key that was removed
+/// cannot date a removal of its own back to before that.
+fn show_removed(db: &Connection, me: DeviceId, ops: &[SignedOp]) -> Result<bool> {
+    let mut more = Vec::new();
+    for op in ops {
+        if op.seq() > log::held(db, op.device())? {
+            more.extend(grant(op));
+        }
+    }
+    if more.is_empty() {
+        return Ok(false);
+    }
+    more.extend(grants(db)?);
+    Ok(Standing::of(&more, me).removed(me))
+}
+
+/// Whether the ops kept by `take_shown` show that `me` was removed.
+pub(crate) fn shown_removed(db: &Connection, me: DeviceId) -> Result<bool> {
+    show_removed(db, me, &log::shown(db)?)
+}
+
+/// Keeps those of `ops` signed for `library`, if they show that `me` was
+/// removed and nothing did yet (`removal_of`).
+pub(crate) fn take_shown(
+    db: &Connection,
+    library: LibraryId,
+    me: DeviceId,
+    mut ops: Vec<SignedOp>,
+) -> Result<()> {
+    ops.retain(|op| op.verified(library));
+    if ops.is_empty() || shown_removed(db, me)? {
+        return Ok(());
+    }
+    let all = [log::shown(db)?, ops.clone()].concat();
+    if show_removed(db, me, &all)? {
+        for op in &ops {
+            log::keep_shown(db, op)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `me` made or rebuilt the Library, so approved itself, and `other`
@@ -301,20 +392,31 @@ pub(crate) fn approved(
     me: DeviceId,
     cut: &BTreeMap<DeviceId, u64>,
 ) -> BTreeSet<DeviceId> {
-    let mut approved = BTreeSet::from([me]);
+    let_in(grants, me, cut).into_keys().chain([me]).collect()
+}
+
+/// The Devices `approved` gives but `me`, each with the approval that let it
+/// in, by its Device and number: followed back, they lead to `me`.
+fn let_in(
+    grants: &[Grant],
+    me: DeviceId,
+    cut: &BTreeMap<DeviceId, u64>,
+) -> BTreeMap<DeviceId, (DeviceId, u64)> {
+    let mut through = BTreeMap::new();
     loop {
-        let mut grew = false;
+        let before = through.len();
         for grant in grants {
             let What::Approves(device) = grant.what else {
                 continue;
             };
             let within = grant.by == me || cut.get(&grant.by).is_none_or(|upto| grant.seq <= *upto);
-            if within && approved.contains(&grant.by) && approved.insert(device) {
-                grew = true;
+            let known = |d: DeviceId| d == me || through.contains_key(&d);
+            if within && known(grant.by) && !known(device) {
+                through.insert(device, (grant.by, grant.seq));
             }
         }
-        if !grew {
-            return approved;
+        if through.len() == before {
+            return through;
         }
     }
 }

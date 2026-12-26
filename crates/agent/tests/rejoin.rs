@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceKey, LibraryId, LibraryRule, OpBatch, SystemClock};
 use fridrive_protocol::{
-    Approve, Client, ClientError, CostOf, Health, JoinCode, Next, ProblemKind, Reason, RpcError,
-    Rule, Status, StopKind, socket_path,
+    Approve, Client, ClientError, CostOf, Health, JoinCode, Next, Reason, RpcError, Rule, Status,
+    StopKind, socket_path,
 };
 use fridrive_store::{LocalDisk, catalog_copies};
 
@@ -312,29 +312,9 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     // The old key, from another copy of the backup, is dead for good.
     copy(&backup, &copied);
     let ghost = start(&copied).await;
-    wait_until("the copy is told it was removed", async || {
-        let problems = status(&ghost).await.problems;
-        problems
-            .iter()
-            .any(|p| p.contains("says this Device was removed"))
-    })
-    .await;
-    let on_ghost = status(&ghost).await;
-    let told = (on_ghost.why_incomplete.iter())
-        .find(|p| p.kind == ProblemKind::RemovedBy)
-        .expect("said as data");
-    assert!(told.device.is_some(), "{told:?}");
-    assert!(!told.what.contains("fri "), "{told:?}");
-    ghost
-        .client()
-        .await
-        .set_rule(Rule {
-            min_copies: 9,
-            media: 1,
-            offsite: 0,
-        })
-        .await
-        .unwrap();
+    assert_eq!(why_stopped(&ghost).await, StopKind::Removed);
+    let refused = (ghost.client().await.set_rule(copies(9)).await).unwrap_err();
+    assert_eq!(rpc_code(refused), RpcError::INTERNAL);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rule(&a).await, Some(1));
 }
@@ -586,13 +566,7 @@ async fn a_device_removed_learns_it_and_is_synced_with_no_more() {
     assert_eq!(removed.device, b_id);
     assert_eq!(status(&a).await.devices, 1);
 
-    // B stops if it saw the signed removal; told only, it just shows it.
-    wait_until("B learns", async || {
-        let on_b = status(&b).await;
-        on_b.health == Health::Stopped
-            || (on_b.problems.iter()).any(|p| p.contains("says this Device was removed"))
-    })
-    .await;
+    assert_eq!(why_stopped(&b).await, StopKind::Removed);
     // Nothing B did after counts on A.
     a_client
         .set_rule(Rule {
@@ -732,7 +706,7 @@ async fn a_lone_device_rolled_back_is_pointed_to_recover_which_replaces_it() {
 }
 
 #[tokio::test]
-async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_both_are_removed() {
+async fn a_removed_device_hands_over_its_own_removal_and_both_are_removed() {
     let root = tempfile::tempdir().unwrap();
     let [a_home, b_home, d_home] = ["a", "b", "d"].map(|name| root.path().join(name));
     let (a, b) = two_devices(&a_home, &b_home).await;
@@ -756,19 +730,10 @@ async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_both_are_re
         status(&a).await.devices == 2
     })
     .await;
-    drop(d_client);
-    drop(d);
+    drop((d_client, d, a_client, a));
     let b = start(&b_home).await;
-    wait_until("B is told it was removed", async || {
-        let problems = status(&b).await.problems;
-        problems
-            .iter()
-            .any(|p| p.contains("says this Device was removed"))
-    })
-    .await;
-    // Told, not shown a signed removal: B goes on.
-    assert_ne!(status(&b).await.health, Health::Stopped);
     b.client().await.remove_device(&d_id[..8]).await.unwrap();
+    let a = start(&a_home).await;
 
     // A takes in B's removal of D: the two cut each other off, and both
     // count, so A is left the one current Device.
@@ -776,4 +741,163 @@ async fn a_device_told_it_was_removed_hands_over_its_own_removal_and_both_are_re
         status(&a).await.devices == 1
     })
     .await;
+    assert_eq!(why_stopped(&b).await, StopKind::Removed);
+}
+
+/// Why `agent` stopped, once it has.
+async fn why_stopped(agent: &RunningAgent) -> StopKind {
+    wait_until("it stops", async || {
+        status(agent).await.health == Health::Stopped
+    })
+    .await;
+    status(agent).await.why_stopped.unwrap().kind
+}
+
+fn copies(min_copies: u32) -> Rule {
+    Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    }
+}
+
+/// Joins `agent`, removed as `old`, again through `through`.
+async fn join_again(agent: &RunningAgent, old: &str, through: &RunningAgent) {
+    let (mut client, mut asked) = (agent.client().await, through.client().await);
+    let ticket = asked.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap();
+    assert_eq!(code.replaces.as_deref(), Some(old));
+    asked.approve(&code.code, Some(old)).await.unwrap();
+    client.join_finish().await.unwrap();
+}
+
+/// Agents that sync as often as they do for a person: the one removed while
+/// it runs hears so from the one that removed it, not at its next sync, and
+/// `join` then works on it (#367).
+#[tokio::test]
+async fn a_device_removed_while_it_runs_learns_it_at_once_and_joins_again() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, cut] = ["a", "b", "cut"].map(|name| root.path().join(name));
+    drop(two_devices(&a_home, &b_home).await);
+    let slow = ("FRIDRIVE_SYNC_MS", "60000");
+    let no_links = ("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap());
+    let a = start_with(&a_home, &[slow, no_links]).await;
+    let b = start_with(&b_home, &[slow, no_links]).await;
+    let old = device_of(&b_home);
+    let mut client = a.client().await;
+    client.set_rule(copies(3)).await.unwrap();
+    wait_until("B holds A's Rule", async || rule(&b).await == Some(3)).await;
+    // A change B lacks comes before its removal.
+    std::fs::write(&cut, b"").unwrap();
+    client.set_rule(copies(5)).await.unwrap();
+    std::fs::remove_file(&cut).unwrap();
+    client.remove_device(&old).await.unwrap();
+
+    assert_eq!(why_stopped(&b).await, StopKind::Removed);
+    let on_b = status(&b).await;
+    assert_eq!(on_b.why_incomplete, [], "it is no longer only told so");
+    let refused = b.client().await.set_rule(copies(1)).await.unwrap_err();
+    assert_eq!(rpc_code(refused), RpcError::INTERNAL);
+
+    join_again(&b, &old, &a).await;
+    wait_until("B holds the Library", async || rule(&b).await == Some(5)).await;
+    assert_ne!(device_of(&b_home), old);
+    let kept = std::fs::read_dir(b_home.join("replaced")).unwrap().next();
+    assert_eq!(device_of(&kept.unwrap().unwrap().path()), old);
+    // The removal of its old key says nothing of the new one.
+    client.set_rule(copies(2)).await.unwrap();
+    wait_until("B is synced with", async || rule(&b).await == Some(2)).await;
+    assert_eq!(status(&b).await.health, Health::Ok);
+    assert_eq!(status(&a).await.devices, 2);
+}
+
+/// One that was off, or could not be reached, learns it as it next syncs,
+/// from any Device that holds the removal: here from A, of a removal by D,
+/// which it never heard of. It is given nothing else, and the others are
+/// told nothing.
+#[tokio::test]
+async fn a_device_off_when_removed_learns_it_at_its_next_sync_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, d_home, cut] = ["a", "b", "d", "cut"].map(|name| root.path().join(name));
+    let (a, b) = two_devices(&a_home, &b_home).await;
+    drop((a, b));
+    // A asks no other Device, so B is told only as it asks.
+    std::fs::write(&cut, b"").unwrap();
+    let no_links = [("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap())];
+    let a = start_with(&a_home, &no_links).await;
+    let d = start(&d_home).await;
+    let mut on_a = a.client().await;
+    on_a.set_rule(copies(5)).await.unwrap();
+    let ticket = on_a.invite().await.unwrap().ticket;
+    let mut on_d = d.client().await;
+    let code = on_d.join(&ticket).await.unwrap().code;
+    on_a.approve(&code, None).await.unwrap();
+    on_d.join_finish().await.unwrap();
+    wait_until("D knows B", async || status(&d).await.devices == 3).await;
+    let old = device_of(&b_home);
+    on_d.remove_device(&old).await.unwrap();
+    wait_until("A holds the removal", async || {
+        status(&a).await.devices == 2
+    })
+    .await;
+
+    let b = start(&b_home).await;
+    assert_eq!(why_stopped(&b).await, StopKind::Removed);
+    let on_b = status(&b).await;
+    assert_eq!((on_b.devices, on_b.rule.unwrap().min_copies), (2, 2));
+    let listed = b.client().await.devices().await.unwrap().devices;
+    assert!(listed.iter().all(|l| l.device != device_of(&d_home)));
+    // It stays so with no other Device to ask.
+    drop(b);
+    let alone = [("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap())];
+    let b = start_with(&b_home, &alone).await;
+    assert_eq!(status(&b).await.health, Health::Stopped);
+    for agent in [&a, &d] {
+        assert_eq!(status(agent).await.stopped, None);
+    }
+    drop(b);
+    let b = start(&b_home).await;
+    join_again(&b, &old, &a).await;
+    wait_until("B holds the Library", async || rule(&b).await == Some(5)).await;
+}
+
+/// A Device that cannot reach the others hears of its removal from one that
+/// reaches it.
+#[tokio::test]
+async fn a_device_that_reaches_no_other_is_told_it_was_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, cut] = ["a", "b", "cut"].map(|name| root.path().join(name));
+    drop(two_devices(&a_home, &b_home).await);
+    std::fs::write(&cut, b"").unwrap();
+    let a = start(&a_home).await;
+    let no_links = [("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap())];
+    let b = start_with(&b_home, &no_links).await;
+    let mut client = a.client().await;
+    client.remove_device(&device_of(&b_home)).await.unwrap();
+    assert_eq!(why_stopped(&b).await, StopKind::Removed);
+}
+
+/// Two Devices that removed each other while neither reached the other both
+/// stop once one does, though neither asks the other to sync any more.
+#[tokio::test]
+async fn two_devices_that_removed_each_other_apart_both_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home, cut] = ["a", "b", "cut"].map(|name| root.path().join(name));
+    drop(two_devices(&a_home, &b_home).await);
+    std::fs::write(&cut, b"").unwrap();
+    let no_links = [("FRIDRIVE_TEST_NO_LINKS_FILE", cut.to_str().unwrap())];
+    let a = start_with(&a_home, &no_links).await;
+    let b = start_with(&b_home, &no_links).await;
+    for (from, removed) in [(&a, &b_home), (&b, &a_home)] {
+        let mut client = from.client().await;
+        client.remove_device(&device_of(removed)).await.unwrap();
+        assert_eq!(status(from).await.stopped, None);
+    }
+    std::fs::remove_file(&cut).unwrap();
+    for agent in [&a, &b] {
+        assert_eq!(why_stopped(agent).await, StopKind::Removed);
+        // With no other Device to let it join again.
+        let why = status(agent).await.why_stopped.unwrap();
+        assert_eq!(why.next, Next::Recover);
+    }
 }
