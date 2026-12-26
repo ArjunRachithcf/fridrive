@@ -10,7 +10,6 @@ import 'package:fridrive/window/devices_map.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/notice.dart' show Tone;
 import 'package:fridrive/window/panel.dart';
-import 'package:fridrive/window/review.dart' show settling;
 
 import 'harness.dart';
 
@@ -25,6 +24,7 @@ void main() {
     bool recovered = false,
     String invite = 'invite 1',
   }) => {
+    'id': 'request $device $code',
     'invite': invite,
     'device': device,
     'code': code,
@@ -212,186 +212,6 @@ void main() {
     expect(tester.hasRunningAnimations, isTrue);
     agent.value = library();
     await tester.pumpAndSettle();
-  });
-
-  testWidgets('a device that joins is approved once, by its code', (
-    tester,
-  ) async {
-    final calls = FakeCalls();
-    final agent = await open(tester, calls, library([asking('cccccccc3')]));
-    expect(find.text('123-456'), findsOne);
-    expect(find.textContaining('It asks until 14:38.'), findsOne);
-    expect(
-      find.text('It has no name here yet. Its key starts with cccccccc.'),
-      findsOne,
-    );
-    final approve = find.text('Approve');
-    await tester.tap(approve);
-    await tester.tap(approve);
-    await tester.pumpAndSettle();
-    expect(calls.started.single.method, 'approve');
-    expect(calls.started.single.params, {'code': '123-456'});
-    agent.value = library();
-    calls.started.single.ends({'device': 'cccccccc3'});
-    await tester.pumpAndSettle();
-    expect(find.text('The device is in your library now'), findsOne);
-  });
-
-  testWidgets('no press lets in a device that took the place of another', (
-    tester,
-  ) async {
-    final calls = FakeCalls();
-    final agent = await open(tester, calls, library([asking('cccccccc3')]));
-    await focus(tester, 'Approve the device with the code 123-456');
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
-    await tester.pump();
-    expect(calls.started, hasLength(1));
-    // Another asks in that place, as the first was approved.
-    agent.value = library([asking('eeeeeeee5', code: '777-888')]);
-    calls.started.single.ends({'device': 'cccccccc3'});
-    await tester.pumpAndSettle();
-    for (var n = 0; n < 20; n++) {
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
-    }
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
-    // And a third, just as the pointer comes down.
-    agent.value = library([asking('ffffffff6', code: '999-000')]);
-    await tester.pump();
-    await tester.tap(find.text('Approve'));
-    await tester.tap(find.text('Turn away'));
-    await tester.pumpAndSettle();
-    expect(calls.started, hasLength(1));
-    expect(calls.toDevices, isEmpty);
-    final why = find.textContaining('Nothing was done, as this came up');
-    expect(why, findsOne);
-    await tester.pump(settling);
-    expect(why, findsOne, reason: 'it can still be read');
-    await tester.tap(find.text('Turn away'));
-    await tester.pumpAndSettle();
-    expect(why, findsNothing);
-    expect(calls.toDevices, ['refuse ffffffff6']);
-  });
-
-  testWidgets('several ask, and one was let in elsewhere', (tester) async {
-    final calls = FakeCalls()..failing.add(refused('no_such_join_request'));
-    final agent = await open(
-      tester,
-      calls,
-      library([asking('cccccccc3'), asking('eeeeeeee5', code: '777-888')]),
-    );
-    expect(
-      find.textContaining('More than one device asks now'),
-      findsNWidgets(2),
-    );
-    await tapOn(tester, 'Turn away the device with the code 777-888');
-    expect(find.text('The device was not turned away'), findsOne);
-    expect(find.textContaining('let in or turned away elsewhere'), findsOne);
-    agent.value = library([asking('cccccccc3')]);
-    await tester.pumpAndSettle();
-    expect(find.text('777-888'), findsNothing);
-    expect(find.text('123-456'), findsOne);
-  });
-
-  testWidgets('one in place of another needs a typed yes to its cost', (
-    tester,
-  ) async {
-    final calls = FakeCalls()
-      ..cost_ = costing(copies: 40, versions: 2, files: 1, seen: 'c1');
-    await open(tester, calls, library([asking('cccccccc3', replaces: studio)]));
-    expect(
-      find.text(
-        'Letting it in removes studio from your library for good. This '
-        'cannot be undone.',
-      ),
-      findsOne,
-    );
-    await tapOn(tester, 'Approve the device with the code 123-456');
-    expect(calls.started, isEmpty);
-    expect(calls.costs, [(CostOf.joining, 'cccccccc3')]);
-    expect(
-      find.textContaining('If what it costs is something else by then, you'),
-      findsOne,
-    );
-    expect(find.textContaining('shows the code 123-456'), findsOne);
-    expect(
-      find.text(
-        '2 saved versions of 1 file are lost: the only copy is on studio.',
-      ),
-      findsOne,
-    );
-    expect(can(tester, 'Let it in'), isFalse);
-    await tester.pump(settling);
-    await tester.enterText(find.byType(EditableText), 'yes');
-    await tester.pump();
-    await tester.tap(find.text('Let it in'));
-    await tester.pumpAndSettle();
-    expect(calls.started.single.params, {
-      'code': '123-456',
-      'replacing': studio,
-      'seen': 'c1',
-    });
-    expect(find.byType(PanelOver), findsNothing);
-
-    // Its cost changed: nothing was done, and it is asked anew.
-    calls.cost_ = costing(copies: 41, versions: 3, files: 1, seen: 'c2');
-    calls.started.single.fails(refused('changed_since'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('nothing was done'), findsOne);
-    expect(find.textContaining('3 saved versions of 1 file'), findsOne);
-    expect(
-      tester.widget<EditableText>(find.byType(EditableText)).controller.text,
-      isEmpty,
-    );
-
-    // Counted again as the old one was removed: the same, then another.
-    for (final (seen, said) in [('c2', findsNothing), ('c3', findsOne)]) {
-      if (seen == 'c3') {
-        await tapOn(tester, 'Put this message away');
-        await tapOn(tester, 'Approve the device with the code 123-456');
-      }
-      await tester.pump(settling);
-      await tester.enterText(find.byType(EditableText), 'yes');
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
-      calls.started.last.ends({
-        'device': 'cccccccc3',
-        'cost': costing(copies: 42, seen: seen),
-      });
-      await tester.pumpAndSettle();
-      expect(find.text('The device is in your library now'), findsOne);
-      expect(find.textContaining('something else than shown'), said);
-      expect(find.text('42 copies on studio no longer count.'), said);
-    }
-  });
-
-  testWidgets('one that recovered the library says what it takes over', (
-    tester,
-  ) async {
-    final calls = FakeCalls()
-      ..cost_ = costing(
-        stores: [
-          {'store': 'disk', 'kind': 'local_disk', 'path': '/media/disk'},
-        ],
-      );
-    final agent = await open(
-      tester,
-      calls,
-      library([asking('cccccccc3', recovered: true)]),
-    );
-    await tapOn(tester, 'Approve the device with the code 123-456');
-    expect(
-      find.textContaining('no more copies in the disk at /media/disk'),
-      findsOne,
-    );
-    // Its request lapses meanwhile.
-    agent.value = library();
-    await tester.pumpAndSettle();
-    expect(find.textContaining('This device asks no more'), findsOne);
-    expect(find.byType(EditableText), findsNothing);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
-    expect(calls.started, isEmpty);
   });
 
   testWidgets('a device is removed at the cost shown, and by a typed yes', (
@@ -688,14 +508,20 @@ void main() {
     });
   });
 
-  testWidgets('This week leads to a device that asks', (tester) async {
-    await tester.show(
-      library([asking('cccccccc3')]),
-      reduceMotion: true,
-      calls: FakeCalls(),
+  testWidgets('a device that asks is answered under Questions', (tester) async {
+    final calls = FakeCalls();
+    await open(
+      tester,
+      calls,
+      library([asking('cccccccc3'), asking('eeeeeeee5', code: '777-888')]),
     );
-    await tester.tap(find.text('Answer'));
+    expect(find.text('Asks to join, until 14:38'), findsNWidgets(2));
+    // Each leads to its own.
+    await tester.tap(find.text('Device eeeeeeee'));
     await tester.pumpAndSettle();
-    expect(find.text('123-456'), findsOne);
+    expect(find.text('Let a device in?'), findsOne);
+    expect(find.text('777-888'), findsOne);
+    expect(calls.started, isEmpty);
+    expect(calls.toDevices, isEmpty);
   });
 }

@@ -27,7 +27,7 @@ class Navigation extends StatelessWidget {
   final Section section;
   final StatusLine status;
 
-  /// How many wait to be answered.
+  /// How many wait to be answered, without the Devices that ask to join.
   final int questions;
 
   /// Those with Copies, and how many Devices ask to join them.
@@ -77,7 +77,7 @@ class Navigation extends StatelessWidget {
         _Row(
           section: each,
           selected: each == section,
-          waiting: each == Section.questions ? questions : 0,
+          waiting: each == Section.questions ? questions + asking : 0,
           onPick: () => onPick(each),
         ),
         const SizedBox(height: 2),

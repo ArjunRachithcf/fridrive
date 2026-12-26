@@ -19,13 +19,14 @@ import 'operations.dart';
 import 'panel.dart';
 import 'place_row.dart';
 import 'places.dart';
-import 'review.dart' show settling;
 import 'section.dart';
+import 'terraces.dart';
 import 'cards.dart';
+import 'costs.dart';
 import 'work.dart';
 
-/// Devices: how each is, which asks to join, and the way to let one in, to
-/// rename one and to remove one; and the other places that hold Copies.
+/// Devices: how each is, the way to one that asks to join, and to let one in,
+/// to rename one and to remove one; and the other places that hold Copies.
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
     super.key,
@@ -45,19 +46,11 @@ class DevicesPage extends StatefulWidget {
 class _DevicesPageState extends State<DevicesPage> {
   Work get _work => widget.work;
 
-  /// Runs while the Devices asking just changed: a press meant for one then
-  /// lets in no other that took its place.
-  late Timer _settling = Timer(settling, _settled);
-  void _settled() => setState(() {});
-
   /// The invite shown, and what became of the one before. Its ticket is a
   /// secret, and is kept nowhere else.
   Invite? _invite;
   String? _over;
   var _inviting = false;
-
-  /// The request a press on came too soon for, by its Device and code.
-  (String, String)? _tooSoon;
 
   /// Whether the ticket is on the clipboard.
   var _copied = false;
@@ -77,11 +70,6 @@ class _DevicesPageState extends State<DevicesPage> {
   void didUpdateWidget(DevicesPage old) {
     super.didUpdateWidget(old);
     _takeWish();
-    final asked = _asked(old.live);
-    final asks = _asked(widget.live);
-    if (asks.length == asked.length && asks.containsAll(asked)) return;
-    _settling.cancel();
-    _settling = Timer(settling, _settled);
     if (_invite case final invite?
         when widget.live.status.joinsAsked.any((a) => a.invite == invite.id)) {
       _drop('A device asks with this ticket now.');
@@ -97,15 +85,9 @@ class _DevicesPageState extends State<DevicesPage> {
     });
   }
 
-  static Set<(String, String, String?)> _asked(Live live) => {
-    for (final each in live.status.joinsAsked)
-      (each.device, each.code, each.replaces),
-  };
-
   @override
   void dispose() {
     _work.agent.removeListener(_follow);
-    _settling.cancel();
     _lapsing?.cancel();
     super.dispose();
   }
@@ -184,90 +166,6 @@ class _DevicesPageState extends State<DevicesPage> {
     );
   }
 
-  /// Whether a press on what [asking] shows is one meant for what was there
-  /// before; if so, that is said.
-  bool _early(JoinAsking asking) {
-    final early = _settling.isActive;
-    setState(() => _tooSoon = early ? (asking.device, asking.code) : null);
-    if (early) _say(_Asks.tooSoonWords);
-    return early;
-  }
-
-  void _approve(JoinAsking asking) {
-    if (_early(asking)) return;
-    if (asking.replaces == null && !asking.recovered) {
-      _work.operations.approve(asking);
-    } else {
-      _confirmJoin(asking);
-    }
-  }
-
-  void _refuse(JoinAsking asking) {
-    if (_early(asking)) return;
-    _work.operations.refuse(asking);
-  }
-
-  void _confirmJoin(JoinAsking asking, {bool changed = false}) {
-    final names = Names(widget.live);
-    final old = asking.replaces;
-    final on = old == null ? null : names.device(old);
-    late final Lasting step;
-    step = Lasting(
-      title: old == null
-          ? 'Let in a device that takes over places?'
-          : 'Let in a device in place of ${names.device(old)}?',
-      lead: [
-        'Only if the new device shows the code ${asking.code}.',
-        if (old != null)
-          '${capital(names.device(old))} is removed from your library for '
-              'good. It can only come back by joining as a new device.'
-        else
-          'It recovered your library from its copies.',
-      ].join(' '),
-      step: CostOf.joining,
-      id: asking.device,
-      still: (live) => live.status.joinsAsked.any(
-        (a) => a.device == asking.device && a.code == asking.code,
-      ),
-      costs: (cost) => [
-        ..._costs(cost, on: on),
-        if (cost.stores.isNotEmpty)
-          (
-            Tone.trouble,
-            old == null
-                ? 'This device puts no more copies in '
-                      '${_all(cost.stores, names)}: the other one takes over '
-                      'from here once they synced.'
-                : _unreached(cost.stores, names),
-          )
-        else if (old == null)
-          (Tone.good, 'This device gives up none of its places.'),
-        if (on != null)
-          (
-            Tone.quiet,
-            '${capital(on)} is removed only once the new device holds your '
-                'library, which can take a minute. If what it costs is '
-                'something else by then, you are told.',
-          ),
-      ],
-      toDoIt: 'let it in',
-      action: 'Let it in',
-      gone:
-          'This device asks no more. It was let in or turned away elsewhere, '
-          'or stopped asking.',
-      take: (cost) => _work.operations.approve(
-        asking,
-        cost: cost,
-        costs: (cost) => [
-          for (final (_, words) in _costs(cost, on: on)) words,
-          if (cost.stores.isNotEmpty) _unreached(cost.stores, names),
-        ],
-        changed: () => _work.confirm(step, changed: true),
-      ),
-    );
-    _work.confirm(step, changed: changed);
-  }
-
   void _remove(String key) {
     final names = Names(widget.live);
     final name = names.device(key);
@@ -282,9 +180,9 @@ class _DevicesPageState extends State<DevicesPage> {
       id: key,
       still: (live) => live.devices.any((d) => d.key == key),
       costs: (cost) => [
-        ..._costs(cost, on: name),
+        ...costsOf(cost, on: name),
         if (cost.stores.isNotEmpty)
-          (Tone.trouble, _unreached(cost.stores, names)),
+          (Tone.trouble, unreached(cost.stores, names)),
         (
           Tone.trouble,
           'Removing it does not lock it out. It can still read the copies it '
@@ -319,7 +217,7 @@ class _DevicesPageState extends State<DevicesPage> {
       step: CostOf.store,
       id: store.id,
       still: (live) => live.status.stores.any((s) => s.id == store.id),
-      costs: (cost) => _costs(
+      costs: (cost) => costsOf(
         cost,
         on: name,
         keeping: store.deviceRemoved
@@ -341,60 +239,10 @@ class _DevicesPageState extends State<DevicesPage> {
     _work.confirm(step);
   }
 
-  static String _all(List<TakenStore> stores, Names names) =>
-      stores.map(names.taken).join(', ');
-
-  static String _unreached(List<TakenStore> stores, Names names) =>
-      'No device reaches ${_all(stores, names)} then. The copies there do not '
-      'count until you add ${stores.length == 1 ? 'it' : 'each'} on another '
-      'one.';
-
-  /// What [cost] says of Copies, those lost being [on] a Device or a Store,
-  /// and how [keeping] the only ones goes, where they need not be lost.
-  static List<Say> _costs(
-    Cost cost, {
-    required String? on,
-    String? keeping,
-  }) => [
-    if (cost.versionsLost > 0) ...[
-      (
-        Tone.trouble,
-        '${counted(cost.versionsLost, 'saved version')} of '
-            '${counted(cost.filesLost, 'file')} '
-            '${cost.versionsLost == 1 ? 'is' : 'are'} lost: the only copy is '
-            'on $on.',
-      ),
-      if (keeping != null)
-        (Tone.trouble, '$keeping Remove it only if it is gone for good.'),
-    ],
-    if (cost.copies > 0)
-      (
-        Tone.quiet,
-        '${copies(cost.copies)} on $on no longer '
-            '${cost.copies == 1 ? 'counts' : 'count'}.',
-      )
-    else if (on != null)
-      (Tone.good, 'No copy counted now is on $on.'),
-    if (cost.unmeetable)
-      (
-        Tone.trouble,
-        'The places left cannot hold as many copies as your files should '
-            'have.',
-      ),
-    if (cost.filesShort > 0)
-      (
-        Tone.waiting,
-        '${counted(cost.filesShort, 'more file')} '
-            '${cost.filesShort == 1 ? 'has' : 'have'} too few copies then'
-            '${cost.unmeetable ? '.' : ', until FriDrive has made them again in '
-                      'other places.'}',
-      ),
-  ];
-
   @override
   Widget build(BuildContext context) {
     final all = places(widget.live, widget.now);
-    final asks = widget.live.status.joinsAsked;
+    final asks = widget.live.status.asking(widget.now);
     const gap = SizedBox(height: 16);
     return ListenableBuilder(
       listenable: _work.operations,
@@ -422,16 +270,10 @@ class _DevicesPageState extends State<DevicesPage> {
           ),
           for (final asking in asks) ...[
             gap,
-            _Asks(
+            AskingPlace(
               asking,
               Names(widget.live),
-              key: ValueKey((asking.device, asking.code)),
-              several: asks.length > 1,
-              early: _settling.isActive,
-              tooSoon: _tooSoon == (asking.device, asking.code),
-              busy: _work.operations.busy(Operations.device(asking.device)),
-              onApprove: () => _approve(asking),
-              onRefuse: () => _refuse(asking),
+              onAnswer: () => _work.showJoin(asking),
             ),
           ],
           if (_invite != null || _over != null) ...[
@@ -445,7 +287,7 @@ class _DevicesPageState extends State<DevicesPage> {
               onDone: () => setState(() => _drop(null)),
             ),
           ],
-          DevicesMap(widget.live, all),
+          DevicesMap(widget.live, all, asking: asks.length),
           gap,
           Beside(
             first: PageCard(
@@ -581,161 +423,55 @@ class _Device {
   final Place place;
 }
 
-/// A Device asking to join, beside the code it shows.
-class _Asks extends StatelessWidget {
-  const _Asks(
+/// A Device asking to join as a drive that is not there yet, with the way to
+/// its question.
+class AskingPlace extends StatelessWidget {
+  const AskingPlace(
     this.asking,
     this.names, {
     super.key,
-    required this.several,
-    required this.early,
-    required this.tooSoon,
-    required this.busy,
-    required this.onApprove,
-    required this.onRefuse,
+    required this.onAnswer,
   });
-
   final JoinAsking asking;
   final Names names;
-  final bool several;
-  final bool early;
-
-  /// Whether it was pressed too soon.
-  final bool tooSoon;
-  final bool busy;
-  final VoidCallback onApprove;
-  final VoidCallback onRefuse;
-
-  static const tooSoonWords =
-      'Nothing was done, as this came up only just then. Look at the code, '
-      'then press again.';
+  final VoidCallback onAnswer;
 
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final code = asking.code;
-    final lasts = asking.replaces != null || asking.recovered;
-    return SlideIn(
-      child: CustomPaint(
-        painter: Halo(palette.accent, radius: Corner.panel, width: 2),
-        child: Surface(
-          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 20),
-          child: LayoutBuilder(
-            builder: (context, room) {
-              final words = Column(
+    final says = asksUntil(asking);
+    return Pressable(
+      label: 'Answer: ${asksToJoin(asking, names)}. $says.',
+      radius: Corner.slab,
+      onPress: onAnswer,
+      child: Slab(
+        face: SlabFace.dashed,
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+        child: Row(
+          children: [
+            for (final gap in const [6.0, 12.0]) ...[
+              DriveLight(color: palette.text, on: false),
+              SizedBox(width: gap),
+            ],
+            Expanded(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '${asksToJoin(asking, names)}. Does it show this code?',
-                    style: Type.heading,
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.well,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: palette.panelEdge),
-                    ),
-                    child: Text(
-                      code,
-                      semanticsLabel: 'Code ${code.split('').join(' ')}',
-                      style: Type.title.copyWith(
-                        letterSpacing: 1,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  for (final (line, grave) in [
-                    if (asking.replaces case final old?)
-                      (
-                        'Letting it in removes ${names.device(old)} from your '
-                            'library for good. This cannot be undone.',
-                        true,
-                      )
-                    else if (asking.recovered)
-                      (
-                        'Letting it in hands over to it the places it '
-                            'recovered from. This cannot be undone.',
-                        true,
-                      ),
-                    if (several) (onlyYourOwn, false),
-                    (
-                      'It has no name here yet. Its key starts with '
-                          '${shortKey(asking.device)}.',
-                      false,
-                    ),
-                    (
-                      'If you are not setting one up yourself, or the codes '
-                          'differ, turn it away.',
-                      false,
-                    ),
-                    if (asking.untilMs > 0)
-                      ('It asks until ${clock(asking.untilMs)}.', false),
-                  ])
-                    Text(
-                      line,
-                      style: Type.small.copyWith(
-                        color: grave ? palette.bad : palette.muted,
-                        fontWeight: grave ? FontWeight.w600 : null,
-                      ),
-                    ),
-                  if (tooSoon)
-                    Text(
-                      tooSoonWords,
-                      style: Type.small.copyWith(
-                        color: palette.warn,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                  Text(names.called(asking.device), style: Type.heading),
+                  Text(says, style: Type.small.copyWith(color: palette.muted)),
                 ],
-              );
-              final buttons = Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  WordButton(
-                    'Turn away',
-                    label: 'Turn away the device with the code $code',
-                    early: early,
-                    onPress: busy ? null : onRefuse,
-                  ),
-                  WordButton(
-                    lasts ? 'Approve…' : 'Approve',
-                    label: 'Approve the device with the code $code',
-                    main: true,
-                    early: early,
-                    onPress: busy ? null : onApprove,
-                  ),
-                ],
-              );
-              final icon = IconSquare(
-                Shapes.device,
-                size: 40,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Text(
+              'Answer',
+              style: Type.strong.copyWith(
                 color: palette.accent,
-                ink: palette.onAccent,
-              );
-              return room.maxWidth < MediaQuery.textScalerOf(context).scale(560)
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [words, const SizedBox(height: 12), buttons],
-                    )
-                  : Row(
-                      children: [
-                        icon,
-                        const SizedBox(width: 16),
-                        Expanded(child: words),
-                        const SizedBox(width: 16),
-                        buttons,
-                      ],
-                    );
-            },
-          ),
+                decoration: TextDecoration.underline,
+                decorationColor: palette.accent,
+              ),
+            ),
+          ],
         ),
       ),
     );

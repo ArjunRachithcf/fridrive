@@ -140,7 +140,10 @@ StatusLine _live(Live live, DateTime now) {
   final waiting = count(Tone.waiting);
   final (short, tone) = switch (status) {
     _ when troubles > 0 => (counted(troubles, 'problem'), Tone.trouble),
-    Status(joinsAsked: [_, ...]) => ('A device wants to join', Tone.asks),
+    _ when status.asking(now).isNotEmpty => (
+      'A device wants to join',
+      Tone.asks,
+    ),
     Status(copiesUnsure: true) => ('Recovery to confirm', Tone.waiting),
     // Said wrong without what.
     Status(health: Health.incomplete) when waiting == 0 => (

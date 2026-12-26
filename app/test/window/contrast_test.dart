@@ -7,6 +7,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
 import 'package:fridrive/window/deck.dart';
+import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/panel.dart';
 import 'package:fridrive/window/section.dart';
 import 'package:fridrive/window/status_line.dart';
@@ -96,6 +97,22 @@ void main() {
                     )
                     .evaluate(),
           };
+          // Nor is a sheet that lies under another.
+          final sheets = all<Sheet>().toList();
+          Rect at(Element sheet) =>
+              tester.getRect(find.byElementPredicate((e) => e == sheet));
+          for (final (n, sheet) in sheets.indexed) {
+            if (sheets.skip(n + 1).any((s) => at(s).overlaps(at(sheet)))) {
+              fading.addAll(
+                find
+                    .descendant(
+                      of: find.byElementPredicate((e) => e == sheet),
+                      matching: find.byType(RichText),
+                    )
+                    .evaluate(),
+              );
+            }
+          }
           for (final element in all<RichText>()) {
             if (fading.contains(element)) continue;
             final whole = (element.widget as RichText).text;

@@ -67,10 +67,6 @@ abstract final class Shapes {
   static final down = drawn('M9 3L9 15M4.5 10.5L9 15L13.5 10.5');
   static final warning = drawn('M9 4L9 10.5M9 13.7L9 13.9');
 
-  /// Two of a kind, one behind the other.
-  static final pair = drawn(
-    'M6 6L14.5 6L14.5 14.5L6 14.5ZM3.5 12L3.5 3.5L12 3.5',
-  );
   static final history = drawn('M9 5.5L9 9L11.5 10.5')
     ..addOval(const Rect.fromLTRB(2, 2, 16, 16));
   static final device = drawn('M4 4.5L14 4.5L14 11.5L4 11.5ZM2.5 14L15.5 14');
@@ -198,54 +194,6 @@ final _chaletWalls = drawn(
 void drawChalet(Canvas canvas, Color ink) => canvas
   ..drawPath(_chaletRoof, Paint()..color = ink)
   ..drawPath(_chaletWalls, Paint()..color = ink);
-
-/// A few cows by the chalet, on their own ground. It says nothing, so a screen
-/// reader passes over it.
-class HerdAtHome extends StatelessWidget {
-  const HerdAtHome({super.key});
-
-  @override
-  Widget build(BuildContext context) => CustomPaint(
-    size: const Size(300, 52),
-    painter: _HomePainter(Look.of(context).palette.ink),
-  );
-}
-
-class _HomePainter extends CustomPainter {
-  const _HomePainter(this.ink);
-  final Color ink;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final ground = size.height - 4;
-    canvas.drawRRect(
-      RRect.fromLTRBR(
-        0,
-        ground,
-        size.width,
-        ground + 4,
-        const Radius.circular(2),
-      ),
-      Paint()..color = ink,
-    );
-    canvas
-      ..save()
-      ..translate(size.width - 46, ground + 1)
-      ..scale(66 / 84);
-    drawChalet(canvas, ink);
-    canvas.restore();
-    for (var n = 0; n < 4; n++) {
-      canvas
-        ..save()
-        ..translate(size.width - 112 - n * 44, ground + 1);
-      drawCow(canvas, ink, n.isEven ? 46 : 36);
-      canvas.restore();
-    }
-  }
-
-  @override
-  bool shouldRepaint(_HomePainter old) => ink != old.ink;
-}
 
 final _mark = _markLights(
   drawn(

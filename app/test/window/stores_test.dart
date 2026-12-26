@@ -7,7 +7,6 @@ import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/panel.dart';
-import 'package:fridrive/window/review.dart' show settling;
 
 import 'harness.dart';
 

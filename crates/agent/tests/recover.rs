@@ -668,6 +668,7 @@ async fn a_approves_r(t: &FromDisk, at: &Path) {
             code: asked.code,
             replacing: None,
             seen: Some(cost.seen),
+            request: None,
         })
         .await
         .unwrap();

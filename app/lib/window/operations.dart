@@ -359,10 +359,11 @@ class Operations extends ChangeNotifier {
   /// What [busy] tells what is done to the Device [key] by.
   static String device(String key) => 'the device $key';
 
-  /// Lets in the Device [asking], at the [cost] the person saw if there is
-  /// any. [changed] is told when it is another by now. What it cost in the
-  /// end, if another again, is told as [costs] says it.
-  Future<void> approve(
+  /// Lets in the Device [asking] with that very request, at the [cost] the
+  /// person saw if there is any. Gives whether it is known to be in. [changed]
+  /// is told when the cost is another by now. What it cost in the end, if
+  /// another again, is told as [costs] says it.
+  Future<bool> approve(
     JoinAsking asking, {
     Cost? cost,
     VoidCallback? changed,
@@ -372,6 +373,7 @@ class Operations extends ChangeNotifier {
     () async {
       final operation = await _calls.start('approve', {
         'code': asking.code,
+        'request': asking.id,
         'replacing': ?asking.replaces,
         'seen': ?cost?.seen,
       });
@@ -391,9 +393,9 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
-  Future<void> refuse(JoinAsking asking) => _toDevice(
+  Future<bool> refuse(JoinAsking asking) => _toDevice(
     asking.device,
-    () => _calls.refuse(asking.device),
+    () => _calls.refuse(asking),
     going: 'Turning the device away…',
     done: 'The device was turned away',
     failed: 'The device was not turned away',
@@ -456,7 +458,7 @@ class Operations extends ChangeNotifier {
     changed: changed,
   );
 
-  Future<void> _toDevice(
+  Future<bool> _toDevice(
     String key,
     Future<Object?> Function() ask, {
     required String going,

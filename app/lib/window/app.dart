@@ -219,6 +219,9 @@ class _WindowState extends State<_Window> {
       }
     }
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (_work.sectionKeys?.call(event) == KeyEventResult.handled) {
+      return KeyEventResult.handled;
+    }
     final typing =
         FocusManager.instance.primaryFocus?.context
             ?.findAncestorWidgetOfExactType<EditableText>() !=
@@ -255,6 +258,8 @@ class _WindowState extends State<_Window> {
           _work.operations,
           _work.panel,
           _work.toldRoom,
+          // A Device stops asking by the clock too.
+          _work.questions,
         ]),
         builder: (context, _) => _all(context),
       ),
@@ -327,6 +332,13 @@ class _WindowState extends State<_Window> {
         _section == Section.files &&
         live != null &&
         window.height > text.scale(420);
+    // What is told never lies over the answers to a question: the page ends
+    // above it.
+    final above = _section == Section.questions && live != null;
+    Widget clear(Widget page) => Padding(
+      padding: EdgeInsets.only(bottom: above ? _work.toldRoom.value : 0),
+      child: page,
+    );
     final right = narrow ? 16.0 : 28.0;
     final left = under ? 16.0 : 18.0;
     final page = Padding(
@@ -335,7 +347,11 @@ class _WindowState extends State<_Window> {
         16,
         right,
         // So that what is told over the bottom hides nothing for good.
-        max(fills ? 14 : 40, _work.toldRoom.value),
+        fills
+            ? max(14, _work.toldRoom.value)
+            : above
+            ? 24
+            : max(40, _work.toldRoom.value),
       ),
       child: SectionPage(
         key: _page,
@@ -362,17 +378,19 @@ class _WindowState extends State<_Window> {
         status: line,
         questions: live?.status.questions ?? 0,
         places: live == null ? const [] : places(live, now),
-        asking: live?.status.joinsAsked.length ?? 0,
+        asking: live?.status.asking(now).length ?? 0,
         onPick: _pick,
         windowButtons: isMac,
         flows: under,
       ),
     );
     if (under) {
-      return KeyScroll(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [navigation, bar, page],
+      return clear(
+        KeyScroll(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [navigation, bar, page],
+          ),
         ),
       );
     }
@@ -392,7 +410,7 @@ class _WindowState extends State<_Window> {
                 Expanded(
                   child: fills
                       ? page
-                      : KeyScroll(key: ValueKey(_section), child: page),
+                      : clear(KeyScroll(key: ValueKey(_section), child: page)),
                 ),
               ],
             ),

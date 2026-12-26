@@ -40,7 +40,7 @@ class Work {
            _ => 0,
          },
        ),
-       questions = Questions(calls) {
+       questions = Questions(calls, clock: clock) {
     operations = Operations(
       calls,
       desktop,
@@ -48,7 +48,10 @@ class Work {
       onEnded: refresh,
       showHistory: showHistory,
     );
-    if (agent.value case Live(:final read)) _read = read;
+    if (agent.value case Live(:final read, :final status)) {
+      _read = read;
+      questions.follow(status.joinsAsked);
+    }
     agent.addListener(_follow);
     found.addListener(_pickFound);
     search.text.addListener(_typed);
@@ -85,6 +88,10 @@ class Work {
   /// How much of the bottom of a page is to be left free for what is told
   /// over it.
   final toldRoom = ValueNotifier(0.0);
+
+  /// Told of the keys pressed in the window that nothing else took, while the
+  /// section shown has some of its own.
+  KeyEventResult Function(KeyEvent event)? sectionKeys;
 
   /// Whether Places is to make an invite as soon as it is shown.
   var wantsInvite = false;
@@ -129,7 +136,9 @@ class Work {
     // What was asked is of a Library that may be another by the time it is
     // back. Nor is anything asked where there is none.
     if (state is! Connecting && SectionPage.usable(state) == null) closePanel();
-    if (state is! Live || state.read == _read) return;
+    if (state is! Live) return;
+    questions.follow(state.status.joinsAsked);
+    if (state.read == _read) return;
     _read = state.read;
     refresh();
   }
@@ -178,6 +187,12 @@ class Work {
     opened.value = pick != null;
   }
 
+  /// Shows the question whether to let in the Device [asking].
+  void showJoin(JoinAsking asking) {
+    questions.showJoin(asking);
+    go(Section.questions);
+  }
+
   void letDeviceIn() {
     wantsInvite = true;
     go(Section.places);
@@ -224,6 +239,29 @@ class Work {
   Future<void> answer(SamePath question, {required bool oneFile}) async {
     final how = await operations.answer(question, oneFile: oneFile);
     if (how != null) questions.settle(question.id, how);
+  }
+
+  /// Lets in the Device [asking], or else turns it away, unless its time ran
+  /// out. As [Operations.approve] has them, [cost], [changed] and [costs].
+  Future<void> answerJoin(
+    JoinAsking asking, {
+    required bool letIn,
+    Cost? cost,
+    VoidCallback? changed,
+    List<String> Function(Cost cost)? costs,
+  }) async {
+    questions.look();
+    final id = Joining.idOf(asking);
+    if (!questions.waits(id)) return;
+    final done = letIn
+        ? await operations.approve(
+            asking,
+            cost: cost,
+            changed: changed,
+            costs: costs,
+          )
+        : await operations.refuse(asking);
+    if (done) questions.settle(id, Asking.answered);
   }
 
   Future<bool> restore(FileVersions file, VersionEntry version, String when) {

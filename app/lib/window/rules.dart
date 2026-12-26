@@ -15,7 +15,6 @@ import 'file_parts.dart';
 import 'notice.dart';
 import 'operations.dart';
 import 'panel.dart';
-import 'review.dart' show settling;
 import 'section.dart';
 import 'status_line.dart';
 import 'cards.dart';

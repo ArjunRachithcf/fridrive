@@ -110,7 +110,7 @@ void main() {
     expect(find.text('1 thing to do'), findsOne);
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    expect(find.text('Two files'), findsWidgets);
+    expect(find.text('They are two files'), findsOne);
 
     await tester.tap(find.text('This week').first);
     agent.value = library4({

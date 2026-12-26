@@ -85,7 +85,7 @@ abstract interface class AgentCalls {
   Future<Invite> invite();
 
   /// See [AgentConnection.refuse].
-  Future<void> refuse(String key);
+  Future<void> refuse(JoinAsking asking);
 
   /// See [AgentConnection.renameDevice].
   Future<void> renameDevice(String key, String name);
@@ -222,7 +222,7 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
   Future<Invite> invite() async => _connected.invite();
 
   @override
-  Future<void> refuse(String key) async => _connected.refuse(key);
+  Future<void> refuse(JoinAsking asking) async => _connected.refuse(asking);
 
   @override
   Future<void> renameDevice(String key, String name) async =>

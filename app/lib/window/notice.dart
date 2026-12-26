@@ -221,14 +221,14 @@ String capital(String text) => text[0].toUpperCase() + text.substring(1);
 List<Notice> notices(Live live, DateTime now) {
   final status = live.status;
   final names = Names(live);
+  final asks = status.asking(now);
   final problems = [
     for (final kind in ProblemKind.values)
       for (final problem in status.problems)
         if (problem.kind == kind) _problem(problem, names),
   ];
   return [
-    for (final asking in status.joinsAsked)
-      _join(asking, names, several: status.joinsAsked.length > 1),
+    for (final asking in asks) _join(asking, names, several: asks.length > 1),
     ...problems.where((n) => n.tone == Tone.trouble),
     for (final alert in _gravest(status.alerts))
       _alert(alert, status, names, now),
@@ -329,10 +329,10 @@ List<Alert> _gravest(List<Alert> alerts) {
 Notice _join(JoinAsking asking, Names names, {required bool several}) =>
     Notice(Tone.asks, asksToJoin(asking, names), [
       if (several) onlyYourOwn,
-      'Compare the code it shows under Places, and let it in there or turn it '
-          'away.',
+      'Compare the code it shows under Questions, and let it in there or turn '
+          'it away.',
       if (asking.untilMs > 0) 'It asks until ${clock(asking.untilMs)}.',
-    ], at: Section.places);
+    ], at: Section.questions);
 
 /// What a Device that asks to join wants.
 String asksToJoin(JoinAsking asking, Names names) => switch ((
@@ -343,6 +343,11 @@ String asksToJoin(JoinAsking asking, Names names) => switch ((
   (_, null) => 'A device asks to join your library',
   (_, final old?) => 'A device asks to join in place of ${names.device(old)}',
 };
+
+/// How long [asking] asks still.
+String asksUntil(JoinAsking asking) => asking.untilMs > 0
+    ? 'Asks to join, until ${clock(asking.untilMs)}'
+    : 'Asks to join';
 
 const onlyYourOwn =
     'More than one device asks now. Only let in one that you are setting up '

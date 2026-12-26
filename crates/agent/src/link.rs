@@ -513,10 +513,24 @@ fn invite_id(secret: &[u8; 16]) -> String {
 }
 
 /// An invite `fri invite` opened: a Device that shows its secret may ask
-/// to join until `until`, and join once.
+/// to join until `until`, and join once. By the clock too, in `until_ms`, as
+/// a computer that sleeps stops the time `Instant` counts.
 struct Invite {
     secret: [u8; 16],
     until: Instant,
+    until_ms: u64,
+}
+
+impl Invite {
+    /// How long it stays open at `now_ms` by the clock; none once it is not.
+    fn left(&self, now_ms: u64) -> Duration {
+        let by_clock = Duration::from_millis(self.until_ms.saturating_sub(now_ms));
+        (self.until.saturating_duration_since(Instant::now())).min(by_clock)
+    }
+
+    fn open(&self) -> bool {
+        !self.left(now_ms()).is_zero()
+    }
 }
 
 /// What `Links` and what answers other Devices share.
@@ -643,8 +657,7 @@ impl Shared {
     /// Whether `secret` is an open invite's.
     fn invited(&self, secret: &[u8; 16]) -> bool {
         let mut invites = self.invites.lock().expect("never poisoned");
-        let now = Instant::now();
-        invites.retain(|i| i.until > now);
+        invites.retain(Invite::open);
         // Compared in full, whichever byte differs.
         invites
             .iter()
@@ -654,24 +667,22 @@ impl Shared {
     /// How long `secret`'s invite stays open; none once it is not.
     fn invite_left(&self, secret: &[u8; 16]) -> Duration {
         let invites = self.invites.lock().expect("never poisoned");
-        (invites.iter().find(|i| i.secret == *secret)).map_or(Duration::ZERO, |i| {
-            i.until.saturating_duration_since(Instant::now())
-        })
+        (invites.iter().find(|i| i.secret == *secret)).map_or(Duration::ZERO, |i| i.left(now_ms()))
     }
 
     /// Uses up `secret`'s invite; returns whether it was still open.
     fn use_invite(&self, secret: &[u8; 16]) -> bool {
         let mut invites = self.invites.lock().expect("never poisoned");
-        let now = Instant::now();
-        let open = invites.iter().any(|i| i.until > now && i.secret == *secret);
-        invites.retain(|i| i.until > now && i.secret != *secret);
+        let open = invites.iter().any(|i| i.open() && i.secret == *secret);
+        invites.retain(|i| i.open() && i.secret != *secret);
         open
     }
 }
 
 /// A request to join, waiting for the user to approve its code.
 struct Waiting {
-    id: u64,
+    /// Drawn at random, so that no other request ever has it.
+    id: String,
     code: String,
     device: DeviceId,
     /// The Device it replaces, whose key signed that it does; perhaps not
@@ -705,6 +716,7 @@ enum Decision {
 
 /// A Device asking to join, as `Links::asking_to_join` lists it.
 pub struct Asking {
+    pub id: String,
     pub device: DeviceId,
     /// The Device it replaces, if any.
     pub replaces: Option<DeviceId>,
@@ -1140,6 +1152,7 @@ impl Links {
     pub fn asking_to_join(&self) -> Vec<Asking> {
         (self.shared.waiting.lock().expect("never poisoned").iter())
             .map(|w| Asking {
+                id: w.id.clone(),
                 device: w.device,
                 replaces: w.replaces,
                 code: shown_code(&w.code),
@@ -1152,13 +1165,15 @@ impl Links {
             .collect()
     }
 
-    /// Turns away the request to join of `device`, by its whole key,
-    /// which hears so;
-    /// whether it was asking.
-    pub fn refuse(&self, device: &str) -> bool {
+    /// Turns away the request to join of `device`, by its whole key, and
+    /// only `request` if it is given; the Device hears so. Whether it was
+    /// asking.
+    pub fn refuse(&self, device: &str, request: Option<&str>) -> bool {
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
-            let Some(i) = waiting.iter().position(|w| w.device.to_string() == device) else {
+            let Some(i) = waiting.iter().position(|w| {
+                w.device.to_string() == device && request.is_none_or(|id| w.id == id)
+            }) else {
                 return false;
             };
             waiting.remove(i)
@@ -1561,6 +1576,7 @@ impl Links {
     pub async fn invite(&self) -> Result<fridrive_protocol::Invite, String> {
         let mut secret = [0; 16];
         getrandom::fill(&mut secret).map_err(|e| format!("no randomness available: {e}"))?;
+        let until_ms = now_ms() + JOIN_WAIT.as_millis() as u64;
         self.shared
             .invites
             .lock()
@@ -1568,8 +1584,8 @@ impl Links {
             .push(Invite {
                 secret,
                 until: Instant::now() + JOIN_WAIT,
+                until_ms,
             });
-        let until_ms = crate::now_ms() + JOIN_WAIT.as_millis() as u64;
         if !direct() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
@@ -1584,8 +1600,14 @@ impl Links {
     /// holds it. A request to replace a Device is approved only
     /// when `replacing` names that Device (its key or the start of it), so
     /// the user sees which Device goes before it does; a request that
-    /// replaces none, only when `replacing` is `None`.
-    pub async fn approve(&self, code: &str, replacing: Option<&str>) -> Result<Approved, Refusal> {
+    /// replaces none, only when `replacing` is `None`. Where `asked` names
+    /// a request, no other is approved, though it has the same code.
+    pub async fn approve(
+        &self,
+        code: &str,
+        replacing: Option<&str>,
+        asked: Option<&str>,
+    ) -> Result<Approved, Refusal> {
         let code = digits(code);
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -1594,6 +1616,9 @@ impl Links {
                 .collect();
             match matching[..] {
                 [] => return Err(Refusal::NotFound),
+                [i] if asked.is_some_and(|id| waiting[i].id != id) => {
+                    return Err(Refusal::NotFound);
+                }
                 [i] => {
                     let named = replacing.map(|r| r.trim().to_lowercase());
                     match (waiting[i].replaces, named) {
@@ -1632,7 +1657,8 @@ impl Links {
                 }
             }
         };
-        // One Device per invite, and only while it is open.
+        // One Device per invite, and only while it is open, which its request
+        // never outlasts.
         if !self.shared.use_invite(&request.invite) {
             let _ = request.decided.send(Decision::Lapse);
             return Err(Refusal::Failed(
@@ -1934,7 +1960,10 @@ impl Serving {
         let (decided, decision) = oneshot::channel();
         // It lapses once its invite could no longer let it in.
         let lapses_in = self.shared.invite_left(&invite).min(JOIN_WAIT);
-        let id = {
+        let mut drawn = [0; 16];
+        getrandom::fill(&mut drawn).map_err(|e| format!("no randomness available: {e}"))?;
+        let id: String = drawn.iter().map(|b| format!("{b:02x}")).collect();
+        {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
             if waiting.len() >= MAX_WAITING || waiting.iter().any(|w| w.device == device) {
                 conn.close(
@@ -1943,10 +1972,9 @@ impl Serving {
                 );
                 return Ok(());
             }
-            let id = waiting.iter().map(|w| w.id + 1).max().unwrap_or(0);
             let asked_ms = now_ms();
             waiting.push(Waiting {
-                id,
+                id: id.clone(),
                 code,
                 device,
                 replaces,
@@ -1957,8 +1985,7 @@ impl Serving {
                 until_ms: asked_ms + lapses_in.as_millis() as u64,
                 decided,
             });
-            id
-        };
+        }
         self.shared.changed.send_replace(());
         // Tells the joining Device its code can be approved now. A
         // request ended here is closed saying why, before `send` goes.
@@ -2504,5 +2531,41 @@ impl Joining {
         self.conn.close(0u32.into(), b"done");
         self.endpoint.close().await;
         joined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computer that sleeps stops the time `Instant` counts, so an invite
+    /// runs out by the clock too, and no request with it is approved then.
+    #[test]
+    fn an_invite_runs_out_by_the_clock_as_well() {
+        let ahead = Duration::from_secs(60);
+        for (until, until_ms, open) in [
+            (Instant::now() + ahead, now_ms() + 60_000, true),
+            // As after a sleep.
+            (Instant::now() + ahead, now_ms() - 1, false),
+            // As with a clock set back.
+            (Instant::now(), now_ms() + 60_000, false),
+        ] {
+            let shared = Shared::default();
+            let secret = [7; 16];
+            shared.invites.lock().unwrap().push(Invite {
+                secret,
+                until,
+                until_ms,
+            });
+            assert_eq!(!shared.invite_left(&secret).is_zero(), open);
+            // Asked before `invited`, which forgets those that ran out.
+            assert_eq!(shared.use_invite(&secret), open);
+            shared.invites.lock().unwrap().push(Invite {
+                secret,
+                until,
+                until_ms,
+            });
+            assert_eq!(shared.invited(&secret), open);
+        }
     }
 }

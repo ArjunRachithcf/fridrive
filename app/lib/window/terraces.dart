@@ -116,7 +116,7 @@ class _PlacesAlpState extends State<PlacesAlp> {
               tall: tall,
               onPress: () => widget.onPress(place),
             ),
-            open: !_shut(place),
+            open: !isShut(place),
             waits: place.toMake > 0 && place.usable,
             flows: place.moving && place.toMake > 0,
           ),
@@ -162,7 +162,13 @@ bool haveTheirCopies(Status status) =>
 
 /// Whether it is not as it should be that FriDrive cannot use it now. One
 /// asleep is.
-bool _shut(Place place) => !place.usable && place.tone != Tone.quiet;
+bool isShut(Place place) => !place.usable && place.tone != Tone.quiet;
+
+/// What [place] is called on its terrace.
+String nameOn(Place place, Names names) => switch (place.device) {
+  final key? when key != names.self || names.knows(key) => names.called(key),
+  _ => place.name,
+};
 
 class _Slab extends StatelessWidget {
   const _Slab(
@@ -179,14 +185,11 @@ class _Slab extends StatelessWidget {
   final bool tall;
   final VoidCallback onPress;
 
-  String get _name => switch (place.device) {
-    final key? when key != names.self || names.knows(key) => names.called(key),
-    _ => place.name,
-  };
+  String get _name => nameOn(place, names);
 
   /// Why it is shut, if it is, and what else there is to say in few words.
   (String?, String) get _says {
-    if (_shut(place)) {
+    if (isShut(place)) {
       return (
         capital(place.short),
         switch (place.store?.failing) {
@@ -218,7 +221,7 @@ class _Slab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final shut = _shut(place);
+    final shut = isShut(place);
     final color = shut ? palette.text : palette.onSlab;
     final quiet = Type.small.copyWith(
       height: 1.3,
@@ -286,7 +289,7 @@ class _Slab extends StatelessWidget {
                 children: [
                   for (final second in const [false, true]) ...[
                     if (second) const SizedBox(width: 6),
-                    _Light(
+                    DriveLight(
                       color: second && place.toMake > 0 && place.usable
                           ? palette.slabLight
                           : color,
@@ -337,8 +340,13 @@ class _Slab extends StatelessWidget {
 }
 
 /// One of the two lights of a drive: out when FriDrive cannot use it.
-class _Light extends StatelessWidget {
-  const _Light({required this.color, required this.on, required this.shines});
+class DriveLight extends StatelessWidget {
+  const DriveLight({
+    super.key,
+    required this.color,
+    required this.on,
+    this.shines = false,
+  });
   final Color color;
   final bool on;
   final bool shines;

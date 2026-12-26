@@ -225,9 +225,11 @@ class AgentConnection {
   Future<Invite> invite() =>
       _reads(call('invite', null, callTimeout), Invite.fromJson);
 
-  /// Turns away the Device [key] asking to join.
-  Future<void> refuse(String key) =>
-      call('refuse', {'device': key}, callTimeout);
+  /// Turns away [asking]: refused once that very request is not there.
+  Future<void> refuse(JoinAsking asking) => call('refuse', {
+    'device': asking.device,
+    'request': asking.id,
+  }, callTimeout);
 
   Future<void> renameDevice(String key, String name) =>
       call('rename_device', {'device': key, 'name': name}, callTimeout);

@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 
 use fridrive_protocol::{
     Activity, Alert, AlertKind, Client, ClientError, Done, Event, Failing, FailingKind, FileEntry,
-    FileList, FileVersions, Got, Health, HeldBack, JoinState, LeftOutKind, ListFiles, Media, Need,
-    Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem, ProblemKind,
-    REMOVAL_START, Reason, Restored, Review, RpcError, Rule, SamePathAnswer, SetRule, ShortFile,
-    SkippedEntry, SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry, StoreStatus,
-    Unmeetable, Watched, home, proton_cli, socket_path,
+    FileList, FileVersions, Got, Health, HeldBack, JoinAsking, JoinState, LeftOutKind, ListFiles,
+    Media, Need, Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem,
+    ProblemKind, REMOVAL_START, Reason, Refuse, Restored, Review, RpcError, Rule, SamePathAnswer,
+    SetRule, ShortFile, SkippedEntry, SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry,
+    StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -711,19 +711,24 @@ async fn refuse(device: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let asking = agent.status().await?.joins_asked;
     let named = device.trim().to_lowercase();
-    let fits: Vec<&str> = (asking.iter())
-        .map(|a| a.device.as_str())
-        .filter(|d| !named.is_empty() && d.starts_with(&named))
+    let fits: Vec<&JoinAsking> = (asking.iter())
+        .filter(|a| !named.is_empty() && a.device.starts_with(&named))
         .collect();
-    let device = match fits[..] {
-        [device] => device,
+    let asking = match fits[..] {
+        [asking] => asking,
         [] => return Err(format!("no Device {device} is asking to join").into()),
         _ => {
             return Err(format!("more than one Device asking to join starts with {device}").into());
         }
     };
-    agent.refuse(device).await?;
-    println!("Turned away Device {device}.");
+    // The request just read, and not one it made since.
+    agent
+        .refuse_as(Refuse {
+            device: asking.device.clone(),
+            request: Some(asking.id.clone()),
+        })
+        .await?;
+    println!("Turned away Device {}.", asking.device);
     Ok(())
 }
 
