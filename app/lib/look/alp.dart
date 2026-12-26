@@ -340,6 +340,7 @@ class _RenderAlp extends RenderBox
     double width,
     Size Function(RenderBox, BoxConstraints) layout,
   ) {
+    final says = layout(lastChild!, BoxConstraints(maxWidth: width)).height;
     final count = _cables.length;
     final tall = Alp.tall(count);
     final inner = width - 2 * _side;
@@ -360,7 +361,7 @@ class _RenderAlp extends RenderBox
       );
       child = childAfter(child);
     }
-    var y = tall ? 52.0 : 70.0;
+    var y = (tall ? 52.0 : 70.0) + _more(says);
     final slabs = List.filled(count, Rect.zero);
     for (var n = count - 1; n >= 0; n--) {
       slabs[n] = Offset(_side + n * step, y) & sizes[n];
@@ -368,6 +369,10 @@ class _RenderAlp extends RenderBox
     }
     return (slabs, Size(width, count == 0 ? 0 : y - (tall ? 22 : 36)));
   }
+
+  /// How much higher the words of the herd are, [says], than at the usual
+  /// size of text.
+  static double _more(double says) => max(0, says - 23);
 
   @override
   Size computeDryLayout(BoxConstraints constraints) => constraints.constrain(
@@ -393,7 +398,6 @@ class _RenderAlp extends RenderBox
       (child!.parentData! as _Child).offset = slab.topLeft;
       child = childAfter(child);
     }
-    child!.layout(BoxConstraints(maxWidth: size.width), parentUsesSize: true);
     if (slabs.isEmpty) return;
     _survey();
     _target = _aim();
@@ -485,7 +489,7 @@ class _RenderAlp extends RenderBox
     double x, y;
     if (_herd.isHome && !_walking) {
       x = _chalet.dx - wide / 2;
-      y = _chalet.dy - (_tall ? 56 : 64);
+      y = _chalet.dy - (_tall ? 56 : 64) - _more(says.size.height);
     } else {
       final (tail, _) = _spot(_at! - (_herd.cows - 1) * _between);
       // Ahead of the leader, or behind the last if there is more room.
@@ -496,7 +500,10 @@ class _RenderAlp extends RenderBox
       x = over(ahead) <= over(behind) ? ahead : behind;
       // Above the terrace the leader is on, or hops up to, and so never over
       // the words of one.
-      y = _trail.firstWhere((p) => p.at >= _at!.clamp(0, _length)).spot.dy - 29;
+      y =
+          _trail.firstWhere((p) => p.at >= _at!.clamp(0, _length)).spot.dy -
+          29 -
+          min(7, _more(says.size.height));
     }
     return Offset(x.clamp(0, max(0, size.width - wide)), y);
   }

@@ -84,7 +84,7 @@ Nothing needs `BackdropFilter`, a shader or a plugin (ADR 0031).
 
 | Thing | How | Cost |
 |---|---|---|
-| Light, alp | Gradients and `Path`s in one `CustomPainter` | Painted once per look and weather |
+| Light, alp | Gradients and `Path`s in one `CustomPainter` | Painted once per look and weather. A gradient is drawn one unit large and scaled up: over more than some 250 px a graphics card that counts in 16 bits ends it half way, at an edge, which no test in software shows |
 | Terraces | Laid out after their text, the cables drawn from the laid-out places | Cheap |
 | Hop and nod | One `AnimationController` with an `Interval` per cow | Cheap; plays once |
 | Grid of pages | `GridView.builder`, which builds only what shows | Cheap; a sheet is a few rectangles |

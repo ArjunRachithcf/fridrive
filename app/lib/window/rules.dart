@@ -92,7 +92,8 @@ class _RulesPageState extends State<RulesPage> {
   /// Why there is none of the Rule shown.
   String? _none;
 
-  /// The Rule saved here last, until the Agent tells it as the one set.
+  /// The Rule saved here last, until the Agent tells it as the one set. What
+  /// the status says of the Files is of the one before until then.
   Rule? _saved;
 
   /// Something that changed under the person's hands.
@@ -325,7 +326,9 @@ class _RulesPageState extends State<RulesPage> {
             final beside =
                 room.maxWidth >= MediaQuery.textScalerOf(context).scale(780);
             final wide = room.maxWidth - gap;
-            final now = _Now.of(widget.live, widget.now, _work, _choose);
+            final now = _saved == null
+                ? _Now.of(widget.live, widget.now, _work, _choose)
+                : null;
             final parts = [
               SizedBox(
                 width: beside ? wide * 0.4 : room.maxWidth,
@@ -393,14 +396,17 @@ class _RulesPageState extends State<RulesPage> {
               _Choice(
                 name,
                 why,
-                now: rule == _rule,
+                now: rule == (_saved ?? _rule),
                 picked: !own && rule == at,
                 onPick: () => _choose(rule),
               ),
             _Choice(
               'Your own',
               'Set each number yourself.',
-              now: own && at == _rule,
+              now:
+                  own &&
+                  at == (_saved ?? _rule) &&
+                  _named.every((named) => named.$1 != at),
               picked: own,
               onPick: () => _choose(at, own: true),
             ),
@@ -500,7 +506,8 @@ class _RulesPageState extends State<RulesPage> {
           const SizedBox(height: 14),
           if (_told case final told?) Callout(Tone.waiting, Text(told)),
           if (!open) ...[
-            if (_Now.of(widget.live, widget.now, _work, _choose) == null)
+            if (_saved == null &&
+                _Now.of(widget.live, widget.now, _work, _choose) == null)
               Said(_Now.tone(widget.live.status), '${line.headline}.'),
             const Text(
               'It is the rule now. Choose something else to see what that '
@@ -535,7 +542,7 @@ class _RulesPageState extends State<RulesPage> {
               if (_rule != null)
                 WordButton(
                   'Leave it as it is',
-                  onPress: chosen == null || busy ? null : _leave,
+                  onPress: open && !busy ? _leave : null,
                 ),
             ],
           ),
@@ -703,7 +710,10 @@ class _Choice extends StatelessWidget {
             Container(
               width: 18,
               height: 18,
-              margin: const EdgeInsets.only(top: 2),
+              // In the middle of the first line, however large.
+              margin: EdgeInsets.only(
+                top: MediaQuery.textScalerOf(context).scale(11) - 9,
+              ),
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,

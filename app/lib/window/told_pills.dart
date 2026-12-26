@@ -109,73 +109,86 @@ class _Pill extends StatelessWidget {
           radius: 24,
           high: true,
           padding: const EdgeInsets.fromLTRB(18, 10, 10, 10),
-          child: Wrap(
-            spacing: 12,
-            runSpacing: 6,
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Semantics(
-                container: true,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _Sign(told),
-                    const SizedBox(width: 12),
-                    Flexible(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            told.text,
-                            style: Type.strong.copyWith(color: palette.onSlab),
-                          ),
-                          for (final detail in told.details)
-                            Text(
-                              detail,
-                              style: Type.small.copyWith(
-                                color: palette.onSlabMuted,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Row(
+          child: _sides(told.cancel == null && told.next == null, [
+            Semantics(
+              container: true,
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (told.cancel case final cancel?) _Button('Cancel', cancel),
-                  if (told.next case (final what, final go)?)
-                    _Button(what, go, keys: byKeys ? undoKeys : null),
-                  if (told.stage != Stage.going) ...[
-                    const SizedBox(width: 6),
-                    Pressable(
-                      label: 'Put this message away',
-                      radius: 15,
-                      onPress: putAway,
-                      child: SizedBox.square(
-                        dimension: 30,
-                        child: Center(
-                          child: ShapeIcon(
-                            Shapes.cross,
-                            size: 16,
-                            color: palette.onSlabMuted,
+                  _Sign(told),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          told.text,
+                          style: Type.strong.copyWith(color: palette.onSlab),
+                        ),
+                        for (final detail in told.details)
+                          Text(
+                            detail,
+                            style: Type.small.copyWith(
+                              color: palette.onSlabMuted,
+                            ),
                           ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (told.cancel case final cancel?) _Button('Cancel', cancel),
+                if (told.next case (final what, final go)?)
+                  _Button(what, go, keys: byKeys ? undoKeys : null),
+                if (told.stage != Stage.going) ...[
+                  const SizedBox(width: 6),
+                  Pressable(
+                    label: 'Put this message away',
+                    radius: 15,
+                    onPress: putAway,
+                    child: SizedBox.square(
+                      dimension: 30,
+                      child: Center(
+                        child: ShapeIcon(
+                          Shapes.cross,
+                          size: 16,
+                          color: palette.onSlabMuted,
                         ),
                       ),
                     ),
-                  ],
+                  ),
                 ],
-              ),
-            ],
-          ),
+              ],
+            ),
+          ]),
         ),
       ),
     );
   }
 }
+
+/// What is said and what goes with it: that under the words where both do not
+/// fit, but not when it is [only] the way to put the words away.
+Widget _sides(bool only, List<Widget> parts) => only
+    ? Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 12,
+        children: [
+          Flexible(child: parts.first),
+          parts.last,
+        ],
+      )
+    : Wrap(
+        spacing: 12,
+        runSpacing: 6,
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: parts,
+      );
 
 /// The keys that take back what was just done.
 String get undoKeys => isMac ? '⌘Z' : 'Ctrl Z';

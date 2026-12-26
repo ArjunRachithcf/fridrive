@@ -277,6 +277,15 @@ void main() {
     expect(calls.toDevices, ['rule 3 2 1 as raised']);
     // Until the Agent tells it as the Rule there is nothing more to save.
     expect(can(tester), isFalse);
+    // Nor does anything still speak of the one before.
+    expect(
+      find.bySemanticsLabel(
+        RegExp(r'Three copies, one elsewhere, the rule now'),
+      ),
+      findsOne,
+    );
+    expect(find.text('the rule now'), findsOne);
+    expect(find.textContaining('have their copies'), findsNothing);
     agent.value = ruled(rule(3, 2, 1));
     await tester.pumpAndSettle();
     expect(find.textContaining('It is the rule now'), findsOne);

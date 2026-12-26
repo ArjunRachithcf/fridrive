@@ -7,6 +7,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/look/alp.dart';
+import 'package:fridrive/look/surface.dart';
 import 'package:fridrive/look/tokens.dart';
 
 import 'harness.dart';
@@ -53,6 +54,22 @@ void main() {
   Herd herd(WidgetTester tester) => tester.widget<Alp>(find.byType(Alp)).herd;
   Rect rect(WidgetTester tester, String text) =>
       tester.getRect(find.text(text));
+
+  testWidgets('large words of the herd are over the chalet, not on it', (
+    tester,
+  ) async {
+    Future<double> between(double textScale) async {
+      await tester.show(library4({}), reduceMotion: true, textScale: textScale);
+      final slab = find.ancestor(
+        of: find.text('Proton Drive'),
+        matching: find.byWidgetPredicate((w) => w.runtimeType == Slab),
+      );
+      return tester.getTopLeft(slab).dy - rect(tester, 'All home').bottom;
+    }
+
+    final usual = await between(1);
+    expect(await between(2), closeTo(usual, 1));
+  });
 
   testWidgets('all well: the herd is home, and nothing to do', (tester) async {
     final semantics = tester.ensureSemantics();
