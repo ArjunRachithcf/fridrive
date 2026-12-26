@@ -422,6 +422,56 @@ void main() {
     );
   });
 
+  test('copies that cannot be checked are said with what to do', () {
+    Json status(int count, {bool alerted = false}) => {
+      'stores': [
+        {
+          ..._disk('b', last: past(const Duration(hours: 3))),
+          'copies_waiting': count,
+          'unchecked': {
+            'copies': count,
+            'since_ms': past(const Duration(minutes: 5)),
+            'why': 'ENGLISH',
+          },
+        },
+      ],
+      if (alerted)
+        'alerts': [
+          _alert('copies_unchecked', store: 'b', data: {'unchecked': count}),
+        ],
+    };
+    final waiting = said(status(3)).single;
+    expect(waiting.tone, Tone.waiting);
+    expect(waiting.title, '3 copies on the disk at /media/b cannot be checked');
+    expect(waiting.details, [
+      'This began 5 minutes ago. The list of what another device put there is '
+          'damaged or not complete, so FriDrive cannot tell whether these '
+          'copies are still whole. It does not count them until it can.',
+      'If there is a copy in another place, FriDrive makes a new one from it '
+          'after a day. Leave what is there as it is: it may still be good.',
+      saveAgain,
+    ]);
+    expect((waiting.at, waiting.place), (Section.places, 'b'));
+    // Once it is an Alert, that alone says so.
+    final alerted = said(status(1, alerted: true)).single;
+    expect(alerted.tone, Tone.trouble);
+    expect(alerted.title, '1 copy on the disk at /media/b cannot be checked');
+    expect(alerted.details.first, contains('This began 2 days ago.'));
+    expect(alerted.details.first, contains('whether this copy is still whole'));
+
+    for (final (alerted, tone) in [
+      (false, Tone.waiting),
+      (true, Tone.trouble),
+    ]) {
+      final state = live(status(3, alerted: alerted), _names);
+      final place = places(state, now).single;
+      expect((place.tone, place.short), (tone, '3 copies not checked'));
+      expect(place.usable, isTrue);
+      final here = troubleIn(place.store!, state.status, Names(state), now);
+      expect(here.single.title, waiting.title);
+    }
+  });
+
   test('what would save a Store is said first, however grave it is', () {
     for (final kind in ['store_failing', 'store_retiring', 'store_unreached']) {
       for (final (why, remedy) in [

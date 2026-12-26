@@ -293,6 +293,7 @@ enum AlertKind {
   ruleUnmeetable,
   catalogCopyFailing,
   vaultDamaged,
+  copiesUnchecked,
   other,
 }
 
@@ -347,6 +348,17 @@ Failing? _failing(Json json) => switch (json['failing']) {
   null => null,
   final failing => Failing.fromJson(failing as Json),
 };
+
+/// Copies in a Store that cannot be told from ones that lost their packs, and
+/// that do not count until they can.
+class Unchecked {
+  Unchecked.fromJson(Json json)
+    : copies = _need(json, 'copies'),
+      sinceMs = _need(json, 'since_ms');
+
+  final int copies;
+  final int sinceMs;
+}
 
 /// How many Copies every Version should have, and where.
 class Rule {
@@ -451,6 +463,7 @@ class Alert {
   int? get onlyCopies => _data['only_copies'] as int?;
   int? get lost => _data['lost'] as int?;
   bool get unmended => _data['unmended'] == true;
+  int? get unchecked => _data['unchecked'] as int?;
 }
 
 /// Something not watched or recorded, or else wrong on this Device. [what]
@@ -485,6 +498,10 @@ class StoreStatus {
       deviceRemoved = json['device_removed'] == true,
       lastCopyMs = json['last_copy_ms'] as int?,
       failing = _failing(json),
+      unchecked = switch (json['unchecked']) {
+        null => null,
+        final unchecked => Unchecked.fromJson(unchecked as Json),
+      },
       copiesToPut = json['copies_to_put'] as int? ?? 0,
       putting = json['putting'] == true,
       ownDisk = json['own_disk'] == true,
@@ -516,6 +533,9 @@ class StoreStatus {
 
   /// Since when this Device cannot use it, if it cannot.
   final Failing? failing;
+
+  /// The Copies there that this Device cannot check, if any.
+  final Unchecked? unchecked;
 
   /// How many Copies wait to be put in it, and whether one is just now.
   final int copiesToPut;

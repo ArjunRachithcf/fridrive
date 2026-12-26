@@ -221,7 +221,8 @@ String capital(String text) => text[0].toUpperCase() + text.substring(1);
 /// 3. the Alerts, data at risk: what is lost or damaged first, then what
 ///    will be, then what is not copied;
 /// 4. Devices whose changes are held back, a recovery to confirm;
-/// 5. Stores away for less than a day, whose Copies still count;
+/// 5. Stores away for less than a day, whose Copies still count, and Copies
+///    that cannot be checked since a moment ago;
 /// 6. questions, which nothing waits on.
 ///
 /// Files short of the Rule are not here: they have a list of their own. What is
@@ -260,6 +261,7 @@ List<Notice> notices(Live live, DateTime now) {
           at: Section.places,
           place: names.place(store),
         ),
+    for (final store in status.stores) ?_unchecked(store, status, names, now),
     ...problems.where((n) => n.tone != Tone.trouble),
     if (status.questions > 0)
       Notice(
@@ -366,7 +368,51 @@ List<Notice> troubleIn(
         when failing.kind != FailingKind.signedOut &&
             !alerts.any((a) => _away(a.kind)))
       Notice(Tone.waiting, remedy(failing, store), const []),
+    ?_unchecked(store, status, names, now),
   ];
+}
+
+/// The Copies in [store] that cannot be checked, until an Alert says so.
+Notice? _unchecked(
+  StoreStatus store,
+  Status status,
+  Names names,
+  DateTime now,
+) {
+  final unchecked = store.unchecked;
+  final alerted = status.alerts.any(
+    (a) => a.kind == AlertKind.copiesUnchecked && a.store == store.id,
+  );
+  if (unchecked == null || alerted) return null;
+  final (title, details) = _notChecked(
+    unchecked.copies,
+    names.store(store),
+    ago(unchecked.sinceMs, now),
+  );
+  return Notice(
+    Tone.waiting,
+    title,
+    details,
+    at: Section.places,
+    place: names.place(store),
+  );
+}
+
+(String, List<String>) _notChecked(int count, String place, String since) {
+  final (those, them) = count == 1
+      ? ('this copy is', 'it')
+      : ('these copies are', 'them');
+  return (
+    '${copies(count)} on $place cannot be checked',
+    [
+      'This began $since. The list of what another device put there is damaged '
+          'or not complete, so FriDrive cannot tell whether $those still '
+          'whole. It does not count $them until it can.',
+      'If there is a copy in another place, FriDrive makes a new one from it '
+          'after a day. Leave what is there as it is: it may still be good.',
+      saveAgain,
+    ],
+  );
 }
 
 /// Whether an Alert of this kind says that its Store is not usable.
@@ -385,6 +431,7 @@ List<Alert> _gravest(List<Alert> alerts) {
     AlertKind.storeUnreached,
     AlertKind.storeRetiring,
     AlertKind.storeFailing,
+    AlertKind.copiesUnchecked,
     AlertKind.catalogCopyFailing,
     AlertKind.ruleUnmeetable,
     AlertKind.other,
@@ -597,6 +644,11 @@ Notice _alert(
             'lost.',
         'Check that there is room, and that FriDrive may write there.',
       ],
+    ),
+    AlertKind.copiesUnchecked => _notChecked(
+      alert.unchecked ?? store?.unchecked?.copies ?? 0,
+      place,
+      since,
     ),
     AlertKind.ruleUnmeetable => (
       'Your files need more places for their copies',
