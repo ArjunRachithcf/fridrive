@@ -95,8 +95,10 @@ void main() {
     }
 
     final usual = await wide(1), large = await wide(2);
-    expect(large.first, closeTo(2 * usual.first, 0.1));
-    expect(large.last, closeTo(2 * usual.last, 0.1));
+    expect(large, hasLength(usual.length));
+    for (final (n, size) in usual.indexed) {
+      expect(large[n], closeTo(2 * size, 0.1));
+    }
   });
 
   /// The title of the page shown.

@@ -340,7 +340,11 @@ class _WindowState extends State<_Window> {
                 bottom: 22,
                 child: Center(
                   heightFactor: 1,
-                  child: ToldPills(_work.operations, room: _work.toldRoom),
+                  child: ToldPills(
+                    _work.operations,
+                    room: _work.toldRoom,
+                    covered: panel != null || _finding,
+                  ),
                 ),
               ),
             ],

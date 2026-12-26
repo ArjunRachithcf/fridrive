@@ -202,8 +202,9 @@ class _Alp extends MultiChildRenderObjectWidget {
 
 class _Child extends ContainerBoxParentData<RenderBox> {}
 
-/// A place on the trail, [at] along it; [hop] if it is reached by one.
-typedef _Point = ({Offset spot, double at, bool hop});
+/// A place on the trail, [at] along it; [hop] if it is reached by one, up the
+/// right end of a terrace (1) or the left one (-1), else 0.
+typedef _Point = ({Offset spot, double at, int hop});
 
 class _RenderAlp extends RenderBox
     with
@@ -440,7 +441,7 @@ class _RenderAlp extends RenderBox
   void _survey() {
     _trail = [];
     _ends = [];
-    void add(double x, double y, {bool hop = false}) {
+    void add(double x, double y, {int hop = 0}) {
       final spot = Offset(x, y);
       final last = _trail.lastOrNull;
       _trail.add((
@@ -457,7 +458,7 @@ class _RenderAlp extends RenderBox
         final up = _slabs[n + 1];
         add(right ? slab.right - 14 : slab.left + 14, slab.top);
         _ends.add(_trail.last.at);
-        add(right ? up.right - 12 : up.left + 12, up.top, hop: true);
+        add(right ? up.right - 12 : up.left + 12, up.top, hop: right ? 1 : -1);
       } else {
         _chalet = Offset(right ? slab.right - 50 : slab.left + 50, slab.top);
         add(_chalet.dx + (right ? -58 : 58), slab.top);
@@ -488,28 +489,30 @@ class _RenderAlp extends RenderBox
     if (n < 1) n = min(1, _trail.length - 1);
     final a = _trail[max(0, n - 1)], b = _trail[n];
     final part = b.at == a.at ? 0.0 : (to - a.at) / (b.at - a.at);
-    if (!b.hop) {
+    if (b.hop == 0) {
       return (Offset.lerp(a.spot, b.spot, part)!, b.spot.dx >= a.spot.dx);
     }
     // Out, up beside the end of the next terrace, and only then onto it, so
-    // that no cow is before it.
+    // that no cow is before it. Out as fast as it walks, and not at all where
+    // the one below ends far enough out.
     final next = _trail.elementAtOrNull(n + 1);
-    final out = a.spot.dx >= b.spot.dx ? 1 : -1;
-    final beside = max((a.spot.dx - b.spot.dx) * out, _beside);
-    final x = part < 0.2
-        ? lerpDouble((a.spot.dx - b.spot.dx) * out, beside, part / 0.2)!
+    final from = (a.spot.dx - b.spot.dx) * b.hop;
+    final beside = max(from, _beside);
+    final up = min(0.3, (beside - from) / (b.at - a.at));
+    final x = part < up
+        ? lerpDouble(from, beside, part / up)!
         : part < 0.6
         ? beside
         : beside * (1 - (part - 0.6) / 0.4);
     const over = 6.0;
     final high = a.spot.dy - b.spot.dy + over;
-    final y = part < 0.2
+    final y = part < up
         ? 0.0
         : part < 0.6
-        ? high * Motion.out.transform((part - 0.2) / 0.4)
+        ? high * Motion.out.transform((part - up) / (0.6 - up))
         : high - over * Motion.drop.transform((part - 0.6) / 0.4);
     return (
-      Offset(b.spot.dx + x * out, a.spot.dy - y),
+      Offset(b.spot.dx + x * b.hop, a.spot.dy - y),
       next == null || next.spot.dx >= b.spot.dx,
     );
   }

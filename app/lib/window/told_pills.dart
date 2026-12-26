@@ -15,8 +15,16 @@ import 'operations.dart';
 /// is shown. Each stays until it is put away or something else is asked for,
 /// but one that [Told.passes]: that goes by itself once it could be read.
 class ToldPills extends StatefulWidget {
-  const ToldPills(this.operations, {super.key, required this.room});
+  const ToldPills(
+    this.operations, {
+    super.key,
+    required this.room,
+    required this.covered,
+  });
   final Operations operations;
+
+  /// Whether something lies over the window, and them.
+  final bool covered;
 
   /// Set to how much of the bottom they cover, for a page to leave free.
   final ValueNotifier<double> room;
@@ -77,7 +85,7 @@ class _ToldPillsState extends State<ToldPills> {
                 key: ObjectKey(told),
                 padding: const EdgeInsets.only(top: 8),
                 child: _Passing(
-                  passes: told.passes,
+                  passes: told.passes && !widget.covered,
                   onPassed: () => widget.operations.putAway(told),
                   child: _Pill(
                     told,
@@ -246,7 +254,7 @@ class _Pill extends StatelessWidget {
                     radius: 15,
                     onPress: putAway,
                     child: SizedBox.square(
-                      dimension: 30,
+                      dimension: MediaQuery.textScalerOf(context).scale(30),
                       child: Center(
                         child: ShapeIcon(
                           Shapes.cross,

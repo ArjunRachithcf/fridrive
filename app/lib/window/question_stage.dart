@@ -110,10 +110,17 @@ class Pair {
       (_, final to?) =>
         '$both. ${capital(_theFirst)} keeps the name $name; $_theFound is '
             'listed as ${nameOf(to)}'
-            '${nameOf(to).contains(shortKey(question.device)) ? ', where '
-                      '${shortKey(question.device)} stands for $foundOn' : ''}. '
-            'No file on a disk is renamed.',
+            '${_standsFor(to)}. No file on a disk is renamed.',
     };
+  }
+
+  /// What the piece of a key in the name [to] is, where the Device has a name
+  /// to say it by.
+  String _standsFor(WirePath to) {
+    final key = shortKey(question.device);
+    return nameOf(to).contains(key) && !foundOn.contains(key)
+        ? ', where $key stands for $foundOn'
+        : '';
   }
 }
 
