@@ -7,6 +7,7 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlBasicMessageChannel* title_bar;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -14,6 +15,20 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+}
+
+// Called when the window turns dark or light: what GTK draws around it, the
+// title bar and the dialog that picks a folder, does as well. GTK 3 knows
+// only what its own settings say, and not what the desktop prefers.
+static void title_bar_cb(FlBasicMessageChannel* channel, FlValue* dark,
+                         FlBasicMessageChannelResponseHandle* response,
+                         gpointer user_data) {
+  if (dark != nullptr && fl_value_get_type(dark) == FL_VALUE_TYPE_BOOL) {
+    g_object_set(gtk_settings_get_default(),
+                 "gtk-application-prefer-dark-theme", fl_value_get_bool(dark),
+                 nullptr);
+  }
+  fl_basic_message_channel_respond(channel, response, nullptr, nullptr);
 }
 
 // Implements GApplication::activate.
@@ -49,6 +64,13 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMessageCodec) codec = fl_standard_message_codec_new();
+  self->title_bar = fl_basic_message_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "org.fridrive.app/title-bar", FL_MESSAGE_CODEC(codec));
+  fl_basic_message_channel_set_message_handler(self->title_bar, title_bar_cb,
+                                               nullptr, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -96,6 +118,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->title_bar);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

@@ -547,6 +547,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
       autofocus: true,
       skipTraversal: true,
       child: Stage(
+        firs: false,
         child: SwapIn(
           key: ValueKey(question.id),
           child: waits

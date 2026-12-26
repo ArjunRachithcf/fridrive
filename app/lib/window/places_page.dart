@@ -47,6 +47,9 @@ class _PlacesPageState extends State<PlacesPage> {
   /// What the one open was called last, for when it is there no more.
   var _name = '';
 
+  /// The one [_name] is of.
+  String? _named;
+
   @override
   void initState() {
     super.initState();
@@ -104,7 +107,14 @@ class _PlacesPageState extends State<PlacesPage> {
     final all = _all();
     final names = Names(widget.live);
     final open = all.where((p) => p.id == _work.place).firstOrNull;
-    if (open != null) _name = nameOn(open, names);
+    // A Device removed is known no more a moment before it is gone from here:
+    // it keeps the name it had.
+    final device = open?.device;
+    if (open != null &&
+        (_named != open.id || device == null || names.knows(device))) {
+      _name = nameOn(open, names);
+      _named = open.id;
+    }
     final stage = _AlpStage(
       work: _work,
       live: widget.live,

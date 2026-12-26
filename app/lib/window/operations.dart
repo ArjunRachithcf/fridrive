@@ -42,6 +42,10 @@ class Told {
 
   /// How many had ended once it had.
   var _ended = 0;
+
+  /// Whether it may go by itself: it is done, and nothing more is said of it
+  /// or can be done with it.
+  bool get passes => stage == Stage.done && next == null && details.isEmpty;
 }
 
 class Operations extends ChangeNotifier {
@@ -63,7 +67,8 @@ class Operations extends ChangeNotifier {
   /// Shows the Versions of a File.
   final void Function(String file) showHistory;
 
-  /// Those going on, and how those before ended until that was put away.
+  /// Those going on, and how those before ended until that was put away, or
+  /// went by itself ([Told.passes]).
   List<Told> get told => List.unmodifiable(_told);
   final _told = <Told>[];
   var _disposed = false;

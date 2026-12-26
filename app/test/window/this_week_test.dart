@@ -609,6 +609,65 @@ void main() {
       expect(same(before, after), isTrue);
     });
 
+    // The terraces are as good as equally wide in the smallest window; how
+    // high it is only says how much of them is seen.
+    for (final (size, places) in const [
+      (Size(1280, 860), 4),
+      (Size(640, 1400), 4),
+      (Size(640, 1400), 5),
+      (Size(640, 1400), 8),
+    ]) {
+      testWidgets('is never before a terrace, with $places in a window '
+          '${size.width} wide', (tester) async {
+        List<Json> with_(int waiting) => [
+          ...getting(waiting).take(3),
+          for (var n = 4; n < places; n++)
+            {...stores[2], 'id': 'disk $n', 'path': '/media/disk $n'},
+          getting(waiting).last,
+        ];
+        final agent = await tester.show(
+          library4({'files_short': 12, 'stores': with_(12)}),
+          size: size,
+        );
+        // This week shows five at most.
+        if (places > 5) await tester.tapOn(find.text('Places').first);
+        await rests(tester);
+        agent.value = library4({'stores': with_(0)});
+        await tester.pump();
+        final slabs = [
+          for (final slab
+              in find
+                  .descendant(of: find.byType(Alp), matching: find.byType(Slab))
+                  .evaluate())
+            tester.getRect(find.byWidget(slab.widget)),
+        ];
+        expect(slabs, hasLength(places));
+        if (size.width == 640) {
+          expect(slabs[0].right - slabs[1].right, lessThan(3));
+        }
+        // All over each, inside its rounded corners.
+        final faces = [
+          for (final slab in slabs)
+            for (var x = slab.left + 4; x < slab.right - 3; x += 4)
+              for (var y = slab.top + 14; y < slab.bottom - 14; y += 3)
+                Offset(x, y),
+        ];
+        await tester.pump(const Duration(milliseconds: 500));
+        final before = await tester.pixels();
+        while (tester.hasRunningAnimations) {
+          await tester.pump(const Duration(milliseconds: 50));
+          final during = await tester.pixels();
+          for (final at in faces) {
+            // Cows are light here; a shadow only makes darker.
+            final light = during.at(at).computeLuminance();
+            if (light - before.at(at).computeLuminance() > 0.05) {
+              fail('a cow is at $at');
+            }
+          }
+        }
+      });
+    }
+
     testWidgets('does not get past a place that is shut', (tester) async {
       final shut = [
         stores[0],

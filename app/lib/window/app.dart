@@ -60,13 +60,44 @@ class ControlCentre extends StatelessWidget {
             ),
             child: DefaultTextStyle(
               style: Type.body(palette),
-              child: Light(child: _Window(this)),
+              child: _TitleBar(child: Light(child: _Window(this))),
             ),
           );
         },
       ),
     ),
   );
+}
+
+/// Has GTK draw the title bar as dark as the window, which it does not by
+/// itself; the Runner does it (`linux/runner/my_application.cc`).
+class _TitleBar extends StatefulWidget {
+  const _TitleBar({required this.child});
+  final Widget child;
+
+  @override
+  State<_TitleBar> createState() => _TitleBarState();
+}
+
+class _TitleBarState extends State<_TitleBar> {
+  static const _channel = BasicMessageChannel<Object?>(
+    'org.fridrive.app/title-bar',
+    StandardMessageCodec(),
+  );
+
+  bool? _dark;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final dark = MediaQuery.platformBrightnessOf(context) == Brightness.dark;
+    if (defaultTargetPlatform != TargetPlatform.linux || dark == _dark) return;
+    _dark = dark;
+    _channel.send(dark);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 /// What a Mac's accessibility settings say, which Flutter's engine does not
@@ -303,12 +334,17 @@ class _WindowState extends State<_Window> {
             children: [
               _sections(context, state),
               Positioned(
-                left: 16,
+                // Beside the navigation, which has words at its foot.
+                left: 16 + (_beside(context) ?? 0),
                 right: 16,
                 bottom: 22,
                 child: Center(
                   heightFactor: 1,
-                  child: ToldPills(_work.operations, room: _work.toldRoom),
+                  child: ToldPills(
+                    _work.operations,
+                    room: _work.toldRoom,
+                    covered: panel != null || _finding,
+                  ),
                 ),
               ),
             ],
@@ -335,18 +371,25 @@ class _WindowState extends State<_Window> {
     );
   }
 
+  /// How wide the navigation is beside the page; none where there is too
+  /// little room for both, and the page goes under it.
+  double? _beside(BuildContext context) {
+    final text = MediaQuery.textScalerOf(context);
+    final window = MediaQuery.sizeOf(context);
+    // Wider for larger text.
+    final least = window.width <= 900 ? 186.0 : 226.0;
+    final width = text.scale(least).clamp(least, 340.0) + 10;
+    return window.width - width < text.scale(360) ? null : width;
+  }
+
   Widget _sections(BuildContext context, AgentState state) {
     final now = widget.app.clock();
     final line = StatusLine.of(state, now);
     final text = MediaQuery.textScalerOf(context);
     final window = MediaQuery.sizeOf(context);
     final narrow = window.width <= 900;
-    // Wider for larger text.
-    final least = narrow ? 186.0 : 226.0;
-    final width = text.scale(least).clamp(least, 340.0) + 10;
-    // The page goes under the navigation where there is too little room
-    // beside it.
-    final under = window.width - width < text.scale(360);
+    final width = _beside(context);
+    final under = width == null;
     final shown = _section == Section.week ? state : _last ?? state;
     final live = SectionPage.usable(shown);
     final fills =
@@ -354,11 +397,9 @@ class _WindowState extends State<_Window> {
         _section == Section.files &&
         live != null &&
         window.height > text.scale(420);
-    // What is told never lies over the answers to a question: the page ends
-    // above it.
-    final above = _section == Section.questions && live != null;
+    // What is told never lies over words or buttons: the page ends above it.
     Widget clear(Widget page) => Padding(
-      padding: EdgeInsets.only(bottom: above ? _work.toldRoom.value : 0),
+      padding: EdgeInsets.only(bottom: _work.toldRoom.value),
       child: page,
     );
     final right = narrow ? 16.0 : 28.0;
@@ -368,12 +409,11 @@ class _WindowState extends State<_Window> {
         left,
         16,
         right,
-        // So that what is told over the bottom hides nothing for good.
         fills
             ? max(14, _work.toldRoom.value)
-            : above
+            : _section == Section.questions && live != null
             ? 24
-            : max(40, _work.toldRoom.value),
+            : 40,
       ),
       child: SectionPage(
         key: _page,

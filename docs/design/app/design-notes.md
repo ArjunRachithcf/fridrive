@@ -36,7 +36,7 @@ Room is kept for what comes: Filings and Merges as lines of what was done this w
 
 | Component | Notes |
 |---|---|
-| Stage | Sky, drawn alp (a far range with snow, a near slope with firs), sun or moon, a cloud when something is wrong |
+| Stage | Sky, drawn alp (a far range with snow, a near slope with firs, which are left out under Questions, where words stand there), sun or moon, a cloud when something is wrong |
 | Terraces | One slab per place, joined by cables. Filled: FriDrive can use it now. Hollow: it cannot, and says why. Dashed: it asks to join. With more than six places they are lower (46 px) and the herd is smaller, so nine fit in about 720 px. What a place says wraps and is never cut |
 | Field | A large flat area with one big line and rows under it, in a tone: pale, blue, black (white in the dark look) |
 | Panel | A surface that floats on the light, with a fine edge and a shine along its top |
@@ -46,7 +46,7 @@ Room is kept for what comes: Filings and Merges as lines of what was done this w
 | Question | The object on the stage, the answers in a bar at its foot. The first press shows what an answer does, the second gives it, and only once it could be read for a second. A press within 400 ms of the one before counts for nothing, so a run of them gives no answer, and a switch that presses about once a second does. If what is asked changes meanwhile, the choice is dropped and the question says so |
 | Choice | A column of fields to pick from; the chosen one is blue |
 | Buttons | Filled pills without outlines: blue for the one thing to do, black (white in the dark look) for the others, only text for the quiet ones. One that takes no press yet says so to a screen reader, keeps the focus, and does not start its second anew |
-| Told bar | A slab at the bottom that says what was done, with Undo where there is one. Under Questions the page ends above it, so that it never lies over the answers |
+| Told bar | A slab at the bottom that says what was done, with Undo where there is one. The page ends above it, and it stands beside the navigation, so that it lies over no words or buttons. One that is done and leaves nothing to do or read goes by itself after 8 seconds in which the window was used and neither the pointer nor the focus was on it; after 20 with a screen reader, and always on Linux, where Flutter does not tell whether there is one |
 | Command entry, dialog | Over the window, on a scrim. Removing for good asks for a typed yes; what is typed before its cost could be read for a second is not taken, and a name that changes meanwhile, or a cost that takes more than was read, asks anew |
 | Rule | The choices in a panel, with "Your own" as three steppers; beside them a sheet wired to the places that would hold its copies, which the Agent names. A place the rule asks for and there is none of yet is dashed |
 

@@ -109,9 +109,18 @@ class Pair {
         '$both, under the names they have now: ${nameOf(first)} and $name.',
       (_, final to?) =>
         '$both. ${capital(_theFirst)} keeps the name $name; $_theFound is '
-            'listed under one of its own, as ${nameOf(to)}. No file on a disk '
-            'is renamed.',
+            'listed as ${nameOf(to)}'
+            '${_standsFor(to)}. No file on a disk is renamed.',
     };
+  }
+
+  /// What the piece of a key in the name [to] is, where the Device has a name
+  /// to say it by.
+  String _standsFor(WirePath to) {
+    final key = shortKey(question.device);
+    return nameOf(to).contains(key) && !foundOn.contains(key)
+        ? ', where $key stands for $foundOn'
+        : '';
   }
 }
 
@@ -637,7 +646,7 @@ class JoinObject extends StatelessWidget {
                   if (place.device != null &&
                       place.device == asking.replaces &&
                       chosen == Choice.first)
-                    (n, '${nameOn(place, names)}, removed', true)
+                    (n, '${nameOn(place, names)}, would be removed', true)
                   else
                     (n, nameOn(place, names), isShut(place)),
                 if (more > 0)
@@ -667,8 +676,10 @@ class JoinObject extends StatelessWidget {
   String _says() => switch (chosen) {
     null => asksUntil(asking),
     Choice.first when busy => 'Taking your library in',
-    Choice.first => 'In your library',
-    Choice.second => 'Turned away',
+    // Not done by choosing it.
+    Choice.first => 'Would be in your library',
+    Choice.second when busy => 'Being turned away',
+    Choice.second => 'Would be turned away',
   };
 
   Widget _newcomer(BuildContext context, Names names) => TweenAnimationBuilder(
@@ -688,7 +699,8 @@ class JoinObject extends StatelessWidget {
     child: _Drive(
       names.called(asking.device),
       says: _says(),
-      face: chosen == Choice.first ? SlabFace.filled : SlabFace.dashed,
+      // Solid only once it is being let in.
+      face: chosen == Choice.first && busy ? SlabFace.filled : SlabFace.dashed,
       faded: chosen == Choice.second,
     ),
   );

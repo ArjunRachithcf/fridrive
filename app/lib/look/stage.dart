@@ -42,6 +42,7 @@ class Stage extends StatelessWidget {
     super.key,
     this.alp = true,
     this.open = false,
+    this.firs = true,
     required this.child,
   });
 
@@ -52,6 +53,9 @@ class Stage extends StatelessWidget {
   /// Whether nothing stands in its corner, so that the sun has its room there
   /// on a small stage too.
   final bool open;
+
+  /// Whether firs stand at its foot: not where words do.
+  final bool firs;
   final Widget child;
 
   @override
@@ -70,7 +74,7 @@ class Stage extends StatelessWidget {
           Positioned.fill(
             child: RepaintBoundary(
               child: CustomPaint(
-                painter: _StagePainter(palette, cloud, alp, open),
+                painter: _StagePainter(palette, cloud, alp, open, firs),
               ),
             ),
           ),
@@ -83,13 +87,14 @@ class Stage extends StatelessWidget {
 }
 
 class _StagePainter extends CustomPainter {
-  const _StagePainter(this.palette, this.cloud, this.alp, this.open);
+  const _StagePainter(this.palette, this.cloud, this.alp, this.open, this.firs);
   final Palette palette;
 
   /// How far the cloud has come, from 0 to 1.
   final double cloud;
   final bool alp;
   final bool open;
+  final bool firs;
 
   static const _unit = Rect.fromLTWH(0, 0, 1, 1);
 
@@ -146,13 +151,15 @@ class _StagePainter extends CustomPainter {
       )
       ..drawPath(_far, Paint()..color = sky.ridge)
       ..drawPath(_snow, Paint()..color = sky.snow)
-      ..drawPath(_near, Paint()..color = sky.ridgeNear)
-      ..drawPath(
+      ..drawPath(_near, Paint()..color = sky.ridgeNear);
+    if (firs) {
+      canvas.drawPath(
         _firs,
         Paint()
           ..color = Color.lerp(sky.ridgeNear, const Color(0xFF000000), 0.1)!,
-      )
-      ..restore();
+      );
+    }
+    canvas.restore();
     if (cloud > 0) _cloud(canvas, size, sky);
   }
 
@@ -212,5 +219,6 @@ class _StagePainter extends CustomPainter {
       palette != old.palette ||
       cloud != old.cloud ||
       alp != old.alp ||
-      open != old.open;
+      open != old.open ||
+      firs != old.firs;
 }

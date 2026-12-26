@@ -116,6 +116,41 @@ void main() {
     expect(asked[2] - asked[1], greaterThanOrEqualTo(floor));
   });
 
+  test('what the person did is read at once, however long the wait', () async {
+    var questions = 2;
+    final agent = await FakeAgent.start((asked) {
+      switch (asked.method) {
+        case 'status':
+          asked.reply(statusReply({'questions': questions}));
+        case 'rename_device':
+          questions--;
+          asked.reply(<String, Object?>{});
+        case 'start':
+          asked.reply({'operation': 'o1'});
+          questions--;
+          asked.event(0, 'operation_ended', {
+            'operation': 'o1',
+            'result': <String, Object?>{},
+          });
+        default:
+          well(asked);
+      }
+    });
+    final link = linkTo(
+      agent.socket,
+      pace: quick(betweenReads: const Duration(hours: 1)),
+    );
+    await until<Live>(link);
+    await link.renameDevice('k1', 'studio');
+    await until<Live>(link, (s) => s.status.questions == 1);
+    // So is what goes on for a while, once it ended.
+    await link.start('get', {});
+    await until<Live>(link, (s) => s.status.questions == 0);
+    // Once each, and not for what changes nothing.
+    await askingAWhile(() => link.shortFiles(limit: 1));
+    expect(agent.asked.where((a) => a['method'] == 'status'), hasLength(3));
+  });
+
   test('status is read again now and then without any event', () async {
     var reads = 0;
     final agent = await FakeAgent.start((asked) {

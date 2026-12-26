@@ -181,6 +181,9 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
   /// Ends the wait under way, if any.
   void Function()? _wake;
 
+  /// Whether `status` is to be read at once ([_readSoon]).
+  var _soon = false;
+
   /// Since when the Agent has not answered, if it has not.
   DateTime? _silent;
 
@@ -218,44 +221,63 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
       _connected.review(after: after, limit: limit);
 
   @override
-  Future<Answered> answer(SamePath question, {required bool oneFile}) async =>
-      _connected.answer(question, oneFile: oneFile);
+  Future<Answered> answer(SamePath question, {required bool oneFile}) =>
+      _changing((agent) => agent.answer(question, oneFile: oneFile));
 
   @override
   Future<Invite> invite() async => _connected.invite();
 
   @override
-  Future<void> refuse(JoinAsking asking) async => _connected.refuse(asking);
+  Future<void> refuse(JoinAsking asking) =>
+      _changing((agent) => agent.refuse(asking));
 
   @override
-  Future<void> renameDevice(String key, String name) async =>
-      _connected.renameDevice(key, name);
+  Future<void> renameDevice(String key, String name) =>
+      _changing((agent) => agent.renameDevice(key, name));
 
   @override
   Future<Cost> cost(CostOf step, String id) async => _connected.cost(step, id);
 
   @override
-  Future<void> removeDevice(String key, Cost cost) async =>
-      _connected.removeDevice(key, cost);
+  Future<void> removeDevice(String key, Cost cost) =>
+      _changing((agent) => agent.removeDevice(key, cost));
 
   @override
-  Future<void> addStore(WirePath folder, {bool sameDisk = false}) async =>
-      _connected.addStore(folder, sameDisk: sameDisk);
+  Future<void> addStore(WirePath folder, {bool sameDisk = false}) =>
+      _changing((agent) => agent.addStore(folder, sameDisk: sameDisk));
 
   @override
-  Future<void> removeStore(String id, Cost cost) async =>
-      _connected.removeStore(id, cost);
+  Future<void> removeStore(String id, Cost cost) =>
+      _changing((agent) => agent.removeStore(id, cost));
 
   @override
   Future<RuleEffect> ruleEffect(Rule rule) async => _connected.ruleEffect(rule);
 
   @override
-  Future<void> setRule(Rule rule, RuleEffect effect) async =>
-      _connected.setRule(rule, effect);
+  Future<void> setRule(Rule rule, RuleEffect effect) =>
+      _changing((agent) => agent.setRule(rule, effect));
 
   @override
-  Future<Operation> start(String method, Json params) async =>
-      _connected.start(method, params);
+  Future<Operation> start(String method, Json params) async {
+    final operation = await _connected.start(method, params);
+    operation.ended.then((_) => _readSoon(), onError: (_) {});
+    return operation;
+  }
+
+  /// What [ask] gives, once the Agent did what the person asked for.
+  Future<T> _changing<T>(Future<T> Function(AgentConnection agent) ask) async {
+    final done = await ask(_connected);
+    _readSoon();
+    return done;
+  }
+
+  /// Has `status` read at once, and not only [Pace.betweenReads] after the
+  /// last time, so that the window says of what the person just did what the
+  /// Agent says.
+  void _readSoon() {
+    _soon = true;
+    _wake?.call();
+  }
 
   AgentConnection get _connected => switch ((_connection, value)) {
     (final connection?, _) => connection,
@@ -375,7 +397,7 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
     await patiently(connection.subscribe());
     var took = Duration.zero;
     while (true) {
-      stale = false;
+      stale = _soon = false;
       status = null;
       final asked = Stopwatch()..start();
       known = await patiently(connection.devices(), took);
@@ -400,8 +422,8 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
       unsteady = false;
       shown = true;
       show();
-      await until(pace.betweenReads);
-      await until(pace.unasked - pace.betweenReads, () => stale);
+      await until(pace.betweenReads, () => _soon);
+      await until(pace.unasked - pace.betweenReads, () => stale || _soon);
     }
   }
 

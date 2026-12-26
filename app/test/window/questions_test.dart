@@ -1,14 +1,18 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/look/pressable.dart';
+import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/files.dart';
 import 'package:fridrive/window/navigation.dart';
+import 'package:fridrive/window/page.dart';
 import 'package:fridrive/window/panel.dart';
 import 'package:fridrive/window/questions.dart';
 import 'package:fridrive/window/told_pills.dart';
@@ -70,6 +74,25 @@ void main() {
   const two = LogicalKeyboardKey.digit2;
   const enter = LogicalKeyboardKey.enter;
 
+  testWidgets('a key is not explained by itself', (tester) async {
+    final calls = asking([
+      question(
+        'q1',
+        device: 'eeeeeeee5',
+        apart: '/home/ada/Documents/plan (eeeeeeee).odt',
+      ),
+    ]);
+    await open(tester, calls);
+    await choose(tester, two);
+    expect(
+      find.textContaining(
+        'is listed as plan (eeeeeeee).odt. No file',
+        findRichText: true,
+      ),
+      findsOne,
+    );
+  });
+
   testWidgets('a question shows both sides, and what each answer does', (
     tester,
   ) async {
@@ -121,8 +144,8 @@ void main() {
       find.text(
         'What this does. Both stay, each with its own versions. The one from '
         'this device keeps the name plan.odt; the one from studio is listed '
-        'under one of its own, as plan (aaaaaaaa).odt. No file on a disk is '
-        'renamed.',
+        'as plan (aaaaaaaa).odt, where aaaaaaaa stands for studio. No file on '
+        'a disk is renamed.',
         findRichText: true,
       ),
       findsOne,
@@ -891,14 +914,164 @@ void main() {
       // The places it would join.
       expect(find.text('laptop'), findsOne);
       await choose(tester, one);
-      expect(find.text('In your library'), findsOne);
+      // Told as what would be: it is not done by choosing it.
+      expect(find.text('Would be in your library'), findsOne);
       expect(find.text('This cannot be taken back.'), findsOne);
       await choose(tester, two);
-      expect(find.text('Turned away'), findsOne);
+      expect(find.text('Would be turned away'), findsOne);
       expect(calls.started, isEmpty);
       expect(calls.toDevices, isEmpty);
       semantics.dispose();
     });
+
+    /// Turns the Device away, which is told and leaves nothing to do.
+    Future<Finder> turnedAway(WidgetTester tester) async {
+      await openAt(tester, FakeCalls(), library([join('cccccccc3')]));
+      await give(tester, two);
+      final told = find.text('The device was turned away');
+      expect(told, findsOne);
+      return told;
+    }
+
+    testWidgets('what is told of it goes by itself', (tester) async {
+      final told = await turnedAway(tester);
+      await tester.pump(const Duration(seconds: 6));
+      expect(told, findsOne);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(told, findsNothing);
+    }, semanticsEnabled: false);
+
+    testWidgets('what is told of it does not go while something lies over '
+        'it', (tester) async {
+      final told = await turnedAway(tester);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
+      await press(tester, LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
+      expect(find.byType(PanelOver), findsOne);
+      await tester.pump(const Duration(minutes: 5));
+      expect(told, findsOne);
+      await press(tester, LogicalKeyboardKey.escape);
+      expect(find.byType(PanelOver), findsNothing);
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pumpAndSettle();
+      expect(told, findsNothing);
+    }, semanticsEnabled: false);
+
+    testWidgets('the way to put it away grows with the text', (tester) async {
+      await turnedAway(tester);
+      final cross = find.descendant(
+        of: find.byWidgetPredicate(
+          (w) => w is Pressable && w.label == 'Put this message away',
+        ),
+        matching: find.byType(ShapeIcon),
+      );
+      final usual = tester.getSize(cross);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      await tester.pumpAndSettle();
+      expect(tester.getSize(cross), usual * 2);
+    }, semanticsEnabled: false);
+
+    testWidgets('what is told of it stays longer with a screen reader', (
+      tester,
+    ) async {
+      final told = await turnedAway(tester);
+      await tester.pump(const Duration(seconds: 17));
+      expect(told, findsOne);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(told, findsNothing);
+    });
+
+    testWidgets('what is told of it does not go while it is used, or the '
+        'window is not', (tester) async {
+      final told = await turnedAway(tester);
+      const long = Duration(minutes: 5);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(tester.getCenter(told));
+      await tester.pump(long);
+      expect(told, findsOne);
+      await mouse.moveTo(Offset.zero);
+      await tester.pump(const Duration(seconds: 6));
+      // Someone is elsewhere, and has not seen it.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump(long);
+      expect(told, findsOne);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 6));
+      expect(told, findsOne);
+      final away = find.byWidgetPredicate(
+        (w) => w is Pressable && w.label == 'Put this message away',
+      );
+      Focus.of(
+        tester.element(
+          find.descendant(of: away, matching: find.byType(GestureDetector)),
+        ),
+      ).requestFocus();
+      await tester.pump();
+      await tester.pump(long);
+      expect(told, findsOne);
+      FocusManager.instance.primaryFocus!.unfocus();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pumpAndSettle();
+      expect(told, findsNothing);
+    }, semanticsEnabled: false);
+
+    testWidgets('what is told lies over no page, nor the navigation', (
+      tester,
+    ) async {
+      final told = await turnedAway(tester);
+      for (final (size, textScale) in const [
+        (Size(1280, 860), 1.0),
+        (Size(640, 480), 1.0),
+        (Size(1280, 860), 2.0),
+        (Size(640, 480), 2.0),
+      ]) {
+        tester.view.physicalSize = size;
+        tester.platformDispatcher.textScaleFactorTestValue = textScale;
+        await tester.pumpAndSettle();
+        for (final section in ['This week', 'Files', 'Places', 'Rules']) {
+          await tester.tapOn(find.text(section).first);
+          expect(told, findsOne);
+          final bar = tester.getRect(find.byType(ToldPills));
+          final page = tester.getRect(find.byType(SectionPage));
+          final seen = find
+              .ancestor(
+                of: find.byType(SectionPage),
+                matching: find.byType(Scrollable),
+              )
+              .evaluate();
+          final bottom = seen.isEmpty
+              ? page.bottom
+              : tester
+                    .getRect(
+                      find
+                          .ancestor(
+                            of: find.byType(SectionPage),
+                            matching: find.byType(Scrollable),
+                          )
+                          .first,
+                    )
+                    .bottom;
+          expect(bottom, lessThanOrEqualTo(bar.top), reason: '$section $size');
+          // Where it is above the page it scrolls and ends with it.
+          final beside = find
+              .ancestor(
+                of: find.byType(Navigation),
+                matching: find.byType(Scrollable),
+              )
+              .evaluate()
+              .isEmpty;
+          expect(
+            beside && bar.overlaps(tester.getRect(find.byType(Navigation))),
+            isFalse,
+            reason: '$section $size',
+          );
+        }
+      }
+    }, semanticsEnabled: false);
 
     testWidgets('is let in once, by its very request', (tester) async {
       final calls = FakeCalls();
