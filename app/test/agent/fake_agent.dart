@@ -129,6 +129,7 @@ Json statusReply([Json rest = const {}]) => {
   'protocol': protocolVersion,
   'devices': 1,
   'files': 0,
+  'trashed': 0,
   'versions': 0,
   'health': 'ok',
   ...rest,

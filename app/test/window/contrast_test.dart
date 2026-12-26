@@ -6,6 +6,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
+import 'package:fridrive/window/deck.dart';
 import 'package:fridrive/window/panel.dart';
 import 'package:fridrive/window/section.dart';
 import 'package:fridrive/window/status_line.dart';
@@ -78,12 +79,42 @@ void main() {
           Iterable<Element> all<T extends Widget>() => over.evaluate().isEmpty
               ? find.byType(T).evaluate()
               : find.descendant(of: over, matching: find.byType(T)).evaluate();
+          // The sheets behind the first are to be seen fading, not read.
+          final fading = {
+            for (final sheet
+                in find
+                    .descendant(
+                      of: find.byType(Deck),
+                      matching: find.byType(Opacity),
+                    )
+                    .evaluate())
+              if ((sheet.widget as Opacity).opacity < 1)
+                ...find
+                    .descendant(
+                      of: find.byElementPredicate((e) => e == sheet),
+                      matching: find.byType(RichText),
+                    )
+                    .evaluate(),
+          };
           for (final element in all<RichText>()) {
+            if (fading.contains(element)) continue;
             final whole = (element.widget as RichText).text;
+            // A widget it fades with fades it too.
+            var faded = 1.0;
+            element.visitAncestorElements((around) {
+              if (around.widget case Opacity(:final opacity)) faded *= opacity;
+              return true;
+            });
             for (final (text, style) in _styled(whole, const TextStyle())) {
               final bold = (style.fontWeight?.value ?? 400) >= 700;
               final large = style.fontSize! >= (bold ? 18.66 : 24);
-              check('"$text"', style.color!, element, large ? 3 : 4.5);
+              final color = style.color!;
+              check(
+                '"$text"',
+                color.withValues(alpha: color.a * faded),
+                element,
+                large ? 3 : 4.5,
+              );
               texts++;
             }
           }

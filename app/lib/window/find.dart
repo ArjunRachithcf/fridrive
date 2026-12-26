@@ -57,7 +57,7 @@ class _FindPanelState extends State<FindPanel> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   final _shown = GlobalKey();
-  late final _found = Found(widget.work.calls);
+  late final _found = Found(widget.work.calls, page: _most + 1);
   var _at = 0;
   var _typed = '';
 
@@ -99,7 +99,7 @@ class _FindPanelState extends State<FindPanel> {
   }
 
   void _ask() {
-    if (_live != null) _found.ask(_typed);
+    if (_live != null && _typed.isNotEmpty) _found.ask(_typed);
   }
 
   @override

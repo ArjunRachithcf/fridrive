@@ -150,8 +150,9 @@ class AgentConnection {
   Future<Activity> activity(List<int> days) =>
       _reads(call('activity', {'days': days}, callTimeout), Activity.fromJson);
 
-  /// A page of the Files whose path holds [query], or, [trashed], of those
-  /// among them in the Trash.
+  /// A page of the Files whose path holds [query], those changed last first;
+  /// or, [trashed], of those among them in the Trash, the ones deleted last
+  /// first.
   Future<FileList> files({
     required String query,
     String? after,
@@ -163,9 +164,26 @@ class AgentConnection {
       'after': ?after,
       'limit': limit,
       if (trashed) 'trashed': true,
+      'newest': true,
     }, callTimeout),
     FileList.fromJson,
   );
+
+  /// The Files [ids], at most 1000 of them, in the Trash or not; one that
+  /// the Library no longer has is left out.
+  Future<List<FileEntry>> filesById(List<String> ids) async {
+    final files = <FileEntry>[];
+    String? after;
+    do {
+      final page = await _reads(
+        call('files', {'ids': ids, 'after': ?after}, callTimeout),
+        FileList.fromJson,
+      );
+      files.addAll(page.files);
+      after = page.next;
+    } while (after != null);
+    return files;
+  }
 
   /// The File with the id [file], and all its Versions.
   Future<FileVersions> versions(String file) async {

@@ -92,6 +92,14 @@ String moment(int ms, DateTime now, {bool exact = false}) {
   return '$day ${clock(ms)}$seconds';
 }
 
+/// The same in short, to stand large: `Today at 14:02`, or `3 Dec, 09:15`.
+String shortMoment(int ms, DateTime now, {bool exact = false}) {
+  final date = DateTime.fromMillisecondsSinceEpoch(ms);
+  final seconds = exact ? ':${'${date.second}'.padLeft(2, '0')}' : '';
+  return '${shortDay(ms, now)}${_near(date, now) == null ? ',' : ' at'} '
+      '${clock(ms)}$seconds';
+}
+
 /// [when], as `Today 14:02`, in the middle of a sentence.
 String mid(String when) => when[0].toLowerCase() + when.substring(1);
 

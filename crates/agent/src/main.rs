@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_protocol::{
     Activity, ActivitySince, Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList,
     AnswerQuestion, Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DAYS_MOST,
-    DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileList, FileVersions, GetFile,
-    HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode, LetGo, Line,
-    ListFiles, Media, Need, Newest, Next, OldChunkWait, PROTOCOL_VERSION, Problem, ProblemKind,
-    ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice,
-    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect,
-    RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
+    DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileEntry, FileList, FileVersions,
+    GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode,
+    LetGo, Line, ListFiles, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST, PROTOCOL_VERSION,
+    Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse,
+    RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule,
+    RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
     ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StoreAdded, StoreEntry,
     StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
     VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
@@ -54,11 +54,11 @@ mod wake;
 
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
-    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId, Get,
-    HoldersOf, JobKind, JobProgress, Jobs, Joined, KeptInVaults, LastCopies, LastHeard,
-    LibraryRule, Origin, Outlook, OutlookOf, Placements, Question, Removed, RetiredStores,
-    ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary, Unreached, VersionId, Versions,
-    View, Waiting,
+    Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
+    FilesById, FilesFrom, Get, HoldersOf, JobKind, JobProgress, Jobs, Joined, KeptInVaults,
+    LastCopies, LastHeard, LibraryRule, Origin, Outlook, OutlookOf, Place, Placements, Question,
+    Removed, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
+    Unreached, VersionId, Versions, View, Waiting,
 };
 use fridrive_planner::{Snapshot, holders_passed_over, released};
 use library::{Confirm, Library, phrase_check};
@@ -190,6 +190,7 @@ impl Agent {
                 protocol: PROTOCOL_VERSION,
                 devices: 0,
                 files: 0,
+                trashed: 0,
                 versions: 0,
                 health: Health::NoLibrary,
                 syncs: Vec::new(),
@@ -246,6 +247,7 @@ impl Agent {
             protocol: PROTOCOL_VERSION,
             devices: summary.devices,
             files: summary.files,
+            trashed: summary.trashed,
             versions: summary.versions,
             health: health.health,
             syncs: syncs(library, devices),
@@ -1898,47 +1900,13 @@ impl Agent {
     }
 
     async fn files(&self, params: Value) -> Result<Value, RpcError> {
-        let ListFiles {
-            after,
-            limit,
-            query,
-            trashed,
-        } = parse_or_default(params)?;
-        let take = pages::Take::asked(after.is_some() || query.is_some() || trashed, limit)?;
-        // Paged by path as bytes, then id, as two Files share a path while
-        // the Review queue asks about them: the last File given, by both,
-        // marks where a page ends.
-        let after = match after.as_deref() {
-            None => None,
-            Some(after) => {
-                let (path, id) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
-                let path = PathBuf::from(std::ffi::OsString::from_vec(pages::bytes_of(path)?));
-                let id = id.parse::<FileId>().map_err(|_| pages::bad_cursor())?;
-                Some((path, id))
-            }
-        };
+        let asked: ListFiles = parse_or_default(params)?;
         let here = self.here().await?;
-        let listed = (here.catalog)
-            .read(fridrive_catalog::FilesFrom {
-                after,
-                query,
-                trashed,
-                most: take.reading(),
-            })
-            .map_err(internal)?;
-        let page = pages::take(
-            take,
-            listed,
-            |listed| get::entry(&here, listed, trashed).map_err(internal),
-            |f| {
-                let path = f.path.as_os_str().as_bytes();
-                format!("{}.{}", pages::bytes_cursor(path), f.id)
-            },
-        )?;
-        to_value(FileList {
-            files: page.items,
-            next: page.next,
-        })
+        // A search may look through every File.
+        let list = tokio::task::spawn_blocking(move || list_files(&here, asked))
+            .await
+            .map_err(internal)??;
+        to_value(list)
     }
 
     async fn get(&self, params: Value, op: &Op) -> Result<Value, RpcError> {
@@ -2715,6 +2683,147 @@ struct ShortOf<'a> {
     stores: &'a [StoreRecord],
     here: DeviceId,
     current: &'a [StoreRecord],
+}
+
+/// The most Files `list_files` looks at, and the most it reads, while the
+/// Catalog waits: a few milliseconds' worth.
+const LOOK_AT: usize = 4096;
+const LOOK_READS: usize = 256;
+
+/// A page of Files as `asked`. The Catalog is let go of now and then, so that
+/// a search through a large Library holds up no write: each File is read in
+/// one look with its place in the list, from which the next look goes on as
+/// the next page does.
+fn list_files(here: &get::Here, asked: ListFiles) -> Result<FileList, RpcError> {
+    let ListFiles {
+        after,
+        limit,
+        query,
+        trashed,
+        newest,
+        ids,
+    } = asked;
+    let paged = after.is_some() || query.is_some() || trashed || newest || !ids.is_empty();
+    let take = pages::Take::asked(paged, limit)?;
+    if !ids.is_empty() {
+        if query.is_some() || trashed || newest || ids.len() > PAGE_MOST as usize {
+            return Err(invalid(
+                Reason::BadParams,
+                format!("`ids` are {PAGE_MOST} Files at most, and asked for alone"),
+            ));
+        }
+        return files_by_id(here, ids, after, take);
+    }
+    // The last File given marks where a page ends: by path as bytes, then id,
+    // as two Files share a path while the Review queue asks about them;
+    // `newest`, by when it changed before those.
+    let mut place = (after.as_deref())
+        .map(|after| -> Result<Place, RpcError> {
+            let (at_ms, after) = match newest {
+                true => {
+                    let (at_ms, after) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
+                    (at_ms.parse().map_err(|_| pages::bad_cursor())?, after)
+                }
+                false => (0, after),
+            };
+            let (path, id) = after.split_once('.').ok_or_else(pages::bad_cursor)?;
+            Ok(Place {
+                at_ms,
+                path: PathBuf::from(std::ffi::OsString::from_vec(pages::bytes_of(path)?)),
+                file: id.parse().map_err(|_| pages::bad_cursor())?,
+            })
+        })
+        .transpose()?;
+    let mut left = take.reading();
+    let mut whole = false;
+    let mut read = std::collections::VecDeque::new();
+    let files = std::iter::from_fn(|| {
+        while read.is_empty() && !whole && left > 0 {
+            let look = here.catalog.look(|view| {
+                let part = view.read(FilesFrom {
+                    after: place.take(),
+                    query: query.clone(),
+                    trashed,
+                    newest,
+                    most: left.min(LOOK_READS),
+                    within: LOOK_AT,
+                })?;
+                for listed in part.files {
+                    read.push_back(get::entry(view, here.vault_store, listed)?);
+                }
+                fridrive_catalog::Result::Ok(part.next)
+            });
+            match look {
+                Ok(next) => place = next,
+                Err(why) => {
+                    whole = true;
+                    return Some(Err(internal(why)));
+                }
+            }
+            whole = place.is_none();
+            left -= read.len();
+        }
+        read.pop_front().map(Ok)
+    });
+    let page = pages::take(
+        take,
+        files,
+        |file| file,
+        |file: &FileEntry| {
+            let path = pages::bytes_cursor(file.path.as_os_str().as_bytes());
+            match newest {
+                // As `FilesFrom` orders them.
+                true => {
+                    let at_ms = file.trashed_ms.or(file.changed_ms).unwrap_or(0);
+                    format!("{at_ms}.{path}.{}", file.id)
+                }
+                false => format!("{path}.{}", file.id),
+            }
+        },
+    )?;
+    Ok(FileList {
+        files: page.items,
+        next: page.next,
+    })
+}
+
+/// The Files `ids`, past the one `after`.
+fn files_by_id(
+    here: &get::Here,
+    mut ids: Vec<String>,
+    after: Option<String>,
+    take: pages::Take,
+) -> Result<FileList, RpcError> {
+    // Each once, or `after` would not say which of two it means.
+    let mut named = std::collections::HashSet::new();
+    ids.retain(|id| named.insert(id.clone()));
+    let from = match after {
+        Some(after) => {
+            1 + (ids.iter().position(|id| *id == after)).ok_or_else(pages::bad_cursor)?
+        }
+        None => 0,
+    };
+    let files = (ids[from..].iter())
+        .map(|id| id.parse())
+        .collect::<Result<Vec<FileId>, _>>()
+        .map_err(|_| invalid(Reason::BadParams, "`ids` are Files as `files` names them"))?;
+    let mut read = Vec::new();
+    for files in files.chunks(LOOK_READS) {
+        read.extend(
+            (here.catalog)
+                .look(|view| {
+                    (view.read(FilesById(files.to_vec()))?.into_iter())
+                        .map(|listed| get::entry(view, here.vault_store, listed))
+                        .collect::<fridrive_catalog::Result<Vec<_>>>()
+                })
+                .map_err(internal)?,
+        );
+    }
+    let page = pages::take(take, read, Ok::<_, RpcError>, |file| file.id.clone())?;
+    Ok(FileList {
+        files: page.items,
+        next: page.next,
+    })
 }
 
 /// How many Files have a Version short of the Rule, and the page `take`

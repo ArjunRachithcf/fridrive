@@ -12,12 +12,11 @@ import 'panel.dart';
 import 'page.dart';
 import 'section.dart';
 
-/// What Files shows.
-enum FilesView { library, trash, versions }
+/// What Files lists.
+enum FilesView { library, trash }
 
-/// What the window keeps while its sections come and go: the search and the
-/// File picked in it, the File whose history is shown, the Trash, and what is
-/// being done.
+/// What the window keeps while its sections come and go: the search, the
+/// Trash, the File picked in either, and what is being done.
 class Work {
   Work(
     this.agent,
@@ -25,10 +24,22 @@ class Work {
     this.desktop, {
     required this.go,
     this.clock = DateTime.now,
-  }) : found = Found(calls),
+  }) : found = Found(
+         calls,
+         holds: () => switch (agent.value) {
+           Live(:final status) => status.files - status.trashed,
+           _ => 0,
+         },
+       ),
        picked = Picked(calls),
-       history = Picked(calls),
-       trash = Found(calls, onlyTrash: true),
+       trash = Found(
+         calls,
+         onlyTrash: true,
+         holds: () => switch (agent.value) {
+           Live(:final status) => status.trashed,
+           _ => 0,
+         },
+       ),
        questions = Questions(calls) {
     operations = Operations(
       calls,
@@ -54,7 +65,6 @@ class Work {
   final search = FileSearch();
   final Found found;
   final Picked picked;
-  final Picked history;
   final Found trash;
   final Questions questions;
   late final Operations operations;
@@ -62,9 +72,19 @@ class Work {
   FilesView get files => _files;
   var _files = FilesView.library;
 
-  /// Where [leaveVersions] goes back to.
-  FilesView get behind => _behind;
-  var _behind = FilesView.library;
+  /// Whether Files are shown as pages, and not as a list.
+  final asPages = ValueNotifier(true);
+
+  /// Whether the File picked was opened: it takes the place of the list where
+  /// there is no room for both.
+  final opened = ValueNotifier(false);
+
+  /// Whether the line of time is to have the focus once it is shown.
+  var wantsLine = false;
+
+  /// How much of the bottom of a page is to be left free for what is told
+  /// over it.
+  final toldRoom = ValueNotifier(0.0);
 
   /// Whether Places is to make an invite as soon as it is shown.
   var wantsInvite = false;
@@ -115,39 +135,47 @@ class Work {
   }
 
   void refresh() {
-    if (found.answered != null) found.refresh();
-    if (trash.answered != null) trash.refresh();
+    for (final list in [found, trash]) {
+      if (list.answered != null || list.failure != null) list.refresh();
+    }
     if (questions.known) questions.refresh();
     picked.refresh();
-    history.refresh();
   }
 
   void showFiles(FilesView view) {
-    _files = view;
+    opened.value = false;
+    if (view != _files) {
+      _files = view;
+      picked.pick(null);
+      _pickFound();
+    }
     go(Section.files);
   }
 
+  /// Shows a File with its Versions, wherever it is in the list.
   void showHistory(String file) {
-    history.pick(file);
-    if (_files != FilesView.versions) _behind = _files;
-    // What is pressed goes away with what is shown: the time line takes the
-    // focus, and not what had it before in the navigation.
+    showFiles(FilesView.library);
+    // An answer still on its way picks no other.
+    _foundFor = found.query;
+    _wanted = null;
+    picked.pick(file);
+    opened.value = wantsLine = true;
+    // What is pressed goes away with what is shown: the line of time takes
+    // the focus, and not what had it before in the navigation.
     FocusManager.instance.primaryFocus?.unfocus();
-    showFiles(FilesView.versions);
   }
-
-  void leaveVersions() => showFiles(_behind);
 
   /// Has Files look for [query], with the File [pick] picked, or else the
   /// first found.
   void find(String query, {String? pick}) {
+    showFiles(FilesView.library);
     if (query.trim() == found.answered) {
       if (pick != null) picked.pick(pick);
     } else {
       _wanted = pick;
     }
     search.text.text = query;
-    showFiles(FilesView.library);
+    opened.value = pick != null;
   }
 
   void letDeviceIn() {
@@ -155,23 +183,31 @@ class Work {
     go(Section.places);
   }
 
-  /// Typed in the field, which stands over the Trash and the Versions too.
+  /// Typed in the field, which stands over the Trash and one File too.
   void _typed() {
     if (search.text.text.trim() == found.query) return;
+    showFiles(FilesView.library);
     found.ask(search.text.text);
-    if (_files != FilesView.library) showFiles(FilesView.library);
+    if (found.query.isEmpty) picked.pick(null);
   }
 
-  /// With another answer, its first File is the one picked; read again, the
-  /// one picked stays, wherever it went.
+  /// With an answer to another search, its first File is the one picked; read
+  /// again, the one picked stays, wherever it went. In the whole Library the
+  /// person picks.
   void _pickFound() {
+    if (!found.current) return;
     final files = found.files;
-    if (found.answered != _foundFor) {
-      _foundFor = found.answered;
+    final answered = found.answered!;
+    if (answered != _foundFor) {
+      _foundFor = answered;
       final wanted = files.where((file) => file.id == _wanted).firstOrNull;
       _wanted = null;
+      if (answered == '') return;
       picked.pick((wanted ?? files.firstOrNull)?.id);
-    } else if (picked.id == null && files.isNotEmpty) {
+    } else if (picked.id == null &&
+        answered.isNotEmpty &&
+        _files == FilesView.library &&
+        files.isNotEmpty) {
       picked.pick(files.first.id);
     }
   }
@@ -214,7 +250,9 @@ class Work {
     for (final each in [
       found,
       picked,
-      history,
+      asPages,
+      opened,
+      toldRoom,
       trash,
       questions,
       operations,

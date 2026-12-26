@@ -229,10 +229,6 @@ class _WindowState extends State<_Window> {
       _section == Section.files && _last != null
           ? _work.search.focus.requestFocus()
           : _find();
-    } else if (event.logicalKey == LogicalKeyboardKey.escape &&
-        _section == Section.files &&
-        _work.files == FilesView.versions) {
-      _work.leaveVersions();
     } else {
       return KeyEventResult.ignored;
     }
@@ -258,6 +254,7 @@ class _WindowState extends State<_Window> {
           widget.app.agent,
           _work.operations,
           _work.panel,
+          _work.toldRoom,
         ]),
         builder: (context, _) => _all(context),
       ),
@@ -284,7 +281,7 @@ class _WindowState extends State<_Window> {
                 bottom: 22,
                 child: Center(
                   heightFactor: 1,
-                  child: ToldPills(_work.operations),
+                  child: ToldPills(_work.operations, room: _work.toldRoom),
                 ),
               ),
             ],
@@ -328,10 +325,8 @@ class _WindowState extends State<_Window> {
     final fills =
         !under &&
         _section == Section.files &&
-        _work.files == FilesView.library &&
         live != null &&
-        window.width - width > text.scale(700) &&
-        window.height > text.scale(600);
+        window.height > text.scale(420);
     final right = narrow ? 16.0 : 28.0;
     final left = under ? 16.0 : 18.0;
     final page = Padding(
@@ -340,7 +335,7 @@ class _WindowState extends State<_Window> {
         16,
         right,
         // So that what is told over the bottom hides nothing for good.
-        max(fills ? 14 : 40, ToldPills.room(_work.operations)),
+        max(fills ? 14 : 40, _work.toldRoom.value),
       ),
       child: SectionPage(
         key: _page,
@@ -397,10 +392,7 @@ class _WindowState extends State<_Window> {
                 Expanded(
                   child: fills
                       ? page
-                      : KeyScroll(
-                          key: ValueKey((_section, _work.files)),
-                          child: page,
-                        ),
+                      : KeyScroll(key: ValueKey(_section), child: page),
                 ),
               ],
             ),

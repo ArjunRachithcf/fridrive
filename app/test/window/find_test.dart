@@ -146,7 +146,7 @@ void main() {
     expect(inPanel('lake 7.jpg'), findsNothing);
     await tester.tap(inPanel('Show all files with “lake”'));
     await tester.pumpAndSettle();
-    expect(find.text('9 files found'), findsOne);
+    expect(find.text('9 files with “lake” in the name or folder'), findsOne);
   });
 
   testWidgets('it says when nothing fits, and why no File can be found', (
@@ -344,9 +344,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(inPanel('lake 1.jpg'));
     await tester.pumpAndSettle();
-    await tester.tap(find.bySemanticsLabel('4 versions'));
-    await tester.pumpAndSettle();
     expect(find.byType(TimeLine), findsOne);
+    tester.widget<TimeLine>(find.byType(TimeLine)).focus!.requestFocus();
+    await tester.pump();
     await press(tester, LogicalKeyboardKey.arrowLeft);
     await press(tester, LogicalKeyboardKey.enter);
     calls.started.last.ends({

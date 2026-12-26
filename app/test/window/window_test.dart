@@ -13,6 +13,7 @@ import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
 import 'package:fridrive/window/page.dart';
 import 'package:fridrive/window/section.dart';
+import 'package:fridrive/window/time_line.dart';
 
 import 'harness.dart';
 
@@ -160,11 +161,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(EditableText), 'lake');
       await moves('the file picked comes in');
-      await tester.tap(find.bySemanticsLabel('4 versions'));
-      await moves('the versions come in');
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-      await moves('the dot grows');
-      await tester.tap(find.text('Restore'));
+      await tester.tap(find.bySemanticsLabel('Older version'));
+      await moves('the knob and the sheets move on');
+      await tester.tap(find.text('Restore this version'));
       await tester.pump(const Duration(seconds: 1));
       await moves('the sign turns', goesOn: true);
       calls.started.single.ends({
@@ -172,8 +171,6 @@ void main() {
         'put_back': false,
         'already_newest': true,
       });
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('All files'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Trash'));
       await moves('the thumb slides');
@@ -435,7 +432,7 @@ void main() {
     await tester.enterText(find.byType(EditableText), 'lake');
     await tester.pumpAndSettle();
     final reached = <String>[];
-    for (var i = 0; i < 7; i++) {
+    for (var i = 0; i < 12; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pumpAndSettle();
       final ring = find.byWidgetPredicate(
@@ -445,18 +442,28 @@ void main() {
       final button = find.ancestor(of: ring, matching: find.byType(Pressable));
       reached.add(
         button.evaluate().isEmpty
-            ? 'the results'
+            ? find
+                      .ancestor(of: ring, matching: find.byType(TimeLine))
+                      .evaluate()
+                      .isEmpty
+                  ? 'the results'
+                  : 'the line of time'
             : tester.widget<Pressable>(button).label,
       );
     }
     expect(reached, [
+      'Clear the search',
       'Do something',
       'Library',
       'Trash',
+      'Pages',
+      'List',
       'the results',
-      '4 versions',
-      'Show in folder',
       'Open',
+      'Show in folder',
+      'Get a copy of the version of today 14:25',
+      'the line of time',
+      'Older version',
     ]);
   });
 

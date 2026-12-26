@@ -14,14 +14,11 @@ import 'operations.dart';
 /// is shown. Each stays until it is put away or something else is asked for,
 /// so that one that ends while nobody looks is still told.
 class ToldPills extends StatefulWidget {
-  const ToldPills(this.operations, {super.key});
+  const ToldPills(this.operations, {super.key, required this.room});
   final Operations operations;
 
-  /// How much of the bottom those told cover, for a page to leave free.
-  static double room(Operations operations) => switch (operations.told.length) {
-    0 => 0,
-    final count => 50 + 70.0 * count,
-  };
+  /// Set to how much of the bottom they cover, for a page to leave free.
+  final ValueNotifier<double> room;
 
   @override
   State<ToldPills> createState() => _ToldPillsState();
@@ -56,23 +53,37 @@ class _ToldPillsState extends State<ToldPills> {
     }
   }
 
+  /// Once they are laid out, as their words may take many lines.
+  void _measure() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!mounted) return;
+    final high = context.size!.height;
+    widget.room.value = high == 0 ? 0 : high + 36;
+  });
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.operations,
-    builder: (context, _) => Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final told in widget.operations.told)
-          Padding(
-            key: ObjectKey(told),
-            padding: const EdgeInsets.only(top: 8),
-            child: _Pill(
-              told,
-              () => widget.operations.putAway(told),
-              byKeys: told == widget.operations.last,
-            ),
-          ),
-      ],
+    builder: (context, _) => LayoutBuilder(
+      builder: (context, _) {
+        // Again in another window or with other text.
+        MediaQuery.of(context);
+        _measure();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final told in widget.operations.told)
+              Padding(
+                key: ObjectKey(told),
+                padding: const EdgeInsets.only(top: 8),
+                child: _Pill(
+                  told,
+                  () => widget.operations.putAway(told),
+                  byKeys: told == widget.operations.last,
+                ),
+              ),
+          ],
+        );
+      },
     ),
   );
 }

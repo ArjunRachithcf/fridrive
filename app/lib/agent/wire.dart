@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 14;
-const oldestProtocol = 14;
+const protocolVersion = 15;
+const oldestProtocol = 15;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -1081,6 +1081,7 @@ class Status {
       },
       devices = _need(_json, 'devices'),
       files = _need(_json, 'files'),
+      trashed = _need(_json, 'trashed'),
       rule = switch (_json['rule']) {
         null => null,
         final rule => Rule.fromJson(rule as Json),
@@ -1119,6 +1120,9 @@ class Status {
 
   final int devices;
   final int files;
+
+  /// How many of [files] are in the Trash.
+  final int trashed;
   final Rule? rule;
 
   /// Whether [rule] may still be an older one.

@@ -27,33 +27,40 @@ class FindBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
     if (search case final search?) {
-      return Row(
-        children: [
-          Flexible(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: _most),
-              child: _SearchField(search),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Pressable(
-            label: 'Do something',
-            radius: Corner.pill,
-            onPress: onFind,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 40),
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('Do something', style: TextStyle(color: palette.muted)),
-                  const SizedBox(width: 8),
-                  Keys(findKeys),
-                ],
+      // The way to clear the field comes right after it, though it is there
+      // only later.
+      return FocusTraversalGroup(
+        child: Row(
+          children: [
+            Flexible(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: _most),
+                child: _SearchField(search),
               ),
             ),
-          ),
-        ],
+            const SizedBox(width: 12),
+            Pressable(
+              label: 'Do something',
+              radius: Corner.pill,
+              onPress: onFind,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 40),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Do something',
+                      style: TextStyle(color: palette.muted),
+                    ),
+                    const SizedBox(width: 8),
+                    Keys(findKeys),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
       );
     }
     return Align(
@@ -85,8 +92,11 @@ class FindBar extends StatelessWidget {
 
 /// The sign of a search, what is typed, and the keys that lead there.
 class _FieldRow extends StatelessWidget {
-  const _FieldRow({required this.keys, required this.child});
+  const _FieldRow({required this.keys, this.clear, required this.child});
   final String keys;
+
+  /// Takes away what is typed, where something is.
+  final Widget? clear;
   final Widget child;
 
   @override
@@ -98,6 +108,7 @@ class _FieldRow extends StatelessWidget {
         const SizedBox(width: 8),
         Expanded(child: child),
         const SizedBox(width: 8),
+        ?clear,
         ExcludeSemantics(child: Keys(keys)),
       ],
     ),
@@ -129,6 +140,32 @@ class _SearchField extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: _FieldRow(
               keys: '/',
+              clear: ListenableBuilder(
+                listenable: search.text,
+                builder: (context, _) => search.text.text.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: Pressable(
+                          label: 'Clear the search',
+                          radius: Corner.mark,
+                          onPress: () {
+                            search.text.clear();
+                            search.focus.requestFocus();
+                          },
+                          child: SizedBox.square(
+                            dimension: 28,
+                            child: Center(
+                              child: ShapeIcon(
+                                Shapes.cross,
+                                size: 13,
+                                color: palette.text,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
               child: Focus(
                 canRequestFocus: false,
                 skipTraversal: true,

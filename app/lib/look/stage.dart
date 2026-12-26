@@ -38,7 +38,20 @@ final _firs = drawn(
 /// night, and grey under a cloud when something is wrong. For those who ask
 /// for plain surfaces it is one.
 class Stage extends StatelessWidget {
-  const Stage({super.key, required this.child});
+  const Stage({
+    super.key,
+    this.alp = true,
+    this.open = false,
+    required this.child,
+  });
+
+  /// Whether the mountains and the sun show, and not only their light: they
+  /// would stand behind words.
+  final bool alp;
+
+  /// Whether nothing stands in its corner, so that the sun has its room there
+  /// on a small stage too.
+  final bool open;
   final Widget child;
 
   @override
@@ -56,7 +69,9 @@ class Stage extends StatelessWidget {
         children: [
           Positioned.fill(
             child: RepaintBoundary(
-              child: CustomPaint(painter: _StagePainter(palette, cloud)),
+              child: CustomPaint(
+                painter: _StagePainter(palette, cloud, alp, open),
+              ),
             ),
           ),
           child!,
@@ -68,11 +83,13 @@ class Stage extends StatelessWidget {
 }
 
 class _StagePainter extends CustomPainter {
-  const _StagePainter(this.palette, this.cloud);
+  const _StagePainter(this.palette, this.cloud, this.alp, this.open);
   final Palette palette;
 
   /// How far the cloud has come, from 0 to 1.
   final double cloud;
+  final bool alp;
+  final bool open;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -96,6 +113,19 @@ class _StagePainter extends CustomPainter {
             stops: const [0, 0.78],
           ).createShader(all),
       );
+    if (alp) _alp(canvas, size, sky);
+    canvas
+      ..restore()
+      ..drawRRect(
+        shape.deflate(0.5),
+        Paint()
+          ..color = palette.panelEdge
+          ..style = PaintingStyle.stroke,
+      );
+    paintShine(canvas, shape.deflate(1), palette.panelShine);
+  }
+
+  void _alp(Canvas canvas, Size size, Sky sky) {
     _sun(canvas, size, sky);
     canvas
       ..save()
@@ -116,19 +146,10 @@ class _StagePainter extends CustomPainter {
       )
       ..restore();
     if (cloud > 0) _cloud(canvas, size, sky);
-    canvas
-      ..restore()
-      ..drawRRect(
-        shape.deflate(0.5),
-        Paint()
-          ..color = palette.panelEdge
-          ..style = PaintingStyle.stroke,
-      );
-    paintShine(canvas, shape.deflate(1), palette.panelShine);
   }
 
   /// Whether what stands in it leaves the corner of the sun little room.
-  static bool _small(Size size) => size.width < 940;
+  bool _small(Size size) => !open && size.width < 940;
 
   void _sun(Canvas canvas, Size size, Sky sky) {
     final small = _small(size);
@@ -180,5 +201,8 @@ class _StagePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_StagePainter old) =>
-      palette != old.palette || cloud != old.cloud;
+      palette != old.palette ||
+      cloud != old.cloud ||
+      alp != old.alp ||
+      open != old.open;
 }

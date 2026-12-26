@@ -578,6 +578,8 @@ pub struct Summary;
 pub struct SummaryOutput {
     pub devices: u64,
     pub files: u64,
+    /// How many of those are in the Trash.
+    pub trashed: u64,
     pub versions: u64,
 }
 
@@ -594,6 +596,7 @@ impl sealed::Run for Summary {
         Ok(SummaryOutput {
             devices: count("devices WHERE id NOT IN (SELECT device FROM removed)")?,
             files: count("files WHERE id NOT IN (SELECT file FROM asked WHERE answer = 0)")?,
+            trashed: count("trash")?,
             versions: count("versions")?,
         })
     }
@@ -1066,67 +1069,282 @@ impl sealed::Run for Files {
     }
 }
 
-/// Part of `Files`, in the same order, by path as bytes then id (two
-/// Files share a path while the Review queue asks about them): those
-/// just past `after`, a path as `Listed` gives it and its File, keeping
-/// only those whose path holds `query` whatever its case, at most `most`.
-/// With `trashed`, the Files in the Trash instead, each at the path it kept.
-/// It reads no further than it keeps, so a part costs what it holds and
-/// the rows it skips for `query`, not the whole Library.
+/// Part of `Files`: those just past `after`, keeping only those whose path
+/// holds `query` whatever its case, at most `most`. They are in the same
+/// order, by path as bytes then id (two Files share a path while the Review
+/// queue asks about them); or `newest` first, by when each one's newest
+/// Version was recorded, one without any last, and those of one moment by
+/// path. With `trashed`, the Files in the Trash instead, each at the path it
+/// kept, the `newest` being the one deleted last.
+///
+/// It looks at `within` Files at most, so that a query that fits few never
+/// keeps the Catalog from others for long: `FilesPart::next` is where to go
+/// on. Otherwise a part costs what it holds, not the whole Library.
 pub struct FilesFrom {
-    pub after: Option<(PathBuf, FileId)>,
+    pub after: Option<Place>,
     pub query: Option<String>,
     pub trashed: bool,
+    pub newest: bool,
     pub most: usize,
+    pub within: usize,
+}
+
+/// Where a File stands in the order `FilesFrom` lists them in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// When it changed or was deleted; it counts only for `newest`.
+    pub at_ms: u64,
+    pub path: PathBuf,
+    pub file: FileId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesPart {
+    pub files: Vec<Listed>,
+    /// The last File looked at, unless there are no more.
+    pub next: Option<Place>,
 }
 
 impl Query for FilesFrom {}
 
 impl sealed::Run for FilesFrom {
-    type Output = Vec<Listed>;
-    fn run(&self, db: &Connection) -> Result<Vec<Listed>> {
-        // Two statements, so each walks `files_by_path_and_id` in order.
-        let mut stmt = db.prepare_cached(match self.after {
-            None => {
-                "SELECT files.id, files.path FROM files
-                 WHERE files.path IS NOT NULL
-                   AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
-                 ORDER BY files.path, files.id"
-            }
-            Some(_) => {
-                "SELECT files.id, files.path FROM files
-                 WHERE files.path >= ?2 AND (files.path > ?2 OR files.id > ?3)
-                   AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
-                 ORDER BY files.path, files.id"
-            }
-        })?;
+    type Output = FilesPart;
+    fn run(&self, db: &Connection) -> Result<FilesPart> {
         // Lower case beyond ASCII, which SQLite's `lower` is not.
         let query = (self.query.as_deref())
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
-        let mut rows = match &self.after {
-            None => stmt.query([self.trashed])?,
-            Some((path, file)) => stmt.query(params![
-                self.trashed,
-                path.as_os_str().as_bytes(),
-                file.0.as_slice()
-            ])?,
+        let mut part = FilesPart {
+            files: Vec::new(),
+            next: None,
         };
-        let mut kept = Vec::new();
-        while kept.len() < self.most {
-            let Some(row) = rows.next()? else { break };
-            let path = PathBuf::from(OsString::from_vec(row.get(1)?));
-            if query
-                .as_deref()
-                .is_none_or(|q| path.to_string_lossy().to_lowercase().contains(q))
-            {
-                kept.push(Listed {
-                    file: FileId(row.get(0)?),
-                    path,
-                });
+        let mut looked = 0;
+        // Whether there is room for more.
+        let mut walk = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<bool> {
+            let mut stmt = db.prepare_cached(sql)?;
+            let mut rows = stmt.query(params)?;
+            loop {
+                if part.files.len() >= self.most || looked >= self.within {
+                    return Ok(false);
+                }
+                let Some(row) = rows.next()? else {
+                    return Ok(true);
+                };
+                looked += 1;
+                let (file, at_ms) = (FileId(row.get(0)?), row.get::<_, i64>(1)? as u64);
+                let path = PathBuf::from(OsString::from_vec(row.get(2)?));
+                if (query.as_deref())
+                    .is_none_or(|q| path.to_string_lossy().to_lowercase().contains(q))
+                {
+                    part.files.push(Listed {
+                        file,
+                        path: path.clone(),
+                    });
+                }
+                part.next = Some(Place { at_ms, path, file });
             }
+        };
+        // Each statement walks an index in order, from the very place.
+        let whole = match (&self.after, self.newest) {
+            (None, false) => walk(BY_PATH, &[&self.trashed])?,
+            (Some(at), false) => {
+                let path = at.path.as_os_str().as_bytes();
+                walk(BY_PATH_AFTER, &[&self.trashed, &path, &at.file.0])?
+            }
+            (None, true) => walk(NEWEST_BEFORE, &[&self.trashed, &i64::MAX])?,
+            (Some(at), true) => {
+                let path = at.path.as_os_str().as_bytes();
+                let ms = i64::try_from(at.at_ms).unwrap_or(i64::MAX);
+                walk(
+                    NEWEST_OF_ONE_MOMENT,
+                    &[&self.trashed, &ms, &path, &at.file.0],
+                )? && walk(NEWEST_BEFORE, &[&self.trashed, &ms])?
+            }
+        };
+        if whole {
+            part.next = None;
         }
-        Ok(kept)
+        Ok(part)
+    }
+}
+
+const BY_PATH: &str = "SELECT files.id, 0, files.path FROM files
+     WHERE files.path IS NOT NULL
+       AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+     ORDER BY files.path, files.id";
+const BY_PATH_AFTER: &str = "SELECT files.id, 0, files.path FROM files
+     WHERE (files.path, files.id) > (?2, ?3)
+       AND ?1 = EXISTS (SELECT 1 FROM trash WHERE trash.file = files.id)
+     ORDER BY files.path, files.id";
+const NEWEST_OF_ONE_MOMENT: &str = "SELECT file, at_ms, path FROM listed
+     WHERE trashed = ?1 AND at_ms = ?2 AND (path, file) > (?3, ?4)
+     ORDER BY path, file";
+const NEWEST_BEFORE: &str = "SELECT file, at_ms, path FROM listed
+     WHERE trashed = ?1 AND at_ms < ?2 ORDER BY at_ms DESC, path, file";
+
+/// The Files of `FilesFrom` with `newest`, those in the Trash apart: when each
+/// changed, or was deleted, and its path. It follows from the tables ops
+/// change, which it is kept in step with by triggers, so that the first page
+/// of a large Library costs no more than that of a small one.
+const LISTED: &str = "
+    CREATE TABLE listed (
+        file BLOB PRIMARY KEY,
+        trashed INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        path BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX listed_newest ON listed (trashed, at_ms DESC, path, file);";
+
+/// What `listed` holds of `files`.
+const LISTING: &str = "INSERT INTO listed (file, trashed, at_ms, path)
+    SELECT files.id, trash.file IS NOT NULL,
+        coalesce(trash.trashed_ms,
+            (SELECT recorded_ms FROM versions WHERE versions.file = files.id
+             ORDER BY seq DESC LIMIT 1),
+            0),
+        files.path
+    FROM files LEFT JOIN trash ON trash.file = files.id
+    WHERE files.path IS NOT NULL";
+
+/// The triggers that keep `listed` in step: what each is made `AFTER`, and
+/// what it does. Those for what every scan and save does change only what
+/// that changes in the File's row; the others write the row anew.
+fn listing_triggers() -> [(&'static str, String); 9] {
+    let anew = |file: &str| {
+        format!("DELETE FROM listed WHERE file = {file}; {LISTING} AND files.id = {file};")
+    };
+    // Out of the Trash, at its newest Version there is now.
+    let at_newest = "at_ms = coalesce(
+        (SELECT recorded_ms FROM versions WHERE file = old.file ORDER BY seq DESC LIMIT 1), 0)";
+    [
+        (
+            "INSERT ON files WHEN new.path IS NOT NULL",
+            format!("{LISTING} AND files.id = new.id;"),
+        ),
+        (
+            "UPDATE OF id, path ON files WHEN old.id != new.id OR old.path IS NOT new.path",
+            anew("old.id") + &anew("new.id"),
+        ),
+        (
+            "DELETE ON files",
+            "DELETE FROM listed WHERE file = old.id;".into(),
+        ),
+        (
+            // One taken back into history need not be the newest.
+            "INSERT ON versions",
+            "UPDATE listed SET at_ms = new.recorded_ms
+             WHERE file = new.file AND trashed = 0 AND NOT EXISTS
+                 (SELECT 1 FROM versions WHERE file = new.file AND seq > new.seq);"
+                .into(),
+        ),
+        (
+            "UPDATE OF seq, file, recorded_ms ON versions",
+            anew("old.file") + &anew("new.file"),
+        ),
+        (
+            "DELETE ON versions",
+            format!("UPDATE listed SET {at_newest} WHERE file = old.file AND trashed = 0;"),
+        ),
+        (
+            "INSERT ON trash",
+            "UPDATE listed SET trashed = 1, at_ms = new.trashed_ms WHERE file = new.file;".into(),
+        ),
+        (
+            "UPDATE OF file, trashed_ms ON trash",
+            anew("old.file") + &anew("new.file"),
+        ),
+        (
+            "DELETE ON trash",
+            format!("UPDATE listed SET trashed = 0, {at_newest} WHERE file = old.file;"),
+        ),
+    ]
+}
+
+/// Makes `listed` where it is not there yet, in one transaction, so that it is
+/// never there without its rows or its triggers.
+fn list(conn: &Connection) -> Result<()> {
+    let there = |db: &Connection| -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listed')",
+            [],
+            |r| r.get(0),
+        )
+    };
+    if there(conn)? {
+        return Ok(());
+    }
+    let tx = writing_unchecked(conn)?;
+    // Another connection may have just made it.
+    if !there(&tx)? {
+        make_list(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Makes `listed` from the tables as they are, with its triggers. Call it in
+/// a transaction.
+pub(crate) fn make_list(db: &Connection) -> Result<()> {
+    db.execute_batch(LISTED)?;
+    db.execute(LISTING, [])?;
+    for (n, (after, does)) in listing_triggers().iter().enumerate() {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER listed_{n} AFTER {after} BEGIN {does} END;"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Takes `listed` away with its triggers, in the transaction that makes it
+/// again: it costs less to make once than to keep in step while every table
+/// is built again.
+pub(crate) fn drop_list(db: &Connection) -> Result<()> {
+    for n in 0..listing_triggers().len() {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS listed_{n}"))?;
+    }
+    db.execute_batch("DROP TABLE IF EXISTS listed")?;
+    Ok(())
+}
+
+/// Those of these Files that are at a path or in the Trash, in this order.
+pub struct FilesById(pub Vec<FileId>);
+
+impl Query for FilesById {}
+
+impl sealed::Run for FilesById {
+    type Output = Vec<Listed>;
+    fn run(&self, db: &Connection) -> Result<Vec<Listed>> {
+        let mut stmt =
+            db.prepare_cached("SELECT path FROM files WHERE id = ?1 AND path IS NOT NULL")?;
+        let mut listed = Vec::new();
+        for &file in &self.0 {
+            let path = stmt
+                .query_row([file.0.as_slice()], |r| r.get(0))
+                .optional()?;
+            listed.extend(path.map(|path| Listed {
+                file,
+                path: PathBuf::from(OsString::from_vec(path)),
+            }));
+        }
+        Ok(listed)
+    }
+}
+
+/// The newest Version of a File, the last of `Versions`.
+pub struct NewestOf(pub FileId);
+
+impl Query for NewestOf {}
+
+impl sealed::Run for NewestOf {
+    type Output = Option<Version>;
+    fn run(&self, db: &Connection) -> Result<Option<Version>> {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT {} FROM versions WHERE file = ?1 ORDER BY seq DESC LIMIT 1",
+            Version::COLUMNS
+        ))?;
+        Ok(stmt
+            .query_row([self.0.0.as_slice()], Version::read)
+            .optional()?)
     }
 }
 
@@ -2150,6 +2368,9 @@ impl Catalog {
         // A write waits for another connection to the file (a check, the
         // `fri` tools, a test) instead of failing at once as locked.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // Room for every statement `apply` runs: the triggers of its tables
+        // are prepared with each, which costs more than running it.
+        conn.set_prepared_statement_cache_capacity(128);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              -- A commit acknowledged is on disk, even after a power cut:
@@ -2539,6 +2760,8 @@ impl Catalog {
              WHERE replaced = 0",
             [],
         )?;
+        // For `FilesFrom`, the newest first; once every column is there.
+        list(&conn)?;
         // A Catalog made before the change log: log what it holds.
         let has_records: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)

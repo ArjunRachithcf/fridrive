@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
+import 'package:fridrive/window/time_line.dart';
 
 import 'harness.dart';
 
@@ -56,19 +57,28 @@ void main() {
         ),
     };
 
-  Finder aside() => find.byKey(const ValueKey('picked'));
-  Finder picked(String name) =>
-      find.descendant(of: aside(), matching: find.text(name));
+  const picked = titled;
 
-  testWidgets('empty, it says what it searches and asks for nothing', (
-    tester,
-  ) async {
+  testWidgets('with nothing typed it lists the whole library, the newest '
+      'first', (tester) async {
     final calls = holding(3);
+    calls.files_[2] = listed(
+      'f3',
+      '/home/ada/Pictures/lake 3.jpg',
+      changed: const Duration(minutes: 5),
+    );
     await search(tester, calls);
-    expect(find.textContaining('names of 1,204 files'), findsOne);
-    expect(find.textContaining('not what is in them'), findsOne);
-    expect(calls.asked, isEmpty);
-    // Typing goes into the field at once.
+    expect(find.text('1,204 files, newest change first'), findsOne);
+    expect(calls.asked.single, (
+      query: '',
+      after: null,
+      limit: 120,
+      trashed: false,
+    ));
+    double left(String name) => tester.getTopLeft(find.text(name)).dx;
+    expect(left('lake 3.jpg'), lessThan(left('lake 1.jpg')));
+    // The person picks, and typing goes into the field at once.
+    expect(find.text('Pick a file'), findsOne);
     expect(
       tester
           .state<EditableTextState>(find.byType(EditableText))
@@ -85,10 +95,15 @@ void main() {
     await search(tester, calls, query: 'LAKE');
     expect(find.text('lake 2.jpg'), findsOne);
     expect(picked('lake 1.jpg'), findsOne);
-    expect(find.text('3 files found'), findsOne, reason: 'how many');
-    expect(find.text('Kept on this device and Proton Drive.'), findsOne);
+    expect(
+      find.text('3 files with “LAKE” in the name or folder'),
+      findsOne,
+      reason: 'how many',
+    );
+    expect(find.bySemanticsLabel('This device, holds a copy'), findsOne);
     expect(find.bySemanticsLabel('Proton Drive, holds a copy'), findsOne);
-    expect(find.bySemanticsLabel('1 version'), findsOne);
+    expect(find.bySemanticsLabel('studio, has no copy'), findsOne);
+    expect(find.text('Version 1 of 1, the newest'), findsOne);
     expect(
       tester.takeAnnouncements().map((a) => a.message),
       contains('3 files found'),
@@ -98,7 +113,12 @@ void main() {
     expect(find.text('Nothing found'), findsOne);
     expect(find.textContaining('“sea”'), findsOne);
     expect(find.textContaining('What is in files is not'), findsOne);
-    expect(aside(), findsNothing);
+    expect(find.text('Pick a file'), findsOne);
+    // What was typed can be taken away again.
+    await tester.tap(find.bySemanticsLabel('Clear the search'));
+    await tester.pumpAndSettle();
+    expect(find.text('lake 2.jpg'), findsOne);
+    expect(find.bySemanticsLabel('Clear the search'), findsNothing);
     semantics.dispose();
   });
 
@@ -106,6 +126,7 @@ void main() {
       'asked at a time', (tester) async {
     final calls = holding(3);
     await search(tester, calls);
+    calls.asked.clear();
     final hold = calls.hold = Completer<void>();
     for (final typed in ['l', 'la', 'lak', 'lake 2']) {
       await tester.enterText(find.byType(EditableText), typed);
@@ -122,7 +143,7 @@ void main() {
     last.complete();
     await tester.pumpAndSettle();
     expect(calls.asked.map((a) => a.query).toSet(), {'l', 'lake 2'});
-    expect(find.text('lake 1.jpg'), findsNothing);
+    expect(find.text('lake 3.jpg'), findsNothing);
     expect(picked('lake 2.jpg'), findsOne);
     expect(ran, isEmpty);
   });
@@ -132,6 +153,7 @@ void main() {
   ) async {
     final calls = holding(130);
     await search(tester, calls);
+    calls.asked.clear();
     final hold = calls.hold = Completer<void>();
     await tester.enterText(find.byType(EditableText), 'l');
     await tester.pump();
@@ -140,8 +162,9 @@ void main() {
     hold.complete();
     await tester.pumpAndSettle();
     expect(calls.asked, hasLength(2));
-    expect(find.text('lake 1.jpg'), findsNothing);
+    // What is listed is what was there before, and it says so.
     expect(find.text('Looking…'), findsOne);
+    expect(find.textContaining('in the name or folder'), findsNothing);
     last.complete();
     await tester.pumpAndSettle();
     expect(picked('lake 130.jpg'), findsOne);
@@ -180,12 +203,12 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-    await tester.tap(find.bySemanticsLabel('2 versions'));
+    expect(find.text('Yesterday at 14:30'), findsOne);
+    await tester.tap(find.byType(TimeLine));
     await tester.pumpAndSettle();
-    expect(find.text('Yesterday 14:30'), findsOne);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pumpAndSettle();
-    expect(find.text('Yesterday 14:30'), findsNothing);
+    expect(find.text('Yesterday at 14:30'), findsNothing);
   });
 
   testWidgets('no key acts on a file while another answer is waited for', (
@@ -243,16 +266,26 @@ void main() {
           trashed: const Duration(days: 2),
         ),
       ];
+    calls.histories['t'] = history(
+      't',
+      [version('w', const Duration(days: 9))],
+      path: '/home/ada/Pictures/lake gone.jpg',
+      trashed: const Duration(days: 2),
+    );
     await search(tester, calls, query: 'lake');
-    expect(find.text('More than 60 files found'), findsOne);
-    expect(calls.asked.map((a) => (a.after, a.trashed)), [(null, false)]);
-    for (final count in ['More than 120', '131']) {
-      await tester.ensureVisible(find.text('Show more'));
-      await tester.tap(find.text('Show more'));
-      await tester.pumpAndSettle();
-      expect(find.text('$count files found'), findsOne);
-    }
-    expect(find.text('Show more'), findsNothing);
+    expect(
+      find.text('More than 120 files with “lake” in the name or folder'),
+      findsOne,
+    );
+    expect(calls.asked.last.trashed, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.end);
+    await tester.pumpAndSettle();
+    expect(calls.asked.last.trashed, isTrue);
+    expect(find.text('131 files with “lake” in the name or folder'), findsOne);
+    await tester.sendKeyEvent(LogicalKeyboardKey.end);
+    await tester.pumpAndSettle();
+    expect(picked('lake gone.jpg'), findsOne);
     expect(find.text('In the Trash'), findsOne);
   });
 
@@ -263,20 +296,11 @@ void main() {
     await tester.enterText(find.byType(EditableText), 'lake 1');
     await tester.pumpAndSettle();
     expect(find.text('Looking…'), findsOne);
-    expect(find.text('3 files found'), findsNothing);
+    expect(find.textContaining('3 files with'), findsNothing);
     calls.hold!.complete();
     await tester.pumpAndSettle();
     expect(find.text('Looking…'), findsNothing);
-    expect(find.text('1 file found'), findsOne);
-  });
-
-  testWidgets('an Agent that knows no Trash lists nothing twice', (
-    tester,
-  ) async {
-    final calls = holding(3)..old = true;
-    await search(tester, calls, query: 'lake');
-    expect(find.text('3 files found'), findsOne);
-    expect(find.text('In the Trash'), findsNothing);
+    expect(find.text('1 file with “lake 1” in the name or folder'), findsOne);
   });
 
   testWidgets('the arrows go through the results, and Enter opens', (
@@ -307,7 +331,7 @@ void main() {
     // Up from the first row is back in the field.
     await press(LogicalKeyboardKey.arrowUp);
     await press(LogicalKeyboardKey.escape);
-    expect(find.textContaining('names of 1,204 files'), findsOne);
+    expect(find.text('1,204 files, newest change first'), findsOne);
   });
 
   testWidgets('a file here is opened and shown, by key and by button', (
@@ -500,7 +524,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('No copy of lake 1.jpg was made'), findsOne);
       expect(find.text('It is on studio. Wake studio.'), findsOne);
-      expect(find.textContaining('spare'), findsNothing);
+      expect(find.textContaining('at /media/spare'), findsNothing);
       expect(
         find.textContaining('It is on the disk at /media/disk. Connect'),
         findsOne,
@@ -570,12 +594,12 @@ void main() {
     );
     agent.value = live({'stores': stores}, names, 2);
     await tester.pumpAndSettle();
-    expect(find.textContaining('In the Trash since today'), findsOne);
+    expect(find.textContaining('in the Trash since today'), findsOne);
 
     calls.histories.remove('f3');
     agent.value = live({'stores': stores}, names, 3);
     await tester.pumpAndSettle();
-    expect(find.text('It is no longer in your library.'), findsOne);
+    expect(find.text('This file is no longer in your library'), findsOne);
   });
 
   testWidgets('a search that is not answered says so, and is tried again', (
@@ -587,7 +611,7 @@ void main() {
     calls.broken = null;
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
-    expect(find.text('2 files found'), findsOne);
+    expect(find.text('2 files with “lake” in the name or folder'), findsOne);
     calls.broken = const Disconnected('gone');
     agent.value = live({'stores': stores}, names, 5);
     await tester.pumpAndSettle();
@@ -630,11 +654,24 @@ void main() {
     );
   });
 
-  testWidgets('in a small window the one picked comes first', (tester) async {
-    await search(tester, holding(9), query: 'lake', size: const Size(640, 700));
-    expect(
-      tester.getTopLeft(aside()).dy,
-      lessThan(tester.getTopLeft(find.text('lake 2.jpg')).dy),
-    );
+  testWidgets('in a small window the list comes first, and the one picked is '
+      'a press away', (tester) async {
+    final calls = holding(9);
+    await search(tester, calls, query: 'lake', size: const Size(640, 700));
+    expect(find.text('lake 2.jpg'), findsOne);
+    expect(titled('lake 1.jpg'), findsNothing);
+    await tester.tap(find.text('Show its versions'));
+    await tester.pumpAndSettle();
+    expect(titled('lake 1.jpg'), findsOne);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('lake 2.jpg'));
+    await tester.pumpAndSettle();
+    expect(titled('lake 2.jpg'), findsOne);
+    // Another search shows what it finds.
+    await tester.enterText(find.byType(EditableText), 'lake 3');
+    await tester.pumpAndSettle();
+    expect(titled('lake 3.jpg'), findsNothing);
+    expect(find.text('Show its versions'), findsOne);
   });
 }

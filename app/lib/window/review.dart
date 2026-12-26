@@ -15,7 +15,6 @@ import 'file_parts.dart';
 import 'files.dart';
 import 'notice.dart';
 import 'section.dart';
-import 'told_pills.dart';
 import 'work.dart';
 
 /// How long a question is shown before it can be answered: a key pressed for
@@ -185,7 +184,7 @@ class _ReviewScreenState extends State<ReviewScreen> {
     final position = Scrollable.of(context).position;
     final note = _note.currentContext!.findRenderObject()!;
     final end = RenderAbstractViewport.of(note).getOffsetToReveal(note, 1);
-    final covered = ToldPills.room(_work.operations);
+    final covered = _work.toldRoom.value;
     return position.pixels + 1 >=
         min(end.offset + covered, position.maxScrollExtent);
   }

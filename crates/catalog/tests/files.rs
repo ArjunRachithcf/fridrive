@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Fact, FileAt, FileId, FileRecord, Files, FilesFrom, Get,
-    LibraryId, Listed, Origin, Summary, VersionId, Versions,
+    LibraryId, Listed, Origin, Place, Summary, VersionId, Versions,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -641,6 +641,15 @@ async fn files_lists_every_file_at_a_path_and_out_of_the_trash_by_path() {
     );
 }
 
+/// Where a File stands by its path.
+fn place((path, file): (PathBuf, FileId)) -> Place {
+    Place {
+        at_ms: 0,
+        path,
+        file,
+    }
+}
+
 #[tokio::test]
 async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits() {
     let (catalog, _) = catalog();
@@ -660,14 +669,14 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
         .unwrap();
     let from = |after: Option<(PathBuf, FileId)>, query: Option<&str>, most| {
         let listed = catalog.read(FilesFrom {
-            after,
+            after: after.map(place),
             query: query.map(str::to_owned),
             trashed: false,
+            newest: false,
             most,
+            within: usize::MAX,
         });
-        listed
-            .unwrap()
-            .into_iter()
+        (listed.unwrap().files.into_iter())
             .map(|l| l.file)
             .collect::<Vec<_>>()
     };
@@ -682,14 +691,16 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
     assert_eq!(from(None, Some(""), 9), vec![a, b, c]);
 
     // The Trash alone, read the same way.
-    let trash = |after, query: Option<&str>| {
+    let trash = |after: Option<(PathBuf, FileId)>, query: Option<&str>| {
         let listed = catalog.read(FilesFrom {
-            after,
+            after: after.map(place),
             query: query.map(str::to_owned),
             trashed: true,
+            newest: false,
             most: 9,
+            within: usize::MAX,
         });
-        (listed.unwrap().into_iter())
+        (listed.unwrap().files.into_iter())
             .map(|l| l.file)
             .collect::<Vec<_>>()
     };
@@ -735,15 +746,18 @@ async fn files_at_one_path_are_each_read_once_wherever_a_part_ends() {
     for most in [1, 2] {
         let mut read: Vec<Listed> = Vec::new();
         loop {
-            let after = read.last().map(|l| (l.path.clone(), l.file));
+            let after = read.last().map(|l| place((l.path.clone(), l.file)));
             let part = catalog
                 .read(FilesFrom {
                     after,
                     query: None,
                     trashed: false,
+                    newest: false,
                     most,
+                    within: usize::MAX,
                 })
-                .unwrap();
+                .unwrap()
+                .files;
             if part.is_empty() {
                 break;
             }
