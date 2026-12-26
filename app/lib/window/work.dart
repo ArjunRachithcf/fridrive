@@ -24,9 +24,22 @@ class Work {
     this.desktop, {
     required this.go,
     this.clock = DateTime.now,
-  }) : found = Found(calls),
+  }) : found = Found(
+         calls,
+         holds: () => switch (agent.value) {
+           Live(:final status) => status.files - status.trashed,
+           _ => 0,
+         },
+       ),
        picked = Picked(calls),
-       trash = Found(calls, onlyTrash: true),
+       trash = Found(
+         calls,
+         onlyTrash: true,
+         holds: () => switch (agent.value) {
+           Live(:final status) => status.trashed,
+           _ => 0,
+         },
+       ),
        questions = Questions(calls) {
     operations = Operations(
       calls,
@@ -68,6 +81,10 @@ class Work {
 
   /// Whether the line of time is to have the focus once it is shown.
   var wantsLine = false;
+
+  /// How much of the bottom of a page is to be left free for what is told
+  /// over it.
+  final toldRoom = ValueNotifier(0.0);
 
   /// Whether Places is to make an invite as soon as it is shown.
   var wantsInvite = false;
@@ -235,6 +252,7 @@ class Work {
       picked,
       asPages,
       opened,
+      toldRoom,
       trash,
       questions,
       operations,

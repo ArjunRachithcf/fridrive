@@ -154,7 +154,9 @@ class _FilesPageState extends State<FilesPage> {
   void _leave() {
     _work.opened.value = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _list.requestFocus();
+      // The list has the focus where there is one: a node that is nowhere
+      // would take it later, from where the person is by then.
+      if (mounted) (_listed == null ? _field : _list).requestFocus();
     });
   }
 

@@ -99,10 +99,22 @@ void main() {
           for (final element in all<RichText>()) {
             if (fading.contains(element)) continue;
             final whole = (element.widget as RichText).text;
+            // A widget it fades with fades it too.
+            var faded = 1.0;
+            element.visitAncestorElements((around) {
+              if (around.widget case Opacity(:final opacity)) faded *= opacity;
+              return true;
+            });
             for (final (text, style) in _styled(whole, const TextStyle())) {
               final bold = (style.fontWeight?.value ?? 400) >= 700;
               final large = style.fontSize! >= (bold ? 18.66 : 24);
-              check('"$text"', style.color!, element, large ? 3 : 4.5);
+              final color = style.color!;
+              check(
+                '"$text"',
+                color.withValues(alpha: color.a * faded),
+                element,
+                large ? 3 : 4.5,
+              );
               texts++;
             }
           }

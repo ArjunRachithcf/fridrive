@@ -71,9 +71,17 @@ abstract class _Asked extends ChangeNotifier {
 /// at is read again in its place, wherever it belongs by then, and [newer]
 /// says that there is something at the front that is not in the list.
 class Found extends _Asked {
-  Found(super._calls, {this.onlyTrash = false, this.page = 120});
+  Found(
+    super._calls, {
+    this.onlyTrash = false,
+    this.page = 120,
+    int Function()? holds,
+  }) : _holds = holds ?? (() => 0);
   final bool onlyTrash;
   final int page;
+
+  /// How many Files there are now of those it lists while nothing is typed.
+  final int Function() _holds;
 
   /// What is looked for now.
   String get query => _query;
@@ -97,10 +105,15 @@ class Found extends _Asked {
   bool gone(String id) => _gone.contains(id);
   final _gone = <String>{};
 
-  /// Whether something changed later than the first of [files] had when the
-  /// list was read, which is not at the front of it.
-  bool get newer => _newer;
+  /// Whether there is something that is not in the list: it changed later than
+  /// the first of [files] had when the list was read; or there are more Files
+  /// than there were, as one put back, or saved on another Device a while ago,
+  /// comes in further down.
+  bool get newer => _newer || (_query.isEmpty && current && _holds() > _held);
   var _newer = false;
+
+  /// [_holds] when the list was read anew.
+  var _held = 0;
   var _front = -1;
 
   /// Where the next page starts: in the Trash, after this.
@@ -151,6 +164,10 @@ class Found extends _Asked {
     _first = first;
     _last = last;
     if (first == 0 && _changes != _listed) _anew = true;
+    if (first > 0 && _anew && current) {
+      _anew = false;
+      _unsureOfFront = true;
+    }
     // One that did not answer is not asked again at every step.
     if (!_reading && _failure == null && _wanting) unawaited(_load());
   }
@@ -188,6 +205,7 @@ class Found extends _Asked {
 
   Future<void> _readAnew() async {
     final (query, changes) = (_query, _changes);
+    final held = _holds();
     _anew = false;
     final files = <String, FileEntry>{};
     (bool, String?)? next = (onlyTrash, null);
@@ -211,6 +229,11 @@ class Found extends _Asked {
       _anew = true;
       rethrow;
     }
+    // Gone on down the same list meanwhile: it is not to move.
+    if (_first > 0 && current) {
+      _unsureOfFront = true;
+      return;
+    }
     _answered = query;
     _files = files.values.toList();
     _next = next;
@@ -222,7 +245,10 @@ class Found extends _Asked {
     _sure.clear();
     if (changes == _changes) _sure.addAll(_places.keys);
     _listed = changes;
-    _unsureOfFront = _newer = false;
+    _held = held;
+    // What changed while this was read may not be in it.
+    if (changes == _changes) _unsureOfFront = false;
+    _newer = false;
     _front = switch (_files.firstOrNull) {
       final first? when onlyTrash || first.trashedMs == null => _timeOf(first),
       _ => -1,

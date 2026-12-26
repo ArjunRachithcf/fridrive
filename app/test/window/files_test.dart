@@ -152,6 +152,101 @@ void main() {
     expect(find.textContaining('Gone · '), findsNothing);
   });
 
+  testWidgets('a change while the front is read and one scrolls on is told', (
+    tester,
+  ) async {
+    final calls = _many(600);
+    final agent = await open(tester, calls, asList: true);
+    final hold = calls.hold = Completer();
+    agent.value = state(600, 1);
+    await tester.pump();
+    await scroll(tester, 2000);
+    calls.files_.add(listed('new', '/w/new.txt', changed: Duration.zero));
+    agent.value = state(600, 2);
+    await tester.pump();
+    calls.hold = null;
+    hold.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Show what changed since'), findsOne);
+  });
+
+  testWidgets('a file that comes in further down is told of too', (
+    tester,
+  ) async {
+    final calls = _many(600);
+    final back = calls.files_.removeAt(9);
+    final agent = await open(tester, calls, asList: true);
+    await scroll(tester, 2000);
+    // Put back from the Trash: where it was, and not at the front.
+    calls.files_.insert(9, back);
+    agent.value = state(600, 1);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show what changed since'));
+    await tester.pumpAndSettle();
+    expect(find.text('file 9.txt'), findsOne);
+    expect(find.text('Show what changed since'), findsNothing);
+    // One less leaves nothing to show.
+    await scroll(tester, 2000);
+    calls.files_.removeAt(9);
+    agent.value = state(599, 2);
+    await tester.pumpAndSettle();
+    expect(find.text('Show what changed since'), findsNothing);
+  });
+
+  testWidgets('Escape where no list is leads to the field', (tester) async {
+    final calls = _many(3);
+    final agent = await open(tester, calls);
+    await tester.enterText(find.byType(EditableText), 'file 1');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('file 1.txt').first);
+    await tester.pumpAndSettle();
+    // It is renamed: the list is empty, and it stays beside it.
+    calls.files_.removeAt(1);
+    agent.value = state(2, 1);
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing found'), findsOne);
+    tester.widget<TimeLine>(find.byType(TimeLine)).focus!.requestFocus();
+    await tester.pump();
+    await press(tester, LogicalKeyboardKey.escape);
+    final field = tester
+        .widget<EditableText>(find.byType(EditableText))
+        .focusNode;
+    expect(field.hasPrimaryFocus, isTrue);
+    await tester.enterText(find.byType(EditableText), 'file');
+    await tester.pumpAndSettle();
+    expect(find.byType(FoundList), findsOne);
+    expect(field.hasPrimaryFocus, isTrue);
+  });
+
+  testWidgets('thousands of versions can be gone through', (tester) async {
+    const count = 20000;
+    await open(
+      tester,
+      FakeCalls()
+        ..files_ = [listed('f', '/w/plan.odt')]
+        ..histories = {
+          'f': history(
+            'f',
+            [
+              for (var n = count; n > 0; n--)
+                version('v$n', Duration(minutes: 3 * n), path: '/w/plan.odt'),
+            ],
+            path: '/w/plan.odt',
+            onDisk: '/w/plan.odt',
+          ),
+        },
+    );
+    await tester.tap(find.text('plan.odt'));
+    await tester.pumpAndSettle();
+    tester.widget<TimeLine>(find.byType(TimeLine)).focus!.requestFocus();
+    await tester.pump();
+    for (var i = 0; i < 100; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+    }
+    expect(find.text('Version 19,900 of 20,000'), findsOne);
+  });
+
   testWidgets('at the front the list is as the library is', (tester) async {
     final calls = _many(300);
     final agent = await open(tester, calls);

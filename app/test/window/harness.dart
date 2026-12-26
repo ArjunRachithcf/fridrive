@@ -725,6 +725,18 @@ FakeCalls library() => FakeCalls()
       version('v3', const Duration(hours: 5), size: 4000),
       version('v4', const Duration(minutes: 5)),
     ], onDisk: '/home/ada/Pictures/lake 1.jpg'),
+    't1': history(
+      't1',
+      [
+        version(
+          't',
+          const Duration(days: 9),
+          path: '/home/ada/Pictures/lake 3.jpg',
+        ),
+      ],
+      path: '/home/ada/Pictures/lake 3.jpg',
+      trashed: const Duration(days: 1),
+    ),
     'f2': history('f2', [
       version('w', const Duration(days: 20), stores: ['studio']),
     ], path: '/home/ada/Pictures/lake 2.jpg'),
@@ -737,15 +749,21 @@ Finder titled(String name) => find.byWidgetPredicate(
 );
 
 extension Shown on WidgetTester {
+  /// Taps on [finder], scrolled to where it can be hit.
+  Future<void> tapOn(Finder finder) async {
+    // Where a list scrolls in a page that scrolls, the page is only right
+    // once the list was drawn.
+    for (var i = 0; i < 3 && finder.hitTestable().evaluate().isEmpty; i++) {
+      await ensureVisible(finder);
+      await pumpAndSettle();
+    }
+    await tap(finder);
+    await pumpAndSettle();
+  }
+
   /// Goes through Files and Questions of [library], as they are when used,
   /// and has [look] look at each.
   Future<void> everyFileScreen(Future<void> Function(String where) look) async {
-    Future<void> tapOn(Finder finder) async {
-      await ensureVisible(finder);
-      await tap(finder);
-      await pumpAndSettle();
-    }
-
     await tapOn(find.bySemanticsLabel(FindBar.label));
     await look('something to do');
     await enterText(find.byType(EditableText), 'la');
@@ -821,12 +839,6 @@ extension Shown on WidgetTester {
     ValueNotifier<AgentState> agent,
     Future<void> Function(String where) look,
   ) async {
-    Future<void> tapOn(Finder finder) async {
-      await ensureVisible(finder);
-      await tap(finder);
-      await pumpAndSettle();
-    }
-
     final calls =
         widget<ControlCentre>(find.byType(ControlCentre)).calls as FakeCalls;
     agent.value = live(manyPlaces, manyNames);
@@ -908,12 +920,6 @@ extension Shown on WidgetTester {
     ValueNotifier<AgentState> agent,
     Future<void> Function(String where) look,
   ) async {
-    Future<void> tapOn(Finder finder) async {
-      await ensureVisible(finder);
-      await tap(finder);
-      await pumpAndSettle();
-    }
-
     final calls =
         widget<ControlCentre>(find.byType(ControlCentre)).calls as FakeCalls;
     const rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
@@ -964,6 +970,8 @@ extension Shown on WidgetTester {
     Desktop? desktop,
     DateTime Function()? clock,
   }) async {
+    // A tap that hits something else leaves a screen not looked at.
+    WidgetController.hitTestWarningShouldBeFatal = true;
     view.devicePixelRatio = 1;
     view.physicalSize = size;
     platformDispatcher.platformBrightnessTestValue = brightness;

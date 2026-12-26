@@ -242,15 +242,13 @@ class _FileStageState extends State<FileStage> {
     final note = Type.small.copyWith(color: palette.muted);
     return [
       _Sides(
-        left: Opacity(
-          opacity: can.trashed ? 0.7 : 1,
-          child: Deck(
-            versions: versions,
-            at: at,
-            says: (version) =>
-                '${shortDay(version.recordedMs, now)} · ${sized(version.size)}',
-            onPick: pick,
-          ),
+        left: Deck(
+          versions: versions,
+          at: at,
+          faded: can.trashed,
+          says: (version) =>
+              '${shortDay(version.recordedMs, now)} · ${sized(version.size)}',
+          onPick: pick,
         ),
         right: Column(
           crossAxisAlignment: CrossAxisAlignment.start,

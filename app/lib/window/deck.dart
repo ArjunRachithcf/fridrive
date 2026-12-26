@@ -18,6 +18,7 @@ class Deck extends StatefulWidget {
     required this.at,
     required this.says,
     required this.onPick,
+    this.faded = false,
   });
 
   final List<VersionEntry> versions;
@@ -28,6 +29,9 @@ class Deck extends StatefulWidget {
   /// What the sheet of one says under its name.
   final String Function(VersionEntry version) says;
   final void Function(int at) onPick;
+
+  /// Whether the File is in the Trash.
+  final bool faded;
 
   static const height = 352.0;
   static const _width = 208.0;
@@ -145,6 +149,7 @@ class _DeckState extends State<Deck> {
               version.path,
               width: width,
               says: widget.says(version),
+              faded: widget.faded,
             ),
           ),
         ),

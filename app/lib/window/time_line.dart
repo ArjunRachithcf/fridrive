@@ -58,6 +58,11 @@ class _TimeLineState extends State<TimeLine> {
   var _focused = false;
   var _dragging = false;
   var _places = const <double>[];
+  var _starts = const <double>[];
+
+  /// What they were laid out for: as a File can have thousands of Versions,
+  /// not again for each one gone to.
+  (List<VersionEntry>, DateTime, double, double)? _laidFor;
 
   /// The least room of a mark, so that each can be told apart and hit.
   static const _each = 22.0;
@@ -186,8 +191,19 @@ class _TimeLineState extends State<TimeLine> {
     final last = widget.versions.length - 1;
     return LayoutBuilder(
       builder: (context, room) {
-        final (starts, places) = _lay(room.maxWidth, scaler.scale(96));
-        _places = places;
+        final laid = (
+          widget.versions,
+          widget.now,
+          room.maxWidth,
+          scaler.scale(96),
+        );
+        if (laid != _laidFor) {
+          _laidFor = laid;
+          final (starts, places) = _lay(laid.$3, laid.$4);
+          _starts = starts;
+          _places = places;
+        }
+        final starts = _starts, places = _places;
         final ring =
             _focused &&
             FocusManager.instance.highlightMode ==
@@ -324,7 +340,10 @@ class _TrackPainter extends CustomPainter {
           ..color = palette.edge
           ..style = PaintingStyle.stroke,
       );
+    // Only those in sight, of what may be thousands.
+    final seen = canvas.getLocalClipBounds();
     for (final x in places) {
+      if (x < seen.left - 9 || x > seen.right + 9) continue;
       final center = Offset(x, size.height / 2);
       canvas
         ..drawCircle(center, 9, Paint()..color = palette.panelSolid)

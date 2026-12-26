@@ -108,6 +108,7 @@ class Sheet extends StatelessWidget {
     this.says,
     this.badge,
     this.flat = false,
+    this.faded = false,
   });
   final WirePath path;
   final double width;
@@ -124,6 +125,10 @@ class Sheet extends StatelessWidget {
   /// Whether it lies among many, and casts only a small shadow.
   final bool flat;
 
+  /// Whether its paper is faded, as that of a File in the Trash. Its words
+  /// are not.
+  final bool faded;
+
   @override
   Widget build(BuildContext context) {
     final name = nameOf(path);
@@ -138,7 +143,11 @@ class Sheet extends StatelessWidget {
         width: width,
         height: height ?? width / 0.74,
         child: CustomPaint(
-          painter: _SheetPainter(Look.of(context).palette, flat: flat),
+          painter: _SheetPainter(
+            Look.of(context).palette,
+            flat: flat,
+            faded: faded,
+          ),
           child: Padding(
             padding: EdgeInsets.all(12 * scale),
             child: Column(
@@ -181,11 +190,11 @@ class Sheet extends StatelessWidget {
                     says,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12.5,
                       height: 1.28,
-                      color: Palette.paperMuted,
-                      fontFeatures: [FontFeature.tabularFigures()],
+                      color: faded ? Palette.paperText : Palette.paperMuted,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
@@ -265,9 +274,15 @@ class _SignPainter extends CustomPainter {
 }
 
 class _SheetPainter extends CustomPainter {
-  const _SheetPainter(this.palette, {required this.flat});
+  const _SheetPainter(this.palette, {required this.flat, required this.faded});
   final Palette palette;
   final bool flat;
+  final bool faded;
+
+  /// [paper] with the sky it stands in showing through.
+  Color _of(Color paper) => faded
+      ? Color.alphaBlend(paper.withValues(alpha: 0.7), palette.clear.top)
+      : paper;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -290,11 +305,11 @@ class _SheetPainter extends CustomPainter {
       );
     }
     canvas
-      ..drawRRect(sheet, Paint()..color = palette.paper)
+      ..drawRRect(sheet, Paint()..color = _of(palette.paper))
       ..drawRRect(
         sheet.deflate(0.5),
         Paint()
-          ..color = palette.paperEdge
+          ..color = _of(palette.paperEdge)
           ..style = PaintingStyle.stroke,
       )
       ..save()
@@ -305,7 +320,7 @@ class _SheetPainter extends CustomPainter {
           ..lineTo(size.width, fold)
           ..lineTo(size.width - fold, fold)
           ..close(),
-        Paint()..color = palette.paperEdge,
+        Paint()..color = _of(palette.paperEdge),
       )
       ..restore();
   }
@@ -325,7 +340,7 @@ class _SheetPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_SheetPainter old) =>
-      palette != old.palette || flat != old.flat;
+      palette != old.palette || flat != old.flat || faded != old.faded;
 }
 
 /// Keys that do something, as on a keyboard.
