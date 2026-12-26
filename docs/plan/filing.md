@@ -59,7 +59,7 @@ Out: mail, the share sheet, Paperless, Apple Photos, embeddings and search by me
 | F8 | Spike: which model, and when is it sure | S | F7, Arjun's labelled documents | F10 |
 | F9 | Documents from unknown senders are filed with the model | L | F4, F5, F8 | F10 |
 | F10 | A Category has its own Rule | L | F1; honest counting of Copies (closed-beta plan); #276 merged | F2 to F9 |
-| F11 | The app: To check in Review, Filings and Undo in This week, Rules per Category | M | F4, F5, F10 | F9 |
+| F11 | The app: To check in Questions, Filings and Undo in This week, Rules per Category | M | F4, F5, F10 | F9 |
 | F12 | Spike: Apple Vision and PDFKit through a Swift helper | S | none | all |
 
 DU1 to DU8 are the tickets of `docs/plan/duplicates.md`. Its DU3 needs F1 and F4.
@@ -167,7 +167,7 @@ To file it: fri file <path> --category <Category> --subject <text> [--sender <te
 4. **Known sender** (`SenderOf`), a date found, and the newest two Filings by the person for that sender agree on Category, Subcategory and subject: FriDrive files it with those and the document's own date, by the move of F1, recording `FileMoved` and `Filed { by: FriDrive { action, sure: true } }` in one write.
 5. **Known sender, but no date, fewer than two Filings by the person, or they disagree**: the file is moved to `<Managed area>/To check/<its own name>` and `Proposed { file, action, from, category, subcategory, date, sender, subject, moved: true }` is recorded with what is known (each field optional), taken from the newest Filing by the person for that sender.
 6. **Unknown sender**: nothing is moved and nothing is asked. `fri inbox` counts them: `12 PDFs from senders FriDrive does not know. File one by hand (fri file) and the next from that sender is filed for you.` F9 changes this case.
-7. **The Review queue.** The `review` reply's `questions` becomes a list of tagged kinds: `same_path` (today's fields, unchanged) and `to_check { id, file, path, from, proposed…, seen }`. In this pull request `wire.dart` reads the tagged list, the Review screen leaves out kinds it does not show yet, and Rust and Dart raise the newest and the oldest protocol version together. `fri review` shows:
+7. **The Review queue.** The `review` reply's `questions` becomes a list of tagged kinds: `same_path` (today's fields, unchanged) and `to_check { id, file, path, from, proposed…, seen }`. In this pull request `wire.dart` reads the tagged list, the app's Questions leaves out kinds it does not show yet, and Rust and Dart raise the newest and the oldest protocol version together. `fri review` shows:
 
 ```
 To check: /home/u/Paperwork/To check/scan_0042.pdf   (from /home/u/Downloads)
@@ -401,13 +401,13 @@ The command refuses a folder that is inside a git work tree (any folder above it
 
 ---
 
-## F11: The app: To check in Review, Filings and Undo in This week, Rules per Category
+## F11: The app: To check in Questions, Filings and Undo in This week, Rules per Category
 
 **Problem.** The app shows none of this; #259 left Filing out until it exists.
 
-**Where.** `app/lib/window/review.dart`, `this_week.dart`, the Rules screen of #276, `app/lib/agent/wire.dart`.
+**Where.** `app/lib/window/questions.dart`, `question_stage.dart`, `this_week.dart`, `rules.dart`, `app/lib/agent/wire.dart`.
 
-**Behaviour.** Review shows a `to_check` question: the document's name, where it came from, the proposal with each field editable (Category from a list, date, sender, subject), and the buttons **File it** and **Not paperwork**. This week lists the Actions of the last 30 days ("Filed: <name> under <Category>") each with **Undo**, and the count of documents left in Inbox locations. The Rules screen lists Categories below the Library's Rule, each with "as the Library" or its own Rule, edited with the same tiles and the same effect-before-saving as #276. Setting up the Managed area and Inbox locations stays in `fri` for the beta; the screens say so in one line when there is none. All states, keyboard use and AA contrast as in #259; sample data is fictional.
+**Behaviour.** Questions shows a `to_check` question: the document's name, where it came from, the proposal with each field editable (Category from a list, date, sender, subject), and the buttons **File it** and **Not paperwork**. This week lists the Actions of the last 30 days ("Filed: <name> under <Category>") each with **Undo**, and the count of documents left in Inbox locations. Rules lists Categories below the Library's Rule, each with "as the Library" or its own Rule, edited with the same choices and the same effect-before-saving as #276. Setting up the Managed area and Inbox locations stays in `fri` for the beta; the screens say so in one line when there is none. All states, keyboard use and AA contrast as in #259; sample data is fictional.
 
 **Acceptance.**
 

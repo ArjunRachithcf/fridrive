@@ -76,7 +76,7 @@ DriveItem { id, parent, name, kind: "file" | "folder", size, modified_ms, versio
 
 **R6. Git repos.** A File is in a git repo when a folder above it in the Library's paths holds an entry named `.git`. Such a File is writable in the Drive only on a Device that holds it; elsewhere it and every folder in the repo are read-only (`git_repo`).
 
-**R7. Conflicts.** There is one rule: every save is a Version, and the File's newest Version is the one the Catalog orders last (ADR 0003). An edit made in a Drive against a Version that is no longer the newest is still recorded; the other edit stays in the File's history, where the app's History screen restores it. Nothing is asked and nothing is merged.
+**R7. Conflicts.** There is one rule: every save is a Version, and the File's newest Version is the one the Catalog orders last (ADR 0003). An edit made in a Drive against a Version that is no longer the newest is still recorded; the other edit stays in the File's history, where the app's Files restores it. Nothing is asked and nothing is merged.
 
 **R8. Where the Drive's files are.** `<home>/drive/` on Linux. On a Mac the app gives the Agent the app group container when the Drive is turned on (`drive_set`), and the Agent uses `<group container>/drive/` and listens on a second socket `<group container>/agent.sock`, mode 0600, which answers only `hello` and the `drive_*`, `pin`, `unpin` and `remove_download` calls; any other call there is refused with `Reason::NotOnThisSocket`. Below it: `contents/` (Versions written out for the Mac, removed once handed over or at the Agent's start), `staging/` (writes under way), and `<home>/drive.sqlite` (Pins, folders made empty, Files not yet settled, ticket DR6), which stays in the home.
 
@@ -460,13 +460,13 @@ The first complete slice on Linux is DR1, DR2, DR3. On the Mac it is DR1, DR2, D
 
 **Problem.** The app does not know the Drive.
 
-**Where.** `app/lib/window` (a Drive part in the Devices screen, beside this Device; `history.dart` and `file_parts.dart` for a File's actions), `app/lib/agent`, the names test. The app says "copies" and "this Mac" or "this computer", as it does today.
+**Where.** `app/lib/window` (a Drive part in Places, in the field of this Device; `file_stage.dart` and `file_parts.dart` for a File's actions), `app/lib/agent`, the names test. The app says "copies" and "this Mac" or "this computer", as it does today.
 
 **Decided behaviour.**
 
-- This Device's card gains "In your file manager": Linux: a switch "Show the Library as a folder", the folder's path with "Open", and when not running the Agent's `why` in plain words (for the missing helper: "The Drive needs FUSE. Install the package fuse3, then turn this on again."). Mac: DR8's switch and words.
-- A File's screen gains, when the File does not live on this Device: "Keep on this Mac" / "Keep on this computer" (a Pin; shows "Kept on this Mac" with "Stop keeping"), and "Remove download" when downloaded, with the Agent's refusal in words: "The Rule needs this copy. Add a place for copies, or wait until its other copies are made." / "Open now." A folder in Search offers the same two, with the counts of DR4.
-- After a delete made in a Drive, the History screen of the File shows it in the Trash with "Put back", as today.
+- This Device's field in Places gains "In your file manager": Linux: a switch "Show the Library as a folder", the folder's path with "Open", and when not running the Agent's `why` in plain words (for the missing helper: "The Drive needs FUSE. Install the package fuse3, then turn this on again."). Mac: DR8's switch and words.
+- A File's screen gains, when the File does not live on this Device: "Keep on this Mac" / "Keep on this computer" (a Pin; shows "Kept on this Mac" with "Stop keeping"), and "Remove download" when downloaded, with the Agent's refusal in words: "The Rule needs this copy. Add a place for copies, or wait until its other copies are made." / "Open now." A folder in Files offers the same two, with the counts of DR4.
+- After a delete made in a Drive, the File's stage in Files shows it in the Trash with "Put back", as today.
 - Loading, failed and "the Agent is not running" states as every screen has; keyboard use.
 
 **Tests.** `app/test/window` against the app's fake Agent: the switch turns the Drive on and shows `why`; Pin and Remove download call the Agent and show each refusal; the names test.

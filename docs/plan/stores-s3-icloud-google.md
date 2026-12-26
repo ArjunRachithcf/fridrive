@@ -393,7 +393,7 @@ Added: `FriDrive now keeps Copies in <folder> in iCloud Drive (cloud, offsite). 
 
 **Problem.** The app adds a disk or Proton Drive (`app/lib/window/add_place.dart`); the new Stores can be added only from `fri`.
 
-**Where.** `app/lib/window/add_place.dart` (`DiskPanel`, the Proton panel and its sign-in are the models), `places.dart`, `place_row.dart`, `app/lib/agent/wire.dart` and `link.dart`, `app/lib/desktop/desktop.dart` (`protonPage`), the test that compares names with the Rust source. The app's words say "copies" and "places", as it does today.
+**Where.** `app/lib/window/add_place.dart` (`DiskPanel`, the Proton panel and its sign-in are the models), `places.dart`, `places_page.dart`, `app/lib/agent/wire.dart` and `link.dart`, `app/lib/desktop/desktop.dart` (`protonPage`), the test that compares names with the Rust source. The app's words say "copies" and "places", as it does today.
 
 **Decided behaviour.**
 
@@ -401,7 +401,7 @@ Added: `FriDrive now keeps Copies in <folder> in iCloud Drive (cloud, offsite). 
 - S3 panel: fields "Address" (endpoint), "Bucket", "Folder in the bucket (optional)", "Region (optional)", "Access key ID", "Secret access key" (hidden as typed, never kept in the app's state after the call ends, never announced to a screen reader). One question with three answers, none chosen at first, and "Add" disabled until one is: "Where is this bucket?" "At a storage provider" / "On my own NAS, at home" / "On my own NAS, in another building". Under it, one line for the answer chosen: "Counts as cloud, away from home." / "Counts as an external disk, at home." / "Counts as an external disk, away from home."
 - Google panel: as the Proton panel: "FriDrive keeps encrypted copies in a folder of your Google Drive. It can see only the files it makes itself." Field "The folder in Google Drive" (`FriDrive`). Sign-in opens the page the Agent tells, only if its host is `127.0.0.1` or `localhost` (the rule `protonPage` has for Proton's site). With `no_google_client`: "This build of FriDrive cannot sign in to Google Drive yet."
 - iCloud panel: "FriDrive keeps encrypted copies in a folder of your iCloud Drive. A copy counts once iCloud has uploaded it." Field "The folder in iCloud Drive" (`FriDrive`).
-- A place row shows each new kind with its place, and a Store with `store_no_access` offers "Give new keys" (S3) or "Sign in again" (Google).
+- A place's slab and field show each new kind with its place, and a Store with `store_no_access` offers "Give new keys" (S3) or "Sign in again" (Google).
 - Every panel has the busy, failed and cancelled states the Proton panel has, and its keyboard use.
 
 **Tests** (`app/test/window`, against the fake Agent the app's tests use): each panel adds; the S3 panel cannot add with no answer to its question; the secret is not in the widget tree after success or failure; a page on another host is not opened; the names test passes.

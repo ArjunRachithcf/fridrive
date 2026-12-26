@@ -98,7 +98,7 @@ class ThisWeek extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 14),
-              if (Beside.stacked(context, room)) ...[
+              if (stacked(context, room)) ...[
                 first,
                 const SizedBox(height: 14),
                 second,

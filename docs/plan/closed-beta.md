@@ -1283,7 +1283,7 @@ On a Mac, from the package of ticket 16 (and again from ticket 17's on a Mac or 
 5. File names with accents typed on the Mac (é as one letter and as letter plus accent), with emoji, and very long ones: recorded, listed by `fri files`, got back with `fri get` under the same name, and the same File on a Linux Device.
 6. Sleep for a night with the lid closed, then wake: `fri status` shows syncs and Stores catching up within minutes.
 7. An external disk Store: unplug it while Copies are put, plug it back the next day.
-8. The app: every screen in light and dark, with VoiceOver on for the Devices screen and one removal, and with "Reduce transparency" on.
+8. The app: every screen in light and dark, with VoiceOver on for Places and one removal, and with "Reduce transparency" on.
 9. A scripted file with the executable bit, restored after ticket 12: runs.
 10. Removing FriDrive as the guide says: nothing of it runs, the Library's folder is still there.
 

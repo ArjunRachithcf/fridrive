@@ -10,11 +10,9 @@ class Palette {
     required this.brightness,
     required this.text,
     required this.muted,
-    required this.disabled,
     required this.edge,
     required this.accent,
     required this.accentStrong,
-    required this.accentSoft,
     required this.onAccent,
     required this.button,
     required this.buttonHover,
@@ -22,7 +20,6 @@ class Palette {
     required this.hover,
     required this.selected,
     required this.good,
-    required this.goodSoft,
     required this.warn,
     required this.warnSoft,
     required this.bad,
@@ -63,15 +60,15 @@ class Palette {
 
   final Brightness brightness;
 
-  /// Words: the main ones, the quieter ones, and those of what is turned off.
-  final Color text, muted, disabled;
+  /// Words: the main ones and the quieter ones.
+  final Color text, muted;
 
   /// The boundary of something to type in.
   final Color edge;
 
-  /// The blue of the one thing to do, the same pressed or pointed at, and as
-  /// a ground for words; [onAccent] goes on the first two.
-  final Color accent, accentStrong, accentSoft, onAccent;
+  /// The blue of the one thing to do, and the same pressed or pointed at;
+  /// [onAccent] goes on both.
+  final Color accent, accentStrong, onAccent;
 
   /// Every other button.
   final Color button, buttonHover, onButton;
@@ -79,8 +76,8 @@ class Palette {
   /// Over what is pointed at, and under what is picked.
   final Color hover, selected;
 
-  /// Well, waiting and in trouble, each also as a ground for words.
-  final Color good, goodSoft, warn, warnSoft, bad, badSoft;
+  /// Well, waiting and in trouble; the last two also as a ground for words.
+  final Color good, warn, warnSoft, bad, badSoft;
 
   /// What is typed on; also words on [bad].
   final Color surface;
@@ -135,11 +132,9 @@ class Palette {
       brightness: brightness,
       text: ink,
       muted: soft,
-      disabled: soft,
       edge: soft,
       accent: loud ? ink : accent,
       accentStrong: loud ? soft : accentStrong,
-      accentSoft: faint,
       onAccent: loud ? ground : onAccent,
       button: loud ? faint : button,
       buttonHover: loud ? line : buttonHover,
@@ -147,7 +142,6 @@ class Palette {
       hover: ink.withValues(alpha: 0.1),
       selected: faint,
       good: ink,
-      goodSoft: faint,
       warn: ink,
       warnSoft: faint,
       bad: ink,
@@ -191,11 +185,9 @@ class Palette {
     brightness: Brightness.light,
     text: Color(0xFF17171A),
     muted: Color(0xFF5B5B62),
-    disabled: Color(0xFF8A8A91),
     edge: Color(0xFF6C6C75),
     accent: Color(0xFF2F5FB0),
     accentStrong: Color(0xFF274F94),
-    accentSoft: Color(0xFFDFE7F5),
     onAccent: Color(0xFFFFFFFF),
     button: Color(0xFF17171A),
     buttonHover: Color(0xFF33343B),
@@ -203,7 +195,6 @@ class Palette {
     hover: Color.fromRGBO(23, 23, 26, 0.06),
     selected: Color.fromRGBO(47, 95, 176, 0.14),
     good: Color(0xFF207E5F),
-    goodSoft: Color(0xFFE2EFEA),
     warn: Color(0xFFAD5700),
     warnSoft: Color(0xFFF7EADA),
     bad: Color(0xFF782611),
@@ -308,11 +299,9 @@ class Palette {
     brightness: Brightness.dark,
     text: Color(0xFFF2F1EE),
     muted: Color(0xFFA5A5AD),
-    disabled: Color(0xFF74747C),
     edge: Color(0xFF7B7B84),
     accent: Color(0xFF8FB2F0),
     accentStrong: Color(0xFFA9C4F5),
-    accentSoft: Color(0xFF1C2942),
     onAccent: Color(0xFF0E1220),
     button: Color(0xFFF2F1EE),
     buttonHover: Color(0xFFFFFFFF),
@@ -320,7 +309,6 @@ class Palette {
     hover: Color.fromRGBO(255, 255, 255, 0.07),
     selected: Color.fromRGBO(143, 178, 240, 0.18),
     good: Color(0xFF15A4C1),
-    goodSoft: Color(0xFF0F282E),
     warn: Color(0xFFE57300),
     warnSoft: Color(0xFF33200C),
     bad: Color(0xFFF06570),
@@ -554,7 +542,6 @@ abstract final class Motion {
   static const travel = Duration(milliseconds: 900);
 
   static const out = Cubic(0.2, 0.8, 0.2, 1);
-  static const inOut = Cubic(0.6, 0, 0.4, 1);
 
   /// Past its end a little, and back: for what is picked up.
   static const spring = Cubic(0.3, 1.3, 0.5, 1);
