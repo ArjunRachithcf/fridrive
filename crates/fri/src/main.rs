@@ -2378,6 +2378,13 @@ fn next_step(alert: &Alert, status: &Status) -> String {
         (AlertKind::CatalogCopyFailing, _) => {
             ": check that the Store has room and that it can be written to".into()
         }
+        // Nothing to run: what helps is to keep what is there.
+        (AlertKind::CopiesUnchecked, _) => {
+            ". Keep what is in the Store, and put back what was deleted from it, as from Proton \
+             Drive's trash. If you still have a file that `fri rules` lists as short, save it \
+             again in its folder"
+                .into()
+        }
         (AlertKind::StoreUnreached, Some(store)) => {
             format!(": `fri store remove --lost {store}`")
         }
@@ -2736,12 +2743,26 @@ fn render_store(out: &mut String, store: &StoreStatus) {
             out.push_str(&format!("; {n} {copies} to put{now}"));
         }
     }
-    match store.copies_waiting {
+    // Those that cannot be checked wait too, and are said with why.
+    let unchecked = store.unchecked.as_ref();
+    let waiting = (store.copies_waiting).saturating_sub(unchecked.map_or(0, |u| u.copies));
+    match waiting {
         0 => {}
         1 => out.push_str("; 1 Copy there counts once it holds the Catalog that reads it"),
         n => out.push_str(&format!(
             "; {n} Copies there count once it holds the Catalog that reads them"
         )),
+    }
+    if let Some(u) = unchecked {
+        let (copies, do_not, they) = match u.copies {
+            1 => ("1 Copy".to_owned(), "does not", "it"),
+            n => (format!("{n} Copies"), "do not", "they"),
+        };
+        out.push_str(&format!(
+            "; {copies} there cannot be checked since {}, and {do_not} count until {they} can: {}",
+            shown_time(u.since_ms),
+            u.why
+        ));
     }
     out.push_str(&store_failing(store));
     if let Some(ms) = store.failing.as_ref().and_then(|f| f.retry_ms) {
@@ -2958,6 +2979,37 @@ mod tests {
         assert!(store("unchecked").ends_with(&unchecked));
         let unusable = format!("; cannot be used since {since}: a read error\n");
         assert!(store("not_there").ends_with(&unusable));
+    }
+
+    #[test]
+    fn copies_that_cannot_be_checked_are_said_apart_from_those_that_wait() {
+        let store = |waiting: u64, unchecked: u64| {
+            let mut out = String::new();
+            let store = serde_json::from_value(serde_json::json!({
+                "id": "b", "kind": "local_disk", "path": "/media/b", "media": "external_disk",
+                "copies_waiting": waiting,
+                "unchecked": {"copies": unchecked, "since_ms": 0, "why": "damaged"},
+            }));
+            render_store(&mut out, &store.unwrap());
+            out
+        };
+        let since = shown_time(0);
+        let start = "/media/b (local disk, external disk): no Copies yet";
+        assert_eq!(
+            store(1, 1),
+            format!(
+                "{start}; 1 Copy there cannot be checked since {since}, and does not count \
+                 until it can: damaged\n"
+            )
+        );
+        assert_eq!(
+            store(14, 12),
+            format!(
+                "{start}; 2 Copies there count once it holds the Catalog that reads them; \
+                 12 Copies there cannot be checked since {since}, and do not count until they \
+                 can: damaged\n"
+            )
+        );
     }
 
     #[test]

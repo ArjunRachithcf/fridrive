@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     AllVersions, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, HeldIn, LastCopies,
-    LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, Rule, StoreId, StoreKind,
-    StoreRecord, Stores, VersionById, VersionId, VersionIds, Waiting,
+    LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, RecordedBy, Rule,
+    StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, VersionIds, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -1050,6 +1050,100 @@ async fn held_in_tells_which_versions_a_store_holds_a_copy_of() {
     }))
     .unwrap();
     assert_eq!(held, HashSet::from([kept]));
+}
+
+/// A Copy recorded lost and there again in one go, as when no Catalog Copy
+/// in its Store that reads explains it any more, waits as a new one does, on
+/// every Device, and is this Device's to explain from then on.
+#[tokio::test]
+async fn a_counted_copy_recorded_lost_and_there_again_waits_on_every_device() {
+    let open = |n| {
+        let key = DeviceKey::from_bytes(&[n; 32]);
+        (
+            key.device(),
+            Catalog::open(Db::Memory, LIBRARY, key, Arc::new(FixedClock)).unwrap(),
+        )
+    };
+    let ((lost, theirs), (device, catalog)) = (open(1), open(2));
+    let sync = async |from: &Catalog, to: &Catalog| {
+        let ops = from.ops_after(&to.frontier().unwrap()).unwrap();
+        to.merge(ops).await.unwrap();
+    };
+    let approved = || {
+        let approve = |device| Fact::DeviceApproved { device };
+        vec![approve(lost), approve(device)]
+    };
+    record(&theirs, approved()).await.unwrap();
+    record(&catalog, approved()).await.unwrap();
+    let (_, version) = file_with_a_version(&theirs, "/home/u/tax.pdf").await;
+    let store = StoreId::new();
+    let path = PathBuf::from("/media/backup");
+    let kind = StoreKind::LocalDisk {
+        device: lost,
+        path: path.clone(),
+    };
+    let there = Fact::CopyAdded { version, store };
+    record(
+        &theirs,
+        vec![Fact::StoreAdded { store, kind }, there.clone()],
+    )
+    .await
+    .unwrap();
+    map_waiting(&theirs).await;
+    sync(&theirs, &catalog).await;
+    let reached = Fact::StoreReached {
+        store,
+        device,
+        path,
+    };
+    record(&catalog, vec![reached]).await.unwrap();
+    let placed = |c: &Catalog| {
+        let [p] = &c.read(Placements).unwrap()[..] else {
+            panic!("not one Version")
+        };
+        (p.stores.len(), p.unmapped.len())
+    };
+    let by = |device, held| {
+        catalog
+            .read(RecordedBy {
+                store,
+                device,
+                held,
+            })
+            .unwrap()
+    };
+    assert_eq!(placed(&catalog), (1, 0));
+    assert_eq!(
+        (by(lost, true), by(device, true)),
+        ([version].into(), HashSet::new())
+    );
+
+    let gone = Fact::CopyLost { version, store };
+    record(&catalog, vec![gone, there]).await.unwrap();
+    sync(&catalog, &theirs).await;
+    for c in [&catalog, &theirs] {
+        assert_eq!(placed(c), (0, 1));
+    }
+    assert_eq!(
+        (by(lost, true), by(device, true)),
+        (HashSet::new(), [version].into())
+    );
+
+    // Once a Catalog Copy there reads it again it counts, on every Device.
+    map_waiting(&catalog).await;
+    sync(&catalog, &theirs).await;
+    for c in [&catalog, &theirs] {
+        assert_eq!(placed(c), (1, 0));
+    }
+
+    // Lost for good, it is by the word of the Device that says so.
+    let gone = Fact::CopyLost { version, store };
+    record(&catalog, vec![gone]).await.unwrap();
+    assert_eq!(by(device, true), HashSet::new());
+    assert_eq!(
+        (by(lost, false), by(device, false)),
+        (HashSet::new(), [version].into())
+    );
 }
 
 /// Records that every Copy waiting in `catalog` holds its Catalog Copy

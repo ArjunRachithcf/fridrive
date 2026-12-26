@@ -265,7 +265,7 @@ pub fn padded(len: usize) -> usize {
 /// has a part missing, damaged or not sealed with `library_key` is passed
 /// over for the one before it, and said so in [`Found::passed_over`], as
 /// is a Vault none of whose generations opens; changes left out are said
-/// so in [`Found::left_out`].
+/// so in [`Found::left_out`]. [`Found::unread`] says both by Vault.
 /// Fails when the Store cannot be read, or with [`Error::NoCatalogCopy`]
 /// when it holds parts of Catalog Copies and none opens: the key is wrong, no Copy is whole, or the Store
 /// changed them all.
@@ -276,46 +276,76 @@ pub fn padded(len: usize) -> usize {
 /// nothing is forged, but the changes after the ones read are missing
 /// until another Store or Device gives them.
 pub fn catalog_copies(store: &dyn Store, library_key: &[u8; 32]) -> Result<Found> {
+    let (found, none) = readable_catalog_copies(store, library_key)?;
+    match none {
+        Some(why) => Err(Error::NoCatalogCopy(why)),
+        None => Ok(found),
+    }
+}
+
+/// What [`catalog_copies`] finds, and, where the Store holds parts of Catalog
+/// Copies and none opens, why, which is no failure here. Only a failing Store
+/// is one.
+pub fn readable_catalog_copies(
+    store: &dyn Store,
+    library_key: &[u8; 32],
+) -> Result<(Found, Option<String>)> {
     let mut found = Found::default();
     let mut unreadable = None;
     let held = held(store)?;
     for (writer, generations) in &held {
+        // What of this Vault's did not read, the newest first, but for a
+        // Copy with parts missing only where that is all: a writer that
+        // stopped leaves one, for which no Copy ever counted (#197).
+        let mut unread: Option<(bool, String)> = None;
+        let mut note = |whole: bool, why: &str| {
+            if unread.as_ref().is_none_or(|(was, _)| whole && !was) {
+                unread = Some((whole, why.to_owned()));
+            }
+        };
         let mut read = false;
         for (g, steps) in generations.iter().rev() {
             let why = match read_generation(store, library_key, steps)? {
                 Ok(Some((copy, left_out))) => {
                     found.copies.push(copy);
                     if let Some((step, why)) = left_out {
-                        found.left_out.push(format!(
+                        let why = format!(
                             "Catalog Copy {g} of Vault {writer} is read without its \
                              changes from {step} on: change {step} {why}"
-                        ));
+                        );
+                        note(true, &why);
+                        found.left_out.push(why);
                     }
                     read = true;
                     break;
                 }
-                Ok(None) => "has parts missing".to_owned(),
+                Ok(None) => {
+                    let why = format!("Catalog Copy {g} of Vault {writer} has parts missing");
+                    note(false, &why);
+                    found.passed_over.push(why);
+                    continue;
+                }
                 Err(why) => {
                     unreadable = Some(why.clone());
                     why
                 }
             };
-            found
-                .passed_over
-                .push(format!("Catalog Copy {g} of Vault {writer} {why}"));
+            let why = format!("Catalog Copy {g} of Vault {writer} {why}");
+            note(true, &why);
+            found.passed_over.push(why);
         }
         if !read {
             found
                 .passed_over
                 .push(format!("Vault {writer} has no readable Catalog Copy"));
         }
+        if let Some((_, why)) = unread {
+            found.unread.insert(writer.clone(), why);
+        }
     }
-    if found.copies.is_empty() && !held.is_empty() {
-        return Err(Error::NoCatalogCopy(unreadable.unwrap_or_else(|| {
-            "the Store holds no whole Catalog Copy".to_owned()
-        })));
-    }
-    Ok(found)
+    let none = (found.copies.is_empty() && !held.is_empty())
+        .then(|| unreadable.unwrap_or_else(|| "the Store holds no whole Catalog Copy".to_owned()));
+    Ok((found, none))
 }
 
 /// The change log of every generation of every Catalog Copy in `store`
@@ -347,18 +377,11 @@ pub struct Found {
     /// its writer stopped while adding them, said in words. What the Copy
     /// gives is right, but older than its writer's Catalog.
     pub left_out: Vec<String>,
-}
-
-impl Found {
-    /// What of `passed_over` is of other Vaults than `vault`.
-    pub fn passed_over_of_others(&self, vault: &[u8; 16]) -> Vec<String> {
-        // Each names its Vault.
-        let own = hex(vault);
-        (self.passed_over.iter())
-            .filter(|why| !why.contains(&own))
-            .cloned()
-            .collect()
-    }
+    /// The Vaults, by id in hex, of which a Catalog Copy, or a change of
+    /// one, was passed over or left out, each with why in words, that of
+    /// the newest which was once whole where there is one: their maps may
+    /// lack packs of theirs that the Store holds.
+    pub unread: BTreeMap<String, String>,
 }
 
 /// Every part of a Catalog Copy that `store` holds.

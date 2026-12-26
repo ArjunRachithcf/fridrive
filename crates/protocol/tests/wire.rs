@@ -497,6 +497,37 @@ fn a_damaged_vault_alert_goes_as_its_kind_and_numbers_and_reads_without_them() {
 }
 
 #[test]
+fn copies_that_cannot_be_checked_go_with_their_store_and_alert() {
+    let store = json!({
+        "id": "b", "kind": "local_disk", "path": "/media/b", "media": "external_disk",
+    });
+    let mut read: fridrive_protocol::StoreStatus = serde_json::from_value(store.clone()).unwrap();
+    assert_eq!(read.unchecked, None);
+    read.unchecked = Some(fridrive_protocol::Unchecked {
+        copies: 3,
+        since_ms: 1,
+        why: "why".into(),
+    });
+    let sent = serde_json::to_value(&read).unwrap();
+    assert_eq!(
+        sent["unchecked"],
+        json!({"copies": 3, "since_ms": 1, "why": "why"})
+    );
+    assert_eq!(
+        serde_json::from_value::<fridrive_protocol::StoreStatus>(sent).unwrap(),
+        read
+    );
+    let alert = json!({
+        "id": "copies_unchecked:b", "kind": "copies_unchecked", "what": "w", "since_ms": 1,
+        "why": "y", "store": "b", "data": {"unchecked": 3},
+    });
+    let read: fridrive_protocol::Alert = serde_json::from_value(alert.clone()).unwrap();
+    assert_eq!(read.kind, fridrive_protocol::AlertKind::CopiesUnchecked);
+    assert_eq!(read.data.unchecked, Some(3));
+    assert_eq!(serde_json::to_value(&read).unwrap(), alert);
+}
+
+#[test]
 fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
     let of = |of: CostOf| serde_json::to_value(of).unwrap();
     assert_eq!(of(CostOf::Device("ab".into())), json!({"device": "ab"}));

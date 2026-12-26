@@ -497,7 +497,8 @@ impl Agent {
     }
 
     /// The Alerts, the most pressing first: this Device's Stores failing,
-    /// refusing its Catalog Copy, or unreached for long, its Vault damaged
+    /// refusing its Catalog Copy, holding Copies that cannot be checked, or
+    /// unreached for long, its Vault damaged
     /// and not mended, and the Rule when the Stores cannot
     /// meet it, whose `unmeetable` is given.
     fn alerts(
@@ -551,6 +552,38 @@ impl Agent {
                         ),
                         store: Some(s.store.to_string()),
                         data: AlertData::default(),
+                    })
+                }),
+        );
+        // Only this Device checks its own Stores.
+        alerts.extend(
+            (stores.iter())
+                .filter(|s| s.kind.device() == library.device)
+                .filter_map(|s| {
+                    let unchecked = library.health.unchecked_alert(s.store)?;
+                    let copies = match unchecked.copies {
+                        1 => "1 Copy".to_owned(),
+                        n => format!("{n} Copies"),
+                    };
+                    Some(Alert {
+                        id: format!("copies_unchecked:{}", s.store),
+                        kind: AlertKind::CopiesUnchecked,
+                        what: format!("{copies} in {} cannot be checked", store_name(&s.kind)),
+                        since_ms: unchecked.since_ms,
+                        why: format!(
+                            "the Catalog Copy there that says which packs they need does not \
+                             read ({}). Such Copies do not count until it does; what the Rule lacks \
+                             without them is copied again after a day, from another Copy where \
+                             there is one. Nothing there is deleted. If something was deleted \
+                             from that Store, as into Proton Drive's trash, putting it back may \
+                             end this",
+                            unchecked.why
+                        ),
+                        store: Some(s.store.to_string()),
+                        data: AlertData {
+                            unchecked: Some(unchecked.copies),
+                            ..AlertData::default()
+                        },
                     })
                 }),
         );
@@ -648,6 +681,7 @@ impl Agent {
                     last_copy_ms: last_copies.get(&s.store).copied(),
                     // Only this Device knows how its own Stores do.
                     failing: here.then(|| library.health.store(s.store)).flatten(),
+                    unchecked: here.then(|| library.health.unchecked(s.store)).flatten(),
                     media,
                     offsite,
                     own_disk,

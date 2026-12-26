@@ -1512,6 +1512,9 @@ pub struct StoreStatus {
     /// be short of the Rule meanwhile.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub copies_waiting: u64,
+    /// The Copies there that this Device cannot check, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<Unchecked>,
     /// Its kind of media, by its Store kind (ADR 0022), except a local-disk
     /// Store its Device found on that Device's own disk, which is a Device
     /// disk like the Vault (#193). The same on every Device.
@@ -1685,6 +1688,22 @@ pub struct Failing {
     pub retry_ms: Option<u64>,
 }
 
+/// The Copies in a Store that this Device cannot tell from Copies that lost
+/// their packs, as another Device's Catalog Copy there, or a change of it,
+/// which would say what their packs are, is damaged or not whole. The Store
+/// itself is used as ever (`StoreStatus::failing` says when it is not). They
+/// do not count, and are among `StoreStatus::copies_waiting`, until a check
+/// can tell them again; what the Rule lacks without them is copied again
+/// after a day, from another Copy where there is one (ADR 0012).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unchecked {
+    pub copies: u64,
+    /// Milliseconds since the Unix epoch.
+    pub since_ms: u64,
+    /// Which Catalog Copy does not read, and why, in English.
+    pub why: String,
+}
+
 /// Why a Store or another Device cannot be used. The Store or Device is
 /// the one whose status holds the `Failing`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1720,8 +1739,9 @@ pub enum FailingKind {
 /// that should go there have not, a Store there that refuses the Catalog
 /// Copy that reads its Copies, a Store not reached for long, a Rule
 /// the Library's Stores cannot meet, one Alert however many Files it
-/// leaves short (ADR 0022, P5), or Versions damaged in this Device's
-/// Vault and not mended (#201). A client shows it from `kind`, `store`
+/// leaves short (ADR 0022, P5), Versions damaged in this Device's
+/// Vault and not mended (#201), or Copies in a Store that cannot be checked
+/// (#360). A client shows it from `kind`, `store`
 /// and `data`; `what` and `why` say it in English for one that does not
 /// know the kind, and name no command to run (ADR 0026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1778,6 +1798,10 @@ pub enum AlertKind {
     /// them whole, or one that could not answer yet may. A pack mended
     /// has its Copies recorded again, and the Alert ends.
     VaultDamaged,
+    /// `AlertData::unchecked` Copies in `Alert::store` cannot be checked, for
+    /// over an hour, and so do not count (`StoreStatus::unchecked`); `why`
+    /// says which Catalog Copy there does not read.
+    CopiesUnchecked,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]
@@ -1812,6 +1836,9 @@ pub struct AlertData {
     /// yet may hold one, and it is mended once it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmended: Option<bool>,
+    /// `CopiesUnchecked`: how many Copies cannot be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<u64>,
 }
 
 impl AlertData {

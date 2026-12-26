@@ -20,7 +20,7 @@ mod proton;
 
 pub use catalog::{
     CatalogCopy, Found, Written, add_to_catalog, catalog_copies, catalog_packs_of_others,
-    every_catalog_copy, padded, put_catalog,
+    every_catalog_copy, padded, put_catalog, readable_catalog_copies,
 };
 pub use proton::{ProtonCli, ProtonDrive};
 

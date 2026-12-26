@@ -399,16 +399,21 @@ impl CatalogCopies {
         };
         let mut maps = vec![now.map.clone()];
         maps.extend(found.copies.into_iter().map(|c| c.map));
-        // A Copy this Device recorded a moment ago may not be listed yet by
-        // a Store whose listing lags: tried again at the next round.
-        let fresh = |w: &WaitingCopy| {
-            w.recorded_by == Some(self.device)
+        // A Copy this Device put a moment ago, in packs its own map knows, may
+        // not be listed yet by a Store whose listing lags: tried again at the
+        // next round. One it made wait as no check could tell it is not: the
+        // check that can asks for it (`Checked::reads_waiting`).
+        let all: Vec<&fridrive_vault::Version> = rest.iter().map(|(_, v)| v).collect();
+        let known = fridrive_vault::all_mapped_into(&all, own, |_| Some(u64::MAX));
+        let fresh = |w: &WaitingCopy, known: bool| {
+            known
+                && w.recorded_by == Some(self.device)
                 && now_ms().saturating_sub(w.recorded_ms) < FRESH.as_millis() as u64
         };
-        for ((w, _), read) in rest.iter().zip(read(&rest, &maps)) {
+        for (((w, _), read), known) in rest.iter().zip(read(&rest, &maps)).zip(known) {
             match read {
                 true => copies.push((w.version, w.recorded_ms)),
-                false if fresh(w) => {}
+                false if fresh(w, known) => {}
                 false => {
                     lock(&self.unread).insert((w.version, id, w.recorded_ms));
                 }

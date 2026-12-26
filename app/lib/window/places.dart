@@ -148,7 +148,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
               (status.unreached?.stores.any((held) => held.store == store.id) ??
                   false)
           ? Tone.trouble
-          : left
+          : left || store.unchecked != null
           ? Tone.waiting
           : store.lastCopyMs == null
           ? Tone.quiet
@@ -166,6 +166,8 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
       StoreStatus(:final failing?) => mid(
         whyAway(failing).replaceFirst(RegExp('^It (is )?'), ''),
       ),
+      StoreStatus(:final unchecked?) =>
+        '${copies(unchecked.copies)} not checked',
       StoreStatus(copiesToPut: > 0) => '${copies(store.copiesToPut)} to make',
       StoreStatus(lastCopyMs: null) => 'no copies yet',
       _ => 'last copy ${ago(store.lastCopyMs!, now)}',

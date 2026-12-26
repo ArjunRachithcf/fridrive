@@ -838,7 +838,9 @@ class _WaitingState extends State<_Waiting> {
         ),
         // Not so while a place is away.
         if (!status.copiesUnsure &&
-            status.stores.every((s) => s.failing == null))
+            status.stores.every(
+              (s) => s.failing == null && s.unchecked == null,
+            ))
           Text(
             'A file you just saved gets its copies within some minutes.',
             style: Type.small.copyWith(color: palette.muted),
