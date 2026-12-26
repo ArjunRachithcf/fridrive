@@ -18,7 +18,8 @@
 //! So is a Store there that has not taken a Catalog Copy for over
 //! `CATALOG_ALERT_AFTER` (an hour): the Copies put there since do not count
 //! (#197), and the Library cannot be recovered from it with the changes
-//! since.
+//! since. So are Copies in a Store that no check could tell for as long
+//! (`Health::left_unchecked`), which do not count either (#360).
 //!
 //! The file is written, off the async threads, when a failure starts,
 //! changes or ends, or its next try is set; a sync going through alone
@@ -32,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{DeviceId, MergeReport, Reason, StoreId};
-use fridrive_protocol::{Failing, FailingKind, HeldBack};
+use fridrive_protocol::{Failing, FailingKind, HeldBack, Unchecked};
 use serde::{Deserialize, Serialize};
 
 /// How often, at most, the times of the last syncs alone are written.
@@ -45,7 +46,8 @@ const SEEN_KEPT_EVERY: Duration = Duration::from_secs(10 * 60);
 const ALERT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a Store that is there refuses Catalog Copies before it is an
 /// Alert: past a few tries, as the Catalog Copies' waits grow to an hour
-/// at most (see `backoff`).
+/// at most (see `backoff`). As long do checks leave Copies in a Store that
+/// they cannot tell, past a few of them.
 /// `FRIDRIVE_CATALOG_ALERT_MS` overrides it.
 const CATALOG_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
@@ -106,6 +108,10 @@ struct Kept {
     /// Catalog Copy, by Store id.
     #[serde(default)]
     checks: BTreeMap<String, Outage>,
+    /// The Copies the last check of each Store that was done could not tell,
+    /// by Store id.
+    #[serde(default)]
+    unchecked: BTreeMap<String, Unchecked>,
 }
 
 /// Since when a Store there refuses Catalog Copies, and what it said last.
@@ -400,6 +406,41 @@ impl Health {
         self.change(|kept| kept.checks.remove(&store.to_string()).is_some())
     }
 
+    /// A check of `store` was done, but for `left`: how many Copies there it
+    /// could not tell, and why. Since when it could not is kept until one
+    /// tells them all, across restarts. Returns whether they are news.
+    pub fn left_unchecked(&self, store: StoreId, left: Option<(u64, String)>) -> bool {
+        let id = store.to_string();
+        self.change(|kept| {
+            let before = kept.unchecked.remove(&id);
+            let Some((copies, why)) = left else {
+                return false;
+            };
+            let news = before.is_none();
+            let since_ms = before.map_or_else(now_ms, |u| u.since_ms);
+            let unchecked = Unchecked {
+                copies,
+                since_ms,
+                why,
+            };
+            kept.unchecked.insert(id, unchecked);
+            news
+        })
+    }
+
+    /// The Copies in `store` that no check can tell now.
+    pub fn unchecked(&self, store: StoreId) -> Option<Unchecked> {
+        self.lock().unchecked.get(&store.to_string()).cloned()
+    }
+
+    /// Those of `unchecked`, when that is over `CATALOG_ALERT_AFTER` ago: an
+    /// Alert.
+    pub fn unchecked_alert(&self, store: StoreId) -> Option<Unchecked> {
+        let after = self.0.catalog_alert_after.as_millis() as u64;
+        self.unchecked(store)
+            .filter(|u| now_ms().saturating_sub(u.since_ms) >= after)
+    }
+
     /// Whether `device` is passed over when choosing which Device fetches a
     /// Version (ADR 0022, P4): it has not been heard of for over
     /// `ALERT_AFTER`, neither by a sync with this Device nor at `heard_ms`,
@@ -557,6 +598,7 @@ impl Health {
             kept.stores.retain(|id, _| keep.contains(id));
             kept.catalogs.retain(|id, _| keep.contains(id));
             kept.checks.retain(|id, _| keep.contains(id));
+            kept.unchecked.retain(|id, _| keep.contains(id));
         });
     }
 
@@ -631,7 +673,13 @@ impl Kept {
                 o.seen_ms = None;
                 o.noticed_ms = o.noticed_ms.map(|_| 0);
             }
-            (devices, stores, kept.catalogs.clone(), kept.checks.clone())
+            (
+                devices,
+                stores,
+                kept.catalogs.clone(),
+                kept.checks.clone(),
+                kept.unchecked.clone(),
+            )
         };
         failures(self) == failures(other)
     }
@@ -798,6 +846,35 @@ mod tests {
 
         assert!(health.check_went_through(store));
         assert_eq!(health.store(store), None);
+    }
+
+    #[test]
+    fn copies_left_unchecked_are_kept_since_the_first_until_a_check_leaves_none() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let store = StoreId::new();
+        let kept = serde_json::json!({"since_ms": 1, "copies": 3, "why": "damaged"});
+        std::fs::write(
+            &path,
+            serde_json::json!({"unchecked": {store.to_string(): kept}}).to_string(),
+        )
+        .unwrap();
+        let health = Health::open(path.clone());
+        assert_eq!(health.unchecked_alert(store).unwrap().since_ms, 1);
+        // Fewer, and for another reason: still the same.
+        assert!(!health.left_unchecked(store, Some((2, "half put".into()))));
+        let left = Health::open(path.clone()).unchecked_alert(store).unwrap();
+        assert_eq!((left.since_ms, left.copies), (1, 2));
+        assert_eq!(left.why, "half put");
+        // The Store itself is used as ever.
+        assert_eq!(health.store(store), None);
+
+        health.left_unchecked(store, None);
+        assert_eq!(Health::open(path).unchecked(store), None);
+        // Anew, it is no Alert at once.
+        assert!(health.left_unchecked(store, Some((1, "damaged".into()))));
+        assert_eq!(health.unchecked(store).unwrap().copies, 1);
+        assert_eq!(health.unchecked_alert(store), None);
     }
 
     #[test]

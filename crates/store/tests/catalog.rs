@@ -231,6 +231,8 @@ fn a_damaged_newest_catalog_copy_is_passed_over_for_the_one_before_it() {
     assert_eq!(found.copies, vec![copy(b"first")]);
     assert_eq!(found.passed_over.len(), 1, "{:?}", found.passed_over);
     assert!(found.passed_over[0].starts_with("Catalog Copy 2 "));
+    let unread = |why: &[String]| [(hex(&vault.id()), why[0].clone())].into();
+    assert_eq!(found.unread, unread(&found.passed_over));
 
     // The next put keeps the one that opens, not the damaged one, and does
     // not use the damaged one's names again: a Store giving back an old
@@ -475,6 +477,7 @@ fn changes_are_added_as_packs_of_their_own_and_read_back_after_the_whole_copy() 
             }],
             passed_over: vec![],
             left_out: vec![],
+            unread: Default::default(),
         }
     );
     // The Device and its Vault are gone.
@@ -554,6 +557,10 @@ fn a_change_that_does_not_open_is_left_out_with_every_one_after_it() {
         found.left_out[0].contains("without its changes from 2 on"),
         "{:?}",
         found.left_out
+    );
+    assert_eq!(
+        found.unread,
+        [(hex(&vault.id()), found.left_out[0].clone())].into()
     );
 
     // Once the Store no longer holds what the next change would follow,

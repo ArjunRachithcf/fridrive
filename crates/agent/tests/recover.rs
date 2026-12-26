@@ -17,7 +17,7 @@ use fridrive_protocol::{
     AlertKind, Approve, Client, ClientError, CostOf, FailingKind, Health, Reason, RpcError, Rule,
     Status, StoreEntry, StoreStatus, socket_path,
 };
-use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
+use fridrive_store::{CatalogCopy, LocalDisk, add_to_catalog, catalog_copies, put_catalog};
 
 struct RunningAgent {
     child: Child,
@@ -816,7 +816,8 @@ struct FromTwoDisks {
     /// The packs of the lost Device's Catalog Copies in each disk.
     catalog: [Vec<(PathBuf, Vec<u8>)>; 2],
     client: Client,
-    _agent: RunningAgent,
+    home: PathBuf,
+    agent: RunningAgent,
 }
 
 impl FromTwoDisks {
@@ -879,7 +880,8 @@ impl FromTwoDisks {
             tax,
             catalog,
             client,
-            _agent: agent,
+            home: new_home,
+            agent,
             _root: root,
         }
     }
@@ -1274,4 +1276,292 @@ async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whateve
         disk_in(s, &disk).unwrap().failing.is_none()
     })
     .await;
+}
+
+impl FromTwoDisks {
+    /// Has the lost Device's newest Catalog Copy in the first disk hold its
+    /// map in a change after the whole Copy, which goes there as `change`
+    /// makes it. Returns the change's pack, with its right bytes.
+    fn map_in_a_change(&self, change: impl Fn(&Path, &[u8])) -> (PathBuf, Vec<u8>) {
+        let key = std::fs::read(self.home.join("keys/library.key")).unwrap();
+        let key: [u8; 32] = key.try_into().unwrap();
+        // Made aside, from nothing but what the lost Device had put.
+        let aside = tempfile::tempdir().unwrap();
+        let marker = LocalDisk::id_in(&self.disks[0]).unwrap().unwrap();
+        let store = LocalDisk::create(aside.path().to_owned(), &marker).unwrap();
+        for (pack, bytes) in &self.catalog[0] {
+            std::fs::write(aside.path().join(pack.file_name().unwrap()), bytes).unwrap();
+        }
+        let before = names_in(aside.path());
+        let [copy] = &catalog_copies(&store, &key).unwrap().copies[..] else {
+            panic!("not one Catalog Copy")
+        };
+        let whole = CatalogCopy {
+            catalog: copy.catalog.clone(),
+            map: copy.map.after(copy.map.len()),
+        };
+        let written = put_catalog(&store, &key, &whole).unwrap();
+        let changes = CatalogCopy {
+            catalog: Vec::new(),
+            map: copy.map.clone(),
+        };
+        let added = add_to_catalog(&store, &key, &written, &changes).unwrap();
+        assert!(added.is_some());
+        let new = Vec::from_iter(names_in(aside.path()).difference(&before).cloned());
+        let [whole, changes] = &new[..] else {
+            panic!("not a whole Copy and a change: {new:?}")
+        };
+        let to = |pack: &Path| self.disks[0].join(pack.file_name().unwrap());
+        let right = std::fs::read(changes).unwrap();
+        // The change first, so that no check finds the whole Copy alone.
+        change(&to(changes), &right);
+        std::fs::copy(whole, to(whole)).unwrap();
+        (to(changes), right)
+    }
+
+    /// The pack `numbers` name of the lost Device's Catalog Copy in disk `n`.
+    fn part(&self, n: usize, numbers: &str) -> PathBuf {
+        let name = self.catalog[n][0].0.file_name().unwrap();
+        let lost = name.to_str().unwrap().split('-').nth(1).unwrap();
+        self.disks[n].join(format!("catalog-{lost}-{numbers}.pack"))
+    }
+
+    /// Damages every Catalog Copy the lost Device put in disk `n`, and leaves
+    /// another half put, so that the next check reads them again.
+    fn damage(&self, n: usize) {
+        assert!(!self.catalog[n].is_empty());
+        for (pack, bytes) in &self.catalog[n] {
+            std::fs::write(pack, one_wrong(bytes)).unwrap();
+        }
+        self.half_put(n);
+    }
+
+    fn half_put(&self, n: usize) {
+        std::fs::write(self.part(n, "00000099-000-001-002"), b"half").unwrap();
+    }
+
+    /// The id of the first disk's Store, and of the other.
+    async fn ids(&mut self) -> [String; 2] {
+        let status = self.client.status().await.unwrap();
+        (self.disks.each_ref()).map(|disk| disk_in(&status, disk).unwrap().id.clone())
+    }
+
+    /// Waits until `copies` in the first disk cannot be checked, or none.
+    async fn until_unchecked(&mut self, copies: Option<u64>) -> Status {
+        let disk = self.disks[0].clone();
+        let left = |s: &Status| (disk_in(s, &disk).unwrap().unchecked.as_ref()).map(|u| u.copies);
+        status_until(&mut self.client, |s| left(s) == copies).await
+    }
+
+    /// Waits until exactly the Stores `ids` count as holding the Version.
+    async fn until_counted(&mut self, ids: &[&String]) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let stores = stores_of(&mut self.client, &self.tax).await;
+            let held = &stores[&self.id];
+            if held.len() == ids.len() && ids.iter().all(|id| held.contains(id)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{held:?}, not {ids:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// `bytes` with one of them changed.
+fn one_wrong(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[100] ^= 1;
+    bytes
+}
+
+/// This Device's own Vault knows the packs it put, so a lost Device's Catalog
+/// Copy that does not read keeps none of them from being put back.
+#[tokio::test]
+async fn a_pack_of_its_own_is_put_back_while_a_lost_devices_catalog_copy_does_not_read() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.checked().await;
+    for n in [0, 1] {
+        t.half_put(n);
+    }
+    t.checked().await;
+    // The one before the half put one says what the lost Device's packs are.
+    assert_eq!(stores_of(&mut t.client, &t.tax).await[&t.id].len(), 2);
+    for n in [0, 1] {
+        t.damage(n);
+    }
+    t.checked().await;
+}
+
+/// A Catalog Copy that does not read, half put over one that does or damaged
+/// with all the others, hides nothing while a map knows every pack there.
+#[tokio::test]
+async fn a_catalog_copy_that_does_not_read_hides_no_loss_while_every_pack_there_is_known() {
+    for damaged in [false, true] {
+        let mut t = FromTwoDisks::recovered().await;
+        t.checked().await;
+        t.half_put(0);
+        t.checked().await;
+        assert_eq!(stores_of(&mut t.client, &t.tax).await[&t.id].len(), 2);
+        for pack in &t.packs[0] {
+            std::fs::remove_file(pack).unwrap();
+        }
+        if damaged {
+            t.damage(0);
+        }
+        until_lost(&mut t.client, &t.tax, &t.id, &t.disks[0]).await;
+        t.until_unchecked(None).await;
+        let status = t.client.status().await.unwrap();
+        assert_eq!(disk_in(&status, &t.disks[0]).unwrap().copies_waiting, 0);
+    }
+}
+
+/// Copies that cannot be told from ones that lost their packs: `status` counts
+/// them and an Alert says so, the same after each check and a restart, no step
+/// goes by them, and they count again once they can be told.
+#[tokio::test]
+async fn copies_no_check_can_tell_are_said_and_nothing_is_given_up_for_them() {
+    let alerts = [("FRIDRIVE_CATALOG_ALERT_MS", "1000")];
+    let mut t = FromTwoDisks::recovered_with(&alerts).await;
+    t.checked().await;
+    let [first, second] = t.ids().await;
+    let packs = data_packs(&t.disks[0]);
+    t.damage(0);
+    t.until_counted(&[&second]).await;
+    let status = t.until_unchecked(Some(1)).await;
+    let said = disk_in(&status, &t.disks[0]).unwrap();
+    let unchecked = said.unchecked.clone().unwrap();
+    assert!(unchecked.why.contains("Catalog Copy"), "{}", unchecked.why);
+    // The Store is used as ever, and holds the Copy still, which waits.
+    assert!(said.failing.is_none() && said.copies_waiting >= 1);
+    assert_eq!(status.unreached, None);
+
+    // The Copy in the other disk is the last that is known to be there.
+    let other = CostOf::Store(second.clone());
+    let cost = t.client.cost(&other).await.unwrap();
+    assert_eq!((cost.versions_lost, cost.files_lost), (1, 1));
+
+    let alerted = |s: &Status| {
+        let mut alerts = s.alerts.iter().cloned();
+        alerts.find(|a| a.kind == AlertKind::CopiesUnchecked)
+    };
+    let status = status_until(&mut t.client, |s| alerted(s).is_some()).await;
+    let alert = alerted(&status).unwrap();
+    assert_eq!(alert.id, format!("copies_unchecked:{first}"));
+    assert_eq!(alert.store.as_ref(), Some(&first));
+    assert_eq!(alert.since_ms, unchecked.since_ms);
+    assert_eq!(alert.data.unchecked, Some(1));
+    for _ in 0..3 {
+        t.checked().await;
+        let status = t.client.status().await.unwrap();
+        assert_eq!(alerted(&status).as_ref(), Some(&alert));
+    }
+    t.agent.child.kill().unwrap();
+    t.agent.child.wait().unwrap();
+    t.agent = start_env(&t.home, &[&CHECKS_OFTEN[..], &alerts].concat()).await;
+    t.client = t.agent.client().await;
+    for _ in 0..2 {
+        let status = t.client.status().await.unwrap();
+        assert_eq!(alerted(&status).as_ref(), Some(&alert));
+        t.checked().await;
+    }
+    t.until_counted(&[&second]).await;
+
+    // Right again under the same names: the Copy counts, with no pack of it
+    // put again.
+    for (pack, bytes) in &t.catalog[0] {
+        std::fs::write(pack, bytes).unwrap();
+    }
+    t.until_counted(&[&first, &second]).await;
+    let status = t.until_unchecked(None).await;
+    assert_eq!(alerted(&status), None);
+    assert_eq!(data_packs(&t.disks[0]).len(), packs.len());
+    let cost = t.client.cost(&other).await.unwrap();
+    assert_eq!(cost.versions_lost, 0);
+}
+
+/// A changed byte in a change of a lost Device's Catalog Copy says nothing of
+/// the packs its map would have placed, whether or not this Vault holds the
+/// Version too, and however often it changes.
+#[tokio::test]
+async fn a_damaged_change_of_a_catalog_copy_loses_no_copy_whose_packs_are_there() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.client.add(t.tax.parent().unwrap()).await.unwrap();
+    t.checked().await;
+    let [first, second] = t.ids().await;
+    let vault = this_device(&mut t.client).await;
+    let vault = vault_of(&t.home, &vault).to_string();
+    let packs = data_packs(&t.disks[0]);
+    let (change, right) = t.map_in_a_change(|to, right| {
+        std::fs::write(to, one_wrong(right)).unwrap();
+    });
+    let status = t.until_unchecked(Some(1)).await;
+    let unchecked = &disk_in(&status, &t.disks[0]).unwrap().unchecked;
+    let why = &unchecked.as_ref().unwrap().why;
+    assert!(why.contains("without its changes from 1 on"), "{why}");
+    t.until_counted(&[&second, &vault]).await;
+    // Not lost: it waits, check after check.
+    let held = |t: &FromTwoDisks| {
+        let placements = catalog_in(&t.home).read(Placements).unwrap();
+        let of = placements
+            .into_iter()
+            .find(|p| p.version.to_string() == t.id);
+        of.unwrap().unmapped.iter().any(|s| s.to_string() == first)
+    };
+    for _ in 0..3 {
+        t.checked().await;
+        assert!(held(&t));
+    }
+    std::fs::write(&change, &right).unwrap();
+    t.until_counted(&[&first, &second, &vault]).await;
+    t.until_unchecked(None).await;
+
+    // Again, now that this Device was the last to record the Copy.
+    std::fs::write(&change, one_wrong(&right)).unwrap();
+    t.half_put(0);
+    t.until_unchecked(Some(1)).await;
+    t.checked().await;
+    assert!(held(&t));
+    assert_eq!(data_packs(&t.disks[0]), packs, "none was put again");
+}
+
+/// With the change gone without a trace, nothing says that the Copy may be
+/// there: it is recorded lost, and found again once the change is back.
+#[tokio::test]
+async fn a_copy_lost_for_want_of_a_catalog_change_is_found_again_with_it() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.checked().await;
+    let [first, second] = t.ids().await;
+    let (change, right) = t.map_in_a_change(|_, _| {});
+    until_lost(&mut t.client, &t.tax, &t.id, &t.disks[0]).await;
+    t.until_unchecked(None).await;
+    std::fs::write(change, right).unwrap();
+    t.until_counted(&[&first, &second]).await;
+}
+
+/// What the Rule lacks without a Copy no check can tell is put again once,
+/// from this Vault, after the day such a Copy is waited for; then it can be
+/// told, whatever the lost Device's Catalog Copy says.
+#[tokio::test]
+async fn a_copy_no_check_can_tell_is_put_again_once() {
+    let wait = [("FRIDRIVE_COPY_WAIT_MS", "3000")];
+    let mut t = FromTwoDisks::recovered_with(&wait).await;
+    t.checked().await;
+    // The file is still there, and given to this Device: its Vault holds it.
+    t.client.add(t.tax.parent().unwrap()).await.unwrap();
+    let [first, second] = t.ids().await;
+    let before = data_packs(&t.disks[0]);
+    t.damage(0);
+    t.until_unchecked(Some(1)).await;
+    assert_eq!(data_packs(&t.disks[0]), before, "not put again at once");
+    t.until_unchecked(None).await;
+    let vault = this_device(&mut t.client).await;
+    let vault = vault_of(&t.home, &vault).to_string();
+    t.until_counted(&[&first, &second, &vault]).await;
+    let after = data_packs(&t.disks[0]);
+    assert!(after.len() > before.len());
+    // Never again.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(data_packs(&t.disks[0]), after);
+    t.until_unchecked(None).await;
 }

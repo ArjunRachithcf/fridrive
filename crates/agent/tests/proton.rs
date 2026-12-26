@@ -5869,12 +5869,11 @@ impl Unread {
         }
     }
 
-    /// The first Version's pack goes, which cannot be told from one only an
-    /// unread Catalog Copy places: nothing is lost, each check reads each
-    /// Catalog Copy once at most, and the log says `why` once.
-    async fn checks_tell_nothing(&self, why: &str) {
-        std::fs::remove_file(self.dirs.proton().join(&self.first)).unwrap();
-        self.checked(2).await;
+    /// Once the checks settled, each comes as late as any other does, and
+    /// reads each Catalog Copy once at most.
+    async fn checks_cost_no_more(&self) {
+        // The first come sooner, each after twice the wait before.
+        self.checked(6).await;
         let since = Instant::now();
         // Each Catalog Copy of its own the Agent tries to put lists the
         // Store first; one more may have been listed for than put yet.
@@ -5891,9 +5890,6 @@ impl Unread {
             listed <= 2 * due + put + 1 && read <= catalog_names(&self.dirs).len() * due,
             "{listed} listings, {put} uploads and {read} Catalog Copies read in {due} checks"
         );
-        assert_eq!(copies(&self.home), [1, 1]);
-        let said = std::fs::read_to_string(&self.log).unwrap();
-        assert_eq!(said.matches(why).count(), 1, "{said}");
     }
 }
 
@@ -5916,14 +5912,11 @@ async fn a_catalog_copy_a_lost_device_left_half_put_costs_no_more_proton_checks(
         std::fs::write(half(dirs, &names), b"half").unwrap();
     })
     .await;
-    t.checks_tell_nothing("Catalog Copy 99 of").await;
-
-    // Once every Catalog Copy there reads, the Copy is found lost.
-    let left = (catalog_names(&t.dirs).into_iter())
-        .find(|name| name.contains("-00000099-"))
-        .unwrap();
-    std::fs::remove_file(t.dirs.proton().join(left)).unwrap();
+    // The one before it knows every pack there, so a pack gone is found.
+    std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
     one_lost(&t.home).await;
+    t.checks_cost_no_more().await;
+    assert_eq!(copies(&t.home).iter().sum::<usize>(), 1);
 }
 
 #[tokio::test]
@@ -5936,7 +5929,56 @@ async fn a_proton_store_none_of_whose_catalog_copies_reads_costs_no_more_checks(
         }
     })
     .await;
-    t.checks_tell_nothing("a Copy only it could read").await;
+    std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
+    t.checks_cost_no_more().await;
+    // Neither Copy can be told from one that lost its pack: they wait.
+    assert_eq!(copies(&t.home), [0, 0]);
+    let status = t._agent.client().await.status().await.unwrap();
+    assert_eq!(proton_of(&status).unchecked.as_ref().unwrap().copies, 2);
+    let said = std::fs::read_to_string(&t.log).unwrap();
+    assert_eq!(said.matches("cannot be checked").count(), 1, "{said}");
+}
+
+/// Of the Copies that wait as the lost Device's Catalog Copies read damaged,
+/// those whose packs are there count again once these read, and the others are
+/// recorded lost.
+#[tokio::test]
+async fn a_catalog_copy_proton_gives_damaged_for_a_while_costs_no_upload() {
+    let t = Unread::recovered(|dirs, names| {
+        for name in names {
+            let path = dirs.proton().join(name);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[100] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+    })
+    .await;
+    let mut client = t._agent.client().await;
+    let left = |s: &Status| proton_of(s).unchecked.as_ref().map(|u| u.copies);
+    status_until(&mut client, |s| left(s) == Some(2)).await;
+    assert_eq!(copies(&t.home), [0, 0]);
+    std::fs::remove_file(t.dirs.proton().join(&t.first)).unwrap();
+    let data = || {
+        let mut names: Vec<_> = packs(&t.dirs.proton()).into_iter().map(|p| p.0).collect();
+        names.retain(|name| !name.starts_with("mail-"));
+        names
+    };
+    let before = data();
+    for name in catalog_names(&t.dirs) {
+        if !name.contains(&t.lost) {
+            continue;
+        }
+        let path = t.dirs.proton().join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[100] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+    }
+    one_lost(&t.home).await;
+    status_until(&mut client, |s| {
+        left(s).is_none() && proton_of(s).copies_waiting == 0
+    })
+    .await;
+    assert_eq!(data(), before);
 }
 
 /// The id of the lost Device's Vault, as in the `names` of its Catalog
