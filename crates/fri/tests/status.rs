@@ -1560,10 +1560,17 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
                 `fri files --unreached` lists them\n  \
                 5 Versions: a Store below, whose Device was removed, holds them; once a Device \
                 takes it over, they count again\n  \
-                3 Versions: in no Store any more; 1 of them the newest of a File: if you still \
-                have such a file, save it again at the same path in a watched folder\n";
+                3 Versions: no Store holds a Copy that can still be read; 1 of them the newest \
+                of a File: if you still have such a file, save it again at the same path in a watched folder\n";
     assert!(both.contains(said), "{both}");
     assert!(both.ends_with(" (met, but for the Versions above that have no Copy in reach)\n"));
+
+    let trashed = status(json!({
+        "versions": 3, "files": 3, "waiting": 0, "newest": 0, "newest_trashed": 2, "gone": 0,
+        "newest_gone": 0,
+    }));
+    let said = "3 Files (the newest of 2 Files in the Trash among them, the others older);";
+    assert!(trashed.contains(said), "{trashed}");
 
     let older = status(json!({
         "versions": 1, "files": 1, "waiting": 0, "newest": 0, "gone": 1, "newest_gone": 0,
@@ -1571,7 +1578,7 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
     let said = "1 Version of 1 File (older ones, not the newest of any File);";
     assert!(older.contains(said), "{older}");
     assert!(
-        older.contains("  1 Version: in no Store any more\n"),
+        older.contains("  1 Version: no Store holds a Copy that can still be read\n"),
         "{older}"
     );
 }

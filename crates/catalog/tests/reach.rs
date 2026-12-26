@@ -1,13 +1,12 @@
 //! The Versions out of reach (`OutOfReach`, #391). That they are kept in step
-//! whatever comes in, in any order, is seen in `sync.rs`.
+//! whatever comes in, in any order, is seen in `reach_random.rs`.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Fact, FileId, FilesFrom, LibraryId, Origin, OutOfReach,
-    OutOfReachOf, OutOfReachWithout, Placements, StoreId, StoreKind, SystemClock, Unreachable,
-    VersionId, Waiting,
+    OutOfReachOf, Placements, StoreId, StoreKind, SystemClock, Unreachable, VersionId, Waiting,
 };
 
 struct Device {
@@ -91,13 +90,21 @@ impl Device {
             .await;
     }
 
+    async fn lose(&self, version: VersionId) {
+        let store = self.vault;
+        self.record(vec![Fact::CopyLost { version, store }]).await;
+    }
+
     fn out(&self) -> Unreachable {
         self.catalog.read(OutOfReach).unwrap()
     }
 
+    /// How many Versions have no Copy that counts left without `stores`.
     fn versions_without(&self, stores: &[StoreId]) -> usize {
-        let without = OutOfReachWithout(stores.to_vec());
-        self.catalog.read(without).unwrap().len()
+        let placements = self.catalog.read(Placements).unwrap();
+        (placements.iter())
+            .filter(|p| !p.left_without(stores))
+            .count()
     }
 }
 
@@ -177,6 +184,7 @@ async fn a_removed_device_leaves_what_it_alone_held_out_of_reach() {
     a.record(vec![Fact::FileTrashed { file: in_vault }]).await;
     let out = a.out();
     assert_eq!((out.versions.len(), out.newest, out.newest_gone), (3, 1, 0));
+    assert_eq!(out.newest_trashed, 1);
     assert_eq!((list(false), list(true)), (2, 1));
 
     a.record(reached(&a, b.disk)).await;
@@ -221,8 +229,10 @@ async fn a_copy_that_only_waits_is_in_reach_of_the_device_that_put_it() {
     b.add(&[b.disk]).await;
     b.tell(&a).await;
     assert_eq!(a.out(), Unreachable::default());
+    assert_eq!(a.versions_without(&[b.vault]), 1, "none could read it");
     a.record(vec![Fact::DeviceRemoved { device: b.id }]).await;
-    assert_eq!(a.out().stores, [(b.disk, 1)]);
+    let out = a.out();
+    assert_eq!((out.stores, out.gone), (vec![], 1));
     a.record(reached(&a, b.disk)).await;
     assert_eq!(a.out().versions.len(), 1, "it cannot be read yet");
     let store = b.disk;
@@ -230,6 +240,30 @@ async fn a_copy_that_only_waits_is_in_reach_of_the_device_that_put_it() {
     let copies = copies.iter().map(|w| (w.version, w.recorded_ms)).collect();
     a.record(vec![Fact::CopiesMapped { store, copies }]).await;
     assert_eq!(a.out(), Unreachable::default());
+}
+
+/// A sync that ends between a Version and its Copy raises no alarm that the
+/// rest takes back; but once its Device is removed, no Copy comes any more.
+#[tokio::test]
+async fn a_version_whose_copy_is_yet_to_be_told_of_is_not_out_of_reach() {
+    let (a, b) = two(Db::Memory).await;
+    let (_, version) = b.add(&[b.vault]).await;
+    let mut cut = 0;
+    loop {
+        let more = (b.catalog).ops_after_within(&a.catalog.frontier().unwrap(), 1);
+        let taken = a.catalog.merge(more.unwrap()).await.unwrap();
+        assert_eq!(a.out(), Unreachable::default(), "after {cut} changes");
+        if taken.added == 0 {
+            break;
+        }
+        cut += taken.added;
+    }
+    assert_eq!(cut, 3);
+    let (_, untold) = b.add(&[]).await;
+    b.tell(&a).await;
+    assert_eq!(a.out(), Unreachable::default());
+    a.record(vec![Fact::DeviceRemoved { device: b.id }]).await;
+    assert_eq!(a.out().versions, [version, untold].into());
 }
 
 /// Many are looked for in another way than a few.
@@ -244,6 +278,7 @@ async fn many_out_of_reach_are_told_as_a_few_are() {
         [found(file), saved(file, version), copy]
     });
     b.record(facts.collect()).await;
+    b.map().await;
     b.tell(&a).await;
     let held = many.div_ceil(3) as u64;
     a.record(vec![Fact::DeviceRemoved { device: b.id }]).await;
@@ -286,7 +321,8 @@ async fn a_catalog_from_before_finds_what_is_out_of_reach_and_keeps_to_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
     let (a, b) = two(Db::File(path.clone())).await;
-    a.add(&[]).await;
+    let (_, lost) = a.add(&[a.vault]).await;
+    a.lose(lost).await;
     drop(a);
     older(&path);
     let a = open(Db::File(path.clone()), 1);
@@ -299,10 +335,24 @@ async fn a_catalog_from_before_finds_what_is_out_of_reach_and_keeps_to_it() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("DELETE FROM rewind_upto").unwrap();
     drop(db);
-    let a = open(Db::File(path), 1);
+    let a = open(Db::File(path.clone()), 1);
     assert_eq!(a.out().gone, 2);
-    a.add(&[]).await;
+    a.add(&[b.vault]).await;
     assert_eq!(a.out().gone, 3);
+    // As when another FriDrive made a trigger by other words.
+    drop(a);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER out_of_reach_3;
+         CREATE TRIGGER out_of_reach_3 AFTER INSERT ON copies BEGIN SELECT 1; END;
+         DELETE FROM out_of_reach;",
+    )
+    .unwrap();
+    drop(db);
+    let a = open(Db::File(path), 1);
+    assert_eq!(a.out().gone, 3);
+    a.add(&[b.vault]).await;
+    assert_eq!(a.out().gone, 4);
 }
 
 /// Prints how long it takes to tell what is out of reach in a Library of
@@ -370,9 +420,6 @@ async fn benchmark_what_is_out_of_reach_in_a_large_library() {
                     1,
                 );
             }
-            let start = std::time::Instant::now();
-            a.versions_without(&[]);
-            time("  looked for in the whole Library", start, 1);
             let start = std::time::Instant::now();
             a.catalog.read(Placements).unwrap();
             time("  every placement, as `status` reads them", start, 1);

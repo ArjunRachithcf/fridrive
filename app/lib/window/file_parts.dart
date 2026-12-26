@@ -542,7 +542,8 @@ class WordButton extends StatelessWidget {
   }
 }
 
-/// Two or more names side by side, the one shown on a thumb that slides.
+/// Two or more names side by side, or below each other where there is no room,
+/// the one shown on a thumb that slides.
 class Tabs extends StatelessWidget {
   const Tabs(this.names, {super.key, required this.at, required this.onPick});
   final List<String> names;
@@ -573,8 +574,19 @@ class Tabs extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
     final width = _each(context, names);
+    return LayoutBuilder(
+      builder: (context, room) => _tabs(
+        context,
+        width,
+        beside: width * names.length + 8 <= room.maxWidth,
+      ),
+    );
+  }
+
+  Widget _tabs(BuildContext context, double width, {required bool beside}) {
+    final palette = Look.of(context).palette;
+    final to = -1 + 2 * at / (names.length - 1);
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
@@ -586,23 +598,27 @@ class Tabs extends StatelessWidget {
         children: [
           Positioned.fill(
             child: AnimatedAlign(
-              alignment: Alignment(-1 + 2 * at / (names.length - 1), 0),
+              alignment: beside ? Alignment(to, 0) : Alignment(0, to),
               duration: MediaQuery.disableAnimationsOf(context)
                   ? Duration.zero
                   : Motion.move,
               curve: Motion.spring,
-              child: Container(
-                width: width,
-                decoration: BoxDecoration(
-                  color: palette.panelSolid,
-                  borderRadius: BorderRadius.circular(Corner.control),
-                  border: Border.all(color: palette.panelEdge),
-                  boxShadow: palette.shadowLow,
+              child: FractionallySizedBox(
+                heightFactor: beside ? 1 : 1 / names.length,
+                child: Container(
+                  width: width,
+                  decoration: BoxDecoration(
+                    color: palette.panelSolid,
+                    borderRadius: BorderRadius.circular(Corner.control),
+                    border: Border.all(color: palette.panelEdge),
+                    boxShadow: palette.shadowLow,
+                  ),
                 ),
               ),
             ),
           ),
-          Row(
+          Flex(
+            direction: beside ? Axis.horizontal : Axis.vertical,
             mainAxisSize: MainAxisSize.min,
             children: [
               for (final (i, name) in names.indexed)

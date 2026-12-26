@@ -278,12 +278,12 @@ List<Notice> notices(Live live, DateTime now) {
 }
 
 /// What no Device reaches a Copy of, with what brings it back. None where that
-/// is older Versions that no place holds any more: nothing can be done, and
+/// is Versions in the Trash or older ones that no place holds any more: nothing can be done, and
 /// the Files have their newest.
 Notice? outOfReach(Status status, Names names) {
   final unreached = status.unreached;
   if (unreached == null || status.ruleCatchingUp) return null;
-  final Unreached(:newest, :files, :newestGone) = unreached;
+  final Unreached(:newest, :newestTrashed, :files, :newestGone) = unreached;
   final held = unreached.versions - unreached.gone;
   if (newest == 0 && held == 0) return null;
   final places = [
@@ -296,6 +296,9 @@ Notice? outOfReach(Status status, Names names) {
     newest > 0
         ? '${counted(newest, 'file')} ${newest == 1 ? 'is' : 'are'} out of '
               'reach'
+        : newestTrashed > 0
+        ? '${counted(newestTrashed, 'file')} in the Trash '
+              '${newestTrashed == 1 ? 'is' : 'are'} out of reach'
         : 'Older versions of ${counted(files, 'file')} are out of reach',
     [
       'No device of your library reaches a copy of '
@@ -307,7 +310,7 @@ Notice? outOfReach(Status status, Names names) {
             '${places.map(addAgain).join(' ')}',
       if (newestGone > 0)
         '${places.isEmpty ? 'No place holds a copy' : 'No place holds a copy '
-                  'of ${counted(newestGone, 'file')}'} any more. $saveAgain',
+                  'of ${counted(newestGone, 'file')}'} that can still be read. $saveAgain',
     ],
     at: places.isEmpty ? Section.files : Section.places,
     place: places.firstOrNull?.id,

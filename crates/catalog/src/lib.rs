@@ -17,7 +17,7 @@ mod rewind;
 mod standing;
 
 pub use log::{Frontier, Heads, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
-pub use reach::{OutOfReach, OutOfReachOf, OutOfReachWithout, Unreachable};
+pub use reach::{OutOfReach, OutOfReachOf, Unreachable};
 
 use standing::Standing;
 
@@ -1876,6 +1876,14 @@ pub struct Placement {
     pub unmapped: Vec<StoreId>,
 }
 
+impl Placement {
+    /// Whether a Copy that counts is left once those in the Stores `given_up`
+    /// are not: what a step nothing undoes is judged by (see `reach`).
+    pub fn left_without(&self, given_up: &[StoreId]) -> bool {
+        self.stores.iter().any(|store| !given_up.contains(store))
+    }
+}
+
 impl Query for Placements {}
 
 impl sealed::Run for Placements {
@@ -2389,7 +2397,9 @@ impl Catalog {
              PRAGMA foreign_keys = ON;
              -- The rewind log's triggers give every write a statement
              -- journal; in a temp file it halves the speed of a merge. No
-             -- statement changes more than 10,000 rows, so it stays small.
+             -- statement changes more than 10,000 rows, so it stays small,
+             -- but for what a Device removed or a Store taken over leaves out
+             -- of reach or brings back (`reach`): some 100 bytes a Version.
              PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS devices (
                  id BLOB PRIMARY KEY,

@@ -1115,6 +1115,7 @@ class Unreached {
       files = _need(json, 'files'),
       waiting = _need(json, 'waiting'),
       newest = _need(json, 'newest'),
+      newestTrashed = json['newest_trashed'] as int? ?? 0,
       stores = [
         for (final held in json['stores'] as List? ?? const [])
           (
@@ -1135,6 +1136,9 @@ class Unreached {
 
   /// How many Files not in the Trash have their newest Version among them.
   final int newest;
+
+  /// How many in the Trash have.
+  final int newestTrashed;
 
   /// The Stores of Devices removed that hold some of them.
   final List<({String store, int versions})> stores;

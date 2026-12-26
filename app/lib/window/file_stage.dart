@@ -376,8 +376,10 @@ class _FileStageState extends State<FileStage> {
     final beside = file.onDisk == null
         ? 'A copy goes to your downloads.'
         : 'A copy goes beside the file.';
-    if (version.unreached != null) {
-      return 'It cannot be copied or restored while no device reaches a copy.';
+    if (version.unreached case final left?) {
+      return left.isEmpty
+          ? 'There is no copy of it to restore from.'
+          : 'It can be copied and restored again once a device reaches a copy.';
     }
     if (current) {
       return file.versions.length == 1
@@ -634,7 +636,7 @@ class _OutOfReach extends StatelessWidget {
                         'device reaches ${places.length == 1 ? 'it' : 'them'}.',
                     ...{for (final store in places) addAgain(store)},
                   ] else
-                    'No place holds a copy any more.',
+                    'No place holds a copy that can still be read.',
                   if (onDisk)
                     'The file on this device is this version still: save it '
                         'again, and FriDrive keeps a copy of it.'

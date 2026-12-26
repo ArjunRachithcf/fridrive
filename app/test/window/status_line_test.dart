@@ -62,6 +62,7 @@ void main() {
       int files = 6,
       int waiting = 0,
       int newest = 6,
+      int trashed = 0,
       int gone = 0,
       int newestGone = 0,
       List<Json> held = const [
@@ -80,6 +81,7 @@ void main() {
         'files': files,
         'waiting': waiting,
         'newest': newest,
+        'newest_trashed': trashed,
         'stores': held,
         'gone': gone,
         'newest_gone': newestGone,
@@ -116,7 +118,10 @@ void main() {
       final status = out(gone: 6, newestGone: 6, held: const []);
       final notice = said(status).single;
       expect(notice.at, Section.files);
-      expect(notice.details.last, 'No place holds a copy any more. $saveAgain');
+      expect(
+        notice.details.last,
+        'No place holds a copy that can still be read. $saveAgain',
+      );
     });
 
     test('of older versions is not of the file', () {
@@ -136,14 +141,43 @@ void main() {
       );
     });
 
+    test('in the Trash is not called older', () {
+      final status = out(files: 3, versions: 3, newest: 0, trashed: 2);
+      expect(short(status), (Tone.trouble, 'Trash partly out of reach'));
+      expect(
+        said(status).single.title,
+        '2 files in the Trash are out of reach',
+      );
+      expect(
+        line(live(status)).details.last,
+        '3 versions of 3 files are out of reach, 2 of them the newest of files '
+        'in the Trash.',
+      );
+    });
+
+    test('is said of one file, and of those kept so far', () {
+      final one = {...out(files: 1, versions: 1, newest: 1), 'files': 1};
+      expect(line(live(one)).headline, 'Your file is out of reach');
+      final partly = {
+        ...out(newest: 0),
+        'why_incomplete': [
+          {'kind': 'folder_missing', 'what': 'x'},
+        ],
+      };
+      expect(
+        line(live(partly)).headline,
+        'The newest version of every file kept so far has its copies',
+      );
+    });
+
     test('for good and older asks for nothing, and is said', () {
       final status = out(newest: 0, gone: 6, held: const []);
       expect(said(status), isEmpty);
       expect(short(status), (Tone.good, 'No problems'));
       expect(
         line(live(status)).details.last,
-        '6 older versions of 6 files are out of reach for good: no place '
-        'holds a copy any more.',
+        '6 older versions of 6 files are out of reach: no place holds a '
+        'copy that can still be read.',
       );
     });
   });

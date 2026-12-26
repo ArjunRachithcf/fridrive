@@ -2514,10 +2514,20 @@ fn render_unreached(out: &mut String, unreached: &Unreached) {
         1 => "1 File".to_owned(),
         n => format!("{n} Files"),
     };
-    let of = match unreached.newest {
-        0 => "older ones, not the newest of any File".to_owned(),
-        n if n == unreached.files => format!("the newest of {} among them", files(n)),
-        n => format!("the newest of {} among them, the others older", files(n)),
+    let newest: Vec<String> = [
+        (unreached.newest, ""),
+        (unreached.newest_trashed, " in the Trash"),
+    ]
+    .into_iter()
+    .filter(|&(n, _)| n > 0)
+    .map(|(n, which)| format!("the newest of {}{which}", files(n)))
+    .collect();
+    let of = match newest.join(" and ") {
+        none if none.is_empty() => "older ones, not the newest of any File".to_owned(),
+        newest if unreached.newest + unreached.newest_trashed == unreached.files => {
+            format!("{newest} among them")
+        }
+        newest => format!("{newest} among them, the others older"),
     };
     out.push_str(&format!(
         "No Copy:  no Device reaches a Copy of {} of {} ({of});\n  \
@@ -2537,7 +2547,7 @@ fn render_unreached(out: &mut String, unreached: &Unreached) {
     }
     if unreached.gone > 0 {
         out.push_str(&format!(
-            "  {}: in no Store any more",
+            "  {}: no Store holds a Copy that can still be read",
             versions(unreached.gone)
         ));
         if unreached.newest_gone > 0 {

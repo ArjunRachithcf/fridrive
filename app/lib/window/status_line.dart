@@ -145,6 +145,8 @@ StatusLine _live(Live live, DateTime now) {
       (
         unreached.newest > 0
             ? '${counted(unreached.newest, 'file')} out of reach'
+            : unreached.newestTrashed > 0
+            ? 'Trash partly out of reach'
             : 'Older versions out of reach',
         Tone.trouble,
       ),
@@ -235,8 +237,9 @@ String _headline(Status status) {
   if (status.files == 0 && short == 0) return 'No files yet';
   final unreached = status.unreached;
   if (unreached != null && unreached.newest > 0) {
-    return unreached.newest >= status.files - status.trashed
-        ? 'Your files are out of reach'
+    final files = status.files - status.trashed;
+    return unreached.newest >= files
+        ? 'Your ${files == 1 ? 'file is' : 'files are'} out of reach'
         : '${grouped(unreached.newest)} of your files '
               '${unreached.newest == 1 ? 'is' : 'are'} out of reach';
   }
@@ -244,7 +247,9 @@ String _headline(Status status) {
   if (status.copiesUnsure) return 'Your files may be short of copies';
   final partly = _keepsNotAll(status);
   if (short == 0 && unreached != null) {
-    return 'The newest version of every file has its copies';
+    return partly
+        ? 'The newest version of every file kept so far has its copies'
+        : 'The newest version of every file has its copies';
   }
   if (short == 0) {
     return partly
@@ -277,11 +282,16 @@ List<String> _copies(Status status) => [
       'No device of your library reaches a copy of '
           '${unreached.newest == 1 ? 'it' : 'them'} any more.'
     else
-      '${counted(unreached.versions, 'older version')} of '
+      '${counted(unreached.versions, unreached.newestTrashed > 0 ? 'version' : 'older version')} of '
           '${counted(unreached.files, 'file')} '
           '${unreached.versions == 1 ? 'is' : 'are'} out of reach'
-          '${unreached.gone == unreached.versions ? ' for good: no place '
-                    'holds a copy any more' : ''}.',
+          '${switch (unreached.newestTrashed) {
+            0 => '',
+            1 => ', one of them the newest of a file in the Trash',
+            final n => ', ${grouped(n)} of them the newest of files in the Trash',
+          }}'
+          '${unreached.gone == unreached.versions ? ': no place holds a copy '
+                    'that can still be read' : ''}.',
   if (_keepsNotAll(status)) 'Some changes are not kept now.',
 ];
 

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Files, FilesById,
     FilesFrom, Frontier, Get, HeldBack, JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule,
-    Listed, Media, MergeReport, OpBatch, Origin, OutOfReach, OutOfReachWithout, Placements, Reason,
-    Removed, ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions, Waiting,
+    Listed, Media, MergeReport, OpBatch, Origin, OutOfReach, Placements, Reason, Removed,
+    ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -99,10 +99,11 @@ fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
         catalog.read(LibraryRule).unwrap(),
         catalog.read(Placements).unwrap(),
     );
-    // Kept in step by triggers, it is what a look at the whole Library finds.
-    let unreached = catalog.read(OutOfReach).unwrap().versions;
-    let looked_for = catalog.read(OutOfReachWithout(vec![])).unwrap();
-    assert_eq!(unreached, looked_for);
+    let mut unreached: Vec<_> = (catalog.read(OutOfReach).unwrap().versions)
+        .into_iter()
+        .collect();
+    unreached.sort_by_key(|version| version.0);
+    out += &format!("{unreached:?}\n");
     for file in &ids.files {
         out += &format!(
             "{:?} {:?}\n",

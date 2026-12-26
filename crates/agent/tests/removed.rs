@@ -7,7 +7,10 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fridrive_catalog::{Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, Origin, SystemClock};
+use fridrive_catalog::{
+    Catalog, Db, DeviceId, DeviceKey, Fact, FileId, LibraryId, Origin, Placements, StoreId,
+    StoreKind, SystemClock, VersionId, Waiting,
+};
 use fridrive_protocol::{
     Client, ClientError, Cost, CostOf, FileEntry, Health, HeldThere, ListFiles, Next, Reason,
     RemoveDevice, Rule, Status, StoreEntry, StoreStatus, Unreached, socket_path,
@@ -311,6 +314,159 @@ async fn a_removed_devices_disk_counts_again_once_another_device_adds_it() {
     assert_eq!(client.status().await.unwrap().unreached, None);
     assert_eq!(packs(&disk), before, "nothing was put again");
     client.get(&file, &real.join("got")).await.unwrap();
+}
+
+/// A Copy that waits on the disk of the Device removed is lost with it, as no
+/// Catalog Copy there reads it: that is what is told before and after, with no
+/// advice to add the disk, which would not bring it back.
+#[tokio::test]
+async fn a_copy_that_only_waits_on_a_removed_devices_disk_is_lost_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, b_home, watched, disk] = ["a", "b", "watched", "disk"].map(|n| real.join(n));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // One Copy is enough, so B puts none on its disk by itself.
+    let a = library(&a_home, copies(1)).await;
+    let (b, b_key) = joined(&b_home, &a).await;
+    let file = watched.join("tax.pdf");
+    std::fs::write(&file, b"on the disk, and nothing there reads it").unwrap();
+    let mut on_b = b.client().await;
+    on_b.add(&watched).await.unwrap();
+    let store = on_b.add_store(&disk, true).await.unwrap().unwrap().store.id;
+    drop((on_b, a, b));
+    // As when B is lost right after it put the pack, before the Catalog Copy
+    // that reads it.
+    let on_b = catalog(&b_home);
+    let version = on_b.read(Placements).unwrap()[0].version;
+    let store = store.parse().unwrap();
+    let copy = vec![Fact::CopyAdded { version, store }];
+    on_b.record(Origin::User, copy).await.unwrap();
+    drop(on_b);
+    give(&b_home, &a_home).await;
+    let a = start(&a_home).await;
+    let mut client = a.client().await;
+    let now = client.status().await.unwrap();
+    assert_eq!(disk_in(&now, &disk).unwrap().copies_waiting, 1);
+    assert_eq!(now.unreached, None);
+
+    let cost = (client.cost(&CostOf::Device(b_key.clone())).await).unwrap();
+    assert_eq!((cost.copies, cost.stores.len()), (2, 1));
+    assert_eq!((cost.versions_lost, cost.files_lost), (1, 1));
+    assert_eq!((cost.versions_unreached, cost.files_unreached), (1, 1));
+    let remove = RemoveDevice {
+        device: b_key,
+        seen: Some(cost.seen),
+    };
+    client.remove_device_as(remove).await.unwrap();
+    let gone = Unreached {
+        versions: 1,
+        files: 1,
+        newest: 1,
+        gone: 1,
+        newest_gone: 1,
+        ..Unreached::default()
+    };
+    let now = client.status().await.unwrap();
+    assert_eq!(now.unreached.as_ref(), Some(&gone));
+
+    client.add_store(&disk, true).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(client.status().await.unwrap().unreached, Some(gone));
+    // What is told to help does.
+    client.add(&watched).await.unwrap();
+    assert_eq!(client.status().await.unwrap().unreached, None);
+}
+
+/// Two stopped Agents of one Library that knows both, A's and B's; and the
+/// key of B.
+async fn two_stopped(real: &Path) -> (PathBuf, PathBuf, String) {
+    let [a_home, b_home] = ["a", "b"].map(|n| real.join(n));
+    let a = library(&a_home, copies(1)).await;
+    let (b, b_key) = joined(&b_home, &a).await;
+    drop((a, b));
+    (a_home, b_home, b_key)
+}
+
+/// A File at `path` with a Version, as a Device records them.
+fn a_file(path: &Path) -> (VersionId, Vec<Fact>) {
+    let (file, version) = (FileId::new(), VersionId::new());
+    let path = path.to_owned();
+    let added = Fact::VersionAdded {
+        file,
+        version,
+        path: path.clone(),
+        content: b"{}".to_vec(),
+        size: 1,
+        modified_ms: 1,
+    };
+    (version, vec![Fact::FileAdded { file, path }, added])
+}
+
+/// A sync that ended between a Version and its Copy raises no alarm, but the
+/// Version is lost with its Device, and said to be before.
+#[tokio::test]
+async fn a_version_whose_copy_was_not_told_of_yet_is_lost_with_its_device() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a_home, b_home, b_key) = two_stopped(&real).await;
+    let (_, facts) = a_file(&real.join("tax.pdf"));
+    let on_b = catalog(&b_home);
+    on_b.record(Origin::User, facts).await.unwrap();
+    drop(on_b);
+    give(&b_home, &a_home).await;
+
+    let a = start(&a_home).await;
+    let mut client = a.client().await;
+    let now = client.status().await.unwrap();
+    assert_eq!((now.files, now.files_short, now.unreached), (1, 1, None));
+    let cost = (client.cost(&CostOf::Device(b_key.clone())).await).unwrap();
+    assert_eq!((cost.versions_lost, cost.versions_unreached), (1, 1));
+    client.remove_device(&b_key).await.unwrap();
+    let out = client.status().await.unwrap().unreached.unwrap();
+    assert_eq!((out.versions, out.gone), (1, 1));
+}
+
+/// A Copy that waits on another Device's disk is no reason to give up the
+/// Store that holds the only one that counts.
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_copy_that_only_waits_elsewhere() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a_home, b_home, _) = two_stopped(&real).await;
+    let (own, theirs) = (StoreId::new(), StoreId::new());
+    let disk = |home: &Path, store, name: &str| {
+        let key = std::fs::read(home.join("keys/device.key")).unwrap();
+        let device = DeviceKey::from_bytes(&key.try_into().unwrap()).device();
+        let path = real.join(name);
+        let kind = StoreKind::LocalDisk { device, path };
+        Fact::StoreAdded { store, kind }
+    };
+    let on_a = catalog(&a_home);
+    let (version, mut facts) = a_file(&real.join("tax.pdf"));
+    let copy = |store| Fact::CopyAdded { version, store };
+    facts.extend([disk(&a_home, own, "own"), copy(own)]);
+    on_a.record(Origin::User, facts).await.unwrap();
+    let copies = on_a.read(Waiting).unwrap();
+    let copies = copies.iter().map(|w| (w.version, w.recorded_ms)).collect();
+    let mapped = Fact::CopiesMapped { store: own, copies };
+    on_a.record(Origin::User, vec![mapped]).await.unwrap();
+    drop(on_a);
+    give(&a_home, &b_home).await;
+    let on_b = catalog(&b_home);
+    let facts = vec![disk(&b_home, theirs, "theirs"), copy(theirs)];
+    on_b.record(Origin::User, facts).await.unwrap();
+    drop(on_b);
+    give(&b_home, &a_home).await;
+
+    let a = start(&a_home).await;
+    let mut client = a.client().await;
+    let named = own.to_string();
+    let cost = client.cost(&CostOf::Store(named.clone())).await.unwrap();
+    assert_eq!((cost.versions_lost, cost.versions_unreached), (1, 1));
+    let error = refused(client.remove_store(&named, false).await);
+    assert_eq!(error.reason(), Reason::OnlyCopies);
 }
 
 /// A Copy the Device removed puts on its own disk takes the Version from

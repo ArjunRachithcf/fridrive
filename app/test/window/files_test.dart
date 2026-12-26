@@ -487,13 +487,45 @@ void main() {
     expect(find.text('Out of reach · in /w'), findsOne);
     expect(find.text('Older one out of reach · in /w'), findsOne);
 
+    // In the least window, with large text too, all are there to press.
+    for (final scale in [1.0, 2.0]) {
+      tester.view.physicalSize =
+          const Size(640, 480) * tester.view.devicePixelRatio;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      final more = live(
+        {
+          'stores': stores,
+          'files': 9000,
+          'trashed': 123,
+          'unreached': {
+            'versions': 1234,
+            'files': 1234,
+            'waiting': 0,
+            'newest': 1234,
+            'gone': 1234,
+            'newest_gone': 1234,
+          },
+        },
+        names,
+        2,
+      );
+      agent.value = more;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Out of reach 1,234'), findsOne);
+      expect(find.text('Trash 123'), findsOne);
+    }
+    tester.platformDispatcher.clearAllTestValues();
+    tester.view.physicalSize =
+        const Size(1280, 860) * tester.view.devicePixelRatio;
+
     // Back in reach, the list says that nothing is left.
     for (final file in calls.files_) {
       file
         ..remove('unreached')
         ..remove('newest_unreached');
     }
-    agent.value = out(null, 2);
+    agent.value = out(null, 3);
     await tester.pumpAndSettle();
     expect(find.text('Nothing is out of reach'), findsOne);
   });

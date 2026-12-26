@@ -819,14 +819,16 @@ pub struct Cost {
     /// How many Copies no longer count: recorded lost, or, in `stores` of a
     /// Device removed, not counting until another Device adds the Store.
     pub copies: u64,
-    /// How many Versions have no Copy left then, and of how many Files.
+    /// How many Versions have no Copy left then, and of how many Files. A Copy
+    /// counts here only if it counts already (`StoreStatus::copies_waiting`):
+    /// one that waits may be read by none once its Device is gone.
     pub versions_lost: u64,
     pub files_lost: u64,
     /// How many Versions have no Copy left that a Device reaches, and of how
     /// many Files: those lost, and those whose only Copies left are in
     /// `stores` of a Device removed. FriDrive cannot make their Copies again;
     /// they count again once another Device adds the Store. After the step
-    /// `Status::unreached` holds them.
+    /// `Status::unreached` holds them, or fewer: never one not counted here.
     pub versions_unreached: u64,
     pub files_unreached: u64,
     /// How many other Files that meet the Rule now fall short of it, until
@@ -2385,8 +2387,8 @@ pub struct Status {
 /// The Versions with no Copy left that a Device of the Library reaches, which
 /// is not to say that they wait: FriDrive cannot make their Copies again by
 /// itself. They come about as a Device is removed, a Store is retired or a Copy
-/// is found damaged; `Cost::versions_unreached` says before how many a step
-/// adds. A Store unplugged and a Device asleep still reach theirs.
+/// is found damaged; `Cost::versions_unreached` says before how many at
+/// most a step adds. A Version whose Copies no change told of yet is not here. A Store unplugged and a Device asleep still reach theirs.
 /// `ListFiles::unreached` lists the Files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unreached {
@@ -2397,13 +2399,18 @@ pub struct Unreached {
     /// of theirs waits.
     pub waiting: u64,
     /// How many Files, those in the Trash left out, have their newest Version
-    /// among these: what is lost of the others is older.
+    /// among these.
     pub newest: u64,
+    /// How many Files in the Trash do. What is out of reach of the others is
+    /// older.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub newest_trashed: u64,
     /// The Stores of Devices removed that hold some of them, which count again
     /// once a Device adds the Store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<HeldThere>,
-    /// How many Versions no such Store holds either: nothing brings them back,
+    /// How many Versions no such Store holds either, or none can read there,
+    /// as the Device was removed before the Copy counted: nothing brings them back,
     /// but a file with their very contents saved at their File's path again.
     pub gone: u64,
     /// How many of `newest` are among `gone`.
