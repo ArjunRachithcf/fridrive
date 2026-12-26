@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 use crate::log::{self, Body};
 use crate::{
@@ -421,7 +421,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
     let at = to_i64(at_ms, "clock time")?;
     let fact = match body {
         Body::FileKept(file) => {
-            let n = db.execute(
+            let n = execute(
+                db,
                 "INSERT OR IGNORE INTO files (id, path, added_at_ms) VALUES (?1, NULL, ?2)",
                 params![file.0.as_slice(), at],
             )?;
@@ -443,7 +444,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             return Ok(n > 0);
         }
         Body::Removed { device, .. } => {
-            let n = db.execute(
+            let n = execute(
+                db,
                 "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
                 params![device.0.as_slice(), at],
             )?;
@@ -452,16 +454,19 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         Body::Fact(fact) => fact,
     };
     let changed = match fact {
-        Fact::DeviceApproved { device } => db.execute(
+        Fact::DeviceApproved { device } => execute(
+            db,
             "INSERT OR IGNORE INTO devices (id, approved_at_ms) VALUES (?1, ?2)",
             params![device.0.as_slice(), at],
         )?,
         // Logged as `Body::Removed`.
-        Fact::DeviceRemoved { device } => db.execute(
+        Fact::DeviceRemoved { device } => execute(
+            db,
             "INSERT OR IGNORE INTO removed (device, removed_at_ms) VALUES (?1, ?2)",
             params![device.0.as_slice(), at],
         )?,
-        Fact::DeviceNamed { device, name } => db.execute(
+        Fact::DeviceNamed { device, name } => execute(
+            db,
             "INSERT INTO named (device, name) VALUES (?1, ?2)
              ON CONFLICT (device) DO UPDATE SET name = excluded.name
              WHERE name != excluded.name",
@@ -481,7 +486,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     for older in in_use_at(db, path)? {
                         aside(db, older, path)?;
                     }
-                    db.execute(
+                    execute(
+                        db,
                         "INSERT INTO files (id, path, added_at_ms, held_by) VALUES (?1, ?2, ?3, ?4)",
                         params![file.0.as_slice(), path, at, by.0.as_slice()],
                     )?
@@ -506,12 +512,14 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                     aside(db, older, path)?;
                 }
             }
-            db.execute(
+            execute(
+                db,
                 "INSERT INTO files (id, path, added_at_ms, held_by) VALUES (?1, ?2, ?3, ?4)",
                 params![file.0.as_slice(), path, at, by.0.as_slice()],
             )?;
             if ask {
-                db.execute(
+                execute(
+                    db,
                     "INSERT INTO asked (file, beside, device, asked_ms) VALUES (?1, ?2, ?3, ?4)",
                     params![file.0.as_slice(), beside.0.as_slice(), by.0.as_slice(), at],
                 )?;
@@ -519,13 +527,13 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             1
         }
         Fact::Answered { file, answer } => {
-            let waiting: Option<([u8; 16], [u8; 32])> = db
-                .query_row(
-                    "SELECT beside, device FROM asked WHERE file = ?1 AND answer IS NULL",
-                    [file.0.as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            let waiting: Option<([u8; 16], [u8; 32])> = one(
+                db,
+                "SELECT beside, device FROM asked WHERE file = ?1 AND answer IS NULL",
+                [file.0.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
             let Some((beside, device)) = waiting else {
                 return Ok(false);
             };
@@ -533,7 +541,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 Answer::SameFile => 0,
                 Answer::DifferentFiles => 1,
             };
-            db.execute(
+            execute(
+                db,
                 "UPDATE asked SET answer = ?2 WHERE file = ?1",
                 params![file.0.as_slice(), code],
             )?;
@@ -543,7 +552,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 // File there first, which may have moved since.
                 Answer::DifferentFiles => {
                     if let Some(to) = apart(db, *file, FileId(beside), DeviceId(device))? {
-                        db.execute(
+                        execute(
+                            db,
                             "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
                             params![file.0.as_slice(), to],
                         )?;
@@ -572,7 +582,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if place(db, *file)?.is_none() {
                 return Ok(false);
             }
-            let added = db.execute(
+            let added = execute(
+                db,
                 "INSERT INTO versions
                      (id, file, path, content, size, modified_ms, recorded_ms, recorded_by)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -601,7 +612,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 }
                 // Its newest Version is at its path on this Device, or not
                 // if `Answer::DifferentFiles` renamed it in the Library only.
-                db.execute(
+                execute(
+                    db,
                     "UPDATE files SET held_by = CASE WHEN path = ?2 THEN ?3 END
                      WHERE id = ?1 AND held_by IS NOT CASE WHEN path = ?2 THEN ?3 END",
                     params![file.0.as_slice(), bytes(path), by.0.as_slice()],
@@ -609,12 +621,14 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                 // Of a File a Catalog from before the log had at no path,
                 // the newest Version tells where it was, and until when at
                 // least.
-                let kept = db.execute(
+                let kept = execute(
+                    db,
                     "UPDATE trash SET trashed_ms = ?2 WHERE file = ?1 AND replaced = ?3",
                     params![file.0.as_slice(), at, KEPT],
                 )?;
                 if kept > 0 {
-                    db.execute(
+                    execute(
+                        db,
                         "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
                         params![file.0.as_slice(), bytes(path)],
                     )?;
@@ -635,7 +649,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         }
         Fact::StoreAdded { store, kind } => {
             let (name, device, path, vault) = columns(kind);
-            db.execute(
+            execute(
+                db,
                 "INSERT OR IGNORE INTO stores (id, kind, device, path, vault, added_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![store.0.as_slice(), name, device, path, vault, at],
@@ -644,7 +659,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         // Only the Device that reaches it knows where it is: a move by one
         // that a recovered Device took the disk from since says nothing of
         // it there (ADR 0023).
-        Fact::StoreMoved { store, path } => db.execute(
+        Fact::StoreMoved { store, path } => execute(
+            db,
             "UPDATE stores SET path = ?2
              WHERE id = ?1 AND kind = ?3 AND path != ?2 AND device = ?4",
             params![store.0.as_slice(), bytes(path), LOCAL_DISK, by.0],
@@ -656,7 +672,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             store,
             device,
             path,
-        } => db.execute(
+        } => execute(
+            db,
             "UPDATE stores SET device = ?2, path = ?3
              WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
             params![store.0.as_slice(), device.0, bytes(path), LOCAL_DISK],
@@ -666,7 +683,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             store,
             device,
             folder,
-        } => db.execute(
+        } => execute(
+            db,
             "UPDATE stores SET device = ?2, path = ?3
              WHERE id = ?1 AND kind = ?4 AND (device != ?2 OR path != ?3)",
             params![store.0.as_slice(), device.0, folder.as_bytes(), PROTON],
@@ -678,7 +696,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         {
             0
         }
-        Fact::StoreMedia { store, media } => db.execute(
+        Fact::StoreMedia { store, media } => execute(
+            db,
             "UPDATE stores SET media = ?2
              WHERE id = ?1 AND kind = ?3 AND device = ?4 AND media IS NOT ?2",
             params![
@@ -692,7 +711,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             if kind(db, *store)?.as_deref() != Some(VAULT) {
                 return Ok(false);
             }
-            let mut changed = db.execute(
+            let mut changed = execute(
+                db,
                 "UPDATE stores SET vault = ?2 WHERE id = ?1 AND vault != ?2",
                 params![store.0.as_slice(), vault],
             )?;
@@ -713,7 +733,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             changed
         }
         Fact::StoreRetired { store } => {
-            let mut changed = db.execute(
+            let mut changed = execute(
+                db,
                 "UPDATE stores SET retired_ms = ?2 WHERE id = ?1 AND retired_ms IS NULL",
                 params![store.0.as_slice(), at],
             )?;
@@ -736,7 +757,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             min_copies,
             media,
             offsite,
-        } => db.execute(
+        } => execute(
+            db,
             "INSERT INTO rule (one, min_copies, media, offsite) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (one) DO UPDATE
              SET min_copies = excluded.min_copies, media = excluded.media,
@@ -754,7 +776,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             {
                 return Ok(false);
             }
-            db.execute(
+            execute(
+                db,
                 "INSERT OR IGNORE INTO jobs (id, version, store, wanted_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -766,7 +789,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             )?
         }
         Fact::JobClaimed { job, until_ms } => claimed(db, *job, by, *until_ms)?,
-        Fact::JobEnded { job } => db.execute(
+        Fact::JobEnded { job } => execute(
+            db,
             "UPDATE jobs SET ended = 1 WHERE id = ?1 AND ended = 0",
             [job.0.as_slice()],
         )?,
@@ -786,7 +810,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             // (`KeptInVaults`); `fri get` holds no Job. A Copy in a Store
             // that is not a Vault waits for its Catalog Copy there
             // (`CopiesMapped`, #197).
-            db.execute(
+            execute(
+                db,
                 "INSERT INTO copies (version, store, recorded_ms, held, kept, recorded_by, mapped)
                  VALUES (?1, ?2, ?3, ?4, ?4 AND EXISTS (SELECT 1 FROM jobs
                      WHERE version = ?1 AND store = ?2 AND ended = 0 AND holder = ?5), ?5,
@@ -811,7 +836,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
         Fact::CopiesMapped { store, copies } => {
             let mut changed = 0;
             for (version, recorded_ms) in copies {
-                changed += db.execute(
+                changed += execute(
+                    db,
                     "UPDATE copies SET mapped = 1
                      WHERE version = ?1 AND store = ?2 AND held = 1 AND mapped = 0
                        AND recorded_ms = ?3
@@ -827,7 +853,8 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             changed
         }
         // The person's: kept as a last resort no more (`KeptInVaults`).
-        Fact::CopyGot { version, store } => db.execute(
+        Fact::CopyGot { version, store } => execute(
+            db,
             "UPDATE copies SET kept = 0
              WHERE version = ?1 AND store = ?2 AND held = 1 AND kept = 1",
             params![version.0.as_slice(), store.0.as_slice()],
@@ -956,7 +983,8 @@ const KEPT: i64 = 2;
 /// Puts `file` in the Trash. One in it as deleted stays as it is; one there
 /// for another reason is deleted from now on.
 fn into_trash(db: &Connection, file: FileId, at: i64, why: i64) -> Result<usize> {
-    Ok(db.execute(
+    Ok(execute(
+        db,
         "INSERT INTO trash (file, trashed_ms, replaced) VALUES (?1, ?2, ?3)
          ON CONFLICT (file) DO UPDATE
          SET trashed_ms = excluded.trashed_ms, replaced = excluded.replaced
@@ -971,12 +999,17 @@ fn put_back(db: &Connection, file: FileId) -> Result<usize> {
     if let Some(path) = path_taken(db, file)? {
         aside(db, file, &path)?;
     }
-    Ok(db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?)
+    Ok(execute(
+        db,
+        "DELETE FROM trash WHERE file = ?1",
+        [file.0.as_slice()],
+    )?)
 }
 
 /// Moves `file` off `path`, which another File takes: to a name beside it.
 fn aside(db: &Connection, file: FileId, path: &[u8]) -> Result<()> {
-    db.execute(
+    execute(
+        db,
         "UPDATE files SET path = ?2, held_by = NULL WHERE id = ?1",
         params![file.0.as_slice(), free_name(db, path, "conflict")?],
     )?;
@@ -1025,7 +1058,8 @@ fn put(
     at: i64,
     by: DeviceId,
 ) -> Result<usize> {
-    let back = db.execute(
+    let back = execute(
+        db,
         "DELETE FROM trash WHERE file = ?1 AND replaced != 0",
         [file.0.as_slice()],
     )?;
@@ -1038,7 +1072,8 @@ fn put(
         }
         if replaces == Some(other) {
             into_trash(db, other, at, REPLACED)?;
-            db.execute(
+            execute(
+                db,
                 "UPDATE files SET held_by = NULL WHERE id = ?1",
                 [other.0.as_slice()],
             )?;
@@ -1046,7 +1081,8 @@ fn put(
             aside(db, other, path)?;
         }
     }
-    Ok(db.execute(
+    Ok(execute(
+        db,
         "UPDATE files SET path = ?2, held_by = CASE WHEN held_by = ?3 THEN held_by END
          WHERE id = ?1",
         params![file.0.as_slice(), path, by.0.as_slice()],
@@ -1090,23 +1126,23 @@ struct Top {
 }
 
 fn newest(db: &Connection, file: FileId) -> Result<Option<Top>> {
-    Ok(db
-        .query_row(
-            "SELECT seq, id, size, modified_ms FROM versions WHERE file = ?1
+    Ok(one(
+        db,
+        "SELECT seq, id, size, modified_ms FROM versions WHERE file = ?1
              ORDER BY seq DESC LIMIT 1",
-            [file.0.as_slice()],
-            |r| {
-                Ok(Top {
-                    seq: r.get(0)?,
-                    newest: Newest {
-                        version: VersionId(r.get(1)?),
-                        size: r.get::<_, i64>(2)? as u64,
-                        modified_ms: r.get::<_, i64>(3)? as u64,
-                    },
-                })
-            },
-        )
-        .optional()?)
+        [file.0.as_slice()],
+        |r| {
+            Ok(Top {
+                seq: r.get(0)?,
+                newest: Newest {
+                    version: VersionId(r.get(1)?),
+                    size: r.get::<_, i64>(2)? as u64,
+                    modified_ms: r.get::<_, i64>(3)? as u64,
+                },
+            })
+        },
+    )
+    .optional()?)
 }
 
 /// Which of two Files' newest Versions is the newest of the one File they
@@ -1175,14 +1211,16 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
         return Ok(());
     }
     let (theirs, ours) = (newest(db, into)?, newest(db, file)?);
-    db.execute(
+    execute(
+        db,
         "UPDATE versions SET file = ?2 WHERE file = ?1",
         params![file.0.as_slice(), into.0.as_slice()],
     )?;
     if let (Some(a), Some(b)) = (theirs, ours) {
         let top = on_top(a, b).seq;
         if top < a.seq.max(b.seq) {
-            db.execute(
+            execute(
+                db,
                 "UPDATE versions SET seq = (SELECT max(seq) + 1 FROM versions) WHERE seq = ?1",
                 [top],
             )?;
@@ -1191,18 +1229,20 @@ fn join(db: &Connection, file: FileId, into: FileId) -> Result<()> {
     let taken = path_taken(db, into)?.is_some();
     let trashed = |f: FileId| exists(db, "SELECT 1 FROM trash WHERE file = ?1", &f.0);
     if !trashed(file)? {
-        db.execute("DELETE FROM trash WHERE file = ?1", [into.0.as_slice()])?;
+        execute(db, "DELETE FROM trash WHERE file = ?1", [into.0.as_slice()])?;
     }
-    db.execute("DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
+    execute(db, "DELETE FROM trash WHERE file = ?1", [file.0.as_slice()])?;
     // A File whose path another took meanwhile takes this one's, so the one
     // File is still at a path. Either Device may hold the newest Version.
-    db.execute(
+    execute(
+        db,
         "UPDATE files SET held_by = NULL,
              path = CASE WHEN ?3 THEN (SELECT path FROM files WHERE id = ?2) ELSE path END
          WHERE id = ?1",
         params![into.0.as_slice(), file.0.as_slice(), taken],
     )?;
-    db.execute(
+    execute(
+        db,
         "UPDATE files SET path = NULL, held_by = NULL WHERE id = ?1",
         [file.0.as_slice()],
     )?;
@@ -1256,7 +1296,8 @@ fn columns(kind: &StoreKind) -> StoreColumns<'_> {
 
 /// Records that `by` holds `job` until `until_ms`, unless it ended.
 fn claimed(db: &Connection, job: JobId, by: DeviceId, until_ms: u64) -> Result<usize> {
-    Ok(db.execute(
+    Ok(execute(
+        db,
         "UPDATE jobs SET holder = ?2, until_ms = ?3
          WHERE id = ?1 AND ended = 0 AND (holder IS NOT ?2 OR until_ms IS NOT ?3)",
         params![
@@ -1268,19 +1309,20 @@ fn claimed(db: &Connection, job: JobId, by: DeviceId, until_ms: u64) -> Result<u
 }
 
 fn kind(db: &Connection, store: StoreId) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT kind FROM stores WHERE id = ?1",
-            [store.0.as_slice()],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(one(
+        db,
+        "SELECT kind FROM stores WHERE id = ?1",
+        [store.0.as_slice()],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 /// Whether `store` holds a Copy of `version` kept as a last resort
 /// (`KeptInVaults`).
 pub(crate) fn kept(db: &Connection, version: VersionId, store: StoreId) -> Result<bool> {
-    Ok(db.query_row(
+    Ok(one(
+        db,
         "SELECT EXISTS (SELECT 1 FROM copies
              WHERE version = ?1 AND store = ?2 AND held = 1 AND kept = 1)",
         params![version.0.as_slice(), store.0.as_slice()],
@@ -1305,8 +1347,24 @@ fn not_retired(db: &Connection, store: StoreId) -> Result<()> {
     }
 }
 
+/// Runs `sql`, prepared once: with the triggers of the tables ops change, that
+/// is most of what a small change costs.
+fn execute(db: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+    db.prepare_cached(sql)?.execute(params)
+}
+
+/// The first row of `sql`, prepared once.
+fn one<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl Params,
+    read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    db.prepare_cached(sql)?.query_row(params, read)
+}
+
 fn exists(db: &Connection, sql: &str, id: &[u8]) -> Result<bool> {
-    Ok(db.query_row(sql, [id], |_| Ok(())).optional()?.is_some())
+    Ok(one(db, sql, [id], |_| Ok(())).optional()?.is_some())
 }
 
 fn known(db: &Connection, file: FileId) -> Result<()> {

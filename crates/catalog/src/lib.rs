@@ -1206,6 +1206,60 @@ const LISTING: &str = "INSERT INTO listed (file, trashed, at_ms, path)
     FROM files LEFT JOIN trash ON trash.file = files.id
     WHERE files.path IS NOT NULL";
 
+/// The triggers that keep `listed` in step: what each is made `AFTER`, and
+/// what it does. Those for what every scan and save does change only what
+/// that changes in the File's row; the others write the row anew.
+fn listing_triggers() -> [(&'static str, String); 9] {
+    let anew = |file: &str| {
+        format!("DELETE FROM listed WHERE file = {file}; {LISTING} AND files.id = {file};")
+    };
+    // Out of the Trash, at its newest Version there is now.
+    let at_newest = "at_ms = coalesce(
+        (SELECT recorded_ms FROM versions WHERE file = old.file ORDER BY seq DESC LIMIT 1), 0)";
+    [
+        (
+            "INSERT ON files WHEN new.path IS NOT NULL",
+            format!("{LISTING} AND files.id = new.id;"),
+        ),
+        (
+            "UPDATE OF id, path ON files WHEN old.id != new.id OR old.path IS NOT new.path",
+            anew("old.id") + &anew("new.id"),
+        ),
+        (
+            "DELETE ON files",
+            "DELETE FROM listed WHERE file = old.id;".into(),
+        ),
+        (
+            // One taken back into history need not be the newest.
+            "INSERT ON versions",
+            "UPDATE listed SET at_ms = new.recorded_ms
+             WHERE file = new.file AND trashed = 0 AND NOT EXISTS
+                 (SELECT 1 FROM versions WHERE file = new.file AND seq > new.seq);"
+                .into(),
+        ),
+        (
+            "UPDATE OF seq, file, recorded_ms ON versions",
+            anew("old.file") + &anew("new.file"),
+        ),
+        (
+            "DELETE ON versions",
+            format!("UPDATE listed SET {at_newest} WHERE file = old.file AND trashed = 0;"),
+        ),
+        (
+            "INSERT ON trash",
+            "UPDATE listed SET trashed = 1, at_ms = new.trashed_ms WHERE file = new.file;".into(),
+        ),
+        (
+            "UPDATE OF file, trashed_ms ON trash",
+            anew("old.file") + &anew("new.file"),
+        ),
+        (
+            "DELETE ON trash",
+            format!("UPDATE listed SET trashed = 0, {at_newest} WHERE file = old.file;"),
+        ),
+    ]
+}
+
 /// Makes `listed` where it is not there yet, in one transaction, so that it is
 /// never there without its rows or its triggers.
 fn list(conn: &Connection) -> Result<()> {
@@ -1222,41 +1276,33 @@ fn list(conn: &Connection) -> Result<()> {
     let tx = writing_unchecked(conn)?;
     // Another connection may have just made it.
     if !there(&tx)? {
-        tx.execute_batch(LISTED)?;
-        tx.execute(LISTING, [])?;
-        for (table, event, files) in [
-            ("files", "INSERT", &["new.id"][..]),
-            ("files", "UPDATE OF id, path", &["old.id", "new.id"]),
-            ("files", "DELETE", &["old.id"]),
-            ("versions", "INSERT", &["new.file"]),
-            (
-                "versions",
-                "UPDATE OF seq, file, recorded_ms",
-                &["old.file", "new.file"],
-            ),
-            ("versions", "DELETE", &["old.file"]),
-            ("trash", "INSERT", &["new.file"]),
-            (
-                "trash",
-                "UPDATE OF file, trashed_ms",
-                &["old.file", "new.file"],
-            ),
-            ("trash", "DELETE", &["old.file"]),
-        ] {
-            let name = event.split(' ').next().unwrap_or(event);
-            let again: String = (files.iter())
-                .map(|file| {
-                    format!(
-                        "DELETE FROM listed WHERE file = {file}; {LISTING} AND files.id = {file};"
-                    )
-                })
-                .collect();
-            tx.execute_batch(&format!(
-                "CREATE TRIGGER listed_{table}_{name} AFTER {event} ON {table} BEGIN {again} END;"
-            ))?;
-        }
+        make_list(&tx)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Makes `listed` from the tables as they are, with its triggers. Call it in
+/// a transaction.
+pub(crate) fn make_list(db: &Connection) -> Result<()> {
+    db.execute_batch(LISTED)?;
+    db.execute(LISTING, [])?;
+    for (n, (after, does)) in listing_triggers().iter().enumerate() {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER listed_{n} AFTER {after} BEGIN {does} END;"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Takes `listed` away with its triggers, in the transaction that makes it
+/// again: it costs less to make once than to keep in step while every table
+/// is built again.
+pub(crate) fn drop_list(db: &Connection) -> Result<()> {
+    for n in 0..listing_triggers().len() {
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS listed_{n}"))?;
+    }
+    db.execute_batch("DROP TABLE IF EXISTS listed")?;
     Ok(())
 }
 
@@ -2322,6 +2368,9 @@ impl Catalog {
         // A write waits for another connection to the file (a check, the
         // `fri` tools, a test) instead of failing at once as locked.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // Room for every statement `apply` runs: the triggers of its tables
+        // are prepared with each, which costs more than running it.
+        conn.set_prepared_statement_cache_capacity(128);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              -- A commit acknowledged is on disk, even after a power cut:

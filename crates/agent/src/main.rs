@@ -2790,10 +2790,13 @@ fn list_files(here: &get::Here, asked: ListFiles) -> Result<FileList, RpcError> 
 /// The Files `ids`, past the one `after`.
 fn files_by_id(
     here: &get::Here,
-    ids: Vec<String>,
+    mut ids: Vec<String>,
     after: Option<String>,
     take: pages::Take,
 ) -> Result<FileList, RpcError> {
+    // Each once, or `after` would not say which of two it means.
+    let mut named = std::collections::HashSet::new();
+    ids.retain(|id| named.insert(id.clone()));
     let from = match after {
         Some(after) => {
             1 + (ids.iter().position(|id| *id == after)).ok_or_else(pages::bad_cursor)?

@@ -246,6 +246,17 @@ async fn the_newest_are_read_first_and_those_shown_again_by_their_ids() {
     assert_eq!(one.files, again.files[..1]);
     let other = client.files_page(named(one.next, Some(1))).await.unwrap();
     assert_eq!(other.files, again.files[1..]);
+    // Named twice, each is given once, and the pages end.
+    let twice = |after| ListFiles {
+        after,
+        limit: Some(1),
+        ids: [&ids[..1], &ids[..1], &ids[2..], &ids[..1]].concat(),
+        ..ListFiles::default()
+    };
+    let one = client.files_page(twice(None)).await.unwrap();
+    let last = client.files_page(twice(one.next)).await.unwrap();
+    assert_eq!([one.files, last.files].concat(), again.files);
+    assert_eq!(last.next, None);
     // In the Trash it is the newest.
     let trash = ListFiles {
         trashed: true,

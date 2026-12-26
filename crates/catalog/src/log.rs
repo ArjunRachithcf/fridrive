@@ -462,19 +462,19 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
 }
 
 fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
-    db.execute(
-        &format!("INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
-        params![
-            op.device.0.as_slice(),
-            to_i64(op.seq, "op number")?,
-            to_i64(op.hlc.ms, "clock time")?,
-            op.hlc.count,
-            to_i64(op.at_ms, "clock time")?,
-            op.body,
-            op.prev.as_slice(),
-            op.sig.as_slice()
-        ],
-    )?;
+    db.prepare_cached(&format!(
+        "INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    ))?
+    .execute(params![
+        op.device.0.as_slice(),
+        to_i64(op.seq, "op number")?,
+        to_i64(op.hlc.ms, "clock time")?,
+        op.hlc.count,
+        to_i64(op.at_ms, "clock time")?,
+        op.body,
+        op.prev.as_slice(),
+        op.sig.as_slice()
+    ])?;
     Ok(())
 }
 

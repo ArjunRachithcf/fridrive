@@ -1054,14 +1054,17 @@ pub struct Answered {
 /// `FileEntry::trashed_ms`, at the path it was deleted from, though another
 /// File may have that path now; an Agent from before it lists the others, which have none.
 /// `newest` lists them by when each changed or, in the Trash, was deleted,
-/// the last first. In that order a File that changes meanwhile goes to the
-/// front, before every cursor: the pages after it neither repeat nor shift,
-/// and a client that shows them reads the front again to find it.
+/// the last first. A File saved or deleted meanwhile goes to the front, before
+/// every cursor. One put back goes where its newest Version was recorded, and
+/// a Version that syncs in late where it was saved, which can be anywhere: a
+/// client past that place gets it only once it reads from the start again. The
+/// other Files neither repeat nor shift.
 ///
 /// `ids` asks for those Files alone, in the Trash or not, in the order given
 /// and at most `PAGE_MOST`, with none of the others but `after` and `limit`:
 /// what a client that shows a part of a long list reads again when the
-/// Catalog changes. One the Library no longer has is left out.
+/// Catalog changes. Each is given once, and one the Library no longer has is
+/// left out.
 ///
 /// A call with none of these, as every client before paging made, is
 /// answered with the whole list, as before, when it fits in one reply;

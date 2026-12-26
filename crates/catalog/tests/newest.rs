@@ -198,22 +198,7 @@ async fn a_catalog_made_before_the_list_gets_it_and_reads_only_the_part() {
     d.at(300, added(c, "/l/c")).await;
     d.at(400, vec![Fact::FileTrashed { file: c }]).await;
     drop(d);
-    let db = rusqlite::Connection::open(&path).unwrap();
-    // As an older Agent made it.
-    let triggers: Vec<String> = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(triggers.len(), 9);
-    for trigger in triggers {
-        db.execute_batch(&format!("DROP TRIGGER {trigger}"))
-            .unwrap();
-    }
-    db.execute_batch("DROP TABLE listed").unwrap();
-    drop(db);
+    unlist(&path);
 
     let d = on(Db::File(path.clone()));
     assert_eq!(paths(&d.catalog.read(newest()).unwrap()), ["/l/b", "/l/a"]);
@@ -246,6 +231,55 @@ async fn a_catalog_made_before_the_list_gets_it_and_reads_only_the_part() {
             "{plan}"
         );
     }
+}
+
+/// Leaves the list and its triggers out, as an older Agent made a Catalog.
+fn unlist(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let triggers: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!triggers.is_empty());
+    for trigger in triggers {
+        db.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .unwrap();
+    }
+    db.execute_batch("DROP TABLE listed").unwrap();
+}
+
+#[tokio::test]
+async fn tables_built_again_from_the_log_have_the_list_kept_in_step_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let d = on(Db::File(path.clone()));
+    let [a, b, c] = std::array::from_fn(|_| FileId::new());
+    d.at(100, added(a, "/l/a")).await;
+    d.at(200, added(b, "/l/b")).await;
+    d.at(300, added(c, "/l/c")).await;
+    d.at(400, vec![Fact::FileTrashed { file: c }]).await;
+    drop(d);
+    // As when an Agent that keeps no rewind log wrote ops.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DELETE FROM rewind_upto").unwrap();
+    drop(db);
+
+    let d = on(Db::File(path));
+    let trash = || FilesFrom {
+        trashed: true,
+        ..newest()
+    };
+    assert_eq!(paths(&d.catalog.read(newest()).unwrap()), ["/l/b", "/l/a"]);
+    assert_eq!(paths(&d.catalog.read(trash()).unwrap()), ["/l/c"]);
+    d.at(500, vec![saved(a, "/l/a")]).await;
+    d.at(600, vec![Fact::FileTrashed { file: b }]).await;
+    assert_eq!(paths(&d.catalog.read(newest()).unwrap()), ["/l/a"]);
+    assert_eq!(paths(&d.catalog.read(trash()).unwrap()), ["/l/b", "/l/c"]);
+    d.at(800, vec![Fact::FilePutBack { file: c }]).await;
+    assert_eq!(paths(&d.catalog.read(newest()).unwrap()), ["/l/a", "/l/c"]);
 }
 
 /// Prints how long parts of the list take in a Library of 300,000 Files on
@@ -307,19 +341,85 @@ async fn benchmark_the_files_of_a_large_library() {
         start.elapsed()
     );
     drop(d);
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP TABLE listed; DROP TRIGGER listed_files_INSERT; DROP TRIGGER listed_files_UPDATE;
-         DROP TRIGGER listed_files_DELETE; DROP TRIGGER listed_versions_INSERT;
-         DROP TRIGGER listed_versions_UPDATE; DROP TRIGGER listed_versions_DELETE;
-         DROP TRIGGER listed_trash_INSERT; DROP TRIGGER listed_trash_UPDATE;
-         DROP TRIGGER listed_trash_DELETE;",
-    )
-    .unwrap();
-    drop(db);
+    unlist(&path);
     for what in ["opened, the list made", "opened again"] {
         let start = std::time::Instant::now();
         on(Db::File(path.clone()));
         eprintln!("{what}: {:?}", start.elapsed());
+    }
+}
+
+/// Prints what keeping the list costs each write in a Library of 300,000
+/// Files on disk, with its triggers and without them. Run as the benchmark
+/// above.
+#[tokio::test]
+#[ignore = "a benchmark"]
+async fn benchmark_what_the_list_costs_a_write() {
+    for with in [true, false, true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let d = on(Db::File(path.clone()));
+        if !with {
+            unlist(&path);
+        }
+        let files: Vec<FileId> = (0..300_000).map(|_| FileId::new()).collect();
+        let name = |n: usize| format!("/home/ada/Pictures/{}/lake {}.jpg", n / 1_000, n % 1_000);
+        let mut now = 1_000;
+        let tell = |what: &str, start: std::time::Instant, of: u32| {
+            eprintln!("list {with}, {what}: {:?}", start.elapsed() / of);
+        };
+        let start = std::time::Instant::now();
+        for (n, chunk) in files.chunks(1_000).enumerate() {
+            now += 1;
+            let facts =
+                (chunk.iter().enumerate()).flat_map(|(i, &file)| added(file, &name(n * 1_000 + i)));
+            d.at(now, facts.collect()).await;
+        }
+        tell("first scan", start, 1);
+        let start = std::time::Instant::now();
+        for n in 0..2_000 {
+            now += 1;
+            d.at(now, vec![saved(files[n * 149], &name(n * 149))]).await;
+        }
+        tell("a Version", start, 2_000);
+        let start = std::time::Instant::now();
+        for n in 0..20 {
+            now += 1;
+            let of = (0..1_000).map(|i| i * 300 + n);
+            d.at(now, of.map(|i| saved(files[i], &name(i))).collect())
+                .await;
+        }
+        tell("1000 Versions", start, 20);
+        let start = std::time::Instant::now();
+        for n in 0..2_000 {
+            now += 1;
+            let file = files[n * 149];
+            d.at(now, vec![Fact::FileTrashed { file }]).await;
+        }
+        tell("to the Trash", start, 2_000);
+        let start = std::time::Instant::now();
+        for n in 0..2_000 {
+            now += 1;
+            let file = files[n * 149];
+            d.at(now, vec![Fact::FilePutBack { file }]).await;
+        }
+        tell("put back", start, 2_000);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            now += 1;
+            let of = (0..1_000).map(|_| saved(files[7], &name(7)));
+            d.at(now, of.collect()).await;
+        }
+        tell("20,000 Versions of one File", start, 1);
+        drop(d);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM rewind_upto")
+            .unwrap();
+        drop(db);
+        let size = std::fs::metadata(&path).unwrap().len() / 1_000_000;
+        eprintln!("list {with}, size: {size} MB");
+        let start = std::time::Instant::now();
+        on(Db::File(path.clone()));
+        tell("built again from the log", start, 1);
     }
 }
