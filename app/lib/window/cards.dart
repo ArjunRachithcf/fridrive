@@ -6,6 +6,8 @@ import 'package:flutter/widgets.dart';
 import '../look/balanced.dart';
 import '../look/surface.dart';
 import '../look/tokens.dart';
+import 'notice.dart';
+import 'status_line.dart';
 
 /// Two cards side by side as the design has them, or one under the other
 /// where there is no room.
@@ -80,6 +82,27 @@ class PageCard extends StatelessWidget {
       ],
     ),
   );
+}
+
+/// Words that matter, on a ground of their [tone].
+class Callout extends StatelessWidget {
+  const Callout(this.tone, this.child, {super.key});
+  final Tone tone;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: tone == Tone.trouble ? palette.badSoft : palette.warnSoft,
+        borderRadius: BorderRadius.circular(Corner.control),
+      ),
+      child: Marked(tone, child: child),
+    );
+  }
 }
 
 /// The rounded box of a pill or a button.

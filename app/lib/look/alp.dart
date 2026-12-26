@@ -124,15 +124,20 @@ class _Says extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = this.text;
     if (text == null) return const SizedBox.shrink();
-    return Surface(
-      radius: Corner.control,
-      solid: true,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: Text(
-        text,
-        style: Type.small.copyWith(fontWeight: FontWeight.w600),
-        maxLines: 1,
-        softWrap: false,
+    return Semantics(
+      container: true,
+      // Before the terraces, wherever the herd is.
+      sortKey: const OrdinalSortKey(-1),
+      child: Surface(
+        radius: Corner.control,
+        solid: true,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        child: Text(
+          text,
+          style: Type.small.copyWith(fontWeight: FontWeight.w600),
+          maxLines: 1,
+          softWrap: false,
+        ),
       ),
     );
   }

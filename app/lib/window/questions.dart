@@ -290,7 +290,6 @@ class _QuestionsPageState extends State<QuestionsPage> {
   void _choose(Choice choice) {
     if (!_ready || _chosen == choice) return;
     if (_justShown) {
-      setState(_appear);
       _say('Nothing was chosen. Look at the question, then choose');
       return;
     }
@@ -349,8 +348,6 @@ class _QuestionsPageState extends State<QuestionsPage> {
       return;
     }
     if (_tooSoon) {
-      // Pressed again and again, it is never given.
-      setState(_settle);
       _say('Not answered. Look at what it does, then press again');
       return;
     }
@@ -369,7 +366,6 @@ class _QuestionsPageState extends State<QuestionsPage> {
   /// the press may be meant to answer it.
   void _goOn() {
     if (!_justShown) return _questions.next();
-    setState(_appear);
     _say('This one waits no more. Press again to go on');
   }
 
@@ -924,6 +920,7 @@ class _Answer extends StatelessWidget {
             : off
             ? palette.panelSolid
             : palette.buttonHover,
+        off: early,
         onPress: onPress,
         child: words,
       );

@@ -7,6 +7,7 @@ import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/look/pressable.dart';
 import 'package:fridrive/window/file_parts.dart';
+import 'package:fridrive/window/rule_picture.dart';
 
 import 'harness.dart';
 
@@ -18,8 +19,19 @@ void main() {
     'media': media,
     'offsite': offsite,
   };
-  Live ruled(Json? rule, [Json rest = const {}, int read = 0]) =>
-      live({'files': 9, 'stores': stores, 'rule': ?rule, ...rest}, names, read);
+  Live ruled(Json? rule, [Json rest = const {}, int read = 0]) => live(
+    {
+      'files': 9,
+      'stores': stores,
+      'syncs': [
+        {'device': 'aaaaaaaa1', 'last_sync_ms': past(Duration.zero)},
+      ],
+      'rule': ?rule,
+      ...rest,
+    },
+    names,
+    read,
+  );
   final usual = rule(2, 2, 1);
 
   Future<ValueNotifier<AgentState>> open(
@@ -43,10 +55,27 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pick(WidgetTester tester, String label) async {
-    await tester.tap(find.bySemanticsLabel(label));
-    await tester.pumpAndSettle();
-  }
+  Future<void> press(WidgetTester tester, String label) =>
+      tester.tapOn(find.bySemanticsLabel(label));
+
+  /// Has one more copy asked for, or one less.
+  Future<void> oneMore(WidgetTester tester) =>
+      press(tester, 'How many copies: one more');
+  Future<void> oneLess(WidgetTester tester) =>
+      press(tester, 'How many copies: one less');
+
+  /// What the picture says of where the Copies would go.
+  String picture(WidgetTester tester) => tester
+      .widget<Semantics>(
+        find
+            .descendant(
+              of: find.byType(RulePicture),
+              matching: find.byType(Semantics),
+            )
+            .first,
+      )
+      .properties
+      .label!;
 
   WordButton save(WidgetTester tester) => tester.widget<WordButton>(
     find.byWidgetPredicate(
@@ -55,10 +84,13 @@ void main() {
   );
   bool can(WidgetTester tester) => save(tester).onPress != null;
 
-  testWidgets('a Rule that is met is said, and nothing is asked', (
+  testWidgets('a Rule that is met is said, and where the Copies are', (
     tester,
   ) async {
-    final calls = FakeCalls();
+    final calls = FakeCalls()
+      ..effects = {
+        (2, 2, 1): effect(stores: ['here', 'proton']),
+      };
     await open(tester, calls);
     expect(
       find.text(
@@ -69,8 +101,86 @@ void main() {
     );
     expect(find.textContaining('cannot hold'), findsNothing);
     expect(find.textContaining('It is the rule now'), findsOne);
-    expect(calls.rules, isEmpty);
+    expect(find.text('All your files have their copies.'), findsOne);
+    expect(calls.rules, [(2, 2, 1)]);
+    expect(
+      picture(tester),
+      'A file saved on this device would have a copy on Proton Drive, laptop',
+    );
     expect(can(tester), isFalse);
+  });
+
+  testWidgets('the picture follows what the Agent says, and says nothing '
+      'before', (tester) async {
+    final calls = FakeCalls()
+      ..effects = {
+        (1, 1, 0): effect(stores: ['here']),
+        (3, 2, 1): effect(
+          stores: ['here', 'disk', 'studio'],
+          copies: 9,
+          files: 9,
+          unmeetable: lacking,
+        ),
+      };
+    final agent = await open(tester, calls);
+    await tapOn(tester, 'One copy');
+    expect(picture(tester), endsWith('would have a copy on laptop'));
+    calls.holdEffect = Completer();
+    await tapOn(tester, 'Three copies, one elsewhere');
+    expect(picture(tester), startsWith('It is not known yet'));
+    calls.holdEffect!.complete();
+    await tester.pumpAndSettle();
+    expect(
+      picture(tester),
+      'A file saved on this device would have a copy on disk, studio, laptop. '
+      'Your places cannot hold all of them yet',
+    );
+    expect(
+      find.text(
+        'Studio would hold copies on its own disk, as no other place is left.',
+      ),
+      findsOne,
+    );
+
+    // A place that goes away is in it no more.
+    calls.effects = {
+      (3, 2, 1): effect(stores: ['here', 'studio'], seen: 'less'),
+    };
+    agent.value = ruled(usual, {
+      'stores': [
+        for (final store in stores)
+          if (store['id'] != 'disk') store,
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(picture(tester), endsWith('a copy on studio, laptop'));
+  });
+
+  testWidgets('every place that would hold a Copy is shown, however many', (
+    tester,
+  ) async {
+    final many = [
+      for (var n = 0; n < 9; n++)
+        {'id': 'd$n', 'kind': 'local_disk', 'path': '/media/number $n'},
+    ];
+    final calls = FakeCalls()
+      ..effects = {
+        (5, 1, 0): effect(stores: ['here', for (var n = 0; n < 7; n++) 'd$n']),
+        (1, 1, 0): effect(),
+      };
+    await open(
+      tester,
+      calls,
+      ruled(rule(5, 1, 0), {
+        'stores': [...stores, ...many],
+      }),
+    );
+    for (var n = 0; n < 7; n++) {
+      expect(find.text('number $n'), findsOne);
+    }
+    expect(find.text('and 5 more places'), findsOne);
+    await tapOn(tester, 'One copy');
+    expect(find.text('and 8 more places'), findsOne);
   });
 
   testWidgets('a Rule not met says what it takes, each with its step', (
@@ -101,11 +211,11 @@ void main() {
     // This week lists none that no copying helps.
     expect(find.text('Show the files'), findsNothing);
     await tapOn(tester, 'Choose what your places can hold');
-    expect(calls.rules, [(1, 1, 0)]);
+    expect(calls.rules, [(2, 2, 1), (1, 1, 0)]);
     expect(calls.toDevices, isEmpty, reason: 'choosing saves nothing');
 
     await tapOn(tester, 'Let a device in');
-    expect(find.text('How many copies'), findsNothing);
+    expect(find.text('What to ask for'), findsNothing);
     expect(find.bySemanticsLabel('Copy the ticket'), findsNothing);
     expect(find.text('Let a device in'), findsOne);
   });
@@ -139,8 +249,11 @@ void main() {
         ),
       };
     final agent = await open(tester, calls);
-    await pick(tester, 'How many copies: 3 copies');
-    expect(calls.rules, [(3, 2, 1)]);
+    await tapOn(tester, 'Your own');
+    expect(calls.rules, [(2, 2, 1)], reason: 'nothing changed yet');
+    await oneMore(tester);
+    expect(calls.rules, [(2, 2, 1), (3, 2, 1)]);
+    expect(find.text('Set each number yourself.'), findsOne);
     expect(
       find.textContaining(
         'It takes 1 more place in another location, and 1 more kind of '
@@ -233,11 +346,14 @@ void main() {
   ) async {
     final calls = FakeCalls();
     await open(tester, calls);
-    await pick(tester, 'How many copies: 1 copy');
+    await tapOn(tester, 'Your own');
+    await oneLess(tester);
     expect(find.textContaining('These do not go together'), findsOne);
     expect(can(tester), isFalse);
+    expect(picture(tester), startsWith('It is not known yet'));
     calls.broken = refused('unreachable');
-    await pick(tester, 'How many copies: 4 copies');
+    await oneMore(tester);
+    await oneMore(tester);
     expect(find.textContaining('did not say what this does'), findsOne);
     expect(can(tester), isFalse);
   });
@@ -294,7 +410,7 @@ void main() {
     tester.takeAnnouncements();
     agent.value = ruled(rule(4, 2, 1));
     await tester.pumpAndSettle();
-    expect(calls.rules, [(1, 1, 0), (1, 1, 0)]);
+    expect(calls.rules, [(2, 2, 1), (1, 1, 0), (1, 1, 0)]);
     const told =
         'The rule was changed elsewhere just now. Each file should have 4 '
         'copies, on 2 kinds of storage, 1 of them in another location. What '
@@ -310,10 +426,27 @@ void main() {
     expect(can(tester), isFalse);
   });
 
-  testWidgets('a Rule set beyond the tiles has one of its own', (tester) async {
-    await open(tester, FakeCalls(), ruled(rule(9, 2, 4)));
-    expect(find.bySemanticsLabel('How many copies: 9 copies'), findsOne);
-    expect(find.bySemanticsLabel('In another location: 4 copies'), findsOne);
+  testWidgets('a Rule set beyond the most to choose can be lowered', (
+    tester,
+  ) async {
+    final calls = FakeCalls();
+    await open(tester, calls, ruled(rule(9, 2, 4)));
+    expect(find.text('Set each number yourself.'), findsOne);
+    final semantics = tester.ensureSemantics();
+    expect(find.bySemanticsLabel(RegExp('^How many copies: 9')), findsOne);
+    expect(find.bySemanticsLabel(RegExp('^In another location: 4')), findsOne);
+    // No more than that, and the focus stays where it is.
+    await oneMore(tester);
+    expect(calls.rules, [(9, 2, 4)]);
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('How many copies: one more')),
+      isSemantics(isButton: true, isEnabled: false),
+    );
+    await oneLess(tester);
+    expect(calls.rules.last, (8, 2, 4));
+    await tapOn(tester, 'Leave it as it is');
+    expect(find.bySemanticsLabel(RegExp('^How many copies: 9')), findsOne);
+    semantics.dispose();
   });
 
   testWidgets('without a Rule one is offered, and while it is not known none '
@@ -354,14 +487,17 @@ void main() {
       fail('$label was not reached');
     }
 
-    await tabTo('How many copies: 3 copies');
+    await tabTo('Your own. Set each number yourself.');
     await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pumpAndSettle();
-    // Save comes after all there is to choose, though it stands before some.
-    await tabTo('Rules');
+    await tabTo('How many copies: one more');
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    // Save comes after all there is to choose, though the numbers are there
+    // only since.
     final passed = await tabTo('Save the rule');
-    expect(passed, contains('In another location: 2 copies'));
-    expect(passed.last, 'Save the rule');
+    expect(passed, contains('In another location: one more'));
+    expect(passed, hasLength(lessThan(8)));
     await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
     for (var i = 0; i < 5; i++) {
       await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
@@ -389,6 +525,6 @@ void main() {
     );
     await tester.tap(find.bySemanticsLabel(RegExp('^Show under Rules: ')));
     await tester.pumpAndSettle();
-    expect(find.text('How many copies'), findsOne);
+    expect(find.text('What to ask for'), findsOne);
   });
 }

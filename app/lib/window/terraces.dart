@@ -4,6 +4,7 @@ library;
 
 import 'dart:math';
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
@@ -45,6 +46,9 @@ enum Height {
 /// The alp of [places], with the herd where the Files of [live] are. Each
 /// terrace leads to [onPress]. Under Places one is [open], and each says too
 /// what it is.
+///
+/// A screen reader hears them from the foot, as Tab goes, by a sort key: what
+/// it stands in is to be a node of its own, whose others have one too.
 class PlacesAlp extends StatefulWidget {
   const PlacesAlp({
     super.key,
@@ -119,16 +123,20 @@ class _PlacesAlpState extends State<PlacesAlp> {
             FocusTraversalOrder(
               key: ValueKey(place.id),
               order: NumericFocusOrder(n.toDouble()),
-              child: _Slab(
-                place,
-                names,
-                widget.now,
-                tall: tall,
-                open: switch (widget.open) {
-                  final open? => place.id == open,
-                  null => null,
-                },
-                onPress: () => widget.onPress(place),
+              child: Semantics(
+                container: true,
+                sortKey: OrdinalSortKey(n.toDouble()),
+                child: _Slab(
+                  place,
+                  names,
+                  widget.now,
+                  tall: tall,
+                  open: switch (widget.open) {
+                    final open? => place.id == open,
+                    null => null,
+                  },
+                  onPress: () => widget.onPress(place),
+                ),
               ),
             ),
             open: !isShut(place),

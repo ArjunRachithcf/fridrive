@@ -6,18 +6,21 @@ import 'package:flutter/widgets.dart';
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/surface.dart';
+import '../look/balanced.dart';
 import '../look/pressable.dart';
 import '../look/shapes.dart';
+import '../look/stage.dart';
+import '../look/surface.dart';
 import '../look/tokens.dart';
 import 'add_place.dart';
+import 'cards.dart';
 import 'file_parts.dart';
 import 'notice.dart';
-import 'operations.dart';
-import 'panel.dart';
+import 'operations.dart' hide Stage;
+import 'panel.dart' hide FieldBox;
+import 'rule_picture.dart';
 import 'section.dart';
 import 'status_line.dart';
-import 'cards.dart';
 import 'work.dart';
 
 /// Rules: how many Copies each File should have, and where; whether it is so;
@@ -73,10 +76,20 @@ class _RulesPageState extends State<RulesPage> {
   /// What the person chose and did not save; null while that is the Rule.
   Rule? _chosen;
 
-  /// What the Agent says that does, once it did.
-  RuleEffect? _effect;
+  /// The Rule shown.
+  Rule? get _at => _chosen ?? _rule;
 
-  /// Why there is none.
+  /// Whether the numbers are set one by one, and no Rule with a name is
+  /// picked. The person says so, or else the Rule does.
+  bool? _picksOwn;
+  bool get _own =>
+      _picksOwn ?? (_at != null && _named.every((named) => named.$1 != _at));
+
+  /// What the Agent said last of what a Rule does, and which.
+  (Rule, RuleEffect)? _said;
+  RuleEffect? get _effect => _said?.$1 == _at ? _said?.$2 : null;
+
+  /// Why there is none of the Rule shown.
   String? _none;
 
   /// The Rule saved here last, until the Agent tells it as the one set.
@@ -114,7 +127,6 @@ class _RulesPageState extends State<RulesPage> {
       _saved = null;
       if (_chosen == now.rule) {
         _chosen = null;
-        _effect = null;
         _told = null;
       } else if (_chosen != null && now.rule != null) {
         _told =
@@ -146,27 +158,35 @@ class _RulesPageState extends State<RulesPage> {
     TextDirection.ltr,
   );
 
-  void _choose(Rule rule) {
-    if (rule == (_chosen ?? _rule)) return;
+  /// Shows what [rule] does, one of those with a name unless [own].
+  void _choose(Rule rule, {bool own = false}) {
+    if (own != _own) setState(() => _picksOwn = own);
+    if (rule == _at) return;
     _settling?.cancel();
     setState(() {
       _chosen = rule == _rule ? null : rule;
-      _effect = null;
       _none = null;
       _told = null;
     });
     _ask();
   }
 
-  /// Has the Agent say what the Rule chosen does, now.
+  /// Back to the Rule there is.
+  void _leave() {
+    _choose(_rule!);
+    setState(() => _picksOwn = null);
+  }
+
+  /// Has the Agent say what the Rule shown does, now.
   Future<void> _ask() async {
     final ask = ++_asks;
     final chosen = _chosen;
-    if (chosen == null) return;
+    final at = _at;
+    if (at == null || widget.live.status.ruleCatchingUp) return;
     RuleEffect? effect;
     String? none;
     try {
-      effect = await _work.calls.ruleEffect(chosen);
+      effect = await _work.calls.ruleEffect(at);
     } on Refused catch (why) {
       none = why.error.reason == Reason.badRule
           ? 'These do not go together: each kind of storage and each copy in '
@@ -180,13 +200,15 @@ class _RulesPageState extends State<RulesPage> {
     if (!mounted || ask != _asks) return;
     final before = _effect;
     setState(() {
-      _effect = effect;
+      _said = effect == null ? null : (at, effect);
       _none = none;
+      if (chosen == null) return;
       if (before != null && effect != null && before.seen != effect.seen) {
         _settling?.cancel();
         _settling = Timer(settling, () => setState(() {}));
       }
     });
+    if (chosen == null) return;
     if (before?.seen != effect?.seen || none != null) {
       _say(
         [
@@ -231,24 +253,32 @@ class _RulesPageState extends State<RulesPage> {
             rule.media < now.media ||
             rule.offsite < now.offsite);
     final lacks = effect.unmeetable;
+    // Another Device keeps a Copy only then.
+    final last = [
+      for (final store in live.status.stores)
+        if (store.device case final device?
+            when store.kind == StoreKind.vault &&
+                effect.stores.contains(store.id))
+          names.device(device),
+    ];
     return [
-      if (lacks != null)
-        (
-          Tone.trouble,
-          'Your places cannot hold this. It takes '
-              '${lacks.needs.map(needed).join(', and ')}. You can save it, and '
-              'add that later.',
-        ),
       if (effect.filesShort > 0)
         (
-          Tone.waiting,
+          Tone.quiet,
           '${counted(effect.filesShort, 'file')} '
               '${effect.filesShort == 1 ? 'lacks' : 'lack'} '
               '${copies(effect.copiesShort)} for this. FriDrive makes them by '
               'itself${lacks == null ? '' : ', as far as there are places'}.',
         )
       else if (live.status.files > 0)
-        (Tone.good, 'Every file has this already.'),
+        (Tone.quiet, 'Every file has this already.'),
+      if (effect.copiesShort > 0 && last.isNotEmpty)
+        (
+          Tone.quiet,
+          '${capital(last.join(' and '))} would hold copies on '
+              '${last.length == 1 ? 'its' : 'their'} own disk, as no other '
+              'place is left.',
+        ),
       for (final (:device, copies: count) in effect.letGo)
         (
           Tone.waiting,
@@ -271,336 +301,345 @@ class _RulesPageState extends State<RulesPage> {
               '${effect.letGo.isEmpty ? '' : ' Copies let go of have to be '
                         'made anew if you ask for more again.'}',
         ),
+      if (rule.copies == 1)
+        (Tone.waiting, 'If its disk breaks, a file’s versions are gone.'),
+      if (lacks != null)
+        (
+          Tone.waiting,
+          'Your places cannot hold this. It takes '
+              '${lacks.needs.map(needed).join(', and ')}. You can save it, and '
+              'add that later.',
+        ),
     ];
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _work.operations,
-    builder: (context, _) {
-      final known = !widget.live.status.ruleCatchingUp;
-      const gap = SizedBox(height: 16);
-      return Column(
+    builder: (context, _) => Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1300),
+        child: LayoutBuilder(
+          builder: (context, room) {
+            const gap = 16.0;
+            final beside =
+                room.maxWidth >= MediaQuery.textScalerOf(context).scale(780);
+            final wide = room.maxWidth - gap;
+            final now = _Now.of(widget.live, widget.now, _work, _choose);
+            final parts = [
+              SizedBox(
+                width: beside ? wide * 0.4 : room.maxWidth,
+                // Each by where things stand, as some come and go.
+                child: FocusTraversalGroup(child: _choices(context)),
+              ),
+              const SizedBox.square(dimension: gap),
+              SizedBox(
+                width: beside ? wide * 0.6 : room.maxWidth,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    FocusTraversalGroup(
+                      child: Stage(alp: false, child: _stage(context)),
+                    ),
+                    if (now != null) ...[
+                      const SizedBox(height: gap),
+                      FocusTraversalGroup(child: now),
+                    ],
+                  ],
+                ),
+              ),
+            ];
+            return beside
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: parts,
+                  )
+                : Column(children: parts);
+          },
+        ),
+      ),
+    ),
+  );
+
+  /// What there is to ask for.
+  Widget _choices(BuildContext context) {
+    final palette = Look.of(context).palette;
+    final own = _own;
+    final at = _at;
+    return Surface(
+      padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Semantics(
             header: true,
             child: Text(Section.rules.label, style: Type.title),
           ),
-          gap,
-          _Now(widget.live, widget.now, work: _work, onChoose: _choose),
-          if (known) ...[
-            gap,
-            LayoutBuilder(
-              builder: (context, room) {
-                // Beside what it is of, or else after it.
-                final below = Beside.stacked(context, room);
-                return FocusTraversalGroup(
-                  policy: OrderedTraversalPolicy(),
-                  child: Beside(
-                    wide: true,
-                    first: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _after(1, _list()),
-                        if (!below) ...[gap, _after(3, _outcome(context))],
-                      ],
-                    ),
-                    second: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _after(2, _editor(context)),
-                        if (below) ...[gap, _after(3, _outcome(context))],
-                      ],
-                    ),
-                  ),
-                );
-              },
+          const SizedBox(height: 7),
+          Text(
+            'One rule holds for every file: how many copies FriDrive keeps of '
+            'it, and where. The files on your disk do not count, only '
+            'FriDrive’s own encrypted copies.',
+            style: TextStyle(color: palette.muted),
+          ),
+          if (at != null && !widget.live.status.ruleCatchingUp) ...[
+            const SizedBox(height: 18),
+            Semantics(
+              header: true,
+              child: const Text('What to ask for', style: Type.heading),
             ),
-          ],
-        ],
-      );
-    },
-  );
-
-  /// [part], in this place of the order Tab goes in: to Save last.
-  Widget _after(double order, Widget part) => FocusTraversalOrder(
-    order: NumericFocusOrder(order),
-    child: FocusTraversalGroup(child: part),
-  );
-
-  Widget _list() => PageCard(
-    title: 'What to ask for',
-    inset: 8,
-    children: [
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final (rule, name, why) in _named)
+            const SizedBox(height: 8),
+            for (final (rule, name, why) in _named)
+              _Choice(
+                name,
+                why,
+                now: rule == _rule,
+                picked: !own && rule == at,
+                onPick: () => _choose(rule),
+              ),
             _Choice(
-              rule,
-              name,
-              why,
-              selected: rule == (_chosen ?? _rule),
-              onPick: () => _choose(rule),
+              'Your own',
+              'Set each number yourself.',
+              now: own && at == _rule,
+              picked: own,
+              onPick: () => _choose(at, own: true),
             ),
-        ],
-      ),
-    ],
-  );
-
-  Widget _editor(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final quiet = Type.small.copyWith(color: palette.muted);
-    final at = _chosen ?? _rule ?? _usual;
-
-    Widget group(
-      String title,
-      String note,
-      List<(int, Path?, String)> tiles,
-      int now,
-      Rule Function(int) made,
-    ) => Semantics(
-      container: true,
-      label: title,
-      explicitChildNodes: true,
-      child: Column(
-        children: [
-          ExcludeSemantics(child: Text(title, style: Type.strong)),
-          Text(note, style: quiet, textAlign: TextAlign.center),
-          const SizedBox(height: 8),
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              for (final (value, shape, says) in tiles)
-                _Tile(
-                  value,
-                  shape,
-                  says,
-                  label: '$title: ${shape == null ? '$value ' : ''}$says',
-                  selected: value == now,
-                  onPick: () => _choose(made(value)),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-    // Also what a terminal set beyond them.
-    List<int> upTo(int from, int most, int now) => [
-      for (var n = from; n <= most; n++) n,
-      if (now > most) now,
-    ];
-    final arrow = Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: ShapeIcon(Shapes.down, size: 20, color: palette.muted),
-    );
-    return Surface(
-      radius: Corner.panel,
-      padding: const EdgeInsets.fromLTRB(22, 22, 22, 24),
-      child: Column(
-        children: [
-          PillBox(
-            color: palette.well,
-            height: 34,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ShapeIcon(Shapes.folder, size: 15, color: palette.accent),
-                const SizedBox(width: 7),
-                const Flexible(child: Text('Every file', style: Type.strong)),
-              ],
-            ),
-          ),
-          arrow,
-          group(
-            'How many copies',
-            'The files on your disk do not count, only FriDrive’s own '
-                'copies.',
-            [
-              for (final n in upTo(1, 5, at.copies))
-                (n, null, n == 1 ? 'copy' : 'copies'),
-            ],
-            at.copies,
-            (n) => Rule(n, at.media, at.offsite),
-          ),
-          arrow,
-          group(
-            'On different kinds of storage',
-            'A device’s disk, an external disk and the cloud break in '
-                'different ways.',
-            [
-              for (final n in upTo(1, 3, at.media))
-                (n, n == 1 ? Shapes.disk : null, n == 1 ? 'any kind' : 'kinds'),
-            ],
-            at.media,
-            (n) => Rule(at.copies, n, at.offsite),
-          ),
-          arrow,
-          group(
-            'In another location',
-            'Such as Proton Drive. It is there after a fire or theft at '
-                'home.',
-            [
-              for (final n in upTo(0, 2, at.offsite))
-                (
-                  n,
-                  n == 0 ? Shapes.cross : null,
-                  n == 0
-                      ? 'not asked'
-                      : n == 1
-                      ? 'copy'
-                      : 'copies',
-                ),
-            ],
-            at.offsite,
-            (n) => Rule(at.copies, at.media, n),
-          ),
+            if (own) ..._numbers(at),
+          ],
         ],
       ),
     );
   }
 
-  /// What the Rule chosen does, and the way to save it.
-  Widget _outcome(BuildContext context) {
-    final palette = Look.of(context).palette;
-    final chosen = _chosen, effect = _effect;
-    final busy = _work.operations.busy(Operations.rule);
-    final can = chosen != null && effect != null && !busy && chosen != _saved;
-    return PageCard(
-      title: 'What this does here',
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+  /// The numbers of [at], each to be set. One set beyond the most in a
+  /// terminal can be lowered.
+  List<Widget> _numbers(Rule at) {
+    Widget number(
+      String title,
+      String note,
+      int now, {
+      required int least,
+      required int most,
+      required Rule Function(int) made,
+    }) => _Number(
+      title,
+      note,
+      now,
+      least: least,
+      most: most,
+      onSet: (n) {
+        _say('$title: $n');
+        _choose(made(n), own: true);
+      },
+    );
+    return [
+      number(
+        'How many copies',
+        'Of each file, in FriDrive’s places.',
+        at.copies,
+        least: 1,
+        most: 5,
+        made: (n) => Rule(n, at.media, at.offsite),
+      ),
+      number(
+        'On different kinds of storage',
+        'A device’s disk, an external disk and the cloud break in different '
+            'ways.',
+        at.media,
+        least: 1,
+        most: 3,
+        made: (n) => Rule(at.copies, n, at.offsite),
+      ),
+      number(
+        'In another location',
+        'Such as Proton Drive. It is there after a fire or theft at home.',
+        at.offsite,
+        least: 0,
+        most: 2,
+        made: (n) => Rule(at.copies, at.media, n),
+      ),
+    ];
+  }
+
+  /// The Rule shown: in words, where the Copies of a File would go, what it
+  /// does here, and the way to save it.
+  Widget _stage(BuildContext context) {
+    final at = _at;
+    final line = StatusLine.of(widget.live, widget.now);
+    if (at == null || widget.live.status.ruleCatchingUp) {
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (_told case final told?) ...[
-              Text(told, style: Type.strong.copyWith(color: palette.warn)),
-              const SizedBox(height: 8),
-            ],
-            if (chosen == null || chosen == _saved)
-              const Said(
-                Tone.quiet,
-                'It is the rule now. Choose something else to see what that '
-                'would do.',
-              )
-            else if (effect != null)
-              for (final (tone, words) in _does(effect, chosen))
-                Said(tone, words)
-            else
-              Said(
-                _none == null ? Tone.quiet : Tone.waiting,
-                _none ?? 'Looking at what this does…',
-              ),
+            Balanced('${line.headline}.', style: Type.title),
+            const SizedBox(height: 10),
+            const Text(
+              'The rule shows here once this device has it from them.',
+            ),
           ],
         ),
-        PanelButtons([
-          if (chosen != null && _rule != null)
-            WordButton(
-              'Leave it as it is',
-              onPress: busy ? null : () => _choose(_rule!),
-            ),
-          WordButton(
-            busy ? 'Saving…' : 'Save',
-            label: 'Save the rule',
-            main: true,
-            early: _settling?.isActive ?? false,
-            onPress: can ? _save : null,
+      );
+    }
+    final chosen = _chosen, effect = _effect;
+    final open = chosen != null && chosen != _saved;
+    final busy = _work.operations.busy(Operations.rule);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 24, 24, 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            header: true,
+            child: const Text('What this does here', style: Type.strong),
           ),
-        ]),
-      ],
+          const SizedBox(height: 6),
+          Balanced(ruleInWords(at), style: Type.title),
+          const SizedBox(height: 18),
+          RulePicture(effect, widget.live, widget.now),
+          const SizedBox(height: 14),
+          if (_told case final told?) Callout(Tone.waiting, Text(told)),
+          if (!open) ...[
+            if (_Now.of(widget.live, widget.now, _work, _choose) == null)
+              Said(_Now.tone(widget.live.status), '${line.headline}.'),
+            const Text(
+              'It is the rule now. Choose something else to see what that '
+              'would do.',
+            ),
+            if (_none != null)
+              const Text('FriDrive did not say where the copies go.'),
+          ] else if (effect != null)
+            for (final (tone, words) in _does(effect, chosen))
+              tone == Tone.quiet
+                  ? Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(words),
+                    )
+                  : Callout(tone, Text(words))
+          else if (_none case final none?)
+            Callout(Tone.waiting, Text(none))
+          else
+            const Text('Looking at what this does…'),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              WordButton(
+                busy ? 'Saving…' : 'Save',
+                label: 'Save the rule',
+                main: true,
+                early: _settling?.isActive ?? false,
+                onPress: open && effect != null && !busy ? _save : null,
+              ),
+              if (_rule != null)
+                WordButton(
+                  'Leave it as it is',
+                  onPress: chosen == null || busy ? null : _leave,
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
 
-/// The Rule, whether it is met, and what would meet it.
+/// What keeps the Rule there is from being met, and what would meet it.
 class _Now extends StatelessWidget {
-  const _Now(this.live, this.now, {required this.work, required this.onChoose});
+  const _Now(this.live, this.now, this.work, this.onChoose);
 
   final Live live;
   final DateTime now;
   final Work work;
   final void Function(Rule) onChoose;
 
+  /// None where nothing does, as far as it is known.
+  static _Now? of(
+    Live live,
+    DateTime now,
+    Work work,
+    void Function(Rule) onChoose,
+  ) =>
+      !live.status.ruleCatchingUp &&
+          (live.status.unmeetable != null || live.status.filesShort > 0)
+      ? _Now(live, now, work, onChoose)
+      : null;
+
+  static Tone tone(Status status) => status.unmeetable != null
+      ? Tone.trouble
+      : status.filesShort > 0
+      ? Tone.waiting
+      : status.rule == null || status.files == 0 || status.copiesUnsure
+      ? Tone.quiet
+      : Tone.good;
+
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final quiet = TextStyle(color: palette.muted);
     final status = live.status;
-    final line = StatusLine.of(live, now);
-    final lacks = status.ruleCatchingUp ? null : status.unmeetable;
-    final short = status.ruleCatchingUp ? 0 : status.filesShort;
-    WordButton pill(String text, VoidCallback onPress) =>
-        WordButton(text, onPress: onPress);
-    return Surface(
-      padding: const EdgeInsets.fromLTRB(24, 22, 24, 22),
+    final lacks = status.unmeetable;
+    final short = status.filesShort;
+    return FieldBox(
+      ground: lacks == null ? palette.fieldMist : palette.fieldInk,
+      ink: lacks == null ? palette.onFieldMist : palette.onFieldInk,
+      loud: lacks != null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (status.rule case final rule? when !status.ruleCatchingUp) ...[
-            Text(ruleInWords(rule), style: Type.title),
-            const SizedBox(height: 10),
-          ],
-          Said(
-            lacks != null
-                ? Tone.trouble
-                : short > 0
-                ? Tone.waiting
-                : status.rule == null || status.files == 0
-                ? Tone.quiet
-                : Tone.good,
-            '${line.headline}.',
+          Marked(
+            tone(status),
+            style: Type.title,
+            child: Semantics(
+              header: true,
+              child: Text(
+                '${StatusLine.of(live, now).headline}.',
+                style: Type.title,
+              ),
+            ),
           ),
-          if (status.ruleCatchingUp)
-            Text(
-              'The rule shows here once this device has it from them.',
-              style: quiet,
-            ),
+          const SizedBox(height: 12),
           if (lacks != null) ...[
-            Said(
-              Tone.trouble,
-              'Your places cannot hold what this asks for. It takes:',
-            ),
+            const Text('Your places cannot hold what this asks for. It takes:'),
             for (final need in lacks.needs)
               Padding(
-                padding: const EdgeInsets.fromLTRB(26, 0, 0, 10),
+                padding: const EdgeInsets.only(top: 10),
                 child: Wrap(
                   crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 8,
+                  spacing: 10,
                   runSpacing: 6,
                   children: [
-                    Text(needed(need)),
+                    Text(needed(need), style: Type.strong),
                     for (final next in need.ways)
                       if (_step(next) case (final text, final go)?)
-                        pill(text, go),
+                        WordButton(text, onPress: go),
                   ],
                 ),
               ),
+            const SizedBox(height: 14),
           ],
           if (short > 0)
-            Said(
-              Tone.quiet,
+            Text(
               '${counted(short, 'file')} ${short == 1 ? 'lacks' : 'lack'} '
               'copies. '
               '${lacks == null ? 'FriDrive makes them by itself. This week shows '
                         'which wait.' : 'FriDrive makes what your places can '
                         'hold by itself.'}',
             ),
-          if (short > 0 || lacks?.meetable != null) ...[
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (short > 0 && lacks == null)
-                  pill('Show the files', () => work.go(Section.week)),
-                if (lacks?.meetable case final most?)
-                  pill(
-                    'Choose what your places can hold',
-                    () => onChoose(most),
-                  ),
-              ],
+          if (lacks == null || lacks.meetable != null) ...[
+            const SizedBox(height: 14),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: switch (lacks?.meetable) {
+                final most? => WordButton(
+                  'Choose what your places can hold',
+                  onPress: () => onChoose(most),
+                ),
+                null => WordButton(
+                  'Show the files',
+                  onPress: () => work.go(Section.week),
+                ),
+              },
             ),
           ],
         ],
@@ -623,66 +662,90 @@ class _Now extends StatelessWidget {
   };
 }
 
-/// A Rule under its name.
+/// One of the things to ask for: a Rule under its name, or one's own.
 class _Choice extends StatelessWidget {
   const _Choice(
-    this.rule,
     this.name,
     this.why, {
-    required this.selected,
+    required this.now,
+    required this.picked,
     required this.onPick,
   });
 
-  final Rule rule;
   final String name;
   final String why;
-  final bool selected;
+
+  /// Whether it is the Rule there is.
+  final bool now;
+  final bool picked;
   final VoidCallback onPick;
+
+  static const _round = 18.0;
 
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final color = selected ? palette.onAccent : palette.text;
+    final still = MediaQuery.disableAnimationsOf(context);
+    final color = picked ? Palette.onFieldBlue : palette.text;
+    final quiet = picked ? Palette.onFieldBlue : palette.muted;
     return Pressable(
-      label: '$name. $why',
-      selected: selected,
-      radius: 14,
+      label: '$name${now ? ', the rule now' : ''}. $why',
+      selected: picked,
+      radius: _round,
+      fill: picked ? Palette.fieldBlue : null,
+      hover: picked ? Palette.fieldBlue : null,
       onPress: onPick,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? palette.accent : null,
-          borderRadius: BorderRadius.circular(14),
-        ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Container(
+              width: 18,
+              height: 18,
+              margin: const EdgeInsets.only(top: 2),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: picked ? color : palette.edge,
+                  width: 2,
+                ),
+              ),
+              child: AnimatedScale(
+                scale: picked ? 1 : 0,
+                duration: still ? Duration.zero : Motion.quick,
+                curve: Motion.spring,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: color,
+                  ),
+                  child: const SizedBox.square(dimension: 8),
+                ),
+              ),
+            ),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(name, style: Type.heading.copyWith(color: color)),
                   Text(
-                    why,
-                    style: Type.small.copyWith(
-                      color: selected ? color : palette.muted,
-                    ),
+                    name,
+                    style: Type.heading.copyWith(fontSize: 19, color: color),
                   ),
+                  if (now)
+                    Text(
+                      'the rule now',
+                      style: Type.small.copyWith(
+                        color: quiet,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  Text(why, style: TextStyle(fontSize: 14, color: quiet)),
                 ],
               ),
             ),
-            const SizedBox(width: 10),
-            for (var n = 0; n < 3; n++)
-              Container(
-                width: 7,
-                height: 7,
-                margin: const EdgeInsets.only(left: 3),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: n < rule.copies
-                      ? color
-                      : color.withValues(alpha: 0.25),
-                ),
-              ),
           ],
         ),
       ),
@@ -690,68 +753,91 @@ class _Choice extends StatelessWidget {
   }
 }
 
-/// One of a few choices, of which one is on.
-class _Tile extends StatelessWidget {
-  const _Tile(
-    this.value,
-    this.shape,
-    this.says, {
-    required this.label,
-    required this.selected,
-    required this.onPick,
+/// A number of one's own Rule, with the ways to one less and one more.
+class _Number extends StatelessWidget {
+  const _Number(
+    this.title,
+    this.note,
+    this.now, {
+    required this.least,
+    required this.most,
+    required this.onSet,
   });
 
-  final int value;
-
-  /// Shown for [value], where a number would say less.
-  final Path? shape;
-  final String says;
-  final String label;
-  final bool selected;
-  final VoidCallback onPick;
+  final String title;
+  final String note;
+  final int now;
+  final int least;
+  final int most;
+  final void Function(int) onSet;
 
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final color = selected ? palette.onAccent : palette.muted;
-    final still = MediaQuery.disableAnimationsOf(context);
-    return Pressable(
-      label: label,
-      selected: selected,
-      radius: 16,
-      onPress: onPick,
-      child: AnimatedContainer(
-        duration: still ? Duration.zero : Motion.quick,
-        constraints: const BoxConstraints(minWidth: 74, minHeight: 64),
-        padding: const EdgeInsets.all(6),
-        decoration: BoxDecoration(
-          color: selected ? palette.accent : palette.well,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: selected ? palette.accent : palette.panelEdge,
-          ),
-        ),
-        child: DefaultTextStyle.merge(
-          style: TextStyle(color: color),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              SizedBox(
-                height: MediaQuery.textScalerOf(context).scale(28),
-                child: Center(
-                  widthFactor: 1,
-                  child: switch (shape) {
-                    final shape? => ShapeIcon(shape, size: 22, color: color),
-                    null => Text(
-                      '$value',
-                      style: Type.heading.copyWith(color: color),
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: '$title: $now. $note',
+      child: Padding(
+        // Under the words of what it belongs to.
+        padding: const EdgeInsets.fromLTRB(42, 14, 10, 0),
+        child: Row(
+          children: [
+            Expanded(
+              child: ExcludeSemantics(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: Type.strong),
+                    Text(
+                      note,
+                      style: Type.small.copyWith(color: palette.muted),
                     ),
-                  },
+                  ],
                 ),
               ),
-              Text(says, style: Type.tiny.copyWith(color: color)),
-            ],
+            ),
+            const SizedBox(width: 14),
+            _by(context, -1),
+            ExcludeSemantics(
+              child: SizedBox(
+                width: MediaQuery.textScalerOf(context).scale(38),
+                child: Center(
+                  heightFactor: 1,
+                  child: Text(
+                    '$now',
+                    style: Type.name.copyWith(
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            _by(context, 1),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _by(BuildContext context, int by) {
+    final palette = Look.of(context).palette;
+    final off = by < 0 ? now <= least : now >= most;
+    final fill = off ? palette.well : palette.button;
+    return Pressable(
+      label: '$title: one ${by < 0 ? 'less' : 'more'}',
+      radius: 20,
+      fill: fill,
+      hover: off ? fill : palette.buttonHover,
+      off: off,
+      onPress: off ? () {} : () => onSet(now + by),
+      child: SizedBox.square(
+        dimension: 40,
+        child: Center(
+          child: ShapeIcon(
+            by < 0 ? Shapes.minus : Shapes.plus,
+            color: off ? palette.muted : palette.onButton,
           ),
         ),
       ),

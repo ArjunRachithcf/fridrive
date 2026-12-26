@@ -29,6 +29,7 @@ void main() {
     WidgetTester tester,
     FakeCalls calls, {
     Size size = const Size(1280, 1000),
+    bool settle = true,
   }) async {
     final agent = await tester.show(
       waiting(calls.questions.length),
@@ -39,7 +40,7 @@ void main() {
     await tester.ensureVisible(find.text('Answer'));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await tester.pump(settling);
+    if (settle) await tester.pump(settling);
     return agent;
   }
 
@@ -322,30 +323,49 @@ void main() {
     expect(find.text('Kept apart until you answer'), findsOne);
   });
 
-  testWidgets('pressed again and again too soon it is never given', (
+  testWidgets('pressed again and again it is given once its second is over', (
     tester,
   ) async {
+    final semantics = tester.ensureSemantics();
     final calls = asking();
-    await open(tester, calls);
-    bool early() => tester
-        .widget<WordButton>(find.widgetWithText(WordButton, 'Answer: one file'))
-        .early;
-    await choose(tester, one);
-    expect(early(), isTrue);
-    tester.takeAnnouncements();
-    for (var n = 0; n < 20; n++) {
-      await tester.pump(const Duration(milliseconds: 200));
-      await press(tester, enter);
+    await open(tester, calls, settle: false);
+    Matcher button({required bool on}) =>
+        isSemantics(isButton: true, isEnabled: on);
+    void expectOn(String label, bool on) => expect(
+      tester.getSemantics(find.bySemanticsLabel(label)),
+      button(on: on),
+    );
+    // By a switch that presses more often than once a second.
+    Future<int> until(bool Function() done) async {
+      var n = 0;
+      for (; !done(); n++) {
+        if (n == 20) fail('it was never taken');
+        await tester.pump(const Duration(milliseconds: 200));
+        await press(tester, enter);
+      }
+      return n;
     }
-    expect(calls.answers, isEmpty);
+
+    expectOn('They are one file', false);
+    var chosen = 0;
+    while (find.text('Answer: one file').evaluate().isEmpty) {
+      if (chosen++ == 20) fail('it was never chosen');
+      await press(tester, one);
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+    expect(chosen, greaterThan(2), reason: 'not what was typed ahead');
+    expectOn('They are one file', true);
+    expectOn('Answer: one file', false);
+    tester.takeAnnouncements();
+    final presses = await until(() => calls.answers.isNotEmpty);
+    expect(presses, greaterThan(2));
     expect(
       tester.takeAnnouncements().first.message,
       startsWith('Not answered'),
     );
-    await tester.pump(settling);
-    expect(early(), isFalse);
-    await press(tester, enter);
+    await tester.pumpAndSettle();
     expect(calls.answers, hasLength(1));
+    semantics.dispose();
   });
 
   testWidgets('nothing moves once a question is shown or an answer chosen', (

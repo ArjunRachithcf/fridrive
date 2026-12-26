@@ -17,6 +17,7 @@ class Pressable extends StatefulWidget {
     this.fill,
     this.hover,
     this.lifts = false,
+    this.off = false,
     this.focus,
   });
 
@@ -34,6 +35,10 @@ class Pressable extends StatefulWidget {
 
   /// Whether it comes up a little, instead, while it is pointed at.
   final bool lifts;
+
+  /// Whether a press does nothing just now. It can have the focus all the
+  /// same, so that nobody loses their place, and [onPress] may say why.
+  final bool off;
   final FocusNode? focus;
   final Widget child;
 
@@ -83,6 +88,7 @@ class _PressableState extends State<Pressable> {
     final still = MediaQuery.disableAnimationsOf(context);
     return Semantics(
       button: true,
+      enabled: !widget.off,
       label: widget.label,
       selected: widget.selected,
       onTap: widget.onPress,

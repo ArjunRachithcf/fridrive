@@ -223,11 +223,15 @@ class _Hero extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        PlacesAlp(
-          live: live,
-          places: shown,
-          now: now,
-          onPress: (place) => onPlace(place.id),
+        Semantics(
+          container: true,
+          explicitChildNodes: true,
+          child: PlacesAlp(
+            live: live,
+            places: shown,
+            now: now,
+            onPress: (place) => onPlace(place.id),
+          ),
         ),
         if (hidden.isNotEmpty)
           Padding(

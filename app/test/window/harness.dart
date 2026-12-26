@@ -266,6 +266,7 @@ Json effect({
   int files = 0,
   int copies = 0,
   Map<String, int> letGo = const {},
+  List<String> stores = const ['here'],
   String seen = 'seen',
 }) => {
   'unmeetable': ?unmeetable,
@@ -275,6 +276,7 @@ Json effect({
     for (final MapEntry(:key, :value) in letGo.entries)
       {'device': key, 'copies': value},
   ],
+  'stores': stores,
   'seen': seen,
 };
 
@@ -979,6 +981,12 @@ extension Shown on WidgetTester {
     const rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
     calls.effects = {
       (3, 2, 1): effect(unmeetable: lacking, files: 1204, copies: 2408),
+      (4, 2, 1): effect(
+        unmeetable: lacking,
+        files: 1204,
+        copies: 2408,
+        stores: ['vault', 'disk'],
+      ),
       (1, 1, 0): effect(letGo: {'dddddddd4': 3, 'aaaaaaaa1': 1200}),
     };
     agent.value = live({
@@ -992,6 +1000,9 @@ extension Shown on WidgetTester {
     await look('a rule not met');
     await tapOn(find.text('Three copies, one elsewhere'));
     await look('a rule to be raised');
+    await tapOn(find.text('Your own'));
+    await tapOn(find.bySemanticsLabel('How many copies: one more'));
+    await look('a rule of their own');
     calls.holdEffect = Completer();
     await tapOn(find.text('One copy'));
     await look('a rule asked about');

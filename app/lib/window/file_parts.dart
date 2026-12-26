@@ -110,6 +110,7 @@ class Sheet extends StatelessWidget {
     this.width = 74,
     this.height,
     this.says,
+    this.written = false,
     this.badge,
     this.flat = false,
     this.faded = false,
@@ -122,6 +123,10 @@ class Sheet extends StatelessWidget {
 
   /// Shown under the name; without it neither is.
   final String? says;
+
+  /// Whether it stands for any File there is, with lines of words on it, and
+  /// not for one.
+  final bool written;
 
   /// What sets it apart from the others, as a word on it.
   final String? badge;
@@ -170,7 +175,11 @@ class Sheet extends StatelessWidget {
                 Expanded(
                   child: CustomPaint(
                     size: Size.infinite,
-                    painter: sign == null ? null : _SignPainter(sign, scale),
+                    painter: written
+                        ? const _LinesPainter()
+                        : sign == null
+                        ? null
+                        : _SignPainter(sign, scale),
                   ),
                 ),
                 if (badge case final badge?)
@@ -275,6 +284,33 @@ class _SignPainter extends CustomPainter {
   @override
   bool shouldRepaint(_SignPainter old) =>
       sign != old.sign || scale != old.scale;
+}
+
+/// A page of words, from as far as they cannot be read.
+class _LinesPainter extends CustomPainter {
+  const _LinesPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    void line(double at, double part, double high, Color color) =>
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(0, at, size.width * part, high),
+            Radius.circular(high / 2),
+          ),
+          Paint()..color = color,
+        );
+    if (size.height < 12) return;
+    line(0, 0.52, 5, const Color(0xFFA9AAB2));
+    for (final (n, part) in const [1.0, 1.0, 1.0, 0.5, 1.0, 0.92].indexed) {
+      final at = 14.0 + n * 9;
+      if (at + 8 > size.height) return;
+      line(at, part, 3, const Color(0xFFD6D9E3));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_LinesPainter old) => false;
 }
 
 class _SheetPainter extends CustomPainter {
@@ -485,6 +521,7 @@ class WordButton extends StatelessWidget {
         radius: Corner.panel,
         fill: fill,
         hover: hover,
+        off: early,
         onPress: onPress,
         child: words,
       );

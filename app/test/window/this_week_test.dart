@@ -396,7 +396,7 @@ void main() {
   ) async {
     var clock = DateTime(2026, 12, 23, 23, 59);
     final calls = FakeCalls()..done = {0: aWeek[0]!};
-    final agent = await tester.show(
+    await tester.show(
       library4({}),
       reduceMotion: true,
       size: tall,
@@ -407,7 +407,7 @@ void main() {
     expect(find.text('Today'), findsOne);
     clock = DateTime(2026, 12, 24, 0, 5);
     calls.done = {1: aWeek[0]!};
-    agent.value = library4({'questions': 1});
+    await tester.pump(const Duration(minutes: 1));
     await tester.pumpAndSettle();
     expect(
       calls.daysAsked.last.last,
