@@ -294,8 +294,15 @@ pub fn readable_catalog_copies(
     let mut unreadable = None;
     let held = held(store)?;
     for (writer, generations) in &held {
-        // The first thing of this Vault's that did not read: its newest.
-        let mut unread = None;
+        // What of this Vault's did not read, the newest first, but for a
+        // Copy with parts missing only where that is all: a writer that
+        // stopped leaves one, for which no Copy ever counted (#197).
+        let mut unread: Option<(bool, String)> = None;
+        let mut note = |whole: bool, why: &str| {
+            if unread.as_ref().is_none_or(|(was, _)| whole && !was) {
+                unread = Some((whole, why.to_owned()));
+            }
+        };
         let mut read = false;
         for (g, steps) in generations.iter().rev() {
             let why = match read_generation(store, library_key, steps)? {
@@ -306,20 +313,25 @@ pub fn readable_catalog_copies(
                             "Catalog Copy {g} of Vault {writer} is read without its \
                              changes from {step} on: change {step} {why}"
                         );
-                        unread.get_or_insert_with(|| why.clone());
+                        note(true, &why);
                         found.left_out.push(why);
                     }
                     read = true;
                     break;
                 }
-                Ok(None) => "has parts missing".to_owned(),
+                Ok(None) => {
+                    let why = format!("Catalog Copy {g} of Vault {writer} has parts missing");
+                    note(false, &why);
+                    found.passed_over.push(why);
+                    continue;
+                }
                 Err(why) => {
                     unreadable = Some(why.clone());
                     why
                 }
             };
             let why = format!("Catalog Copy {g} of Vault {writer} {why}");
-            unread.get_or_insert_with(|| why.clone());
+            note(true, &why);
             found.passed_over.push(why);
         }
         if !read {
@@ -327,7 +339,7 @@ pub fn readable_catalog_copies(
                 .passed_over
                 .push(format!("Vault {writer} has no readable Catalog Copy"));
         }
-        if let Some(why) = unread {
+        if let Some((_, why)) = unread {
             found.unread.insert(writer.clone(), why);
         }
     }
@@ -366,8 +378,9 @@ pub struct Found {
     /// gives is right, but older than its writer's Catalog.
     pub left_out: Vec<String>,
     /// The Vaults, by id in hex, of which a Catalog Copy, or a change of
-    /// one, was passed over or left out, each with the first of those in
-    /// words: their maps may lack packs of theirs that the Store holds.
+    /// one, was passed over or left out, each with why in words, that of
+    /// the newest which was once whole where there is one: their maps may
+    /// lack packs of theirs that the Store holds.
     pub unread: BTreeMap<String, String>,
 }
 

@@ -563,6 +563,15 @@ fn a_change_that_does_not_open_is_left_out_with_every_one_after_it() {
         [(hex(&vault.id()), found.left_out[0].clone())].into()
     );
 
+    // A newer Copy only half put, as by a writer that stopped, is not why.
+    let whole = catalog_names(&store)[0].clone();
+    let half = whole.replace("-00000001-000-001-", "-00000002-000-001-");
+    let half = format!("{}002.pack", half.strip_suffix("001").unwrap());
+    std::fs::write(disk.path().join(half), b"half").unwrap();
+    let after = catalog_copies(&store, &LIBRARY_KEY).unwrap();
+    assert_eq!(after.passed_over.len(), 1, "{:?}", after.passed_over);
+    assert_eq!(after.unread, found.unread);
+
     // Once the Store no longer holds what the next change would follow,
     // it is put whole instead.
     std::fs::remove_file(&second).unwrap();
