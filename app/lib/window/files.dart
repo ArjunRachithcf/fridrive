@@ -505,6 +505,12 @@ class Questions extends _Asked {
       for (final join in now.values) (join, Asking.waiting),
     ];
     if (_known && at < 0) _show(_nextOf(-1));
+    if (_joins.any(_waits)) {
+      _looking ??= Timer.periodic(const Duration(seconds: 1), (_) => look());
+    } else {
+      _looking?.cancel();
+      _looking = null;
+    }
     _told();
   }
 
@@ -521,8 +527,11 @@ class Questions extends _Asked {
   /// Whether the question [id] can still be answered.
   bool waits(String id) => all.any((q) => _waits(q) && q.$1.id == id);
 
-  bool _ranOut(JoinAsking asking) =>
-      asking.untilMs > 0 && clock().millisecondsSinceEpoch >= asking.untilMs;
+  bool _ranOut(JoinAsking asking) => asking.ranOut(clock());
+
+  /// Runs while a Device asks. By the clock, as a computer that sleeps stops
+  /// a timer.
+  Timer? _looking;
 
   void show(int at) {
     _show(at);
@@ -594,6 +603,7 @@ class Questions extends _Asked {
 
   @override
   void dispose() {
+    _looking?.cancel();
     first.dispose();
     found.dispose();
     super.dispose();

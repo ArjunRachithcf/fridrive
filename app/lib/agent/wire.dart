@@ -900,6 +900,11 @@ class JoinAsking {
 
   /// When the request lapses.
   final int untilMs;
+
+  /// Whether its time ran out by [now], also where the Agent did not notice
+  /// yet, as after the computer slept.
+  bool ranOut(DateTime now) =>
+      untilMs > 0 && now.millisecondsSinceEpoch >= untilMs;
 }
 
 /// A recovered Device's takeover of other Devices' Stores, until confirmed.
@@ -1142,6 +1147,12 @@ class Status {
   /// How many questions wait in the Review queue.
   final int questions;
   final List<JoinAsking> joinsAsked;
+
+  /// Those of [joinsAsked] that ask still at [now].
+  List<JoinAsking> asking(DateTime now) => [
+    for (final asking in joinsAsked)
+      if (!asking.ranOut(now)) asking,
+  ];
 
   /// With a recovered Device's takeover that waits for its code.
   final Takeover? takeover;

@@ -617,7 +617,12 @@ class JoinObject extends StatelessWidget {
     final all = rising(places(live, now), names);
     final shown = all.take(all.length > _most ? _most - 1 : _most).toList();
     final more = all.length - shown.length;
-    return ExcludeSemantics(
+    return Semantics(
+      container: true,
+      label:
+          'It has no name here yet. Its key starts with '
+          '${shortKey(asking.device)}. ${_says()}.',
+      excludeSemantics: true,
       child: LayoutBuilder(
         builder: (context, room) {
           final step = min(26.0, room.maxWidth * 0.06);
@@ -658,6 +663,14 @@ class JoinObject extends StatelessWidget {
     );
   }
 
+  /// How the Device stands, as the answer chosen has it.
+  String _says() => switch (chosen) {
+    null => asksUntil(asking),
+    Choice.first when busy => 'Taking your library in',
+    Choice.first => 'In your library',
+    Choice.second => 'Turned away',
+  };
+
   Widget _newcomer(BuildContext context, Names names) => TweenAnimationBuilder(
     tween: Tween<double>(
       end: switch (chosen) {
@@ -674,12 +687,7 @@ class JoinObject extends StatelessWidget {
         Transform.translate(offset: Offset(0, down), child: child),
     child: _Drive(
       names.called(asking.device),
-      says: switch (chosen) {
-        null => asksUntil(asking),
-        Choice.first when busy => 'Taking your library in',
-        Choice.first => 'In your library',
-        Choice.second => 'Turned away',
-      },
+      says: _says(),
       face: chosen == Choice.first ? SlabFace.filled : SlabFace.dashed,
       faded: chosen == Choice.second,
     ),

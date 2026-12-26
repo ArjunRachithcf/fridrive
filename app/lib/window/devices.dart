@@ -242,7 +242,7 @@ class _DevicesPageState extends State<DevicesPage> {
   @override
   Widget build(BuildContext context) {
     final all = places(widget.live, widget.now);
-    final asks = widget.live.status.joinsAsked;
+    final asks = widget.live.status.asking(widget.now);
     const gap = SizedBox(height: 16);
     return ListenableBuilder(
       listenable: _work.operations,
@@ -287,7 +287,7 @@ class _DevicesPageState extends State<DevicesPage> {
               onDone: () => setState(() => _drop(null)),
             ),
           ],
-          DevicesMap(widget.live, all),
+          DevicesMap(widget.live, all, asking: asks.length),
           gap,
           Beside(
             first: PageCard(

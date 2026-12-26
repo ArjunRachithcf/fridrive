@@ -57,13 +57,17 @@ class _QuestionsPageState extends State<QuestionsPage> {
   /// Why the one chosen before is not any more.
   String? _dropped;
 
-  /// Runs while what is shown is too new to be answered.
-  Timer? _settling;
-  bool get _new => _settling?.isActive ?? true;
+  /// Runs while the question shown, or what is said of it, is too new for a
+  /// press to be meant for it.
+  Timer? _appearing;
+  bool get _justShown => _appearing?.isActive ?? true;
 
-  /// Runs while a Device asks. By the clock, as a computer that sleeps stops
-  /// a timer.
-  Timer? _looking;
+  /// Runs while what the answer chosen does is too new for it to be given.
+  Timer? _settling;
+  bool get _tooSoon => _justShown || (_settling?.isActive ?? false);
+
+  /// Whether an answer to the one shown is on its way.
+  var _answering = false;
 
   /// The question, and the button that gives the answer chosen.
   final _stage = FocusNode();
@@ -82,6 +86,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
   void initState() {
     super.initState();
     _all.addListener(_follow);
+    _work.operations.addListener(_ended);
     _work.sectionKeys = _key;
     // Once this is built, as it tells those that listen.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -92,9 +97,10 @@ class _QuestionsPageState extends State<QuestionsPage> {
   @override
   void dispose() {
     _all.removeListener(_follow);
+    _work.operations.removeListener(_ended);
     if (_work.sectionKeys == _key) _work.sectionKeys = null;
     _settling?.cancel();
-    _looking?.cancel();
+    _appearing?.cancel();
     _stage.dispose();
     _give.dispose();
     super.dispose();
@@ -118,9 +124,13 @@ class _QuestionsPageState extends State<QuestionsPage> {
     final said = '$seen ${pair?.asOne} ${pair?.asTwo}';
     if (said == _said) return;
     final same = shown != null && shown.$1.id == _id;
-    // What is on its way is only not said to be done yet.
-    if (!(same && _busy(shown.$1))) {
-      _drop(switch (shown) {
+    final busy = shown != null && _busy(shown.$1);
+    _answering = busy;
+    if (same && busy && shown.$2 != Asking.waiting) {
+      // The answer on its way did that, and it is only not said yet.
+      _dropped = null;
+    } else {
+      _drop(quietly: busy, switch (shown) {
         (_, Asking.waiting) when same && _chosen != null =>
           'What this is about changed just now, so your choice was dropped. '
               'Look again, then choose.',
@@ -131,12 +141,11 @@ class _QuestionsPageState extends State<QuestionsPage> {
       });
     }
     _said = said;
-    _settle();
+    _appear();
     if (seen == _seen) return;
     final changed = same && shown.$2 == Asking.waiting;
     _id = shown?.$1.id;
     _seen = seen;
-    _lookAtTheClock(shown);
     if (!same) WidgetsBinding.instance.addPostFrameCallback((_) => _toTop());
     if (_questions.known || shown != null) {
       _say(switch (shown) {
@@ -151,10 +160,11 @@ class _QuestionsPageState extends State<QuestionsPage> {
     }
   }
 
-  /// Nothing is chosen any more, [why] being said if a choice was lost.
-  void _drop(String? why) {
+  /// Nothing is chosen any more, [why] being said if a choice was lost;
+  /// [quietly] while an answer is on its way, as that may have been taken.
+  void _drop(String? why, {required bool quietly}) {
     if (_give.hasFocus) _stage.requestFocus();
-    if (why != null && _chosen != null) _say(why);
+    if (why != null && _chosen != null && !quietly) _say(why);
     if (why != null || _chosen != null || _dropped != null) {
       setState(() {
         _chosen = null;
@@ -168,11 +178,25 @@ class _QuestionsPageState extends State<QuestionsPage> {
     _settling = Timer(settling, () => setState(() {}));
   }
 
-  void _lookAtTheClock((Question, Asking)? shown) {
-    _looking?.cancel();
-    _looking = shown?.$1 is Joining && shown?.$2 == Asking.waiting
-        ? Timer.periodic(const Duration(seconds: 1), (_) => _questions.look())
-        : null;
+  void _appear() {
+    _appearing?.cancel();
+    _appearing = Timer(settling, () => setState(() {}));
+  }
+
+  /// Once an answer came back, what is said of the question is there again,
+  /// and is to be read again.
+  void _ended() {
+    final shown = _shown;
+    final busy = shown != null && _busy(shown.$1);
+    if (_answering && !busy) {
+      setState(_appear);
+      // Once it is known whether it was taken.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _shown?.$2 != Asking.waiting) return;
+        if (_dropped case final why?) _say(why);
+      });
+    }
+    _answering = busy;
   }
 
   /// Another question is read from its start.
@@ -197,7 +221,8 @@ class _QuestionsPageState extends State<QuestionsPage> {
 
   /// [question] among the others.
   String _named(Question question) => switch (question) {
-    Joining(:final asking) when widget.live.status.joinsAsked.length > 1 =>
+    Joining(:final asking)
+        when _questions.all.where((q) => q.$1 is Joining).length > 1 =>
       'Let ${asking.code} in?',
     _ => _asks(question),
   };
@@ -264,6 +289,11 @@ class _QuestionsPageState extends State<QuestionsPage> {
 
   void _choose(Choice choice) {
     if (!_ready || _chosen == choice) return;
+    if (_justShown) {
+      setState(_appear);
+      _say('Nothing was chosen. Look at the question, then choose');
+      return;
+    }
     setState(() {
       _chosen = choice;
       _dropped = null;
@@ -318,7 +348,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
       _toEnd();
       return;
     }
-    if (_new) {
+    if (_tooSoon) {
       // Pressed again and again, it is never given.
       setState(_settle);
       _say('Not answered. Look at what it does, then press again');
@@ -338,8 +368,8 @@ class _QuestionsPageState extends State<QuestionsPage> {
   /// Leaves a question that waits no more, once it could be read that it does:
   /// the press may be meant to answer it.
   void _goOn() {
-    if (!_new) return _questions.next();
-    setState(_settle);
+    if (!_justShown) return _questions.next();
+    setState(_appear);
     _say('This one waits no more. Press again to go on');
   }
 
@@ -483,7 +513,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
                 more:
                     'Nothing waits on you. When FriDrive cannot tell something '
                     'by itself, such as whether two files are one, it asks '
-                    'here.',
+                    'here. A question never holds anything up.',
                 action: ('Back to this week', () => _work.go(Section.week)),
               ),
             },
@@ -569,6 +599,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
           text,
           keys: choice == Choice.first ? '1' : '2',
           chosen: chosen == choice,
+          early: _justShown,
           onPress: _ready ? () => _choose(choice) : null,
         ),
     ];
@@ -609,7 +640,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
                     ),
             ),
             const SizedBox(height: 10),
-            if (_dropped case final why?) ...[
+            if (_dropped case final why? when !busy) ...[
               Surface(
                 radius: Corner.control,
                 solid: true,
@@ -696,7 +727,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
       label: label,
       keys: 'Enter',
       main: true,
-      early: _new,
+      early: _tooSoon,
       focus: _give,
       onPress: _answer,
     );
@@ -735,7 +766,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
       button: WordButton(
         waiting ? 'Next question' : 'Done',
         keys: 'Enter',
-        early: _new,
+        early: _justShown,
         onPress: _goOn,
       ),
     );
@@ -841,11 +872,15 @@ class _Answer extends StatelessWidget {
     this.text, {
     required this.keys,
     required this.chosen,
+    required this.early,
     required this.onPress,
   });
   final String text;
   final String keys;
   final bool chosen;
+
+  /// Whether it is too soon to choose it, as in [WordButton].
+  final bool early;
 
   /// None while the question cannot be answered.
   final VoidCallback? onPress;
@@ -853,7 +888,7 @@ class _Answer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final off = onPress == null;
+    final off = onPress == null || early;
     final color = chosen
         ? palette.onAccent
         : off
@@ -883,7 +918,11 @@ class _Answer extends StatelessWidget {
         selected: chosen,
         radius: 16,
         fill: fill,
-        hover: chosen ? palette.accent : palette.buttonHover,
+        hover: chosen
+            ? palette.accent
+            : off
+            ? palette.panelSolid
+            : palette.buttonHover,
         onPress: onPress,
         child: words,
       );

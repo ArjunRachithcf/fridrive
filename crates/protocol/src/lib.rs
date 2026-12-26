@@ -2603,7 +2603,6 @@ pub enum Next {
 pub struct JoinAsking {
     /// Names this very request, and no other, also not one that the same
     /// Device makes later: `Approve::request` and `Refuse::request` take it.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// The Device asking, by its key.
     pub device: String,

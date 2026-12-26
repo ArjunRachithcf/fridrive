@@ -14,8 +14,11 @@ import 'places.dart';
 /// Copies on the other, and lines between. It says the same as the lists
 /// under it, and is left out where it would be too narrow to read.
 class DevicesMap extends StatefulWidget {
-  const DevicesMap(this.live, this.places, {super.key});
+  const DevicesMap(this.live, this.places, {super.key, required this.asking});
   final Live live;
+
+  /// How many Devices ask to join.
+  final int asking;
 
   /// Every Device and Store.
   final List<Place> places;
@@ -82,7 +85,7 @@ class _DevicesMapState extends State<DevicesMap>
             key == self ? 'this device' : place.short,
             _line(place),
           ),
-      for (final _ in widget.live.status.joinsAsked)
+      for (var n = 0; n < widget.asking; n++)
         _Node(Shapes.device, 'A device', 'asks to join', _Line.asking),
     ];
     final stores = [

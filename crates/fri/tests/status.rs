@@ -1357,7 +1357,7 @@ fn a_disk_an_approval_hands_over_is_said_before_and_after() {
         serde_json::json!({
             "health": "ok",
             "joins_asked": [{
-                "device": recovered, "code": "123-456", "recovered": true,
+                "id": "12", "device": recovered, "code": "123-456", "recovered": true,
                 "asked_ms": 0, "until_ms": 0, "gives_up": [disk],
             }],
         }),

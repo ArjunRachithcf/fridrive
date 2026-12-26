@@ -824,6 +824,7 @@ extension Shown on WidgetTester {
     await look('nothing found');
     await tapOn(find.text('Questions').first);
     await look('a question');
+    await pump(const Duration(seconds: 2));
     await tapOn(find.text('They are one file'));
     await pump(const Duration(seconds: 2));
     await look('a question whose files would be one');
@@ -832,6 +833,7 @@ extension Shown on WidgetTester {
     await look('a question whose files would be two');
     await tapOn(find.text('Answer: two files'));
     await look('a question answered, and the next');
+    await pump(const Duration(seconds: 2));
     await tapOn(find.text('They are one file'));
     calls.questions = [];
     await pump(const Duration(seconds: 2));
@@ -899,6 +901,7 @@ extension Shown on WidgetTester {
     await look('devices that ask, among the places');
     await tapOn(find.text('Answer').first);
     await look('a device that asks');
+    await pump(const Duration(seconds: 2));
     await tapOn(find.text('It shows this code: let it in'));
     await pump(const Duration(seconds: 2));
     await look('a device that would be let in');

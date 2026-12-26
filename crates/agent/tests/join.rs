@@ -445,14 +445,16 @@ async fn a_device_refused_hears_so_and_status_keeps_why() {
     });
     let error = rpc_error(error.await.unwrap_err());
     assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
-    let error = a_client.approve_as(Approve {
-        code: asking.code.clone(),
-        replacing: None,
-        seen: None,
-        request: Some("before".into()),
-    });
-    let error = rpc_error(error.await.unwrap_err());
-    assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+    for seen in [None, Some("another cost".to_owned())] {
+        let error = a_client.approve_as(Approve {
+            code: asking.code.clone(),
+            replacing: None,
+            seen,
+            request: Some("before".into()),
+        });
+        let error = rpc_error(error.await.unwrap_err());
+        assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+    }
     assert_eq!(a_client.status().await.unwrap().joins_asked, asked);
 
     a_client

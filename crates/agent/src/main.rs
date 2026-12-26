@@ -1785,8 +1785,11 @@ impl Agent {
             // One no longer asking is refused as that below.
             Some(library)
                 if seen.is_some()
-                    && let Some(asking) = (library.links.asking_to_join().into_iter())
-                        .find(|a| link::digits(&a.code) == link::digits(&code))
+                    && let Some(asking) =
+                        (library.links.asking_to_join().into_iter()).find(|a| {
+                            link::digits(&a.code) == link::digits(&code)
+                                && request.as_ref().is_none_or(|id| a.id == *id)
+                        })
                     && let cost = (library.catalog)
                         .look(|view| cost_of_joining(view, library.device, &asking))?
                     && seen.as_ref() != Some(&cost.seen) =>

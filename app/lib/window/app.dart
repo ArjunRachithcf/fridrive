@@ -258,6 +258,8 @@ class _WindowState extends State<_Window> {
           _work.operations,
           _work.panel,
           _work.toldRoom,
+          // A Device stops asking by the clock too.
+          _work.questions,
         ]),
         builder: (context, _) => _all(context),
       ),
@@ -376,7 +378,7 @@ class _WindowState extends State<_Window> {
         status: line,
         questions: live?.status.questions ?? 0,
         places: live == null ? const [] : places(live, now),
-        asking: live?.status.joinsAsked.length ?? 0,
+        asking: live?.status.asking(now).length ?? 0,
         onPick: _pick,
         windowButtons: isMac,
         flows: under,

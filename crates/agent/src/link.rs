@@ -513,10 +513,24 @@ fn invite_id(secret: &[u8; 16]) -> String {
 }
 
 /// An invite `fri invite` opened: a Device that shows its secret may ask
-/// to join until `until`, and join once.
+/// to join until `until`, and join once. By the clock too, in `until_ms`, as
+/// a computer that sleeps stops the time `Instant` counts.
 struct Invite {
     secret: [u8; 16],
     until: Instant,
+    until_ms: u64,
+}
+
+impl Invite {
+    /// How long it stays open at `now_ms` by the clock; none once it is not.
+    fn left(&self, now_ms: u64) -> Duration {
+        let by_clock = Duration::from_millis(self.until_ms.saturating_sub(now_ms));
+        (self.until.saturating_duration_since(Instant::now())).min(by_clock)
+    }
+
+    fn open(&self) -> bool {
+        !self.left(now_ms()).is_zero()
+    }
 }
 
 /// What `Links` and what answers other Devices share.
@@ -643,8 +657,7 @@ impl Shared {
     /// Whether `secret` is an open invite's.
     fn invited(&self, secret: &[u8; 16]) -> bool {
         let mut invites = self.invites.lock().expect("never poisoned");
-        let now = Instant::now();
-        invites.retain(|i| i.until > now);
+        invites.retain(Invite::open);
         // Compared in full, whichever byte differs.
         invites
             .iter()
@@ -654,17 +667,14 @@ impl Shared {
     /// How long `secret`'s invite stays open; none once it is not.
     fn invite_left(&self, secret: &[u8; 16]) -> Duration {
         let invites = self.invites.lock().expect("never poisoned");
-        (invites.iter().find(|i| i.secret == *secret)).map_or(Duration::ZERO, |i| {
-            i.until.saturating_duration_since(Instant::now())
-        })
+        (invites.iter().find(|i| i.secret == *secret)).map_or(Duration::ZERO, |i| i.left(now_ms()))
     }
 
     /// Uses up `secret`'s invite; returns whether it was still open.
     fn use_invite(&self, secret: &[u8; 16]) -> bool {
         let mut invites = self.invites.lock().expect("never poisoned");
-        let now = Instant::now();
-        let open = invites.iter().any(|i| i.until > now && i.secret == *secret);
-        invites.retain(|i| i.until > now && i.secret != *secret);
+        let open = invites.iter().any(|i| i.open() && i.secret == *secret);
+        invites.retain(|i| i.open() && i.secret != *secret);
         open
     }
 }
@@ -1566,6 +1576,7 @@ impl Links {
     pub async fn invite(&self) -> Result<fridrive_protocol::Invite, String> {
         let mut secret = [0; 16];
         getrandom::fill(&mut secret).map_err(|e| format!("no randomness available: {e}"))?;
+        let until_ms = now_ms() + JOIN_WAIT.as_millis() as u64;
         self.shared
             .invites
             .lock()
@@ -1573,8 +1584,8 @@ impl Links {
             .push(Invite {
                 secret,
                 until: Instant::now() + JOIN_WAIT,
+                until_ms,
             });
-        let until_ms = crate::now_ms() + JOIN_WAIT.as_millis() as u64;
         if !direct() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.endpoint.online()).await;
         }
@@ -1646,9 +1657,9 @@ impl Links {
                 }
             }
         };
-        // One Device per invite, and only while it is open; by the clock too,
-        // as a computer that sleeps stops the time an invite is open for.
-        if now_ms() >= request.until_ms || !self.shared.use_invite(&request.invite) {
+        // One Device per invite, and only while it is open, which its request
+        // never outlasts.
+        if !self.shared.use_invite(&request.invite) {
             let _ = request.decided.send(Decision::Lapse);
             return Err(Refusal::Failed(
                 "the invite this Device asked with has expired or was used; \
@@ -2520,5 +2531,41 @@ impl Joining {
         self.conn.close(0u32.into(), b"done");
         self.endpoint.close().await;
         joined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computer that sleeps stops the time `Instant` counts, so an invite
+    /// runs out by the clock too, and no request with it is approved then.
+    #[test]
+    fn an_invite_runs_out_by_the_clock_as_well() {
+        let ahead = Duration::from_secs(60);
+        for (until, until_ms, open) in [
+            (Instant::now() + ahead, now_ms() + 60_000, true),
+            // As after a sleep.
+            (Instant::now() + ahead, now_ms() - 1, false),
+            // As with a clock set back.
+            (Instant::now(), now_ms() + 60_000, false),
+        ] {
+            let shared = Shared::default();
+            let secret = [7; 16];
+            shared.invites.lock().unwrap().push(Invite {
+                secret,
+                until,
+                until_ms,
+            });
+            assert_eq!(!shared.invite_left(&secret).is_zero(), open);
+            // Asked before `invited`, which forgets those that ran out.
+            assert_eq!(shared.use_invite(&secret), open);
+            shared.invites.lock().unwrap().push(Invite {
+                secret,
+                until,
+                until_ms,
+            });
+            assert_eq!(shared.invited(&secret), open);
+        }
     }
 }

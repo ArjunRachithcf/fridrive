@@ -360,8 +360,9 @@ class Operations extends ChangeNotifier {
   static String device(String key) => 'the device $key';
 
   /// Lets in the Device [asking] with that very request, at the [cost] the
-  /// person saw if there is any. Gives whether it is known to be in. [changed] is told when it is another by now. What it cost in the
-  /// end, if another again, is told as [costs] says it.
+  /// person saw if there is any. Gives whether it is known to be in. [changed]
+  /// is told when the cost is another by now. What it cost in the end, if
+  /// another again, is told as [costs] says it.
   Future<bool> approve(
     JoinAsking asking, {
     Cost? cost,

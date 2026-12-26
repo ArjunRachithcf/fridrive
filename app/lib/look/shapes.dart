@@ -67,10 +67,6 @@ abstract final class Shapes {
   static final down = drawn('M9 3L9 15M4.5 10.5L9 15L13.5 10.5');
   static final warning = drawn('M9 4L9 10.5M9 13.7L9 13.9');
 
-  /// Two of a kind, one behind the other.
-  static final pair = drawn(
-    'M6 6L14.5 6L14.5 14.5L6 14.5ZM3.5 12L3.5 3.5L12 3.5',
-  );
   static final history = drawn('M9 5.5L9 9L11.5 10.5')
     ..addOval(const Rect.fromLTRB(2, 2, 16, 16));
   static final device = drawn('M4 4.5L14 4.5L14 11.5L4 11.5ZM2.5 14L15.5 14');

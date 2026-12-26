@@ -221,14 +221,14 @@ String capital(String text) => text[0].toUpperCase() + text.substring(1);
 List<Notice> notices(Live live, DateTime now) {
   final status = live.status;
   final names = Names(live);
+  final asks = status.asking(now);
   final problems = [
     for (final kind in ProblemKind.values)
       for (final problem in status.problems)
         if (problem.kind == kind) _problem(problem, names),
   ];
   return [
-    for (final asking in status.joinsAsked)
-      _join(asking, names, several: status.joinsAsked.length > 1),
+    for (final asking in asks) _join(asking, names, several: asks.length > 1),
     ...problems.where((n) => n.tone == Tone.trouble),
     for (final alert in _gravest(status.alerts))
       _alert(alert, status, names, now),

@@ -122,7 +122,7 @@ class _FindPanelState extends State<FindPanel> {
           keys: '${isMac ? '⌥' : 'Alt '}${n + 1}',
         ),
       if (_live != null) ...[
-        for (final asking in _live!.status.joinsAsked.take(1))
+        for (final asking in _live!.status.asking(work.clock()).take(1))
           _Item(
             Shapes.questions,
             'Answer the device that asks to join',
