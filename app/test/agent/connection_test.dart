@@ -141,6 +141,8 @@ void main() {
           'copies': 3,
           'versions_lost': lost,
           'files_lost': lost,
+          'versions_unreached': lost,
+          'files_unreached': lost,
           'files_short': 0,
           'seen': 'x$lost',
         }),

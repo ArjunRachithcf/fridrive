@@ -355,7 +355,8 @@ async fn a_device_is_removed_at_the_cost_the_person_saw_or_not_at_all() {
     let of = CostOf::Device(device.clone());
     let seen = cost_until(&mut client, &of, |c| c.copies == 1).await;
     assert_eq!((seen.versions_lost, seen.files_lost), (1, 1));
-    assert_eq!((seen.files_short, seen.unmeetable), (1, false));
+    assert_eq!((seen.versions_unreached, seen.files_unreached), (1, 1));
+    assert_eq!((seen.files_short, seen.unmeetable), (0, false));
     let disk = StoreEntry::LocalDisk {
         path: dirs.disks[1].clone(),
     };

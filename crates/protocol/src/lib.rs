@@ -822,8 +822,14 @@ pub struct Cost {
     /// How many Versions have no Copy left then, and of how many Files.
     pub versions_lost: u64,
     pub files_lost: u64,
-    /// How many Files that meet the Rule now fall short of it, until the
-    /// Copies are made again elsewhere.
+    /// How many Versions have no Copy left that a Device reaches, and of how
+    /// many Files: those lost, and those whose only Copies left are in
+    /// `stores` of a Device removed. FriDrive cannot make their Copies again;
+    /// they count again once another Device adds the Store.
+    pub versions_unreached: u64,
+    pub files_unreached: u64,
+    /// How many other Files that meet the Rule now fall short of it, until
+    /// the Copies are made again elsewhere, from those left.
     pub files_short: u64,
     /// Whether the Stores left cannot meet the Rule, though they can now.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -835,13 +841,16 @@ pub struct Cost {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<TakenStore>,
     /// What the call that takes the step takes back, so that nothing the
-    /// person did not see is lost: `versions_lost`, `files_lost` and a mark,
-    /// a space between each. The mark stands for what this is the cost of,
+    /// person did not see is lost or left out of reach: `versions_lost`,
+    /// `files_lost`, `versions_unreached`, `files_unreached` and a mark, a
+    /// space between each. The mark stands for what this is the cost of,
     /// `unmeetable` and `stores`, and means nothing else. The step is refused
-    /// (`Reason::ChangedSince`) once the mark is another or more is lost;
-    /// a client asks the person anew just then, and not when fewer are lost.
-    /// `copies` and `files_short` are not in it: they move with every Copy
-    /// made, and nothing is lost by them.
+    /// (`Reason::ChangedSince`) once the mark is another or any of the four
+    /// is higher; a client asks the person anew just then. `copies` and
+    /// `files_short` are not in it: they move with every Copy made, and each
+    /// Version they speak of beyond those four keeps a Copy in reach. The
+    /// Agent takes the four numbers as the client says they were shown, and
+    /// the mark does not vouch for them: a client sends `seen` as it got it.
     pub seen: String,
 }
 

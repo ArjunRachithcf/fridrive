@@ -3210,21 +3210,23 @@ fn as_seen(seen: &Option<String>, now: &str) -> Result<(), RpcError> {
     }
 }
 
-/// The same for what it costs, `now`: that fewer Versions are lost than were
-/// shown is no reason to ask again, as their Copies are being made.
+/// The same for what it costs, `now`: that fewer Versions are lost, or left
+/// with no Copy a Device reaches, than were shown is no reason to ask again,
+/// as Copies of them are being made in the Stores left. Of each count, as one
+/// can grow while another falls: a Copy a Device puts on its own disk takes a
+/// Version from those lost with it, and it is out of reach all the same.
 fn at_most_as_seen(seen: &Option<String>, now: &Cost) -> Result<(), RpcError> {
     let Some(seen) = seen else {
         return Ok(());
     };
     let parts = |seen: &str| {
-        let mut parts = seen.splitn(3, ' ').map(str::to_owned);
-        let mut lost = || parts.next()?.parse::<u64>().ok();
-        let (versions, files) = (lost()?, lost()?);
-        Some((versions, files, parts.next()?))
+        let (counts, mark) = seen.rsplit_once(' ')?;
+        let counts: Result<Vec<u64>, _> = counts.split(' ').map(str::parse).collect();
+        Some((<[u64; 4]>::try_from(counts.ok()?).ok()?, mark.to_owned()))
     };
     match (parts(seen), parts(&now.seen)) {
-        (Some((versions, files, seen)), Some((versions_now, files_now, now)))
-            if seen == now && versions_now <= versions && files_now <= files =>
+        (Some((counts, mark)), Some((counts_now, mark_now)))
+            if mark == mark_now && counts_now.iter().zip(counts).all(|(now, was)| *now <= was) =>
         {
             Ok(())
         }
@@ -3252,7 +3254,10 @@ struct Costing {
 /// `Cost::seen` for `cost`, that of `step`.
 fn seen_as(step: &Costing, cost: &Cost) -> Result<String, RpcError> {
     let mark = mark(&(step, cost.unmeetable, &cost.stores))?;
-    Ok(format!("{} {} {mark}", cost.versions_lost, cost.files_lost))
+    Ok(format!(
+        "{} {} {} {} {mark}",
+        cost.versions_lost, cost.files_lost, cost.versions_unreached, cost.files_unreached
+    ))
 }
 
 fn cost_of_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
@@ -3345,8 +3350,8 @@ fn without(
         (stores.iter().filter(|s| of(s))).map(|s| s.store).collect()
     };
     let (lost, uncounted) = (ids(&lost), ids(&gone));
-    let (mut files_lost, mut short, mut short_before) =
-        (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut files_lost, mut files_unreached) = (HashSet::new(), HashSet::new());
+    let (mut short, mut short_before) = (HashSet::new(), HashSet::new());
     let mut cost = Cost::default();
     for mut placement in view.read(Placements).map_err(internal)? {
         let is_short =
@@ -3372,12 +3377,20 @@ fn without(
             files_lost.insert(placement.file);
         }
         placement.stores.retain(|s| !uncounted.contains(s));
+        if placement.stores.is_empty() {
+            cost.versions_unreached += 1;
+            files_unreached.insert(placement.file);
+        }
         if is_short(&placement) {
             short.insert(placement.file);
         }
     }
     cost.files_lost = files_lost.len() as u64;
-    cost.files_short = short.difference(&short_before).count() as u64;
+    cost.files_unreached = files_unreached.len() as u64;
+    // Of a Version with no Copy in reach none can be made again.
+    cost.files_short = (short.difference(&short_before))
+        .filter(|file| !files_unreached.contains(file))
+        .count() as u64;
     let current = current_stores(stores, &devices);
     let left: Vec<StoreRecord> = current.iter().filter(|s| !gone(s)).cloned().collect();
     cost.unmeetable = rule.is_some_and(|rule| {

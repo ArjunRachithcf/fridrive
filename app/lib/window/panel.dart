@@ -238,6 +238,10 @@ class _LastingPanelState extends State<LastingPanel> {
   Timer? _settling;
   bool get _tooSoon => _cost == null || (_settling?.isActive ?? false);
 
+  /// Runs until figures that moved while it is asked are said, and not each
+  /// time they move.
+  Timer? _telling;
+
   /// Whether something was typed in that time.
   var _early = false;
 
@@ -297,6 +301,7 @@ class _LastingPanelState extends State<LastingPanel> {
   @override
   void dispose() {
     _settling?.cancel();
+    _telling?.cancel();
     _text.dispose();
     _focus.dispose();
     super.dispose();
@@ -326,11 +331,24 @@ class _LastingPanelState extends State<LastingPanel> {
       _cost = cost;
       if (cost?.seen == before?.seen) return;
       if (cost != null && before != null) {
-        if (!cost.asksAnew(before)) return;
+        if (!cost.asksAnew(before)) return _tell(before);
         // A “yes” was to another cost.
         _changed = true;
       }
       _anew();
+    });
+  }
+
+  /// Has a screen reader hear in a while what is another than [before], as a
+  /// person sees it move.
+  void _tell(Cost before) {
+    if (_telling?.isActive ?? false) return;
+    final heard = {for (final (_, words) in _step.costs(before)) words};
+    _telling = Timer(const Duration(seconds: 3), () {
+      final now = _words(_step)
+          .skip(1)
+          .where((words) => !heard.contains(words));
+      if (now.isNotEmpty) _say('By now: ${now.join(' ')}');
     });
   }
 

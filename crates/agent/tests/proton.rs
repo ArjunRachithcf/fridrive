@@ -12,9 +12,9 @@ use fridrive_catalog::{
     Placements, RetiredStores, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, LetGo, Need, Next,
-    ProblemKind, Reason, RpcError, Rule, SetRule, Status, StoreEntry, StoreStatus, Takeover,
-    method, socket_path,
+    AlertKind, Client, ClientError, Cost, CostOf, FailingKind, Health, LeftOutKind, LetGo, Need,
+    Next, ProblemKind, Reason, RemoveDevice, RpcError, Rule, SetRule, Status, StoreEntry,
+    StoreStatus, Takeover, method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -1462,6 +1462,65 @@ async fn a_kind_of_media_only_another_devices_disk_gives_is_fetched_onto_it() {
     emptied(&dirs.home.join("vault/transit")).await;
     assert!(packs(&dirs.home.join("vault/packs")).is_empty());
     met_on(&[&a, &b]).await;
+}
+
+/// Nor is Proton Drive in reach once the only Device that signs in to it is
+/// removed: Copies put there meanwhile are no reason to go on.
+#[tokio::test]
+async fn a_device_that_copies_into_its_own_proton_drive_is_not_removed_at_the_cost_before() {
+    let dirs = dirs();
+    let (_, a, b) = two_devices(&dirs, &[]).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let mut client = a.client().await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(rule).await.unwrap();
+    let mut on_b = b.client().await;
+    status_until(&mut on_b, |s| s.rule == Some(rule)).await;
+    dirs.hold();
+    std::fs::write(dirs.watched.join("0.pdf"), b"the first").unwrap();
+    on_b.add(&dirs.watched).await.unwrap();
+    let device = (client.devices().await.unwrap().devices.into_iter())
+        .find(|d| !d.this)
+        .unwrap()
+        .device;
+    let of = CostOf::Device(device.clone());
+    let shown = cost_until(&mut client, &of, |c| {
+        c.versions_lost == 1 && c.stores.len() == 1
+    })
+    .await;
+    assert_eq!(shown.versions_unreached, 1);
+
+    std::fs::write(dirs.watched.join("1.pdf"), b"the second").unwrap();
+    dirs.release();
+    let now = cost_until(&mut client, &of, |c| {
+        c.versions_lost == 0 && c.versions_unreached == 2
+    })
+    .await;
+    assert_eq!(now.stores, shown.stores);
+    let remove = RemoveDevice {
+        device,
+        seen: Some(shown.seen),
+    };
+    let Err(ClientError::Rpc(refused)) = client.remove_device_as(remove).await else {
+        panic!("removed at a cost nobody saw");
+    };
+    assert_eq!(refused.reason(), Reason::ChangedSince);
+}
+
+async fn cost_until(client: &mut Client, of: &CostOf, done: impl Fn(&Cost) -> bool) -> Cost {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let cost = client.cost(of).await.unwrap();
+        if done(&cost) {
+            return cost;
+        }
+        assert!(Instant::now() < deadline, "the cost is still {cost:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]

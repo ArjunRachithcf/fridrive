@@ -506,12 +506,15 @@ fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
         copies: 3,
         versions_lost: 2,
         files_lost: 1,
+        versions_unreached: 6,
+        files_unreached: 5,
         files_short: 4,
         seen: "s".into(),
         ..Cost::default()
     };
     let sent = json!({
-        "copies": 3, "versions_lost": 2, "files_lost": 1, "files_short": 4, "seen": "s",
+        "copies": 3, "versions_lost": 2, "files_lost": 1, "versions_unreached": 6,
+        "files_unreached": 5, "files_short": 4, "seen": "s",
     });
     assert_eq!(serde_json::to_value(cost).unwrap(), sent);
 

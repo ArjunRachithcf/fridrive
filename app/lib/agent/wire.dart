@@ -930,6 +930,8 @@ class Cost {
     : copies = _need(json, 'copies'),
       versionsLost = _need(json, 'versions_lost'),
       filesLost = _need(json, 'files_lost'),
+      versionsUnreached = _need(json, 'versions_unreached'),
+      filesUnreached = _need(json, 'files_unreached'),
       filesShort = _need(json, 'files_short'),
       unmeetable = json['unmeetable'] == true,
       stores = _list(json, 'stores', TakenStore.fromJson),
@@ -941,7 +943,13 @@ class Cost {
   final int versionsLost;
   final int filesLost;
 
-  /// How many more Files are short of the Rule then.
+  /// How many Versions have no Copy left that a Device reaches, those lost
+  /// among them, and of how many Files. The others have theirs in [stores].
+  final int versionsUnreached;
+  final int filesUnreached;
+
+  /// How many more Files are short of the Rule then, until their Copies are
+  /// made again from those left.
   final int filesShort;
 
   /// Whether the Stores left cannot meet the Rule.
@@ -950,17 +958,19 @@ class Cost {
   /// Those that a Device gives up by it.
   final List<TakenStore> stores;
 
-  /// Stands in the call that takes the step for what is lost, and after the
-  /// last space for all else that is asked about.
+  /// Stands in the call that takes the step for what is lost or out of reach,
+  /// and after the last space for all else that is asked about.
   final String seen;
 
   /// Whether the person, who was [shown] another cost of the same step, is to
   /// be asked anew: not as Copies are made meanwhile, nor as fewer Versions
-  /// are lost for it.
+  /// are lost or out of reach for it.
   bool asksAnew(Cost shown) =>
       seen.split(' ').last != shown.seen.split(' ').last ||
       versionsLost > shown.versionsLost ||
-      filesLost > shown.filesLost;
+      filesLost > shown.filesLost ||
+      versionsUnreached > shown.versionsUnreached ||
+      filesUnreached > shown.filesUnreached;
 }
 
 /// A Store that a Device gives up.

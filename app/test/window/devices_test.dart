@@ -443,22 +443,45 @@ void main() {
     tester,
   ) async {
     final calls = FakeCalls()
-      ..cost_ = costing(copies: 7, versions: 3, files: 2, seen: '3 2 m');
+      ..cost_ = costing(copies: 7, versions: 3, files: 2, seen: '3 2 3 2 m');
     final agent = await open(tester, calls, null, 'studio');
     await tapOn(tester, 'Remove studio for good');
     await tester.pump(settling);
     final field = find.byType(EditableText);
     await tester.enterText(field, 'yes');
-    calls.cost_ = costing(copies: 9, versions: 1, files: 1, seen: '1 1 m');
+    calls.cost_ = costing(copies: 9, versions: 1, files: 1, seen: '1 1 1 1 m');
     agent.value = library(const [], const {}, 1);
     await tester.pumpAndSettle();
     expect(find.text('9 copies on studio no longer count.'), findsOne);
     expect(find.textContaining('nothing was done'), findsNothing);
     expect(can(tester, 'Remove studio'), isTrue);
+    // A screen reader hears of it too, once and not at every move.
+    tester.takeAnnouncements();
+    await tester.pump(const Duration(seconds: 3));
+    expect(
+      tester.takeAnnouncements().single.message,
+      allOf(startsWith('By now: 1 saved version'), contains('9 copies')),
+    );
+
+    // More out of reach, though fewer are lost, asks anew.
+    calls.cost_ = costing(copies: 9, unreached: (4, 4), seen: '0 0 4 4 m');
+    agent.value = library(const [], const {}, 2);
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'No device of your library reaches a copy of 4 saved versions of 4 '
+        'files then. FriDrive cannot make those copies again by itself.',
+      ),
+      findsOne,
+    );
+    expect(find.textContaining('nothing was done'), findsOne);
+    expect(can(tester, 'Remove studio'), isFalse);
+    await tester.pump(settling);
+    await tester.enterText(field, 'yes');
 
     // More lost than was read last does.
-    calls.cost_ = costing(copies: 9, versions: 2, files: 1, seen: '2 1 m');
-    agent.value = library(const [], const {}, 2);
+    calls.cost_ = costing(copies: 9, versions: 2, files: 1, seen: '2 1 2 1 m');
+    agent.value = library(const [], const {}, 3);
     await tester.pumpAndSettle();
     expect(find.textContaining('nothing was done'), findsOne);
     expect(can(tester, 'Remove studio'), isFalse);
