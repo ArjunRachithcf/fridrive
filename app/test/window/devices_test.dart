@@ -437,6 +437,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.toDevices, ['remove $studio at c2']);
     expect(find.text('Studio is no longer in your library'), findsOne);
+
+    // Known no more a moment before it is gone here too, it is still
+    // called by its name once it is.
+    const others = {'dddddddd4': 'laptop'};
+    final syncs = [
+      {'device': studio, 'last_sync_ms': past(const Duration(minutes: 5))},
+    ];
+    agent.value = live({'stores': stores, 'syncs': syncs}, others, 2);
+    await tester.pumpAndSettle();
+    expect(find.text('Device aaaaaaaa'), findsWidgets);
+    agent.value = live({'stores': stores.sublist(2)}, others, 3);
+    await tester.pumpAndSettle();
+    expect(find.text('studio'), findsOne);
+    expect(find.textContaining('Device aaaaaaaa'), findsNothing);
   });
 
   testWidgets('Copies made meanwhile ask nothing anew, nor does less lost', (

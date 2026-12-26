@@ -306,7 +306,7 @@ extension ToneColour on Palette {
 }
 
 /// The mark that stands for a [Tone]: a shape of its own for each, so that
-/// colour is never the only sign.
+/// colour is never the only sign. As large as the text beside it is made.
 class ToneMark extends StatelessWidget {
   const ToneMark(this.tone, {super.key, this.size = 16});
   final Tone tone;
@@ -314,7 +314,7 @@ class ToneMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => CustomPaint(
-    size: Size.square(size),
+    size: Size.square(MediaQuery.textScalerOf(context).scale(size)),
     painter: _MarkPainter(tone, Look.of(context).palette),
   );
 }

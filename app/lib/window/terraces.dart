@@ -306,7 +306,10 @@ class _Slab extends StatelessWidget {
                   alignment: PlaceholderAlignment.middle,
                   child: Padding(
                     padding: const EdgeInsets.only(right: 5),
-                    child: ToneMark(place.tone, size: 14),
+                    // The text makes what is in it larger itself.
+                    child: MediaQuery.withNoTextScaling(
+                      child: ToneMark(place.tone, size: 14),
+                    ),
                   ),
                 ),
                 TextSpan(

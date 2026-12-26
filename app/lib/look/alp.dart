@@ -5,6 +5,7 @@
 library;
 
 import 'dart:math';
+import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
@@ -146,7 +147,10 @@ class _Says extends StatelessWidget {
                   alignment: PlaceholderAlignment.middle,
                   child: Padding(
                     padding: const EdgeInsets.only(right: 4),
-                    child: ShapeIcon(Shapes.trouble, size: 14, color: bad),
+                    // The text makes what is in it larger itself.
+                    child: MediaQuery.withNoTextScaling(
+                      child: ShapeIcon(Shapes.trouble, size: 14, color: bad),
+                    ),
                   ),
                 ),
               TextSpan(text: text),
@@ -484,15 +488,35 @@ class _RenderAlp extends RenderBox
     if (n < 1) n = min(1, _trail.length - 1);
     final a = _trail[max(0, n - 1)], b = _trail[n];
     final part = b.at == a.at ? 0.0 : (to - a.at) / (b.at - a.at);
-    final spot = Offset.lerp(a.spot, b.spot, part)!;
-    if (!b.hop) return (spot, b.spot.dx >= a.spot.dx);
-    // Up to the next terrace in an arc.
+    if (!b.hop) {
+      return (Offset.lerp(a.spot, b.spot, part)!, b.spot.dx >= a.spot.dx);
+    }
+    // Out, up beside the end of the next terrace, and only then onto it, so
+    // that no cow is before it.
     final next = _trail.elementAtOrNull(n + 1);
+    final out = a.spot.dx >= b.spot.dx ? 1 : -1;
+    final beside = max((a.spot.dx - b.spot.dx) * out, _beside);
+    final x = part < 0.2
+        ? lerpDouble((a.spot.dx - b.spot.dx) * out, beside, part / 0.2)!
+        : part < 0.6
+        ? beside
+        : beside * (1 - (part - 0.6) / 0.4);
+    const over = 6.0;
+    final high = a.spot.dy - b.spot.dy + over;
+    final y = part < 0.2
+        ? 0.0
+        : part < 0.6
+        ? high * Motion.out.transform((part - 0.2) / 0.4)
+        : high - over * Motion.drop.transform((part - 0.6) / 0.4);
     return (
-      spot - Offset(0, sin(pi * part) * 10),
+      Offset(b.spot.dx + x * out, a.spot.dy - y),
       next == null || next.spot.dx >= b.spot.dx,
     );
   }
+
+  /// How far the middle of a cow stays from where it lands on a terrace for
+  /// all of it to be beside its end.
+  double get _beside => 12 + (_tall ? 16 : 24);
 
   double get _gap {
     if (!_herd.isHome) return _between;

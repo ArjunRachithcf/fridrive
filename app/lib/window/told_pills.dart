@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/semantics.dart';
@@ -12,7 +13,7 @@ import 'operations.dart';
 
 /// What was asked for and how it goes, over the bottom of whichever section
 /// is shown. Each stays until it is put away or something else is asked for,
-/// so that one that ends while nobody looks is still told.
+/// but one that [Told.passes]: that goes by itself once it could be read.
 class ToldPills extends StatefulWidget {
   const ToldPills(this.operations, {super.key, required this.room});
   final Operations operations;
@@ -75,15 +76,109 @@ class _ToldPillsState extends State<ToldPills> {
               Padding(
                 key: ObjectKey(told),
                 padding: const EdgeInsets.only(top: 8),
-                child: _Pill(
-                  told,
-                  () => widget.operations.putAway(told),
-                  byKeys: told == widget.operations.last,
+                child: _Passing(
+                  passes: told.passes,
+                  onPassed: () => widget.operations.putAway(told),
+                  child: _Pill(
+                    told,
+                    () => widget.operations.putAway(told),
+                    byKeys: told == widget.operations.last,
+                  ),
                 ),
               ),
           ],
         );
       },
+    ),
+  );
+}
+
+/// Tells that [child] may go, after a while in which the window was used and
+/// neither the pointer nor the focus was on it. The while starts anew after
+/// each of these, so that nothing goes from under a hand or unseen.
+class _Passing extends StatefulWidget {
+  const _Passing({
+    required this.passes,
+    required this.onPassed,
+    required this.child,
+  });
+  final bool passes;
+  final VoidCallback onPassed;
+  final Widget child;
+
+  @override
+  State<_Passing> createState() => _PassingState();
+}
+
+class _PassingState extends State<_Passing> with WidgetsBindingObserver {
+  static const _usual = Duration(seconds: 8);
+
+  /// With a screen reader, which may still be reading something else. Always
+  /// so on Linux, where Flutter does not tell whether there is one.
+  static const _readOut = Duration(seconds: 20);
+
+  Timer? _timer;
+  var _over = false;
+  var _focused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _look();
+  }
+
+  @override
+  void didUpdateWidget(_Passing old) {
+    super.didUpdateWidget(old);
+    _look();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _look();
+
+  void _look() {
+    final binding = WidgetsBinding.instance;
+    final used = switch (binding.lifecycleState) {
+      null || AppLifecycleState.resumed => true,
+      _ => false,
+    };
+    if (!widget.passes || !used || _over || _focused) {
+      _timer?.cancel();
+      _timer = null;
+    } else {
+      _timer ??= Timer(
+        binding.semanticsEnabled ? _readOut : _usual,
+        widget.onPassed,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+    onEnter: (_) {
+      _over = true;
+      _look();
+    },
+    onExit: (_) {
+      _over = false;
+      _look();
+    },
+    child: Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onFocusChange: (focused) {
+        _focused = focused;
+        _look();
+      },
+      child: widget.child,
     ),
   );
 }

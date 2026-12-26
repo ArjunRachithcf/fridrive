@@ -106,6 +106,7 @@ Paint stroke(Color color, double width) => Paint()
   ..strokeCap = StrokeCap.round
   ..strokeJoin = StrokeJoin.round;
 
+/// An icon, as large as the text beside it is made.
 class ShapeIcon extends StatelessWidget {
   const ShapeIcon(this.shape, {super.key, this.size = 18, this.color});
 
@@ -117,7 +118,7 @@ class ShapeIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => CustomPaint(
-    size: Size.square(size),
+    size: Size.square(MediaQuery.textScalerOf(context).scale(size)),
     painter: _IconPainter(shape, color ?? Look.of(context).palette.text),
   );
 }

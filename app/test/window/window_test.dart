@@ -13,6 +13,7 @@ import 'package:fridrive/look/shapes.dart';
 import 'package:fridrive/look/tokens.dart';
 import 'package:fridrive/window/page.dart';
 import 'package:fridrive/window/section.dart';
+import 'package:fridrive/window/status_line.dart' show ToneMark;
 import 'package:fridrive/window/time_line.dart';
 
 import 'harness.dart';
@@ -45,6 +46,58 @@ void wholeWords(WidgetTester tester, String where) {
 
 void main() {
   setUpAll(loadFonts);
+
+  testWidgets(
+    'the title bar is as dark as the window, on Linux',
+    (tester) async {
+      final told = <Object?>[];
+      const codec = StandardMessageCodec();
+      tester.binding.defaultBinaryMessenger.setMockMessageHandler(
+        'org.fridrive.app/title-bar',
+        (message) async {
+          told.add(codec.decodeMessage(message));
+          return null;
+        },
+      );
+      await tester.show(live(_home), reduceMotion: true);
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+      await tester.pumpAndSettle();
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      await tester.pumpAndSettle();
+      expect(
+        told,
+        defaultTargetPlatform == TargetPlatform.linux ? [true, false] : isEmpty,
+      );
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets('icons grow with the text, once', (tester) async {
+    Future<List<double>> wide(double textScale) async {
+      await tester.show(
+        live(everything, names),
+        reduceMotion: true,
+        textScale: textScale,
+        size: const Size(1280, 2400),
+      );
+      await tester.pumpAndSettle();
+      return [
+        for (final kind in [ShapeIcon, ToneMark])
+          for (final icon in find.byType(kind).evaluate())
+            MatrixUtils.transformRect(
+              (icon.renderObject! as RenderBox).getTransformTo(null),
+              Offset.zero & (icon.renderObject! as RenderBox).size,
+            ).width,
+      ]..sort();
+    }
+
+    final usual = await wide(1), large = await wide(2);
+    expect(large.first, closeTo(2 * usual.first, 0.1));
+    expect(large.last, closeTo(2 * usual.last, 0.1));
+  });
 
   /// The title of the page shown.
   Finder title(String text) => find.byWidgetPredicate(

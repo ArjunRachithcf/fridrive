@@ -609,6 +609,39 @@ void main() {
       expect(same(before, after), isTrue);
     });
 
+    testWidgets('is never before the end of a terrace', (tester) async {
+      final agent = await tester.show(
+        library4({'files_short': 12, 'stores': getting(12)}),
+      );
+      await rests(tester);
+      agent.value = library4({});
+      await tester.pump();
+      final slabs = [
+        for (final slab
+            in find
+                .descendant(of: find.byType(Alp), matching: find.byType(Slab))
+                .evaluate())
+          tester.getRect(find.byWidget(slab.widget)),
+      ];
+      expect(slabs, hasLength(greaterThan(2)));
+      // Down each end of each, inside its rounded corners.
+      final ends = [
+        for (final slab in slabs)
+          for (final x in [slab.left + 4, slab.right - 4])
+            for (var y = slab.top + 14; y < slab.bottom - 14; y += 3)
+              Offset(x, y),
+      ];
+      await tester.pump(const Duration(milliseconds: 500));
+      final before = await tester.pixels();
+      while (tester.hasRunningAnimations) {
+        await tester.pump(const Duration(milliseconds: 50));
+        final during = await tester.pixels();
+        for (final at in ends) {
+          expect(during.at(at), before.at(at), reason: 'a cow is at $at');
+        }
+      }
+    });
+
     testWidgets('does not get past a place that is shut', (tester) async {
       final shut = [
         stores[0],
