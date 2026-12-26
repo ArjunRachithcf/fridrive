@@ -2084,6 +2084,28 @@ impl sealed::Run for LostByAnother {
     }
 }
 
+/// The Versions whose Copy in `store` is held, or else lost, by the word of
+/// `device`, the last to say. A Copy that waits is held.
+pub struct RecordedBy {
+    pub store: StoreId,
+    pub device: DeviceId,
+    pub held: bool,
+}
+
+impl Query for RecordedBy {}
+
+impl sealed::Run for RecordedBy {
+    type Output = HashSet<VersionId>;
+    fn run(&self, db: &Connection) -> Result<HashSet<VersionId>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT version FROM copies WHERE store = ?1 AND held = ?2 AND recorded_by = ?3",
+        )?;
+        let of = params![self.store.0.as_slice(), self.held, self.device.0.as_slice()];
+        let rows = stmt.query_map(of, |r| Ok(VersionId(r.get(0)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// When each Store last had a Copy put in it, by any Device: the newest
 /// time a Copy it still holds was recorded, in milliseconds since the Unix
 /// epoch. A Store holding no Copy is left out, and one whose Device was

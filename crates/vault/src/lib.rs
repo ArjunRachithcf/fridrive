@@ -331,6 +331,31 @@ pub fn all_mapped_into(
         .collect()
 }
 
+/// The Vaults, by id in hex, of which `packs` names a pack that none of `maps`
+/// places a chunk in: what is in it is not known. A map places every chunk of
+/// a pack or none, as it names closed packs only.
+pub fn vaults_unmapped<'a>(
+    packs: impl IntoIterator<Item = &'a str>,
+    maps: &[PackMap],
+) -> HashSet<String> {
+    let mapped: HashSet<String> = (maps.iter())
+        .flat_map(|map| {
+            let packs: HashSet<u32> = map.chunks.iter().map(|c| c.pack).collect();
+            packs.into_iter().map(|n| pack_name(&map.vault, n))
+        })
+        .collect();
+    let digits = |s: &str, hex| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || hex && b.is_ascii_hexdigit())
+    };
+    (packs.into_iter())
+        .filter(|name| !mapped.contains(*name))
+        .filter_map(|name| name.split_once('-'))
+        .filter(|(vault, n)| vault.len() == 32 && digits(vault, true) && digits(n, false))
+        .map(|(vault, _)| vault.to_owned())
+        .collect()
+}
+
 /// Writes the contents of `version` to `out`, read from packs a Store
 /// holds rather than from a Vault: `maps` say which pack holds each chunk,
 /// and `pack` fetches a pack by name (`Ok(None)` when the Store has no
@@ -3971,6 +3996,25 @@ mod mapped_tests {
             }
         }
         found.len() == wanted.len()
+    }
+
+    #[test]
+    fn a_vault_is_unmapped_while_a_pack_of_its_own_is_in_no_map() {
+        let maps = [map(1, &[(1, 1), (2, 2)]), map(2, &[(3, 1)])];
+        let packs = [
+            pack_name(&[1; 16], 1),
+            pack_name(&[2; 16], 1),
+            "catalog-00000000000000000000000000000000-00000001-000-001-001".into(),
+            "marker".into(),
+        ];
+        let unmapped = |more: Option<String>| {
+            vaults_unmapped(packs.iter().chain(&more).map(String::as_str), &maps)
+        };
+        assert_eq!(unmapped(None), HashSet::new());
+        let third = pack_name(&[1; 16], 3);
+        assert_eq!(unmapped(Some(third)), HashSet::from(["01".repeat(16)]));
+        let other = pack_name(&[3; 16], 1);
+        assert_eq!(unmapped(Some(other)), HashSet::from(["03".repeat(16)]));
     }
 
     #[test]
