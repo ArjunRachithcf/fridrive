@@ -66,6 +66,19 @@ class _QuestionsPageState extends State<QuestionsPage> {
   Timer? _settling;
   bool get _tooSoon => _justShown || (_settling?.isActive ?? false);
 
+  /// Runs after every press: one of a run of them is not meant for what is
+  /// there by then.
+  Timer? _pressed;
+  static const _run = Duration(milliseconds: 400);
+
+  /// Whether a press now is one of a run.
+  bool _again() {
+    final again = _pressed?.isActive ?? false;
+    _pressed?.cancel();
+    _pressed = Timer(_run, () {});
+    return again;
+  }
+
   /// Whether an answer to the one shown is on its way.
   var _answering = false;
 
@@ -101,6 +114,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
     if (_work.sectionKeys == _key) _work.sectionKeys = null;
     _settling?.cancel();
     _appearing?.cancel();
+    _pressed?.cancel();
     _stage.dispose();
     _give.dispose();
     super.dispose();
@@ -288,8 +302,9 @@ class _QuestionsPageState extends State<QuestionsPage> {
       asking.replaces != null || asking.recovered;
 
   void _choose(Choice choice) {
+    final again = _again();
     if (!_ready || _chosen == choice) return;
-    if (_justShown) {
+    if (_justShown || again) {
       _say('Nothing was chosen. Look at the question, then choose');
       return;
     }
@@ -336,6 +351,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
 
   /// Gives the answer chosen to the question it was chosen for.
   void _answer() {
+    final again = _again();
     // By now its time may have run out.
     _questions.look();
     final choice = _chosen;
@@ -347,7 +363,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
       _toEnd();
       return;
     }
-    if (_tooSoon) {
+    if (_tooSoon || again) {
       _say('Not answered. Look at what it does, then press again');
       return;
     }
@@ -365,7 +381,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
   /// Leaves a question that waits no more, once it could be read that it does:
   /// the press may be meant to answer it.
   void _goOn() {
-    if (!_justShown) return _questions.next();
+    if (!_again() && !_justShown) return _questions.next();
     _say('This one waits no more. Press again to go on');
   }
 

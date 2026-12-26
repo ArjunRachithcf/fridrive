@@ -96,6 +96,9 @@ class _RulesPageState extends State<RulesPage> {
   /// the status says of the Files is of the one before until then.
   Rule? _saved;
 
+  /// The Rule sent to be saved last, which is no change made elsewhere.
+  Rule? _sent;
+
   /// Something that changed under the person's hands.
   String? _told;
 
@@ -129,12 +132,13 @@ class _RulesPageState extends State<RulesPage> {
       if (_chosen == now.rule) {
         _chosen = null;
         _told = null;
-      } else if (_chosen != null && now.rule != null) {
+      } else if (_chosen != null && now.rule != null && now.rule != _sent) {
         _told =
             'The rule was changed elsewhere just now. ${ruleInWords(now.rule!)} '
             'What you chose here is not saved.';
         _say(_told!);
       }
+      _sent = null;
     }
     _offer();
     Set<String> places(Status status) => {for (final s in status.stores) s.id};
@@ -234,6 +238,7 @@ class _RulesPageState extends State<RulesPage> {
       return _say(_told!);
     }
     setState(() => _told = null);
+    _sent = chosen;
     final saved = await _work.operations.setRule(chosen, effect);
     if (!mounted) return;
     setState(() {
@@ -284,11 +289,11 @@ class _RulesPageState extends State<RulesPage> {
         (
           Tone.waiting,
           device == live.self
-              ? '${copies(count)} on this device '
+              ? 'About ${copies(count)} on this device '
                     '${count == 1 ? 'is' : 'are'} let go of. FriDrive kept '
                     '${count == 1 ? 'it' : 'them'} here only as the rule asked '
                     'for more than other places hold.'
-              : 'Up to ${copies(count)} on ${names.device(device)} '
+              : 'About ${copies(count)} on ${names.device(device)} '
                     '${count == 1 ? 'is' : 'are'} let go of. FriDrive kept '
                     '${count == 1 ? 'it' : 'them'} there only as the rule asked '
                     'for more than other places hold.',
@@ -503,6 +508,14 @@ class _RulesPageState extends State<RulesPage> {
           Balanced(ruleInWords(at), style: Type.title),
           const SizedBox(height: 18),
           RulePicture(effect, widget.live, widget.now),
+          if (effect != null && effect.stores.length > at.copies) ...[
+            const SizedBox(height: 14),
+            Text(
+              'These are more places than ${copies(at.copies)}: each device '
+              'fills the places it reaches, and another then adds what the '
+              'rule still lacks.',
+            ),
+          ],
           const SizedBox(height: 14),
           if (_told case final told?) Callout(Tone.waiting, Text(told)),
           if (!open) ...[

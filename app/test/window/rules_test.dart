@@ -307,9 +307,12 @@ void main() {
       findsOne,
     );
     await tapOn(tester, 'One copy');
-    expect(find.textContaining('1 copy on this device is let go of'), findsOne);
     expect(
-      find.textContaining('Up to 1,200 copies on studio are let go of'),
+      find.textContaining('About 1 copy on this device is let go of'),
+      findsOne,
+    );
+    expect(
+      find.textContaining('About 1,200 copies on studio are let go of'),
       findsOne,
     );
     expect(find.textContaining('No other copy is removed'), findsOne);
@@ -433,6 +436,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(told), findsNothing);
     expect(can(tester), isFalse);
+  });
+
+  testWidgets('a Rule saved here is not said to be changed elsewhere, though '
+      'another was chosen by then', (tester) async {
+    final calls = FakeCalls();
+    final agent = await open(tester, calls);
+    await tapOn(tester, 'One copy');
+    await tapOn(tester, 'Save');
+    expect(calls.toDevices, ['rule 1 1 0 as seen']);
+    await tapOn(tester, 'Two copies, anywhere');
+    agent.value = ruled(rule(1, 1, 0));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('changed elsewhere'), findsNothing);
+    expect(can(tester), isTrue);
+    // By another Device after it, it is.
+    agent.value = ruled(rule(3, 2, 1));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('changed elsewhere'), findsOne);
+  });
+
+  testWidgets('more places than copies asked for are explained', (
+    tester,
+  ) async {
+    final calls = FakeCalls()
+      ..effects = {
+        (2, 2, 1): effect(stores: ['here', 'disk', 'proton']),
+        (2, 1, 0): effect(stores: ['here', 'disk']),
+      };
+    await open(tester, calls);
+    final more = find.textContaining('more places than 2 copies');
+    expect(more, findsOne);
+    await tapOn(tester, 'Two copies, anywhere');
+    expect(more, findsNothing);
   });
 
   testWidgets('a Rule set beyond the most to choose can be lowered', (
