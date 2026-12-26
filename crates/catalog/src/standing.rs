@@ -162,9 +162,7 @@ pub(crate) fn take_shown(
     if ops.is_empty() || shown_removed(db, me)? {
         return Ok(());
     }
-    let kept = log::shown(db)?;
-    ops.retain(|op| !kept.contains(op));
-    let all = [kept, ops.clone()].concat();
+    let all = [log::shown(db)?, ops.clone()].concat();
     if show_removed(db, me, &all)? {
         for op in &ops {
             log::keep_shown(db, op)?;

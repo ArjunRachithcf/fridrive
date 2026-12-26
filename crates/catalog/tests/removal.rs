@@ -879,6 +879,10 @@ async fn a_device_shown_its_removal_stops_and_is_given_nothing_else() {
     send(c, a).await;
 
     let held = b.catalog.frontier().unwrap();
+    // Twice over in one batch, as changes may arrive.
+    let mut twice = a.catalog.removal_of(b.key.device()).unwrap();
+    twice.0.extend(twice.0.clone());
+    b.catalog.merge(twice).await.unwrap();
     assert!(show(a, &b).await > 0);
     assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
     assert_eq!((files_of(&b), rule_of(&b)), (0, None));

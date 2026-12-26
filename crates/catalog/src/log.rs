@@ -486,12 +486,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
 }
 
 fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
-    insert_into(db, "ops", op)
+    insert_as(db, "INSERT INTO ops", op)
 }
 
-/// Keeps `op` as one that shows this Device was removed.
+/// Keeps `op` as one that shows this Device was removed; once, however
+/// often it is given.
 pub(crate) fn keep_shown(db: &Connection, op: &SignedOp) -> Result<()> {
-    insert_into(db, "removal_shown", op)
+    insert_as(db, "INSERT OR IGNORE INTO removal_shown", op)
 }
 
 /// The ops kept by `keep_shown`.
@@ -502,9 +503,9 @@ pub(crate) fn shown(db: &Connection) -> Result<Vec<SignedOp>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn insert_into(db: &Connection, table: &str, op: &SignedOp) -> Result<()> {
+fn insert_as(db: &Connection, insert: &str, op: &SignedOp) -> Result<()> {
     db.prepare_cached(&format!(
-        "INSERT INTO {table} ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        "{insert} ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
     ))?
     .execute(params![
         op.device.0.as_slice(),

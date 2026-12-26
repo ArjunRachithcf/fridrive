@@ -1490,7 +1490,7 @@ impl Links {
         let failed = |e: &dyn std::fmt::Display| format!("syncing failed: {e}");
         let ours = self.catalog.frontier().map_err(|e| failed(&e))?;
         // A removed Device asking is told less, once it said what it holds.
-        // It never waits for that: the one asking always writes first.
+        // Neither then waits for the other: the one asking writes first.
         let removed = !asking && !self.current(device_of(conn));
         if !removed {
             let addr = serde_json::to_vec(&self.endpoint.addr()).expect("an address serialises");
