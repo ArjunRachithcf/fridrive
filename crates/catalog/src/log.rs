@@ -125,7 +125,7 @@ impl SignedOp {
     }
 
     /// Whether the Device it names signed it, unchanged, for `library`.
-    fn verified(&self, library: LibraryId) -> bool {
+    pub(crate) fn verified(&self, library: LibraryId) -> bool {
         let Ok(key) = VerifyingKey::from_bytes(&self.device.0) else {
             return false;
         };
@@ -274,6 +274,17 @@ impl Frontier {
             *n = (*n).max(op.seq);
         }
         Frontier(held)
+    }
+
+    /// This Frontier, naming nothing a Catalog holding `theirs` does not
+    /// hold itself: it learns only which of its ops are lacking here.
+    pub fn within(&self, theirs: &Frontier) -> Frontier {
+        let held = |device| self.0.get(device).copied().unwrap_or(0);
+        Frontier(
+            (theirs.0.iter())
+                .map(|(device, n)| (*device, held(device).min(*n)))
+                .collect(),
+        )
     }
 
     /// Whether a Catalog holding this Frontier holds every op `other` names.
@@ -441,7 +452,20 @@ pub(crate) const SCHEMA: &str = "
         sig BLOB NOT NULL,
         PRIMARY KEY (device, seq)
     );
-    CREATE INDEX IF NOT EXISTS ops_order ON ops (ms, count, device, seq);";
+    CREATE INDEX IF NOT EXISTS ops_order ON ops (ms, count, device, seq);
+    -- Ops that show this Device was removed (`standing::shown_removed`),
+    -- signed as any other, taken without those before them: never applied.
+    CREATE TABLE IF NOT EXISTS removal_shown (
+        device BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        ms INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        body BLOB NOT NULL,
+        prev BLOB NOT NULL,
+        sig BLOB NOT NULL,
+        PRIMARY KEY (device, seq, sig)
+    );";
 
 const COLUMNS: &str = "device, seq, ms, count, at_ms, body, prev, sig";
 const ORDER: &str = "ORDER BY ms, count, device, seq";
@@ -462,8 +486,25 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<SignedOp> {
 }
 
 fn insert(db: &Connection, op: &SignedOp) -> Result<()> {
+    insert_into(db, "ops", op)
+}
+
+/// Keeps `op` as one that shows this Device was removed.
+pub(crate) fn keep_shown(db: &Connection, op: &SignedOp) -> Result<()> {
+    insert_into(db, "removal_shown", op)
+}
+
+/// The ops kept by `keep_shown`.
+pub(crate) fn shown(db: &Connection) -> Result<Vec<SignedOp>> {
+    Ok(db
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM removal_shown"))?
+        .query_map([], row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn insert_into(db: &Connection, table: &str, op: &SignedOp) -> Result<()> {
     db.prepare_cached(&format!(
-        "INSERT INTO ops ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        "INSERT INTO {table} ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
     ))?
     .execute(params![
         op.device.0.as_slice(),
@@ -797,6 +838,23 @@ fn stored_sig(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<[u8;
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// The approvals and removals in `batch`, if one removes `me`; none
+/// otherwise. Signatures are not checked.
+pub(crate) fn showing_removal(batch: &OpBatch, me: DeviceId) -> Vec<SignedOp> {
+    // By its kind first, as a batch can be long.
+    let of_kind = |op: &&SignedOp, kinds: &[u8]| op.body.first().is_some_and(|k| kinds.contains(k));
+    let removes_me = (batch.0.iter())
+        .filter(|op| of_kind(op, &[14]))
+        .any(|op| matches!(op.body(), Ok(Body::Removed { device, .. }) if device == me));
+    if !removes_me {
+        return Vec::new();
+    }
+    (batch.0.iter())
+        .filter(|op| of_kind(op, &[0, 14]))
+        .cloned()
+        .collect()
 }
 
 /// Adds the ops `fresh` chose to the log. Returns whether they all come

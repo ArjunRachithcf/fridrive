@@ -2292,7 +2292,7 @@ fn place(db: &Connection, file: FileId) -> Result<Option<Option<Vec<u8>>>> {
 /// Why the Device `me` stopped writing, if it did, `standing` being what
 /// its log gives.
 fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<Stopped>> {
-    if standing.removed(me) {
+    if standing.removed(me) || standing::shown_removed(db, me)? {
         return Ok(Some(Stopped::Removed));
     }
     if standing.unapproved() {
@@ -3057,7 +3057,8 @@ impl Catalog {
 
     /// Why this Device stopped writing, if it did: once stopped, it stays
     /// so. It stops when a change merged shows its Catalog was rolled back,
-    /// or a removal of it is merged; never on another Device's word alone.
+    /// or a signed removal of it is merged; never on another Device's word
+    /// alone.
     pub fn stopped(&self) -> Result<Option<Stopped>> {
         let db = self.lock();
         let standing = Standing::of(&standing::grants(&db)?, self.key.device());
@@ -3125,6 +3126,15 @@ impl Catalog {
         Ok(batch)
     }
 
+    /// The changes that show `device`, which this Catalog lists as removed,
+    /// that it was: the signed removals of it, and the approvals that let
+    /// the Devices that signed them in, as `device` counts them; nothing
+    /// else this Catalog holds. `merge` there takes them, whatever changes
+    /// it lacks before them. Empty if it was not removed, or could not tell.
+    pub fn removal_of(&self, device: DeviceId) -> Result<OpBatch> {
+        standing::removal_of(&self.lock(), device)
+    }
+
     /// Takes in changes from another Catalog. Catalogs that hold the same
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.
@@ -3142,7 +3152,10 @@ impl Catalog {
     /// never count.
     ///
     /// A change of this Device's own that it does not hold means its
-    /// Catalog was rolled back: it stops writing (`stopped`).
+    /// Catalog was rolled back: it stops writing (`stopped`). So does one
+    /// shown a removal of it that counts (`removal_of`), even where changes
+    /// before that removal are missing here: the removal is then kept apart
+    /// from the log and changes nothing else.
     ///
     /// A removal that reaches this Catalog naming fewer of the removed
     /// Device's changes than it already held is made again by this Device,
@@ -3154,6 +3167,7 @@ impl Catalog {
         let logged = standing::grants(&tx)?;
         let before = Standing::of(&logged, me);
         let was_stopped = stopped(&tx, &before, me)?.is_some();
+        let showing = log::showing_removal(&batch, me);
         let (mut fresh, mut held_back, forged) =
             log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
         // Only the changes of Devices approved here, or by an approval
@@ -3238,6 +3252,9 @@ impl Catalog {
         }
         if !fresh.is_empty() {
             rewind::written(&tx)?;
+        }
+        if !after.removed(me) {
+            standing::take_shown(&tx, self.library, me, showing)?;
         }
         let now_stopped = stopped(&tx, &after, me)?.is_some();
         // Raised in the same transaction: written apart, a crash between
