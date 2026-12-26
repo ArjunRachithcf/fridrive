@@ -421,6 +421,84 @@ async fn replacing_a_device_already_removed_costs_what_was_shown() {
     assert_eq!(approved.cost, Some(shown));
 }
 
+/// Nor is one let in to another's place at a cost seen before a Store that
+/// held its Versions too was retired.
+#[tokio::test]
+async fn a_device_is_not_let_in_for_another_once_more_is_left_out_of_reach() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, b_home, backup, disk, own, watched] =
+        ["a", "b", "backup", "disk", "own", "watched"].map(|name| real.join(name));
+    for dir in [&disk, &own, &watched] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let copies = |min_copies| Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    let at_once = [("FRIDRIVE_PACK_WAIT_MS", "0"), ("FRIDRIVE_RETRY_MS", "200")];
+    drop(two_devices(&a_home, &b_home).await);
+    let a = start_with(&a_home, &at_once).await;
+    let b = start_with(&b_home, &at_once).await;
+    let mut client = a.client().await;
+    let mut on_b = b.client().await;
+    on_b.set_rule(copies(2)).await.unwrap();
+    on_b.add_store(&disk, true).await.unwrap();
+    std::fs::write(watched.join("tax.pdf"), b"on B").unwrap();
+    on_b.add(&watched).await.unwrap();
+    let old = device_of(&b_home);
+    let of = CostOf::Device(old.clone());
+    wait_until("B's Vault and disk hold it", async || {
+        let cost = client.cost(&of).await.unwrap();
+        cost.copies == 2 && cost.versions_lost == 0
+    })
+    .await;
+    drop((on_b, b));
+    copy(&b_home, &backup);
+
+    let b = start_with(&b_home, &at_once).await;
+    client.add_store(&own, true).await.unwrap();
+    b.client().await.set_rule(copies(3)).await.unwrap();
+    wait_until("A's own disk holds it too", async || {
+        client.cost(&of).await.unwrap().versions_unreached == 0
+    })
+    .await;
+    drop(b);
+    restore_catalog(&backup, &b_home);
+    let b = start(&b_home).await;
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+    let ticket = client.invite().await.unwrap().ticket;
+    let asked = b.client().await.join(&ticket).await.unwrap();
+    let asking = status(&a).await.joins_asked.remove(0).id;
+    let of = CostOf::Joining(asking);
+    let shown = client.cost(&of).await.unwrap();
+    assert_eq!((shown.versions_lost, shown.versions_unreached), (0, 0));
+
+    let named = own.to_str().unwrap();
+    client.remove_store(named, false).await.unwrap();
+    let now = client.cost(&of).await.unwrap();
+    assert_eq!((now.versions_lost, now.versions_unreached), (0, 1));
+    assert_eq!(
+        (&now.stores, now.unmeetable),
+        (&shown.stores, shown.unmeetable)
+    );
+    let approve = Approve {
+        code: asked.code,
+        replacing: Some(old),
+        seen: Some(shown.seen),
+        request: None,
+    };
+    let Err(ClientError::Rpc(refused)) = client.approve_as(approve).await else {
+        panic!("let in at a cost nobody saw");
+    };
+    assert_eq!(refused.reason(), Reason::ChangedSince);
+    assert_eq!(status(&a).await.devices, 2);
+}
+
 /// What replacing a Device costs is counted again as it is removed, as the
 /// one joining first has to take the Library.
 #[tokio::test]

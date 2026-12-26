@@ -1792,7 +1792,7 @@ impl Agent {
                         })
                     && let cost = (library.catalog)
                         .look(|view| cost_of_joining(view, library.device, &asking))?
-                    && seen.as_ref() != Some(&cost.seen) =>
+                    && at_most_as_seen(&seen, &cost).is_err() =>
             {
                 return Err(changed_since());
             }
@@ -2086,7 +2086,7 @@ impl Agent {
         let removed = decide(&library.catalog, |view| {
             let removed = removable(view, library.device, &device)?;
             let cost = cost_of_device(view, removed)?;
-            as_seen(&seen, &cost.seen)?;
+            at_most_as_seen(&seen, &cost)?;
             let facts = library::removal(view, removed).map_err(internal)?;
             Ok((facts, removed))
         })
@@ -2129,7 +2129,7 @@ impl Agent {
         let removed = decide(&library.catalog, |view| {
             let (id, place, device) = removable_store(view, &named, &folder)?;
             let cost = cost_of_store(view, id)?;
-            as_seen(&seen, &cost.seen)?;
+            at_most_as_seen(&seen, &cost)?;
             if cost.versions_lost > 0 && !lost {
                 let versions_lost = cost.versions_lost;
                 let removed = view.read(Removed).map_err(internal)?.contains(&device);
@@ -3210,6 +3210,30 @@ fn as_seen(seen: &Option<String>, now: &str) -> Result<(), RpcError> {
     }
 }
 
+/// The same for what it costs, `now`: that fewer Versions are lost, or left
+/// with no Copy a Device reaches, than were shown is no reason to ask again,
+/// as Copies of them are being made in the Stores left. Of each count, as one
+/// can grow while another falls: a Copy a Device puts on its own disk takes a
+/// Version from those lost with it, and it is out of reach all the same.
+fn at_most_as_seen(seen: &Option<String>, now: &Cost) -> Result<(), RpcError> {
+    let Some(seen) = seen else {
+        return Ok(());
+    };
+    let parts = |seen: &str| {
+        let (counts, mark) = seen.rsplit_once(' ')?;
+        let counts: Result<Vec<u64>, _> = counts.split(' ').map(str::parse).collect();
+        Some((<[u64; 4]>::try_from(counts.ok()?).ok()?, mark.to_owned()))
+    };
+    match (parts(seen), parts(&now.seen)) {
+        (Some((counts, mark)), Some((counts_now, mark_now)))
+            if mark == mark_now && counts_now.iter().zip(counts).all(|(now, was)| *now <= was) =>
+        {
+            Ok(())
+        }
+        _ => Err(changed_since()),
+    }
+}
+
 fn changed_since() -> RpcError {
     rpc_error(
         RpcError::BUSY,
@@ -3218,23 +3242,31 @@ fn changed_since() -> RpcError {
     )
 }
 
-/// What a `Cost::seen` stands for, beside the cost: what it is the cost of.
+/// What a cost is of, for its mark.
 #[derive(Default, serde::Serialize)]
-struct CostSeen<'a> {
+struct Costing {
     removes_device: Option<String>,
     removes_store: Option<String>,
     lets_in: Option<String>,
     code: Option<String>,
-    cost: Option<&'a Cost>,
+}
+
+/// `Cost::seen` for `cost`, that of `step`.
+fn seen_as(step: &Costing, cost: &Cost) -> Result<String, RpcError> {
+    let mark = mark(&(step, cost.unmeetable, &cost.stores))?;
+    Ok(format!(
+        "{} {} {} {} {mark}",
+        cost.versions_lost, cost.files_lost, cost.versions_unreached, cost.files_unreached
+    ))
 }
 
 fn cost_of_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
     let mut cost = without_device(view, device)?;
-    cost.seen = mark(&CostSeen {
+    let step = Costing {
         removes_device: Some(device.to_string()),
-        cost: Some(&cost),
-        ..CostSeen::default()
-    })?;
+        ..Costing::default()
+    };
+    cost.seen = seen_as(&step, &cost)?;
     Ok(cost)
 }
 
@@ -3248,11 +3280,11 @@ fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
         .collect();
     let this = |s: &StoreRecord| s.store == store;
     let mut cost = without(view, &stores, this, this, &unreached)?;
-    cost.seen = mark(&CostSeen {
+    let step = Costing {
         removes_store: Some(store.to_string()),
-        cost: Some(&cost),
-        ..CostSeen::default()
-    })?;
+        ..Costing::default()
+    };
+    cost.seen = seen_as(&step, &cost)?;
     Ok(cost)
 }
 
@@ -3275,13 +3307,13 @@ fn joining_mark(
     code: &str,
     cost: &Cost,
 ) -> Result<String, RpcError> {
-    mark(&CostSeen {
+    let step = Costing {
         removes_device: replaces.map(|old| old.to_string()),
         lets_in: Some(device.to_string()),
         code: Some(link::digits(code)),
-        cost: Some(cost),
-        ..CostSeen::default()
-    })
+        ..Costing::default()
+    };
+    seen_as(&step, cost)
 }
 
 /// What removing `device` costs, unmarked.
@@ -3318,8 +3350,8 @@ fn without(
         (stores.iter().filter(|s| of(s))).map(|s| s.store).collect()
     };
     let (lost, uncounted) = (ids(&lost), ids(&gone));
-    let (mut files_lost, mut short, mut short_before) =
-        (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut files_lost, mut files_unreached) = (HashSet::new(), HashSet::new());
+    let (mut short, mut short_before) = (HashSet::new(), HashSet::new());
     let mut cost = Cost::default();
     for mut placement in view.read(Placements).map_err(internal)? {
         let is_short =
@@ -3345,12 +3377,20 @@ fn without(
             files_lost.insert(placement.file);
         }
         placement.stores.retain(|s| !uncounted.contains(s));
+        if placement.stores.is_empty() {
+            cost.versions_unreached += 1;
+            files_unreached.insert(placement.file);
+        }
         if is_short(&placement) {
             short.insert(placement.file);
         }
     }
     cost.files_lost = files_lost.len() as u64;
-    cost.files_short = short.difference(&short_before).count() as u64;
+    cost.files_unreached = files_unreached.len() as u64;
+    // Of a Version with no Copy in reach none can be made again.
+    cost.files_short = (short.difference(&short_before))
+        .filter(|file| !files_unreached.contains(file))
+        .count() as u64;
     let current = current_stores(stores, &devices);
     let left: Vec<StoreRecord> = current.iter().filter(|s| !gone(s)).cloned().collect();
     cost.unmeetable = rule.is_some_and(|rule| {
@@ -3441,19 +3481,23 @@ fn rule_effect(
         }
     }
     let current = current_stores(&snapshot.stores, &devices);
+    let stores = fridrive_planner::settled(rule, this, &current);
     let mut effect = RuleEffect {
         instead_of: before.map(rule_of),
         unmeetable: unmeetable(rule, &current),
         files_short: short.len() as u64,
         copies_short,
         let_go,
+        stores: stores.iter().map(|s| s.to_string()).collect(),
         seen: String::new(),
     };
+    let lets_go: Vec<&String> = effect.let_go.iter().map(|l| &l.device).collect();
     effect.seen = mark(&(
         rule_of(rule),
         &effect.instead_of,
         &effect.unmeetable,
-        &effect.let_go,
+        lets_go,
+        &effect.stores,
     ))?;
     Ok(effect)
 }

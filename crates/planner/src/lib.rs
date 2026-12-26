@@ -221,6 +221,45 @@ pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
         .collect()
 }
 
+/// The Stores that hold the Copies of a File saved on `device` from now on,
+/// once every one of `stores`, those of the current Devices, was there to
+/// take its own: that Device's Vault first, then as every Device's [`plan`]
+/// adds to it. Fewer than `rule` asks for where the Stores cannot meet it.
+pub fn settled(rule: Rule, device: DeviceId, stores: &[StoreRecord]) -> Vec<StoreId> {
+    let vaults: Vec<&StoreRecord> = (stores.iter())
+        .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
+        .collect();
+    let own = vaults.iter().find(|s| s.kind.device() == device);
+    let mut snapshot = Snapshot {
+        device,
+        rule: Some(rule),
+        stores: stores.to_vec(),
+        placements: vec![Placement {
+            file: FileId::new(),
+            version: VersionId::new(),
+            stores: own.iter().map(|s| s.store).collect(),
+            unmapped: Vec::new(),
+        }],
+        unreachable: Vec::new(),
+        refused: HashSet::new(),
+        removed: Vec::new(),
+        passed_over: Vec::new(),
+        stuck: HashSet::new(),
+        kept: HashSet::new(),
+    };
+    loop {
+        let mut to = Vec::new();
+        for vault in &vaults {
+            snapshot.device = vault.kind.device();
+            to.extend(plan(&snapshot).into_iter().map(|m| m.to));
+        }
+        if to.is_empty() {
+            return snapshot.placements.remove(0).stores;
+        }
+        snapshot.placements[0].stores.extend(to);
+    }
+}
+
 /// The parts of the Rule a pick may lessen.
 #[derive(Clone, Copy)]
 struct Parts {

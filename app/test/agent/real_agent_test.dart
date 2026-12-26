@@ -531,6 +531,8 @@ void main() {
         'copies': 0,
         'versions_lost': 0,
         'files_lost': 0,
+        'versions_unreached': 0,
+        'files_unreached': 0,
         'files_short': 0,
         'seen': 'another',
       }),
@@ -585,6 +587,8 @@ void main() {
       'copies': 0,
       'versions_lost': 0,
       'files_lost': 0,
+      'versions_unreached': 0,
+      'files_unreached': 0,
       'files_short': 0,
       'seen': 'another',
     });

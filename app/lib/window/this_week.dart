@@ -98,7 +98,7 @@ class ThisWeek extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 14),
-              if (Beside.stacked(context, room)) ...[
+              if (stacked(context, room)) ...[
                 first,
                 const SizedBox(height: 14),
                 second,
@@ -223,11 +223,15 @@ class _Hero extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        PlacesAlp(
-          live: live,
-          places: shown,
-          now: now,
-          onPress: (place) => onPlace(place.id),
+        Semantics(
+          container: true,
+          explicitChildNodes: true,
+          child: PlacesAlp(
+            live: live,
+            places: shown,
+            now: now,
+            onPress: (place) => onPlace(place.id),
+          ),
         ),
         if (hidden.isNotEmpty)
           Padding(

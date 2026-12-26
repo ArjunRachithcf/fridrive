@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{Catalog, Db, DeviceId, DeviceKey, Fact, LibraryId, Origin, SystemClock};
 use fridrive_protocol::{
-    Client, ClientError, CostOf, Health, Next, Reason, RemoveDevice, Rule, Status, StoreEntry,
-    StoreStatus, socket_path,
+    Client, ClientError, Cost, CostOf, Health, Next, Reason, RemoveDevice, Rule, Status,
+    StoreEntry, StoreStatus, socket_path,
 };
 
 struct RunningAgent {
@@ -182,6 +182,12 @@ async fn a_file_only_a_removed_devices_vault_holds_is_short_on_every_device() {
 /// A Library of two Copies on A and B, B with a File in its Vault and on
 /// its disk, both counted on A; B stopped, and its key.
 async fn a_file_on_bs_disk(root: &Path) -> (RunningAgent, String, PathBuf, PathBuf) {
+    let (a, _, b_key, file, disk) = with_b_running(root).await;
+    (a, b_key, file, disk)
+}
+
+/// The same, and B.
+async fn with_b_running(root: &Path) -> (RunningAgent, RunningAgent, String, PathBuf, PathBuf) {
     let [a_home, b_home, watched, disk] = ["a", "b", "watched", "disk"].map(|n| root.join(n));
     for dir in [&watched, &disk] {
         std::fs::create_dir(dir).unwrap();
@@ -200,7 +206,7 @@ async fn a_file_on_bs_disk(root: &Path) -> (RunningAgent, String, PathBuf, PathB
         history.is_ok_and(|h| h.versions[0].stores.as_ref().is_some_and(|s| s.len() == 2))
     })
     .await;
-    (a, b_key, file, disk)
+    (a, b, b_key, file, disk)
 }
 
 /// What removing a Device costs is what then happens: the Copies on its
@@ -213,8 +219,10 @@ async fn a_removed_devices_disk_counts_again_once_another_device_adds_it() {
     let (a, b_key, file, disk) = a_file_on_bs_disk(&real).await;
     let mut client = a.client().await;
     let cost = (client.cost(&CostOf::Device(b_key.clone())).await).unwrap();
-    assert_eq!((cost.copies, cost.files_short), (2, 1));
-    // The disk holds it still, for whoever adds it.
+    // The disk holds it still, for whoever adds it, but none here can make
+    // it again.
+    assert_eq!((cost.copies, cost.files_short), (2, 0));
+    assert_eq!((cost.versions_unreached, cost.files_unreached), (1, 1));
     assert_eq!((cost.versions_lost, cost.stores.len()), (0, 1));
     let remove = RemoveDevice {
         device: b_key.clone(),
@@ -252,6 +260,102 @@ async fn a_removed_devices_disk_counts_again_once_another_device_adds_it() {
     assert_eq!(history.versions[0].stores, Some(vec![store.id]));
     assert_eq!(packs(&disk), before, "nothing was put again");
     client.get(&file, &real.join("got")).await.unwrap();
+}
+
+/// A Copy the Device removed puts on its own disk takes the Version from
+/// those lost with it, and leaves it out of reach all the same: a cost seen
+/// before is no yes to more of them.
+#[tokio::test]
+async fn a_device_that_copies_onto_its_own_disk_is_not_removed_at_the_cost_before() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, b_home, watched, disk, away] =
+        ["a", "b", "watched", "disk", "away"].map(|n| real.join(n));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let a = library(&a_home, copies(2)).await;
+    let (b, b_key) = joined(&b_home, &a).await;
+    let mut on_b = b.client().await;
+    on_b.add_store(&disk, true).await.unwrap();
+    // Unplugged, so that B's Vault alone holds the first.
+    std::fs::rename(&disk, &away).unwrap();
+    std::fs::write(watched.join("0.pdf"), b"the first").unwrap();
+    on_b.add(&watched).await.unwrap();
+    let mut client = a.client().await;
+    let of = CostOf::Device(b_key.clone());
+    let mut shown = Cost::default();
+    wait_until("A counts the only Copy", async || {
+        shown = client.cost(&of).await.unwrap();
+        shown.copies == 1 && shown.stores.len() == 1
+    })
+    .await;
+    assert_eq!((shown.versions_lost, shown.files_lost), (1, 1));
+    assert_eq!((shown.versions_unreached, shown.files_unreached), (1, 1));
+
+    std::fs::rename(&away, &disk).unwrap();
+    for n in 1..6 {
+        std::fs::write(watched.join(format!("{n}.pdf")), format!("file {n}")).unwrap();
+    }
+    let mut now = Cost::default();
+    wait_until("all six are on B's disk", async || {
+        now = client.cost(&of).await.unwrap();
+        now.versions_lost == 0 && now.versions_unreached == 6
+    })
+    .await;
+    assert_eq!((now.files_unreached, now.files_short), (6, 0));
+    assert_eq!(
+        (&now.stores, now.unmeetable),
+        (&shown.stores, shown.unmeetable)
+    );
+    let remove = |seen: &str| RemoveDevice {
+        device: b_key.clone(),
+        seen: Some(seen.to_owned()),
+    };
+    let error = refused(client.remove_device_as(remove(&shown.seen)).await);
+    assert_eq!(error.reason(), Reason::ChangedSince);
+    assert_eq!(client.devices().await.unwrap().devices.len(), 2);
+    client.remove_device_as(remove(&now.seen)).await.unwrap();
+    let after = client.status().await.unwrap();
+    assert_eq!((after.files, after.files_short), (6, 6), "as it said");
+}
+
+/// So is a Copy that was made elsewhere and is gone again: a Store of
+/// another Device retired meanwhile leaves its Versions with the Device
+/// removed alone.
+#[tokio::test]
+async fn a_store_retired_meanwhile_asks_anew_about_the_versions_it_held() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b, b_key, _, _) = with_b_running(&real).await;
+    let own = real.join("own");
+    std::fs::create_dir(&own).unwrap();
+    let mut client = a.client().await;
+    client.add_store(&own, true).await.unwrap();
+    client.set_rule(copies(3)).await.unwrap();
+    let of = CostOf::Device(b_key.clone());
+    let mut shown = Cost::default();
+    wait_until("A's disk holds it too", async || {
+        shown = client.cost(&of).await.unwrap();
+        shown.versions_unreached == 0 && shown.copies == 2
+    })
+    .await;
+    // Off, so that nobody makes the Copy again.
+    drop(b);
+    let named = own.to_str().unwrap();
+    client.remove_store(named, false).await.unwrap();
+    let now = client.cost(&of).await.unwrap();
+    assert_eq!((now.versions_lost, now.versions_unreached), (0, 1));
+    assert_eq!(
+        (&now.stores, now.unmeetable),
+        (&shown.stores, shown.unmeetable)
+    );
+    let remove = RemoveDevice {
+        device: b_key,
+        seen: Some(shown.seen),
+    };
+    let error = refused(client.remove_device_as(remove).await);
+    assert_eq!(error.reason(), Reason::ChangedSince);
 }
 
 /// What a Rule would need is told without the Copies on a removed Device's

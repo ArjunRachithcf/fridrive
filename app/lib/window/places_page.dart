@@ -18,7 +18,6 @@ import 'operations.dart' hide Stage;
 import 'panel.dart' hide FieldBox;
 import 'places.dart';
 import 'section.dart';
-import 'status_line.dart';
 import 'terraces.dart';
 import 'work.dart';
 
@@ -114,15 +113,21 @@ class _PlacesPageState extends State<PlacesPage> {
       onPick: _pick,
     );
     // Tab goes from the terrace that is open to what can be done with it, and
-    // then on to the next terrace.
+    // then on to the next terrace. So does a screen reader.
+    final after = open == null ? -0.5 : all.indexOf(open) + 0.5;
     final beside = FocusTraversalOrder(
       key: _open,
-      order: NumericFocusOrder(open == null ? -1 : all.indexOf(open) + 0.5),
-      child: ListenableBuilder(
-        listenable: _work.operations,
-        builder: (context, _) => open == null
-            ? _Gone(_work.place == null ? null : _name)
-            : _Open(open, work: _work, live: widget.live, now: widget.now),
+      order: NumericFocusOrder(after),
+      child: Semantics(
+        container: true,
+        explicitChildNodes: true,
+        sortKey: OrdinalSortKey(after),
+        child: ListenableBuilder(
+          listenable: _work.operations,
+          builder: (context, _) => open == null
+              ? _Gone(_work.place == null ? null : _name)
+              : _Open(open, work: _work, live: widget.live, now: widget.now),
+        ),
       ),
     );
     return Center(
@@ -131,23 +136,30 @@ class _PlacesPageState extends State<PlacesPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _head(context, all),
+            // Built only as it is laid out, it would come after the alp.
+            FocusTraversalGroup(child: _head(context, all)),
             const SizedBox(height: 14),
-            FocusTraversalGroup(
-              policy: OrderedTraversalPolicy(
-                secondary: WidgetOrderTraversalPolicy(),
-              ),
-              child: LayoutBuilder(
-                builder: (context, room) =>
-                    room.maxWidth < MediaQuery.textScalerOf(context).scale(780)
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [stage, const SizedBox(height: 16), beside],
-                      )
-                    : _Along(
-                        position: Scrollable.of(context).position,
-                        children: [stage, beside],
-                      ),
+            Semantics(
+              container: true,
+              explicitChildNodes: true,
+              label: 'Your devices and the other places with copies',
+              child: FocusTraversalGroup(
+                policy: OrderedTraversalPolicy(
+                  secondary: WidgetOrderTraversalPolicy(),
+                ),
+                child: LayoutBuilder(
+                  builder: (context, room) =>
+                      room.maxWidth <
+                          MediaQuery.textScalerOf(context).scale(780)
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [stage, const SizedBox(height: 16), beside],
+                        )
+                      : _Along(
+                          position: Scrollable.of(context).position,
+                          children: [stage, beside],
+                        ),
+                ),
               ),
             ),
           ],
@@ -223,42 +235,41 @@ class _AlpStage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final asks = live.status.asking(now);
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      label: 'Your devices and the other places with copies',
-      child: LayoutBuilder(
-        builder: (context, room) {
-          final small = room.maxWidth < 480;
-          // As far in as the lowest terrace.
-          final inset = EdgeInsets.symmetric(horizontal: small ? 24 : 38);
-          return Stage(
-            open: !small,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 420),
-              padding: small
-                  ? const EdgeInsets.fromLTRB(4, 14, 4, 22)
-                  : const EdgeInsets.fromLTRB(22, 22, 22, 28),
-              child: Center(
-                heightFactor: 1,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 800),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      PlacesAlp(
-                        live: live,
-                        places: places,
-                        now: now,
-                        open: work.place ?? '',
-                        onPress: onPick,
-                      ),
-                      for (final (n, asking) in asks.indexed)
-                        Padding(
-                          padding: inset.copyWith(top: n == 0 ? 26 : 12),
-                          child: FocusTraversalOrder(
-                            order: NumericFocusOrder(places.length + 0.0),
+    return LayoutBuilder(
+      builder: (context, room) {
+        final small = room.maxWidth < 480;
+        // As far in as the lowest terrace.
+        final inset = EdgeInsets.symmetric(horizontal: small ? 24 : 38);
+        return Stage(
+          open: !small,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 420),
+            padding: small
+                ? const EdgeInsets.fromLTRB(4, 14, 4, 22)
+                : const EdgeInsets.fromLTRB(22, 22, 22, 28),
+            child: Center(
+              heightFactor: 1,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 800),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    PlacesAlp(
+                      live: live,
+                      places: places,
+                      now: now,
+                      open: work.place ?? '',
+                      onPress: onPick,
+                    ),
+                    for (final (n, asking) in asks.indexed)
+                      Padding(
+                        padding: inset.copyWith(top: n == 0 ? 26 : 12),
+                        child: FocusTraversalOrder(
+                          order: NumericFocusOrder(places.length + 0.0),
+                          child: Semantics(
+                            container: true,
+                            sortKey: OrdinalSortKey(places.length + 0.0 + n),
                             child: _Asking(
                               asking,
                               Names(live),
@@ -266,8 +277,14 @@ class _AlpStage extends StatelessWidget {
                             ),
                           ),
                         ),
-                      Padding(
-                        padding: inset.copyWith(top: 20),
+                      ),
+                    Padding(
+                      padding: inset.copyWith(top: 20),
+                      child: Semantics(
+                        container: true,
+                        sortKey: OrdinalSortKey(
+                          places.length + 0.0 + asks.length,
+                        ),
                         child: Text(
                           [
                             'Filled: as it should be, with its lights out '
@@ -279,14 +296,14 @@ class _AlpStage extends StatelessWidget {
                           style: Type.small,
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -453,11 +470,20 @@ class _Open extends StatelessWidget {
         BigLine(nameOn(place, names), small: _small),
         const SizedBox(height: 6),
         Text(_what(names, here: here), style: words),
-        for (final each in trouble) ...[
-          const SizedBox(height: 12),
-          _Trouble(each),
-        ],
-        const SizedBox(height: 14),
+        SizedBox(height: trouble.isEmpty ? 14 : 12),
+        for (final each in trouble)
+          MergeSemantics(
+            child: Callout(
+              each.tone,
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(each.title, style: Type.strong),
+                  for (final detail in each.details) Text(detail),
+                ],
+              ),
+            ),
+          ),
         Text(place.says, style: words),
         if (room != null) ...[
           const SizedBox(height: 14),
@@ -569,38 +595,6 @@ class _Open extends StatelessWidget {
           onPress: busy ? null : () => _removeStore(work, store.id),
         ),
     ];
-  }
-}
-
-/// Something wrong with a place, and what to do about it.
-class _Trouble extends StatelessWidget {
-  const _Trouble(this.notice);
-  final Notice notice;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return MergeSemantics(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: notice.tone == Tone.trouble
-              ? palette.badSoft
-              : palette.warnSoft,
-          borderRadius: BorderRadius.circular(Corner.control),
-        ),
-        child: Marked(
-          notice.tone,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(notice.title, style: Type.strong),
-              for (final detail in notice.details) Text(detail),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 }
 

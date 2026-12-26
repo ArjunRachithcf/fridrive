@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 17;
+pub const OLDEST_PROTOCOL: u32 = 18;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -822,8 +822,14 @@ pub struct Cost {
     /// How many Versions have no Copy left then, and of how many Files.
     pub versions_lost: u64,
     pub files_lost: u64,
-    /// How many Files that meet the Rule now fall short of it, until the
-    /// Copies are made again elsewhere.
+    /// How many Versions have no Copy left that a Device reaches, and of how
+    /// many Files: those lost, and those whose only Copies left are in
+    /// `stores` of a Device removed. FriDrive cannot make their Copies again;
+    /// they count again once another Device adds the Store.
+    pub versions_unreached: u64,
+    pub files_unreached: u64,
+    /// How many other Files that meet the Rule now fall short of it, until
+    /// the Copies are made again elsewhere, from those left.
     pub files_short: u64,
     /// Whether the Stores left cannot meet the Rule, though they can now.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -834,9 +840,17 @@ pub struct Cost {
     /// over (`JoinAsking::gives_up`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<TakenStore>,
-    /// Stands for all of this and what it is the cost of. The call that
-    /// takes the step takes it back, so nothing the person did not see is
-    /// lost. It means nothing else.
+    /// What the call that takes the step takes back, so that nothing the
+    /// person did not see is lost or left out of reach: `versions_lost`,
+    /// `files_lost`, `versions_unreached`, `files_unreached` and a mark, a
+    /// space between each. The mark stands for what this is the cost of,
+    /// `unmeetable` and `stores`, and means nothing else. The step is refused
+    /// (`Reason::ChangedSince`) once the mark is another or any of the four
+    /// is higher; a client asks the person anew just then. `copies` and
+    /// `files_short` are not in it: they move with every Copy made, and each
+    /// Version they speak of beyond those four keeps a Copy in reach. The
+    /// Agent takes the four numbers as the client says they were shown, and
+    /// the mark does not vouch for them: a client sends `seen` as it got it.
     pub seen: String,
 }
 
@@ -1387,10 +1401,16 @@ pub struct RuleEffect {
     /// the Copies the new Rule counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub let_go: Vec<LetGo>,
+    /// The Stores, by id, that would hold the Copies of a File saved on this
+    /// Device from now on, as the Planner places them once each Store was
+    /// there to take its own: this Device's Vault first. Where the Stores
+    /// cannot meet the Rule, only those that would hold one.
+    pub stores: Vec<String>,
     /// Stands for the Rule, the one it would take the place of, what the
-    /// Stores lack for it and what is let go of; not for how many Files and
-    /// Copies are short, which would change it all the time. `set_rule`
-    /// takes it back (`SetRule::seen`). It means nothing else.
+    /// Stores lack for it, the Devices that let Copies go, and `stores`; not
+    /// for how many Files and Copies are short or let go of, which would
+    /// change it all the time. `set_rule` takes it back (`SetRule::seen`).
+    /// It means nothing else.
     pub seen: String,
 }
 

@@ -29,6 +29,7 @@ void main() {
     WidgetTester tester,
     FakeCalls calls, {
     Size size = const Size(1280, 1000),
+    bool settle = true,
   }) async {
     final agent = await tester.show(
       waiting(calls.questions.length),
@@ -39,7 +40,7 @@ void main() {
     await tester.ensureVisible(find.text('Answer'));
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
-    await tester.pump(settling);
+    if (settle) await tester.pump(settling);
     return agent;
   }
 
@@ -112,6 +113,7 @@ void main() {
       findsOne,
     );
     expect(find.textContaining('cannot be taken back'), findsOne);
+    await tester.pump(settling);
     await tester.tap(find.text('They are two files'));
     await tester.pumpAndSettle();
     expect(find.text('Two files, each with its own versions'), findsOne);
@@ -209,6 +211,7 @@ void main() {
     await tester.pump(settling);
     await press(tester, enter);
     expect(calls.answers, hasLength(1));
+    await tester.pump(settling);
     await tester.tap(find.text('They are one file'));
     await tester.pumpAndSettle();
     await tester.pump(settling);
@@ -322,30 +325,77 @@ void main() {
     expect(find.text('Kept apart until you answer'), findsOne);
   });
 
-  testWidgets('pressed again and again too soon it is never given', (
-    tester,
-  ) async {
-    final calls = asking();
-    await open(tester, calls);
-    bool early() => tester
-        .widget<WordButton>(find.widgetWithText(WordButton, 'Answer: one file'))
-        .early;
-    await choose(tester, one);
-    expect(early(), isTrue);
-    tester.takeAnnouncements();
-    for (var n = 0; n < 20; n++) {
-      await tester.pump(const Duration(milliseconds: 200));
-      await press(tester, enter);
+  group('pressed again and again', () {
+    /// Presses [key] [times] times, each [apart] from the one before.
+    Future<void> run(
+      WidgetTester tester,
+      LogicalKeyboardKey key,
+      int times,
+      Duration apart,
+    ) async {
+      for (var n = 0; n < times; n++) {
+        await tester.pump(apart);
+        await tester.sendKeyEvent(key);
+      }
+      await tester.pump();
     }
-    expect(calls.answers, isEmpty);
-    expect(
-      tester.takeAnnouncements().first.message,
-      startsWith('Not answered'),
-    );
-    await tester.pump(settling);
-    expect(early(), isFalse);
-    await press(tester, enter);
-    expect(calls.answers, hasLength(1));
+
+    const quick = Duration(milliseconds: 200);
+
+    testWidgets('quickly it is never given, however long', (tester) async {
+      final semantics = tester.ensureSemantics();
+      final calls = asking();
+      await open(tester, calls, settle: false);
+      void expectOn(String label, bool on) => expect(
+        tester.getSemantics(find.bySemanticsLabel(label)),
+        isSemantics(isButton: true, isEnabled: on),
+      );
+      expectOn('They are one file', false);
+      await run(tester, one, 20, quick);
+      expect(find.text('Answer: one file'), findsNothing);
+      // Off only for its second all the same.
+      expectOn('They are one file', true);
+
+      await choose(tester, one);
+      expectOn('Answer: one file', false);
+      tester.takeAnnouncements();
+      await run(tester, enter, 20, quick);
+      expect(calls.answers, isEmpty);
+      expectOn('Answer: one file', true);
+      expect(
+        tester.takeAnnouncements().first.message,
+        startsWith('Not answered'),
+      );
+      // The same with the mouse.
+      for (var n = 0; n < 20; n++) {
+        await tester.pump(quick);
+        await tester.tap(find.text('Answer: one file'));
+      }
+      expect(calls.answers, isEmpty);
+      // One that stands alone is meant.
+      await tester.pump(settling);
+      await press(tester, enter);
+      expect(calls.answers, hasLength(1));
+      semantics.dispose();
+    });
+
+    testWidgets('by a switch that presses about once a second it is given', (
+      tester,
+    ) async {
+      for (final apart in const [
+        Duration(milliseconds: 900),
+        Duration(milliseconds: 500),
+      ]) {
+        final calls = asking([question('q1')]);
+        await open(tester, calls, settle: false);
+        // Too early does not start its second anew.
+        await run(tester, one, 3, apart);
+        expect(find.text('Answer: one file'), findsOne, reason: '$apart');
+        await run(tester, enter, 3, apart);
+        expect(calls.answers, hasLength(1), reason: '$apart');
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
   });
 
   testWidgets('nothing moves once a question is shown or an answer chosen', (
@@ -492,6 +542,7 @@ void main() {
     await press(tester, enter);
     expect(calls.answers, hasLength(1));
     // Chosen anew, it is to be read for its second again.
+    await tester.pump(settling);
     await press(tester, two);
     expect(
       find.textContaining('as plan (aaaaaaaa 2).odt', findRichText: true),
@@ -765,6 +816,7 @@ void main() {
           expect(calls.started, isEmpty);
           expect(find.text('Let 123-456 in'), findsNothing);
           // Meant for it, it chooses.
+          await tester.pump(settling);
           await press();
           expect(find.text('Let 123-456 in'), findsOne);
         });

@@ -242,9 +242,7 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
 }
 
 #[test]
-fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
-    // An Agent from before this slice names only the Device and what it
-    // replaces.
+fn requests_to_join_carry_their_id_and_code_and_read_without_a_code() {
     let event: Event = serde_json::from_value(json!({
         "event": "join_asked", "id": "12", "device": "ab", "replaces": "cd",
     }))
@@ -508,12 +506,15 @@ fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
         copies: 3,
         versions_lost: 2,
         files_lost: 1,
+        versions_unreached: 6,
+        files_unreached: 5,
         files_short: 4,
         seen: "s".into(),
         ..Cost::default()
     };
     let sent = json!({
-        "copies": 3, "versions_lost": 2, "files_lost": 1, "files_short": 4, "seen": "s",
+        "copies": 3, "versions_lost": 2, "files_lost": 1, "versions_unreached": 6,
+        "files_unreached": 5, "files_short": 4, "seen": "s",
     });
     assert_eq!(serde_json::to_value(cost).unwrap(), sent);
 

@@ -12,9 +12,9 @@ use fridrive_catalog::{
     Placements, RetiredStores, StoreId, StoreKind, Stores, SystemClock, VersionById,
 };
 use fridrive_protocol::{
-    AlertKind, Client, ClientError, FailingKind, Health, LeftOutKind, LetGo, Need, Next,
-    ProblemKind, Reason, RpcError, Rule, SetRule, Status, StoreEntry, StoreStatus, Takeover,
-    method, socket_path,
+    AlertKind, Client, ClientError, Cost, CostOf, FailingKind, Health, LeftOutKind, LetGo, Need,
+    Next, ProblemKind, Reason, RemoveDevice, RpcError, Rule, SetRule, Status, StoreEntry,
+    StoreStatus, Takeover, method, socket_path,
 };
 use fridrive_store::{LocalDisk, PackName, Store, catalog_copies};
 
@@ -1464,6 +1464,65 @@ async fn a_kind_of_media_only_another_devices_disk_gives_is_fetched_onto_it() {
     met_on(&[&a, &b]).await;
 }
 
+/// Nor is Proton Drive in reach once the only Device that signs in to it is
+/// removed: Copies put there meanwhile are no reason to go on.
+#[tokio::test]
+async fn a_device_that_copies_into_its_own_proton_drive_is_not_removed_at_the_cost_before() {
+    let dirs = dirs();
+    let (_, a, b) = two_devices(&dirs, &[]).await;
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    let mut client = a.client().await;
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(rule).await.unwrap();
+    let mut on_b = b.client().await;
+    status_until(&mut on_b, |s| s.rule == Some(rule)).await;
+    dirs.hold();
+    std::fs::write(dirs.watched.join("0.pdf"), b"the first").unwrap();
+    on_b.add(&dirs.watched).await.unwrap();
+    let device = (client.devices().await.unwrap().devices.into_iter())
+        .find(|d| !d.this)
+        .unwrap()
+        .device;
+    let of = CostOf::Device(device.clone());
+    let shown = cost_until(&mut client, &of, |c| {
+        c.versions_lost == 1 && c.stores.len() == 1
+    })
+    .await;
+    assert_eq!(shown.versions_unreached, 1);
+
+    std::fs::write(dirs.watched.join("1.pdf"), b"the second").unwrap();
+    dirs.release();
+    let now = cost_until(&mut client, &of, |c| {
+        c.versions_lost == 0 && c.versions_unreached == 2
+    })
+    .await;
+    assert_eq!(now.stores, shown.stores);
+    let remove = RemoveDevice {
+        device,
+        seen: Some(shown.seen),
+    };
+    let Err(ClientError::Rpc(refused)) = client.remove_device_as(remove).await else {
+        panic!("removed at a cost nobody saw");
+    };
+    assert_eq!(refused.reason(), Reason::ChangedSince);
+}
+
+async fn cost_until(client: &mut Client, of: &CostOf, done: impl Fn(&Cost) -> bool) -> Cost {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let cost = client.cost(of).await.unwrap();
+        if done(&cost) {
+            return cost;
+        }
+        assert!(Instant::now() < deadline, "the cost is still {cost:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn of_three_devices_each_store_takes_the_part_only_it_gives() {
     let dirs = dirs();
@@ -1600,7 +1659,7 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
 async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;
-    let (a_vault, _) = kept_in_b(&dirs, &a, &b).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
     let rule = |min_copies| Rule {
         min_copies,
         media: 1,
@@ -1633,18 +1692,29 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     assert_eq!((less.files_short, less.copies_short), (0, 0));
     assert_eq!(less.unmeetable, None);
     let on_b = b.client().await.rule_effect(rule(1)).await.unwrap();
-    assert_eq!(on_b, less);
+    assert_eq!(on_b.let_go, less.let_go);
 
-    // How many Files are short moves by itself, and is no other effect.
+    // Where a File saved there would have its Copies: in the Vault of the
+    // Device asked first, and as many as there are Stores for.
+    let vaults = [a_vault, b_vault].map(|s| s.to_string());
+    assert_eq!(less.stores, vaults[..1]);
+    assert_eq!(on_b.stores, vaults[1..]);
+    assert_eq!(
+        (&same.stores[..], &more.stores[..]),
+        (&vaults[..], &vaults[..])
+    );
+
+    // How many Files are short, and how many Copies are let go of, moves by
+    // itself while Copies are made, and is no other effect.
     std::fs::write(dirs.watched.join("more.pdf"), noise(1000, 8)).unwrap();
     every_version_has(&dirs.home, 2, 2).await;
     status_until(&mut client, |s| s.files == 2 && s.files_short == 0).await;
     let more_now = client.rule_effect(rule(3)).await.unwrap();
     assert_eq!((more_now.files_short, more_now.copies_short), (2, 2));
     assert_eq!(more_now.seen, more.seen);
-    // What is let go of is.
     let less_now = client.rule_effect(rule(1)).await.unwrap();
     assert_eq!(less_now.let_go[0].copies, 2);
+    assert_eq!(less_now.seen, less.seen);
 
     let set = async |client: &mut Client, min_copies, seen: &str| {
         let asked = SetRule {
@@ -1658,8 +1728,7 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
         }
     };
     let changed = Some(Reason::ChangedSince);
-    assert_eq!(set(&mut client, 1, &less.seen).await, changed);
-    // Nor for another Rule than the one shown.
+    // Not for another Rule than the one shown.
     assert_eq!(set(&mut client, 3, &less_now.seen).await, changed);
     // Nor once another Rule was set, here or elsewhere.
     b.client().await.set_rule(rule(4)).await.unwrap();
@@ -1669,6 +1738,7 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     assert_eq!(status.rule, Some(rule(4)), "nothing was set");
 
     let less = client.rule_effect(rule(1)).await.unwrap();
+    assert_ne!(less.seen, less_now.seen);
     assert_eq!(less.instead_of, Some(rule(4)));
     assert_eq!(less.let_go[0].copies, 2);
     assert_eq!(set(&mut client, 1, &less.seen).await, None);

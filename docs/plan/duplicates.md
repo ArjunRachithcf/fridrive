@@ -54,7 +54,7 @@ Out: Placeholders in the Drive; freeing space in Stores; Versions stored twice b
 | DU4 | Jobs that are not Copies; the Prover compares two PDFs | L | DU1, filing F2 | DU2, DU3 |
 | DU5 | Same-content PDFs are merged; unprovable pairs are asked about | M | DU3, DU4 | DU6 |
 | DU6 | The Prover compares photos | M | DU4 | DU5, DU7 |
-| DU7 | The app: duplicate questions in Review, Merges and Undo in This week | M | DU5, filing F11 | DU6 |
+| DU7 | The app: duplicate questions in Questions, Merges and Undo in This week | M | DU5, filing F11 | DU6 |
 | DU8 | Spike: fingerprints for video and audio | S | none | all |
 
 DU1 and DU2 need nothing from the filing plan and should go first. DU3 is the first ticket that removes a file; it needs the Managed area (F1) and Actions with Undo (F4).
@@ -333,13 +333,13 @@ Two documents may be the same.
 
 ---
 
-## DU7: The app: duplicate questions in Review, Merges and Undo in This week
+## DU7: The app: duplicate questions in Questions, Merges and Undo in This week
 
-**Problem.** The app's Review knows one kind of question (`app/lib/window/review.dart`), and nothing shows a Merge.
+**Problem.** The app's Questions knows one kind of question (`app/lib/window/questions.dart`), and nothing shows a Merge.
 
 **Needs.** F11 of the filing plan, which adds the Action list and its Undo to This week. This ticket adds the Merge rows and the question.
 
-**Behaviour.** Review shows a `same_document` question in the existing two-sided layout (`_Pair`, `_Side`): both paths, sizes, dates, and one line of what was measured, with the buttons **One document** and **Two documents**. Under **One document**: "Keeps the larger one. The other goes to the Trash for 30 days." This week lists each Merge of the last 30 days as "Merged: <name>, same as <name>" with **Undo**, and shows whether merging is on, with a switch that asks once: "Let FriDrive merge documents it has proven the same? Only in the Managed area. Every Merge can be undone for 30 days." Nothing is shown about photos or folders of the person's own beyond a count that opens the same list `fri dedupe --dry-run` prints. Loading, empty, error and "the Agent is not running" states, keyboard use and AA contrast as in #259.
+**Behaviour.** Questions shows a `same_document` question on the stage that is there (`question_stage.dart`: two sheets that pile or part): both paths, sizes, dates, and one line of what was measured, with the buttons **One document** and **Two documents**. Under **One document**: "Keeps the larger one. The other goes to the Trash for 30 days." This week lists each Merge of the last 30 days as "Merged: <name>, same as <name>" with **Undo**, and shows whether merging is on, with a switch that asks once: "Let FriDrive merge documents it has proven the same? Only in the Managed area. Every Merge can be undone for 30 days." Nothing is shown about photos or folders of the person's own beyond a count that opens the same list `fri dedupe --dry-run` prints. Loading, empty, error and "the Agent is not running" states, keyboard use and AA contrast as in #259.
 
 **Acceptance.**
 

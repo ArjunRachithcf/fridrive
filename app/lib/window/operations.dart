@@ -380,7 +380,7 @@ class Operations extends ChangeNotifier {
       final json = (await operation.ended)['cost'];
       if (cost == null || costs == null || json == null) return const [];
       final inTheEnd = Cost.fromJson(json as Json);
-      if (inTheEnd.seen == cost.seen) return const [];
+      if (!inTheEnd.asksAnew(cost)) return const [];
       return [
         'More changed until it was in, so this cost something else than '
             'shown:',

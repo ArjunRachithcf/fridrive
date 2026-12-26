@@ -29,6 +29,15 @@ List<Say> costsOf(Cost cost, {required String? on, String? keeping}) => [
     if (keeping != null)
       (Tone.trouble, '$keeping Remove it only if it is gone for good.'),
   ],
+  if (cost.versionsUnreached > cost.versionsLost)
+    (
+      Tone.trouble,
+      'No device of your library reaches a copy of '
+          '${counted(cost.versionsUnreached, 'saved version')} of '
+          '${counted(cost.filesUnreached, 'file')} then'
+          '${cost.versionsLost > 0 ? ', the lost ones among them' : ''}. '
+          'FriDrive cannot make those copies again by itself.',
+    ),
   if (cost.copies > 0)
     (
       Tone.quiet,

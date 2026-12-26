@@ -313,6 +313,42 @@ void main() {
     },
   );
 
+  testWidgets('what stands over the alp comes before it by Tab, and a screen '
+      'reader hears all in the order of Tab', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await tester.show(
+      live(manyPlaces, manyNames),
+      reduceMotion: true,
+      calls: FakeCalls(),
+      size: const Size(1280, 860),
+    );
+    await tester.tap(find.text('Places').first);
+    await tester.pumpAndSettle();
+    await tester.tapOn(terrace('device number 5'));
+    final tabbed = <String>[];
+    for (var n = 0; n < 60; n++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      final at = FocusManager.instance.primaryFocus!.context!
+          .findAncestorWidgetOfExactType<Pressable>()
+          ?.label;
+      if (at != null && !tabbed.contains(at)) tabbed.add(at);
+    }
+    final from = tabbed.indexOf('Let a device in');
+    expect(tabbed[from + 1], 'Add a place for copies');
+    expect(tabbed[from + 2], startsWith('laptop.'));
+    final heard = [
+      for (final node in tester.semantics.simulatedAccessibilityTraversal())
+        if (node.flagsCollection.isButton) node.label,
+    ];
+    final here = heard.indexOf('Let a device in');
+    expect(heard.sublist(here), [
+      ...tabbed.skip(from).take(heard.length - here),
+    ]);
+    expect(heard, contains('Remove device number 5 for good'));
+    semantics.dispose();
+  });
+
   testWidgets('without a place yet nothing nameless stands there', (
     tester,
   ) async {
@@ -401,6 +437,54 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.toDevices, ['remove $studio at c2']);
     expect(find.text('Studio is no longer in your library'), findsOne);
+  });
+
+  testWidgets('Copies made meanwhile ask nothing anew, nor does less lost', (
+    tester,
+  ) async {
+    final calls = FakeCalls()
+      ..cost_ = costing(copies: 7, versions: 3, files: 2, seen: '3 2 3 2 m');
+    final agent = await open(tester, calls, null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
+    await tester.pump(settling);
+    final field = find.byType(EditableText);
+    await tester.enterText(field, 'yes');
+    calls.cost_ = costing(copies: 9, versions: 1, files: 1, seen: '1 1 1 1 m');
+    agent.value = library(const [], const {}, 1);
+    await tester.pumpAndSettle();
+    expect(find.text('9 copies on studio no longer count.'), findsOne);
+    expect(find.textContaining('nothing was done'), findsNothing);
+    expect(can(tester, 'Remove studio'), isTrue);
+    // A screen reader hears of it too, once and not at every move.
+    tester.takeAnnouncements();
+    await tester.pump(const Duration(seconds: 3));
+    expect(
+      tester.takeAnnouncements().single.message,
+      allOf(startsWith('By now: 1 saved version'), contains('9 copies')),
+    );
+
+    // More out of reach, though fewer are lost, asks anew.
+    calls.cost_ = costing(copies: 9, unreached: (4, 4), seen: '0 0 4 4 m');
+    agent.value = library(const [], const {}, 2);
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'No device of your library reaches a copy of 4 saved versions of 4 '
+        'files then. FriDrive cannot make those copies again by itself.',
+      ),
+      findsOne,
+    );
+    expect(find.textContaining('nothing was done'), findsOne);
+    expect(can(tester, 'Remove studio'), isFalse);
+    await tester.pump(settling);
+    await tester.enterText(field, 'yes');
+
+    // More lost than was read last does.
+    calls.cost_ = costing(copies: 9, versions: 2, files: 1, seen: '2 1 2 1 m');
+    agent.value = library(const [], const {}, 3);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('nothing was done'), findsOne);
+    expect(can(tester, 'Remove studio'), isFalse);
   });
 
   testWidgets('a removal refused as its cost changed is asked anew', (

@@ -91,6 +91,8 @@ class _StagePainter extends CustomPainter {
   final bool alp;
   final bool open;
 
+  static const _unit = Rect.fromLTWH(0, 0, 1, 1);
+
   @override
   void paint(Canvas canvas, Size size) {
     final sky = Sky.lerp(palette.clear, palette.overcast, cloud);
@@ -103,16 +105,22 @@ class _StagePainter extends CustomPainter {
     canvas
       ..save()
       ..clipRRect(shape)
+      ..save()
+      // The light is drawn one unit large: over more than some 250 pixels a
+      // graphics card that counts in small numbers ends it half way down, at
+      // an edge.
+      ..scale(size.width, size.height)
       ..drawRect(
-        all,
+        _unit,
         Paint()
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: [sky.top, sky.far],
             stops: const [0, 0.78],
-          ).createShader(all),
-      );
+          ).createShader(_unit),
+      )
+      ..restore();
     if (alp) _alp(canvas, size, sky);
     canvas
       ..restore()

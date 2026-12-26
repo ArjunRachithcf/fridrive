@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 17;
-const oldestProtocol = 17;
+const protocolVersion = 18;
+const oldestProtocol = 18;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -930,6 +930,8 @@ class Cost {
     : copies = _need(json, 'copies'),
       versionsLost = _need(json, 'versions_lost'),
       filesLost = _need(json, 'files_lost'),
+      versionsUnreached = _need(json, 'versions_unreached'),
+      filesUnreached = _need(json, 'files_unreached'),
       filesShort = _need(json, 'files_short'),
       unmeetable = json['unmeetable'] == true,
       stores = _list(json, 'stores', TakenStore.fromJson),
@@ -941,7 +943,13 @@ class Cost {
   final int versionsLost;
   final int filesLost;
 
-  /// How many more Files are short of the Rule then.
+  /// How many Versions have no Copy left that a Device reaches, those lost
+  /// among them, and of how many Files. The others have theirs in [stores].
+  final int versionsUnreached;
+  final int filesUnreached;
+
+  /// How many more Files are short of the Rule then, until their Copies are
+  /// made again from those left.
   final int filesShort;
 
   /// Whether the Stores left cannot meet the Rule.
@@ -950,8 +958,19 @@ class Cost {
   /// Those that a Device gives up by it.
   final List<TakenStore> stores;
 
-  /// Stands for all of this in the call that takes the step.
+  /// Stands in the call that takes the step for what is lost or out of reach,
+  /// and after the last space for all else that is asked about.
   final String seen;
+
+  /// Whether the person, who was [shown] another cost of the same step, is to
+  /// be asked anew: not as Copies are made meanwhile, nor as fewer Versions
+  /// are lost or out of reach for it.
+  bool asksAnew(Cost shown) =>
+      seen.split(' ').last != shown.seen.split(' ').last ||
+      versionsLost > shown.versionsLost ||
+      filesLost > shown.filesLost ||
+      versionsUnreached > shown.versionsUnreached ||
+      filesUnreached > shown.filesUnreached;
 }
 
 /// A Store that a Device gives up.
@@ -998,6 +1017,7 @@ class RuleEffect {
             copies: _need<int>(each, 'copies'),
           ),
       ],
+      stores = List.unmodifiable(_need<List<Object?>>(json, 'stores').cast()),
       seen = _need(json, 'seen');
 
   /// What the Stores lack for it.
@@ -1012,7 +1032,11 @@ class RuleEffect {
   /// at most.
   final List<({String device, int copies})> letGo;
 
-  /// Stands for this in the call that sets the Rule.
+  /// The ids of the Stores that would hold the Copies of a File saved on this
+  /// Device: its own Vault first, and another Device's only as a last resort.
+  final List<String> stores;
+
+  /// Stands for this in the call that sets the Rule, but for the counts.
   final String seen;
 }
 

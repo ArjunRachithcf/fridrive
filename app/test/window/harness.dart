@@ -246,6 +246,7 @@ Json costing({
   int copies = 0,
   int versions = 0,
   int files = 0,
+  (int, int)? unreached,
   int short = 0,
   bool unmeetable = false,
   List<Json> stores = const [],
@@ -254,6 +255,8 @@ Json costing({
   'copies': copies,
   'versions_lost': versions,
   'files_lost': files,
+  'versions_unreached': unreached?.$1 ?? versions,
+  'files_unreached': unreached?.$2 ?? files,
   'files_short': short,
   'unmeetable': unmeetable,
   'stores': stores,
@@ -266,6 +269,7 @@ Json effect({
   int files = 0,
   int copies = 0,
   Map<String, int> letGo = const {},
+  List<String> stores = const ['here'],
   String seen = 'seen',
 }) => {
   'unmeetable': ?unmeetable,
@@ -275,6 +279,7 @@ Json effect({
     for (final MapEntry(:key, :value) in letGo.entries)
       {'device': key, 'copies': value},
   ],
+  'stores': stores,
   'seen': seen,
 };
 
@@ -878,6 +883,7 @@ extension Shown on WidgetTester {
       copies: 1204,
       versions: 12,
       files: 3,
+      unreached: (60, 20),
       short: 40,
       unmeetable: true,
       stores: [
@@ -979,6 +985,12 @@ extension Shown on WidgetTester {
     const rule = {'min_copies': 2, 'media': 2, 'offsite': 1};
     calls.effects = {
       (3, 2, 1): effect(unmeetable: lacking, files: 1204, copies: 2408),
+      (4, 2, 1): effect(
+        unmeetable: lacking,
+        files: 1204,
+        copies: 2408,
+        stores: ['vault', 'disk'],
+      ),
       (1, 1, 0): effect(letGo: {'dddddddd4': 3, 'aaaaaaaa1': 1200}),
     };
     agent.value = live({
@@ -992,6 +1004,9 @@ extension Shown on WidgetTester {
     await look('a rule not met');
     await tapOn(find.text('Three copies, one elsewhere'));
     await look('a rule to be raised');
+    await tapOn(find.text('Your own'));
+    await tapOn(find.bySemanticsLabel('How many copies: one more'));
+    await look('a rule of their own');
     calls.holdEffect = Completer();
     await tapOn(find.text('One copy'));
     await look('a rule asked about');

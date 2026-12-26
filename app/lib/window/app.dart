@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -151,6 +152,26 @@ class _WindowState extends State<_Window> {
     clock: widget.app.clock,
   );
 
+  /// The day the window was built on. What it says of today changes with it,
+  /// also while nothing else does. Looked at now and then, as a timer to
+  /// midnight stands still while the computer sleeps.
+  (int, int, int)? _day;
+  Timer? _days;
+
+  (int, int, int) _today() {
+    final DateTime(:year, :month, :day) = widget.app.clock();
+    return (year, month, day);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _day = _today();
+    _days = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (_today() != _day) setState(() => _day = _today());
+    });
+  }
+
   void _go(Section section) {
     if (mounted) setState(() => _section = section);
   }
@@ -240,6 +261,7 @@ class _WindowState extends State<_Window> {
 
   @override
   void dispose() {
+    _days?.cancel();
     _work.dispose();
     super.dispose();
   }
