@@ -373,12 +373,14 @@ class _QuestionsPageState extends State<QuestionsPage> {
     _say('This one waits no more. Press again to go on');
   }
 
-  void _confirmJoin(JoinAsking asking, {bool changed = false}) {
-    final names = Names(widget.live);
+  void _confirmJoin(JoinAsking asking, {bool changed = false}) =>
+      _work.confirm(changed: changed, (live) => _lettingIn(asking, live));
+
+  Lasting _lettingIn(JoinAsking asking, Live live) {
+    final names = Names(live);
     final old = asking.replaces;
     final on = old == null ? null : names.device(old);
-    late final Lasting step;
-    step = Lasting(
+    return Lasting(
       title: old == null
           ? 'Let in a device that takes over places?'
           : 'Let in a device in place of ${names.device(old)}?',
@@ -391,7 +393,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
           'It recovered your library from its copies.',
       ].join(' '),
       step: CostOf.joining,
-      id: asking.device,
+      id: asking.id,
       still: (_) => _work.questions.waits(Joining.idOf(asking)),
       costs: (cost) => [
         ...costsOf(cost, on: on),
@@ -427,10 +429,9 @@ class _QuestionsPageState extends State<QuestionsPage> {
           for (final (_, words) in costsOf(cost, on: on)) words,
           if (cost.stores.isNotEmpty) unreached(cost.stores, names),
         ],
-        changed: () => _work.confirm(step, changed: true),
+        changed: () => _confirmJoin(asking, changed: true),
       ),
     );
-    _work.confirm(step, changed: changed);
   }
 
   /// The keys of this section, wherever the focus is in the window. A button

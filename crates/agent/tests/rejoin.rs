@@ -240,7 +240,7 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
     }
     assert_eq!(status(&a).await.devices, 2, "nothing removed yet");
     // Nor at a cost other than the one the person saw.
-    let asking = status(&a).await.joins_asked.remove(0).device;
+    let asking = status(&a).await.joins_asked.remove(0).id;
     let cost = a_client.cost(&CostOf::Joining(asking)).await.unwrap();
     let approve = |seen: &str| Approve {
         code: code.clone(),
@@ -378,7 +378,7 @@ async fn one_asking_in_its_place(root: &Path) -> (RunningAgent, RunningAgent, Jo
 async fn approvals_and_their_costs_asked_at_once_are_all_answered() {
     let root = tempfile::tempdir().unwrap();
     let (a, _b, asked) = one_asking_in_its_place(root.path()).await;
-    let asking = status(&a).await.joins_asked.remove(0).device;
+    let asking = status(&a).await.joins_asked.remove(0).id;
     let mut clients = tokio::task::JoinSet::new();
     for _ in 0..3 {
         let (mut client, code) = (a.client().await, asked.code.clone());
@@ -408,7 +408,7 @@ async fn replacing_a_device_already_removed_costs_what_was_shown() {
     let mut client = a.client().await;
     let old = asked.replaces.unwrap();
     client.remove_device(&old).await.unwrap();
-    let asking = client.status().await.unwrap().joins_asked.remove(0).device;
+    let asking = client.status().await.unwrap().joins_asked.remove(0).id;
     let shown = client.cost(&CostOf::Joining(asking)).await.unwrap();
     assert_eq!(shown.stores.len(), 1, "the disk of the Device removed");
     let approve = Approve {
@@ -456,7 +456,7 @@ async fn an_approval_says_what_the_device_replaced_cost_in_the_end() {
     let asking = client.status().await.unwrap().joins_asked.remove(0);
     assert_eq!(asking.invite, invite.id, "the one of two it asked with");
     assert!(!invite.id.is_empty());
-    let shown = (client.cost(&CostOf::Joining(asking.device)).await).unwrap();
+    let shown = (client.cost(&CostOf::Joining(asking.id)).await).unwrap();
     assert!(!shown.unmeetable, "two Vaults never held 3 Copies");
     let approve = Approve {
         code: asked.code,

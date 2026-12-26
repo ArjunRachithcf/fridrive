@@ -100,7 +100,14 @@ class _AlpState extends State<Alp> with SingleTickerProviderStateMixin {
         children: [
           for (final terrace in widget.terraces)
             // Not painted again while the herd walks over it.
-            RepaintBoundary(child: terrace.child),
+            RepaintBoundary(
+              // Stays with it when one below is gone.
+              key: switch (terrace.child.key) {
+                final key? => ValueKey(key),
+                null => null,
+              },
+              child: terrace.child,
+            ),
           _Says(widget.herd.says),
         ],
       ),

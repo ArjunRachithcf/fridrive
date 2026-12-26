@@ -3,7 +3,6 @@ library;
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import 'file_parts.dart';
 import 'notice.dart';
 
 class Place {
@@ -22,6 +21,8 @@ class Place {
 
   final Tone tone;
   final String name;
+
+  /// How it is, but for [toMake] and [room].
   final String says;
 
   /// [says] in a few words.
@@ -38,6 +39,9 @@ class Place {
 
   /// The bytes on its disk, where this Device can tell.
   final ({int free, int total})? room;
+
+  /// Names it among all: the key of the Device, or the id of the Store.
+  String get id => device ?? store?.id ?? '';
 
   /// The key of the Device it is, if it is one.
   final String? device;
@@ -122,20 +126,14 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
   };
   final where = switch (store) {
     StoreStatus(kind: StoreKind.localDisk, :final place) => 'Disk at $place. ',
+    StoreStatus(kind: StoreKind.proton, :final place?) =>
+      'The folder $place in Proton Drive. ',
     _ => '',
   };
   final through = switch (store.device) {
     _ when left => '',
     final device? => 'Through ${names.device(device)}. ',
     null => '',
-  };
-  final toPut = switch (store.copiesToPut) {
-    0 => '',
-    final n => ' ${copies(n)} to make.',
-  };
-  final room = switch (store.room) {
-    null => '',
-    (:final free, :final total) => ' ${sized(free)} free of ${sized(total)}.',
   };
   final own = store.ownDisk
       ? ' It is on this device’s own disk, and lost with it.'
@@ -159,7 +157,7 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
   return Place(
     tone,
     names.shortStore(store),
-    '$where$through$says$toPut$room$own',
+    '$where$through$says$own',
     short: switch (store) {
       StoreStatus(device: null) when left => 'removed',
       _ when left => 'no device reaches it',

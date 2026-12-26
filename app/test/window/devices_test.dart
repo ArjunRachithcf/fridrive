@@ -6,7 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
-import 'package:fridrive/window/devices_map.dart';
+import 'package:fridrive/look/alp.dart';
+import 'package:fridrive/look/pressable.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/notice.dart' show Tone;
 import 'package:fridrive/window/panel.dart';
@@ -51,11 +52,16 @@ void main() {
     read,
   );
 
-  /// The window at Devices.
+  /// The terrace called [name].
+  Finder terrace(String name) =>
+      find.descendant(of: find.byType(Alp), matching: find.text(name));
+
+  /// The window at Places, with [opened] open there.
   Future<ValueNotifier<AgentState>> open(
     WidgetTester tester,
     FakeCalls calls, [
     Live? state,
+    String? opened,
   ]) async {
     final agent = await tester.show(
       state ?? library(),
@@ -65,6 +71,7 @@ void main() {
     );
     await tester.tap(find.text('Places').first);
     await tester.pumpAndSettle();
+    if (opened != null) await tester.tapOn(terrace(opened));
     await tester.pump(settling);
     return agent;
   }
@@ -103,7 +110,7 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('each device says how it is, and the picture says it all', (
+  testWidgets('each device stands on the alp, and says how it is once open', (
     tester,
   ) async {
     await open(
@@ -122,7 +129,11 @@ void main() {
         },
       ),
     );
-    expect(find.text('This device, Linux, key dddddddd'), findsOne);
+    expect(
+      find.textContaining('2 devices and 2 other places with copies.'),
+      findsOne,
+    );
+    // What is wrong is open first.
     expect(find.text('Linux, key aaaaaaaa'), findsOne);
     expect(
       find.text('Its changes are not taken in; last up to date 3 hours ago.'),
@@ -130,46 +141,42 @@ void main() {
     );
     expect(find.text('Changes from studio are not taken in'), findsOne);
     expect(find.textContaining('Check the clock on both'), findsOne);
-    expect(
-      find.bySemanticsLabel(
-        'Devices: laptop, this device; studio, not taken in; A device, asks '
-        'to join. Other places: disk, no copies yet; Proton Drive, no copies '
-        'yet.',
-      ),
-      findsOne,
-    );
+    expect(find.bySemanticsLabel('Remove studio for good'), findsOne);
+    expect(find.text('Asks to join, until 14:38'), findsOne);
+
+    await tester.tapOn(terrace('laptop'));
+    expect(find.text('This device, Linux, key dddddddd'), findsOne);
+    expect(find.text('Changes from studio are not taken in'), findsNothing);
     // This one is removed from another.
-    expect(find.bySemanticsLabel('Remove studio'), findsOne);
-    expect(find.bySemanticsLabel('Remove laptop'), findsNothing);
+    expect(find.textContaining('Remove for good'), findsNothing);
+    expect(find.textContaining('removed from another device'), findsOne);
   });
 
-  testWidgets('one that was removed is gone, and its disk is reached by none', (
-    tester,
-  ) async {
-    await open(
-      tester,
-      FakeCalls(),
-      live({
-        'stores': [
-          ...stores.take(2),
-          {
-            'id': 'far',
-            'kind': 'local_disk',
-            'path': '/media/far',
-            'device': studio,
-            'device_removed': true,
-            'copies_unreached': 214,
-          },
-        ],
-      }),
-    );
-    expect(
-      find.bySemanticsLabel(
-        'Devices: Device dddddddd, this device. Other places: far, no device '
-        'reaches it.',
-      ),
-      findsOne,
-    );
+  testWidgets('one removed elsewhere while open leaves nothing to press in '
+      'its place', (tester) async {
+    final agent = await open(tester, FakeCalls(), null, 'studio');
+    expect(find.bySemanticsLabel('Remove studio for good'), findsOne);
+    agent.value = live({
+      'stores': [
+        ...stores.take(2),
+        {
+          'id': 'far',
+          'kind': 'local_disk',
+          'path': '/media/far',
+          'device': studio,
+          'device_removed': true,
+          'copies_unreached': 214,
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(terrace('studio'), findsNothing);
+    expect(find.textContaining('It is no longer in your library.'), findsOne);
+    for (final button in ['Remove for good…', 'Rename']) {
+      expect(find.text(button), findsNothing);
+    }
+    // Its disk stands there still, reached by none.
+    await tester.tapOn(terrace('far'));
     expect(
       find.text(
         'Disk at /media/far. The device that used this place was removed. Its '
@@ -177,50 +184,168 @@ void main() {
       ),
       findsOne,
     );
-    expect(find.bySemanticsLabel('Remove device aaaaaaaa'), findsNothing);
   });
 
   testWidgets('two of one name are told apart', (tester) async {
-    final agent = await open(tester, FakeCalls());
-    agent.value = live(
-      {
-        'syncs': [
-          {'device': 'k1aaaaaaa'},
-          {'device': 'k2bbbbbbb'},
-        ],
-      },
-      const {'k1aaaaaaa': 'pc', 'k2bbbbbbb': 'pc'},
+    await open(
+      tester,
+      FakeCalls(),
+      live(
+        {
+          'syncs': [
+            {'device': 'k1aaaaaaa'},
+            {'device': 'k2bbbbbbb'},
+          ],
+        },
+        const {'k1aaaaaaa': 'pc', 'k2bbbbbbb': 'pc'},
+      ),
+      'pc (k2bbbbbb)',
     );
-    await tester.pumpAndSettle();
-    await tapOn(tester, 'Remove pc (k2bbbbbb)');
+    await tapOn(tester, 'Remove pc (k2bbbbbb) for good');
     expect(find.text('Remove pc (k2bbbbbb) for good?'), findsOne);
   });
 
-  testWidgets('the picture moves only while something is on its way', (
+  testWidgets('it draws frames only while something is on its way', (
     tester,
   ) async {
-    final agent = await tester.show(library(), calls: FakeCalls());
-    await tester.tap(find.text('Places').first);
-    await tester.pumpAndSettle();
-    expect(find.byType(DevicesMap), findsOne);
-    agent.value = library(const [], {
-      'syncs': [
-        {'device': studio, 'catching_up': true},
+    Live getting(bool moving) => library(const [], {
+      'files_short': moving ? 3 : 0,
+      'rule': {'min_copies': 1, 'media': 1, 'offsite': 0},
+      'stores': [
+        ...stores.take(2),
+        {
+          ...stores[2],
+          if (moving) ...{'copies_to_put': 3, 'putting': true},
+        },
+        stores.last,
       ],
     });
+    final agent = await tester.show(getting(false), calls: FakeCalls());
+    await tester.tap(find.text('Places').first);
+    await tester.pumpAndSettle();
+    expect(tester.hasRunningAnimations, isFalse);
+    agent.value = getting(true);
+    await tester.pump(const Duration(seconds: 20));
     await tester.pump(const Duration(seconds: 1));
     expect(tester.hasRunningAnimations, isTrue);
+    agent.value = getting(false);
+    await tester.pumpAndSettle();
+    // Nor then, for who asks for less motion.
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    agent.value = getting(true);
+    await tester.pump();
+    await tester.pump();
+    expect(tester.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('of an alp higher than the window, what is open goes along', (
+    tester,
+  ) async {
+    await tester.show(
+      live(manyPlaces, manyNames),
+      reduceMotion: true,
+      calls: FakeCalls(),
+    );
+    await tester.tap(find.text('Places').first);
+    await tester.pumpAndSettle();
+    final scroll = tester.state<ScrollableState>(
+      find
+          .ancestor(of: find.byType(Alp), matching: find.byType(Scrollable))
+          .first,
+    );
+    scroll.position.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    final before = scroll.position.pixels;
+    await tester.tap(terrace('laptop'));
+    await tester.pumpAndSettle();
+    expect(scroll.position.pixels, before);
+    // Seen, and to be pressed where it is seen.
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename laptop'), findsOne);
+  });
+
+  testWidgets(
+    'by keyboard, what can be done with a place comes right after its '
+    'terrace',
+    (tester) async {
+      for (final size in const [Size(1280, 860), Size(640, 480)]) {
+        await tester.show(
+          live(manyPlaces, manyNames),
+          reduceMotion: true,
+          calls: FakeCalls(),
+          size: size,
+        );
+        await tester.tap(find.text('Places').first);
+        await tester.pumpAndSettle();
+        final first = find.bySemanticsLabel(RegExp(r'^device number 5\. '));
+        Focus.of(
+          tester.element(
+            find.descendant(of: first, matching: find.byType(GestureDetector)),
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        String at() => FocusManager.instance.primaryFocus!.context!
+            .findAncestorWidgetOfExactType<Pressable>()!
+            .label;
+        Future<String> tab() async {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          return at();
+        }
+
+        expect(at(), startsWith('device number 5.'));
+        expect(await tab(), 'Rename device number 5');
+        expect(await tab(), 'Remove device number 5 for good');
+        expect(await tab(), startsWith('device number 6.'));
+        // And back.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+        for (var n = 0; n < 3; n++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        }
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+        await tester.pumpAndSettle();
+        expect(at(), startsWith('device number 5.'));
+      }
+    },
+  );
+
+  testWidgets('without a place yet nothing nameless stands there', (
+    tester,
+  ) async {
+    final agent = await open(tester, FakeCalls(), live());
+    expect(find.text('No places yet'), findsOne);
+    expect(find.textContaining('no longer in your library'), findsNothing);
     agent.value = library();
     await tester.pumpAndSettle();
+    expect(find.text('This device, Linux, key dddddddd'), findsOne);
+  });
+
+  testWidgets('under the alp, what is open is brought on the screen', (
+    tester,
+  ) async {
+    await tester.show(
+      library(),
+      reduceMotion: true,
+      calls: FakeCalls(),
+      size: const Size(640, 480),
+    );
+    await tester.tap(find.text('Places').first);
+    await tester.pumpAndSettle();
+    await tester.tapOn(terrace('studio'));
+    expect(find.text('Rename').hitTestable(), findsOne);
   });
 
   testWidgets('a device is removed at the cost shown, and by a typed yes', (
     tester,
   ) async {
     final calls = FakeCalls()..cost_ = costing(copies: 7, seen: 'c1');
-    final agent = await open(tester, calls);
+    final agent = await open(tester, calls, null, 'studio');
     // The second of a double click falls beside what is asked.
-    final remove = find.bySemanticsLabel('Remove studio');
+    final remove = find.bySemanticsLabel('Remove studio for good');
     final at = tester.getCenter(remove);
     await tester.tapAt(at);
     await tester.pump();
@@ -247,9 +372,16 @@ void main() {
     await tester.enterText(field, 'yes');
     await tester.pump();
     expect(can(tester, 'Remove studio'), isFalse);
+    expect(find.textContaining('Read what it costs first'), findsOne);
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump(settling);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    expect(can(tester, 'Remove studio'), isFalse);
+    expect(calls.toDevices, isEmpty);
+    await tester.enterText(field, 'yes');
+    await tester.pump();
     expect(can(tester, 'Remove studio'), isTrue);
+    expect(find.textContaining('Read what it costs first'), findsNothing);
     await tester.enterText(field, 'ye');
     await tester.pump();
     expect(can(tester, 'Remove studio'), isFalse);
@@ -275,8 +407,8 @@ void main() {
     tester,
   ) async {
     final calls = FakeCalls()..failing.add(refused('changed_since'));
-    await open(tester, calls);
-    await tapOn(tester, 'Remove studio');
+    await open(tester, calls, null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
     await tester.pump(settling);
     await tester.enterText(find.byType(EditableText), 'yes');
     calls.cost_ = costing(copies: 9, seen: 'c2');
@@ -288,10 +420,98 @@ void main() {
     expect(can(tester, 'Remove studio'), isFalse);
   });
 
+  testWidgets('a removal stays with its device when that gets another name, '
+      'and asks anew', (tester) async {
+    final calls = FakeCalls();
+    final agent = await open(tester, calls, null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
+    await tester.pump(settling);
+    await tester.enterText(find.byType(EditableText), 'yes');
+    await tester.pump();
+    // Another is called what it was called before.
+    agent.value = live(
+      {
+        'devices': 3,
+        'syncs': [
+          {'device': studio},
+          {'device': 'bbbbbbbb2'},
+        ],
+      },
+      const {'aaaaaaaa1': 'attic', 'bbbbbbbb2': 'studio'},
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Remove attic for good?'), findsOne);
+    expect(find.textContaining('This changed just now'), findsOne);
+    expect(can(tester, 'Remove attic'), isFalse);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    expect(calls.toDevices, isEmpty);
+    await tester.pump(settling);
+    await tester.enterText(find.byType(EditableText), 'yes');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(calls.toDevices, ['remove $studio at seen']);
+  });
+
+  testWidgets('a device removed elsewhere is neither removed nor renamed', (
+    tester,
+  ) async {
+    final alone = live({'files': 9}, const {'dddddddd4': 'laptop'}, 1);
+    for (final (button, says) in [
+      ('Remove studio for good', 'It is not in your library any more.'),
+      ('Rename studio', 'Studio is not in your library any more.'),
+    ]) {
+      final calls = FakeCalls();
+      final agent = await open(tester, calls, null, 'studio');
+      await tapOn(tester, button);
+      await tester.pump(settling);
+      await tester.enterText(find.byType(EditableText), 'yes');
+      agent.value = alone;
+      await tester.pumpAndSettle();
+      expect(find.text(says), findsOne);
+      expect(find.byType(EditableText), findsNothing);
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(calls.toDevices, isEmpty);
+    }
+  });
+
+  testWidgets('while the Agent restarts, no yes is given to it', (
+    tester,
+  ) async {
+    final calls = FakeCalls();
+    final agent = await open(tester, calls, null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
+    await tester.pump(settling);
+    await tester.enterText(find.byType(EditableText), 'yes');
+    agent.value = const Connecting();
+    await tester.pumpAndSettle();
+    expect(can(tester, 'Remove studio'), isFalse);
+    expect(find.textContaining('does not answer just now'), findsOne);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    expect(calls.toDevices, isEmpty);
+    // Back, it is asked what that costs now.
+    calls.cost_ = costing(copies: 3, seen: 'c2');
+    agent.value = library(const [], const {}, 1);
+    await tester.pumpAndSettle();
+    expect(find.text('3 copies on studio no longer count.'), findsOne);
+    expect(can(tester, 'Remove studio'), isFalse);
+  });
+
+  testWidgets('once this device was removed, nothing asked stays', (
+    tester,
+  ) async {
+    final agent = await open(tester, FakeCalls(), null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
+    agent.value = live({'health': 'stopped'}, names, 1);
+    await tester.pumpAndSettle();
+    expect(find.byType(PanelOver), findsNothing);
+    expect(find.byType(Alp), findsNothing);
+  });
+
   testWidgets('without a cost, nothing can be agreed to', (tester) async {
     final calls = FakeCalls()..broken = refused('internal');
-    await open(tester, calls);
-    await tapOn(tester, 'Remove studio');
+    await open(tester, calls, null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
     await tester.pump(settling);
     await tester.enterText(find.byType(EditableText), 'yes');
     await tester.pump();
@@ -306,8 +526,8 @@ void main() {
   testWidgets('a key held on Remove only asks', (tester) async {
     for (final key in [LogicalKeyboardKey.enter, LogicalKeyboardKey.space]) {
       final calls = FakeCalls();
-      await open(tester, calls);
-      await focus(tester, 'Remove studio');
+      await open(tester, calls, null, 'studio');
+      await focus(tester, 'Remove studio for good');
       await hold(tester, key);
       expect(find.byType(PanelOver), findsOne);
       expect(calls.toDevices, isEmpty);
@@ -328,8 +548,8 @@ void main() {
     tester,
   ) async {
     final semantics = tester.ensureSemantics();
-    final agent = await open(tester, FakeCalls());
-    await tapOn(tester, 'Remove studio');
+    final agent = await open(tester, FakeCalls(), null, 'studio');
+    await tapOn(tester, 'Remove studio for good');
     final over = find.byType(PanelOver);
     for (var n = 0; n < 6; n++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
@@ -358,6 +578,7 @@ void main() {
   testWidgets('a device gets another name', (tester) async {
     final calls = FakeCalls();
     await open(tester, calls);
+    await tester.tapOn(terrace('laptop'));
     await tapOn(tester, 'Rename laptop');
     final field = find.byType(EditableText);
     expect(tester.widget<EditableText>(field).controller.text, 'laptop');
@@ -397,13 +618,17 @@ void main() {
       final put = clipboard(tester);
       final calls = FakeCalls();
       await open(tester, calls);
-      await tester.tap(find.text('Let a device in'));
-      await tester.tap(find.text('Let a device in'));
+      // The second of a double click falls beside it.
+      final at = tester.getCenter(find.text('Let a device in'));
+      await tester.tapAt(at);
+      await tester.pump();
+      await tester.tapAt(at);
       await tester.pumpAndSettle();
       expect(calls.invites, 1);
       expect(ticket, findsOne);
       expect(find.textContaining('It holds until 14:40'), findsOne);
       expect(find.textContaining('It is a secret'), findsOne);
+      expect(find.textContaining('Closing this does not end it'), findsOne);
       expect(put, isEmpty);
       await tester.tap(find.text('Copy the ticket'));
       await tester.pumpAndSettle();
@@ -417,6 +642,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(ticket, findsNothing);
       expect(find.textContaining('still holds until 14:40'), findsOne);
+      await tester.tap(find.text('Show it'));
+      await tester.pumpAndSettle();
+      expect(ticket, findsOne);
     });
 
     testWidgets('goes when it lapses', (tester) async {
@@ -441,9 +669,13 @@ void main() {
       expect(find.text('The ticket holds no more.'), findsOne);
     });
 
-    for (final (event, then) in <(String, AgentState Function())>[
-      ('a device asks with it', () => library([asking('cccccccc3')])),
-      ('the Agent restarts', Connecting.new),
+    for (final (event, says, then) in <(String, String, AgentState Function())>[
+      (
+        'a device asks with it',
+        'asks with this ticket now',
+        () => library([asking('cccccccc3')]),
+      ),
+      ('the Agent stops answering', 'may hold no more', Connecting.new),
     ]) {
       testWidgets('goes when $event', (tester) async {
         final agent = await open(tester, FakeCalls());
@@ -460,10 +692,11 @@ void main() {
         agent.value = then();
         await tester.pumpAndSettle();
         expect(ticket, findsNothing);
+        expect(find.textContaining(says), findsOne);
       });
     }
 
-    testWidgets('goes with the screen, also one that comes late', (
+    testWidgets('goes with its panel, also one that comes late', (
       tester,
     ) async {
       final late = Completer<Invite>();
@@ -473,9 +706,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(ticket, findsOne);
       Future<void> away() async {
-        await tester.tap(find.text('This week').first);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Places').first);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
       }
 
@@ -498,13 +729,33 @@ void main() {
     });
 
     testWidgets('is not there when none was made', (tester) async {
-      await open(tester, FakeCalls()..broken = refused('internal'));
+      final calls = FakeCalls()..broken = refused('internal');
+      await open(tester, calls);
       await tester.tap(find.text('Let a device in'));
       await tester.pumpAndSettle();
       expect(
         find.text('FriDrive made no ticket. Try again in a moment.'),
         findsOne,
       );
+      calls.broken = null;
+      await tester.tap(find.text('Make another ticket'));
+      await tester.pumpAndSettle();
+      expect(find.text('madeup-ticket-2'), findsOne);
+    });
+
+    testWidgets('leads to the device that asks with it', (tester) async {
+      final agent = await open(tester, FakeCalls());
+      await tester.tap(find.text('Let a device in'));
+      await tester.pumpAndSettle();
+      agent.value = library([
+        asking('eeeeeeee5', code: '777-888', invite: 'before'),
+        asking('cccccccc3'),
+      ]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel(RegExp('^Answer the device')));
+      await tester.pumpAndSettle();
+      expect(find.byType(PanelOver), findsNothing);
+      expect(find.text('123-456'), findsOne);
     });
   });
 

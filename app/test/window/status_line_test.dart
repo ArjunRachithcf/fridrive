@@ -325,7 +325,11 @@ void main() {
       }),
       now,
     ).single;
-    expect(place.says, startsWith('It is signed out; this began'));
+    expect(
+      place.says,
+      'The folder /my-files/FriDrive in Proton Drive. It is signed out; this '
+      'began 1 minute ago. No copies yet.',
+    );
   });
 
   test('a path with a space is quoted for the terminal', () {
@@ -590,7 +594,8 @@ void main() {
       (
         Tone.quiet,
         'Proton Drive',
-        'Through studio. No copies yet. 1,200 copies to make.',
+        'The folder /my-files/FriDrive in Proton Drive. Through studio. No '
+            'copies yet.',
       ),
       (Tone.quiet, 'device bbbbbbbb', 'Catching up with it now.'),
     ]);

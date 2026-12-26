@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 16;
+pub const OLDEST_PROTOCOL: u32 = 17;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -808,8 +808,8 @@ pub enum CostOf {
     Device(String),
     /// Of `remove_store`, named as that call takes it.
     Store(String),
-    /// Of approving the Device asking to join with this whole key: it may
-    /// take the place of another, which is removed, or take over Stores.
+    /// Of approving this very request to join (`JoinAsking::id`): the Device
+    /// may take the place of another, which is removed, or take over Stores.
     Joining(String),
 }
 
@@ -2602,7 +2602,8 @@ pub enum Next {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinAsking {
     /// Names this very request, and no other, also not one that the same
-    /// Device makes later: `Approve::request` and `Refuse::request` take it.
+    /// Device makes later: `Approve::request`, `Refuse::request` and `CostOf::Joining` take
+    /// it.
     pub id: String,
     /// The Device asking, by its key.
     pub device: String,

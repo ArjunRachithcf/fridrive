@@ -1010,6 +1010,54 @@ void main() {
       expect(find.text('123-456'), findsOne);
     });
 
+    testWidgets('names the one it removes by the name it has by then', (
+      tester,
+    ) async {
+      final calls = FakeCalls()..cost_ = costing(copies: 40, seen: 'c1');
+      final asks = [join('cccccccc3', replaces: studio)];
+      final agent = await openAt(tester, calls, library(asks));
+      await give(tester, one);
+      expect(find.text('Let in a device in place of studio?'), findsOne);
+      await tester.pump(settling);
+      await tester.enterText(find.byType(EditableText), 'yes');
+      await tester.pump();
+      // Another is called what it was called before.
+      agent.value = live(
+        {
+          'devices': 3,
+          'syncs': [
+            {'device': studio},
+            {'device': 'bbbbbbbb2'},
+          ],
+          'joins_asked': asks,
+        },
+        const {
+          'dddddddd4': 'laptop',
+          'aaaaaaaa1': 'attic',
+          'bbbbbbbb2': 'studio',
+        },
+      );
+      await tester.pumpAndSettle();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(calls.started, isEmpty);
+      expect(find.text('Let in a device in place of attic?'), findsOne);
+      expect(find.textContaining('This changed just now'), findsOne);
+      expect(find.text('40 copies on attic no longer count.'), findsOne);
+      expect(
+        find.descendant(
+          of: find.byType(PanelOver),
+          matching: find.textContaining('studio'),
+        ),
+        findsNothing,
+      );
+      await tester.pump(settling);
+      await tester.enterText(find.byType(EditableText), 'yes');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(calls.started.single.params, containsPair('replacing', studio));
+    });
+
     testWidgets('in place of another needs a typed yes to its cost', (
       tester,
     ) async {
@@ -1029,7 +1077,9 @@ void main() {
       );
       await give(tester, one);
       expect(calls.started, isEmpty);
-      expect(calls.costs, [(CostOf.joining, 'cccccccc3')]);
+      expect(calls.costs, [
+        (CostOf.joining, join('cccccccc3', replaces: studio)['id']),
+      ]);
       expect(find.textContaining('shows the code 123-456'), findsOne);
       expect(
         find.text(

@@ -10,6 +10,7 @@ import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../look/alp.dart';
 import '../look/pressable.dart';
+import '../look/shapes.dart';
 import '../look/surface.dart';
 import '../look/tokens.dart';
 import 'file_parts.dart';
@@ -35,19 +36,22 @@ enum Height {
   /// That of [place], where [self] is this Device.
   static Height of(Place place, String? self) => switch (place) {
     Place(device: final key?) => key == self ? here : device,
+    Place(store: null) => here,
     Place(store: StoreStatus(kind: StoreKind.localDisk)) => disk,
     _ => elsewhere,
   };
 }
 
 /// The alp of [places], with the herd where the Files of [live] are. Each
-/// terrace leads to [onPress].
+/// terrace leads to [onPress]. Under Places one is [open], and each says too
+/// what it is.
 class PlacesAlp extends StatefulWidget {
   const PlacesAlp({
     super.key,
     required this.live,
     required this.places,
     required this.now,
+    this.open,
     required this.onPress,
   });
 
@@ -56,6 +60,9 @@ class PlacesAlp extends StatefulWidget {
   /// Those shown, from the foot.
   final List<Place> places;
   final DateTime now;
+
+  /// The [Place.id] of the one open.
+  final String? open;
   final void Function(Place) onPress;
 
   @override
@@ -107,14 +114,22 @@ class _PlacesAlpState extends State<PlacesAlp> {
     return Alp(
       herd: _herd(),
       terraces: [
-        for (final place in widget.places)
+        for (final (n, place) in widget.places.indexed)
           Terrace(
-            _Slab(
-              place,
-              names,
-              widget.now,
-              tall: tall,
-              onPress: () => widget.onPress(place),
+            FocusTraversalOrder(
+              key: ValueKey(place.id),
+              order: NumericFocusOrder(n.toDouble()),
+              child: _Slab(
+                place,
+                names,
+                widget.now,
+                tall: tall,
+                open: switch (widget.open) {
+                  final open? => place.id == open,
+                  null => null,
+                },
+                onPress: () => widget.onPress(place),
+              ),
             ),
             open: !isShut(place),
             waits: place.toMake > 0 && place.usable,
@@ -170,12 +185,23 @@ String nameOn(Place place, Names names) => switch (place.device) {
   _ => place.name,
 };
 
+/// What [place] is, in a few words; null where that is not known.
+String? kindOf(Place place, Names names) =>
+    switch ((Height.of(place, names.self), place.store?.kind)) {
+      (Height.here, _) => 'This device',
+      (Height.device, _) => 'A device',
+      (Height.disk, _) => 'A disk',
+      (_, StoreKind.proton) => 'In another location',
+      _ => null,
+    };
+
 class _Slab extends StatelessWidget {
   const _Slab(
     this.place,
     this.names,
     this.now, {
     required this.tall,
+    required this.open,
     required this.onPress,
   });
 
@@ -183,6 +209,9 @@ class _Slab extends StatelessWidget {
   final Names names;
   final DateTime now;
   final bool tall;
+
+  /// Whether it is the one open; null where none is opened.
+  final bool? open;
   final VoidCallback onPress;
 
   String get _name => nameOn(place, names);
@@ -198,14 +227,20 @@ class _Slab extends StatelessWidget {
         },
       );
     }
+    final says = switch (place) {
+      Place(toMake: > 0) => capital(place.short),
+      Place(:final device?) when device == names.self => 'This device',
+      Place(device: _?) => place.says.replaceFirst(RegExp(r'\.$'), ''),
+      _ => capital(place.short),
+    };
+    final kind = open == null ? null : kindOf(place, names);
     return (
       null,
-      switch (place) {
-        Place(toMake: > 0) => capital(place.short),
-        Place(:final device?) when device == names.self => 'This device',
-        Place(device: _?) => place.says.replaceFirst(RegExp(r'\.$'), ''),
-        _ => capital(place.short),
-      },
+      [
+        // Its own name may say so already.
+        if (kind != null && kind != says && kind != _name) kind,
+        says,
+      ].join(' · '),
     );
   }
 
@@ -270,73 +305,96 @@ class _Slab extends StatelessWidget {
       label: [
         _name,
         place.says,
+        if (place.toMake > 0) '${copies(place.toMake)} to make.',
         if (room != null) '${sized(room.free)} free of ${sized(room.total)}.',
-        'Shows it under Places.',
+        if (open == null) 'Shows it under Places.',
       ].join('. ').replaceAll('..', '.'),
+      selected: open,
       radius: Corner.slab,
       lifts: true,
       onPress: onPress,
-      child: Slab(
-        face: shut ? SlabFace.hollow : SlabFace.filled,
-        padding: EdgeInsets.symmetric(horizontal: 18, vertical: tall ? 3 : 7),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            final scale = MediaQuery.textScalerOf(context).scale(1);
-            final wide = box.maxWidth > 230 * scale;
-            return ConstrainedBox(
-              constraints: BoxConstraints(minHeight: tall ? 40 : 48),
-              child: Row(
-                children: [
-                  for (final second in const [false, true]) ...[
-                    if (second) const SizedBox(width: 6),
-                    DriveLight(
-                      color: second && place.toMake > 0 && place.usable
-                          ? palette.slabLight
-                          : color,
-                      on: place.usable,
-                      shines: second && place.toMake > 0 && place.usable,
-                    ),
-                  ],
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: wide || room == null
-                        ? words
-                        : Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              words,
-                              Text(
-                                '${sized(room.free)} free',
-                                style: quiet.copyWith(color: color),
-                              ),
-                            ],
-                          ),
-                  ),
-                  if (wide && room != null) ...[
+      child: CustomPaint(
+        foregroundPainter: open == true ? _OpenRing(palette.accent) : null,
+        child: Slab(
+          face: shut ? SlabFace.hollow : SlabFace.filled,
+          padding: EdgeInsets.symmetric(horizontal: 18, vertical: tall ? 3 : 7),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final scale = MediaQuery.textScalerOf(context).scale(1);
+              final wide = box.maxWidth > 230 * scale;
+              return ConstrainedBox(
+                constraints: BoxConstraints(minHeight: tall ? 40 : 48),
+                child: Row(
+                  children: [
+                    for (final second in const [false, true]) ...[
+                      if (second) const SizedBox(width: 6),
+                      DriveLight(
+                        color: second && place.toMake > 0 && place.usable
+                            ? palette.slabLight
+                            : color,
+                        on: place.usable,
+                        shines: second && place.toMake > 0 && place.usable,
+                      ),
+                    ],
                     const SizedBox(width: 12),
-                    _Room(
-                      free: room.free,
-                      total: room.total,
-                      color: color,
-                      width: box.maxWidth > 264 ? 84 : 56,
+                    Expanded(
+                      child: wide || room == null
+                          ? words
+                          : Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                words,
+                                Text(
+                                  '${sized(room.free)} free',
+                                  style: quiet.copyWith(color: color),
+                                ),
+                              ],
+                            ),
                     ),
+                    if (wide && room != null) ...[
+                      const SizedBox(width: 12),
+                      _Room(
+                        free: room.free,
+                        total: room.total,
+                        color: color,
+                        width: box.maxWidth > 264 ? 84 : 56,
+                      ),
+                    ],
+                    if (box.maxWidth > 400 * scale) ...[
+                      const SizedBox(width: 14),
+                      CustomPaint(
+                        size: const Size(28, 18),
+                        painter: _Vents(color.withValues(alpha: 0.22)),
+                      ),
+                    ],
                   ],
-                  if (box.maxWidth > 400 * scale) ...[
-                    const SizedBox(width: 14),
-                    CustomPaint(
-                      size: const Size(28, 18),
-                      painter: _Vents(color.withValues(alpha: 0.22)),
-                    ),
-                  ],
-                ],
-              ),
-            );
-          },
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
   }
+}
+
+/// The ring around the place that is open, outside that of the focus.
+class _OpenRing extends CustomPainter {
+  const _OpenRing(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) => canvas.drawRRect(
+    RRect.fromRectAndRadius(
+      (Offset.zero & size).inflate(6.5),
+      const Radius.circular(Corner.slab + 6.5),
+    ),
+    stroke(color, 3),
+  );
+
+  @override
+  bool shouldRepaint(_OpenRing old) => color != old.color;
 }
 
 /// One of the two lights of a drive: out when FriDrive cannot use it.
@@ -400,14 +458,24 @@ class _Room extends StatelessWidget {
       SizedBox(
         width: width,
         height: 4,
-        child: CustomPaint(
-          painter: _Meter(
-            total == 0 ? 0 : (1 - free / total).clamp(0, 1).toDouble(),
-            color,
-          ),
-        ),
+        child: RoomBar((free: free, total: total), color),
       ),
     ],
+  );
+}
+
+/// How much of a disk is used, as a bar.
+class RoomBar extends StatelessWidget {
+  const RoomBar(this.room, this.color, {super.key});
+  final ({int free, int total}) room;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    painter: _Meter(
+      room.total == 0 ? 0 : (1 - room.free / room.total).clamp(0, 1).toDouble(),
+      color,
+    ),
   );
 }
 
@@ -419,7 +487,13 @@ class _Meter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     void bar(double width, Color color) => canvas.drawRRect(
-      RRect.fromLTRBR(0, 0, width, size.height, const Radius.circular(2)),
+      RRect.fromLTRBR(
+        0,
+        0,
+        width,
+        size.height,
+        Radius.circular(size.height / 2),
+      ),
       Paint()..color = color,
     );
     bar(size.width, color.withValues(alpha: 0.26));

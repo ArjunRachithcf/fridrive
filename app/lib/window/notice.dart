@@ -23,7 +23,7 @@ enum Tone {
 }
 
 class Notice {
-  const Notice(this.tone, this.title, this.details, {this.at});
+  const Notice(this.tone, this.title, this.details, {this.at, this.place});
 
   final Tone tone;
   final String title;
@@ -33,6 +33,9 @@ class Notice {
 
   /// Where the person can do something about it in this app.
   final Section? at;
+
+  /// Which one, where that is a place, by its `Place.id`.
+  final String? place;
 }
 
 /// [count] of [one], as `1 file` or `1,204 files`.
@@ -189,6 +192,10 @@ class Names {
     (StoreKind.other, _) => 'a place this app does not know',
   };
 
+  /// The place [store] is, by its `Place.id`: a Vault is its Device.
+  String? place(StoreStatus store) =>
+      store.kind == StoreKind.vault ? store.device ?? _live.self : store.id;
+
   /// A Store in a word or two.
   String shortStore(StoreStatus store) => switch (store.kind) {
     StoreKind.localDisk =>
@@ -249,6 +256,7 @@ List<Notice> notices(Live live, DateTime now) {
             remedy(failing, store),
           ],
           at: Section.places,
+          place: names.place(store),
         ),
     ...problems.where((n) => n.tone != Tone.trouble),
     if (status.questions > 0)
@@ -393,6 +401,7 @@ Notice _heldBack(String key, HeldBack why, Names names, {bool here = false}) {
       HeldBack.other => ['Update FriDrive here to see why.'],
     },
     at: Section.places,
+    place: key,
   );
 }
 
@@ -545,6 +554,7 @@ Notice _alert(
         : store != null
         ? Section.places
         : null,
+    place: store == null ? null : names.place(store),
   );
 }
 
@@ -643,5 +653,6 @@ Notice _problem(Problem problem, Names names) {
     title,
     details,
     at: problem.device == null ? null : Section.places,
+    place: problem.device,
   );
 }

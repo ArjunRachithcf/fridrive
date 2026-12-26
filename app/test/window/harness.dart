@@ -13,6 +13,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
+import 'package:fridrive/look/alp.dart';
 import 'package:fridrive/look/tokens.dart';
 import 'package:fridrive/window/app.dart';
 import 'package:fridrive/window/bar.dart';
@@ -858,6 +859,21 @@ extension Shown on WidgetTester {
     await tapOn(find.text('Copy the ticket'));
     await look('an invite copied');
     await tapOn(find.text('Hide it'));
+    await look('an invite hidden');
+    await tapOn(find.text('Close'));
+    for (final name in [
+      'laptop',
+      'device number 1',
+      'device number 3',
+      'disk 1 with a long name',
+      'disk 3 with a long name',
+      'Proton Drive, /my-files/FriDrive 0',
+    ]) {
+      await tapOn(
+        find.descendant(of: find.byType(Alp), matching: find.text(name)),
+      );
+      await look('$name, open');
+    }
     calls.cost_ = costing(
       copies: 1204,
       versions: 12,
@@ -869,10 +885,19 @@ extension Shown on WidgetTester {
         {'store': 'y', 'kind': 'proton', 'folder': '/my-files/FriDrive'},
       ],
     );
-    await tapOn(find.text('Remove…').first);
+    await tapOn(
+      find.descendant(
+        of: find.byType(Alp),
+        matching: find.text('device number 1'),
+      ),
+    );
+    await tapOn(find.text('Remove for good…'));
     await look('what removing one costs');
     await enterText(find.byType(EditableText), 'yes');
+    await look('a yes typed too soon');
     await pump(const Duration(seconds: 2));
+    await enterText(find.byType(EditableText), 'yes');
+    await pump();
     await look('a device to be removed');
     await tapOn(find.text('Cancel'));
     await tapOn(find.text('Rename').first);
@@ -918,13 +943,17 @@ extension Shown on WidgetTester {
     await pumpAndSettle();
     await look('one device alone');
     calls.failing.add(refused('same_disk'));
-    await tapOn(find.text('Add a disk…'));
+    await look('a place that is gone');
+    await tapOn(find.text('Add a place for copies'));
+    await look('a place to add');
+    await tapOn(find.text('A disk'));
     await enterText(find.byType(EditableText), '/media/far');
     await tapOn(find.text('Add'));
     await pump(const Duration(seconds: 2));
     await look('a disk to add');
     await tapOn(find.text('Cancel'));
-    await tapOn(find.text('Add Proton Drive…'));
+    await tapOn(find.text('Add a place for copies'));
+    await tapOn(find.text('Proton Drive'));
     await look('Proton Drive to add');
     await tapOn(find.text('Add'));
     calls.started.last.fails(refused('signed_out'));

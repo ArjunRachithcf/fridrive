@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 16;
-const oldestProtocol = 16;
+const protocolVersion = 17;
+const oldestProtocol = 17;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
