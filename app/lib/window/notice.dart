@@ -410,6 +410,8 @@ Notice? _unchecked(
           'whole. It does not count $them until it can.',
       'If there is a copy in another place, FriDrive makes a new one from it '
           'after a day. Leave what is there as it is: it may still be good.',
+      'If something was deleted from there, put it back, for example from the '
+          'trash of Proton Drive: FriDrive may then be able to check again.',
       saveAgain,
     ],
   );

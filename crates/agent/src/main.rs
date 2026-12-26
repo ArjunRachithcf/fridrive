@@ -574,7 +574,9 @@ impl Agent {
                             "the Catalog Copy there that says which packs they need does not \
                              read ({}). Such Copies do not count until it does; what the Rule lacks \
                              without them is copied again after a day, from another Copy where \
-                             there is one. Nothing there is deleted",
+                             there is one. Nothing there is deleted. If something was deleted \
+                             from that Store, as into Proton Drive's trash, putting it back may \
+                             end this",
                             unchecked.why
                         ),
                         store: Some(s.store.to_string()),

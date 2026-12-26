@@ -2380,8 +2380,9 @@ fn next_step(alert: &Alert, status: &Status) -> String {
         }
         // Nothing to run: what helps is to keep what is there.
         (AlertKind::CopiesUnchecked, _) => {
-            ". Keep the Store as it is. If you still have a file that `fri rules` lists as \
-             short, save it again in its folder"
+            ". Keep what is in the Store, and put back what was deleted from it, as from Proton \
+             Drive's trash. If you still have a file that `fri rules` lists as short, save it \
+             again in its folder"
                 .into()
         }
         (AlertKind::StoreUnreached, Some(store)) => {
