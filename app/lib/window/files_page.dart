@@ -15,9 +15,9 @@ import 'notice.dart';
 import 'section.dart';
 import 'work.dart';
 
-/// Files: the Library, or what a search finds in it, or the Trash; and beside
-/// it the File picked. Where there is no room for both, the File opened takes
-/// the place of the list.
+/// Files: the Library, or what a search finds in it, or the Trash, or what is
+/// out of reach; and beside it the File picked. Where there is no room for
+/// both, the File opened takes the place of the list.
 class FilesPage extends StatefulWidget {
   const FilesPage({
     super.key,
@@ -50,8 +50,13 @@ class _FilesPageState extends State<FilesPage> {
   Work get _work => widget.work;
   Picked get _picked => _work.picked;
   FocusNode get _field => _work.search.focus;
+  bool get _library => _work.files == FilesView.library;
   bool get _trash => _work.files == FilesView.trash;
-  Found get _found => _trash ? _work.trash : _work.found;
+  Found get _found => switch (_work.files) {
+    FilesView.library => _work.found,
+    FilesView.trash => _work.trash,
+    FilesView.unreached => _work.unreached,
+  };
 
   @override
   void initState() {
@@ -64,7 +69,7 @@ class _FilesPageState extends State<FilesPage> {
       if (!mounted) return;
       _read();
       // Where typing goes, unless a File is looked at.
-      if (!_work.opened.value && !_trash) _field.requestFocus();
+      if (!_work.opened.value && _library) _field.requestFocus();
     });
   }
 
@@ -87,7 +92,7 @@ class _FilesPageState extends State<FilesPage> {
   /// Reads what is listed, if it was not yet.
   void _read() {
     if (_found.answered == null && _found.failure == null) {
-      _found.ask(_trash ? '' : _work.search.text.text);
+      _found.ask(_library ? _work.search.text.text : '');
     }
   }
 
@@ -246,7 +251,11 @@ class _FilesPageState extends State<FilesPage> {
           Align(
             alignment: Alignment.centerLeft,
             child: WordButton(
-              _trash ? 'Back to the Trash' : 'All files',
+              switch (_work.files) {
+                FilesView.library => 'All files',
+                FilesView.trash => 'Back to the Trash',
+                FilesView.unreached => 'Back to those out of reach',
+              },
               icon: Shapes.left,
               quiet: true,
               onPress: _leave,
@@ -380,17 +389,22 @@ class _FilesPageState extends State<FilesPage> {
   };
 
   Widget _tools(BuildContext context) {
-    final trashed = widget.live.status.trashed;
-    final whats = [
-      'Library',
-      if (trashed == 0) 'Trash' else 'Trash ${grouped(trashed)}',
-    ];
+    final status = widget.live.status;
+    String many(String what, int count) =>
+        count == 0 ? what : '$what ${grouped(count)}';
+    final views = {
+      FilesView.library: 'Library',
+      FilesView.trash: many('Trash', status.trashed),
+      // Kept while it is looked at, though the last one is back.
+      if (status.unreached != null || _work.files == FilesView.unreached)
+        FilesView.unreached: many('Out of reach', status.unreached?.files ?? 0),
+    };
+    final whats = [...views.values];
     const hows = ['Pages', 'List'];
     final what = Tabs(
       whats,
-      at: _trash ? 1 : 0,
-      onPick: (at) =>
-          _work.showFiles(at == 1 ? FilesView.trash : FilesView.library),
+      at: _work.files.index,
+      onPick: (at) => _work.showFiles(FilesView.values[at]),
     );
     final how = Tabs(
       hows,
@@ -442,6 +456,9 @@ class _FilesPageState extends State<FilesPage> {
           'deleted first';
     }
     if (!found.current) return found.failure == null ? 'Looking…' : '';
+    if (_work.files == FilesView.unreached) {
+      return '${_many(found)} with a version no device reaches a copy of';
+    }
     return found.query.isEmpty
         ? '${counted(status.files - status.trashed, 'file')}'
               '${status.devices > 1 ? ' on all your devices' : ''}, newest '
@@ -466,6 +483,10 @@ class _FilesPageState extends State<FilesPage> {
       Found(current: false) => (
         _trash ? 'Looking in the Trash…' : 'Looking…',
         '',
+      ),
+      _ when _work.files == FilesView.unreached => (
+        'Nothing is out of reach',
+        'A device of your library reaches a copy of every version.',
       ),
       _ when _trash => (
         'The Trash is empty',

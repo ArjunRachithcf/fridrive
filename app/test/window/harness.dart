@@ -327,7 +327,10 @@ class FakeCalls implements AgentCalls {
   /// Set, `versions` answers once this completes.
   Completer<void>? holdVersions;
 
-  final asked = <({String query, String? after, int limit, bool trashed})>[];
+  final asked =
+      <
+        ({String query, String? after, int limit, bool trashed, bool unreached})
+      >[];
   final started = <FakeOperation>[];
 
   Future<ShortFiles> Function({String? after, required int limit})? short;
@@ -381,14 +384,22 @@ class FakeCalls implements AgentCalls {
     String? after,
     required int limit,
     bool trashed = false,
+    bool unreached = false,
   }) async {
-    asked.add((query: query, after: after, limit: limit, trashed: trashed));
+    asked.add((
+      query: query,
+      after: after,
+      limit: limit,
+      trashed: trashed,
+      unreached: unreached,
+    ));
     // As it was when asked, the newest first; those of one time as they are.
     final all = [
       for (final file in trashed ? trash : files_)
         if (FileEntry.fromJson(file).path.display
-            .toLowerCase()
-            .contains(query.toLowerCase()))
+                .toLowerCase()
+                .contains(query.toLowerCase()) &&
+            (!unreached || file['unreached'] != null))
           file,
     ];
     int time(Json file) =>

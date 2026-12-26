@@ -590,7 +590,12 @@ class _Now extends StatelessWidget {
       ? Tone.trouble
       : status.filesShort > 0
       ? Tone.waiting
-      : status.rule == null || status.files == 0 || status.copiesUnsure
+      : (status.unreached?.newest ?? 0) > 0
+      ? Tone.trouble
+      : status.rule == null ||
+            status.files == 0 ||
+            status.copiesUnsure ||
+            status.unreached != null
       ? Tone.quiet
       : Tone.good;
 

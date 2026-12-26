@@ -553,6 +553,56 @@ void main() {
     expect(gone.reason, Reason.noSuchDevice);
   });
 
+  test('what only a Device removed held is out of reach, and is back once it '
+      'is saved here', () async {
+    final agent = await started();
+    final link = AgentLink(agent.socket);
+    addTearDown(link.dispose);
+    final here = await connect(agent);
+    await here.call('init');
+    await until<Live>(link, (s) => s.status.rule != null);
+    // One Copy is enough, so this Device makes none of its own.
+    const one = Rule(1, 1, 0);
+    await link.setRule(one, await link.ruleEffect(one));
+
+    final there = await connect(await started());
+    final ticket = (await link.invite()).ticket;
+    final code = (await there.call('join', {'ticket': ticket}) as Json)['code'];
+    await here.call('approve', {'code': code});
+    await there.call('join_finish');
+    final watched = shortFolder();
+    final folder = watched.resolveSymbolicLinksSync();
+    File('$folder/lake.txt').writeAsStringSync('by the lake');
+    await there.call('add', {'folder': folder});
+    final joined = await until<Live>(
+      link,
+      (s) =>
+          s.status.files == 1 &&
+          s.status.filesShort == 0 &&
+          s.devices.length == 2,
+    );
+    expect(joined.status.unreached, isNull);
+    Future<List<FileEntry>> listed() async =>
+        (await link.files(query: '', limit: 9, unreached: true)).files;
+    expect(await listed(), isEmpty);
+
+    final key = joined.devices.last.key;
+    final cost = await link.cost(CostOf.device, key);
+    await link.removeDevice(key, cost);
+    final live = await until<Live>(link, (s) => s.status.unreached != null);
+    final out = live.status.unreached!;
+    expect((out.files, out.newest, out.newestGone), (1, 1, 1));
+    expect(cost.versionsUnreached, out.versions);
+    expect(live.status.filesShort, 0);
+    final file = (await listed()).single;
+    expect((file.newestUnreached, file.unreached), (true, 1));
+    expect((await link.versions(file.id)).versions.single.unreached, isEmpty);
+
+    await here.call('add', {'folder': folder});
+    await until<Live>(link, (s) => s.status.unreached == null);
+    expect(await listed(), isEmpty);
+  });
+
   test('a disk is added, its room said, and it is removed at its cost, and '
       'Proton Drive is added once signed in', () async {
     final agent = await started();

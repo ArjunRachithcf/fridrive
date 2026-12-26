@@ -16,7 +16,7 @@ use fridrive_protocol::{
     Media, Need, Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem,
     ProblemKind, REMOVAL_START, Reason, Refuse, Restored, Review, RpcError, Rule, SamePathAnswer,
     SetRule, ShortFile, SkippedEntry, SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry,
-    StoreStatus, Unmeetable, Watched, home, proton_cli, socket_path,
+    StoreStatus, Unmeetable, Unreached, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -138,12 +138,13 @@ commands:
                  3650. The
                  wait lets a Catalog restored from a backup show itself
                  first; `never` keeps them for good
-  files [--newest] [<text>]
+  files [--newest | --unreached] [<text>]
                  list every File in the Library, whichever Device saved
                  it, or only those whose path holds <text>, whatever its
                  case; a Placeholder's contents are not on this Device yet.
                  By path, or with --newest by when each changed, the last
-                 first
+                 first; with --unreached only those with a Version no Device
+                 reaches a Copy of any more
   get <file> [<to>]
                  write the newest Version of a File, as `fri files` lists
                  it, to <to> (by default its name in this folder), never
@@ -286,8 +287,12 @@ fn main() {
         Some("rules") if args.len() == 1 => runtime.block_on(rules()),
         Some("old-chunks") if args.len() <= 2 => runtime.block_on(old_chunks(args.get(1))),
         Some("rules") => runtime.block_on(set_rule(&args[1..])),
-        Some("files") if args.len() <= 3 && args.get(1).is_some_and(|a| a == "--newest") => {
-            runtime.block_on(newest_files(args.get(2).map(String::as_str)))
+        Some("files")
+            if args.len() <= 3
+                && (args.get(1)).is_some_and(|a| a == "--newest" || a == "--unreached") =>
+        {
+            let unreached = args[1] == "--unreached";
+            runtime.block_on(newest_files(args.get(2).map(String::as_str), unreached))
         }
         Some("files") if args.len() <= 2 => {
             runtime.block_on(files(args.get(1).map(String::as_str)))
@@ -1795,14 +1800,19 @@ async fn files(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The Files a page at a time, each printed as it is read: the first of a
+/// The Files, or only those with a Version out of reach (and then those in the
+/// Trash too), a page at a time, each printed as it is read: the first of a
 /// large Library are there at once.
-async fn newest_files(text: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+async fn newest_files(
+    text: Option<&str>,
+    unreached: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let mut agent = Client::connect(&socket_path(&home()?)).await?;
     let mut asked = ListFiles {
         query: text.map(str::to_owned),
         newest: true,
+        unreached,
         ..ListFiles::default()
     };
     let mut out = std::io::stdout().lock();
@@ -1819,11 +1829,17 @@ async fn newest_files(text: Option<&str>) -> Result<(), Box<dyn std::error::Erro
             none = false;
         }
         match page.next {
-            Some(next) => asked.after = Some(next),
+            None if unreached && !asked.trashed => {
+                asked.after = None;
+                asked.trashed = true;
+            }
             None => break,
+            next => asked.after = next,
         }
     }
-    if none {
+    if none && unreached {
+        println!("Every Version of them has a Copy that a Device reaches");
+    } else if none {
         print!("{}", no_files(text));
     }
     Ok(())
@@ -1840,6 +1856,11 @@ fn file_line(file: &FileEntry) -> String {
     let mut line = format!("{:>12} bytes  {}", file.size, file.path.display());
     if file.placeholder {
         line.push_str("  (Placeholder)");
+    }
+    if file.newest_unreached {
+        line.push_str("  (no Device reaches a Copy)");
+    } else if file.unreached > 0 {
+        line.push_str("  (no Device reaches a Copy of an older Version)");
     }
     line.push('\n');
     line
@@ -2002,6 +2023,9 @@ fn render_versions(file: &FileVersions) -> String {
         }
         if i + 1 == file.versions.len() {
             out.push_str("  (newest)");
+        }
+        if version.unreached.is_some() {
+            out.push_str("  (no Device reaches a Copy)");
         }
         out.push('\n');
     }
@@ -2434,6 +2458,9 @@ fn render(status: &Status) -> String {
             next_step(alert, status)
         ));
     }
+    if let Some(unreached) = &status.unreached {
+        render_unreached(&mut out, unreached);
+    }
     match status.questions {
         0 => {}
         1 => out.push_str("Review:   1 question waiting; `fri review` shows it\n"),
@@ -2474,6 +2501,54 @@ fn render(status: &Status) -> String {
     }
     render_rule_status(&mut out, status);
     out
+}
+
+/// The Versions no Device reaches a Copy of, which is not to wait for it, with
+/// what brings them back, if anything does.
+fn render_unreached(out: &mut String, unreached: &Unreached) {
+    let versions = |n: u64| match n {
+        1 => "1 Version".to_owned(),
+        n => format!("{n} Versions"),
+    };
+    let files = |n: u64| match n {
+        1 => "1 File".to_owned(),
+        n => format!("{n} Files"),
+    };
+    let of = match unreached.newest {
+        0 => "older ones, not the newest of any File".to_owned(),
+        n if n == unreached.files => format!("the newest of {} among them", files(n)),
+        n => format!("the newest of {} among them, the others older", files(n)),
+    };
+    out.push_str(&format!(
+        "No Copy:  no Device reaches a Copy of {} of {} ({of});\n  \
+         FriDrive cannot make their Copies again by itself; `fri files --unreached` lists them\n",
+        versions(unreached.versions),
+        files(unreached.files)
+    ));
+    let held = unreached.versions - unreached.gone;
+    if held > 0 {
+        out.push_str(&format!(
+            "  {}: a Store below, whose Device was removed, holds {}; once a Device takes it \
+             over, {} again\n",
+            versions(held),
+            if held == 1 { "it" } else { "them" },
+            if held == 1 { "it counts" } else { "they count" },
+        ));
+    }
+    if unreached.gone > 0 {
+        out.push_str(&format!(
+            "  {}: in no Store any more",
+            versions(unreached.gone)
+        ));
+        if unreached.newest_gone > 0 {
+            out.push_str(&format!(
+                "; {} of them the newest of a File: if you still have such a file, save it \
+                 again at the same path in a watched folder",
+                unreached.newest_gone
+            ));
+        }
+        out.push('\n');
+    }
 }
 
 /// The line saying how many Versions let go, and pieces no Version
@@ -2710,6 +2785,10 @@ fn render_rule_status(out: &mut String, status: &Status) {
         return;
     }
     let more = "; `fri rules` lists them all";
+    if status.files_short == 0 && status.unreached.is_some() {
+        out.push_str(" (met, but for the Versions above that have no Copy in reach)\n");
+        return;
+    }
     render_short(out, rule, status.files_short, &status.short, more);
 }
 

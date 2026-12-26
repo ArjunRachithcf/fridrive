@@ -934,12 +934,10 @@ async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch
         std::fs::remove_file(pack).unwrap();
     }
     until_lost(&mut t.client, &t.tax, &t.id, &t.disks[1]).await;
-    let status = status_until(&mut t.client, |s| s.files_short == 1).await;
-    assert_eq!(
-        (&status.short[0].path, status.short[0].copies),
-        (&t.tax, 0),
-        "{status:#?}"
-    );
+    let status = status_until(&mut t.client, |s| s.unreached.is_some()).await;
+    let unreached = status.unreached.unwrap();
+    assert_eq!((unreached.versions, unreached.gone), (1, 1));
+    assert_eq!((status.files_short, unreached.newest_gone), (0, 1));
 }
 
 /// A lost Device's second disk, not given to the recovery: once the Device
@@ -991,6 +989,7 @@ async fn a_disk_taken_over_from_a_removed_device_after_a_recovery_counts_only_wh
     let store = disk_in(&status, &other).unwrap();
     assert!(store.device_removed);
     assert_eq!((store.copies_unreached, status.files_short), (2, 2));
+    assert_eq!(status.unreached, None, "the first disk holds them");
 
     // Nobody tells the Agent what is gone from the disk it adds.
     for pack in &packs {

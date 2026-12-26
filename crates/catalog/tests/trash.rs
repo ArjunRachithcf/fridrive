@@ -109,6 +109,7 @@ fn trash(catalog: &Catalog) -> Vec<(PathBuf, FileId)> {
         query: None,
         trashed: true,
         newest: false,
+        unreached: false,
         most: 100,
         within: usize::MAX,
     };

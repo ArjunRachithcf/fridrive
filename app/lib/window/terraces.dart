@@ -99,12 +99,21 @@ class _PlacesAlpState extends State<PlacesAlp> {
     final status = widget.live.status;
     final short = status.filesShort;
     final cows = min(5, max(status.files, short));
-    if (short > 0 && !status.ruleCatchingUp) {
+    // What no Device reaches is on no way home.
+    final out = status.ruleCatchingUp ? 0 : status.unreached?.newest ?? 0;
+    if ((short > 0 || out > 0) && !status.ruleCatchingUp) {
       return Herd(
         cows,
-        climbed: 1 - short / _setOut,
-        says: '${grouped(short)} ${Way.of(status).words}',
+        climbed: short == 0 ? 0 : 1 - short / _setOut,
+        says: [
+          if (short > 0) '${grouped(short)} ${Way.of(status).words}',
+          if (out > 0) '${grouped(out)} out of reach',
+        ].join(', '),
+        wrong: out > 0,
       );
+    }
+    if (cows > 0 && _newestAreHome(status)) {
+      return Herd.home(cows, says: 'Newest versions home');
     }
     return cows == 0 || !haveTheirCopies(status)
         ? Herd(cows)
@@ -178,6 +187,13 @@ enum Way {
 
 /// Whether it is known that every File has the Copies the Rule asks for.
 bool haveTheirCopies(Status status) =>
+    _nothingWaits(status) && status.unreached == null;
+
+/// The same of the newest Version of each, while older ones are out of reach.
+bool _newestAreHome(Status status) =>
+    _nothingWaits(status) && status.unreached?.newest == 0;
+
+bool _nothingWaits(Status status) =>
     status.rule != null &&
     status.filesShort == 0 &&
     !status.ruleCatchingUp &&

@@ -139,6 +139,15 @@ StatusLine _live(Live live, DateTime now) {
   final troubles = count(Tone.trouble);
   final waiting = count(Tone.waiting);
   final (short, tone) = switch (status) {
+    // Named where it is all that is wrong.
+    Status(:final unreached?)
+        when troubles == 1 && outOfReach(status, Names(live)) != null =>
+      (
+        unreached.newest > 0
+            ? '${counted(unreached.newest, 'file')} out of reach'
+            : 'Older versions out of reach',
+        Tone.trouble,
+      ),
     _ when troubles > 0 => (counted(troubles, 'problem'), Tone.trouble),
     _ when status.asking(now).isNotEmpty => (
       'A device wants to join',
@@ -224,9 +233,19 @@ String _headline(Status status) {
   final short = status.filesShort;
   if (status.ruleCatchingUp) return 'Catching up with your other devices';
   if (status.files == 0 && short == 0) return 'No files yet';
+  final unreached = status.unreached;
+  if (unreached != null && unreached.newest > 0) {
+    return unreached.newest >= status.files - status.trashed
+        ? 'Your files are out of reach'
+        : '${grouped(unreached.newest)} of your files '
+              '${unreached.newest == 1 ? 'is' : 'are'} out of reach';
+  }
   if (status.rule == null) return 'No number of copies is set';
   if (status.copiesUnsure) return 'Your files may be short of copies';
   final partly = _keepsNotAll(status);
+  if (short == 0 && unreached != null) {
+    return 'The newest version of every file has its copies';
+  }
   if (short == 0) {
     return partly
         ? 'All files kept so far have their copies'
@@ -234,6 +253,10 @@ String _headline(Status status) {
   }
   if (short >= status.files) {
     return 'Your files do not have all their copies yet';
+  }
+  if (unreached != null) {
+    return '${counted(short, 'file')} ${short == 1 ? 'does' : 'do'} not have '
+        'all ${short == 1 ? 'its' : 'their'} copies yet';
   }
   return partly
       ? 'All but ${grouped(short)} of the files kept so far have their copies'
@@ -249,6 +272,16 @@ List<String> _copies(Status status) => [
     ruleInWords(rule)
   else
     'Choose under Rules how many copies each file should have.',
+  if (status.unreached case final unreached? when !status.ruleCatchingUp)
+    if (unreached.newest > 0)
+      'No device of your library reaches a copy of '
+          '${unreached.newest == 1 ? 'it' : 'them'} any more.'
+    else
+      '${counted(unreached.versions, 'older version')} of '
+          '${counted(unreached.files, 'file')} '
+          '${unreached.versions == 1 ? 'is' : 'are'} out of reach'
+          '${unreached.gone == unreached.versions ? ' for good: no place '
+                    'holds a copy any more' : ''}.',
   if (_keepsNotAll(status)) 'Some changes are not kept now.',
 ];
 

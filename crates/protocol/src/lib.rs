@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 18;
+pub const OLDEST_PROTOCOL: u32 = 19;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -825,7 +825,8 @@ pub struct Cost {
     /// How many Versions have no Copy left that a Device reaches, and of how
     /// many Files: those lost, and those whose only Copies left are in
     /// `stores` of a Device removed. FriDrive cannot make their Copies again;
-    /// they count again once another Device adds the Store.
+    /// they count again once another Device adds the Store. After the step
+    /// `Status::unreached` holds them.
     pub versions_unreached: u64,
     pub files_unreached: u64,
     /// How many other Files that meet the Rule now fall short of it, until
@@ -1082,6 +1083,8 @@ pub struct Answered {
 /// a Version that syncs in late where it was saved, which can be anywhere: a
 /// client past that place gets it only once it reads from the start again. The
 /// other Files neither repeat nor shift.
+/// `unreached` keeps only the Files with a Version out of reach
+/// (`Status::unreached`).
 ///
 /// `ids` asks for those Files alone, in the Trash or not, in the order given
 /// and at most `PAGE_MOST`, with none of the others but `after` and `limit`:
@@ -1106,6 +1109,8 @@ pub struct ListFiles {
     pub trashed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreached: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<String>,
 }
@@ -1144,6 +1149,12 @@ pub struct FileEntry {
     /// When it went to the Trash, likewise, if it is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_ms: Option<u64>,
+    /// How many of its Versions are out of reach (`Status::unreached`), and
+    /// whether its newest is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreached: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub newest_unreached: bool,
 }
 
 /// Parameters of the `get` call: write the newest Version of the File at
@@ -1392,7 +1403,8 @@ pub struct RuleEffect {
     pub unmeetable: Option<Unmeetable>,
     /// How many Files would be short of it, as `Status::files_short`, and
     /// how many Copies at least they need to meet it, whether there is a
-    /// Store for each or not. Both move by themselves as Copies are made.
+    /// Store for each or not; what is out of reach needs none. Both move by
+    /// themselves as Copies are made.
     pub files_short: u64,
     pub copies_short: u64,
     /// The Copies that Vaults kept only as no other Store could
@@ -1889,6 +1901,11 @@ pub struct VersionEntry {
     /// cannot `get` a Version by its id either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stores: Option<Vec<String>>,
+    /// Set when it is out of reach (`Status::unreached`): the Stores of Devices
+    /// removed that hold it, by id, each of which counts again once a Device
+    /// adds it; none when nothing holds it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Vec<String>>,
 }
 
 /// Parameters of the `restore` call: bring back a Version of the File at
@@ -2294,9 +2311,11 @@ pub struct Status {
     /// instead of listing every File as short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeetable: Option<Unmeetable>,
-    /// How many Files have a Version short of the Rule: of Copies, kinds
-    /// of media or offsite Copies; the Rule is met when there are none. A
-    /// File just saved counts until its pack closes and is copied, up to
+    /// How many Files have a Version short of the Rule that waits: of
+    /// Copies, kinds of media or offsite Copies. A Version in `unreached` is
+    /// not among them, as nothing makes its Copies meanwhile, though its File
+    /// is while another Version of it waits; the Rule is met when there are
+    /// none of either. A File just saved counts until its pack closes and is copied, up to
     /// the Agent's pack wait (5 minutes): it really has only the Vault's
     /// Copy until then.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -2305,6 +2324,9 @@ pub struct Status {
     /// first short Versions were recorded; `short_files` lists them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub short: Vec<ShortFile>,
+    /// The Versions with no Copy left that a Device reaches, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreached: Option<Unreached>,
     /// How many questions wait in the Review queue; `review` lists them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub questions: u64,
@@ -2358,6 +2380,43 @@ pub struct Status {
     /// differs.
     #[serde(default)]
     pub events_run: String,
+}
+
+/// The Versions with no Copy left that a Device of the Library reaches, which
+/// is not to say that they wait: FriDrive cannot make their Copies again by
+/// itself. They come about as a Device is removed, a Store is retired or a Copy
+/// is found damaged; `Cost::versions_unreached` says before how many a step
+/// adds. A Store unplugged and a Device asleep still reach theirs.
+/// `ListFiles::unreached` lists the Files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreached {
+    pub versions: u64,
+    /// How many Files they are of, those in the Trash too.
+    pub files: u64,
+    /// How many of `Status::files_short` are among `files`, as another Version
+    /// of theirs waits.
+    pub waiting: u64,
+    /// How many Files, those in the Trash left out, have their newest Version
+    /// among these: what is lost of the others is older.
+    pub newest: u64,
+    /// The Stores of Devices removed that hold some of them, which count again
+    /// once a Device adds the Store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<HeldThere>,
+    /// How many Versions no such Store holds either: nothing brings them back,
+    /// but a file with their very contents saved at their File's path again.
+    pub gone: u64,
+    /// How many of `newest` are among `gone`.
+    pub newest_gone: u64,
+}
+
+/// How many of the Versions out of reach a Store holds (`Unreached`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldThere {
+    /// Its id (`StoreStatus::id`).
+    pub store: String,
+    /// A Version can be in several.
+    pub versions: u64,
 }
 
 /// Something added that is not fully watched, or another thing wrong on

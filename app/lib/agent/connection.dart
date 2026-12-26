@@ -152,18 +152,20 @@ class AgentConnection {
 
   /// A page of the Files whose path holds [query], those changed last first;
   /// or, [trashed], of those among them in the Trash, the ones deleted last
-  /// first.
+  /// first; or, [unreached], only those with a Version out of reach.
   Future<FileList> files({
     required String query,
     String? after,
     required int limit,
     bool trashed = false,
+    bool unreached = false,
   }) => _reads(
     call('files', {
       'query': query,
       'after': ?after,
       'limit': limit,
       if (trashed) 'trashed': true,
+      if (unreached) 'unreached': true,
       'newest': true,
     }, callTimeout),
     FileList.fromJson,

@@ -69,6 +69,7 @@ class SectionPage extends StatelessWidget {
         onPick: work.showHistory,
         onGo: work.go,
         onPlace: work.showPlace,
+        onUnreached: () => work.showFiles(FilesView.unreached),
       ),
       // There is nothing to show while the Agent or the Library is not there.
       _ => WindowState(state: state, line: line),

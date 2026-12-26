@@ -39,7 +39,9 @@
 //! A file is read only when its size, modified time or change time (ctime)
 //! differ from when it was last looked at, and reading it records a Version
 //! only when its contents differ from its last one, and from the one it held
-//! here: a mere touch of an older one is no edit. A file that changed in
+//! here: a mere touch of an older one is no edit. The one it holds gets a Copy
+//! in this Vault again if no Device reached one any more (#391): so a file
+//! saved again brings it back. A file that changed in
 //! the last `QUIET` is still being written; it is read once it stops, so a
 //! long download is stored once, not again every few seconds. Watching
 //! resumes when the Agent restarts; the first scan reads nothing that is
@@ -131,8 +133,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileAt, FileId, Get, HeldIn, Joined, Origin, StoreId, VersionId,
-    Versions,
+    Catalog, DeviceId, Fact, FileAt, FileId, Get, HeldIn, Joined, Origin, OutOfReachOf, StoreId,
+    VersionId, Versions,
 };
 use fridrive_protocol::{Next, ProblemKind, Reason, Restored, RpcError, SkippedEntry, SkippedKind};
 use fridrive_vault::{FileKey, Vault};
@@ -2126,9 +2128,20 @@ impl Source {
             self.remember(file, path, stat, volume, Some(version))?;
             return Ok(Settled::Yes);
         };
-        // Read again unchanged: a Version recorded by the write that first
-        // stored it, so this one keeps nothing.
-        written.discard();
+        let out = (self.catalog.read(OutOfReachOf(file))).map_err(|e| e.to_string())?;
+        match version.filter(|version| out.iter().any(|(v, _)| v == version)) {
+            // No Device reached a Copy of it any more: this is one.
+            Some(version) => {
+                written.recorded(version);
+                facts.push(Fact::CopyAdded {
+                    version,
+                    store: self.vault_store,
+                });
+            }
+            // Read again unchanged: a Version recorded by the write that first
+            // stored it, so this one keeps nothing.
+            None => written.discard(),
+        }
         self.record(facts)?;
         self.remember(file, path, stat, volume, version)?;
         Ok(Settled::Yes)

@@ -12,10 +12,12 @@
 
 mod apply;
 mod log;
+mod reach;
 mod rewind;
 mod standing;
 
 pub use log::{Frontier, Heads, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
+pub use reach::{OutOfReach, OutOfReachOf, OutOfReachWithout, Unreachable};
 
 use standing::Standing;
 
@@ -1075,7 +1077,8 @@ impl sealed::Run for Files {
 /// queue asks about them); or `newest` first, by when each one's newest
 /// Version was recorded, one without any last, and those of one moment by
 /// path. With `trashed`, the Files in the Trash instead, each at the path it
-/// kept, the `newest` being the one deleted last.
+/// kept, the `newest` being the one deleted last. With `unreached`, only those
+/// of them with a Version out of reach (`OutOfReach`).
 ///
 /// It looks at `within` Files at most, so that a query that fits few never
 /// keeps the Catalog from others for long: `FilesPart::next` is where to go
@@ -1085,6 +1088,7 @@ pub struct FilesFrom {
     pub query: Option<String>,
     pub trashed: bool,
     pub newest: bool,
+    pub unreached: bool,
     pub most: usize,
     pub within: usize,
 }
@@ -1119,6 +1123,9 @@ impl sealed::Run for FilesFrom {
             next: None,
         };
         let mut looked = 0;
+        let mut out = db.prepare_cached(
+            "SELECT 1 FROM out_of_reach INDEXED BY out_of_reach_by_file WHERE file = ?1",
+        )?;
         // Whether there is room for more.
         let mut walk = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<bool> {
             let mut stmt = db.prepare_cached(sql)?;
@@ -1135,6 +1142,7 @@ impl sealed::Run for FilesFrom {
                 let path = PathBuf::from(OsString::from_vec(row.get(2)?));
                 if (query.as_deref())
                     .is_none_or(|q| path.to_string_lossy().to_lowercase().contains(q))
+                    && (!self.unreached || out.exists([file.0.as_slice()])?)
                 {
                     part.files.push(Listed {
                         file,
@@ -2762,6 +2770,7 @@ impl Catalog {
         )?;
         // For `FilesFrom`, the newest first; once every column is there.
         list(&conn)?;
+        reach::keep(&conn)?;
         // A Catalog made before the change log: log what it holds.
         let has_records: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM devices) OR EXISTS (SELECT 1 FROM files)

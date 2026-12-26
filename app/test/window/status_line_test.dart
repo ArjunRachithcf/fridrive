@@ -56,6 +56,98 @@ void main() {
   List<Notice> said(Json status) => notices(live(status, _names), now);
   String words(Notice notice) => [notice.title, ...notice.details].join('\n');
 
+  group('what is out of reach', () {
+    Json out({
+      int versions = 6,
+      int files = 6,
+      int waiting = 0,
+      int newest = 6,
+      int gone = 0,
+      int newestGone = 0,
+      List<Json> held = const [
+        {'store': 'old', 'versions': 6},
+      ],
+      int short = 0,
+    }) => {
+      'files': 396,
+      'files_short': short,
+      'rule': _rule,
+      'stores': [
+        {..._disk('old'), 'device': _laptop, 'device_removed': true},
+      ],
+      'unreached': {
+        'versions': versions,
+        'files': files,
+        'waiting': waiting,
+        'newest': newest,
+        'stores': held,
+        'gone': gone,
+        'newest_gone': newestGone,
+      },
+    };
+
+    test('is wrong, and does not wait, with the place that brings it back', () {
+      final status = out();
+      expect(short(status), (Tone.trouble, '6 files out of reach'));
+      final said_ = line(live(status));
+      expect(said_.headline, '6 of your files are out of reach');
+      final notice = said(status).single;
+      expect(notice.title, '6 files are out of reach');
+      expect(
+        notice.details.last,
+        '6 saved versions are still on old. Connect it to a device of your '
+        'library, and add it there under Places.',
+      );
+      expect((notice.at, notice.place), (Section.places, 'old'));
+      for (final text in [said_.headline, ...said_.details, words(notice)]) {
+        expect(text, isNot(matches('waiting|on their way|have their copies')));
+      }
+      final place = places(live(status, _names), now).last;
+      expect(place.tone, Tone.trouble);
+    });
+
+    test('beside what waits is said first', () {
+      final status = out(short: 3);
+      expect(short(status).$2, '6 files out of reach');
+      expect(line(live(status)).headline, '6 of your files are out of reach');
+    });
+
+    test('and in no place is only to be saved again', () {
+      final status = out(gone: 6, newestGone: 6, held: const []);
+      final notice = said(status).single;
+      expect(notice.at, Section.files);
+      expect(notice.details.last, 'No place holds a copy any more. $saveAgain');
+    });
+
+    test('of older versions is not of the file', () {
+      final status = out(newest: 0);
+      expect(short(status), (Tone.trouble, 'Older versions out of reach'));
+      expect(
+        line(live(status)).headline,
+        'The newest version of every file has its copies',
+      );
+      expect(
+        said(status).single.title,
+        'Older versions of 6 files are out of reach',
+      );
+      expect(
+        line(live(out(newest: 0, short: 3))).headline,
+        '3 files do not have all their copies yet',
+      );
+    });
+
+    test('for good and older asks for nothing, and is said', () {
+      final status = out(newest: 0, gone: 6, held: const []);
+      expect(said(status), isEmpty);
+      expect(short(status), (Tone.good, 'No problems'));
+      expect(
+        line(live(status)).details.last,
+        '6 older versions of 6 files are out of reach for good: no place '
+        'holds a copy any more.',
+      );
+    });
+  });
+
   group('the headline says whether files have their copies', () {
     for (final (status, headline) in <(Json, String)>[
       ({'files': 0}, 'No files yet'),

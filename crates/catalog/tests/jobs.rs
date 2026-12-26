@@ -430,6 +430,12 @@ async fn a_catalog_made_before_copies_waited_for_their_catalog_copy_makes_them_w
     drop(a);
     // As a Catalog made before Copies waited, where the Copy counted.
     let db = rusqlite::Connection::open(&path).unwrap();
+    // Nor did it keep what is out of reach.
+    for n in 0..9 {
+        db.execute_batch(&format!("DROP TRIGGER out_of_reach_{n}"))
+            .unwrap();
+    }
+    db.execute_batch("DROP TABLE out_of_reach").unwrap();
     db.execute_batch("DROP INDEX copies_waiting; ALTER TABLE copies DROP COLUMN mapped")
         .unwrap();
     drop(db);

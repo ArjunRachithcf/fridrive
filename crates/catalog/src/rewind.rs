@@ -223,6 +223,7 @@ fn apply(db: &Connection, op: &SignedOp, standing: &Standing) -> Result<()> {
 pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     during(db, None)?;
     crate::drop_list(db)?;
+    crate::reach::unmake(db)?;
     // Every table ops change, those referring to others first.
     for table in TABLES.iter().rev().chain(&["rewind"]) {
         // In parts: SQLite keeps every row a statement changes in memory
@@ -234,6 +235,7 @@ pub(crate) fn replay(db: &Connection, me: DeviceId) -> Result<()> {
     let standing = Standing::of(&standing::grants(db)?, me);
     apply_from(db, None, &standing)?;
     crate::make_list(db)?;
+    crate::reach::make(db)?;
     written(db)
 }
 

@@ -74,6 +74,7 @@ void main() {
       after: null,
       limit: 120,
       trashed: false,
+      unreached: false,
     ));
     double left(String name) => tester.getTopLeft(find.text(name)).dx;
     expect(left('lake 3.jpg'), lessThan(left('lake 1.jpg')));

@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
+import 'package:fridrive/agent/wire.dart' show Json;
 import 'package:fridrive/window/deck.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/found_list.dart';
@@ -455,6 +456,46 @@ void main() {
         expect(tester.binding.hasScheduledFrame, isFalse);
       }
     });
+  });
+
+  testWidgets('those out of reach have a list of their own while there are '
+      'any', (tester) async {
+    final calls = _many(3);
+    final agent = await open(tester, calls, asList: true);
+    expect(find.textContaining('Out of reach'), findsNothing);
+
+    calls.files_[1].addAll({'unreached': 2, 'newest_unreached': true});
+    calls.files_[2]['unreached'] = 1;
+    Live out(Json? unreached, int read) => live(
+      {'stores': stores, 'files': 3, 'unreached': ?unreached},
+      names,
+      read,
+    );
+    agent.value = out({
+      'versions': 3,
+      'files': 2,
+      'waiting': 0,
+      'newest': 1,
+      'gone': 3,
+      'newest_gone': 1,
+    }, 1);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Out of reach 2'));
+    await tester.pumpAndSettle();
+    expect(calls.asked.last.unreached, isTrue);
+    expect(inSight(tester).keys, [1, 2]);
+    expect(find.text('Out of reach · in /w'), findsOne);
+    expect(find.text('Older one out of reach · in /w'), findsOne);
+
+    // Back in reach, the list says that nothing is left.
+    for (final file in calls.files_) {
+      file
+        ..remove('unreached')
+        ..remove('newest_unreached');
+    }
+    agent.value = out(null, 2);
+    await tester.pumpAndSettle();
+    expect(find.text('Nothing is out of reach'), findsOne);
   });
 
   testWidgets('one in the Trash is put back by its page and by the keyboard', (

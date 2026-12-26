@@ -43,6 +43,7 @@ fn newest() -> FilesFrom {
         query: None,
         trashed: false,
         newest: true,
+        unreached: false,
         most: usize::MAX,
         within: usize::MAX,
     }
@@ -233,7 +234,7 @@ async fn a_catalog_made_before_the_list_gets_it_and_reads_only_the_part() {
     }
 }
 
-/// Leaves the list and its triggers out, as an older Agent made a Catalog.
+/// Leaves the list and every trigger out, as an older Agent made a Catalog.
 fn unlist(path: &Path) {
     let db = rusqlite::Connection::open(path).unwrap();
     let triggers: Vec<String> = db
@@ -248,7 +249,8 @@ fn unlist(path: &Path) {
         db.execute_batch(&format!("DROP TRIGGER {trigger}"))
             .unwrap();
     }
-    db.execute_batch("DROP TABLE listed").unwrap();
+    db.execute_batch("DROP TABLE listed; DROP TABLE out_of_reach")
+        .unwrap();
 }
 
 #[tokio::test]

@@ -556,6 +556,47 @@ async fn a_vault_pack_damaged_while_its_store_is_unplugged_costs_its_copies_unti
     every_version_reads_whole(&mut client, &contents, &out).await;
 }
 
+/// What a damaged Vault alone held is out of reach, not waiting. The file on
+/// disk saved again brings its Version back, and an edit leaves the older one
+/// out of reach.
+#[tokio::test]
+async fn what_only_a_damaged_vault_held_is_back_once_its_file_is_saved_again() {
+    let (_root, home, watched, disk) = dirs();
+    let agent = start_with(&home, &MENDING).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    client
+        .remove_store(disk.to_str().unwrap(), false)
+        .await
+        .unwrap();
+    damage_under_every_version(&in_vault, &whole);
+    let out = home.with_file_name("out");
+    assert!(client.get(&contents[0].0, &out).await.is_err());
+    let counts = async |client: &mut Client, want: (u64, u64, u64)| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = client.status().await.unwrap();
+            let now =
+                (status.unreached.as_ref()).map_or((0, 0, 0), |u| (u.versions, u.gone, u.newest));
+            if now == want {
+                return status.files_short;
+            }
+            assert!(Instant::now() < deadline, "still {now:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    counts(&mut client, (3, 3, 3)).await;
+
+    std::fs::write(&contents[0].0, &contents[0].1).unwrap();
+    std::fs::write(&contents[1].0, &contents[1].1).unwrap();
+    counts(&mut client, (1, 1, 1)).await;
+    assert_eq!(client.status().await.unwrap().versions, 3);
+    std::fs::write(&contents[2].0, b"edited since").unwrap();
+    counts(&mut client, (1, 1, 0)).await;
+    every_version_reads_whole(&mut client, &contents[..2], &out).await;
+}
+
 #[tokio::test]
 async fn a_vault_pack_found_damaged_that_reads_whole_after_a_restart_gets_its_copies_back() {
     let (_root, home, watched, disk) = dirs();

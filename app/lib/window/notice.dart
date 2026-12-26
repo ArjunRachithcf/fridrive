@@ -224,7 +224,8 @@ String capital(String text) => text[0].toUpperCase() + text.substring(1);
 /// 5. Stores away for less than a day, whose Copies still count;
 /// 6. questions, which nothing waits on.
 ///
-/// Files short of the Rule are not here: they have a list of their own.
+/// Files short of the Rule are not here: they have a list of their own. What is
+/// out of reach is, with what is lost.
 List<Notice> notices(Live live, DateTime now) {
   final status = live.status;
   final names = Names(live);
@@ -237,6 +238,7 @@ List<Notice> notices(Live live, DateTime now) {
   return [
     for (final asking in asks) _join(asking, names, several: asks.length > 1),
     ...problems.where((n) => n.tone == Tone.trouble),
+    ?outOfReach(status, names),
     for (final alert in _gravest(status.alerts))
       _alert(alert, status, names, now),
     for (final sync in status.syncs)
@@ -275,6 +277,55 @@ List<Notice> notices(Live live, DateTime now) {
   ];
 }
 
+/// What no Device reaches a Copy of, with what brings it back. None where that
+/// is older Versions that no place holds any more: nothing can be done, and
+/// the Files have their newest.
+Notice? outOfReach(Status status, Names names) {
+  final unreached = status.unreached;
+  if (unreached == null || status.ruleCatchingUp) return null;
+  final Unreached(:newest, :files, :newestGone) = unreached;
+  final held = unreached.versions - unreached.gone;
+  if (newest == 0 && held == 0) return null;
+  final places = [
+    for (final held in unreached.stores)
+      for (final store in status.stores)
+        if (store.id == held.store) store,
+  ];
+  return Notice(
+    Tone.trouble,
+    newest > 0
+        ? '${counted(newest, 'file')} ${newest == 1 ? 'is' : 'are'} out of '
+              'reach'
+        : 'Older versions of ${counted(files, 'file')} are out of reach',
+    [
+      'No device of your library reaches a copy of '
+          '${newest == 1 ? 'it' : 'them'} any more, so FriDrive cannot copy '
+          '${newest == 1 ? 'it' : 'them'} again by itself.',
+      if (places.isNotEmpty)
+        '${counted(held, 'saved version')} ${held == 1 ? 'is' : 'are'} still on '
+            '${[for (final store in places) names.shortStore(store)].join(' and ')}. '
+            '${places.map(addAgain).join(' ')}',
+      if (newestGone > 0)
+        '${places.isEmpty ? 'No place holds a copy' : 'No place holds a copy '
+                  'of ${counted(newestGone, 'file')}'} any more. $saveAgain',
+    ],
+    at: places.isEmpty ? Section.files : Section.places,
+    place: places.firstOrNull?.id,
+  );
+}
+
+/// How a Device reaches [store] again, whose Device was removed.
+String addAgain(StoreStatus store) => switch (store.kind) {
+  StoreKind.proton =>
+    'On a device of your library, add the folder ${store.place} in Proton '
+        'Drive under Places.',
+  _ => 'Connect it to a device of your library, and add it there under Places.',
+};
+
+const saveAgain =
+    'If you still have such a file, save it again under its name in the folder '
+    'it was in, and give FriDrive that folder if it does not have it.';
+
 /// What is wrong between this Device and the one [key].
 List<Notice> troubleWith(String key, Status status, Names names) => [
   for (final sync in status.syncs)
@@ -295,7 +346,17 @@ List<Notice> troubleIn(
     for (final alert in _gravest(status.alerts))
       if (alert.store == store.id) alert,
   ];
+  final alone = status.unreached?.stores
+      .where((held) => held.store == store.id)
+      .firstOrNull;
   return [
+    if (alone != null)
+      Notice(
+        Tone.trouble,
+        'No device reaches ${counted(alone.versions, 'saved version')} that '
+        '${alone.versions == 1 ? 'is' : 'are'} here',
+        [addAgain(store)],
+      ),
     for (final alert in alerts) _alert(alert, status, names, now, here: true),
     // Signed out, it has the button to sign in beside it.
     if (store.failing case final failing?

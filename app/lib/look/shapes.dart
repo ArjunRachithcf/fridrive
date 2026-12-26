@@ -66,6 +66,9 @@ abstract final class Shapes {
   static final go = drawn('M3.5 9L13.5 9M9.5 4.5L14 9L9.5 13.5');
   static final check = drawn('M4 9.5L7.5 13L14 5.5');
   static final warning = drawn('M9 4L9 10.5M9 13.7L9 13.9');
+  static final trouble = drawn(
+    'M9 2L16.5 15.5L1.5 15.5ZM9 7L9 10.6M9 13L9 13.1',
+  );
 
   static final disk = drawn(
     'M3 4.5L15 4.5L15 13.5L3 13.5ZM3 9.8L15 9.8M12 11.7L12.4 11.7',
