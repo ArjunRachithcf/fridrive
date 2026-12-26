@@ -2,9 +2,9 @@ import 'package:flutter/widgets.dart';
 
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import 'devices.dart';
 import 'file_parts.dart';
 import 'files_page.dart';
+import 'places_page.dart';
 import 'questions.dart';
 import 'rules.dart';
 import 'section.dart';
@@ -51,7 +51,7 @@ class SectionPage extends StatelessWidget {
         live: live,
         now: now,
       ),
-      (Section.places, final live?) => DevicesPage(
+      (Section.places, final live?) => PlacesPage(
         work: work,
         live: live,
         now: now,
@@ -68,6 +68,7 @@ class SectionPage extends StatelessWidget {
         calls: calls,
         onPick: work.showHistory,
         onGo: work.go,
+        onPlace: work.showPlace,
       ),
       // There is nothing to show while the Agent or the Library is not there.
       _ => WindowState(state: state, line: line),

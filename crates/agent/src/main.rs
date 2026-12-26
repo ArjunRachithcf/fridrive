@@ -2189,14 +2189,14 @@ impl Agent {
             CostOf::Store(store) => {
                 catalog.look(|view| cost_of_store(view, removable_store(view, &store, &folder)?.0))
             }
-            CostOf::Joining(device) => {
+            CostOf::Joining(request) => {
                 let asking = (library.links.asking_to_join().into_iter())
-                    .find(|a| a.device.to_string() == device)
+                    .find(|a| a.id == request)
                     .ok_or_else(|| {
                         rpc_error(
                             RpcError::NOT_FOUND,
                             Reason::NoSuchJoinRequest,
-                            "no Device with this key is asking to join",
+                            "no such request to join is waiting",
                         )
                     })?;
                 catalog.look(|view| cost_of_joining(view, this, &asking))

@@ -391,7 +391,7 @@ class _QuestionsPageState extends State<QuestionsPage> {
           'It recovered your library from its copies.',
       ].join(' '),
       step: CostOf.joining,
-      id: asking.device,
+      id: asking.id,
       still: (_) => _work.questions.waits(Joining.idOf(asking)),
       costs: (cost) => [
         ...costsOf(cost, on: on),
@@ -427,10 +427,10 @@ class _QuestionsPageState extends State<QuestionsPage> {
           for (final (_, words) in costsOf(cost, on: on)) words,
           if (cost.stores.isNotEmpty) unreached(cost.stores, names),
         ],
-        changed: () => _work.confirm(step, changed: true),
+        changed: () => _work.confirm((_) => step, changed: true),
       ),
     );
-    _work.confirm(step, changed: changed);
+    _work.confirm((_) => step, changed: changed);
   }
 
   /// The keys of this section, wherever the focus is in the window. A button

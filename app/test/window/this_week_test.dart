@@ -130,7 +130,8 @@ void main() {
     expect(find.text('1 thing to do'), findsOne);
     await tester.tap(find.text('Show under Places'));
     await tester.pumpAndSettle();
-    expect(find.text('Let a device in'), findsOne);
+    // With that very place open.
+    expect(find.text('Sign in…'), findsOne);
   });
 
   testWidgets('a place leads to Places, and says all there is to say', (
@@ -159,7 +160,7 @@ void main() {
     expect(find.textContaining('since 20 Dec', findRichText: true), findsOne);
     await tester.tap(find.text('laptop'));
     await tester.pumpAndSettle();
-    expect(find.text('Let a device in'), findsOne);
+    expect(find.text('This device, Linux, key dddddddd'), findsOne);
     semantics.dispose();
   });
 

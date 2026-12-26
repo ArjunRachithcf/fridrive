@@ -5,6 +5,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
+import 'package:fridrive/look/alp.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/panel.dart';
 
@@ -55,6 +56,10 @@ void main() {
     await tester.tap(find.text(text));
     await tester.pumpAndSettle();
   }
+
+  Future<void> onTerrace(WidgetTester tester, String name) => tester.tapOn(
+    find.descendant(of: find.byType(Alp), matching: find.text(name)),
+  );
 
   bool can(WidgetTester tester, String button) =>
       tester
@@ -117,13 +122,14 @@ void main() {
         },
       ),
     );
+    await onTerrace(tester, 'disk');
     expect(
-      find.text(
-        'Disk at /media/disk. Last copy 5 minutes ago. 12 copies to make. '
-        '120 GB free of 500 GB.',
-      ),
+      find.text('Disk at /media/disk. Last copy 5 minutes ago.'),
       findsOne,
     );
+    expect(find.text('120 GB free of 500 GB'), findsOne);
+    expect(find.text('12 copies'), findsOne);
+    await onTerrace(tester, 'Proton Drive');
     expect(
       find.textContaining('It is signed out; this began 2 hours ago.'),
       findsOne,
@@ -131,6 +137,7 @@ void main() {
     expect(find.text('Sign in…'), findsOne);
     expect(find.textContaining('Sign in here.'), findsOne);
     expect(find.textContaining('under Places'), findsNothing);
+    await onTerrace(tester, 'old');
     expect(
       find.text(
         'FriDrive gives up on the disk at /media/old on 20 January 2027 at '
@@ -148,7 +155,10 @@ void main() {
       ..failing.add(refused('changed_since'))
       ..cost_ = costing(copies: 7, versions: 3, files: 2, seen: 'c1');
     await open(tester, calls);
-    await tester.tap(find.bySemanticsLabel('Remove the disk at /media/disk'));
+    await onTerrace(tester, 'disk');
+    await tester.tap(
+      find.bySemanticsLabel('Remove the disk at /media/disk for good'),
+    );
     await tester.pumpAndSettle();
     expect(calls.costs, [(CostOf.store, 'disk')]);
     expect(find.text('Remove the disk at /media/disk for good?'), findsOne);
@@ -206,7 +216,8 @@ void main() {
   ) async {
     final calls = FakeCalls()..cost_ = costing(versions: 1, seen: 'c1');
     final agent = await open(tester, calls);
-    await tester.tap(find.bySemanticsLabel('Remove Proton Drive'));
+    await onTerrace(tester, 'Proton Drive');
+    await tester.tap(find.bySemanticsLabel('Remove Proton Drive for good'));
     await tester.pumpAndSettle();
     expect(
       find.text(
@@ -226,7 +237,8 @@ void main() {
     testWidgets('is added by a typed path, once', (tester) async {
       final calls = FakeCalls();
       await open(tester, calls);
-      await tapOn(tester, 'Add a disk…');
+      await tapOn(tester, 'Add a place for copies');
+      await tapOn(tester, 'A disk');
       expect(can(tester, 'Add'), isFalse);
       await tester.enterText(field, '/media/far away');
       await tester.pump();
@@ -255,7 +267,8 @@ void main() {
         calls,
         desktop: fakeDesktop(pick: () => picks.removeAt(0)()),
       );
-      await tapOn(tester, 'Add a disk…');
+      await tapOn(tester, 'Add a place for copies');
+      await tapOn(tester, 'A disk');
       String typed() => tester.widget<EditableText>(field).controller.text;
       await tapOn(tester, 'Choose a folder…');
       expect(typed(), '/media/far');
@@ -272,7 +285,8 @@ void main() {
     testWidgets('that holds copies already needs another word', (tester) async {
       final calls = FakeCalls()..failing.add(refused('same_disk'));
       await open(tester, calls);
-      await tapOn(tester, 'Add a disk…');
+      await tapOn(tester, 'Add a place for copies');
+      await tapOn(tester, 'A disk');
       await tester.enterText(field, '/media/disk/two');
       await tester.pump();
       final at = tester.getCenter(find.text('Add'));
@@ -303,7 +317,8 @@ void main() {
     ) async {
       final calls = FakeCalls();
       await open(tester, calls);
-      await tapOn(tester, 'Add a disk…');
+      await tapOn(tester, 'Add a place for copies');
+      await tapOn(tester, 'A disk');
       await tester.enterText(field, 'far');
       for (final (reason, says) in [
         ('not_absolute', 'Give the whole path'),
@@ -340,7 +355,9 @@ void main() {
     ) async {
       final calls = FakeCalls();
       await open(tester, calls);
-      await tapOn(tester, 'Add Proton Drive…');
+      await tapOn(tester, 'Add a place for copies');
+      await tester.tap(find.text('Proton Drive').last);
+      await tester.pumpAndSettle();
       expect(
         tester.widget<EditableText>(field).controller.text,
         '/my-files/FriDrive',
@@ -454,7 +471,9 @@ void main() {
     testWidgets('never opens a page that is not Proton’s', (tester) async {
       final calls = FakeCalls();
       await open(tester, calls);
-      await tapOn(tester, 'Add Proton Drive…');
+      await tapOn(tester, 'Add a place for copies');
+      await tester.tap(find.text('Proton Drive').last);
+      await tester.pumpAndSettle();
       await tapOn(tester, 'Add');
       calls.started.last.fails(refused('signed_out'));
       await tester.pumpAndSettle();

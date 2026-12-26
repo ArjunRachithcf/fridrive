@@ -6,7 +6,6 @@ import 'package:flutter/widgets.dart';
 import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
-import '../look/balanced.dart';
 import '../look/pressable.dart';
 import '../look/stage.dart';
 import '../look/surface.dart';
@@ -31,6 +30,7 @@ class ThisWeek extends StatelessWidget {
     required this.calls,
     required this.onPick,
     required this.onGo,
+    required this.onPlace,
   });
 
   final Live live;
@@ -43,6 +43,9 @@ class ThisWeek extends StatelessWidget {
 
   /// Shows a section.
   final void Function(Section) onGo;
+
+  /// Shows a place, by its [Place.id].
+  final void Function(String) onPlace;
 
   @override
   Widget build(BuildContext context) {
@@ -63,6 +66,7 @@ class ThisWeek extends StatelessWidget {
         calls: calls,
         onPick: onPick,
         onGo: onGo,
+        onPlace: onPlace,
       ),
     );
     final second = FieldBox(
@@ -85,7 +89,13 @@ class ThisWeek extends StatelessWidget {
                 child: const SizedBox(width: 1, height: 1),
               ),
               Stage(
-                child: _Hero(live: live, line: line, now: now, onGo: onGo),
+                child: _Hero(
+                  live: live,
+                  line: line,
+                  now: now,
+                  onGo: onGo,
+                  onPlace: onPlace,
+                ),
               ),
               const SizedBox(height: 14),
               if (Beside.stacked(context, room)) ...[
@@ -130,12 +140,14 @@ class _Hero extends StatelessWidget {
     required this.line,
     required this.now,
     required this.onGo,
+    required this.onPlace,
   });
 
   final Live live;
   final StatusLine line;
   final DateTime now;
   final void Function(Section) onGo;
+  final void Function(String) onPlace;
 
   /// The most places shown here; Places shows them all.
   static const _most = 5;
@@ -215,7 +227,7 @@ class _Hero extends StatelessWidget {
           live: live,
           places: shown,
           now: now,
-          onPress: (_) => onGo(Section.places),
+          onPress: (place) => onPlace(place.id),
         ),
         if (hidden.isNotEmpty)
           Padding(
@@ -365,24 +377,6 @@ class _Rule extends StatelessWidget {
   );
 }
 
-class _Big extends StatelessWidget {
-  const _Big(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    header: true,
-    child: LayoutBuilder(
-      builder: (context, room) => Balanced(
-        text,
-        style: room.maxWidth < 330
-            ? Type.big.copyWith(fontSize: 34, letterSpacing: 34 * -0.038)
-            : Type.big,
-      ),
-    ),
-  );
-}
-
 /// What there is to know and do, and the Files that wait for Copies.
 class _What extends StatelessWidget {
   const _What({
@@ -391,6 +385,7 @@ class _What extends StatelessWidget {
     required this.calls,
     required this.onPick,
     required this.onGo,
+    required this.onPlace,
   });
 
   final Live live;
@@ -398,6 +393,7 @@ class _What extends StatelessWidget {
   final AgentCalls calls;
   final void Function(String file) onPick;
   final void Function(Section) onGo;
+  final void Function(String) onPlace;
 
   @override
   Widget build(BuildContext context) {
@@ -410,7 +406,7 @@ class _What extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Big(
+        BigLine(
           count == 0
               ? (notices.isEmpty ? 'Nothing to do' : 'Nothing to do now')
               : '${counted(count, 'thing')} to do',
@@ -430,6 +426,7 @@ class _What extends StatelessWidget {
             notice,
             main: n == 0 && notice.tone != Tone.waiting,
             onGo: onGo,
+            onPlace: onPlace,
           ),
         ],
         if (waits) ...[
@@ -444,10 +441,16 @@ class _What extends StatelessWidget {
 }
 
 class _NoticeRow extends StatelessWidget {
-  const _NoticeRow(this.notice, {required this.main, required this.onGo});
+  const _NoticeRow(
+    this.notice, {
+    required this.main,
+    required this.onGo,
+    required this.onPlace,
+  });
   final Notice notice;
   final bool main;
   final void Function(Section) onGo;
+  final void Function(String) onPlace;
 
   @override
   Widget build(BuildContext context) {
@@ -475,7 +478,10 @@ class _NoticeRow extends StatelessWidget {
             '${notice.tone == Tone.asks ? 'Answer' : 'Show'} under '
             '${section.label}: ${notice.title}',
         main: main,
-        onPress: () => onGo(section),
+        onPress: () => switch (notice.place) {
+          final place? when section == Section.places => onPlace(place),
+          _ => onGo(section),
+        },
       ),
       null => null,
     };
@@ -623,7 +629,7 @@ class _KeptState extends State<_Kept> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Big(title),
+        BigLine(title),
         const SizedBox(height: 8),
         Text(sub, style: const TextStyle(fontSize: 16)),
         if (_failed && activity != null)

@@ -47,7 +47,7 @@ Room is kept for what comes: Filings and Merges as lines of what was done this w
 | Choice | A column of fields to pick from; the chosen one is blue |
 | Buttons | Filled pills without outlines: blue for the one thing to do, black (white in the dark look) for the others, only text for the quiet ones |
 | Told bar | A slab at the bottom that says what was done, with Undo where there is one. Under Questions the page ends above it, so that it never lies over the answers |
-| Command entry, dialog | Over the window, on a scrim. Removing for good asks for a typed yes |
+| Command entry, dialog | Over the window, on a scrim. Removing for good asks for a typed yes; what is typed before its cost could be read for a second is not taken, and a cost or a name that changes meanwhile asks anew |
 
 A state is always a shape and a word, never colour alone.
 

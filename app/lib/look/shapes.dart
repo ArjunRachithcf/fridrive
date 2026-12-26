@@ -69,7 +69,6 @@ abstract final class Shapes {
 
   static final history = drawn('M9 5.5L9 9L11.5 10.5')
     ..addOval(const Rect.fromLTRB(2, 2, 16, 16));
-  static final device = drawn('M4 4.5L14 4.5L14 11.5L4 11.5ZM2.5 14L15.5 14');
   static final disk = drawn(
     'M3 4.5L15 4.5L15 13.5L3 13.5ZM3 9.8L15 9.8M12 11.7L12.4 11.7',
   );

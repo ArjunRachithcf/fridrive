@@ -14,8 +14,8 @@ use fridrive_catalog::{
     Stores, SystemClock,
 };
 use fridrive_protocol::{
-    AlertKind, Approve, Client, ClientError, CostOf, FailingKind, Health, RpcError, Rule, Status,
-    StoreEntry, StoreStatus, socket_path,
+    AlertKind, Approve, Client, ClientError, CostOf, FailingKind, Health, Reason, RpcError, Rule,
+    Status, StoreEntry, StoreStatus, socket_path,
 };
 use fridrive_store::{CatalogCopy, LocalDisk, catalog_copies, put_catalog};
 
@@ -659,8 +659,11 @@ async fn a_approves_r(t: &FromDisk, at: &Path) {
         assert_eq!((&one.store, &one.place), (id, &there));
     };
     shown(&asking.gives_up);
-    let of = CostOf::Joining(asking.device.clone());
-    let cost = a_client.cost(&of).await.unwrap();
+    // Of that very request: the Device alone may ask with another by then.
+    let of = |id: &str| CostOf::Joining(id.into());
+    let refused = rpc_error(a_client.cost(&of(&asking.device)).await.unwrap_err());
+    assert_eq!(refused.reason(), Reason::NoSuchJoinRequest);
+    let cost = a_client.cost(&of(&asking.id)).await.unwrap();
     shown(&cost.stores);
     assert_eq!((cost.copies, cost.files_short), (0, 0));
     let approved = a_client

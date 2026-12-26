@@ -1029,7 +1029,9 @@ void main() {
       );
       await give(tester, one);
       expect(calls.started, isEmpty);
-      expect(calls.costs, [(CostOf.joining, 'cccccccc3')]);
+      expect(calls.costs, [
+        (CostOf.joining, join('cccccccc3', replaces: studio)['id']),
+      ]);
       expect(find.textContaining('shows the code 123-456'), findsOne);
       expect(
         find.text(

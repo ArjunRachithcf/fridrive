@@ -6,6 +6,7 @@ import '../agent/wire.dart';
 import '../desktop/desktop.dart';
 import 'file_parts.dart';
 import 'files.dart';
+import 'invite.dart';
 import 'notice.dart';
 import 'operations.dart';
 import 'panel.dart';
@@ -93,8 +94,8 @@ class Work {
   /// section shown has some of its own.
   KeyEventResult Function(KeyEvent event)? sectionKeys;
 
-  /// Whether Places is to make an invite as soon as it is shown.
-  var wantsInvite = false;
+  /// The place open under Places, by its `Place.id`.
+  String? place;
 
   /// What [found] answered when a File of it was picked last, and the File
   /// to pick once it answers anew, if not its first.
@@ -125,8 +126,8 @@ class Work {
     });
   }
 
-  /// Asks for the “yes” to [step], again if its cost [changed].
-  void confirm(Lasting step, {bool changed = false}) =>
+  /// Asks for the “yes” to what [step] makes, again if its cost [changed].
+  void confirm(Lasting Function(Live live) step, {bool changed = false}) =>
       openPanel((live) => LastingPanel(step, this, live, changed: changed));
 
   /// No event names a File, so those shown are read again whenever `status`
@@ -194,7 +195,13 @@ class Work {
   }
 
   void letDeviceIn() {
-    wantsInvite = true;
+    go(Section.places);
+    openPanel((live) => InvitePanel(this, live));
+  }
+
+  /// Opens the place [id] under Places.
+  void showPlace(String id) {
+    place = id;
     go(Section.places);
   }
 

@@ -3,6 +3,7 @@ library;
 
 import 'package:flutter/widgets.dart';
 
+import '../look/balanced.dart';
 import '../look/surface.dart';
 import '../look/tokens.dart';
 
@@ -105,5 +106,24 @@ class PillBox extends StatelessWidget {
       border: Border.all(color: Look.of(context).palette.panelEdge),
     ),
     child: Align(widthFactor: 1, heightFactor: 1, child: child),
+  );
+}
+
+/// The large line that leads a field.
+class BigLine extends StatelessWidget {
+  const BigLine(this.text, {super.key});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: LayoutBuilder(
+      builder: (context, room) => Balanced(
+        text,
+        style: room.maxWidth < 300
+            ? Type.big.copyWith(fontSize: 34, letterSpacing: 34 * -0.038)
+            : Type.big,
+      ),
+    ),
   );
 }

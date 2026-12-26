@@ -493,7 +493,7 @@ void main() {
     );
     final join = asking.status.joinsAsked.single;
     expect((join.code, join.replaces, join.recovered), (code, null, false));
-    expect((await link.cost(CostOf.joining, join.device)).copies, 0);
+    expect((await link.cost(CostOf.joining, join.id)).copies, 0);
 
     final work = Work(
       link,

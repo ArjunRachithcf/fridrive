@@ -11,6 +11,7 @@ import '../agent/failure.dart';
 import '../agent/link.dart';
 import '../agent/wire.dart';
 import '../desktop/desktop.dart' show protonPage;
+import '../look/pressable.dart';
 import '../look/shapes.dart';
 import '../look/tokens.dart';
 import 'file_parts.dart';
@@ -18,6 +19,80 @@ import 'notice.dart';
 import 'panel.dart';
 import 'status_line.dart';
 import 'work.dart';
+
+/// Asks what kind of place to add.
+class AddPlacePanel extends StatelessWidget {
+  const AddPlacePanel(this.work, {super.key});
+  final Work work;
+
+  @override
+  Widget build(BuildContext context) => _Panel(
+    title: 'Add a place for copies',
+    lead:
+        'FriDrive keeps encrypted copies there, and nobody can read them '
+        'without your library.',
+    failed: null,
+    body: [
+      _Option(
+        Shapes.disk,
+        'A disk',
+        'A folder on an external disk, or on a share of a NAS. Best is a disk '
+            'that is not in this device.',
+        onPress: () => work.openPanel((live) => DiskPanel(work, live)),
+      ),
+      const SizedBox(height: 10),
+      _Option(
+        Shapes.cloud,
+        'Proton Drive',
+        'A folder in another location. You sign in on Proton’s own page.',
+        onPress: () => work.openPanel((_) => ProtonPanel(work, adds: true)),
+      ),
+    ],
+    buttons: [WordButton('Cancel', onPress: work.closePanel)],
+  );
+}
+
+class _Option extends StatelessWidget {
+  const _Option(this.icon, this.name, this.what, {required this.onPress});
+  final Path icon;
+  final String name;
+  final String what;
+  final VoidCallback onPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Look.of(context).palette;
+    return Pressable(
+      label: '$name. $what',
+      radius: Corner.slab,
+      onPress: onPress,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(Corner.slab),
+          border: Border.all(color: palette.edge),
+        ),
+        child: Row(
+          children: [
+            ShapeIcon(icon, size: 22, color: palette.text),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(name, style: Type.heading),
+                  Text(what, style: Type.small.copyWith(color: palette.muted)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            ShapeIcon(Shapes.right, size: 16, color: palette.muted),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Asks for a folder on a disk, picked or typed, and adds it.
 class DiskPanel extends StatefulWidget {

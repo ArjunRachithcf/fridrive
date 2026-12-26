@@ -197,7 +197,8 @@ class Lasting {
 }
 
 /// Asks for a typed “yes” to [step], once its cost is shown. A cost that
-/// changes meanwhile is shown anew, and asked about anew.
+/// changes meanwhile is shown anew, and asked about anew. What is typed before
+/// it could be read is not taken.
 class LastingPanel extends StatefulWidget {
   const LastingPanel(
     this.step,
@@ -207,7 +208,9 @@ class LastingPanel extends StatefulWidget {
     this.changed = false,
   });
 
-  final Lasting step;
+  /// Makes the step for how the Library is now. What it says besides its
+  /// cost, as the name of what it is of, can change too.
+  final Lasting Function(Live live) step;
   final Work work;
   final Live live;
 
@@ -223,25 +226,69 @@ class _LastingPanelState extends State<LastingPanel> {
   final _focus = FocusNode();
   Cost? _cost;
   var _failed = false;
-  late var _gone = !widget.step.still(widget.live);
+  late var _step = widget.step(widget.live);
+  late var _gone = !_step.still(widget.live);
   late var _changed = widget.changed;
 
   /// Counts what was asked, as only the last answer is of use.
   var _asks = 0;
 
-  /// Runs while the cost shown is too new to be agreed to.
+  /// Runs while what is shown is too new to be agreed to.
   Timer? _settling;
+  bool get _tooSoon => _cost == null || (_settling?.isActive ?? false);
+
+  /// Whether something was typed in that time.
+  var _early = false;
 
   @override
   void initState() {
     super.initState();
+    _text.addListener(_typed);
     _count();
+  }
+
+  void _typed() {
+    if (_text.text.isEmpty) return;
+    if (!_tooSoon) return setState(() => _early = false);
+    _text.clear();
+    if (_early) return;
+    setState(() => _early = true);
+    _say(_earlyWords);
+  }
+
+  static const _earlyWords =
+      'Nothing was taken. Read what it costs first, then type yes.';
+
+  /// Has what is shown read anew, as it is another now.
+  void _anew() {
+    _text.clear();
+    _early = false;
+    _settling?.cancel();
+    _settling = Timer(settling, () => setState(() {}));
+    _say(
+      [
+        if (_changed) _changedWords,
+        _step.title,
+        if (_cost case final cost?)
+          for (final (_, words) in _step.costs(cost)) words,
+      ].join(' '),
+    );
   }
 
   @override
   void didUpdateWidget(LastingPanel old) {
     super.didUpdateWidget(old);
-    if (!widget.step.still(widget.live)) _gone = true;
+    final step = widget.step(widget.live);
+    if (!step.still(widget.live)) {
+      _gone = true;
+    } else {
+      final before = _step;
+      _step = step;
+      if (step.title != before.title) {
+        _changed = true;
+        _anew();
+      }
+    }
     // What nothing tells of itself is read again whenever `status` was.
     if (widget.live.read != old.live.read) _count();
   }
@@ -259,7 +306,7 @@ class _LastingPanelState extends State<LastingPanel> {
     Cost? cost;
     var gone = false;
     try {
-      cost = await widget.work.calls.cost(widget.step.step, widget.step.id);
+      cost = await widget.work.calls.cost(_step.step, _step.id);
     } on Refused catch (why) {
       gone = switch (why.error.reason) {
         Reason.noSuchDevice ||
@@ -276,25 +323,14 @@ class _LastingPanelState extends State<LastingPanel> {
       _failed = cost == null && !gone;
       if (cost?.seen == _cost?.seen) return;
       // A “yes” was to another cost.
-      _text.clear();
       if (cost != null && _cost != null) _changed = true;
       _cost = cost;
-      _settling?.cancel();
-      _settling = Timer(settling, () => setState(() {}));
-      _say(
-        [
-          if (_changed) _changedWords,
-          widget.step.title,
-          if (cost != null)
-            for (final (_, words) in widget.step.costs(cost)) words,
-        ].join(' '),
-      );
+      _anew();
     });
   }
 
   static const _changedWords =
-      'What it costs changed just now, and nothing was done. Look at it '
-      'again.';
+      'This changed just now, and nothing was done. Look at it again.';
 
   void _say(String words) => SemanticsService.sendAnnouncement(
     View.of(context),
@@ -302,23 +338,26 @@ class _LastingPanelState extends State<LastingPanel> {
     TextDirection.ltr,
   );
 
+  /// Whether the Agent is there to do it.
+  bool get _answers => widget.work.agent.value is Live;
+
   bool get _ready =>
       !_gone &&
-      _cost != null &&
-      !(_settling?.isActive ?? true) &&
+      !_tooSoon &&
+      _answers &&
       _text.text.trim().toLowerCase() == 'yes';
 
   void _take() {
     if (!_ready) return;
     final cost = _cost!;
     widget.work.closePanel();
-    widget.step.take(cost);
+    _step.take(cost);
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = Look.of(context).palette;
-    final step = widget.step;
+    final step = _step;
     final cost = _cost;
     final quiet = TextStyle(color: palette.muted);
     return Column(
@@ -364,6 +403,17 @@ class _LastingPanelState extends State<LastingPanel> {
             focus: _focus,
             onDone: _take,
           ),
+          if (!_answers) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'FriDrive does not answer just now. Nothing was done.',
+              style: Type.strong,
+            ),
+          ],
+          if (_early) ...[
+            const SizedBox(height: 6),
+            Text(_earlyWords, style: Type.strong.copyWith(color: palette.warn)),
+          ],
         ],
         const SizedBox(height: 18),
         ListenableBuilder(
@@ -470,12 +520,13 @@ class FieldBox extends StatelessWidget {
 
 /// Asks for another name for the Device [id].
 class RenamePanel extends StatefulWidget {
-  const RenamePanel(this.id, this.name, this.work, {super.key});
+  const RenamePanel(this.id, this.name, this.work, this.live, {super.key});
   final String id;
 
   /// What it is called now.
   final String name;
   final Work work;
+  final Live live;
 
   @override
   State<RenamePanel> createState() => _RenamePanelState();
@@ -487,6 +538,16 @@ class _RenamePanelState extends State<RenamePanel> {
   )..selection = TextSelection(baseOffset: 0, extentOffset: widget.name.length);
   final _focus = FocusNode();
 
+  /// Whether it was removed elsewhere meanwhile.
+  var _gone = false;
+
+  @override
+  void didUpdateWidget(RenamePanel old) {
+    super.didUpdateWidget(old);
+    bool has(Live live) => live.devices.any((d) => d.key == widget.id);
+    if (has(old.live) && !has(widget.live)) _gone = true;
+  }
+
   @override
   void dispose() {
     _text.dispose();
@@ -496,7 +557,10 @@ class _RenamePanelState extends State<RenamePanel> {
 
   String get _name => _text.text.trim();
   bool get _ready =>
-      _name.isNotEmpty && _name.runes.length <= 64 && _name != widget.name;
+      !_gone &&
+      _name.isNotEmpty &&
+      _name.runes.length <= 64 &&
+      _name != widget.name;
 
   void _take() {
     if (!_ready) return;
@@ -515,18 +579,26 @@ class _RenamePanelState extends State<RenamePanel> {
       ),
       const SizedBox(height: 8),
       Text(
-        'Your other devices show the new name once they synced. It has 64 '
-        'letters at most.',
+        _gone
+            ? '${capital(widget.name)} is not in your library any more.'
+            : 'Your other devices show the new name once they synced. It has '
+                  '64 letters at most.',
         style: TextStyle(color: Look.of(context).palette.muted),
       ),
-      const SizedBox(height: 14),
-      FieldBox(label: 'New name', text: _text, focus: _focus, onDone: _take),
+      if (!_gone) ...[
+        const SizedBox(height: 14),
+        FieldBox(label: 'New name', text: _text, focus: _focus, onDone: _take),
+      ],
       const SizedBox(height: 18),
       ListenableBuilder(
         listenable: _text,
         builder: (context, _) => PanelButtons([
-          WordButton('Cancel', onPress: widget.work.closePanel),
-          WordButton('Rename', main: true, onPress: _ready ? _take : null),
+          WordButton(
+            _gone ? 'Close' : 'Cancel',
+            onPress: widget.work.closePanel,
+          ),
+          if (!_gone)
+            WordButton('Rename', main: true, onPress: _ready ? _take : null),
         ]),
       ),
     ],
