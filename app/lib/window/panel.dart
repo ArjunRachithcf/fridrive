@@ -322,10 +322,14 @@ class _LastingPanelState extends State<LastingPanel> {
     setState(() {
       if (gone) _gone = true;
       _failed = cost == null && !gone;
-      if (cost?.seen == _cost?.seen) return;
-      // A “yes” was to another cost.
-      if (cost != null && _cost != null) _changed = true;
+      final before = _cost;
       _cost = cost;
+      if (cost?.seen == before?.seen) return;
+      if (cost != null && before != null) {
+        if (!cost.asksAnew(before)) return;
+        // A “yes” was to another cost.
+        _changed = true;
+      }
       _anew();
     });
   }

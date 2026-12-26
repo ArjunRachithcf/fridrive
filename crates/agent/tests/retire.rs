@@ -285,11 +285,23 @@ async fn a_store_is_retired_at_the_cost_the_person_saw_or_not_at_all() {
     assert!(seen.unmeetable, "the Vault alone cannot hold 2 Copies");
     assert_eq!(client.cost(&of).await.unwrap(), seen);
 
+    // A Copy made meanwhile, as in a long copy, is no other cost: nothing is
+    // lost by it. It counts only once the Store holds the Catalog Copy that
+    // reads it (#197).
     std::fs::write(dirs.watched.join("later.pdf"), b"later").unwrap();
-    // The new Copy counts only once the Store holds the Catalog Copy that
-    // reads it (#197); its File is then short without it, a cost of its own.
     let settled = |c: &Cost| (c.copies, c.files_short) == (2, 2);
     let now = cost_until(&mut client, &of, settled).await;
+    assert_eq!(now.seen, seen.seen);
+    // That the Stores left can no longer meet the Rule, though it is not so
+    // now, is.
+    let one_copy = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    client.set_rule(one_copy).await.unwrap();
+    let now = client.cost(&of).await.unwrap();
+    assert!(!now.unmeetable);
     let retire = |seen: &str| RemoveStore {
         store: store.clone(),
         lost: false,
@@ -299,7 +311,7 @@ async fn a_store_is_retired_at_the_cost_the_person_saw_or_not_at_all() {
     assert_eq!(reason(refused), Reason::ChangedSince);
     assert_eq!(client.stores().await.unwrap().stores.len(), 2);
     let removed = client.remove_store_as(retire(&now.seen)).await.unwrap();
-    assert_eq!(removed.copies_lost, 2);
+    assert_eq!(removed.copies_lost, now.copies);
     let gone = client.cost(&of).await;
     assert_eq!(reason(gone), Reason::NoSuchStore);
 }
@@ -359,12 +371,24 @@ async fn a_device_is_removed_at_the_cost_the_person_saw_or_not_at_all() {
     let refused = client.remove_device_as(remove(&seen.seen)).await;
     assert_eq!(reason(refused), Reason::ChangedSince);
     assert_eq!(client.devices().await.unwrap().devices.len(), 2);
+    // Fewer lost than shown, as while their Copies are made here, are not
+    // asked about again.
+    client
+        .get(
+            &dirs.watched.join("own.pdf"),
+            &dirs.home.with_file_name("got"),
+        )
+        .await
+        .unwrap();
+    let fewer = cost_until(&mut client, &of, |c| c.versions_lost == 1).await;
+    assert_ne!(fewer.seen, now.seen);
     client.remove_device_as(remove(&now.seen)).await.unwrap();
     assert_eq!(client.devices().await.unwrap().devices.len(), 1);
     // As it said.
     let placements = catalog(&dirs.home).read(Placements).unwrap();
     assert_eq!(placements.len(), 2);
-    assert!(placements.iter().all(|p| p.stores.is_empty()));
+    let lost = placements.iter().filter(|p| p.stores.is_empty());
+    assert_eq!(lost.count(), 1);
 }
 
 /// A disk this Device has not reached for long is an Alert first, then

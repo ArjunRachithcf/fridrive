@@ -106,6 +106,7 @@ void main() {
                 'let_go': [
                   {'device': 'd', 'copies': 3},
                 ],
+                'stores': ['a', 'b'],
                 'seen': 'so',
               }
             : null,
@@ -117,6 +118,7 @@ void main() {
     expect((effect.filesShort, effect.copiesShort), (2, 4));
     expect(effect.letGo.single, (device: 'd', copies: 3));
     expect(effect.unmeetable, isNull);
+    expect(effect.stores, ['a', 'b']);
     await connection.setRule(rule, effect);
     const numbers = {'min_copies': 3, 'media': 2, 'offsite': 1};
     expect(agent.asked.skip(1).map((asked) => (asked['method'])), [

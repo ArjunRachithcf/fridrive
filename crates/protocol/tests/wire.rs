@@ -242,9 +242,7 @@ fn entities_without_ids_read_and_a_restore_by_time_is_sent_as_before() {
 }
 
 #[test]
-fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
-    // An Agent from before this slice names only the Device and what it
-    // replaces.
+fn requests_to_join_carry_their_id_and_code_and_read_without_a_code() {
     let event: Event = serde_json::from_value(json!({
         "event": "join_asked", "id": "12", "device": "ab", "replaces": "cd",
     }))

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use fridrive_catalog::{
     DeviceId, FileId, Media, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
-use fridrive_planner::{Move, Snapshot, counted, holders_passed_over, plan, released};
+use fridrive_planner::{Move, Snapshot, counted, holders_passed_over, plan, released, settled};
 
 const ME: DeviceId = DeviceId([1; 32]);
 const OTHER: DeviceId = DeviceId([2; 32]);
@@ -1633,4 +1633,37 @@ fn a_version_only_a_removed_devices_disk_held_too_is_put_in_this_devices_disk() 
     let mut snapshot = snapshot(2, &[&vault, &gone, &mine], std::slice::from_ref(&short));
     snapshot.removed = vec![OTHER];
     assert_eq!(plan(&snapshot), [to(&short, &mine)]);
+}
+
+/// Where the Copies of a File saved here end, whichever Device puts them.
+#[test]
+fn a_rule_settles_in_the_stores_every_devices_plan_leads_to() {
+    let (a_vault, b_vault) = (vault(A), vault(B));
+    let (a_disk, b_disk, b_proton) = (disk(A, "/a"), disk(B, "/b"), proton(B));
+    let stores: Vec<StoreRecord> = [&a_vault, &b_vault, &a_disk, &b_proton, &b_disk]
+        .map(Clone::clone)
+        .to_vec();
+    let rule = |min_copies, media, offsite| Rule {
+        min_copies,
+        media,
+        offsite,
+    };
+    let ids = |of: &[&StoreRecord]| of.iter().map(|s| s.store).collect::<Vec<_>>();
+    let ends = |rule, from| settled(rule, from, &stores);
+
+    assert_eq!(ends(rule(1, 1, 0), A), ids(&[&a_vault]));
+    assert_eq!(ends(rule(2, 1, 0), A), ids(&[&a_vault, &a_disk]));
+    // The Device asked puts it in its own first.
+    assert_eq!(ends(rule(2, 1, 0), B), ids(&[&b_vault, &b_proton]));
+    // Only the other Device reaches one in another location.
+    let mut offsite = ends(rule(2, 2, 1), A);
+    assert_eq!(offsite.remove(0), a_vault.store);
+    assert!(offsite.contains(&b_proton.store));
+    // Another's Vault only once every other Store has one.
+    let four = ends(rule(4, 1, 0), A);
+    assert_eq!(four.len(), 4);
+    assert!(!four.contains(&b_vault.store));
+    assert_eq!(ends(rule(5, 1, 0), A).len(), 5);
+    // One that cannot be met fills what there is, and no Store twice.
+    assert_eq!(ends(rule(9, 3, 2), A).len(), 5);
 }

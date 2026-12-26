@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 17;
-const oldestProtocol = 17;
+const protocolVersion = 18;
+const oldestProtocol = 18;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -950,8 +950,17 @@ class Cost {
   /// Those that a Device gives up by it.
   final List<TakenStore> stores;
 
-  /// Stands for all of this in the call that takes the step.
+  /// Stands in the call that takes the step for what is lost, and after the
+  /// last space for all else that is asked about.
   final String seen;
+
+  /// Whether the person, who was [shown] another cost of the same step, is to
+  /// be asked anew: not as Copies are made meanwhile, nor as fewer Versions
+  /// are lost for it.
+  bool asksAnew(Cost shown) =>
+      seen.split(' ').last != shown.seen.split(' ').last ||
+      versionsLost > shown.versionsLost ||
+      filesLost > shown.filesLost;
 }
 
 /// A Store that a Device gives up.
@@ -998,6 +1007,7 @@ class RuleEffect {
             copies: _need<int>(each, 'copies'),
           ),
       ],
+      stores = List.unmodifiable(_need<List<Object?>>(json, 'stores').cast()),
       seen = _need(json, 'seen');
 
   /// What the Stores lack for it.
@@ -1012,7 +1022,11 @@ class RuleEffect {
   /// at most.
   final List<({String device, int copies})> letGo;
 
-  /// Stands for this in the call that sets the Rule.
+  /// The ids of the Stores that would hold the Copies of a File saved on this
+  /// Device: its own Vault first, and another Device's only as a last resort.
+  final List<String> stores;
+
+  /// Stands for this in the call that sets the Rule, but for the counts.
   final String seen;
 }
 

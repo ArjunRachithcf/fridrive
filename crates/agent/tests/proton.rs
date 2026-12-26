@@ -1600,7 +1600,7 @@ async fn a_copy_kept_in_a_vault_is_released_once_a_store_holds_the_copy_it_stood
 async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     let dirs = dirs();
     let (a_home, a, b) = two_devices(&dirs, &[]).await;
-    let (a_vault, _) = kept_in_b(&dirs, &a, &b).await;
+    let (a_vault, b_vault) = kept_in_b(&dirs, &a, &b).await;
     let rule = |min_copies| Rule {
         min_copies,
         media: 1,
@@ -1633,18 +1633,29 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     assert_eq!((less.files_short, less.copies_short), (0, 0));
     assert_eq!(less.unmeetable, None);
     let on_b = b.client().await.rule_effect(rule(1)).await.unwrap();
-    assert_eq!(on_b, less);
+    assert_eq!(on_b.let_go, less.let_go);
 
-    // How many Files are short moves by itself, and is no other effect.
+    // Where a File saved there would have its Copies: in the Vault of the
+    // Device asked first, and as many as there are Stores for.
+    let vaults = [a_vault, b_vault].map(|s| s.to_string());
+    assert_eq!(less.stores, vaults[..1]);
+    assert_eq!(on_b.stores, vaults[1..]);
+    assert_eq!(
+        (&same.stores[..], &more.stores[..]),
+        (&vaults[..], &vaults[..])
+    );
+
+    // How many Files are short, and how many Copies are let go of, moves by
+    // itself while Copies are made, and is no other effect.
     std::fs::write(dirs.watched.join("more.pdf"), noise(1000, 8)).unwrap();
     every_version_has(&dirs.home, 2, 2).await;
     status_until(&mut client, |s| s.files == 2 && s.files_short == 0).await;
     let more_now = client.rule_effect(rule(3)).await.unwrap();
     assert_eq!((more_now.files_short, more_now.copies_short), (2, 2));
     assert_eq!(more_now.seen, more.seen);
-    // What is let go of is.
     let less_now = client.rule_effect(rule(1)).await.unwrap();
     assert_eq!(less_now.let_go[0].copies, 2);
+    assert_eq!(less_now.seen, less.seen);
 
     let set = async |client: &mut Client, min_copies, seen: &str| {
         let asked = SetRule {
@@ -1658,8 +1669,7 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
         }
     };
     let changed = Some(Reason::ChangedSince);
-    assert_eq!(set(&mut client, 1, &less.seen).await, changed);
-    // Nor for another Rule than the one shown.
+    // Not for another Rule than the one shown.
     assert_eq!(set(&mut client, 3, &less_now.seen).await, changed);
     // Nor once another Rule was set, here or elsewhere.
     b.client().await.set_rule(rule(4)).await.unwrap();
@@ -1669,6 +1679,7 @@ async fn a_rule_is_set_as_what_it_does_was_shown_or_not_at_all() {
     assert_eq!(status.rule, Some(rule(4)), "nothing was set");
 
     let less = client.rule_effect(rule(1)).await.unwrap();
+    assert_ne!(less.seen, less_now.seen);
     assert_eq!(less.instead_of, Some(rule(4)));
     assert_eq!(less.let_go[0].copies, 2);
     assert_eq!(set(&mut client, 1, &less.seen).await, None);

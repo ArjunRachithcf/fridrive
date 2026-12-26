@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 17;
+pub const OLDEST_PROTOCOL: u32 = 18;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -834,9 +834,14 @@ pub struct Cost {
     /// over (`JoinAsking::gives_up`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<TakenStore>,
-    /// Stands for all of this and what it is the cost of. The call that
-    /// takes the step takes it back, so nothing the person did not see is
-    /// lost. It means nothing else.
+    /// What the call that takes the step takes back, so that nothing the
+    /// person did not see is lost: `versions_lost`, `files_lost` and a mark,
+    /// a space between each. The mark stands for what this is the cost of,
+    /// `unmeetable` and `stores`, and means nothing else. The step is refused
+    /// (`Reason::ChangedSince`) once the mark is another or more is lost;
+    /// a client asks the person anew just then, and not when fewer are lost.
+    /// `copies` and `files_short` are not in it: they move with every Copy
+    /// made, and nothing is lost by them.
     pub seen: String,
 }
 
@@ -1387,10 +1392,16 @@ pub struct RuleEffect {
     /// the Copies the new Rule counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub let_go: Vec<LetGo>,
+    /// The Stores, by id, that would hold the Copies of a File saved on this
+    /// Device from now on, as the Planner places them once each Store was
+    /// there to take its own: this Device's Vault first. Where the Stores
+    /// cannot meet the Rule, only those that would hold one.
+    pub stores: Vec<String>,
     /// Stands for the Rule, the one it would take the place of, what the
-    /// Stores lack for it and what is let go of; not for how many Files and
-    /// Copies are short, which would change it all the time. `set_rule`
-    /// takes it back (`SetRule::seen`). It means nothing else.
+    /// Stores lack for it, the Devices that let Copies go, and `stores`; not
+    /// for how many Files and Copies are short or let go of, which would
+    /// change it all the time. `set_rule` takes it back (`SetRule::seen`).
+    /// It means nothing else.
     pub seen: String,
 }
 
