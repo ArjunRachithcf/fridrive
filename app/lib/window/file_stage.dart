@@ -10,6 +10,7 @@ import 'deck.dart';
 import 'file_parts.dart';
 import 'files.dart';
 import 'notice.dart';
+import 'status_line.dart';
 import 'time_line.dart';
 import 'work.dart';
 
@@ -271,7 +272,20 @@ class _FileStageState extends State<FileStage> {
               if (movedFrom(versions, at) case final folder?)
                 ('Moved', 'From $folder'),
             ]),
-            if (version.stores case final holders?) ...[
+            if (version.unreached case final left?) ...[
+              const SizedBox(height: 12),
+              _OutOfReach(
+                [
+                  for (final store in widget.live.status.stores)
+                    if (left.contains(store.id)) store,
+                ],
+                names,
+                newest: at == last,
+                onDisk: file.onDiskVersion == version.id,
+                folder: folderNameOf(file.path),
+                onPlace: _work.showPlace,
+              ),
+            ] else if (version.stores case final holders?) ...[
               const SizedBox(height: 12),
               Text('Kept on', style: note),
               const SizedBox(height: 8),
@@ -362,6 +376,11 @@ class _FileStageState extends State<FileStage> {
     final beside = file.onDisk == null
         ? 'A copy goes to your downloads.'
         : 'A copy goes beside the file.';
+    if (version.unreached case final left?) {
+      return left.isEmpty
+          ? 'There is no copy of it to restore from.'
+          : 'It can be copied and restored again once a device reaches a copy.';
+    }
     if (current) {
       return file.versions.length == 1
           ? beside
@@ -575,6 +594,72 @@ class _Facts extends StatelessWidget {
       ],
     );
   }
+}
+
+/// That no Device reaches a Copy of a Version, and what brings it back.
+class _OutOfReach extends StatelessWidget {
+  const _OutOfReach(
+    this.places,
+    this.names, {
+    required this.newest,
+    required this.onDisk,
+    required this.folder,
+    required this.onPlace,
+  });
+
+  /// Those that hold it still, though no Device reaches them.
+  final List<StoreStatus> places;
+  final Names names;
+  final bool newest;
+
+  /// Whether the file on this Device is this Version.
+  final bool onDisk;
+  final String folder;
+  final void Function(String) onPlace;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      MergeSemantics(
+        child: Marked(
+          Tone.trouble,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Out of reach', style: Type.strong),
+              Text(
+                [
+                  if (places.isNotEmpty) ...[
+                    'Only ${[for (final store in places) names.shortStore(store)].join(' and ')} '
+                        '${places.length == 1 ? 'has' : 'have'} a copy, and no '
+                        'device reaches ${places.length == 1 ? 'it' : 'them'}.',
+                    ...{for (final store in places) addAgain(store)},
+                  ] else
+                    'No place holds a copy that can still be read.',
+                  if (onDisk)
+                    'The file on this device is this version still: save it '
+                        'again, and FriDrive keeps a copy of it.'
+                  else if (places.isEmpty && newest)
+                    'If you still have the file, save it again under this name '
+                        'in $folder, and give FriDrive that folder if it does '
+                        'not have it.',
+                ].join(' '),
+              ),
+            ],
+          ),
+        ),
+      ),
+      for (final store in places)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: WordButton(
+            'Show ${names.shortStore(store)}',
+            onPress: () => onPlace(store.id),
+          ),
+        ),
+    ],
+  );
 }
 
 /// The Stores that hold a Version, and, while they are few, those that do not.

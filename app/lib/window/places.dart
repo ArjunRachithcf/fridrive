@@ -144,7 +144,9 @@ Place _store(StoreStatus store, Status status, Names names, DateTime now) {
       '${whyAway(failing)}; this began ${ago(failing.sinceMs, now)}. $last',
     ),
     null => (
-      alerted
+      alerted ||
+              (status.unreached?.stores.any((held) => held.store == store.id) ??
+                  false)
           ? Tone.trouble
           : left
           ? Tone.waiting

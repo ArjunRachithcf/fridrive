@@ -673,6 +673,7 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
             query: query.map(str::to_owned),
             trashed: false,
             newest: false,
+            unreached: false,
             most,
             within: usize::MAX,
         });
@@ -697,6 +698,7 @@ async fn files_from_reads_part_of_files_from_a_place_keeping_those_a_query_fits(
             query: query.map(str::to_owned),
             trashed: true,
             newest: false,
+            unreached: false,
             most: 9,
             within: usize::MAX,
         });
@@ -753,6 +755,7 @@ async fn files_at_one_path_are_each_read_once_wherever_a_part_ends() {
                     query: None,
                     trashed: false,
                     newest: false,
+                    unreached: false,
                     most,
                     within: usize::MAX,
                 })

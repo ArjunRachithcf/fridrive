@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 
 use fridrive_catalog::{
     Catalog, DeviceId, Devices, Fact, FileAt, FileId, Get, HeldIn, JobKind, Jobs, Listed, NewestOf,
-    Origin, Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores, Unreached, VersionById,
-    VersionId, Versions, View,
+    Origin, OutOfReachOf, Placement, Placements, ReviewQueue, StoreId, StoreKind, Stores,
+    Unreached, VersionById, VersionId, Versions, View,
 };
 use fridrive_protocol::{FileEntry, Got, Reason, RpcError, Step};
 use fridrive_store::{PackName, ProtonDrive, Store, catalog_copies};
@@ -104,8 +104,8 @@ impl GetError {
 
 /// A File as `files` lists it: its newest Version's size, and whether this
 /// Device's Vault, the Store `vault`, holds that Version; and since when it is
-/// in the Trash, if it is. Worked out for one File only, so a page costs its
-/// own Files' reads.
+/// in the Trash, if it is, and which of its Versions are out of reach. Worked
+/// out for one File only, so a page costs its own Files' reads.
 pub fn entry(view: &View, vault: StoreId, listed: Listed) -> fridrive_catalog::Result<FileEntry> {
     let newest = view.read(NewestOf(listed.file))?;
     let placeholder = match &newest {
@@ -117,7 +117,11 @@ pub fn entry(view: &View, vault: StoreId, listed: Listed) -> fridrive_catalog::R
             .is_empty(),
         None => false,
     };
+    let unreached = view.read(OutOfReachOf(listed.file))?;
     Ok(FileEntry {
+        unreached: unreached.len() as u64,
+        newest_unreached: (newest.as_ref())
+            .is_some_and(|newest| unreached.iter().any(|(v, _)| *v == newest.version)),
         id: listed.file.to_string(),
         path: listed.path,
         changed_ms: newest.as_ref().map(|v| v.recorded_ms),

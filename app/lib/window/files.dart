@@ -63,8 +63,9 @@ abstract class _Asked extends ChangeNotifier {
 
 /// The Files whose path holds what is typed, all of them while nothing is,
 /// those changed last first, and after a search those in the Trash; or,
-/// [onlyTrash], those in the Trash alone. They are read a page at a time, as
-/// far as they are looked at.
+/// [onlyTrash], those in the Trash alone; or, [onlyUnreached], those with a
+/// Version out of reach, in the Trash or not. They are read a page at a time,
+/// as far as they are looked at.
 ///
 /// While the first of them are looked at, the list is as the Agent has it.
 /// Further down, a change moves nothing from under the person: what is looked
@@ -74,10 +75,12 @@ class Found extends _Asked {
   Found(
     super._calls, {
     this.onlyTrash = false,
+    this.onlyUnreached = false,
     this.page = 120,
     int Function()? holds,
   }) : _holds = holds ?? (() => 0);
   final bool onlyTrash;
+  final bool onlyUnreached;
   final int page;
 
   /// How many Files there are now of those it lists while nothing is typed.
@@ -219,6 +222,7 @@ class Found extends _Asked {
           after: after,
           limit: page,
           trashed: trashed,
+          unreached: onlyUnreached,
         );
         // Typed on meanwhile.
         if (query != _query) return;
@@ -261,10 +265,11 @@ class Found extends _Asked {
   /// When [file] came to where it is in the list.
   static int _timeOf(FileEntry file) => file.trashedMs ?? file.changedMs ?? 0;
 
-  /// After the last of the Library those in the Trash follow, in a search.
+  /// After the last of the Library those in the Trash follow, in a search and
+  /// where only some are listed.
   (bool, String?)? _after(bool trashed, String? next) => switch (next) {
     final next? => (trashed, next),
-    null when !trashed && _query.isNotEmpty => (true, null),
+    null when !trashed && (_query.isNotEmpty || onlyUnreached) => (true, null),
     null => null,
   };
 
@@ -291,6 +296,7 @@ class Found extends _Asked {
         query: query,
         limit: 1,
         trashed: onlyTrash,
+        unreached: onlyUnreached,
       );
       if (query != _query) return;
       _newer = got.files.isNotEmpty && _timeOf(got.files.first) > _front;
@@ -308,6 +314,7 @@ class Found extends _Asked {
       after: after,
       limit: page,
       trashed: trashed,
+      unreached: onlyUnreached,
     );
     if (query != _query) return;
     for (final file in got.files) {

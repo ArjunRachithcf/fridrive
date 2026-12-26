@@ -37,7 +37,7 @@ A place FriDrive reads originals from: a folder, Apple Photos, Paperless, mail, 
 _Avoid_: backend, origin, integration
 
 **Copy**:
-A **Version** held encrypted in a **Store**; only **Copies** count toward a **Rule**'s minimum. Originals in a **Source** never count. A **Copy** in a **Store** that is not a **Device**'s Vault _waits_ until that **Store** holds the Catalog Copy that reads it without the **Device** that put it; only then does it _count_ (#197). A **Copy** in a **Store** whose **Device** was removed does not count until another **Device** takes the **Store** over.
+A **Version** held encrypted in a **Store**; only **Copies** count toward a **Rule**'s minimum. Originals in a **Source** never count. A **Copy** in a **Store** that is not a **Device**'s Vault _waits_ until that **Store** holds the Catalog Copy that reads it without the **Device** that put it; only then does it _count_ (#197). A **Copy** in a **Store** whose **Device** was removed does not count until another **Device** takes the **Store** over. A **Version** with no **Copy** that a **Device** of the **Library** reaches is _out of reach_: it does not wait, as nothing makes its **Copies** again until the place that holds one is added or the file is saved again.
 _Avoid_: replica, backup, duplicate; unmapped or confirmed Copy for one that waits or counts
 
 **Kind of media**:

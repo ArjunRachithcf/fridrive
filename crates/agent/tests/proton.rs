@@ -3041,10 +3041,35 @@ async fn a_version_only_a_removed_devices_proton_store_holds_is_still_got_from_i
     let mut client = b.client().await;
     client.remove_device(&device_of(&a_home)).await.unwrap();
     let now = client.status().await.unwrap();
-    assert_eq!((now.files_short, proton_of(&now).copies_unreached), (1, 1));
+    let unreached = now.unreached.as_ref().unwrap();
+    assert_eq!(
+        (now.files_short, unreached.versions, unreached.gone),
+        (0, 1, 0)
+    );
+    assert_eq!(unreached.stores[0].store, proton_of(&now).id);
+    assert_eq!(proton_of(&now).copies_unreached, 1);
     let to = dirs.home.with_file_name("got.pdf");
     let got = client.get(&dirs.watched.join("tax.pdf"), &to).await;
     assert_eq!(got.unwrap().store, Some(FOLDER.into()));
+    assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
+}
+
+/// Added on this Device, the Proton Store has what it holds in reach again.
+#[tokio::test]
+async fn a_removed_devices_proton_store_brings_back_what_was_out_of_reach_once_added() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    held_by_a_alone(&dirs, &a).await;
+    a.client().await.add_proton_store(FOLDER).await.unwrap();
+    status_until(&mut b.client().await, |s| s.files_short == 0).await;
+    drop(a);
+    let mut client = b.client().await;
+    client.remove_device(&device_of(&a_home)).await.unwrap();
+    assert!(client.status().await.unwrap().unreached.is_some());
+    client.add_proton_store(FOLDER).await.unwrap();
+    assert_eq!(client.status().await.unwrap().unreached, None);
+    let to = dirs.home.with_file_name("got.pdf");
+    (client.get(&dirs.watched.join("tax.pdf"), &to).await).unwrap();
     assert_eq!(std::fs::read(&to).unwrap(), noise(100_000, 7));
 }
 

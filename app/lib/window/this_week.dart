@@ -31,6 +31,7 @@ class ThisWeek extends StatelessWidget {
     required this.onPick,
     required this.onGo,
     required this.onPlace,
+    required this.onUnreached,
   });
 
   final Live live;
@@ -46,6 +47,9 @@ class ThisWeek extends StatelessWidget {
 
   /// Shows a place, by its [Place.id].
   final void Function(String) onPlace;
+
+  /// Shows the Files with a Version out of reach.
+  final VoidCallback onUnreached;
 
   @override
   Widget build(BuildContext context) {
@@ -65,7 +69,9 @@ class ThisWeek extends StatelessWidget {
         line: line,
         calls: calls,
         onPick: onPick,
-        onGo: onGo,
+        // What is said of Files there is said of these.
+        onGo: (section) =>
+            section == Section.files ? onUnreached() : onGo(section),
         onPlace: onPlace,
       ),
     );
@@ -187,6 +193,8 @@ class _Hero extends StatelessWidget {
     final short = status.filesShort;
     // Not known while catching up, and none while there is nothing to count.
     if (status.ruleCatchingUp || status.files == 0) return null;
+    final unreached = status.unreached;
+    final lacking = short + (unreached?.files ?? 0) - (unreached?.waiting ?? 0);
     return Wrap(
       spacing: 26,
       runSpacing: 10,
@@ -195,9 +203,16 @@ class _Hero extends StatelessWidget {
         // The two counts can differ in which Files they take in.
         if (status.rule != null &&
             !status.copiesUnsure &&
-            short <= status.files)
-          _Figure(status.files - short, 'with every copy'),
-        if (status.rule != null)
+            lacking <= status.files)
+          _Figure(status.files - lacking, 'with every copy'),
+        if (unreached != null)
+          _Figure(
+            unreached.files,
+            unreached.newest == unreached.files
+                ? 'out of reach'
+                : 'in part out of reach',
+          ),
+        if (status.rule != null && (short > 0 || unreached == null))
           _Figure(
             short,
             short > 0 && Way.of(status) == Way.held

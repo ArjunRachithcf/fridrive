@@ -56,9 +56,9 @@ use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
     FilesById, FilesFrom, Get, HoldersOf, JobKind, JobProgress, Jobs, Joined, KeptInVaults,
-    LastCopies, LastHeard, LibraryRule, Origin, Outlook, OutlookOf, Place, Placements, Question,
-    Removed, RetiredStores, ReviewQueue, StoreId, StoreKind, StoreRecord, Stores, Summary,
-    Unreached, VersionId, Versions, View, Waiting,
+    LastCopies, LastHeard, LibraryRule, Origin, OutOfReach, OutOfReachOf, Outlook, OutlookOf,
+    Place, Placements, Question, Removed, RetiredStores, ReviewQueue, StoreId, StoreKind,
+    StoreRecord, Stores, Summary, Unreachable, Unreached, VersionId, Versions, View, Waiting,
 };
 use fridrive_planner::{Snapshot, holders_passed_over, released};
 use library::{Confirm, Library, phrase_check};
@@ -201,6 +201,7 @@ impl Agent {
                 rule_catching_up: false,
                 files_short: 0,
                 short: Vec::new(),
+                unreached: None,
                 questions: 0,
                 skipped: 0,
                 problems: Vec::new(),
@@ -227,13 +228,16 @@ impl Agent {
         let rule_catching_up = rule_catching_up(library);
         // The first of the Files short, as `short_files` gives its first
         // page, against the Rule and Stores read above.
+        let (out, placements) = out_and_placements(library, rule)?;
         let of = ShortOf {
             rule,
             stores: &stores,
             here: library.device,
             current: &current,
+            out: &out,
+            placements: &placements,
         };
-        let (files_short, short) =
+        let (files_short, waiting, short) =
             short_of_rule(library, of, pages::Take::Page(SHORT_LISTED), None)?;
         let short = short.items;
         let (health, takeover) = self.health(library).map_err(internal)?;
@@ -257,6 +261,21 @@ impl Agent {
             rule_catching_up,
             files_short,
             short,
+            unreached: (!out.versions.is_empty()).then(|| fridrive_protocol::Unreached {
+                versions: out.versions.len() as u64,
+                files: out.files.len() as u64,
+                waiting,
+                newest: out.newest,
+                newest_trashed: out.newest_trashed,
+                stores: (out.stores.iter())
+                    .map(|(store, versions)| fridrive_protocol::HeldThere {
+                        store: store.to_string(),
+                        versions: *versions,
+                    })
+                    .collect(),
+                gone: out.gone,
+                newest_gone: out.newest_gone,
+            }),
             problems: (health.why_incomplete.iter())
                 .map(|p| p.what.clone())
                 .collect(),
@@ -395,13 +414,16 @@ impl Agent {
         let stores = library.catalog.read(Stores).map_err(internal)?;
         let devices = library.catalog.read(Devices).map_err(internal)?;
         let current = current_stores(&stores, &devices);
+        let (out, placements) = out_and_placements(library, rule)?;
         let of = ShortOf {
             rule,
             stores: &stores,
             here: library.device,
             current: &current,
+            out: &out,
+            placements: &placements,
         };
-        let (_, page) = short_of_rule(library, of, take, after.as_deref())?;
+        let (_, _, page) = short_of_rule(library, of, take, after.as_deref())?;
         to_value(ShortFiles {
             files: page.items,
             next: page.next,
@@ -796,6 +818,9 @@ impl Agent {
             .ok_or_else(not_found)?;
         let versions = catalog.read(Versions(file)).map_err(internal)?;
         let mut holders = catalog.read(HoldersOf(file)).map_err(internal)?;
+        let mut out: HashMap<_, _> = (catalog.read(OutOfReachOf(file)).map_err(internal)?)
+            .into_iter()
+            .collect();
         let joined = catalog.read(Joined(file)).map_err(internal)?;
         let on_disk = on_disk(&folders, catalog, joined, &record)?;
         let on_disk_version = (on_disk.as_ref())
@@ -831,6 +856,8 @@ impl Agent {
                             .map(StoreId::to_string)
                             .collect(),
                     ),
+                    unreached: (out.remove(&v.version))
+                        .map(|held| held.iter().map(StoreId::to_string).collect()),
                 })
             },
             |v| v.id.clone(),
@@ -2645,6 +2672,19 @@ fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> Rpc
     }
 }
 
+/// What is out of reach, and where every Version is if there is a `rule` to
+/// measure it by, at one moment.
+fn out_and_placements(
+    library: &Library,
+    rule: Option<fridrive_catalog::Rule>,
+) -> Result<(Unreachable, Vec<fridrive_catalog::Placement>), RpcError> {
+    let look = library.catalog.look(|view| {
+        let placements = rule.map(|_| view.read(Placements)).transpose()?;
+        Ok((view.read(OutOfReach)?, placements.unwrap_or_default()))
+    });
+    look.map_err(|e: fridrive_catalog::Error| internal(e))
+}
+
 /// How many Files have a Version short of the Library's Rule, and the
 /// page of them `take` and `after` ask, as `status` and `short_files`
 /// give them (`files_short_of`). `of` is what the caller read of the
@@ -2655,7 +2695,7 @@ fn short_of_rule(
     of: ShortOf<'_>,
     take: pages::Take,
     after: Option<&str>,
-) -> Result<(u64, pages::Page<ShortFile>), RpcError> {
+) -> Result<(u64, u64, pages::Page<ShortFile>), RpcError> {
     let catalog = &library.catalog;
     let jobs = catalog.read(Jobs).map_err(internal)?;
     let current = of.current;
@@ -2684,12 +2724,15 @@ fn short_of_rule(
 }
 
 /// What `files_short_of` measures Files against: the Rule, every Store,
-/// this Device, and the Stores of every current Device.
+/// this Device, the Stores of every current Device, what is out of reach, and
+/// where every Version is.
 struct ShortOf<'a> {
     rule: Option<fridrive_catalog::Rule>,
     stores: &'a [StoreRecord],
     here: DeviceId,
     current: &'a [StoreRecord],
+    out: &'a Unreachable,
+    placements: &'a [fridrive_catalog::Placement],
 }
 
 /// The most Files `list_files` looks at, and the most it reads, while the
@@ -2708,12 +2751,14 @@ fn list_files(here: &get::Here, asked: ListFiles) -> Result<FileList, RpcError> 
         query,
         trashed,
         newest,
+        unreached,
         ids,
     } = asked;
-    let paged = after.is_some() || query.is_some() || trashed || newest || !ids.is_empty();
+    let narrowed = query.is_some() || trashed || newest || unreached;
+    let paged = after.is_some() || narrowed || !ids.is_empty();
     let take = pages::Take::asked(paged, limit)?;
     if !ids.is_empty() {
-        if query.is_some() || trashed || newest || ids.len() > PAGE_MOST as usize {
+        if narrowed || ids.len() > PAGE_MOST as usize {
             return Err(invalid(
                 Reason::BadParams,
                 format!("`ids` are {PAGE_MOST} Files at most, and asked for alone"),
@@ -2752,6 +2797,7 @@ fn list_files(here: &get::Here, asked: ListFiles) -> Result<FileList, RpcError> 
                     query: query.clone(),
                     trashed,
                     newest,
+                    unreached,
                     most: left.min(LOOK_READS),
                     within: LOOK_AT,
                 })?;
@@ -2833,7 +2879,8 @@ fn files_by_id(
     })
 }
 
-/// How many Files have a Version short of the Rule, and the page `take`
+/// How many Files have a Version short of the Rule that is not `out` of reach,
+/// how many of these have one that is too, and the page `take`
 /// asks of them from past `after`, each with the fewest Copies, kinds of
 /// media and offsite Copies any short Version has, and the Device it
 /// waits for. A File stands where its first short Version stands in
@@ -2849,22 +2896,23 @@ fn files_short_of(
     asleep: impl Fn(DeviceId) -> Option<Option<u64>>,
     take: pages::Take,
     after: Option<&str>,
-) -> Result<(u64, pages::Page<ShortFile>), RpcError> {
+) -> Result<(u64, u64, pages::Page<ShortFile>), RpcError> {
     let ShortOf {
         rule,
         stores,
         here,
         current,
+        out,
+        placements,
     } = of;
     let Some(rule) = rule else {
         let none = pages::Page {
             items: Vec::new(),
             next: None,
         };
-        return Ok((0, none));
+        return Ok((0, 0, none));
     };
     let can_be_met = unmeetable(rule, current).is_none();
-    let placements = catalog.read(Placements).map_err(internal)?;
     // Where the page starts: past the Version the cursor names.
     let from = match after {
         None => 0,
@@ -2883,7 +2931,9 @@ fn files_short_of(
     let mut versions: HashMap<FileId, Vec<&fridrive_catalog::Placement>> = HashMap::new();
     for (at, placement) in placements.iter().enumerate() {
         let short = rule.short(placement, stores);
-        if short.copies.max(short.media).max(short.offsite) == 0 {
+        if short.copies.max(short.media).max(short.offsite) == 0
+            || out.versions.contains(&placement.version)
+        {
             continue;
         }
         // What it holds: what the Rule asks for, less what it is short of.
@@ -2944,13 +2994,16 @@ fn files_short_of(
         Ok((placements[at].version.to_string(), short))
     };
     let count = order.len() as u64;
+    let unreached_too = (out.files.iter())
+        .filter(|file| fewest.contains_key(file))
+        .count() as u64;
     let past = order.into_iter().filter(|&(_, at)| at >= from);
     let page = pages::take(take, past, make, |(cursor, _)| cursor.clone())?;
     let page = pages::Page {
         items: page.items.into_iter().map(|(_, short)| short).collect(),
         next: page.next,
     };
-    Ok((count, page))
+    Ok((count, unreached_too, page))
 }
 
 /// A Store as `fri status` names it, such as `/media/b (local disk)`.
@@ -3279,7 +3332,7 @@ fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
         .map(|(version, _)| version)
         .collect();
     let this = |s: &StoreRecord| s.store == store;
-    let mut cost = without(view, &stores, this, this, &unreached)?;
+    let mut cost = without(view, &stores, this, this, &unreached, None)?;
     let step = Costing {
         removes_store: Some(store.to_string()),
         ..Costing::default()
@@ -3322,9 +3375,10 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
     let its = |s: &StoreRecord| s.kind.device() == device;
     let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
     // Its Vault's Copies are lost; those in its other Stores do not count
-    // until another Device adds them. Once removed, none count already.
+    // until another Device adds them, and those that wait there are read by
+    // none then. Once removed, none count already.
     let lost = |s: &StoreRecord| its(s) && is_vault(s);
-    let mut cost = without(view, &stores, lost, its, &HashSet::new())?;
+    let mut cost = without(view, &stores, lost, its, &HashSet::new(), Some(device))?;
     let others: Vec<StoreId> = (stores.iter())
         .filter(|s| its(s) && !is_vault(s))
         .map(|s| s.store)
@@ -3336,13 +3390,17 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
 /// What it costs that the Stores `gone` picks take no more Copies and those
 /// there no longer count, and that those in the Stores `lost` picks, some of
 /// `gone`, are lost for good, with the Copies of the Versions `unreached`
-/// in one of these that count nowhere already (`Unreached`).
+/// in one of these that count nowhere already (`Unreached`). A Version is lost,
+/// or out of reach, when no Copy that counts is left without these Stores
+/// (`Placement::left_without`); and so is one that `device`, once removed, can
+/// tell no Copy of any more, as this Device did not hear of any yet.
 fn without(
     view: &View,
     stores: &[StoreRecord],
     lost: impl Fn(&StoreRecord) -> bool,
     gone: impl Fn(&StoreRecord) -> bool,
     unreached: &HashSet<VersionId>,
+    device: Option<DeviceId>,
 ) -> Result<Cost, RpcError> {
     let rule = view.read(LibraryRule).map_err(internal)?;
     let devices = view.read(Devices).map_err(internal)?;
@@ -3350,6 +3408,16 @@ fn without(
         (stores.iter().filter(|s| of(s))).map(|s| s.store).collect()
     };
     let (lost, uncounted) = (ids(&lost), ids(&gone));
+    let out = view.read(OutOfReach).map_err(internal)?.versions;
+    // Whether no Copy of it was told yet, by `device` that recorded it.
+    let untold = |p: &fridrive_catalog::Placement| -> Result<bool, RpcError> {
+        let none = p.stores.is_empty() && p.unmapped.is_empty() && !out.contains(&p.version);
+        if device.is_none() || !none {
+            return Ok(false);
+        }
+        let of = view.read(Versions(p.file)).map_err(internal)?;
+        Ok((of.iter()).any(|v| v.version == p.version && v.recorded_by == device))
+    };
     let (mut files_lost, mut files_unreached) = (HashSet::new(), HashSet::new());
     let (mut short, mut short_before) = (HashSet::new(), HashSet::new());
     let mut cost = Cost::default();
@@ -3366,13 +3434,12 @@ fn without(
                 .count()
                 + usize::from(unreached)
         };
-        let (copies, copies_lost) = (held_in(&uncounted), held_in(&lost));
-        if copies == 0 {
+        let copies = held_in(&uncounted);
+        if copies == 0 && !untold(&placement)? {
             continue;
         }
         cost.copies += copies as u64;
-        placement.stores.retain(|s| !lost.contains(s));
-        if copies_lost > 0 && placement.stores.is_empty() {
+        if !placement.left_without(&lost) {
             cost.versions_lost += 1;
             files_lost.insert(placement.file);
         }
@@ -3434,11 +3501,13 @@ fn rule_effect(
     let placements = view.read(Placements).map_err(internal)?;
     let (mut short, mut copies_short) = (HashSet::new(), 0);
     let mut own = HashSet::new();
+    let out = view.read(OutOfReach).map_err(internal)?.versions;
     for placement in &placements {
         if at_home.contains(&placement.file) {
             own.insert(placement.version);
         }
-        if rule.missing(placement, &stores) == 0 {
+        // Of one out of reach none is made.
+        if rule.missing(placement, &stores) == 0 || out.contains(&placement.version) {
             continue;
         }
         short.insert(placement.file);

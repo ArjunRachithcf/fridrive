@@ -67,6 +67,7 @@ abstract interface class AgentCalls {
     String? after,
     required int limit,
     bool trashed = false,
+    bool unreached = false,
   });
 
   /// See [AgentConnection.filesById].
@@ -196,11 +197,13 @@ class AgentLink extends ValueNotifier<AgentState> implements AgentCalls {
     String? after,
     required int limit,
     bool trashed = false,
+    bool unreached = false,
   }) async => _connected.files(
     query: query,
     after: after,
     limit: limit,
     trashed: trashed,
+    unreached: unreached,
   );
 
   @override

@@ -97,6 +97,36 @@ void main() {
     expect(find.text(_restore), findsNothing);
   });
 
+  testWidgets('a version out of reach says so, with what brings it back', (
+    tester,
+  ) async {
+    final calls = _calls();
+    final versions = calls.histories['f0']!['versions'] as List<Json>;
+    versions[2] = {
+      ...versions[2],
+      'stores': <String>[],
+      'unreached': ['disk'],
+    };
+    versions[3] = {
+      ...versions[3],
+      'stores': <String>[],
+      'unreached': <String>[],
+    };
+    await open(tester, calls);
+    expect(find.text('Out of reach'), findsOne);
+    expect(
+      find.textContaining('No place holds a copy that can still be read.'),
+      findsOne,
+    );
+    expect(find.text('Kept on'), findsNothing);
+    expect(find.text(_copy), findsNothing);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.textContaining('and no device reaches it'), findsOne);
+    await tester.tap(find.text('Show disk'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Disk at /media/disk.'), findsOne);
+  });
+
   testWidgets('the arrows go through the versions, and Enter restores one, '
       'which can be undone', (tester) async {
     final calls = _calls();

@@ -265,6 +265,57 @@ void main() {
     expect(find.text(files), findsOne);
   });
 
+  testWidgets('the herd is not said to wait for what no device reaches, and '
+      'leads to it', (tester) async {
+    Json out(Json rest) => {
+      'versions': 6,
+      'files': 6,
+      'waiting': 0,
+      'newest': 6,
+      'gone': 6,
+      'newest_gone': 6,
+      ...rest,
+    };
+    final calls = library();
+    calls.files_.first['unreached'] = 1;
+    calls.files_.first['newest_unreached'] = true;
+    final agent = await tester.show(
+      library4({'unreached': out({})}),
+      reduceMotion: true,
+      size: tall,
+      calls: calls,
+    );
+    expect(herd(tester), const Herd(5, says: '6 out of reach', wrong: true));
+    expect(find.text('waiting'), findsNothing);
+    expect(find.text('1,198'), findsOne);
+    expect(find.text('1 thing to do'), findsOne);
+
+    agent.value = library4({
+      'files_short': 12,
+      'stores': getting(12),
+      'unreached': out({'waiting': 2}),
+    });
+    await tester.pumpAndSettle();
+    expect(herd(tester).says, '12 on their way, 6 out of reach');
+    expect(find.text('1,188'), findsOne);
+
+    agent.value = library4({
+      'unreached': out({'newest': 0, 'newest_gone': 0}),
+    });
+    await tester.pumpAndSettle();
+    expect(herd(tester), const Herd.home(5, says: 'Newest versions home'));
+    expect(find.text('in part out of reach'), findsOne);
+    expect(find.text('Nothing to do'), findsOne);
+
+    agent.value = library4({'unreached': out({})});
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show under Files'));
+    await tester.pumpAndSettle();
+    expect(find.text('Out of reach 6'), findsOne);
+    expect(calls.asked.last.unreached, isTrue);
+    expect(find.text('Out of reach'), findsOne);
+  });
+
   testWidgets('no File is said to be home while Copies may be gone', (
     tester,
   ) async {

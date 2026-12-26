@@ -36,10 +36,10 @@ class Terrace {
 
 /// Where the herd is.
 class Herd {
-  const Herd(this.cows, {this.climbed = 0, this.says});
+  const Herd(this.cows, {this.climbed = 0, this.says, this.wrong = false});
 
   /// At the chalet.
-  const Herd.home(this.cows, {this.says}) : climbed = 1;
+  const Herd.home(this.cows, {this.says}) : climbed = 1, wrong = false;
 
   /// How many cows it shows, of the few there is room for.
   final int cows;
@@ -50,6 +50,9 @@ class Herd {
   /// What is written beside it.
   final String? says;
 
+  /// Whether that is of something wrong, and not only on its way.
+  final bool wrong;
+
   bool get isHome => climbed >= 1;
 
   @override
@@ -57,10 +60,11 @@ class Herd {
       other is Herd &&
       cows == other.cows &&
       climbed == other.climbed &&
-      says == other.says;
+      says == other.says &&
+      wrong == other.wrong;
 
   @override
-  int get hashCode => Object.hash(cows, climbed, says);
+  int get hashCode => Object.hash(cows, climbed, says, wrong);
 }
 
 /// The alp of [terraces], the lowest first. When [herd] changes, it walks to
@@ -108,7 +112,7 @@ class _AlpState extends State<Alp> with SingleTickerProviderStateMixin {
               },
               child: terrace.child,
             ),
-          _Says(widget.herd.says),
+          _Says(widget.herd.says, wrong: widget.herd.wrong),
         ],
       ),
     );
@@ -117,13 +121,15 @@ class _AlpState extends State<Alp> with SingleTickerProviderStateMixin {
 
 /// The words that walk with the herd.
 class _Says extends StatelessWidget {
-  const _Says(this.text);
+  const _Says(this.text, {required this.wrong});
   final String? text;
+  final bool wrong;
 
   @override
   Widget build(BuildContext context) {
     final text = this.text;
     if (text == null) return const SizedBox.shrink();
+    final bad = Look.of(context).palette.bad;
     return Semantics(
       container: true,
       // Before the terraces, wherever the herd is.
@@ -132,9 +138,24 @@ class _Says extends StatelessWidget {
         radius: Corner.control,
         solid: true,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        child: Text(
-          text,
-          style: Type.small.copyWith(fontWeight: FontWeight.w600),
+        child: Text.rich(
+          TextSpan(
+            children: [
+              if (wrong)
+                WidgetSpan(
+                  alignment: PlaceholderAlignment.middle,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: ShapeIcon(Shapes.trouble, size: 14, color: bad),
+                  ),
+                ),
+              TextSpan(text: text),
+            ],
+          ),
+          style: Type.small.copyWith(
+            fontWeight: FontWeight.w600,
+            color: wrong ? bad : null,
+          ),
           maxLines: 1,
           softWrap: false,
         ),

@@ -9,8 +9,8 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-const protocolVersion = 18;
-const oldestProtocol = 18;
+const protocolVersion = 19;
+const oldestProtocol = 19;
 
 /// The longest request or reply line either side accepts, in bytes.
 const maxLine = 1 << 20;
@@ -633,7 +633,9 @@ class FileEntry {
       size = _need(json, 'size'),
       placeholder = _need(json, 'placeholder'),
       changedMs = json['changed_ms'] as int?,
-      trashedMs = json['trashed_ms'] as int?;
+      trashedMs = json['trashed_ms'] as int?,
+      unreached = json['unreached'] as int? ?? 0,
+      newestUnreached = json['newest_unreached'] == true;
 
   final String id;
   final WirePath path;
@@ -647,6 +649,11 @@ class FileEntry {
 
   /// When it went to the Trash, if it is there.
   final int? trashedMs;
+
+  /// How many of its Versions are out of reach ([Status.unreached]), and
+  /// whether its newest is.
+  final int unreached;
+  final bool newestUnreached;
 }
 
 /// The newest Version of a File a question is about.
@@ -756,7 +763,8 @@ class VersionEntry {
       size = _need(json, 'size'),
       path = WirePath.fromJson(json['path']),
       device = json['device'] as String?,
-      stores = (json['stores'] as List?)?.cast<String>().toSet();
+      stores = (json['stores'] as List?)?.cast<String>().toSet(),
+      unreached = (json['unreached'] as List?)?.cast<String>();
 
   final String id;
   final int recordedMs;
@@ -771,6 +779,10 @@ class VersionEntry {
   /// The ids of the Stores that hold it; null from an Agent that does not
   /// say, which cannot give a copy of just this one either.
   final Set<String>? stores;
+
+  /// Set when it is out of reach ([Status.unreached]): the ids of the Stores
+  /// that hold it, once a Device adds them.
+  final List<String>? unreached;
 }
 
 /// A File and its Versions, or a page of them.
@@ -1095,6 +1107,48 @@ class DeviceEntry {
 /// it to `fri`.
 String shortKey(String key) => key.length > 8 ? key.substring(0, 8) : key;
 
+/// The Versions with no Copy left that a Device reaches, which does not settle
+/// by itself.
+class Unreached {
+  Unreached.fromJson(Json json)
+    : versions = _need(json, 'versions'),
+      files = _need(json, 'files'),
+      waiting = _need(json, 'waiting'),
+      newest = _need(json, 'newest'),
+      newestTrashed = json['newest_trashed'] as int? ?? 0,
+      stores = [
+        for (final held in json['stores'] as List? ?? const [])
+          (
+            store: _need<String>(held as Json, 'store'),
+            versions: _need<int>(held, 'versions'),
+          ),
+      ],
+      gone = _need(json, 'gone'),
+      newestGone = _need(json, 'newest_gone');
+
+  final int versions;
+
+  /// How many Files they are of, those in the Trash too.
+  final int files;
+
+  /// How many of [Status.filesShort] are among [files].
+  final int waiting;
+
+  /// How many Files not in the Trash have their newest Version among them.
+  final int newest;
+
+  /// How many in the Trash have.
+  final int newestTrashed;
+
+  /// The Stores of Devices removed that hold some of them.
+  final List<({String store, int versions})> stores;
+
+  /// How many no such Store holds either, and how many of [newest] are of
+  /// these.
+  final int gone;
+  final int newestGone;
+}
+
 /// The reply to `status`, as far as the app shows it.
 class Status {
   Status.fromJson(this._json)
@@ -1126,6 +1180,10 @@ class Status {
       },
       filesShort = _json['files_short'] as int? ?? 0,
       short = _list(_json, 'short', ShortFile.fromJson),
+      unreached = switch (_json['unreached']) {
+        null => null,
+        final unreached => Unreached.fromJson(unreached as Json),
+      },
       questions = _json['questions'] as int? ?? 0,
       joinsAsked = _list(_json, 'joins_asked', JoinAsking.fromJson),
       takeover = switch (_json['takeover']) {
@@ -1164,9 +1222,13 @@ class Status {
   /// Set when the Stores cannot meet the Rule, whatever is copied.
   final Unmeetable? unmeetable;
 
-  /// How many Files have a Version short of the Rule, and the first of them.
+  /// How many Files have a Version that waits for Copies, and the first of
+  /// them.
   final int filesShort;
   final List<ShortFile> short;
+
+  /// What waits for nothing, as no Device reaches a Copy of it.
+  final Unreached? unreached;
 
   /// How many questions wait in the Review queue.
   final int questions;

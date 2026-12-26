@@ -17,7 +17,7 @@ Beside the stage, flat fields carry the app's own voice: what to do, what was do
 
 **Light.** Clear by day, a dark blue night in the dark look, grey when something is wrong.
 
-**The herd** has character, and never loops: it hops, one cow after the other, when it comes home, and the first cow nods once when This week is opened and all is well.
+**The herd** has character, and never loops: it hops, one cow after the other, when it comes home, and the first cow nods once when This week is opened and all is well. Files that no device reaches a copy of are said beside it with a warning mark and in the colour of what is wrong, never as on their way.
 
 ## Navigation
 

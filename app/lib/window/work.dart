@@ -14,10 +14,11 @@ import 'page.dart';
 import 'section.dart';
 
 /// What Files lists.
-enum FilesView { library, trash }
+enum FilesView { library, trash, unreached }
 
 /// What the window keeps while its sections come and go: the search, the
-/// Trash, the File picked in either, and what is being done.
+/// Trash, what is out of reach, the File picked in any of them, and what is
+/// being done.
 class Work {
   Work(
     this.agent,
@@ -38,6 +39,14 @@ class Work {
          onlyTrash: true,
          holds: () => switch (agent.value) {
            Live(:final status) => status.trashed,
+           _ => 0,
+         },
+       ),
+       unreached = Found(
+         calls,
+         onlyUnreached: true,
+         holds: () => switch (agent.value) {
+           Live(:final status) => status.unreached?.files ?? 0,
            _ => 0,
          },
        ),
@@ -70,6 +79,7 @@ class Work {
   final Found found;
   final Picked picked;
   final Found trash;
+  final Found unreached;
   final Questions questions;
   late final Operations operations;
 
@@ -145,7 +155,7 @@ class Work {
   }
 
   void refresh() {
-    for (final list in [found, trash]) {
+    for (final list in [found, trash, unreached]) {
       if (list.answered != null || list.failure != null) list.refresh();
     }
     if (questions.known) questions.refresh();
@@ -299,6 +309,7 @@ class Work {
       opened,
       toldRoom,
       trash,
+      unreached,
       questions,
       operations,
       panel,

@@ -559,6 +559,7 @@ async fn a_catalog_from_before_shared_paths_keeps_its_files() {
                 query: None,
                 trashed: false,
                 newest: true,
+                unreached: false,
                 most: 9,
                 within: 9,
             })

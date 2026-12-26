@@ -325,6 +325,10 @@ class FoundListState extends State<FoundList> {
       ? 'In the Trash'
       : file.trashedMs == null && widget.trash
       ? 'In the library'
+      : file.newestUnreached
+      ? 'Out of reach'
+      : file.unreached > 0
+      ? 'Older one out of reach'
       : file.placeholder
       ? 'Not here'
       : null;
@@ -387,6 +391,10 @@ String wordsOf(FileEntry file, DateTime now, {bool gone = false}) => [
     'in the Trash, deleted ${mid(shortDay(ms, now))}'
   else if (file.placeholder)
     'not on this device',
+  if (!gone && file.newestUnreached)
+    'out of reach: no device reaches a copy'
+  else if (!gone && file.unreached > 0)
+    'no device reaches a copy of an older version',
 ].join(', ');
 
 class _Item extends StatefulWidget {

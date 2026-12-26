@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileAt, FileId, Files, FilesById,
     FilesFrom, Frontier, Get, HeldBack, JobId, JobKind, Jobs, LastSent, LibraryId, LibraryRule,
-    Listed, Media, MergeReport, OpBatch, Origin, Placements, Reason, Removed, ReviewQueue, StoreId,
-    StoreKind, Stores, Summary, VersionId, Versions,
+    Listed, Media, MergeReport, OpBatch, Origin, OutOfReach, Placements, Reason, Removed,
+    ReviewQueue, StoreId, StoreKind, Stores, Summary, VersionId, Versions, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -99,6 +99,11 @@ fn snapshot(catalog: &Catalog, ids: &Ids) -> String {
         catalog.read(LibraryRule).unwrap(),
         catalog.read(Placements).unwrap(),
     );
+    let mut unreached: Vec<_> = (catalog.read(OutOfReach).unwrap().versions)
+        .into_iter()
+        .collect();
+    unreached.sort_by_key(|version| version.0);
+    out += &format!("{unreached:?}\n");
     for file in &ids.files {
         out += &format!(
             "{:?} {:?}\n",
@@ -135,6 +140,7 @@ fn newest(catalog: &Catalog, ids: &Ids, trashed: bool) -> Vec<Listed> {
         query: None,
         trashed,
         newest: true,
+        unreached: false,
         most: usize::MAX,
         within: usize::MAX,
     });
@@ -188,6 +194,8 @@ enum Write {
     Reach(usize, usize),
     CopyAdded(usize, usize),
     CopyLost(usize, usize),
+    /// The Copies waiting in the `n`th Store count now.
+    CopiesMapped(usize),
     Rule(u32, u32, u32),
     AddProton(usize),
     WantJob(usize, usize),
@@ -236,6 +244,7 @@ fn any_write() -> impl Strategy<Value = Write> {
         (i(), 0..DISKS.len()).prop_map(|(s, p)| Write::Reach(s, p)),
         (i(), i()).prop_map(|(v, s)| Write::CopyAdded(v, s)),
         (i(), i()).prop_map(|(v, s)| Write::CopyLost(v, s)),
+        i().prop_map(Write::CopiesMapped),
         (1..4u32, 1..4u32, 0..4u32).prop_map(|(n, m, k)| Write::Rule(n, m.min(n), k.min(n))),
         (0..DISKS.len()).prop_map(Write::AddProton),
         (i(), i()).prop_map(|(v, s)| Write::WantJob(v, s)),
@@ -355,6 +364,16 @@ fn fact(device: &Device, write: &Write, ids: &mut Ids) -> Option<Fact> {
             version: pick(&ids.versions, *v)?,
             store: pick(&ids.stores, *s)?,
         },
+        Write::CopiesMapped(s) => {
+            let store = pick(&ids.stores, *s)?;
+            let mut waiting = device.catalog.read(Waiting).unwrap();
+            waiting.retain(|w| w.store == store);
+            let copies = waiting.iter().map(|w| (w.version, w.recorded_ms));
+            Fact::CopiesMapped {
+                store,
+                copies: copies.collect(),
+            }
+        }
         Write::Rule(n, m, k) => Fact::RuleSet {
             min_copies: *n,
             media: *m,
