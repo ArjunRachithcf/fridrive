@@ -63,10 +63,15 @@ class _InvitePanelState extends State<InvitePanel> {
     super.dispose();
   }
 
-  /// An Agent that stopped knows its invites no more.
+  /// An Agent that restarted knows its invites no more. From here it cannot be
+  /// told from one that is only not reached.
   void _follow() {
     if (_work.agent.value is! Live && _invite != null) {
-      setState(() => _drop('FriDrive restarted, so the ticket holds no more.'));
+      setState(
+        () => _drop(
+          'FriDrive stopped answering, so the ticket may hold no more.',
+        ),
+      );
     }
   }
 
@@ -187,8 +192,8 @@ class _InvitePanelState extends State<InvitePanel> {
           Text(
             'It holds until ${clock(invite.untilMs)}, for one device. It is a '
             'secret until then: whoever has it can ask to join, so show it '
-            'only to who sets the device up. Once this is closed it is not '
-            'shown again.',
+            'only to who sets the device up. Closing this does not end it, and '
+            'it is not shown again then.',
             style: quiet,
           ),
           if (_copied)

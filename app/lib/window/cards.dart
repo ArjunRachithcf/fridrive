@@ -111,8 +111,11 @@ class PillBox extends StatelessWidget {
 
 /// The large line that leads a field.
 class BigLine extends StatelessWidget {
-  const BigLine(this.text, {super.key});
+  const BigLine(this.text, {super.key, this.small = 330});
   final String text;
+
+  /// It is smaller in less room than this.
+  final double small;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -120,7 +123,7 @@ class BigLine extends StatelessWidget {
     child: LayoutBuilder(
       builder: (context, room) => Balanced(
         text,
-        style: room.maxWidth < 300
+        style: room.maxWidth < small
             ? Type.big.copyWith(fontSize: 34, letterSpacing: 34 * -0.038)
             : Type.big,
       ),

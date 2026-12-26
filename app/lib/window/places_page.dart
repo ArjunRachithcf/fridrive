@@ -51,14 +51,23 @@ class _PlacesPageState extends State<PlacesPage> {
   @override
   void initState() {
     super.initState();
+    if (_all().every((p) => p.id != _work.place)) _openFirst();
+  }
+
+  @override
+  void didUpdateWidget(PlacesPage old) {
+    super.didUpdateWidget(old);
+    if (_work.place == null) _openFirst();
+  }
+
+  /// Opens what matters most; none while there is no place.
+  void _openFirst() {
     final all = _all();
-    if (all.every((p) => p.id != _work.place)) {
-      _work.place =
-          (all.where((p) => p.tone == Tone.trouble).firstOrNull ??
-                  all.where(isShut).firstOrNull ??
-                  all.firstOrNull)
-              ?.id;
-    }
+    _work.place =
+        (all.where((p) => p.tone == Tone.trouble).firstOrNull ??
+                all.where(isShut).firstOrNull ??
+                all.firstOrNull)
+            ?.id;
   }
 
   /// From the foot of the alp.
@@ -104,12 +113,15 @@ class _PlacesPageState extends State<PlacesPage> {
       places: all,
       onPick: _pick,
     );
-    final beside = KeyedSubtree(
+    // Tab goes from the terrace that is open to what can be done with it, and
+    // then on to the next terrace.
+    final beside = FocusTraversalOrder(
       key: _open,
+      order: NumericFocusOrder(open == null ? -1 : all.indexOf(open) + 0.5),
       child: ListenableBuilder(
         listenable: _work.operations,
         builder: (context, _) => open == null
-            ? _Gone(_name)
+            ? _Gone(_work.place == null ? null : _name)
             : _Open(open, work: _work, live: widget.live, now: widget.now),
       ),
     );
@@ -121,17 +133,22 @@ class _PlacesPageState extends State<PlacesPage> {
           children: [
             _head(context, all),
             const SizedBox(height: 14),
-            LayoutBuilder(
-              builder: (context, room) =>
-                  room.maxWidth < MediaQuery.textScalerOf(context).scale(780)
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [stage, const SizedBox(height: 16), beside],
-                    )
-                  : _Along(
-                      position: Scrollable.of(context).position,
-                      children: [stage, beside],
-                    ),
+            FocusTraversalGroup(
+              policy: OrderedTraversalPolicy(
+                secondary: WidgetOrderTraversalPolicy(),
+              ),
+              child: LayoutBuilder(
+                builder: (context, room) =>
+                    room.maxWidth < MediaQuery.textScalerOf(context).scale(780)
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [stage, const SizedBox(height: 16), beside],
+                      )
+                    : _Along(
+                        position: Scrollable.of(context).position,
+                        children: [stage, beside],
+                      ),
+              ),
             ),
           ],
         ),
@@ -240,10 +257,13 @@ class _AlpStage extends StatelessWidget {
                       for (final (n, asking) in asks.indexed)
                         Padding(
                           padding: inset.copyWith(top: n == 0 ? 26 : 12),
-                          child: _Asking(
-                            asking,
-                            Names(live),
-                            onAnswer: () => work.showJoin(asking),
+                          child: FocusTraversalOrder(
+                            order: NumericFocusOrder(places.length + 0.0),
+                            child: _Asking(
+                              asking,
+                              Names(live),
+                              onAnswer: () => work.showJoin(asking),
+                            ),
                           ),
                         ),
                       Padding(
@@ -328,7 +348,9 @@ class _Asking extends StatelessWidget {
 /// takes its place, where a press may be meant for it.
 class _Gone extends StatelessWidget {
   const _Gone(this.name);
-  final String name;
+
+  /// None where there was no place at all.
+  final String? name;
 
   @override
   Widget build(BuildContext context) {
@@ -339,18 +361,24 @@ class _Gone extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          BigLine(name),
+          BigLine(name ?? 'No places yet', small: _small),
           const SizedBox(height: 10),
-          const Text(
-            'It is no longer in your library. Open another place to see how it '
-            'is.',
-            style: TextStyle(fontSize: 16),
+          Text(
+            name == null
+                ? 'They show here once FriDrive says which there are.'
+                : 'It is no longer in your library. Open another place to see '
+                      'how it is.',
+            style: const TextStyle(fontSize: 16),
           ),
         ],
       ),
     );
   }
 }
+
+/// Below this the name of a place is smaller. A field beside the alp has just
+/// more in a window of the usual size, and its name is to lead there.
+const _small = 300.0;
 
 /// The place that is open, on a field in the tone of its kind: how it is, what
 /// is wrong with it, and what can be done.
@@ -422,7 +450,7 @@ class _Open extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        BigLine(nameOn(place, names)),
+        BigLine(nameOn(place, names), small: _small),
         const SizedBox(height: 6),
         Text(_what(names, here: here), style: words),
         for (final each in trouble) ...[

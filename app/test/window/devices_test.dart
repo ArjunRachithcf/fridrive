@@ -7,6 +7,7 @@ import 'package:fridrive/agent/failure.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/look/alp.dart';
+import 'package:fridrive/look/pressable.dart';
 import 'package:fridrive/window/file_parts.dart';
 import 'package:fridrive/window/notice.dart' show Tone;
 import 'package:fridrive/window/panel.dart';
@@ -263,6 +264,64 @@ void main() {
     await tester.tap(find.text('Rename'));
     await tester.pumpAndSettle();
     expect(find.text('Rename laptop'), findsOne);
+  });
+
+  testWidgets(
+    'by keyboard, what can be done with a place comes right after its '
+    'terrace',
+    (tester) async {
+      for (final size in const [Size(1280, 860), Size(640, 480)]) {
+        await tester.show(
+          live(manyPlaces, manyNames),
+          reduceMotion: true,
+          calls: FakeCalls(),
+          size: size,
+        );
+        await tester.tap(find.text('Places').first);
+        await tester.pumpAndSettle();
+        final first = find.bySemanticsLabel(RegExp(r'^device number 5\. '));
+        Focus.of(
+          tester.element(
+            find.descendant(of: first, matching: find.byType(GestureDetector)),
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        String at() => FocusManager.instance.primaryFocus!.context!
+            .findAncestorWidgetOfExactType<Pressable>()!
+            .label;
+        Future<String> tab() async {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          return at();
+        }
+
+        expect(at(), startsWith('device number 5.'));
+        expect(await tab(), 'Rename device number 5');
+        expect(await tab(), 'Remove device number 5 for good');
+        expect(await tab(), startsWith('device number 6.'));
+        // And back.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shift);
+        for (var n = 0; n < 3; n++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        }
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shift);
+        await tester.pumpAndSettle();
+        expect(at(), startsWith('device number 5.'));
+      }
+    },
+  );
+
+  testWidgets('without a place yet nothing nameless stands there', (
+    tester,
+  ) async {
+    final agent = await open(tester, FakeCalls(), live());
+    expect(find.text('No places yet'), findsOne);
+    expect(find.textContaining('no longer in your library'), findsNothing);
+    agent.value = library();
+    await tester.pumpAndSettle();
+    expect(find.text('This device, Linux, key dddddddd'), findsOne);
   });
 
   testWidgets('under the alp, what is open is brought on the screen', (
@@ -569,6 +628,7 @@ void main() {
       expect(ticket, findsOne);
       expect(find.textContaining('It holds until 14:40'), findsOne);
       expect(find.textContaining('It is a secret'), findsOne);
+      expect(find.textContaining('Closing this does not end it'), findsOne);
       expect(put, isEmpty);
       await tester.tap(find.text('Copy the ticket'));
       await tester.pumpAndSettle();
@@ -609,9 +669,13 @@ void main() {
       expect(find.text('The ticket holds no more.'), findsOne);
     });
 
-    for (final (event, then) in <(String, AgentState Function())>[
-      ('a device asks with it', () => library([asking('cccccccc3')])),
-      ('the Agent restarts', Connecting.new),
+    for (final (event, says, then) in <(String, String, AgentState Function())>[
+      (
+        'a device asks with it',
+        'asks with this ticket now',
+        () => library([asking('cccccccc3')]),
+      ),
+      ('the Agent stops answering', 'may hold no more', Connecting.new),
     ]) {
       testWidgets('goes when $event', (tester) async {
         final agent = await open(tester, FakeCalls());
@@ -628,6 +692,7 @@ void main() {
         agent.value = then();
         await tester.pumpAndSettle();
         expect(ticket, findsNothing);
+        expect(find.textContaining(says), findsOne);
       });
     }
 

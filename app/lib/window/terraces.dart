@@ -114,19 +114,22 @@ class _PlacesAlpState extends State<PlacesAlp> {
     return Alp(
       herd: _herd(),
       terraces: [
-        for (final place in widget.places)
+        for (final (n, place) in widget.places.indexed)
           Terrace(
-            _Slab(
-              place,
-              names,
-              widget.now,
+            FocusTraversalOrder(
               key: ValueKey(place.id),
-              tall: tall,
-              open: switch (widget.open) {
-                final open? => place.id == open,
-                null => null,
-              },
-              onPress: () => widget.onPress(place),
+              order: NumericFocusOrder(n.toDouble()),
+              child: _Slab(
+                place,
+                names,
+                widget.now,
+                tall: tall,
+                open: switch (widget.open) {
+                  final open? => place.id == open,
+                  null => null,
+                },
+                onPress: () => widget.onPress(place),
+              ),
             ),
             open: !isShut(place),
             waits: place.toMake > 0 && place.usable,
@@ -197,7 +200,6 @@ class _Slab extends StatelessWidget {
     this.place,
     this.names,
     this.now, {
-    super.key,
     required this.tall,
     required this.open,
     required this.onPress,

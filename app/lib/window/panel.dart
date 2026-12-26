@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -265,15 +266,15 @@ class _LastingPanelState extends State<LastingPanel> {
     _early = false;
     _settling?.cancel();
     _settling = Timer(settling, () => setState(() {}));
-    _say(
-      [
-        if (_changed) _changedWords,
-        _step.title,
-        if (_cost case final cost?)
-          for (final (_, words) in _step.costs(cost)) words,
-      ].join(' '),
-    );
+    _say([if (_changed) _changedWords, ..._words(_step)].join(' '));
   }
+
+  /// What is said of [step], as far as it is known.
+  List<String> _words(Lasting step) => [
+    step.title,
+    if (_cost case final cost?)
+      for (final (_, words) in step.costs(cost)) words,
+  ];
 
   @override
   void didUpdateWidget(LastingPanel old) {
@@ -284,7 +285,7 @@ class _LastingPanelState extends State<LastingPanel> {
     } else {
       final before = _step;
       _step = step;
-      if (step.title != before.title) {
+      if (!listEquals(_words(step), _words(before))) {
         _changed = true;
         _anew();
       }
