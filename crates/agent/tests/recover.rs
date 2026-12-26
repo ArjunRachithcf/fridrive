@@ -1353,6 +1353,45 @@ impl FromTwoDisks {
         status_until(&mut self.client, |s| left(s) == copies).await
     }
 
+    /// Whether the Copy in the Store `id` waits: held, and not counted.
+    fn waits(&self, id: &str) -> bool {
+        let placements = catalog_in(&self.home).read(Placements).unwrap();
+        let of = (placements.iter()).find(|p| p.version.to_string() == self.id);
+        (of.unwrap().unmapped.iter()).any(|store| store.to_string() == id)
+    }
+
+    /// Gives this Device's Vault the Version, from the file that is still
+    /// there, and a third disk its packs from there, so that they are closed
+    /// and known, but not in the first disk. Returns the Stores that count.
+    async fn known_here(&mut self) -> [String; 4] {
+        self.client.add(self.tax.parent().unwrap()).await.unwrap();
+        let [first, second] = self.ids().await;
+        let vault = this_device(&mut self.client).await;
+        let vault = vault_of(&self.home, &vault).to_string();
+        self.until_counted(&[&first, &second, &vault]).await;
+        let disk = self.home.with_file_name("disk3");
+        std::fs::create_dir(&disk).unwrap();
+        let added = self.client.add_store(&disk, true).await.unwrap().unwrap();
+        let rule = Rule {
+            min_copies: 4,
+            media: 1,
+            offsite: 0,
+        };
+        self.client.set_rule(rule).await.unwrap();
+        let all = [first, second, vault, added.store.id];
+        self.until_counted(&all.each_ref()).await;
+        all
+    }
+
+    /// Has the Agent start again, once `meanwhile` was done.
+    async fn restarted(&mut self, meanwhile: impl FnOnce(&FromTwoDisks)) {
+        self.agent.child.kill().unwrap();
+        self.agent.child.wait().unwrap();
+        meanwhile(self);
+        self.agent = start_env(&self.home, &CHECKS_OFTEN).await;
+        self.client = self.agent.client().await;
+    }
+
     /// Waits until exactly the Stores `ids` count as holding the Version.
     async fn until_counted(&mut self, ids: &[&String]) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1501,16 +1540,9 @@ async fn a_damaged_change_of_a_catalog_copy_loses_no_copy_whose_packs_are_there(
     assert!(why.contains("without its changes from 1 on"), "{why}");
     t.until_counted(&[&second, &vault]).await;
     // Not lost: it waits, check after check.
-    let held = |t: &FromTwoDisks| {
-        let placements = catalog_in(&t.home).read(Placements).unwrap();
-        let of = placements
-            .into_iter()
-            .find(|p| p.version.to_string() == t.id);
-        of.unwrap().unmapped.iter().any(|s| s.to_string() == first)
-    };
     for _ in 0..3 {
         t.checked().await;
-        assert!(held(&t));
+        assert!(t.waits(&first));
     }
     std::fs::write(&change, &right).unwrap();
     t.until_counted(&[&first, &second, &vault]).await;
@@ -1521,7 +1553,7 @@ async fn a_damaged_change_of_a_catalog_copy_loses_no_copy_whose_packs_are_there(
     t.half_put(0);
     t.until_unchecked(Some(1)).await;
     t.checked().await;
-    assert!(held(&t));
+    assert!(t.waits(&first));
     assert_eq!(data_packs(&t.disks[0]), packs, "none was put again");
 }
 
@@ -1535,8 +1567,102 @@ async fn a_copy_lost_for_want_of_a_catalog_change_is_found_again_with_it() {
     let (change, right) = t.map_in_a_change(|_, _| {});
     until_lost(&mut t.client, &t.tax, &t.id, &t.disks[0]).await;
     t.until_unchecked(None).await;
-    std::fs::write(change, right).unwrap();
+    std::fs::write(&change, &right).unwrap();
     t.until_counted(&[&first, &second]).await;
+
+    // This Device was the last to record it, and knows the Version in packs of
+    // its own, but put none of them there: damaged, the change is a doubt.
+    let [_, second, vault, third] = t.known_here().await;
+    t.checked().await;
+    let packs = data_packs(&t.disks[0]);
+    std::fs::write(&change, one_wrong(&right)).unwrap();
+    t.half_put(0);
+    t.until_counted(&[&second, &vault, &third]).await;
+    let status = t.until_unchecked(Some(1)).await;
+    t.checked().await;
+    assert!(t.waits(&first));
+    assert_eq!(data_packs(&t.disks[0]), packs, "none was put again");
+    // The change is why, not what was left half put after it.
+    let why = disk_in(&status, &t.disks[0]).unwrap().unchecked.clone();
+    let why = why.unwrap().why;
+    assert!(why.contains("without its changes from 1 on"), "{why}");
+}
+
+/// A Copy of its own that this Device recorded lost is not found again by its
+/// own Vault's map, whether it is read before or after a restart: only by a put
+/// that checks the Version (#202).
+#[tokio::test]
+async fn a_lost_copy_is_never_found_again_by_this_vaults_own_map() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.checked().await;
+    let photo = t.home.with_file_name("new-watched").join("photo.jpg");
+    let first = t.ids().await[0].clone();
+    let counts = async |client: &mut Client| {
+        let stores = stores_of(client, &photo).await;
+        stores.into_values().next().unwrap().contains(&first)
+    };
+    let until = async |client: &mut Client, want: bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while counts(client).await != want {
+            assert!(Instant::now() < deadline, "never {want}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    until(&mut t.client, true).await;
+    // One Copy is enough, so none is put again.
+    let rule = Rule {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    t.client.set_rule(rule).await.unwrap();
+    status_until(&mut t.client, |s| s.files_short == 0).await;
+    let own: Vec<(PathBuf, Vec<u8>)> = (data_packs(&t.disks[0]).difference(&t.packs[0]))
+        .map(|pack| (pack.clone(), std::fs::read(pack).unwrap()))
+        .collect();
+    for (pack, _) in &own {
+        std::fs::remove_file(pack).unwrap();
+    }
+    until(&mut t.client, false).await;
+    // The packs are back by themselves.
+    for restart in [false, true] {
+        if restart {
+            t.restarted(|_| {}).await;
+        }
+        for (pack, bytes) in &own {
+            std::fs::write(pack, bytes).unwrap();
+        }
+        // Many checks.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!counts(&mut t.client).await, "after a restart: {restart}");
+    }
+}
+
+/// While a disk fails to give a Catalog Copy nothing is recorded lost, not even
+/// what this Device put and is gone; that is found once a check goes through.
+#[tokio::test]
+async fn nothing_is_recorded_lost_while_a_disk_fails_to_give_a_catalog_copy() {
+    let mut t = FromTwoDisks::recovered().await;
+    t.checked().await;
+    let first = t.ids().await[0].clone();
+    let unread = t.part(0, "00000099-000-001-001");
+    let file = std::fs::File::create(&unread).unwrap();
+    file.set_len(20_000_000).unwrap();
+    let disk = t.disks[0].clone();
+    let failing = |s: &Status| disk_in(s, &disk).unwrap().failing.is_some();
+    // No check before needed the lost Device's Catalog Copies again.
+    std::fs::remove_file(t.packs[0].first().unwrap()).unwrap();
+    status_until(&mut t.client, failing).await;
+    let own = Vec::from_iter(data_packs(&disk).difference(&t.packs[0]).cloned());
+    for pack in &own {
+        std::fs::remove_file(pack).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(own.iter().all(|pack| !pack.exists()), "put again");
+    assert!(stores_of(&mut t.client, &t.tax).await[&t.id].contains(&first));
+    std::fs::remove_file(&unread).unwrap();
+    put_beyond(&disk, &t.packs[0]).await;
+    until_lost(&mut t.client, &t.tax, &t.id, &disk).await;
 }
 
 /// What the Rule lacks without a Copy no check can tell is put again once,
