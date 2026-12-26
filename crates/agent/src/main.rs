@@ -1757,10 +1757,10 @@ impl Agent {
 
     /// Turns away the Device asking to join named by its whole key.
     async fn refuse(&self, params: Value) -> Result<Value, RpcError> {
-        let Refuse { device } = parse(params)?;
+        let Refuse { device, request } = parse(params)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
-        match library.links.refuse(&device) {
+        match library.links.refuse(&device, request.as_deref()) {
             true => Ok(Value::Null),
             false => Err(rpc_error(
                 RpcError::NOT_FOUND,
@@ -1775,6 +1775,7 @@ impl Agent {
             code,
             replacing,
             seen,
+            request,
         } = parse(params)?;
         // Why this Device's own takeover cannot be read, if so: the code may
         // still be a joining Device's, which needs none of it (#225).
@@ -1794,7 +1795,7 @@ impl Agent {
             }
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
-            Some(library) if replacing.is_none() => {
+            Some(library) if replacing.is_none() && request.is_none() => {
                 match library.pending_takeover() {
                     Ok(pending) => {
                         if let Some(taken_over) = library
@@ -1845,7 +1846,10 @@ impl Agent {
         // Read before approving: the Device approved may sync at once, and
         // this one then reaches the Stores it gave up no more.
         let stores = catalog.read(Stores).map_err(internal)?;
-        match links.approve(&code, replacing.as_deref()).await {
+        match links
+            .approve(&code, replacing.as_deref(), request.as_deref())
+            .await
+        {
             Ok(approved) => {
                 // A recovered Device takes over the Stores it asked for
                 // that this Device reaches: said, so the user sees it.
@@ -3015,6 +3019,7 @@ fn joins_asked(library: &Library) -> Result<Vec<JoinAsking>, fridrive_catalog::E
     };
     Ok((asking.into_iter())
         .map(|a| JoinAsking {
+            id: a.id,
             device: a.device.to_string(),
             replaces: a.replaces.map(|d| d.to_string()),
             code: a.code,

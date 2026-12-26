@@ -329,10 +329,10 @@ List<Alert> _gravest(List<Alert> alerts) {
 Notice _join(JoinAsking asking, Names names, {required bool several}) =>
     Notice(Tone.asks, asksToJoin(asking, names), [
       if (several) onlyYourOwn,
-      'Compare the code it shows under Places, and let it in there or turn it '
-          'away.',
+      'Compare the code it shows under Questions, and let it in there or turn '
+          'it away.',
       if (asking.untilMs > 0) 'It asks until ${clock(asking.untilMs)}.',
-    ], at: Section.places);
+    ], at: Section.questions);
 
 /// What a Device that asks to join wants.
 String asksToJoin(JoinAsking asking, Names names) => switch ((
@@ -343,6 +343,11 @@ String asksToJoin(JoinAsking asking, Names names) => switch ((
   (_, null) => 'A device asks to join your library',
   (_, final old?) => 'A device asks to join in place of ${names.device(old)}',
 };
+
+/// How long [asking] asks still.
+String asksUntil(JoinAsking asking) => asking.untilMs > 0
+    ? 'Asks to join, until ${clock(asking.untilMs)}'
+    : 'Asks to join';
 
 const onlyYourOwn =
     'More than one device asks now. Only let in one that you are setting up '

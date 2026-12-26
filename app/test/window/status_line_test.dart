@@ -152,7 +152,7 @@ void main() {
 
   test('the navigation says the gravest thing, no graver than it is', () {
     final away = _disk('b', failing: _failing('not_there'));
-    final asking = {'device': _laptop, 'code': '123-456'};
+    final asking = {'id': 'r1', 'device': _laptop, 'code': '123-456'};
     // Each is graver than those before it.
     final status = <String, Object?>{};
     for (final (more, expected) in <(Json, (Tone, String))>[
@@ -211,7 +211,7 @@ void main() {
       'health': 'incomplete',
       'questions': 1,
       'joins_asked': [
-        {'device': _laptop, 'code': '123-456'},
+        {'id': 'r1', 'device': _laptop, 'code': '123-456'},
       ],
       'alerts': [
         _alert('rule_unmeetable'),
@@ -485,23 +485,23 @@ void main() {
     ));
   });
 
-  test('a device asking is looked at under Places', () {
+  test('a device asking is answered under Questions', () {
     final until = DateTime(2026, 12, 23, 14, 38).millisecondsSinceEpoch;
     final one = said({
       'joins_asked': [
-        {'device': _laptop, 'code': '123-456', 'until_ms': until},
+        {'id': 'r1', 'device': _laptop, 'code': '123-456', 'until_ms': until},
       ],
     }).single;
-    expect((one.tone, one.at), (Tone.asks, Section.places));
+    expect((one.tone, one.at), (Tone.asks, Section.questions));
     expect(one.details, [
-      'Compare the code it shows under Places, and let it in there or turn '
-          'it away.',
+      'Compare the code it shows under Questions, and let it in there or '
+          'turn it away.',
       'It asks until 14:38.',
     ]);
     final two = said({
       'joins_asked': [
-        {'device': _laptop, 'code': '123-456', 'replaces': _studio},
-        {'device': 'cccccccc3', 'code': '222-222'},
+        {'id': 'r1', 'device': _laptop, 'code': '123-456', 'replaces': _studio},
+        {'id': 'r2', 'device': 'cccccccc3', 'code': '222-222'},
       ],
     });
     for (final notice in two) {

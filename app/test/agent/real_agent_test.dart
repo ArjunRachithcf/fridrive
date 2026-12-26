@@ -10,6 +10,7 @@ import 'package:fridrive/agent/home.dart';
 import 'package:fridrive/agent/link.dart';
 import 'package:fridrive/agent/wire.dart';
 import 'package:fridrive/desktop/desktop.dart';
+import 'package:fridrive/window/files.dart' show Joining;
 import 'package:fridrive/window/operations.dart';
 import 'package:fridrive/window/work.dart';
 
@@ -501,7 +502,17 @@ void main() {
       go: (_) {},
     );
     addTearDown(work.dispose);
-    await work.operations.approve(join);
+    // Not by an answer to another request, whoever made it.
+    final other = JoinAsking.fromJson({
+      'id': 'another',
+      'device': join.device,
+      'code': join.code,
+    });
+    expect(await work.operations.approve(other), isFalse);
+    expect(await work.operations.refuse(other), isFalse);
+    expect(link.value, isA<Live>());
+    expect(work.questions.waits(Joining.idOf(join)), isTrue);
+    await work.answerJoin(join, letIn: true);
     expect(work.operations.told.single.stage, Stage.done);
     final joined = await until<Live>(link, (s) => s.devices.length == 2);
     expect(joined.devices.last.key, join.device);

@@ -43,10 +43,10 @@ Room is kept for what comes: Filings and Merges as lines of what was done this w
 | Page | A file as a sheet: its kind, name, date and size |
 | Deck | Sheets in depth, moved through by the line of time |
 | Line of time | A track with a mark per version, in three bands, and a round knob |
-| Question | The object on the stage, the answers in a bar at its foot |
+| Question | The object on the stage, the answers in a bar at its foot. The first press shows what an answer does, the second gives it, and only once it could be read for a second. If what is asked changes meanwhile, the choice is dropped and the question says so |
 | Choice | A column of fields to pick from; the chosen one is blue |
 | Buttons | Filled pills without outlines: blue for the one thing to do, black (white in the dark look) for the others, only text for the quiet ones |
-| Told bar | A slab at the bottom that says what was done, with Undo where there is one |
+| Told bar | A slab at the bottom that says what was done, with Undo where there is one. Under Questions the page ends above it, so that it never lies over the answers |
 | Command entry, dialog | Over the window, on a scrim. Removing for good asks for a typed yes |
 
 A state is always a shape and a word, never colour alone.

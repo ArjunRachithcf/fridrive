@@ -14,6 +14,10 @@ import '../look/surface.dart';
 import '../look/tokens.dart';
 import 'notice.dart';
 
+/// How long something new is shown before it can be answered: a press meant
+/// for what was there before, or for how it was, then does nothing.
+const settling = Duration(seconds: 1);
+
 bool get isMac => defaultTargetPlatform == TargetPlatform.macOS;
 
 String nameOf(WirePath path) =>
@@ -119,7 +123,7 @@ class Sheet extends StatelessWidget {
   /// Shown under the name; without it neither is.
   final String? says;
 
-  /// What sets it apart from the others, as [Badge] shows it.
+  /// What sets it apart from the others, as a word on it.
   final String? badge;
 
   /// Whether it lies among many, and casts only a small shadow.
@@ -390,6 +394,8 @@ class WordButton extends StatelessWidget {
     this.grave = false,
     this.quiet = false,
     this.early = false,
+    this.focus,
+    this.underlined = false,
     required this.onPress,
   });
 
@@ -412,6 +418,11 @@ class WordButton extends StatelessWidget {
   /// Whether it is too soon to press it. It looks turned off then, but can
   /// have the focus and says why when pressed.
   final bool early;
+  final FocusNode? focus;
+
+  /// Whether it stands alone among other words, and needs a line to be told
+  /// from them.
+  final bool underlined;
 
   /// None when it cannot be done now.
   final VoidCallback? onPress;
@@ -453,7 +464,11 @@ class WordButton extends StatelessWidget {
           Flexible(
             child: Text(
               text,
-              style: Type.strong.copyWith(color: color, height: 1.3),
+              style: Type.strong.copyWith(
+                color: color,
+                height: 1.3,
+                decoration: underlined ? TextDecoration.underline : null,
+              ),
             ),
           ),
           if (keys case final keys? when onPress != null) ...[
@@ -466,6 +481,7 @@ class WordButton extends StatelessWidget {
     if (onPress case final onPress?) {
       return Pressable(
         label: label ?? text,
+        focus: focus,
         radius: Corner.panel,
         fill: fill,
         hover: hover,
@@ -596,42 +612,6 @@ class SwapIn extends StatelessWidget {
         );
 }
 
-/// Where a File is, whole as long as three lines can hold it.
-class PathPill extends StatelessWidget {
-  const PathPill(this.folder, {super.key});
-  final String folder;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(8, 3, 10, 3),
-      decoration: BoxDecoration(
-        color: palette.well,
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: palette.panelEdge),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ShapeIcon(Shapes.folder, size: 13, color: palette.muted),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              // May break after each folder, and not only at spaces.
-              folder.replaceAll('/', '/\u200b'),
-              semanticsLabel: 'In $folder',
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: Type.small.copyWith(color: palette.muted),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// A Store by its name: filled as a drive is where it [holds] the Version, a
 /// dashed outline where it does not, and with a sign while it cannot be used.
 class HeldBy extends StatelessWidget {
@@ -698,31 +678,6 @@ class HeldBy extends StatelessWidget {
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class Badge extends StatelessWidget {
-  const Badge(this.text, {super.key});
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Look.of(context).palette;
-    return Positioned(
-      bottom: 7,
-      left: 7,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
-        decoration: BoxDecoration(
-          color: palette.window,
-          borderRadius: BorderRadius.circular(Corner.pill),
-        ),
-        child: Text(
-          text,
-          style: Type.tiny.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
     );

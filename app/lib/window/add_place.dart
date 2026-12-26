@@ -16,7 +16,6 @@ import '../look/tokens.dart';
 import 'file_parts.dart';
 import 'notice.dart';
 import 'panel.dart';
-import 'review.dart' show settling;
 import 'status_line.dart';
 import 'work.dart';
 

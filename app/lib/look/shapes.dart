@@ -199,54 +199,6 @@ void drawChalet(Canvas canvas, Color ink) => canvas
   ..drawPath(_chaletRoof, Paint()..color = ink)
   ..drawPath(_chaletWalls, Paint()..color = ink);
 
-/// A few cows by the chalet, on their own ground. It says nothing, so a screen
-/// reader passes over it.
-class HerdAtHome extends StatelessWidget {
-  const HerdAtHome({super.key});
-
-  @override
-  Widget build(BuildContext context) => CustomPaint(
-    size: const Size(300, 52),
-    painter: _HomePainter(Look.of(context).palette.ink),
-  );
-}
-
-class _HomePainter extends CustomPainter {
-  const _HomePainter(this.ink);
-  final Color ink;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final ground = size.height - 4;
-    canvas.drawRRect(
-      RRect.fromLTRBR(
-        0,
-        ground,
-        size.width,
-        ground + 4,
-        const Radius.circular(2),
-      ),
-      Paint()..color = ink,
-    );
-    canvas
-      ..save()
-      ..translate(size.width - 46, ground + 1)
-      ..scale(66 / 84);
-    drawChalet(canvas, ink);
-    canvas.restore();
-    for (var n = 0; n < 4; n++) {
-      canvas
-        ..save()
-        ..translate(size.width - 112 - n * 44, ground + 1);
-      drawCow(canvas, ink, n.isEven ? 46 : 36);
-      canvas.restore();
-    }
-  }
-
-  @override
-  bool shouldRepaint(_HomePainter old) => ink != old.ink;
-}
-
 final _mark = _markLights(
   drawn(
       'M80 64.68L104.96 33.5L135.68 33.5L135.68 22.74L145.28 22.74L145.28 33.5'

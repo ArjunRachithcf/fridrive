@@ -488,7 +488,8 @@ class FakeCalls implements AgentCalls {
   }
 
   @override
-  Future<void> refuse(String key) => _do('refuse $key');
+  Future<void> refuse(JoinAsking asking) =>
+      _do('refuse ${asking.device} for ${asking.id}');
 
   @override
   Future<void> renameDevice(String key, String name) =>
@@ -641,7 +642,7 @@ final Json everything = {
     },
   ],
   'joins_asked': [
-    {'device': 'cccccccc3', 'code': '123-456'},
+    {'id': 'r1', 'device': 'cccccccc3', 'code': '123-456'},
   ],
   'stores': [
     {
@@ -823,14 +824,19 @@ extension Shown on WidgetTester {
     await look('nothing found');
     await tapOn(find.text('Questions').first);
     await look('a question');
+    await tapOn(find.text('They are one file'));
     await pump(const Duration(seconds: 2));
-    await tapOn(find.text('Two files').last);
+    await look('a question whose files would be one');
+    await tapOn(find.text('They are two files'));
+    await pump(const Duration(seconds: 2));
+    await look('a question whose files would be two');
+    await tapOn(find.text('Answer: two files'));
     await look('a question answered, and the next');
-    await sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tapOn(find.text('They are one file'));
     calls.questions = [];
     await pump(const Duration(seconds: 2));
-    await tapOn(find.text('One file').last);
-    await look('all settled');
+    await tapOn(find.text('Answer: one file'));
+    await look('no questions');
   }
 
   /// Goes through what Places shows of [manyPlaces], and has [look] look at
@@ -875,18 +881,34 @@ extension Shown on WidgetTester {
       ...manyPlaces,
       'joins_asked': [
         {
+          'id': 'r1',
           'device': 'cccccccc3',
           'code': '123-456',
           'replaces': 'aaaaaaaa1',
           'until_ms': past(const Duration(minutes: -5)),
         },
-        {'device': 'cccccccc4', 'code': '222-333', 'recovered': true},
+        {
+          'id': 'r2',
+          'device': 'cccccccc4',
+          'code': '222-333',
+          'recovered': true,
+        },
       ],
     }, manyNames);
     await pumpAndSettle();
-    await look('devices that ask, too new');
+    await look('devices that ask, among the places');
+    await tapOn(find.text('Answer').first);
+    await look('a device that asks');
+    await tapOn(find.text('It shows this code: let it in'));
     await pump(const Duration(seconds: 2));
-    await look('devices that ask');
+    await look('a device that would be let in');
+    await tapOn(find.text('Turn it away'));
+    await pump(const Duration(seconds: 2));
+    await look('a device that would be turned away');
+    agent.value = live(manyPlaces, manyNames, 1);
+    await pumpAndSettle();
+    await look('a device that asks no more');
+    await tapOn(find.text('Places').first);
     agent.value = live({
       'stores': [stores.first],
     }, names);

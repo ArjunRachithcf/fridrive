@@ -109,7 +109,9 @@ class Found extends _Asked {
   /// the first of [files] had when the list was read; or there are more Files
   /// than there were, as one put back, or saved on another Device a while ago,
   /// comes in further down.
-  bool get newer => _newer || (_query.isEmpty && current && _holds() > _held);
+  /// While the first are looked at it is only on its way into the list.
+  bool get newer =>
+      _first > 0 && (_newer || (_query.isEmpty && current && _holds() > _held));
   var _newer = false;
 
   /// [_holds] when the list was read anew.
@@ -378,6 +380,33 @@ class Picked extends _Asked {
   }
 }
 
+/// What the person is asked, one at a time.
+sealed class Question {
+  const Question();
+
+  /// Told from every other question by this.
+  String get id;
+}
+
+/// Whether to let in a Device, for this very request of it.
+class Joining extends Question {
+  const Joining(this.asking);
+  final JoinAsking asking;
+
+  @override
+  String get id => idOf(asking);
+  static String idOf(JoinAsking asking) => 'join ${asking.id}';
+}
+
+/// Whether two Files found at one path are one.
+class SameFile extends Question {
+  const SameFile(this.pair);
+  final SamePath pair;
+
+  @override
+  String get id => pair.id;
+}
+
 /// How a question is.
 enum Asking {
   waiting,
@@ -386,42 +415,63 @@ enum Asking {
   answered,
 
   /// No longer waiting, though not answered here: answered elsewhere, or a
-  /// File of it is gone.
+  /// File of it is gone; or a Device asks no more.
   settled,
 }
 
-/// The questions waiting, those found first first, and the one shown. One
-/// that is settled keeps its place until [open] is called again, and the one
-/// shown stays shown until the person goes on.
+/// The questions waiting, and the one shown: first the Devices that ask to
+/// join, as they only do so for a while, then two Files at one path, those
+/// found first first. One that is settled keeps its place until [open] is
+/// called again, and the one shown stays shown until the person goes on.
 class Questions extends _Asked {
-  Questions(super._calls) : first = Picked(_calls), found = Picked(_calls);
+  Questions(super._calls, {this.clock = DateTime.now})
+    : first = Picked(_calls),
+      found = Picked(_calls);
+
+  final DateTime Function() clock;
 
   /// The Files of the one shown: the one there first, and the one found
-  /// second.
+  /// second. None for a Device.
   final Picked first;
   final Picked found;
 
   static const page = 200;
 
-  List<(SamePath, Asking)> get all => _all;
-  var _all = <(SamePath, Asking)>[];
+  List<(Question, Asking)> get all => [..._joins, ..._pairs];
+  var _joins = <(Joining, Asking)>[];
+  var _pairs = <(SameFile, Asking)>[];
 
-  /// Whether they were read.
+  /// Whether those about Files were read; the Devices are known at once.
   bool get known => _known;
   var _known = false;
 
-  /// Whether there are more than were read.
+  /// Whether there are more about Files than were read.
   bool get more => _more;
   var _more = false;
 
   /// Where the one shown is in [all]; -1 if none is.
-  int get at => _all.indexWhere((q) => q.$1.id == _shown);
+  int get at => _placeOf(_shown);
   String? _shown;
 
-  /// Forgets those settled, and reads the others again.
+  /// The one to show once they are opened.
+  String? _wanted;
+
+  int _placeOf(String? id) => all.indexWhere((q) => q.$1.id == id);
+
+  static bool _waits((Question, Asking) q) => q.$2 == Asking.waiting;
+
+  /// Forgets those settled, and reads the others again. A Device that asks is
+  /// shown first.
   void open() {
-    _all = [..._all.where((q) => q.$2 == Asking.waiting)];
-    if (at < 0) _show(0);
+    _joins = [..._joins.where(_waits)];
+    _pairs = [..._pairs.where(_waits)];
+    final wanted = _placeOf(_wanted);
+    _wanted = null;
+    if (wanted >= 0) {
+      _show(wanted);
+    } else if (_joins.isNotEmpty || at < 0) {
+      _show(0);
+    }
     refresh();
   }
 
@@ -430,6 +480,49 @@ class Questions extends _Asked {
     first.refresh();
     found.refresh();
   }
+
+  /// Shows the one of [asking] now, and also when they are opened next.
+  void showJoin(JoinAsking asking) {
+    _wanted = Joining.idOf(asking);
+    if (_placeOf(_wanted) case final at when at >= 0) show(at);
+  }
+
+  /// Told which Devices ask to join now. One whose time ran out does not,
+  /// whether or not the Agent noticed yet.
+  void follow(List<JoinAsking> asks) {
+    final now = {
+      for (final asking in asks)
+        if (!_ranOut(asking)) Joining.idOf(asking): Joining(asking),
+    };
+    final before = _joins;
+    _joins = [
+      for (final (join, how) in before)
+        switch (now.remove(join.id)) {
+          _ when how != Asking.waiting => (join, how),
+          final again? => (again, how),
+          null => (join, Asking.settled),
+        },
+      for (final join in now.values) (join, Asking.waiting),
+    ];
+    if (_known && at < 0) _show(_nextOf(-1));
+    _told();
+  }
+
+  /// Settles the Devices whose time to ask ran out.
+  void look() {
+    if (_joins.any((j) => _waits(j) && _ranOut(j.$1.asking))) {
+      follow([
+        for (final join in _joins)
+          if (_waits(join)) join.$1.asking,
+      ]);
+    }
+  }
+
+  /// Whether the question [id] can still be answered.
+  bool waits(String id) => all.any((q) => _waits(q) && q.$1.id == id);
+
+  bool _ranOut(JoinAsking asking) =>
+      asking.untilMs > 0 && clock().millisecondsSinceEpoch >= asking.untilMs;
 
   void show(int at) {
     _show(at);
@@ -440,27 +533,28 @@ class Questions extends _Asked {
   void next() => show(_nextOf(at));
 
   int _nextOf(int at) {
-    bool waits((SamePath, Asking) q) => q.$2 == Asking.waiting;
-    final after = _all.indexWhere(waits, at + 1);
-    return after < 0 ? _all.indexWhere(waits) : after;
+    final after = all.indexWhere(_waits, at + 1);
+    return after < 0 ? all.indexWhere(_waits) : after;
   }
 
   /// The question [id] waits no more. Where it was answered here, the next is
   /// shown in its place.
   void settle(String id, Asking how) {
-    final place = _all.indexWhere((q) => q.$1.id == id);
+    final place = _placeOf(id);
     if (place < 0) return;
-    _all[place] = (_all[place].$1, how);
+    _joins = [for (final q in _joins) q.$1.id == id ? (q.$1, how) : q];
+    _pairs = [for (final q in _pairs) q.$1.id == id ? (q.$1, how) : q];
     if (how == Asking.answered && place == at) _show(_nextOf(place));
     _told();
   }
 
   void _show(int at) {
-    final question = at < 0 || at >= _all.length ? null : _all[at].$1;
+    final question = at < 0 || at >= all.length ? null : all[at].$1;
     _shown = question?.id;
-    first.pick(question?.thereFirstFile);
-    found.pick(question?.id);
-    if (_more && at + 5 >= _all.length) unawaited(_load());
+    final pair = question is SameFile ? question.pair : null;
+    first.pick(pair?.thereFirstFile);
+    found.pick(pair?.id);
+    if (_more && at + 5 >= all.length) unawaited(_load());
   }
 
   @override
@@ -483,19 +577,19 @@ class Questions extends _Asked {
         last != null &&
         (q.askedMs > last.askedMs ||
             q.askedMs == last.askedMs && q.id.compareTo(last.id) > 0);
-    _all = [
-      for (final (question, how) in _all)
+    _pairs = [
+      for (final (question, how) in _pairs)
         switch (read.remove(question.id)) {
           // Answered here since this was asked for.
           _ when how == Asking.answered => (question, how),
-          final again? => (again, Asking.waiting),
-          null when past(question) => (question, how),
+          final again? => (SameFile(again), Asking.waiting),
+          null when past(question.pair) => (question, how),
           null => (question, Asking.settled),
         },
-      for (final question in read.values) (question, Asking.waiting),
+      for (final pair in read.values) (SameFile(pair), Asking.waiting),
     ];
-    if (!_known || at < 0) _show(_nextOf(-1));
     _known = true;
+    if (at < 0) _show(_nextOf(-1));
   }
 
   @override

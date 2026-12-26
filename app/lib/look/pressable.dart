@@ -17,6 +17,7 @@ class Pressable extends StatefulWidget {
     this.fill,
     this.hover,
     this.lifts = false,
+    this.focus,
   });
 
   /// What a screen reader says in place of what [child] shows.
@@ -33,6 +34,7 @@ class Pressable extends StatefulWidget {
 
   /// Whether it comes up a little, instead, while it is pointed at.
   final bool lifts;
+  final FocusNode? focus;
   final Widget child;
 
   @override
@@ -86,6 +88,7 @@ class _PressableState extends State<Pressable> {
       onTap: widget.onPress,
       excludeSemantics: true,
       child: FocusableActionDetector(
+        focusNode: widget.focus,
         mouseCursor: SystemMouseCursors.click,
         onShowFocusHighlight: _focus,
         onShowHoverHighlight: (shown) => setState(() => _hovered = shown),

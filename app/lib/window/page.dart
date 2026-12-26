@@ -5,7 +5,7 @@ import '../agent/wire.dart';
 import 'devices.dart';
 import 'file_parts.dart';
 import 'files_page.dart';
-import 'review.dart';
+import 'questions.dart';
 import 'rules.dart';
 import 'section.dart';
 import 'status_line.dart';
@@ -46,7 +46,7 @@ class SectionPage extends StatelessWidget {
         now: now,
         fills: fills,
       ),
-      (Section.questions, final live?) => ReviewScreen(
+      (Section.questions, final live?) => QuestionsPage(
         work: work,
         live: live,
         now: now,

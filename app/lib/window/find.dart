@@ -122,6 +122,12 @@ class _FindPanelState extends State<FindPanel> {
           keys: '${isMac ? '⌥' : 'Alt '}${n + 1}',
         ),
       if (_live != null) ...[
+        for (final asking in _live!.status.joinsAsked.take(1))
+          _Item(
+            Shapes.questions,
+            'Answer the device that asks to join',
+            () => work.showJoin(asking),
+          ),
         _Item(Shapes.plus, 'Let a device in', work.letDeviceIn),
         _Item(Shapes.plus, 'Add a disk for copies', () {
           work.go(Section.places);

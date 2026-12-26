@@ -20,12 +20,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// The newest version of the socket protocol this build speaks. A change
 /// that a client or Agent from before would misread raises it; one it can
 /// skip, such as a field with a default, does not (ADR 0026).
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// The oldest version this build still speaks: an Agent serves a client of
 /// any version from here to `PROTOCOL_VERSION`, and a client talks to such
 /// an Agent, each in the newest version both speak (`hello`).
-pub const OLDEST_PROTOCOL: u32 = 15;
+pub const OLDEST_PROTOCOL: u32 = 16;
 
 /// The version a `hello` that names none speaks, as every client before
 /// ranges sent none and spoke exactly this one. It never changes.
@@ -599,6 +599,11 @@ pub struct Approve {
     /// What changes after that is said in `Approved::cost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
+    /// `JoinAsking::id` of the request the person was shown: any other, and
+    /// this Device's own takeover, is refused as
+    /// `Reason::NoSuchJoinRequest`, whatever its code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 /// Parameters of the `refuse` call: turn away the Device asking to join,
@@ -608,6 +613,10 @@ pub struct Approve {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refuse {
     pub device: String,
+    /// `JoinAsking::id` of the request the person was shown: one that this
+    /// Device made since is left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 /// Result of the `approve` call.
@@ -2592,6 +2601,10 @@ pub enum Next {
 /// `Event::JoinAsked` tells it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinAsking {
+    /// Names this very request, and no other, also not one that the same
+    /// Device makes later: `Approve::request` and `Refuse::request` take it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// The Device asking, by its key.
     pub device: String,
     /// The Device it joins in place of, by its key, if any: approving it
@@ -3960,9 +3973,15 @@ impl Client {
 
     /// Turns away the Device asking to join, by its whole key.
     pub async fn refuse(&mut self, device: &str) -> Result<(), ClientError> {
-        let params = Refuse {
+        self.refuse_as(Refuse {
             device: device.to_owned(),
-        };
+            request: None,
+        })
+        .await
+    }
+
+    /// Turns away as `params` say.
+    pub async fn refuse_as(&mut self, params: Refuse) -> Result<(), ClientError> {
         self.call::<Value>(
             method::REFUSE,
             serde_json::to_value(params).expect("serialises"),
@@ -3980,6 +3999,7 @@ impl Client {
             code: code.to_owned(),
             replacing: replacing.map(str::to_owned),
             seen: None,
+            request: None,
         };
         self.approve_as(params).await
     }

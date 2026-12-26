@@ -10,7 +10,7 @@ enum Section {
   /// The search, a File's Versions and the Trash.
   files('Files'),
 
-  /// The Review queue.
+  /// The Devices that ask to join, and the Review queue.
   questions('Questions'),
 
   /// The Devices, and the other places with Copies.

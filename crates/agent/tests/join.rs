@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Event, Health, JoinState, Reason, RpcError, Rule, Status, socket_path,
+    Approve, Client, ClientError, Event, Health, JoinState, Reason, Refuse, RpcError, Rule, Status,
+    socket_path,
 };
 use iroh::endpoint::{ConnectionError, ReadToEndError, presets::Empty};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
@@ -436,7 +437,31 @@ async fn a_device_refused_hears_so_and_status_keeps_why() {
     assert_eq!(error.code, RpcError::NOT_FOUND, "{}", error.message);
     assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
 
-    a_client.refuse(&asking.device).await.unwrap();
+    // Nor is this request turned away, or let in by its code, where another
+    // was meant: one that was there before.
+    let error = a_client.refuse_as(Refuse {
+        device: asking.device.clone(),
+        request: Some("before".into()),
+    });
+    let error = rpc_error(error.await.unwrap_err());
+    assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+    let error = a_client.approve_as(Approve {
+        code: asking.code.clone(),
+        replacing: None,
+        seen: None,
+        request: Some("before".into()),
+    });
+    let error = rpc_error(error.await.unwrap_err());
+    assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+    assert_eq!(a_client.status().await.unwrap().joins_asked, asked);
+
+    a_client
+        .refuse_as(Refuse {
+            device: asking.device.clone(),
+            request: Some(asking.id.clone()),
+        })
+        .await
+        .unwrap();
     let refused = loop {
         let join = next_join(&mut b_events).await;
         if join.state == JoinState::Refused {
@@ -458,6 +483,25 @@ async fn a_device_refused_hears_so_and_status_keeps_why() {
     assert_eq!(error.code, RpcError::JOIN_FAILED, "{}", error.message);
     assert_eq!(error.reason(), Reason::JoinRefused);
     assert!(!b_home.path().join("keys/library.key").exists());
+
+    // Asked again with the same ticket, it is another request, and what was
+    // meant for the first does nothing to it.
+    let code = b_client.join(&ticket).await.unwrap().code;
+    let again = a_client.status().await.unwrap().joins_asked;
+    assert_ne!(again[0].id, asking.id);
+    let error = a_client.refuse_as(Refuse {
+        device: again[0].device.clone(),
+        request: Some(asking.id.clone()),
+    });
+    let error = rpc_error(error.await.unwrap_err());
+    assert_eq!(error.reason(), Reason::NoSuchJoinRequest);
+    let approved = a_client.approve_as(Approve {
+        code,
+        replacing: None,
+        seen: None,
+        request: Some(again[0].id.clone()),
+    });
+    assert_eq!(approved.await.unwrap().device, again[0].device);
 }
 
 /// A join goes on when the client that asked goes away; one that comes

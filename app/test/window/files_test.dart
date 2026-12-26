@@ -170,6 +170,26 @@ void main() {
     expect(find.text('Show what changed since'), findsOne);
   });
 
+  testWidgets('a file added while the first are looked at just comes in', (
+    tester,
+  ) async {
+    final calls = _many(600);
+    final agent = await open(tester, calls, asList: true);
+    final hold = calls.hold = Completer();
+    calls.files_.add(listed('new', '/w/new.txt', changed: Duration.zero));
+    // `status` counts it before the list is read again.
+    agent.value = state(601, 1);
+    for (var n = 0; n < 5; n++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Show what changed since'), findsNothing);
+    }
+    calls.hold = null;
+    hold.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Show what changed since'), findsNothing);
+    expect(find.text('new.txt'), findsOne);
+  });
+
   testWidgets('a file that comes in further down is told of too', (
     tester,
   ) async {

@@ -219,6 +219,9 @@ class _WindowState extends State<_Window> {
       }
     }
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (_work.sectionKeys?.call(event) == KeyEventResult.handled) {
+      return KeyEventResult.handled;
+    }
     final typing =
         FocusManager.instance.primaryFocus?.context
             ?.findAncestorWidgetOfExactType<EditableText>() !=
@@ -327,6 +330,13 @@ class _WindowState extends State<_Window> {
         _section == Section.files &&
         live != null &&
         window.height > text.scale(420);
+    // What is told never lies over the answers to a question: the page ends
+    // above it.
+    final above = _section == Section.questions && live != null;
+    Widget clear(Widget page) => Padding(
+      padding: EdgeInsets.only(bottom: above ? _work.toldRoom.value : 0),
+      child: page,
+    );
     final right = narrow ? 16.0 : 28.0;
     final left = under ? 16.0 : 18.0;
     final page = Padding(
@@ -335,7 +345,11 @@ class _WindowState extends State<_Window> {
         16,
         right,
         // So that what is told over the bottom hides nothing for good.
-        max(fills ? 14 : 40, _work.toldRoom.value),
+        fills
+            ? max(14, _work.toldRoom.value)
+            : above
+            ? 24
+            : max(40, _work.toldRoom.value),
       ),
       child: SectionPage(
         key: _page,
@@ -369,10 +383,12 @@ class _WindowState extends State<_Window> {
       ),
     );
     if (under) {
-      return KeyScroll(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [navigation, bar, page],
+      return clear(
+        KeyScroll(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [navigation, bar, page],
+          ),
         ),
       );
     }
@@ -392,7 +408,7 @@ class _WindowState extends State<_Window> {
                 Expanded(
                   child: fills
                       ? page
-                      : KeyScroll(key: ValueKey(_section), child: page),
+                      : clear(KeyScroll(key: ValueKey(_section), child: page)),
                 ),
               ],
             ),

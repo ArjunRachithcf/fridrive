@@ -671,7 +671,8 @@ impl Shared {
 
 /// A request to join, waiting for the user to approve its code.
 struct Waiting {
-    id: u64,
+    /// Drawn at random, so that no other request ever has it.
+    id: String,
     code: String,
     device: DeviceId,
     /// The Device it replaces, whose key signed that it does; perhaps not
@@ -705,6 +706,7 @@ enum Decision {
 
 /// A Device asking to join, as `Links::asking_to_join` lists it.
 pub struct Asking {
+    pub id: String,
     pub device: DeviceId,
     /// The Device it replaces, if any.
     pub replaces: Option<DeviceId>,
@@ -1140,6 +1142,7 @@ impl Links {
     pub fn asking_to_join(&self) -> Vec<Asking> {
         (self.shared.waiting.lock().expect("never poisoned").iter())
             .map(|w| Asking {
+                id: w.id.clone(),
                 device: w.device,
                 replaces: w.replaces,
                 code: shown_code(&w.code),
@@ -1152,13 +1155,15 @@ impl Links {
             .collect()
     }
 
-    /// Turns away the request to join of `device`, by its whole key,
-    /// which hears so;
-    /// whether it was asking.
-    pub fn refuse(&self, device: &str) -> bool {
+    /// Turns away the request to join of `device`, by its whole key, and
+    /// only `request` if it is given; the Device hears so. Whether it was
+    /// asking.
+    pub fn refuse(&self, device: &str, request: Option<&str>) -> bool {
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
-            let Some(i) = waiting.iter().position(|w| w.device.to_string() == device) else {
+            let Some(i) = waiting.iter().position(|w| {
+                w.device.to_string() == device && request.is_none_or(|id| w.id == id)
+            }) else {
                 return false;
             };
             waiting.remove(i)
@@ -1584,8 +1589,14 @@ impl Links {
     /// holds it. A request to replace a Device is approved only
     /// when `replacing` names that Device (its key or the start of it), so
     /// the user sees which Device goes before it does; a request that
-    /// replaces none, only when `replacing` is `None`.
-    pub async fn approve(&self, code: &str, replacing: Option<&str>) -> Result<Approved, Refusal> {
+    /// replaces none, only when `replacing` is `None`. Where `asked` names
+    /// a request, no other is approved, though it has the same code.
+    pub async fn approve(
+        &self,
+        code: &str,
+        replacing: Option<&str>,
+        asked: Option<&str>,
+    ) -> Result<Approved, Refusal> {
         let code = digits(code);
         let request = {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
@@ -1594,6 +1605,9 @@ impl Links {
                 .collect();
             match matching[..] {
                 [] => return Err(Refusal::NotFound),
+                [i] if asked.is_some_and(|id| waiting[i].id != id) => {
+                    return Err(Refusal::NotFound);
+                }
                 [i] => {
                     let named = replacing.map(|r| r.trim().to_lowercase());
                     match (waiting[i].replaces, named) {
@@ -1632,8 +1646,9 @@ impl Links {
                 }
             }
         };
-        // One Device per invite, and only while it is open.
-        if !self.shared.use_invite(&request.invite) {
+        // One Device per invite, and only while it is open; by the clock too,
+        // as a computer that sleeps stops the time an invite is open for.
+        if now_ms() >= request.until_ms || !self.shared.use_invite(&request.invite) {
             let _ = request.decided.send(Decision::Lapse);
             return Err(Refusal::Failed(
                 "the invite this Device asked with has expired or was used; \
@@ -1934,7 +1949,10 @@ impl Serving {
         let (decided, decision) = oneshot::channel();
         // It lapses once its invite could no longer let it in.
         let lapses_in = self.shared.invite_left(&invite).min(JOIN_WAIT);
-        let id = {
+        let mut drawn = [0; 16];
+        getrandom::fill(&mut drawn).map_err(|e| format!("no randomness available: {e}"))?;
+        let id: String = drawn.iter().map(|b| format!("{b:02x}")).collect();
+        {
             let mut waiting = self.shared.waiting.lock().expect("never poisoned");
             if waiting.len() >= MAX_WAITING || waiting.iter().any(|w| w.device == device) {
                 conn.close(
@@ -1943,10 +1961,9 @@ impl Serving {
                 );
                 return Ok(());
             }
-            let id = waiting.iter().map(|w| w.id + 1).max().unwrap_or(0);
             let asked_ms = now_ms();
             waiting.push(Waiting {
-                id,
+                id: id.clone(),
                 code,
                 device,
                 replaces,
@@ -1957,8 +1974,7 @@ impl Serving {
                 until_ms: asked_ms + lapses_in.as_millis() as u64,
                 decided,
             });
-            id
-        };
+        }
         self.shared.changed.send_replace(());
         // Tells the joining Device its code can be approved now. A
         // request ended here is closed saying why, before `send` goes.

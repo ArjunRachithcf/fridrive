@@ -259,6 +259,7 @@ fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
     // Sent flat, as before, with the code beside the Device.
     let said = serde_json::to_value(Event::JoinAsked {
         asking: JoinAsking {
+            id: "12".into(),
             device: "ab".into(),
             replaces: None,
             code: "123-456".into(),
@@ -272,7 +273,7 @@ fn requests_to_join_carry_their_code_and_read_from_an_older_agent_without_it() {
     .unwrap();
     assert_eq!(
         said,
-        json!({"event": "join_asked", "device": "ab", "code": "123-456",
+        json!({"event": "join_asked", "id": "12", "device": "ab", "code": "123-456",
                "asked_ms": 1, "until_ms": 2, "invite": "ef"})
     );
 

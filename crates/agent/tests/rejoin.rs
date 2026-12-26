@@ -246,6 +246,7 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         code: code.clone(),
         replacing: Some(old_b.clone()),
         seen: Some(seen.to_owned()),
+        request: None,
     };
     let ClientError::Rpc(refused) =
         (a_client.approve_as(approve("another cost")).await).unwrap_err()
@@ -414,6 +415,7 @@ async fn replacing_a_device_already_removed_costs_what_was_shown() {
         code: asked.code,
         replacing: Some(old),
         seen: Some(shown.seen.clone()),
+        request: None,
     };
     let approved = client.approve_as(approve).await.unwrap();
     assert_eq!(approved.cost, Some(shown));
@@ -460,6 +462,7 @@ async fn an_approval_says_what_the_device_replaced_cost_in_the_end() {
         code: asked.code,
         replacing: asked.replaces,
         seen: Some(shown.seen.clone()),
+        request: None,
     };
     let mut other = a.client().await;
     let approving = tokio::spawn(async move { other.approve_as(approve).await });
