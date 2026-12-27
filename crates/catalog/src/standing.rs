@@ -127,22 +127,21 @@ pub(crate) fn removal_of(db: &Connection, device: DeviceId) -> Result<OpBatch> {
     Ok(OpBatch(ops))
 }
 
-/// What `device`, removed, that says it holds `theirs`, is told is held here
-/// (`Catalog::frontier_for_removed`).
+/// What `device`, removed, that says it holds `theirs` and `handed` over so
+/// much, is told is held here (`Catalog::frontier_for_removed`). Every
+/// removal of it is looked at, counting or not, so that the first stays the
+/// same whatever comes later.
 pub(crate) fn frontier_for_removed(
     db: &Connection,
-    me: DeviceId,
     device: DeviceId,
+    handed: &Frontier,
     theirs: &Frontier,
 ) -> Result<Frontier> {
-    let grants = grants(db)?;
-    let standing = Standing::of(&grants, me);
-    let removals: Vec<(DeviceId, u64)> = (grants.iter())
+    let removals: Vec<(DeviceId, u64)> = (grants(db)?.iter())
         .filter(|g| matches!(g.what, What::Removes { device: d, .. } if d == device))
-        .filter(|g| standing.weighs(g.by, g.seq))
         .map(|g| (g.by, g.seq))
         .collect();
-    log::frontier_before(db, &removals, device, theirs)
+    log::frontier_for_removed(db, device, &removals, handed, theirs)
 }
 
 /// Whether `ops`, which need not follow on from the log, show together with

@@ -2370,6 +2370,9 @@ pub struct Catalog {
     /// Held from reading the Jobs to recording a claim, so two claims here
     /// never take one Job.
     claiming: tokio::sync::Mutex<()>,
+    /// What each removed Device handed over since this was opened
+    /// (`merge_from_removed`).
+    handed: Mutex<BTreeMap<DeviceId, Frontier>>,
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
     library: LibraryId,
@@ -2839,6 +2842,7 @@ impl Catalog {
         Ok(Catalog {
             db: Mutex::new(conn),
             claiming: tokio::sync::Mutex::new(()),
+            handed: Mutex::default(),
             changed: tokio::sync::watch::Sender::new(()),
             clock,
             library,
@@ -3137,14 +3141,38 @@ impl Catalog {
 
     /// What `device`, which this Catalog lists as removed, is told this
     /// Catalog holds, in place of `frontier`, once it says it holds
-    /// `theirs`: all of its own changes, and of every other Device's only
-    /// those held when the removal was taken in; never more than it says. So
-    /// it can still hand over what this Catalog lacks, which also shows a
+    /// `theirs`: all of its own changes, and of every other Device's those
+    /// held when the removal was taken in, or, where more, those it handed
+    /// over itself (`merge_from_removed`); never more than it says. So it
+    /// can still hand over what this Catalog lacks, which also shows a
     /// Catalog rolled back the changes it lost, and never learns that
-    /// anything was changed since its removal, however often it asks and
+    /// another changed anything since its removal, however often it asks and
     /// whatever it says it holds.
     pub fn frontier_for_removed(&self, device: DeviceId, theirs: &Frontier) -> Result<Frontier> {
-        standing::frontier_for_removed(&self.lock(), self.key.device(), device, theirs)
+        let handed = {
+            let handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());
+            handed.get(&device).cloned().unwrap_or_default()
+        };
+        standing::frontier_for_removed(&self.lock(), device, &handed, theirs)
+    }
+
+    /// `merge` for changes that `device`, listed as removed, sent once it
+    /// was told `frontier_for_removed`: what it handed over is noted, so it
+    /// is told so next and goes on from there. Kept until this Catalog is
+    /// closed; then it hands them over again, from the first.
+    pub async fn merge_from_removed(
+        &self,
+        device: DeviceId,
+        batch: OpBatch,
+    ) -> Result<MergeReport> {
+        let sent = batch.clone();
+        let report = self.merge(batch).await?;
+        let told = self.frontier_for_removed(device, &Frontier::default().with(&sent))?;
+        let now = log::handed_over(&self.lock(), self.library, &told, sent.0)?;
+        let mut handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());
+        let before = handed.entry(device).or_default();
+        *before = before.joined(&now);
+        Ok(report)
     }
 
     /// Takes in changes from another Catalog. Catalogs that hold the same

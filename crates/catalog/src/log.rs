@@ -564,19 +564,21 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
     Ok(Frontier(held))
 }
 
-/// This log's Frontier as it was when it took in the first of `ops`, by
-/// Device and number, except that `whole`'s ops are all counted; naming the
-/// Devices `theirs` does, and never more than it. Without `ops`, it is
-/// `theirs`. Ops are never deleted, so their rowids say in what order they
-/// were taken in.
-pub(crate) fn frontier_before(
+/// What `asker`, removed by `removals` (each by its Device and number), is
+/// told this log holds of the Devices `theirs` names, never more than it
+/// says: of its own ops, all; of every other Device's, those held before the
+/// first of `removals` was taken in, or, where more, those it `handed` over.
+/// Ops are never deleted, so their rowids say in what order they were taken
+/// in.
+pub(crate) fn frontier_for_removed(
     db: &Connection,
-    ops: &[(DeviceId, u64)],
-    whole: DeviceId,
+    asker: DeviceId,
+    removals: &[(DeviceId, u64)],
+    handed: &Frontier,
     theirs: &Frontier,
 ) -> Result<Frontier> {
     let mut first = i64::MAX;
-    for (device, seq) in ops {
+    for (device, seq) in removals {
         let at: i64 = db.query_row(
             "SELECT rowid FROM ops WHERE device = ?1 AND seq = ?2",
             params![device.0.as_slice(), to_i64(*seq, "op number")?],
@@ -584,21 +586,65 @@ pub(crate) fn frontier_before(
         )?;
         first = first.min(at);
     }
-    if ops.is_empty() {
-        return Ok(theirs.clone());
-    }
     let mut stmt = db.prepare_cached(
         "SELECT seq FROM ops WHERE device = ?1 AND rowid < ?2 ORDER BY seq DESC LIMIT 1",
     )?;
     let mut told = BTreeMap::new();
     for (&device, &n) in &theirs.0 {
-        let before = if device == whole { i64::MAX } else { first };
+        let before = if device == asker { i64::MAX } else { first };
         let held: Option<i64> = stmt
             .query_row(params![device.0.as_slice(), before], |r| r.get(0))
             .optional()?;
-        told.insert(device, n.min(held.unwrap_or(0) as u64));
+        let handed = handed.0.get(&device).copied().unwrap_or(0);
+        told.insert(device, n.min(handed.max(held.unwrap_or(0) as u64)));
     }
     Ok(Frontier(told))
+}
+
+/// How far `ops`, which a removed Device told `told` sent and this log has
+/// taken in as far as it could, hand over each Device's ops: each one after
+/// the one before, with no gap, up to the first this log refused but may
+/// take in later. Ops that go another way than the log's, as those of a
+/// Device whose Catalog was rolled back, can never be taken in, so they are
+/// done with, as far as that Device signed them.
+///
+/// It follows from what was sent alone. So it counts only what is signed,
+/// and never says that the log holds an op the sender left out.
+pub(crate) fn handed_over(
+    db: &Connection,
+    library: LibraryId,
+    told: &Frontier,
+    mut ops: Vec<SignedOp>,
+) -> Result<Frontier> {
+    ops.sort_by_key(|op| (op.device, op.seq));
+    let mut handed = told.clone();
+    for run in ops.chunk_by(|a, b| a.device == b.device) {
+        let device = run[0].device;
+        let Some(n) = handed.0.get_mut(&device) else {
+            continue;
+        };
+        let mut other_way = *n > held(db, device)?;
+        for op in run {
+            if op.seq != *n + 1 {
+                continue;
+            }
+            if !other_way {
+                match stored_sig(db, device, op.seq)? {
+                    Some(sig) if sig == op.sig => {
+                        *n = op.seq;
+                        continue;
+                    }
+                    Some(_) => other_way = true,
+                    None => other_way = stored_sig(db, device, *n)?.is_some_and(|s| s != op.prev),
+                }
+            }
+            if !other_way || !op.verified(library) {
+                break;
+            }
+            *n = op.seq;
+        }
+    }
+    Ok(handed)
 }
 
 /// What one Catalog sent another, kept by the sender from one batch to
@@ -859,8 +905,8 @@ pub(crate) fn fresh(
 
 fn stored_sig(db: &Connection, device: DeviceId, seq: u64) -> Result<Option<[u8; 64]>> {
     Ok(db
+        .prepare_cached("SELECT sig FROM ops WHERE device = ?1 AND seq = ?2")?
         .query_row(
-            "SELECT sig FROM ops WHERE device = ?1 AND seq = ?2",
             params![device.0.as_slice(), to_i64(seq, "op number")?],
             |r| r.get(0),
         )

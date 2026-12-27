@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, HeldIn, HoldersOf, JobId,
-    JobKind, KeptInVaults, LastCopies, LibraryId, LibraryRule, MergeReport, Origin, Placements,
-    Removed, Stopped, StoreId, StoreKind, Stores, Summary, Unreached, VersionId, View, Waiting,
+    JobKind, KeptInVaults, LastCopies, LastSent, LibraryId, LibraryRule, MergeReport, OpBatch,
+    Origin, Placements, Removed, Stopped, StoreId, StoreKind, Stores, Summary, Unreached,
+    VersionId, View, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -1066,7 +1067,39 @@ async fn hand_over(asker: &Device, to: &Device) -> MergeReport {
     let theirs = asker.catalog.frontier().unwrap();
     let told = to.catalog.frontier_for_removed(asker.key.device(), &theirs);
     let batch = asker.catalog.ops_after(&told.unwrap()).unwrap();
-    to.catalog.merge(batch).await.unwrap()
+    let by = asker.key.device();
+    to.catalog.merge_from_removed(by, batch).await.unwrap()
+}
+
+/// `hand_over` in small batches, as over a Link: each round ends before the
+/// asker hears that it went through, so it notes nothing of it. `rounds` of
+/// them, or until `to` holds all that `asker` does; whether it does.
+async fn hand_over_in(asker: &Device, to: &Device, rounds: usize) -> bool {
+    let (by, theirs) = (asker.key.device(), asker.catalog.frontier().unwrap());
+    let all = || to.catalog.frontier().unwrap().includes(&theirs);
+    for _ in 0..rounds {
+        if all() {
+            break;
+        }
+        let told = to.catalog.frontier_for_removed(by, &theirs).unwrap();
+        let mut none_noted = LastSent::default();
+        let batch = asker.catalog.next_batch(&told, 4_000, &mut none_noted);
+        let taken = to.catalog.merge_from_removed(by, batch.unwrap()).await;
+        taken.unwrap();
+    }
+    all()
+}
+
+/// What `by` tells `asker`, removed, that says it holds any number of every
+/// Device's changes.
+fn told(by: &Device, asker: &Device) -> Frontier {
+    let mut most = asker.catalog.frontier().unwrap().to_bytes();
+    for device in most[8..].chunks_mut(40) {
+        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    let most = Frontier::from_bytes(&most).unwrap();
+    let asker = asker.key.device();
+    by.catalog.frontier_for_removed(asker, &most).unwrap()
 }
 
 /// A removed Device hands over its own changes and those of others it alone
@@ -1079,21 +1112,16 @@ async fn a_removed_device_hands_over_what_is_lacking_and_learns_no_more_with_tim
     send(c, b).await;
     add_file(b).await;
     remove(a, b).await;
-    let (mut most, first) = (b.catalog.frontier().unwrap().to_bytes(), files_of(a));
-    for device in most[8..].chunks_mut(40) {
-        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
-    }
-    let most = Frontier::from_bytes(&most).unwrap();
-    let told = || (a.catalog.frontier_for_removed(b.key.device(), &most)).unwrap();
+    let first = files_of(a);
     assert_eq!(hand_over(b, a).await.added, 4, "with both approvals of A");
     // C's File; B's own is past what A held of B's changes when it removed B.
     assert_eq!(files_of(a), first + 1);
-    let before = told();
+    let before = told(a, b);
     for by in [a, c] {
         add_file(by).await;
         send(c, a).await;
     }
-    assert_eq!(told(), before);
+    assert_eq!(told(a, b), before);
 }
 
 /// A Catalog restored from a backup hears of the changes it lost, its own,
@@ -1126,9 +1154,9 @@ async fn a_removed_device_shows_a_catalog_rolled_back_what_it_lost() {
     drop(a);
     std::fs::copy(&now, &backup).unwrap();
     let a = open(&now);
-    // More than one: the newest change both say they hold is always sent.
-    add_file(&a).await;
-    add_file(&a).await;
+    for _ in 0..60 {
+        add_file(&a).await;
+    }
     send(&a, &b).await;
     drop(a);
     // Restored, A hears that C removed B, which alone holds the Files.
@@ -1136,7 +1164,151 @@ async fn a_removed_device_shows_a_catalog_rolled_back_what_it_lost() {
     remove(&c, &b).await;
     send(&c, &a).await;
     assert_eq!(a.catalog.stopped().unwrap(), None);
-    hand_over(&b, &a).await;
+    hand_over_in(&b, &a, 1).await;
     assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::RolledBack));
-    assert_eq!(files_of(&a), 2);
+    assert!(hand_over_in(&b, &a, 40).await);
+    assert_eq!(files_of(&a), 60);
+}
+
+/// What does not fit in one batch arrives over several, though the asker is
+/// told it was removed at the end of each: its own changes too, such as a
+/// removal, which come last by clock. So with each Device it asks, and one opened again midway.
+#[tokio::test]
+async fn a_removed_device_hands_over_more_than_one_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(500_000)));
+        let db = Db::File(root.path().join("library.sqlite"));
+        let key = DeviceKey::from_bytes(&[5; 32]);
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[5; 32]),
+        }
+    };
+    let e = open();
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&e)).await.unwrap();
+    e.catalog.record(Origin::User, approve(a)).await.unwrap();
+    // B alone holds what C did, and that it removed C; A removed B.
+    for _ in 0..60 {
+        add_file(c).await;
+    }
+    send(c, b).await;
+    remove(b, c).await;
+    remove(a, b).await;
+    send(a, &e).await;
+
+    assert!(!hand_over_in(b, &e, 2).await);
+    drop(e);
+    let e = open();
+    for asked in [a, &e] {
+        assert!(hand_over_in(b, asked, 12).await);
+    }
+}
+
+/// Changes that can never be taken in, as of a Catalog rolled back that then
+/// went another way, keep no others from arriving.
+#[tokio::test]
+async fn changes_never_taken_in_hold_up_no_hand_over() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    // D from its start again, and what each did since: B holds the one, A
+    // the other.
+    let again = device(4);
+    let first = vec![Fact::DeviceApproved {
+        device: a.key.device(),
+    }];
+    again.catalog.record(Origin::User, first).await.unwrap();
+    for _ in 0..60 {
+        add_file(&again).await;
+    }
+    for _ in 0..5 {
+        add_file(d).await;
+    }
+    send(&again, b).await;
+    send(d, a).await;
+    add_file(c).await;
+    send(c, b).await;
+    remove(a, b).await;
+    let before = files_of(a);
+    hand_over_in(b, a, 12).await;
+    assert_eq!(files_of(a), before + 1, "C's File");
+    let theirs = b.catalog.frontier().unwrap();
+    let sent = a.catalog.frontier_for_removed(b.key.device(), &theirs);
+    assert_eq!(sent.unwrap(), theirs, "and nothing is sent again");
+}
+
+/// A removed Device is told what it handed over itself, and only that: the
+/// very same whether the one it asks got more from others meanwhile or not.
+#[tokio::test]
+async fn what_a_removed_device_hands_over_shows_nothing_of_what_others_did() {
+    let mut heard = Vec::new();
+    for others_sync in [false, true] {
+        let devices = library(3).await;
+        let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+        send(b, a).await;
+        send(c, a).await;
+        for _ in 0..10 {
+            add_file(c).await;
+        }
+        send(c, b).await;
+        remove(a, b).await;
+        if others_sync {
+            add_file(c).await;
+            send(c, a).await;
+        }
+        let first = told(a, b);
+        let by = b.key.device();
+        let all = b.catalog.ops_after(&first).unwrap();
+        let lacking = |op: &_| first.lacks(&OpBatch(vec![Clone::clone(op)])) == 1;
+        let of_c: Vec<_> = all.0.into_iter().filter(lacking).collect();
+        assert_eq!(of_c.len(), 10);
+        // Its signature is its last bytes.
+        let mut forged = OpBatch(of_c[..4].to_vec()).to_bytes();
+        *forged.last_mut().unwrap() ^= 1;
+        let mut said = vec![first.to_bytes()];
+        for sent in [
+            OpBatch(of_c[9..].to_vec()),
+            OpBatch::from_bytes(&forged).unwrap(),
+            OpBatch(of_c[5..].to_vec()),
+            OpBatch(of_c.clone()),
+        ] {
+            a.catalog.merge_from_removed(by, sent).await.unwrap();
+            said.push(told(a, b).to_bytes());
+        }
+        // Not past a gap, nor past what is not signed.
+        assert_eq!(said[0], said[1]);
+        assert_eq!(told(a, b), first.with(&OpBatch(of_c.clone())));
+        assert_eq!(said[2], first.with(&OpBatch(of_c[..3].to_vec())).to_bytes());
+        assert_eq!(said[2], said[3]);
+        heard.push(said);
+    }
+    assert_eq!(heard[0], heard[1]);
+}
+
+/// The numbers told stay the same where the removal first taken in stops
+/// counting and a later one does not.
+#[tokio::test]
+async fn a_removed_device_is_told_the_same_whichever_removal_counts() {
+    let devices = library(5).await;
+    let [a, b, c, d, e] = &devices[..] else {
+        unreachable!()
+    };
+    remove(d, c).await;
+    remove(c, b).await;
+    remove(e, b).await;
+    send(c, a).await;
+    let before = told(a, b);
+    add_file(a).await;
+    send(e, a).await;
+    send(d, a).await;
+    assert!(a.catalog.read(Removed).unwrap().contains(&c.key.device()));
+    assert_eq!(told(a, b), before);
 }

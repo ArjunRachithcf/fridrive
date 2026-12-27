@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, Frontier, LibraryId, LibraryRule, OpBatch, Origin,
-    SystemClock,
+    Catalog, Db, DeviceId, DeviceKey, Fact, FileId, Frontier, LibraryId, LibraryRule, OpBatch,
+    Origin, SystemClock,
 };
 use fridrive_protocol::{
     Approve, Client, ClientError, CostOf, Health, JoinCode, Next, ProblemKind, Reason, RpcError,
@@ -1188,4 +1188,52 @@ async fn a_device_whose_removal_does_not_count_there_is_told_of_it_in_words() {
     assert_eq!(told.device, Some(device_of(&a_home)));
     assert!(!told.what.contains("fri "), "{told:?}");
     drop(a);
+}
+
+/// A removed Device hands over all it alone holds, however many batches it
+/// takes and though the Agent asked starts again midway: here what C did
+/// while only B was there, then B's own removal of C.
+#[tokio::test]
+async fn a_removed_device_hands_over_all_it_alone_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
+    drop(two_devices(&a_home, &b_home).await);
+    let (a, b) = (open(&a_home), open(&b_home));
+    let c_id = DeviceKey::from_bytes(&[51; 32]).device();
+    let c = catalog(&a_home, Db::Memory, DeviceKey::from_bytes(&[51; 32]));
+    let approve = |device| vec![Fact::DeviceApproved { device }];
+    let remove = |device| vec![Fact::DeviceRemoved { device }];
+    a.record(Origin::User, approve(c_id)).await.unwrap();
+    let by = approve(key_of(&a_home).device());
+    c.record(Origin::User, by).await.unwrap();
+    for (from, to) in [(&a, &c), (&a, &b), (&b, &a), (&c, &a)] {
+        send_all(from, to).await;
+    }
+    for n in 0..300 {
+        let added = Fact::FileAdded {
+            file: FileId::new(),
+            path: format!("/l/{n}").into(),
+        };
+        c.record(Origin::User, vec![added]).await.unwrap();
+    }
+    send_all(&c, &b).await;
+    b.record(Origin::User, remove(c_id)).await.unwrap();
+    let of_b = remove(key_of(&b_home).device());
+    a.record(Origin::User, of_b).await.unwrap();
+    let all = b.ops_after(&Frontier::default()).unwrap();
+    let before = held_of(&a.frontier().unwrap(), c_id);
+    drop((a, b));
+
+    let held = || open(&a_home).frontier().unwrap();
+    let a = start(&a_home).await;
+    let small = [("FRIDRIVE_SYNC_BATCH_BYTES", "8000")];
+    let b = start_with(&b_home, &small).await;
+    wait_until("A holds some", async || held_of(&held(), c_id) > before).await;
+    // B too: left waiting on a Link cut midway, it would sync again only
+    // once that timed out.
+    drop((b, a));
+    assert!(held().lacks(&all) > 0, "more than one batch");
+    let _a = start(&a_home).await;
+    let _b = start_with(&b_home, &small).await;
+    wait_until("A holds all", async || held().lacks(&all) == 0).await;
 }

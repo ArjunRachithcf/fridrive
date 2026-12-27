@@ -52,11 +52,12 @@
 //! sends or is sent anything. A removed one may still sync to hand over
 //! its changes, so a removal it made itself reaches the Library, but is
 //! sent only the signed removal of it (`Catalog::removal_of`) in place of
-//! changes, no address, and of what is held here nothing taken in since it
-//! was removed (`Catalog::frontier_for_removed`). It is then told it was removed (`REMOVED`), in
-//! place of the answer, once it ended its side of the stream. That word
-//! alone, unsigned, never stops it: `fri status` shows it, and it stops
-//! only once its Catalog was shown a signed removal of it (ADR 0010).
+//! changes, no address, and of what others changed since nothing but what
+//! it hands over itself (`Catalog::frontier_for_removed`). It is then told
+//! it was removed (`REMOVED`), in place of the answer, once it ended its
+//! side of the stream. That word alone, unsigned, never stops it: `fri
+//! status` shows it, and it stops only once its Catalog was shown a signed
+//! removal of it (ADR 0010).
 //!
 //! # Keeping in sync
 //!
@@ -1558,7 +1559,11 @@ impl Links {
         sent.map_err(|e| failed(&e))?;
         let heard = OpBatch::from_bytes(&heard.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
         let moved = sent_new || ours.lacks(&heard) > 0;
-        let report = self.catalog.merge(heard).await.map_err(|e| failed(&e))?;
+        let report = match removed {
+            true => (self.catalog.merge_from_removed(device_of(conn), heard)).await,
+            false => self.catalog.merge(heard).await,
+        }
+        .map_err(|e| failed(&e))?;
         self.health.merged(&report);
         // Told once while it stays the same, not at every sync.
         let refused = (report.forged > 0 || !report.held_back.is_empty())
