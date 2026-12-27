@@ -775,11 +775,22 @@ async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
         std::fs::remove_file(place.join("deleted.txt")).unwrap();
         write(place.join("new/new.txt"), "new");
         std::fs::remove_file(&mark).unwrap();
-        // The one deleted meanwhile stays, as when it went is not known.
+        // The one deleted meanwhile stays, as when it went is not known. The
+        // files of a look are recorded one after the other, so the edit may
+        // come after the new File.
         let deadline = Instant::now() + Duration::from_secs(10);
         let kept = ["deleted.txt", "edited.txt", "new/new.txt", "same.txt"];
-        while agent.paths(false).await != kept.map(|p| place.join(p)) {
-            assert!(Instant::now() < deadline, "{:?}", agent.paths(false).await);
+        loop {
+            let paths = agent.paths(false).await;
+            let edited = (agent.client().await)
+                .versions(&place.join("edited.txt"))
+                .await
+                .unwrap()
+                .versions;
+            if paths == kept.map(|p| place.join(p)) && edited.len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{paths:?}, {edited:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(agent.status().await.skipped, 0);
@@ -788,11 +799,6 @@ async fn a_folder_no_longer_marked_is_recorded_again_at_once() {
         for (path, id) in &before {
             assert_eq!(&after[path], id);
         }
-        let edited = (agent.client().await)
-            .versions(&place.join("edited.txt"))
-            .await
-            .unwrap();
-        assert_eq!(edited.versions.len(), 2);
 
         // And it is watched, new folders too.
         let versions = agent.status().await.versions;

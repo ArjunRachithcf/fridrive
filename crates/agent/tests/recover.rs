@@ -141,13 +141,15 @@ async fn until_held(disk: &Path, key: &[u8; 32], versions: usize) {
     }
 }
 
-/// The names of the Catalog Copy packs in `disk`, with their contents.
+/// The names of the Catalog Copy packs in `disk`, with their contents. What an
+/// Agent killed while it put one left behind is none (its name ends in
+/// `.partial`), and a Store passes it over too.
 fn catalog_packs(disk: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut packs = Vec::new();
     for entry in std::fs::read_dir(disk).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        if name.starts_with("catalog-") {
+        if name.starts_with("catalog-") && name.ends_with(".pack") {
             packs.push((path.clone(), std::fs::read(&path).unwrap()));
         }
     }

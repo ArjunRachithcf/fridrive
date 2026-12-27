@@ -864,6 +864,17 @@ fn kept_check(kept: &Path, store: &str) -> u64 {
     checks[store]
 }
 
+/// `kept_check` in the file of an Agent new to the Store, once it wrote it: it
+/// does when it starts to put into the Store, before any check.
+async fn first_kept_check(kept: &Path, store: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !kept.exists() {
+        assert!(Instant::now() < deadline, "no time of a check was kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    kept_check(kept, store)
+}
+
 #[tokio::test]
 async fn a_proton_check_that_could_not_list_counts_as_not_done() {
     let dirs = dirs();
@@ -2553,6 +2564,20 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
     assert_eq!(kept, ["photo.jpg"], "{files:?}");
 }
 
+/// Waits until the one Version is held by the first Vault and the second
+/// Proton Store, and by nothing else. On a busy computer that Store may
+/// take longer than the 3 seconds that count as a day here: the next Vault
+/// then keeps a Copy too, and lets it go again, with its space.
+async fn held_by_a_and_the_second_proton_store(c_home: &Path) {
+    let stores = catalog(c_home).read(Stores).unwrap();
+    let a_vault = (stores.iter()).find(|s| matches!(s.kind, StoreKind::Vault { .. }));
+    let c_proton = (stores.iter())
+        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
+        .nth(1);
+    held_by(c_home, &[a_vault.unwrap().store, c_proton.unwrap().store]).await;
+    emptied(&c_home.join("vault/packs")).await;
+}
+
 #[tokio::test]
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
@@ -2627,13 +2652,7 @@ async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_u
     // Once B has been away long enough, with nothing else changing, C
     // passes it over and puts the Copy in its own Store.
     every_version_has(&c_home, 1, 2).await;
-    let held = &holders(&c_home)[0];
-    let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
-        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
-        .nth(1)
-        .unwrap()
-        .store;
-    assert!(held.contains(&c_proton), "{held:?}");
+    held_by_a_and_the_second_proton_store(&c_home).await;
     status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
 }
 
@@ -2702,13 +2721,7 @@ async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_he
     )
     .await;
     every_version_has(&c_home, 1, 2).await;
-    let held = &holders(&c_home)[0];
-    let c_proton = (catalog(&c_home).read(Stores).unwrap().into_iter())
-        .filter(|s| matches!(s.kind, StoreKind::Proton { .. }))
-        .nth(1)
-        .unwrap()
-        .store;
-    assert!(held.contains(&c_proton), "{held:?}");
+    held_by_a_and_the_second_proton_store(&c_home).await;
     status_until(&mut c_client, |s| s.versions == 1 && s.files_short == 0).await;
 }
 
@@ -6204,7 +6217,7 @@ impl Unread {
         let kept = self.home.join("checked-stores.json");
         let store = store_of(&self.home, true).to_string();
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut last = kept_check(&kept, &store);
+        let mut last = first_kept_check(&kept, &store).await;
         let mut done = 0;
         while done < n {
             assert!(Instant::now() < deadline, "only {done} checks count");
