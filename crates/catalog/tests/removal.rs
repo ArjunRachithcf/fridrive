@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Catalog, Clock, Db, DeviceKey, Devices, Fact, FileId, Frontier, HeldIn, HoldersOf, JobId,
-    JobKind, KeptInVaults, LastCopies, LibraryId, LibraryRule, MergeReport, Origin, Placements,
-    Removed, Stopped, StoreId, StoreKind, Stores, Summary, Unreached, VersionId, View, Waiting,
+    JobKind, KeptInVaults, LastCopies, LastSent, LibraryId, LibraryRule, MergeReport, OpBatch,
+    Origin, Placements, Removed, Stopped, StoreId, StoreKind, Stores, Summary, Unreached,
+    VersionId, View, Waiting,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -834,4 +835,531 @@ async fn which_copies_of_a_removed_device_count_does_not_depend_on_the_order_cha
     assert_eq!(of(&d), of(&e));
     assert_eq!(of(&d).0[0].unmapped, [disk]);
     assert_eq!(of(&d).1, [(version, vault)]);
+}
+
+/// Shows `to` what `from` holds that shows it was removed.
+async fn show(from: &Device, to: &Device) -> usize {
+    let shown = from.catalog.removal_of(to.key.device()).unwrap();
+    let n = shown.0.len();
+    to.catalog.merge(shown).await.unwrap();
+    n
+}
+
+/// A removal is shown to the Device removed without the changes before it
+/// that it lacks, and it is given none of those (#367).
+#[tokio::test]
+async fn a_device_shown_its_removal_stops_and_is_given_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let devices = library(3).await;
+    let (a, c) = (&devices[0], &devices[2]);
+    // B's Catalog, in a file, so it can be opened again.
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(200_000)));
+        let db = Db::File(root.path().join("library.sqlite"));
+        let key = DeviceKey::from_bytes(&[2; 32]);
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[2; 32]),
+        }
+    };
+    let b = open();
+    let first = Fact::DeviceApproved {
+        device: a.key.device(),
+    };
+    let first = b.catalog.record(Origin::User, vec![first]);
+    first.await.unwrap();
+    send(a, &b).await;
+    add_file(a).await;
+    rule(a, 5).await;
+    // By C, which holds changes of A's that B lacks.
+    send(a, c).await;
+    add_file(c).await;
+    remove(c, &b).await;
+    add_file(c).await;
+    send(c, a).await;
+
+    let held = b.catalog.frontier().unwrap();
+    // Twice over in one batch, as changes may arrive.
+    let mut twice = a.catalog.removal_of(b.key.device()).unwrap();
+    twice.0.extend(twice.0.clone());
+    b.catalog.merge(twice).await.unwrap();
+    assert!(show(a, &b).await > 0);
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!((files_of(&b), rule_of(&b)), (0, None));
+    assert_eq!(
+        b.catalog.frontier().unwrap(),
+        held,
+        "no change came with it"
+    );
+    let refused = Fact::RuleSet {
+        min_copies: 2,
+        media: 1,
+        offsite: 0,
+    };
+    let refused = b.catalog.record(Origin::User, vec![refused]).await;
+    assert!(refused.is_err());
+    drop(b);
+    let b = open();
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    // Nor once the changes before it do arrive.
+    send(a, &b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!(b.catalog.read(Removed).unwrap(), vec![b.key.device()]);
+    for other in [a, c] {
+        assert_eq!(show(a, other).await, 0, "nothing for one not removed");
+        assert_eq!(other.catalog.stopped().unwrap(), None);
+    }
+}
+
+/// The Device that signed it may be one the Device removed never heard of:
+/// the approvals that lead to it are shown too.
+#[tokio::test]
+async fn a_removal_by_a_device_not_heard_of_is_shown_with_what_approved_it() {
+    let devices = library(2).await;
+    let (a, b, d) = (&devices[0], &devices[1], device(4));
+    add_file(a).await;
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&d)).await.unwrap();
+    d.catalog.record(Origin::User, approve(a)).await.unwrap();
+    send(a, &d).await;
+    remove(&d, b).await;
+    send(&d, a).await;
+    show(a, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    let mut known = vec![a.key.device(), b.key.device()];
+    known.sort();
+    let mut listed = b.catalog.read(Devices).unwrap();
+    listed.sort();
+    assert_eq!(listed, known);
+}
+
+/// No one but a Device of the Library makes another believe it was removed:
+/// neither one never approved, nor one of another Library.
+#[tokio::test]
+async fn a_removal_by_a_device_not_of_the_library_shows_nothing() {
+    let devices = library(2).await;
+    let b = &devices[1];
+    let removes_b = || {
+        vec![Fact::DeviceRemoved {
+            device: b.key.device(),
+        }]
+    };
+    let stranger = device(9);
+    let approves_b = vec![Fact::DeviceApproved {
+        device: b.key.device(),
+    }];
+    let of_stranger = stranger.catalog.record(Origin::User, approves_b);
+    of_stranger.await.unwrap();
+    let of_stranger = stranger.catalog.record(Origin::User, removes_b());
+    of_stranger.await.unwrap();
+    show(&stranger, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    // The first Device's own key, in another Library.
+    let elsewhere = Catalog::open(
+        Db::Memory,
+        LibraryId([4; 16]),
+        DeviceKey::from_bytes(&[1; 32]),
+        Arc::new(ManualClock(AtomicU64::new(1))),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let file = FileId::new();
+        let path = PathBuf::from(format!("/l/{file:?}"));
+        let added = vec![Fact::FileAdded { file, path }];
+        elsewhere.record(Origin::User, added).await.unwrap();
+    }
+    elsewhere.record(Origin::User, removes_b()).await.unwrap();
+    for from in [&stranger.catalog, &elsewhere] {
+        let all = from.ops_after(&Frontier::default()).unwrap();
+        b.catalog.merge(all).await.unwrap();
+        assert_eq!(b.catalog.stopped().unwrap(), None);
+    }
+}
+
+/// A Device removed before can show no other that it was removed: not with
+/// a removal it signs after, nor one under a number it used before.
+#[tokio::test]
+async fn a_removed_device_cannot_show_another_that_it_was_removed() {
+    let devices = library(3).await;
+    let (a, b, x) = (&devices[0], &devices[1], &devices[2]);
+    add_file(x).await;
+    add_file(x).await;
+    send(x, a).await;
+    remove(a, x).await;
+    send(a, b).await;
+    let held = b.catalog.frontier().unwrap();
+    // With a change B lacks before it, so it does not follow on.
+    add_file(x).await;
+    remove(x, b).await;
+    assert!(show(x, b).await > 0);
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    // From a second start of X's Catalog, which signs other changes under
+    // the numbers B holds.
+    let again = device(3);
+    let first = vec![Fact::DeviceApproved {
+        device: a.key.device(),
+    }];
+    again.catalog.record(Origin::User, first).await.unwrap();
+    remove(&again, b).await;
+    let forked = again.catalog.ops_after(&Frontier::default()).unwrap();
+    b.catalog.merge(forked).await.unwrap();
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    assert_eq!(b.catalog.frontier().unwrap(), held);
+}
+
+/// A Device stopped by one whose own removal had not reached it yet goes on
+/// once it has: whether a removal counts is worked out from all of them.
+#[tokio::test]
+async fn a_removal_shown_counts_no_more_once_its_signer_was_removed_before() {
+    let devices = library(3).await;
+    let (a, b, x) = (&devices[0], &devices[1], &devices[2]);
+    remove(a, x).await;
+    add_file(x).await;
+    remove(x, b).await;
+    show(x, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+    assert_eq!(show(a, b).await, 0, "A knows of no removal of B");
+    send(a, b).await;
+    assert_eq!(b.catalog.stopped().unwrap(), None);
+    rule(b, 4).await;
+}
+
+/// Two Devices that removed each other are both shown it, and one that
+/// joined again under a new key is not stopped by the removal of its old one.
+#[tokio::test]
+async fn both_that_removed_each_other_are_shown_it_and_a_new_key_is_not() {
+    let devices = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    add_file(a).await;
+    remove(a, b).await;
+    add_file(b).await;
+    remove(b, a).await;
+    let (of_a, of_b) = (
+        b.catalog.removal_of(a.key.device()).unwrap(),
+        a.catalog.removal_of(b.key.device()).unwrap(),
+    );
+    b.catalog.merge(of_b.clone()).await.unwrap();
+    assert_eq!(b.catalog.stopped().unwrap(), Some(Stopped::Removed));
+
+    let new = device(5);
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&new)).await.unwrap();
+    new.catalog.record(Origin::User, approve(a)).await.unwrap();
+    new.catalog.merge(of_b).await.unwrap();
+    send(a, &new).await;
+    assert_eq!(new.catalog.stopped().unwrap(), None);
+
+    a.catalog.merge(of_a).await.unwrap();
+    assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::Removed));
+}
+
+/// What `asker`, removed, still hands `to`, told what `to` holds.
+async fn hand_over(asker: &Device, to: &Device) -> MergeReport {
+    let theirs = asker.catalog.frontier().unwrap();
+    let told = to.catalog.frontier_for_removed(asker.key.device(), &theirs);
+    let batch = asker.catalog.ops_after(&told.unwrap()).unwrap();
+    let by = asker.key.device();
+    to.catalog.merge_from_removed(by, batch).await.unwrap()
+}
+
+/// `hand_over` in small batches, as over a Link: each round ends before the
+/// asker hears that it went through, so it notes nothing of it. `rounds` of
+/// them, or until `to` holds all that `asker` does; whether it does.
+async fn hand_over_in(asker: &Device, to: &Device, rounds: usize) -> bool {
+    let (by, theirs) = (asker.key.device(), asker.catalog.frontier().unwrap());
+    let all = || to.catalog.frontier().unwrap().includes(&theirs);
+    for _ in 0..rounds {
+        if all() {
+            break;
+        }
+        let told = to.catalog.frontier_for_removed(by, &theirs).unwrap();
+        let mut none_noted = LastSent::default();
+        let batch = asker.catalog.next_batch(&told, 4_000, &mut none_noted);
+        let taken = to.catalog.merge_from_removed(by, batch.unwrap()).await;
+        taken.unwrap();
+    }
+    all()
+}
+
+/// What `by` tells `asker`, removed, that says it holds any number of every
+/// Device's changes.
+fn told(by: &Device, asker: &Device) -> Frontier {
+    let mut most = asker.catalog.frontier().unwrap().to_bytes();
+    for device in most[8..].chunks_mut(40) {
+        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    let most = Frontier::from_bytes(&most).unwrap();
+    let asker = asker.key.device();
+    by.catalog.frontier_for_removed(asker, &most).unwrap()
+}
+
+/// A removed Device hands over its own changes and those of others it alone
+/// holds, and is told the same however much is done after.
+#[tokio::test]
+async fn a_removed_device_hands_over_what_is_lacking_and_learns_no_more_with_time() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    add_file(c).await;
+    send(c, b).await;
+    add_file(b).await;
+    remove(a, b).await;
+    let first = files_of(a);
+    assert_eq!(hand_over(b, a).await.added, 4, "with both approvals of A");
+    // C's File; B's own is past what A held of B's changes when it removed B.
+    assert_eq!(files_of(a), first + 1);
+    let before = told(a, b);
+    for by in [a, c] {
+        add_file(by).await;
+        send(c, a).await;
+    }
+    assert_eq!(told(a, b), before);
+}
+
+/// A Catalog restored from a backup hears of the changes it lost, its own,
+/// from a removed Device too, and stops (ADR 0027 relies on it).
+#[tokio::test]
+async fn a_removed_device_shows_a_catalog_rolled_back_what_it_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let [now, backup] = ["now", "backup"].map(|name| root.path().join(name));
+    let open = |path: &PathBuf| {
+        let clock = Arc::new(ManualClock(AtomicU64::new(100_000)));
+        let key = DeviceKey::from_bytes(&[1; 32]);
+        let db = Db::File(path.clone());
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[1; 32]),
+        }
+    };
+    let (a, b, c) = (open(&now), device(2), device(3));
+    let approve = |of: &Device| Fact::DeviceApproved {
+        device: of.key.device(),
+    };
+    let both = vec![approve(&b), approve(&c)];
+    a.catalog.record(Origin::User, both).await.unwrap();
+    for joined in [&b, &c] {
+        let first = vec![approve(&a)];
+        joined.catalog.record(Origin::User, first).await.unwrap();
+        send(&a, joined).await;
+    }
+    drop(a);
+    std::fs::copy(&now, &backup).unwrap();
+    let a = open(&now);
+    for _ in 0..60 {
+        add_file(&a).await;
+    }
+    send(&a, &b).await;
+    drop(a);
+    // Restored, A hears that C removed B, which alone holds the Files.
+    let a = open(&backup);
+    remove(&c, &b).await;
+    send(&c, &a).await;
+    assert_eq!(a.catalog.stopped().unwrap(), None);
+    hand_over_in(&b, &a, 1).await;
+    assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::RolledBack));
+    assert!(hand_over_in(&b, &a, 40).await);
+    assert_eq!(files_of(&a), 60);
+}
+
+/// What does not fit in one batch arrives over several, though the asker is
+/// told it was removed at the end of each: its own changes too, such as a
+/// removal, which come last by clock. So with each Device it asks, and one opened again midway.
+#[tokio::test]
+async fn a_removed_device_hands_over_more_than_one_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let open = || {
+        let clock = Arc::new(ManualClock(AtomicU64::new(500_000)));
+        let db = Db::File(root.path().join("library.sqlite"));
+        let key = DeviceKey::from_bytes(&[5; 32]);
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[5; 32]),
+        }
+    };
+    let e = open();
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    a.catalog.record(Origin::User, approve(&e)).await.unwrap();
+    e.catalog.record(Origin::User, approve(a)).await.unwrap();
+    // B alone holds what C did, and that it removed C; A removed B.
+    for _ in 0..60 {
+        add_file(c).await;
+    }
+    send(c, b).await;
+    remove(b, c).await;
+    remove(a, b).await;
+    send(a, &e).await;
+
+    assert!(!hand_over_in(b, &e, 2).await);
+    drop(e);
+    let e = open();
+    for asked in [a, &e] {
+        assert!(hand_over_in(b, asked, 12).await);
+    }
+}
+
+/// Changes that can never be taken in, as of a Catalog rolled back that then
+/// went another way, keep no others from arriving.
+#[tokio::test]
+async fn changes_never_taken_in_hold_up_no_hand_over() {
+    let devices = library(4).await;
+    let (a, b, c, d) = (&devices[0], &devices[1], &devices[2], &devices[3]);
+    // D from its start again, and what each did since: B holds the one, A
+    // the other.
+    let again = device(4);
+    let first = vec![Fact::DeviceApproved {
+        device: a.key.device(),
+    }];
+    again.catalog.record(Origin::User, first).await.unwrap();
+    for _ in 0..60 {
+        add_file(&again).await;
+    }
+    for _ in 0..5 {
+        add_file(d).await;
+    }
+    send(&again, b).await;
+    send(d, a).await;
+    add_file(c).await;
+    send(c, b).await;
+    remove(a, b).await;
+    let before = files_of(a);
+    hand_over_in(b, a, 12).await;
+    assert_eq!(files_of(a), before + 1, "C's File");
+    let theirs = b.catalog.frontier().unwrap();
+    let sent = a.catalog.frontier_for_removed(b.key.device(), &theirs);
+    assert_eq!(sent.unwrap(), theirs, "and nothing is sent again");
+}
+
+/// A removed Device is told what it handed over itself, and only that: the
+/// very same whether the one it asks got more from others meanwhile or not.
+#[tokio::test]
+async fn what_a_removed_device_hands_over_shows_nothing_of_what_others_did() {
+    let mut heard = Vec::new();
+    for others_sync in [false, true] {
+        let devices = library(3).await;
+        let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+        send(b, a).await;
+        send(c, a).await;
+        for _ in 0..10 {
+            add_file(c).await;
+        }
+        send(c, b).await;
+        remove(a, b).await;
+        if others_sync {
+            add_file(c).await;
+            send(c, a).await;
+        }
+        let first = told(a, b);
+        let by = b.key.device();
+        let all = b.catalog.ops_after(&first).unwrap();
+        let lacking = |op: &_| first.lacks(&OpBatch(vec![Clone::clone(op)])) == 1;
+        let of_c: Vec<_> = all.0.into_iter().filter(lacking).collect();
+        assert_eq!(of_c.len(), 10);
+        // Its signature is its last bytes.
+        let mut forged = OpBatch(of_c[..4].to_vec()).to_bytes();
+        *forged.last_mut().unwrap() ^= 1;
+        let mut said = vec![first.to_bytes()];
+        for sent in [
+            OpBatch(of_c[9..].to_vec()),
+            OpBatch::from_bytes(&forged).unwrap(),
+            OpBatch(of_c[5..].to_vec()),
+            OpBatch(of_c.clone()),
+        ] {
+            a.catalog.merge_from_removed(by, sent).await.unwrap();
+            said.push(told(a, b).to_bytes());
+        }
+        // Not past a gap, nor past what is not signed.
+        assert_eq!(said[0], said[1]);
+        assert_eq!(told(a, b), first.with(&OpBatch(of_c.clone())));
+        assert_eq!(said[2], first.with(&OpBatch(of_c[..3].to_vec())).to_bytes());
+        assert_eq!(said[2], said[3]);
+        heard.push(said);
+    }
+    assert_eq!(heard[0], heard[1]);
+}
+
+/// The numbers told stay the same where the removal first taken in stops
+/// counting and a later one does not.
+#[tokio::test]
+async fn a_removed_device_is_told_the_same_whichever_removal_counts() {
+    let devices = library(5).await;
+    let [a, b, c, d, e] = &devices[..] else {
+        unreachable!()
+    };
+    remove(d, c).await;
+    remove(c, b).await;
+    remove(e, b).await;
+    send(c, a).await;
+    let before = told(a, b);
+    add_file(a).await;
+    send(e, a).await;
+    send(d, a).await;
+    assert!(a.catalog.read(Removed).unwrap().contains(&c.key.device()));
+    assert_eq!(told(a, b), before);
+    // One not removed, as when its approval stopped counting: only what it
+    // says itself.
+    let mut said = a.catalog.frontier().unwrap().to_bytes();
+    for device in said[8..].chunks_mut(40) {
+        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    assert_eq!(told(a, a).to_bytes(), said);
+}
+
+/// A Device the one asked never heard of, let in by the one removed: all it
+/// did arrives, over several batches too.
+#[tokio::test]
+async fn a_removed_device_hands_over_what_a_device_not_heard_of_did() {
+    let devices = library(2).await;
+    let (a, b, d) = (&devices[0], &devices[1], device(4));
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    b.catalog.record(Origin::User, approve(&d)).await.unwrap();
+    d.catalog.record(Origin::User, approve(b)).await.unwrap();
+    for _ in 0..60 {
+        add_file(&d).await;
+    }
+    send(&d, b).await;
+    remove(a, b).await;
+    assert!(!hand_over_in(b, a, 2).await);
+    assert!(hand_over_in(b, a, 12).await);
+}
+
+/// What a Device sent while no removal named it is not taken as handed over:
+/// it was told just what it said, and removed later it still hands over all.
+#[tokio::test]
+async fn nothing_is_noted_of_a_device_before_a_removal_names_it() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    send(c, a).await;
+    for _ in 0..20 {
+        add_file(c).await;
+    }
+    send(c, b).await;
+    hand_over(b, a).await;
+    assert!(
+        !a.catalog
+            .frontier()
+            .unwrap()
+            .includes(&b.catalog.frontier().unwrap())
+    );
+    remove(a, b).await;
+    assert!(hand_over_in(b, a, 12).await);
 }

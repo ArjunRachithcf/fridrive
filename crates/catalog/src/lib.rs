@@ -2292,7 +2292,7 @@ fn place(db: &Connection, file: FileId) -> Result<Option<Option<Vec<u8>>>> {
 /// Why the Device `me` stopped writing, if it did, `standing` being what
 /// its log gives.
 fn stopped(db: &Connection, standing: &Standing, me: DeviceId) -> Result<Option<Stopped>> {
-    if standing.removed(me) {
+    if standing.removed(me) || standing::shown_removed(db, me)? {
         return Ok(Some(Stopped::Removed));
     }
     if standing.unapproved() {
@@ -2370,6 +2370,9 @@ pub struct Catalog {
     /// Held from reading the Jobs to recording a claim, so two claims here
     /// never take one Job.
     claiming: tokio::sync::Mutex<()>,
+    /// What each removed Device handed over since this was opened
+    /// (`merge_from_removed`).
+    handed: Mutex<BTreeMap<DeviceId, Frontier>>,
     changed: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Clock>,
     library: LibraryId,
@@ -2839,6 +2842,7 @@ impl Catalog {
         Ok(Catalog {
             db: Mutex::new(conn),
             claiming: tokio::sync::Mutex::new(()),
+            handed: Mutex::default(),
             changed: tokio::sync::watch::Sender::new(()),
             clock,
             library,
@@ -3057,7 +3061,8 @@ impl Catalog {
 
     /// Why this Device stopped writing, if it did: once stopped, it stays
     /// so. It stops when a change merged shows its Catalog was rolled back,
-    /// or a removal of it is merged; never on another Device's word alone.
+    /// or a signed removal of it is merged; never on another Device's word
+    /// alone.
     pub fn stopped(&self) -> Result<Option<Stopped>> {
         let db = self.lock();
         let standing = Standing::of(&standing::grants(&db)?, self.key.device());
@@ -3125,6 +3130,61 @@ impl Catalog {
         Ok(batch)
     }
 
+    /// The changes that show `device`, which this Catalog lists as removed,
+    /// that it was: the signed removals of it, and the approvals that let
+    /// the Devices that signed them in, as `device` counts them; nothing
+    /// else this Catalog holds. `merge` there takes them, whatever changes
+    /// it lacks before them. Empty if it was not removed, or could not tell.
+    pub fn removal_of(&self, device: DeviceId) -> Result<OpBatch> {
+        standing::removal_of(&self.lock(), device)
+    }
+
+    /// What `device`, which this Catalog lists as removed, is told this
+    /// Catalog holds, in place of `frontier`, once it says it holds
+    /// `theirs`: all of its own changes, and of every other Device's those
+    /// held when the removal was taken in, or, where more, those it handed
+    /// over itself (`merge_from_removed`); never more than it says. So it
+    /// can still hand over what this Catalog lacks, which also shows a
+    /// Catalog rolled back the changes it lost, and never learns that
+    /// another changed anything since its removal, however often it asks and
+    /// whatever it says it holds.
+    pub fn frontier_for_removed(&self, device: DeviceId, theirs: &Frontier) -> Result<Frontier> {
+        let handed = {
+            let handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());
+            handed.get(&device).cloned().unwrap_or_default()
+        };
+        let db = self.lock();
+        let removals = standing::removals_of(&db, device)?;
+        log::frontier_for_removed(&db, device, &removals, &handed, theirs)
+    }
+
+    /// `merge` for changes that `device`, listed as removed, sent once it
+    /// was told `frontier_for_removed`: what it handed over is noted, so it
+    /// is told so next and goes on from there. Kept until this Catalog is
+    /// closed; then it hands them over again, from the first. Only Devices
+    /// this Catalog holds changes of are noted, whatever a batch names, and
+    /// nothing of a Device no removal names: it was told what it said, which
+    /// shows nothing handed over.
+    pub async fn merge_from_removed(
+        &self,
+        device: DeviceId,
+        batch: OpBatch,
+    ) -> Result<MergeReport> {
+        let mut sent = batch.clone();
+        let report = self.merge(batch).await?;
+        if standing::removals_of(&self.lock(), device)?.is_empty() {
+            return Ok(report);
+        }
+        let held = self.frontier()?;
+        sent.0.retain(|op| held.names(op.device()));
+        let told = self.frontier_for_removed(device, &Frontier::default().with(&sent))?;
+        let now = log::handed_over(&self.lock(), self.library, &told, sent.0)?;
+        let mut handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());
+        let before = handed.entry(device).or_default();
+        *before = before.joined(&now);
+        Ok(report)
+    }
+
     /// Takes in changes from another Catalog. Catalogs that hold the same
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.
@@ -3142,7 +3202,10 @@ impl Catalog {
     /// never count.
     ///
     /// A change of this Device's own that it does not hold means its
-    /// Catalog was rolled back: it stops writing (`stopped`).
+    /// Catalog was rolled back: it stops writing (`stopped`). So does one
+    /// shown a removal of it that counts (`removal_of`), even where changes
+    /// before that removal are missing here: the removal is then kept apart
+    /// from the log and changes nothing else.
     ///
     /// A removal that reaches this Catalog naming fewer of the removed
     /// Device's changes than it already held is made again by this Device,
@@ -3154,6 +3217,7 @@ impl Catalog {
         let logged = standing::grants(&tx)?;
         let before = Standing::of(&logged, me);
         let was_stopped = stopped(&tx, &before, me)?.is_some();
+        let showing = log::showing_removal(&batch, me);
         let (mut fresh, mut held_back, forged) =
             log::fresh(&tx, self.library, batch, self.clock.now_ms())?;
         // Only the changes of Devices approved here, or by an approval
@@ -3238,6 +3302,9 @@ impl Catalog {
         }
         if !fresh.is_empty() {
             rewind::written(&tx)?;
+        }
+        if !after.removed(me) {
+            standing::take_shown(&tx, self.library, me, showing)?;
         }
         let now_stopped = stopped(&tx, &after, me)?.is_some();
         // Raised in the same transaction: written apart, a crash between
