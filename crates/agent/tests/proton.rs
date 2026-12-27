@@ -4410,6 +4410,125 @@ async fn a_copy_kept_for_a_device_that_runs_but_has_not_approved_goes_once_it_do
     }
 }
 
+/// B lets go of a Copy it kept as a last resort, and holds it for S, asleep,
+/// not having heard that R, recovered, took its Vault as lost before. Once it
+/// hears, the Copy is let go still, not the person's, and B's Vault forgets it
+/// in the end (#406).
+#[tokio::test]
+async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    let s = join(&dirs, &a, &dirs.home.with_file_name("s"), 3).await;
+    status_until(&mut b.client().await, |s| s.devices == 3).await;
+    drop(s);
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    a_client.set_rule(rule(3)).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 8)).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&a_home, 1, 3).await;
+    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
+    assert!(holders(&a_home)[0].contains(&b_vault));
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [3] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r_home = dirs.home.with_file_name("recovered");
+    let r = start(&r_home, &dirs.cli).await;
+    let mut r_client = r.client().await;
+    let takeover = (r_client.recover_from(&phrase, &[], &[FOLDER.to_owned()]))
+        .await
+        .unwrap()
+        .takeover
+        .unwrap();
+    let typed = r_client.approve(&takeover.code, None).await.unwrap();
+    assert!(typed.confirmed);
+
+    a_client.set_rule(rule(2)).await.unwrap();
+    until("B lets its Copy go", || {
+        !holders(&dirs.home)[0].contains(&b_vault)
+    })
+    .await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    assert!(r_client.join(&ticket).await.unwrap().recovered);
+    a_client.approve(&takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    status_until(&mut b.client().await, |s| s.devices == 4).await;
+    let held = || {
+        let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
+        serde_json::from_slice::<Vec<[u8; 16]>>(&list)
+            .unwrap()
+            .len()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        assert!(!holders(&dirs.home)[0].contains(&b_vault));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(held(), 1, "held for S still");
+
+    drop(b);
+    let _b = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_HOLD_MS", "1000")]).await;
+    until("B's Vault forgets it", || held() == 0).await;
+    assert!(!holders(&dirs.home)[0].contains(&b_vault));
+}
+
+/// B, whose disk is nearly full, holds two Versions it let go of for S, asleep.
+/// One gives way to a File of A's that needs the room to pass through B into
+/// Proton Drive; the other stays (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_give_way_to_one_that_passes_through_as_far_as_it_needs() {
+    const MB: usize = 1_000_000;
+    let dirs = dirs();
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "40000000")];
+    let (a_home, a, b) = two_devices(&dirs, &disk).await;
+    let mut a_client = a.client().await;
+    let s = join(&dirs, &a, &dirs.home.with_file_name("s"), 3).await;
+    status_until(&mut b.client().await, |s| s.devices == 3).await;
+    drop(s);
+    a_client.set_rule(TWO_COPIES).await.unwrap();
+    for (name, seed) in [("one.bin", 8), ("two.bin", 9)] {
+        std::fs::write(dirs.watched.join(name), noise(4 * MB, seed)).unwrap();
+    }
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, 2, 2).await;
+    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
+    let in_b = || {
+        let held = holders(&dirs.home);
+        held.iter().filter(|held| held.contains(&b_vault)).count()
+    };
+    assert_eq!(in_b(), 2);
+    b.client().await.add_proton_store(FOLDER).await.unwrap();
+    until("B lets both go", || in_b() == 0).await;
+    let held = || {
+        let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
+        serde_json::from_slice::<Vec<[u8; 16]>>(&list)
+            .unwrap()
+            .len()
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(held(), 2, "held for S");
+
+    std::fs::write(dirs.watched.join("three.bin"), noise(14 * MB + MB / 2, 10)).unwrap();
+    every_version_has(&dirs.home, 3, 2).await;
+    assert_eq!((held(), in_b()), (1, 0));
+}
+
 /// Nor is one retired for it on its own once the code is typed back, which is
 /// when this Device reaches it. Once the lost Device is removed, and its disk
 /// added here, it is (#390).

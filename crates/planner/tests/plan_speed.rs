@@ -50,6 +50,7 @@ fn library(versions: usize) -> Snapshot {
         stuck: HashSet::new(),
         kept: HashSet::new(),
         doubted: HashSet::new(),
+        silent: HashSet::new(),
     }
 }
 

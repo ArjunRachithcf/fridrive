@@ -3660,6 +3660,7 @@ fn rule_effect(
         stuck: HashSet::new(),
         kept: kept.into_iter().collect(),
         doubted: HashSet::new(),
+        silent: HashSet::new(),
         stores,
     };
     let mut let_go = Vec::new();

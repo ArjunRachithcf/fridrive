@@ -301,6 +301,8 @@ async fn a_device_restored_from_a_backup_stops_and_joins_again_in_its_place() {
         .collect();
     assert_eq!(replaced.len(), 1);
     assert!(replaced[0].join("library.sqlite").exists());
+    // With how the old Device's syncs went: the new one had none yet.
+    assert!(replaced[0].join("health.json").exists());
     assert_eq!(device_of(&replaced[0]), old_b);
     b_client
         .set_rule(Rule {

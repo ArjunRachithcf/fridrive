@@ -59,6 +59,7 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         stuck: HashSet::new(),
         kept: HashSet::new(),
         doubted: HashSet::new(),
+        silent: HashSet::new(),
     }
 }
 
@@ -377,6 +378,7 @@ fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
                     stuck: HashSet::new(),
                     kept: HashSet::new(),
                     doubted: HashSet::new(),
+                    silent: HashSet::new(),
                 };
                 let moves = plan(&snapshot);
                 for m in &moves {
@@ -909,6 +911,7 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                         kept: HashSet::new(),
                         doubted: HashSet::new(),
+                        silent: HashSet::new(),
                     };
                     let moves = plan(&snapshot);
                     let why =
@@ -1201,6 +1204,7 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                     kept: HashSet::new(),
                     doubted: HashSet::new(),
+                    silent: HashSet::new(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()
@@ -1463,6 +1467,7 @@ impl World {
             stuck: HashSet::new(),
             kept: self.kept.clone(),
             doubted: HashSet::new(),
+            silent: HashSet::new(),
         }
     }
 

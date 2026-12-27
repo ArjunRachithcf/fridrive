@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, FileId, Jobs, LibraryId, Origin, Placements, StoreId,
-    StoreKind, Stores, SystemClock, VersionId, Waiting,
+    Catalog, Db, DeviceId, DeviceKey, Fact, FileId, Jobs, KeptInVaults, LibraryId, Origin,
+    Placements, StoreId, StoreKind, Stores, SystemClock, VersionId, Waiting,
 };
 use fridrive_protocol::{
     Client, ClientError, Cost, CostOf, FileEntry, Health, HeldThere, ListFiles, Next, Reason,
@@ -812,7 +812,7 @@ impl KeptByK {
     /// R, hearing of no other Device, removes B: K's Copy is left, as it is
     /// told.
     async fn r_removes_b(&self) {
-        let r = start(&self.r_home).await;
+        let r = start_with(&self.r_home, &NO_ROOM).await;
         let mut client = r.client().await;
         let of = CostOf::Device(self.b_key.clone());
         let cost = client.cost(&of).await.unwrap();
@@ -849,6 +849,10 @@ impl KeptByK {
         .await;
     }
 }
+
+/// The environment of an Agent whose Vault never has room for another Device's
+/// Version.
+const NO_ROOM: [(&str, &str); 1] = [("FRIDRIVE_KEEP_FREE_PERCENT", "100")];
 
 /// Whether K's Vault, the first of the Library, holds the one Version, as the
 /// Catalog in `home` says.
@@ -887,6 +891,137 @@ async fn a_copy_let_go_after_a_removal_not_heard_of_is_held_again() {
     kept.k_still_holds_it().await;
 }
 
+/// K's Agent records its Copy again on its own, as a last resort still, when no
+/// other Vault can take one (#406).
+#[tokio::test]
+async fn the_agent_holds_again_a_copy_it_let_go_when_no_other_device_can_keep_one() {
+    let root = tempfile::tempdir().unwrap();
+    let kept = kept_by_k(&std::fs::canonicalize(root.path()).unwrap()).await;
+    kept.k_releases().await;
+    kept.r_removes_b().await;
+    let k = start(&kept.k_home).await;
+    let r = start_with(&kept.r_home, &NO_ROOM).await;
+    for agent in [&k, &r] {
+        let mut client = agent.client().await;
+        wait_until("it holds the removal and K's Copy", async || {
+            let history = client.versions(&kept.file).await.unwrap();
+            client.devices().await.unwrap().devices.len() == 2
+                && history.versions[0].stores.as_ref().map_or(0, Vec::len) == 1
+        })
+        .await;
+        assert_eq!(agent.status().await.unreached, None);
+    }
+    assert!(held_by_k(&kept.k_home));
+    let got = kept.disk.with_file_name("got");
+    r.client().await.get(&kept.file, &got).await.unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), BYTES);
+    let last_resort = catalog(&kept.k_home).read(KeptInVaults).unwrap();
+    assert_eq!(last_resort.len(), 1);
+}
+
+/// The Rule needs many Copies again that K let go of and holds for R, asleep:
+/// reading them back holds up nothing else K has to do (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn many_copies_held_again_hold_up_no_other_plan() {
+    const MANY: usize = 150;
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [k_home, b_home, r_home, watched, disk] =
+        ["k", "b", "r", "watched", "disk"].map(|n| real.join(n));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let k = library(&k_home, copies(2)).await;
+    let (b, _) = joined(&b_home, &k).await;
+    let (r, _) = joined(&r_home, &k).await;
+    // Heard of here: no Vault of its takes a Copy, as it sleeps from now on.
+    drop(r);
+    for i in 0..MANY {
+        std::fs::write(watched.join(format!("{i}.txt")), format!("File {i}")).unwrap();
+    }
+    let mut on_b = b.client().await;
+    on_b.add(&watched).await.unwrap();
+    let in_k = || {
+        let catalog = catalog(&k_home);
+        let stores = catalog.read(Stores).unwrap();
+        let vault = (stores.iter()).find(|s| matches!(s.kind, StoreKind::Vault { .. }));
+        let vault = vault.unwrap().store;
+        let placements = catalog.read(Placements).unwrap();
+        placements
+            .iter()
+            .filter(|p| p.stores.contains(&vault))
+            .count()
+    };
+    wait_until("K keeps a Copy of each", async || in_k() == MANY).await;
+    on_b.add_store(&disk, true).await.unwrap();
+    wait_until("K lets go of all", async || in_k() == 0).await;
+    drop(k);
+    let k = start_with(&k_home, &[("FRIDRIVE_TEST_HELD_AGAIN", "1")]).await;
+    let new = watched.join("new.txt");
+    std::fs::write(&new, "saved meanwhile").unwrap();
+    on_b.set_rule(copies(3)).await.unwrap();
+    counts(&k, &new, 3).await;
+    let held = in_k();
+    assert!(held < MANY, "only after all {held}");
+    wait_until("K records each again", async || in_k() == MANY + 1).await;
+}
+
+/// K let go of its Copy, and forgot it once all had heard. N joins after, and
+/// while it takes the Catalog it holds the Library as it was before: it counts
+/// on no last-resort Copy when it tells what removing B costs (#406).
+#[tokio::test]
+async fn a_device_still_catching_up_after_joining_counts_on_no_last_resort_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [k_home, b_home, n_home, watched, disk] =
+        ["k", "b", "n", "watched", "disk"].map(|n| real.join(n));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let k = library(&k_home, copies(2)).await;
+    let (b, b_key) = joined(&b_home, &k).await;
+    let file = watched.join("tax.pdf");
+    std::fs::write(&file, BYTES).unwrap();
+    let mut on_b = b.client().await;
+    on_b.add(&watched).await.unwrap();
+    counts(&k, &file, 2).await;
+    // Changes between, which N takes a while to take in.
+    for i in 0..60 {
+        (on_b
+            .rename_device(&b_key, &format!("Laptop of the year {i}"))
+            .await)
+            .unwrap();
+    }
+    on_b.add_store(&disk, true).await.unwrap();
+    wait_until("K's Vault forgets it", async || {
+        !held_by_k(&k_home) && let_go(&k_home) == 0
+    })
+    .await;
+    drop(k);
+    // A slow Link and small batches: a large Library in small.
+    let slow = [
+        ("FRIDRIVE_SYNC_BATCH_BYTES", "3000"),
+        ("FRIDRIVE_TEST_ROUND_MS", "700"),
+    ];
+    let k = start_with(&k_home, &slow).await;
+    let n = start_with(&n_home, &slow).await;
+    let (mut on_n, mut on_k) = (n.client().await, k.client().await);
+    let ticket = on_k.invite().await.unwrap().ticket;
+    let code = on_n.join(&ticket).await.unwrap().code;
+    on_k.approve(&code, None).await.unwrap();
+    on_n.join_finish().await.unwrap();
+    wait_until(
+        "N hears K kept a Copy, not yet that it let go",
+        async || !catalog(&n_home).read(KeptInVaults).unwrap().is_empty(),
+    )
+    .await;
+    let cost = on_n.cost(&CostOf::Device(b_key.clone())).await.unwrap();
+    let kept = catalog(&n_home).read(KeptInVaults).unwrap();
+    assert!(!kept.is_empty(), "N caught up before it told");
+    assert_eq!(cost.versions_unreached, 1);
+}
+
 /// K, not heard of for long, may have let go of its Copy and hold it no longer
 /// by the time it hears of B's removal, so it is not counted on (#406).
 #[tokio::test]
@@ -923,6 +1058,32 @@ async fn held_in(kept: &KeptByK, named: &[&str]) {
         held == named.iter().copied().collect() && catalog.read(Jobs).unwrap().is_empty()
     })
     .await;
+}
+
+/// R's Vault does not let its own Copy go for that one either, until K is heard
+/// of again, though K has nothing new to tell (#406).
+#[tokio::test]
+async fn a_copy_is_not_let_go_for_one_of_a_device_not_heard_of_for_long() {
+    let root = tempfile::tempdir().unwrap();
+    let kept = kept_by_k(&std::fs::canonicalize(root.path()).unwrap()).await;
+    let (k, b, r) = (
+        start(&kept.k_home).await,
+        start(&kept.b_home).await,
+        start(&kept.r_home).await,
+    );
+    r.client().await.set_rule(copies(3)).await.unwrap();
+    held_in(&kept, &["k", "b", "r"]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop((k, b, r));
+
+    let env = [("FRIDRIVE_HOLD_MS", "8000"), ("FRIDRIVE_REACH_MS", "100")];
+    let r = start_with(&kept.r_home, &env).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    r.client().await.set_rule(copies(2)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    held_in(&kept, &["k", "b", "r"]).await;
+    let _k = start(&kept.k_home).await;
+    held_in(&kept, &["k", "b"]).await;
 }
 
 /// Nor is a Store retired on its own for it, until that Device is heard of

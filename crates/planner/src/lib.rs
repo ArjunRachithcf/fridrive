@@ -87,6 +87,10 @@ pub struct Snapshot {
     /// Stores of current Devices whose Copies no release counts on, though the
     /// Planner does: those of a Device a recovery took as lost (ADR 0023).
     pub doubted: HashSet<StoreId>,
+    /// Vaults whose Copies kept as a last resort no release counts on: those
+    /// of Devices not heard of for long, which may have let them go since
+    /// (ADR 0022, #406).
+    pub silent: HashSet<StoreId>,
 }
 
 /// Put a Copy of `version`, a Version of `file`, into the Store `to`, from
@@ -191,8 +195,9 @@ fn held(placement: &Placement) -> Placement {
 /// count: one in a Store of a removed Device may be out of every Device's
 /// reach, and one whose Store may not hold the Catalog Copy that reads it
 /// (`Placement::unmapped`) cannot be read there without the Device that
-/// put it (#197), nor does one in a Store `doubted`. A Copy no Job kept, as
-/// one `fri get` downloaded, is never released.
+/// put it (#197), nor does one in a Store `doubted`, nor one kept in a Vault
+/// that is `silent`. A Copy no Job kept, as one `fri get` downloaded, is never
+/// released.
 pub fn released(snapshot: &Snapshot) -> Vec<VersionId> {
     let Some(rule) = snapshot.rule else {
         return Vec::new();
@@ -238,22 +243,44 @@ fn in_this_vault(
         .filter(|s| matches!(s.kind, StoreKind::Vault { .. }))
         .map(|s| s.store)
         .collect();
-    let unreached: Vec<StoreId> = (snapshot.stores.iter())
-        .filter(|s| snapshot.removed.contains(&s.kind.device()))
-        .map(|s| s.store)
-        .collect();
+    let given_up = given_up(snapshot);
     let is_needed = |p: &Placement| {
         let mut without = p.clone();
         (without.stores).retain(|&s| {
-            !unreached.contains(&s)
-                && !snapshot.doubted.contains(&s)
-                && !(later.contains(&s) && snapshot.kept.contains(&(p.version, s)))
+            !given_up.contains(&s)
+                && !((later.contains(&s) || snapshot.silent.contains(&s))
+                    && snapshot.kept.contains(&(p.version, s)))
         });
         rule.helps(&without, &snapshot.stores, vault)
     };
     (snapshot.placements.iter())
         .filter(|p| of(p, vault) && is_needed(p) == needed)
         .map(|p| p.version)
+        .collect()
+}
+
+/// Whether the Rule lacks a Copy of `version` that `store` would give, by the
+/// Copies recorded, those kept as a last resort among them: a Copy that only
+/// takes the place of a kept one is none it lacks.
+pub fn lacks(snapshot: &Snapshot, version: VersionId, store: StoreId) -> bool {
+    let Some(rule) = snapshot.rule else {
+        return false;
+    };
+    let given_up = given_up(snapshot);
+    (snapshot.placements.iter().filter(|p| p.version == version)).any(|p| {
+        let mut there = p.clone();
+        there.stores.retain(|s| !given_up.contains(s));
+        rule.helps(&there, &snapshot.stores, store)
+    })
+}
+
+/// The Stores none of whose Copies counts to tell what is needed: those of
+/// removed Devices, and those `doubted`.
+fn given_up(snapshot: &Snapshot) -> HashSet<StoreId> {
+    (snapshot.stores.iter())
+        .filter(|s| snapshot.removed.contains(&s.kind.device()))
+        .map(|s| s.store)
+        .chain(snapshot.doubted.iter().copied())
         .collect()
 }
 
@@ -283,6 +310,7 @@ pub fn settled(rule: Rule, device: DeviceId, stores: &[StoreRecord]) -> Vec<Stor
         stuck: HashSet::new(),
         kept: HashSet::new(),
         doubted: HashSet::new(),
+        silent: HashSet::new(),
     };
     loop {
         let mut to = Vec::new();

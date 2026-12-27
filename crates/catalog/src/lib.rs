@@ -563,6 +563,11 @@ impl View<'_> {
     pub fn read<Q: Query>(&self, q: Q) -> Result<<Q as sealed::Run>::Output> {
         sealed::Run::run(&q, self.0)
     }
+
+    /// `Catalog::holds_heads`, as it stands.
+    pub fn holds_heads(&self, heads: &Heads) -> Result<bool> {
+        log::holds(self.0, heads)
+    }
 }
 
 mod sealed {
@@ -2118,7 +2123,9 @@ impl sealed::Run for KeptInVaults {
 /// The Versions whose Copy in `store` is lost by the word of a Device other
 /// than `device`, the last to say: for a Vault and its own Device, a loss
 /// it did not record, as a recovered Device that took it as lost does
-/// (ADR 0023). Only the Vault's own Device can tell what its Vault holds.
+/// (ADR 0023). Only the Vault's own Device can tell what its Vault holds, so
+/// what it recorded lost itself, as it let it go, is none of them, even if
+/// another took it as lost before (#406).
 pub struct LostByAnother {
     pub store: StoreId,
     pub device: DeviceId,

@@ -302,6 +302,12 @@ impl Health {
         (link.last_sync_ms, link.failing.map(Failing::from))
     }
 
+    /// Whether no sync with any Device ended level yet, this Device having
+    /// joined or been recovered not long ago, or made the Library.
+    pub fn never_synced(&self) -> bool {
+        (self.lock().devices.values()).all(|link| link.last_sync_ms.is_none())
+    }
+
     /// How the Stores do now, all read at one moment.
     pub fn stores(&self) -> StoresHealth {
         StoresHealth {

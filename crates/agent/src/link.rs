@@ -135,7 +135,7 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
 use crate::about::{About, Told};
-use crate::doubtful::{Doubtful, TRIES};
+use crate::doubtful::{Doubtful, HeardOf, TRIES};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
@@ -297,7 +297,7 @@ impl EndpointHooks for PostQuantumOnly {
 
 /// A number set in `var`, above 0, to make syncs smaller or shorter for
 /// tests; only in debug builds, which tests use.
-fn for_tests(var: &str) -> Option<usize> {
+pub(crate) fn for_tests(var: &str) -> Option<usize> {
     #[cfg(debug_assertions)]
     return std::env::var(var)
         .ok()
@@ -1173,6 +1173,22 @@ impl Links {
             return None;
         }
         Some(by)
+    }
+
+    /// How lately this Device heard of the others. Reads the Catalog, so never
+    /// call it while that is held.
+    pub(crate) fn heard_of(&self) -> Result<HeardOf, String> {
+        // Read first: once level, what is read after is not behind.
+        let behind = self.health.never_synced();
+        let half = crate::let_go::hold().as_millis() as u64 / 2;
+        let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
+        Ok(HeardOf {
+            synced: (devices.into_iter())
+                .filter_map(|device| Some((device, self.health.device(device).0?)))
+                .collect(),
+            since_ms: now_ms().saturating_sub(half),
+            behind,
+        })
     }
 
     /// Whether this Device holds off `device` while it joins through
@@ -2174,8 +2190,8 @@ impl Serving {
         // while and that one waits only so long.
         let read = || {
             let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
-            let (home, health) = (self.home.clone(), self.links.health.clone());
-            Doubtful::read_async(catalog, vault, self.links.device(), home, health)
+            let (home, links) = (self.home.clone(), self.links.clone());
+            Doubtful::read_async(catalog, vault, links.device(), home, links)
         };
         let mut replaced = match replaces {
             Some(old) => Some((old, read().await?)),

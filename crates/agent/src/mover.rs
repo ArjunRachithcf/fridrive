@@ -266,7 +266,10 @@
 //! as that is written, never one `fri get` brought, nor one of a
 //! File at home here, which a folder this Device watches held. The Vault
 //! holds it whole still until the other Devices have heard of that, and it is
-//! recorded again should the Rule need it after all (`let_go`, #406).
+//! recorded again should the Rule need it after all (`let_go`, #406). A Version
+//! that finds no room to pass through this Vault into a Store has the planning
+//! side give up what is held so, as far as it needs (`Mover::room`), and is
+//! tried again after `RETRY`.
 //!
 //! # Giving the Vault's space back
 //!
@@ -311,12 +314,12 @@ use tokio::sync::{Notify, oneshot, watch};
 
 use crate::backoff::Retries;
 use crate::catalog_copies::CatalogCopies;
-use crate::doubtful::{Doubtful, each_held, lost_stores, silent, synced};
+use crate::doubtful::{Doubtful, HeardOf, each_held, lost_stores};
 use crate::folders::Folders;
 use crate::forget::{self, ThisDevice};
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
 use crate::health::Health;
-use crate::let_go::{self, Holding};
+use crate::let_go::{self, Holding, Room};
 use crate::reached::{Reached, marker};
 use crate::retire::{Due, Retiring, only_copies};
 use crate::shown_time;
@@ -548,6 +551,7 @@ pub fn start(
         home: home.to_owned(),
         replan: Notify::new(),
         reserved: Mutex::new(0),
+        room_wanted: Mutex::new(None),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
         not_whole: Mutex::new(HashSet::new()),
@@ -565,6 +569,7 @@ pub fn start(
             waiting: None,
             failed: Vec::new(),
             takeover: Ok(None),
+            silent: BTreeSet::new(),
             catalog_waited: None,
             forget_at: None,
             forget_wait: None,
@@ -717,7 +722,7 @@ fn snapshot(
     home: &Path,
     (unreachable, refused): (Vec<StoreId>, HashSet<(VersionId, StoreId)>),
     stuck: HashSet<(VersionId, StoreId)>,
-    heard: &BTreeMap<DeviceId, u64>,
+    (heard, heard_of): (&BTreeMap<DeviceId, u64>, &HeardOf),
     at_home: Option<&HashSet<FileId>>,
     (copy_wait, seen, seen_path): (Duration, &Mutex<WaitingSeen>, &Path),
 ) -> fridrive_catalog::Result<(Snapshot, Option<Duration>)> {
@@ -791,6 +796,7 @@ fn snapshot(
     let kept = (catalog.read(KeptInVaults)?.into_iter())
         .filter(|(version, store)| Some(*store) != mine || !own.contains(version))
         .collect();
+    let silent = heard_of.silent_vaults(device, heard, &stores);
     let snapshot = Snapshot {
         device,
         rule: catalog.read(LibraryRule)?,
@@ -803,6 +809,7 @@ fn snapshot(
         stuck,
         kept,
         doubted,
+        silent,
     };
     Ok((snapshot, waits))
 }
@@ -879,6 +886,9 @@ struct Shared {
     /// Bytes of the Vault's disk kept aside for Versions being fetched
     /// into transit packs, by every worker.
     reserved: Mutex<u64>,
+    /// The Version a worker last had no room to pass through into its Store,
+    /// which what is held of Versions let go may make (`Mover::room`).
+    room_wanted: Mutex<Option<(VersionId, StoreId)>>,
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
@@ -933,7 +943,7 @@ impl Shared {
             device: self.device,
         });
         match lost {
-            Ok(lost) => self.record_held(lost, false).1,
+            Ok(lost) => self.record_held(lost, false),
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read this Vault's Copies: {e}");
                 None
@@ -944,9 +954,8 @@ impl Shared {
     /// Records again the Copy of each of `versions` this Vault holds whole, as
     /// `held_again` tells; with `let_go`, of Versions this Device let go of
     /// itself, whose Copies are a last resort still, so released once not
-    /// needed. Returns whether any was recorded, and when to go on, if
-    /// Versions are left.
-    fn record_held(&self, versions: Vec<VersionId>, let_go: bool) -> (bool, Option<Duration>) {
+    /// needed. Returns when to go on, if Versions are left.
+    fn record_held(&self, versions: Vec<VersionId>, let_go: bool) -> Option<Duration> {
         let vault_store = self.here.vault_store;
         let versions: Vec<VersionId> = {
             let not_whole = lock(&self.not_whole);
@@ -955,20 +964,22 @@ impl Shared {
                 .collect()
         };
         if versions.is_empty() {
-            return (false, None);
+            return None;
         }
         let jobs = match self.catalog.read(Jobs) {
             Ok(jobs) => jobs,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot read the Jobs: {e}");
-                return (false, Some(self.retry));
+                return Some(self.retry);
             }
         };
         let mut facts = Vec::new();
         let started = Instant::now();
         let mut more = None;
-        for version in versions {
-            if started.elapsed() >= HELD_AGAIN_FOR {
+        // So few in a round, for tests.
+        let most = crate::link::for_tests("FRIDRIVE_TEST_HELD_AGAIN").unwrap_or(usize::MAX);
+        for (n, version) in versions.into_iter().enumerate() {
+            if started.elapsed() >= HELD_AGAIN_FOR || n == most {
                 more = Some(Duration::ZERO);
                 break;
             }
@@ -1003,7 +1014,7 @@ impl Shared {
             });
         }
         if facts.is_empty() {
-            return (false, more);
+            return more;
         }
         match let_go {
             true => eprintln!(
@@ -1018,10 +1029,26 @@ impl Shared {
         let recorded = tokio::runtime::Handle::current()
             .block_on(self.catalog.record(Origin::Automatic, facts));
         match recorded {
-            Ok(_) => (true, more),
+            Ok(_) => more,
             Err(e) => {
                 eprintln!("fridrive-agent: cannot record this Vault's Copies again: {e}");
-                (false, Some(self.retry))
+                Some(self.retry)
+            }
+        }
+    }
+
+    /// Counts in `snapshot` the Copies here of `back`, Versions let go that are
+    /// needed again, as they are once `record_held` has read them all: but
+    /// those it found not whole.
+    fn count_held(&self, snapshot: &mut Snapshot, mut back: Vec<VersionId>) {
+        let vault = self.here.vault_store;
+        let not_whole = lock(&self.not_whole);
+        back.retain(|version| !not_whole.contains(version));
+        let back: HashSet<VersionId> = back.into_iter().collect();
+        for placement in &mut snapshot.placements {
+            if back.contains(&placement.version) {
+                placement.stores.push(vault);
+                snapshot.kept.insert((placement.version, vault));
             }
         }
     }
@@ -1037,7 +1064,7 @@ impl Shared {
             &self.vault,
             self.device,
             &self.home,
-            &self.health,
+            &self.here.links,
         )?;
         let runtime = tokio::runtime::Handle::current();
         runtime.block_on(crate::wait_for_test("FRIDRIVE_TEST_ONLY_COPIES_WAIT_FILE"));
@@ -1450,6 +1477,9 @@ struct Mover {
     failed: Vec<String>,
     /// The takeover (ADR 0023) as the last round found it.
     takeover: Result<Option<crate::takeover::Pending>, String>,
+    /// The Devices whose kept Copies no release counted on in the last round
+    /// (`HeardOf::silent`).
+    silent: BTreeSet<DeviceId>,
     /// How long the last round waited after the Catalog failed, while it
     /// keeps failing.
     catalog_waited: Option<Duration>,
@@ -1939,6 +1969,13 @@ impl Mover {
         let at_home = (self.shared.folders.at_home())
             .inspect_err(|e| eprintln!("fridrive-agent: cannot tell which Files are at home: {e}"))
             .ok();
+        let heard_of = match self.shared.here.links.heard_of() {
+            Ok(heard_of) => heard_of,
+            Err(e) => {
+                eprintln!("fridrive-agent: cannot plan: {e}");
+                return Some(self.catalog_backoff());
+            }
+        };
         let read = (self.shared.catalog.read(Jobs)).and_then(|jobs| {
             let heard = self.shared.catalog.read(LastHeard)?;
             // Nothing recorded of its Store's Copies for a day while it
@@ -1954,7 +1991,7 @@ impl Mover {
                 &self.shared.home,
                 left_out,
                 stuck.into_iter().collect(),
-                &heard,
+                (&heard, &heard_of),
                 at_home.as_ref(),
                 (
                     self.shared.copy_wait,
@@ -1967,15 +2004,15 @@ impl Mover {
             Ok((jobs, snapshot, heard, sticking))
         });
         let again = match read {
-            Ok((jobs, snapshot, heard, sticking)) => {
-                // Needed again, a Copy let go of here is recorded first, and
-                // all planned from that.
+            Ok((jobs, mut snapshot, heard, sticking)) => {
+                self.silent = heard_of.silent(self.shared.device, &heard);
+                // Needed again, a Copy let go of here is recorded first, as
+                // many as are read in a while, and all planned as if every
+                // one was: reading back many holds up no other plan.
                 let listed = lock(&self.shared.let_go).clone();
                 let back = needed_again(&snapshot, &listed.into_iter().map(VersionId).collect());
-                let (recorded, more) = self.shared.record_held(back, true);
-                if recorded {
-                    return Some(Duration::ZERO);
-                }
+                let more = self.shared.record_held(back.clone(), true);
+                self.shared.count_held(&mut snapshot, back);
                 // While a recovered Library's takeover waits for its code,
                 // the Rule still counts Copies in Vaults that may be gone
                 // and in Stores no running Device may reach: no Copy in
@@ -2132,8 +2169,13 @@ impl Mover {
                 }
                 crate::wait_for_test("FRIDRIVE_TEST_RELEASE_WAIT_FILE").await;
                 let shared = &self.shared;
+                let heard_of = (shared.here.links.heard_of())
+                    .inspect_err(|e| eprintln!("fridrive-agent: cannot release a Copy: {e}"));
+                let Ok(heard_of) = heard_of else {
+                    return Ok(());
+                };
                 let still = |view: &View| {
-                    let now = let_go::as_recorded(view, shared.device, &shared.home)?;
+                    let now = let_go::as_recorded(view, shared.device, &shared.home, &heard_of)?;
                     Ok(still_released(&now, released))
                 };
                 (catalog.release(self.shared.here.vault_store, still)).await
@@ -2212,7 +2254,10 @@ impl Mover {
         }
         // Held whole while another Device may count on one yet (#406).
         let listed: HashSet<VersionId> = let_go.iter().map(|id| VersionId(*id)).collect();
-        let holding = match self.holding.over(&here, &shared.home, &listed) {
+        let room = self.room();
+        let over = (shared.here.links.heard_of())
+            .and_then(|of| self.holding.over(&here, &shared.home, &of, &listed, room));
+        let holding = match over {
             Ok(over) => {
                 let_go.retain(|id| over.done.contains(&VersionId(*id)));
                 let new = !listed.is_subset(&self.held);
@@ -2497,6 +2542,35 @@ impl Mover {
             | self.lose_doubted()
             | self.mend_due()
             | (self.takeover != crate::takeover::read(&self.shared.home))
+            | self.heard_of_others()
+    }
+
+    /// Whether a Device whose kept Copies no release counts on was heard of
+    /// again since the last plan, or one was not for long (`HeardOf`), which
+    /// need not come with a change of the Catalog.
+    fn heard_of_others(&self) -> bool {
+        let shared = &self.shared;
+        let (Ok(heard_of), Ok(heard)) =
+            (shared.here.links.heard_of(), shared.catalog.read(LastHeard))
+        else {
+            return false;
+        };
+        self.silent != heard_of.silent(shared.device, &heard)
+    }
+
+    /// The room a worker's Version lacks to pass through this Vault now, if
+    /// one asked for it since the last look: asked once each time it fails.
+    fn room(&self) -> Option<Room> {
+        let shared = &self.shared;
+        let (version, store) = lock(&shared.room_wanted).take()?;
+        let size = shared.catalog.read(VersionById(version)).ok()??.size;
+        let short = room_for(&shared.here, size, *lock(&shared.reserved)).err()?;
+        Some(Room {
+            version,
+            store,
+            short: short.short,
+        })
+        .filter(|room| room.short > 0)
     }
 
     /// The Vault's damaged packs; whether anything but a pack left
@@ -3529,7 +3603,7 @@ struct ToldFrom {
     catalog: Changes,
     damaged: Vec<fridrive_vault::Damaged>,
     takeover: Result<Option<crate::takeover::Pending>, String>,
-    /// The Devices not heard of for long (`doubtful::silent`).
+    /// The Devices not heard of for long (`HeardOf::silent`).
     silent: BTreeSet<DeviceId>,
 }
 
@@ -3540,8 +3614,7 @@ impl ToldFrom {
             catalog: shared.catalog.changes(),
             damaged: (lock(&shared.vault).damaged()).map_err(|e| e.to_string())?,
             takeover: crate::takeover::read(&shared.home),
-            silent: silent(
-                &synced(&shared.catalog, &shared.health)?,
+            silent: (shared.here.links.heard_of()?).silent(
                 shared.device,
                 &(shared.catalog.read(LastHeard)).map_err(|e| e.to_string())?,
             ),
@@ -3728,10 +3801,10 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
             Err(e) => return failed(keeping, e.to_string()),
         };
         let mut reserved = lock(&shared.reserved);
-        if let Err(why) = room_for(&shared.here, size, *reserved) {
+        if let Err(short) = room_for(&shared.here, size, *reserved) {
             drop(reserved);
-            no_room(shared, keeping, job, &why);
-            return failed(keeping, why);
+            no_room(shared, keeping, job, &short.why);
+            return failed(keeping, short.why);
         }
         kept = size.saturating_mul(2);
         *reserved += kept;
@@ -3784,7 +3857,7 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
             // A download that failed for want of room, as when the disk
             // filled meanwhile, shows the Vault failing.
             if !held && let Err(room) = room_for(&shared.here, size, waiting) {
-                no_room(shared, keeping, job, &room);
+                no_room(shared, keeping, job, &room.why);
             }
             failed(keeping, why)
         }
@@ -4379,7 +4452,16 @@ impl Worker {
         let kept = size.saturating_mul(2);
         {
             let mut reserved = lock(&shared.reserved);
-            room_for(&shared.here, size, *reserved).map_err(|e| failed(&e))?;
+            if let Err(short) = room_for(&shared.here, size, *reserved) {
+                drop(reserved);
+                // What is held of Versions let go may make it by the next try
+                // (`Mover::room`, #406).
+                *lock(&shared.room_wanted) = Some((version, self.store));
+                if !lock(&shared.let_go).is_empty() {
+                    shared.replan.notify_one();
+                }
+                return Err(Fetched::Failed(short.why));
+            }
             *reserved += kept;
         }
         let download = download_path(&shared.here).map_err(|e| failed(&e));

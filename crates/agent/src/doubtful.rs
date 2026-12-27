@@ -12,8 +12,10 @@
 //! - those in this Vault that do not read whole from a pack found damaged,
 //!   and are not recorded lost yet (ADR 0029);
 //! - those another Device's Vault keeps only as a last resort, when nothing it
-//!   did for half of `let_go::hold` is known here: it may have released them,
-//!   and may hold them no longer by the time it hears of the step (#406).
+//!   did for half of `let_go::hold` is known here, or while this Device, having
+//!   joined or been recovered, still catches up ([`HeardOf`]): it may have
+//!   released them, and may hold them no longer by the time it hears of the
+//!   step (#406).
 //!
 //! What is damaged is read before the write that records the step, as others
 //! wait for the Catalog then. More may be found damaged in between. A Version
@@ -32,7 +34,7 @@ use fridrive_catalog::{
 };
 use fridrive_vault::{Finds, Vault};
 
-use crate::health::Health;
+use crate::link::Links;
 use crate::takeover;
 
 /// How many Versions are read from the Catalog at a time.
@@ -51,8 +53,7 @@ pub(crate) struct Doubtful {
     damaged: HashSet<VersionId>,
     /// `Vault::finds`, and their count before `damaged` was read.
     finds: (Arc<Finds>, u64),
-    /// When each Device was last synced with, if it was.
-    synced: BTreeMap<DeviceId, u64>,
+    heard_of: HeardOf,
 }
 
 impl Doubtful {
@@ -63,7 +64,7 @@ impl Doubtful {
         vault: &Mutex<Vault>,
         this: DeviceId,
         home: &Path,
-        health: &Health,
+        links: &Links,
     ) -> Result<Doubtful, String> {
         let finds = lock(vault).finds();
         let before = finds.count();
@@ -72,7 +73,7 @@ impl Doubtful {
             home: home.to_owned(),
             damaged: not_whole(catalog, vault, this)?,
             finds: (finds, before),
-            synced: synced(catalog, health)?,
+            heard_of: links.heard_of()?,
         })
     }
 
@@ -82,9 +83,9 @@ impl Doubtful {
         vault: Arc<Mutex<Vault>>,
         this: DeviceId,
         home: PathBuf,
-        health: Arc<Health>,
+        links: Links,
     ) -> Result<Doubtful, String> {
-        let read = move || Doubtful::read(&catalog, &vault, this, &home, &health);
+        let read = move || Doubtful::read(&catalog, &vault, this, &home, &links);
         (tokio::task::spawn_blocking(read).await).map_err(|e| e.to_string())?
     }
 
@@ -105,12 +106,9 @@ impl Doubtful {
         let current = view.read(Devices).map_err(|e| e.to_string())?;
         let mut in_doubt = lost_stores(&self.home, self.this, &stores, &current);
         let last_heard = view.read(LastHeard).map_err(|e| e.to_string())?;
-        let silent = silent(&self.synced, self.this, &last_heard);
+        let vaults = self.heard_of.silent_vaults(self.this, &last_heard, &stores);
         let mut maybe_released = HashSet::new();
-        if !silent.is_empty() {
-            let vaults: Vec<StoreId> = (silent.iter())
-                .filter_map(|device| vault_of(&stores, *device))
-                .collect();
+        if !vaults.is_empty() {
             maybe_released.extend(view.read(KeptInVaults).map_err(|e| e.to_string())?);
             maybe_released.retain(|(_, vault)| vaults.contains(vault));
         }
@@ -137,7 +135,7 @@ pub(crate) struct Uncounted<'a> {
     damaged: &'a HashSet<VersionId>,
     /// Those found so after `damaged` was read.
     since: HashSet<VersionId>,
-    /// Kept as a last resort in the Vaults of Devices not heard of for long.
+    /// Kept as a last resort in the Vaults of silent Devices (`HeardOf`).
     maybe_released: HashSet<(VersionId, StoreId)>,
 }
 
@@ -177,34 +175,52 @@ pub(crate) fn lost_stores(
     }
 }
 
-/// The other Devices of which nothing is known since half of `let_go::hold`
-/// ago: neither a sync with one went through since, nor is a change of its
-/// held, `synced` and `last_heard` being when it was last synced with, and when the Catalog last heard of each. What one
-/// released before that is known here, so what it released since it holds
-/// whole for as long again at least.
-pub(crate) fn silent(
-    synced: &BTreeMap<DeviceId, u64>,
-    this: DeviceId,
-    last_heard: &BTreeMap<DeviceId, u64>,
-) -> BTreeSet<DeviceId> {
-    let half = crate::let_go::hold().as_millis() as u64 / 2;
-    let since = crate::now_ms().saturating_sub(half);
-    (last_heard.iter())
-        .filter(|(device, _)| **device != this)
-        .filter(|(device, heard)| synced.get(device).max(Some(heard)) < Some(&since))
-        .map(|(device, _)| *device)
-        .collect()
+/// How lately this Device heard of the others, as [`Links::heard_of`] tells it
+/// now: whether one may have let go of a Copy kept as a last resort, and hold
+/// it no longer, with nothing known of it here.
+#[derive(Debug, Default)]
+pub(crate) struct HeardOf {
+    /// When each Device was last synced with, if it was.
+    pub synced: BTreeMap<DeviceId, u64>,
+    /// Half of `let_go::hold` ago.
+    pub since_ms: u64,
+    /// No sync of this Device ended level yet, so, having joined or been
+    /// recovered, it may hold the Library as it was some time ago: none waited
+    /// for it to hear of a release from before it was approved.
+    pub behind: bool,
 }
 
-/// When each Device in the Library was last synced with, if it was.
-pub(crate) fn synced(
-    catalog: &Catalog,
-    health: &Health,
-) -> Result<BTreeMap<DeviceId, u64>, String> {
-    let devices = catalog.read(Devices).map_err(|e| e.to_string())?;
-    Ok((devices.into_iter())
-        .filter_map(|device| Some((device, health.device(device).0?)))
-        .collect())
+impl HeardOf {
+    /// The other Devices of which nothing is known since `since_ms`, neither a
+    /// sync that ended level nor a change it made, `last_heard` being when the
+    /// Catalog last heard of each; all of them while `behind`. What one released
+    /// before is known here, as its changes come in order, also to a Device
+    /// catching up after long; so what it released since it holds whole for as
+    /// long again at least.
+    pub fn silent(
+        &self,
+        this: DeviceId,
+        last_heard: &BTreeMap<DeviceId, u64>,
+    ) -> BTreeSet<DeviceId> {
+        let heard = |device, heard| self.synced.get(device).max(Some(heard));
+        (last_heard.iter())
+            .filter(|(device, _)| **device != this)
+            .filter(|(device, at)| self.behind || heard(device, at) < Some(&self.since_ms))
+            .map(|(device, _)| *device)
+            .collect()
+    }
+
+    /// The Vaults of those, of `stores`.
+    pub fn silent_vaults(
+        &self,
+        this: DeviceId,
+        last_heard: &BTreeMap<DeviceId, u64>,
+        stores: &[StoreRecord],
+    ) -> HashSet<StoreId> {
+        (self.silent(this, last_heard).into_iter())
+            .filter_map(|device| vault_of(stores, device))
+            .collect()
+    }
 }
 
 fn vault_of(stores: &[StoreRecord], device: DeviceId) -> Option<StoreId> {
