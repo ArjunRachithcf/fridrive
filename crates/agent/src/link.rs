@@ -44,16 +44,19 @@
 //!   make the very Version the Catalog records.
 //! - `fridrive/about/1`: an approved Device asks another what it is.
 //! - `fridrive/removed/1`: a Device shows one it was in sync with, removed
-//!   since, the signed removal, and hears `ok` once it was taken in.
+//!   since, the signed removal, and hears `ok` once it was taken in. Served
+//!   apart from syncs, one from each Device at a time and only for a short
+//!   while, so a removed Device holds up none.
 //!
 //! A Device not approved in the Library is refused on any before it
 //! sends or is sent anything. A removed one may still sync to hand over
 //! its changes, so a removal it made itself reaches the Library, but is
 //! sent only the signed removal of it (`Catalog::removal_of`) in place of
-//! changes, no address, and of what is held here only which of its own
-//! changes are lacking. It is then told it was removed (`REMOVED`). That
-//! word alone, unsigned, never stops it: `fri status` shows it, and it
-//! stops only once its Catalog was shown a signed removal of it (ADR 0010).
+//! changes, no address, and of what is held here nothing taken in since it
+//! was removed (`Catalog::frontier_for_removed`). It is then told it was removed (`REMOVED`), in
+//! place of the answer, once it ended its side of the stream. That word
+//! alone, unsigned, never stops it: `fri status` shows it, and it stops
+//! only once its Catalog was shown a signed removal of it (ADR 0010).
 //!
 //! # Keeping in sync
 //!
@@ -145,6 +148,9 @@ const REMOVED_ALPN: &[u8] = b"fridrive/removed/1";
 /// How long at most a Device tries to reach one removed to show it so; that
 /// one learns it at its next sync after.
 const SHOW_REMOVAL_FOR: Duration = Duration::from_secs(60 * 60);
+/// How many Devices may show this one its removal at once: apart from
+/// syncs, so a removed one never takes their place.
+const MAX_REMOVALS: usize = 4;
 /// How many Devices may ask this one what it is at once.
 const MAX_ABOUTS: usize = 4;
 
@@ -551,9 +557,12 @@ struct Shared {
     joins: Arc<tokio::sync::Semaphore>,
     syncs: Arc<tokio::sync::Semaphore>,
     downloads: Arc<tokio::sync::Semaphore>,
-    /// The sync being served to each Device: one each at a time, the
-    /// newest, since a Device syncs with another one at a time and so has
-    /// given up any earlier one (it was cut off, or restarted).
+    /// The Devices showing this one its removal (`REMOVED_ALPN`).
+    removals: Arc<tokio::sync::Semaphore>,
+    /// The sync being served to each Device, or the removal it shows: one
+    /// each at a time, the newest, since a Device syncs with another one at
+    /// a time and so has given up any earlier one (it was cut off, or
+    /// restarted).
     syncing: Mutex<HashMap<DeviceId, Connection>>,
     /// Held while this Device syncs with each other one, so it asks one
     /// at a time: a worker woken mid-sync, as by the changes a joining
@@ -611,6 +620,7 @@ impl Default for Shared {
             joins: Arc::new(tokio::sync::Semaphore::new(MAX_JOIN_CONNECTIONS)),
             syncs: Arc::new(tokio::sync::Semaphore::new(MAX_SYNCS)),
             downloads: Arc::new(tokio::sync::Semaphore::new(MAX_DOWNLOADS)),
+            removals: Arc::new(tokio::sync::Semaphore::new(MAX_REMOVALS)),
             syncing: Mutex::default(),
             asking: Mutex::default(),
             refused: Mutex::default(),
@@ -1506,8 +1516,10 @@ impl Links {
         let theirs = read_blob(recv, MAX_SMALL).await.map_err(|e| failed(&e))?;
         let theirs = Frontier::from_bytes(&theirs).map_err(|e| failed(&e))?;
         if removed {
+            let told = (self.catalog.frontier_for_removed(device_of(conn), &theirs))
+                .map_err(|e| failed(&e))?;
             write_blob(send, b"").await.map_err(|e| failed(&e))?;
-            write_blob(send, &ours.within(&theirs).to_bytes())
+            write_blob(send, &told.to_bytes())
                 .await
                 .map_err(|e| failed(&e))?;
         }
@@ -1897,7 +1909,7 @@ impl Serving {
                             Ok(())
                         }
                     },
-                    REMOVED_ALPN => match serving.shared.syncs.clone().try_acquire_owned() {
+                    REMOVED_ALPN => match serving.shared.removals.clone().try_acquire_owned() {
                         Ok(_serving_one) => serving.removed(&conn).await,
                         Err(_) => {
                             conn.close(TOO_MANY_REQUESTS.into(), b"too busy; try again");
@@ -2205,6 +2217,21 @@ impl Serving {
         Ok(removed.contains(&device_of(conn)))
     }
 
+    /// Makes `conn` the one served to its Device, until the guard is
+    /// dropped: any earlier one it gave up, and that is closed.
+    fn newest(&self, conn: &Connection) -> Syncing<'_> {
+        let device = device_of(conn);
+        let earlier =
+            (self.shared.syncing.lock().expect("never poisoned")).insert(device, conn.clone());
+        if let Some(earlier) = earlier {
+            earlier.close(
+                REPLACED.into(),
+                b"a newer sync with this Device took its place",
+            );
+        }
+        Syncing(&self.shared, device, conn.stable_id())
+    }
+
     /// Takes in the signed removal of this Device that another shows it, one
     /// of the Library or removed from it: two that removed each other are
     /// both removed. `merge` counts only what the Library's Devices signed.
@@ -2216,10 +2243,18 @@ impl Serving {
             conn.close(TOO_MANY_REQUESTS.into(), HELD);
             return Ok(());
         }
-        let (mut send, mut recv) = accept(conn).await?;
-        let removal = read_blob(&mut recv, MAX_SMALL).await?;
+        let _showing = self.newest(conn);
+        // All of it in this time, however steadily it arrives: a removed
+        // Device never holds a place here for long.
+        let shown = async {
+            let (send, mut recv) = accept(conn).await?;
+            Ok::<_, String>((send, read_blob(&mut recv, MAX_SMALL).await?))
+        };
+        let (mut send, removal) = (tokio::time::timeout(HANDSHAKE_WAIT, shown).await)
+            .map_err(|_| "the other Device did not show a removal in time".to_owned())??;
         let removal = OpBatch::from_bytes(&removal).map_err(|e| e.to_string())?;
-        (self.catalog.merge(removal).await).map_err(|e| e.to_string())?;
+        let report = (self.catalog.merge(removal).await).map_err(|e| e.to_string())?;
+        self.links.merged(&report);
         write_paced(&mut send, b"ok").await?;
         send.finish().map_err(|e| e.to_string())?;
         let _ = tokio::time::timeout(CLOSE_WAIT, conn.closed()).await;
@@ -2241,25 +2276,24 @@ impl Serving {
             conn.close(TOO_MANY_REQUESTS.into(), HELD);
             return Ok(());
         }
-        let earlier =
-            (self.shared.syncing.lock().expect("never poisoned")).insert(device, conn.clone());
-        if let Some(earlier) = earlier {
-            earlier.close(
-                REPLACED.into(),
-                b"a newer sync with this Device took its place",
-            );
-        }
-        let syncing = Syncing(&self.shared, device, conn.stable_id());
+        let syncing = self.newest(conn);
         let (mut send, mut recv) = accept(conn).await?;
         let (added, moved, theirs, sent) = (self.links)
             .exchange(conn, false, &mut send, &mut recv)
             .await?;
-        if removed {
-            // Closing drops what is still under way, so only once the
-            // removal shown has arrived.
-            let _ = send.finish();
-            let _ = tokio::time::timeout(CLOSE_WAIT, send.stopped()).await;
-            tell_removed(conn);
+        // The newest change of each Device held here, so the asker can
+        // tell this Catalog holds none it lacks of the Devices its Vault
+        // was opened for (ADR 0027). Read before asking whether the asker is
+        // still in the Library, as it may have been removed meanwhile: so
+        // they name no change made after its removal.
+        let heads = self.links.catalog.heads(None);
+        if !self.links.current(device) {
+            // Closing drops what is still under way, so only once the asker
+            // took in the removal shown, and ended its side. This side is
+            // not ended before: the asker would take that for the answer,
+            // close first and miss the word.
+            let _ = tokio::time::timeout(CLOSE_WAIT, recv.read_to_end(0)).await;
+            self.approved(conn)?;
             return Ok(());
         }
         // Let go before answering: the asker's next sync, once it has the
@@ -2270,11 +2304,8 @@ impl Serving {
         // learns of it: a batch the asker still failed to take in is one
         // lost, and `next_batch` leaves out only changes untaken twice.
         self.links.note(sent);
-        // The newest change of each Device held here, so the asker can
-        // tell this Catalog holds none it lacks of the Devices its Vault
-        // was opened for (ADR 0027). An asker from before reads no
-        // further, and may be gone already.
-        let told = match self.links.catalog.heads(None) {
+        // An asker from before reads no further, and may be gone already.
+        let told = match heads {
             Ok(heads) => write_blob(&mut send, &heads.to_bytes()).await.is_ok(),
             Err(_) => true,
         };

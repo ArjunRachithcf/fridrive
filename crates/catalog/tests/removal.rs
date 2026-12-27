@@ -1060,3 +1060,81 @@ async fn both_that_removed_each_other_are_shown_it_and_a_new_key_is_not() {
     a.catalog.merge(of_a).await.unwrap();
     assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::Removed));
 }
+
+/// What `asker`, removed, still hands `to`, told what `to` holds.
+async fn hand_over(asker: &Device, to: &Device) -> MergeReport {
+    let theirs = asker.catalog.frontier().unwrap();
+    let told = to.catalog.frontier_for_removed(asker.key.device(), &theirs);
+    let batch = asker.catalog.ops_after(&told.unwrap()).unwrap();
+    to.catalog.merge(batch).await.unwrap()
+}
+
+/// A removed Device hands over its own changes and those of others it alone
+/// holds, and is told the same however much is done after.
+#[tokio::test]
+async fn a_removed_device_hands_over_what_is_lacking_and_learns_no_more_with_time() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    add_file(c).await;
+    send(c, b).await;
+    add_file(b).await;
+    remove(a, b).await;
+    let (mut most, first) = (b.catalog.frontier().unwrap().to_bytes(), files_of(a));
+    for device in most[8..].chunks_mut(40) {
+        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    let most = Frontier::from_bytes(&most).unwrap();
+    let told = || (a.catalog.frontier_for_removed(b.key.device(), &most)).unwrap();
+    assert_eq!(hand_over(b, a).await.added, 4, "with both approvals of A");
+    // C's File; B's own is past what A held of B's changes when it removed B.
+    assert_eq!(files_of(a), first + 1);
+    let before = told();
+    for by in [a, c] {
+        add_file(by).await;
+        send(c, a).await;
+    }
+    assert_eq!(told(), before);
+}
+
+/// A Catalog restored from a backup hears of the changes it lost, its own,
+/// from a removed Device too, and stops (ADR 0027 relies on it).
+#[tokio::test]
+async fn a_removed_device_shows_a_catalog_rolled_back_what_it_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let [now, backup] = ["now", "backup"].map(|name| root.path().join(name));
+    let open = |path: &PathBuf| {
+        let clock = Arc::new(ManualClock(AtomicU64::new(100_000)));
+        let key = DeviceKey::from_bytes(&[1; 32]);
+        let db = Db::File(path.clone());
+        Device {
+            catalog: Catalog::open(db, LIBRARY, key, clock.clone()).unwrap(),
+            clock,
+            key: DeviceKey::from_bytes(&[1; 32]),
+        }
+    };
+    let (a, b, c) = (open(&now), device(2), device(3));
+    let approve = |of: &Device| Fact::DeviceApproved {
+        device: of.key.device(),
+    };
+    let both = vec![approve(&b), approve(&c)];
+    a.catalog.record(Origin::User, both).await.unwrap();
+    for joined in [&b, &c] {
+        let first = vec![approve(&a)];
+        joined.catalog.record(Origin::User, first).await.unwrap();
+        send(&a, joined).await;
+    }
+    drop(a);
+    std::fs::copy(&now, &backup).unwrap();
+    let a = open(&now);
+    add_file(&a).await;
+    send(&a, &b).await;
+    drop(a);
+    // Restored, A hears that C removed B, which alone holds the File.
+    let a = open(&backup);
+    remove(&c, &b).await;
+    send(&c, &a).await;
+    assert_eq!(a.catalog.stopped().unwrap(), None);
+    hand_over(&b, &a).await;
+    assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::RolledBack));
+    assert_eq!(files_of(&a), 1);
+}

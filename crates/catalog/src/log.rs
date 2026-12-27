@@ -276,17 +276,6 @@ impl Frontier {
         Frontier(held)
     }
 
-    /// This Frontier, naming nothing a Catalog holding `theirs` does not
-    /// hold itself: it learns only which of its ops are lacking here.
-    pub fn within(&self, theirs: &Frontier) -> Frontier {
-        let held = |device| self.0.get(device).copied().unwrap_or(0);
-        Frontier(
-            (theirs.0.iter())
-                .map(|(device, n)| (*device, held(device).min(*n)))
-                .collect(),
-        )
-    }
-
     /// Whether a Catalog holding this Frontier holds every op `other` names.
     pub fn includes(&self, other: &Frontier) -> bool {
         (other.0.iter()).all(|(device, n)| self.0.get(device).copied().unwrap_or(0) >= *n)
@@ -573,6 +562,43 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Frontier(held))
+}
+
+/// This log's Frontier as it was when it took in the first of `ops`, by
+/// Device and number, except that `whole`'s ops are all counted; naming the
+/// Devices `theirs` does, and never more than it. Without `ops`, it is
+/// `theirs`. Ops are never deleted, so their rowids say in what order they
+/// were taken in.
+pub(crate) fn frontier_before(
+    db: &Connection,
+    ops: &[(DeviceId, u64)],
+    whole: DeviceId,
+    theirs: &Frontier,
+) -> Result<Frontier> {
+    let mut first = i64::MAX;
+    for (device, seq) in ops {
+        let at: i64 = db.query_row(
+            "SELECT rowid FROM ops WHERE device = ?1 AND seq = ?2",
+            params![device.0.as_slice(), to_i64(*seq, "op number")?],
+            |r| r.get(0),
+        )?;
+        first = first.min(at);
+    }
+    if ops.is_empty() {
+        return Ok(theirs.clone());
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT seq FROM ops WHERE device = ?1 AND rowid < ?2 ORDER BY seq DESC LIMIT 1",
+    )?;
+    let mut told = BTreeMap::new();
+    for (&device, &n) in &theirs.0 {
+        let before = if device == whole { i64::MAX } else { first };
+        let held: Option<i64> = stmt
+            .query_row(params![device.0.as_slice(), before], |r| r.get(0))
+            .optional()?;
+        told.insert(device, n.min(held.unwrap_or(0) as u64));
+    }
+    Ok(Frontier(told))
 }
 
 /// What one Catalog sent another, kept by the sender from one batch to

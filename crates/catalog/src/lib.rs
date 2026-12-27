@@ -3135,6 +3135,18 @@ impl Catalog {
         standing::removal_of(&self.lock(), device)
     }
 
+    /// What `device`, which this Catalog lists as removed, is told this
+    /// Catalog holds, in place of `frontier`, once it says it holds
+    /// `theirs`: all of its own changes, and of every other Device's only
+    /// those held when the removal was taken in; never more than it says. So
+    /// it can still hand over what this Catalog lacks, which also shows a
+    /// Catalog rolled back the changes it lost, and never learns that
+    /// anything was changed since its removal, however often it asks and
+    /// whatever it says it holds.
+    pub fn frontier_for_removed(&self, device: DeviceId, theirs: &Frontier) -> Result<Frontier> {
+        standing::frontier_for_removed(&self.lock(), self.key.device(), device, theirs)
+    }
+
     /// Takes in changes from another Catalog. Catalogs that hold the same
     /// changes hold the same records, whatever order and however many
     /// times the changes arrived.

@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
-use crate::log::{self, Body, OpBatch, Position, SignedOp};
+use crate::log::{self, Body, Frontier, OpBatch, Position, SignedOp};
 use crate::{DeviceId, Fact, LibraryId, Result};
 
 /// The ops a partial index keeps apart: approvals (kind 0) and removals
@@ -125,6 +125,24 @@ pub(crate) fn removal_of(db: &Connection, device: DeviceId) -> Result<OpBatch> {
         ops.extend(log::get(db, by, seq)?);
     }
     Ok(OpBatch(ops))
+}
+
+/// What `device`, removed, that says it holds `theirs`, is told is held here
+/// (`Catalog::frontier_for_removed`).
+pub(crate) fn frontier_for_removed(
+    db: &Connection,
+    me: DeviceId,
+    device: DeviceId,
+    theirs: &Frontier,
+) -> Result<Frontier> {
+    let grants = grants(db)?;
+    let standing = Standing::of(&grants, me);
+    let removals: Vec<(DeviceId, u64)> = (grants.iter())
+        .filter(|g| matches!(g.what, What::Removes { device: d, .. } if d == device))
+        .filter(|g| standing.weighs(g.by, g.seq))
+        .map(|g| (g.by, g.seq))
+        .collect();
+    log::frontier_before(db, &removals, device, theirs)
 }
 
 /// Whether `ops`, which need not follow on from the log, show together with
