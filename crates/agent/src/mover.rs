@@ -1145,7 +1145,7 @@ impl Shared {
         }
         let retry_ms = (!unusable).then(|| now_ms() + wait.as_millis() as u64);
         self.health.store_retries(store, retry_ms);
-        if let Some(failing) = self.health.alert(store)
+        if let Some(failing) = self.health.stores().alert(store)
             && lock(&self.state).alerted.insert(store)
         {
             eprintln!(
@@ -3335,7 +3335,7 @@ impl Mover {
                 continue;
             };
             let id = record.store;
-            let unseen = health.unseen_since(id);
+            let unseen = health.stores().unseen_since(id);
             if self.retiring.due(unseen, None, now_ms()).is_none() {
                 self.only_copy.remove(&id);
                 continue;
@@ -3623,7 +3623,7 @@ fn no_room(shared: &Shared, keeping: &mut Keeping, job: JobId, why: &str) {
     keeping.no_room.insert(job);
     let full = fridrive_store::Error::Unusable(fridrive_store::Unusable::Full, why.to_owned());
     shared.health.store_failed(vault, &full);
-    if let Some(failing) = shared.health.alert(vault)
+    if let Some(failing) = shared.health.stores().alert(vault)
         && lock(&shared.state).alerted.insert(vault)
     {
         eprintln!(
@@ -4813,7 +4813,12 @@ impl Worker {
                 self.store
             );
         }
-        let since = self.shared.health.unchecked(self.store).map(|u| u.since_ms);
+        let since = self
+            .shared
+            .health
+            .stores()
+            .unchecked(self.store)
+            .map(|u| u.since_ms);
         self.unsure_wait = since.map(|since| {
             let lasted = Duration::from_millis(now_ms().saturating_sub(since));
             unsure_wait(lasted, self.shared.retry, self.check_every)
