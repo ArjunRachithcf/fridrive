@@ -34,8 +34,10 @@ use crate::forget::ThisDevice;
 /// from its release. `FRIDRIVE_HOLD_MS` overrides it.
 const HOLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// How long the Agent runs on once `HOLD` was found over, before it is.
-const LAST_CHANCE: Duration = Duration::from_secs(60 * 60);
+/// How long the Agent runs on once `HOLD` was found over, before it is: a few
+/// syncs, and short enough for a Device never on for long at a time, as this
+/// starts anew with the Agent.
+const LAST_CHANCE: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn hold() -> Duration {
     crate::mover::ms_from_env("FRIDRIVE_HOLD_MS", HOLD)
