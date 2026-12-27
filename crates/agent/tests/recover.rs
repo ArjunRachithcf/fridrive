@@ -154,6 +154,16 @@ fn catalog_packs(disk: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     packs
 }
 
+/// Puts a pack of `bytes` in a disk that an Agent checks, whole at once as a
+/// Store does: written beside the disk, then renamed to `to`. A check that read
+/// half of a new Catalog Copy would go by an older one, rightly, and not read
+/// again while the disk lists the same names.
+fn put_whole(to: &Path, bytes: &[u8]) {
+    let aside = to.parent().unwrap().with_file_name("aside");
+    std::fs::write(&aside, bytes).unwrap();
+    std::fs::rename(aside, to).unwrap();
+}
+
 fn names_in(folder: &Path) -> BTreeSet<PathBuf> {
     std::fs::read_dir(folder)
         .unwrap()
@@ -1170,8 +1180,9 @@ async fn a_pack_cut_short_costs_only_the_copy_whose_chunk_is_cut() {
         .recover(&phrase, std::slice::from_ref(&disk))
         .await
         .unwrap();
+    // Whole at once: a check of a half written pack finds both Copies lost.
     let whole = std::fs::read(pack).unwrap();
-    std::fs::write(pack, &whole[..whole.len() - 1]).unwrap();
+    put_whole(pack, &whole[..whole.len() - 1]);
 
     // Whichever File was written last has its end cut off. The other's Copy
     // counts, and gives it back.
@@ -1207,8 +1218,7 @@ async fn a_disk_that_fails_to_give_a_catalog_copy_shows_so_until_it_does_whateve
     let name = t.catalog[0][0].0.file_name().unwrap().to_str().unwrap();
     let lost = name.split('-').nth(1).unwrap();
     let unread = disk.join(format!("catalog-{lost}-00000099-000-001-001.pack"));
-    let file = std::fs::File::create(&unread).unwrap();
-    file.set_len(20_000_000).unwrap();
+    put_whole(&unread, &vec![0; 20_000_000]);
     let failing = |s: &Status| {
         let failing = disk_in(s, &disk).unwrap().failing.clone()?;
         (failing.kind == FailingKind::Unchecked).then_some(failing)
@@ -1315,7 +1325,7 @@ impl FromTwoDisks {
         let right = std::fs::read(changes).unwrap();
         // The change first, so that no check finds the whole Copy alone.
         change(&to(changes), &right);
-        std::fs::copy(whole, to(whole)).unwrap();
+        put_whole(&to(whole), &std::fs::read(whole).unwrap());
         (to(changes), right)
     }
 
@@ -1525,6 +1535,10 @@ async fn copies_no_check_can_tell_are_said_and_nothing_is_given_up_for_them() {
 #[tokio::test]
 async fn a_damaged_change_of_a_catalog_copy_loses_no_copy_whose_packs_are_there() {
     let mut t = FromTwoDisks::recovered().await;
+    // The pack of its own File is closed before the Version comes to this
+    // Vault: in one pack with it, the first disk would be given a second Copy
+    // of the Version, and nothing would be in doubt.
+    t.checked().await;
     t.client.add(t.tax.parent().unwrap()).await.unwrap();
     t.checked().await;
     let [first, second] = t.ids().await;
@@ -1646,8 +1660,7 @@ async fn nothing_is_recorded_lost_while_a_disk_fails_to_give_a_catalog_copy() {
     t.checked().await;
     let first = t.ids().await[0].clone();
     let unread = t.part(0, "00000099-000-001-001");
-    let file = std::fs::File::create(&unread).unwrap();
-    file.set_len(20_000_000).unwrap();
+    put_whole(&unread, &vec![0; 20_000_000]);
     let disk = t.disks[0].clone();
     let failing = |s: &Status| disk_in(s, &disk).unwrap().failing.is_some();
     // No check before needed the lost Device's Catalog Copies again.
