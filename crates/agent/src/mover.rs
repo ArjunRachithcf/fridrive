@@ -998,33 +998,30 @@ impl Shared {
 
     /// Of how many Versions `store` holds the only Copy to count on
     /// (`Doubtful`); with `retire`, `store` is retired if of none, in the
-    /// write that tells it.
-    fn only_copies(&self, store: StoreId, retire: bool) -> Result<u64, String> {
-        loop {
-            let doubtful = Doubtful::read(&self.catalog, &self.vault, self.device, &self.home)?;
-            let tell = |view: &View| {
-                let Some(uncounted) = doubtful.uncounted(view)? else {
-                    return Ok((Vec::new(), None));
-                };
-                let mut placements = view.read(Placements).map_err(|e| e.to_string())?;
-                (placements.iter_mut()).for_each(|p| uncounted.leave_out(p));
-                let only = only_copies(&placements, store);
-                let facts = match retire && only == 0 {
-                    true => vec![Fact::StoreRetired { store }],
-                    false => Vec::new(),
-                };
-                Ok::<_, String>((facts, Some(only)))
+    /// write that tells it. `None`, with nothing done, when another pack was
+    /// found damaged meanwhile: told once more at the next look, as what packs
+    /// cost is recorded on this same thread.
+    fn only_copies(&self, store: StoreId, retire: bool) -> Result<Option<u64>, String> {
+        let doubtful = Doubtful::read(&self.catalog, &self.vault, self.device, &self.home)?;
+        let runtime = tokio::runtime::Handle::current();
+        runtime.block_on(crate::wait_for_test("FRIDRIVE_TEST_ONLY_COPIES_WAIT_FILE"));
+        let tell = |view: &View| {
+            let Some(uncounted) = doubtful.uncounted(view, false)? else {
+                return Ok((Vec::new(), None));
             };
-            let told = match retire {
-                true => tokio::runtime::Handle::current()
-                    .block_on(self.catalog.decide(Origin::Automatic, tell))
-                    .map_err(|e| e.to_string())??,
-                false => self.catalog.look(tell)?.1,
+            let mut placements = view.read(Placements).map_err(|e| e.to_string())?;
+            (placements.iter_mut()).for_each(|p| uncounted.leave_out(p));
+            let only = only_copies(&placements, store);
+            let facts = match retire && only == 0 {
+                true => vec![Fact::StoreRetired { store }],
+                false => Vec::new(),
             };
-            // Else more was found damaged since it was read.
-            if let Some(only) = told {
-                return Ok(only);
-            }
+            Ok::<_, String>((facts, Some(only)))
+        };
+        match retire {
+            true => (runtime.block_on(self.catalog.decide(Origin::Automatic, tell)))
+                .map_err(|e| e.to_string())?,
+            false => self.catalog.look(tell).map(|(_, only)| only),
         }
     }
 
@@ -3389,8 +3386,9 @@ impl Mover {
                 continue;
             }
             match shared.only_copies(id, false) {
-                Ok(0) => {}
-                Ok(only) => {
+                Ok(Some(0)) => {}
+                Ok(None) => continue,
+                Ok(Some(only)) => {
                     health.holds_only(id, only);
                     if self.only_copy.insert(id, from).is_none() {
                         eprintln!(
@@ -3425,8 +3423,8 @@ impl Mover {
             // Copy here found damaged.
             match shared.only_copies(id, true) {
                 // Said at the next look.
-                Ok(1..) => {}
-                Ok(0) => {
+                Ok(None | Some(1..)) => {}
+                Ok(Some(0)) => {
                     eprintln!(
                         "fridrive-agent: retired Store {id}, not reached since {since}; its \
                          Copies are made again elsewhere"

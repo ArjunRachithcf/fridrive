@@ -1250,6 +1250,165 @@ async fn a_store_is_not_retired_for_a_copy_found_damaged_just_before() {
     assert_eq!(copies(&home), vec![2, 2, 2]);
 }
 
+/// Saves `n` Files, each in a pack of its own that is given out to `disk` too,
+/// under a Rule of two. Returns each File with its pack in the Vault.
+async fn each_in_a_pack(
+    client: &mut Client,
+    home: &Path,
+    watched: &Path,
+    disk: &Path,
+    n: usize,
+) -> Vec<(PathBuf, PathBuf)> {
+    client.init().await.unwrap();
+    client.add_store(disk, true).await.unwrap();
+    client
+        .set_rule(Rule {
+            min_copies: 2,
+            media: 1,
+            offsite: 0,
+        })
+        .await
+        .unwrap();
+    client.add(watched).await.unwrap();
+    let mut known = BTreeMap::new();
+    let mut saved = Vec::new();
+    for i in 1..=n {
+        let file = watched.join(format!("{i}.pdf"));
+        std::fs::write(&file, noise(10_000, i as u64)).unwrap();
+        every_version_has(home, i, 2).await;
+        let packs = files(&home.join("vault/packs"), ".pack");
+        let new: Vec<&String> = packs.keys().filter(|p| !known.contains_key(*p)).collect();
+        assert_eq!(new.len(), 1, "a pack of its own");
+        saved.push((file, home.join("vault/packs").join(new[0])));
+        known = packs;
+    }
+    saved
+}
+
+/// Waits until something stops at `held`, a file a test hook of the Agent
+/// waits for, has `file`'s `pack` found damaged, and lets it go on once.
+async fn found_damaged_at(held: &Path, client: &mut Client, (file, pack): &(PathBuf, PathBuf)) {
+    let waiting = held.with_file_name("held.waiting");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !waiting.exists() {
+        assert!(Instant::now() < deadline, "nothing waits");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::remove_file(&waiting).unwrap();
+    let whole = std::fs::read(pack).unwrap();
+    std::fs::write(pack, flipped(&whole, &[1000])).unwrap();
+    let out = held.with_file_name("out");
+    assert!(client.get(file, &out).await.is_err());
+    std::fs::write(held, b"once").unwrap();
+}
+
+/// While pack after pack is found damaged, what a step costs is told all the
+/// same after a few tries, counting on no Copy in the Vault (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_cost_is_told_though_packs_go_on_being_found_damaged() {
+    let (_root, home, watched, disk) = dirs();
+    let held = home.with_file_name("held");
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_PACK_WAIT_MS", "0"));
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
+    envs.push(("FRIDRIVE_TEST_JUDGE_WAIT_FILE", held.to_str().unwrap()));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let saved = each_in_a_pack(&mut client, &home, &watched, &disk, 4).await;
+    unplug(&disk);
+    std::fs::write(&held, b"").unwrap();
+    let mut other = agent.client().await;
+    let of = CostOf::Store(disk.to_str().unwrap().to_owned());
+    let asked = of.clone();
+    let asking = tokio::spawn(async move { other.cost(&asked).await });
+    for saved in &saved[..3] {
+        found_damaged_at(&held, &mut client, saved).await;
+    }
+    let cost = tokio::time::timeout(Duration::from_secs(60), asking).await;
+    let cost = cost.expect("told after three tries").unwrap().unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (4, 4));
+    // With nothing more found, only what is damaged is left out.
+    std::fs::remove_file(&held).unwrap();
+    let cost = client.cost(&of).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (4, 3));
+}
+
+/// A Version found damaged meanwhile in a pack known to be is left out, and
+/// nothing is read again for it, nor for one known to be (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_cost_leaves_out_a_version_found_damaged_meanwhile_at_the_first_try() {
+    let (_root, home, watched, disk) = dirs();
+    let held = home.with_file_name("held");
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
+    envs.push(("FRIDRIVE_TEST_JUDGE_WAIT_FILE", held.to_str().unwrap()));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    unplug(&disk);
+    let out = home.with_file_name("out");
+    std::fs::write(&in_vault, flipped(&whole, &[10])).unwrap();
+    assert!(client.get(&contents[0].0, &out).await.is_err());
+    std::fs::write(&held, b"").unwrap();
+    let mut other = agent.client().await;
+    let of = CostOf::Store(disk.to_str().unwrap().to_owned());
+    let asking = tokio::spawn(async move { other.cost(&of).await });
+    let waiting = home.with_file_name("held.waiting");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !waiting.exists() {
+        assert!(Instant::now() < deadline, "never looked at the Copies left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    for (file, _) in &contents[..2] {
+        assert!(client.get(file, &out).await.is_err());
+    }
+    std::fs::write(&held, b"once").unwrap();
+    let cost = tokio::time::timeout(Duration::from_secs(30), asking).await;
+    let cost = cost.expect("told at the first try").unwrap().unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (3, 2));
+}
+
+/// What a pack found damaged costs is recorded before a Store due to be retired
+/// on its own is judged again, as one thread does both (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_loss_is_recorded_before_a_store_is_judged_again() {
+    let (_root, home, watched, disk) = dirs();
+    let held = home.with_file_name("held");
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_PACK_WAIT_MS", "0"));
+    envs.push(("FRIDRIVE_RETIRE_MS", "3000"));
+    envs.push(("FRIDRIVE_RETIRE_NOTICE_MS", "2000"));
+    envs.push((
+        "FRIDRIVE_TEST_ONLY_COPIES_WAIT_FILE",
+        held.to_str().unwrap(),
+    ));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let saved = each_in_a_pack(&mut client, &home, &watched, &disk, 2).await;
+    std::fs::write(&held, b"").unwrap();
+    unplug(&disk);
+    found_damaged_at(&held, &mut client, &saved[0]).await;
+    copies_are(&home, &[1, 2]).await;
+    std::fs::remove_file(&held).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let alerts = client.status().await.unwrap().alerts;
+        let kept = (alerts.iter()).find(|a| a.kind == AlertKind::StoreUnreached);
+        if let Some(alert) = kept {
+            assert_eq!(alert.data.only_copies, Some(1));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no Alert: {alerts:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    copies_are(&home, &[1, 2]).await;
+}
+
 /// Lets two of the three Versions of a pack that cannot be read go, and a
 /// fourth in a pack of its own, as a release does, with the Agent stopped:
 /// only the two stay listed, the pack is said once however often it is

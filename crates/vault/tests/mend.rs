@@ -206,18 +206,19 @@ fn a_version_is_doubted_only_while_a_damaged_pack_may_newly_cost_it() {
 /// that anything new was found.
 #[test]
 fn many_versions_are_checked_in_a_pack_without_the_vault() {
-    use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
     let (x, y, n, whole) = given_pack(&mut vault);
     let key = vault.new_file_key().unwrap();
     let z = written(&mut vault, &key, &noise(150_000, 9));
     let finds = vault.finds();
-    let mut before = finds.load(Ordering::SeqCst);
+    let mut before = finds.count();
     let mut new = || {
-        let was = std::mem::replace(&mut before, finds.load(Ordering::SeqCst));
-        was != before
+        let since = finds.since(before);
+        before = finds.count();
+        (since.pack, since.versions)
     };
+    let none = (false, Vec::new());
     let reads = |vault: &Vault| {
         let mut pack = vault.in_pack(n).unwrap();
         [&x, &y, &z].map(|v| pack.reads_whole(v).unwrap())
@@ -226,18 +227,18 @@ fn many_versions_are_checked_in_a_pack_without_the_vault() {
 
     damage(dir.path(), n, 10);
     assert_eq!(reads(&vault), [false, true, true]);
-    assert!(!new(), "nothing is kept of it");
+    assert_eq!(new(), none, "nothing is kept of it");
     assert!(read(&vault, &x).is_err());
-    assert!(new(), "a pack found damaged");
+    assert_eq!(new(), (true, vec![]), "a pack found damaged");
     assert!(read(&vault, &x).is_err());
-    assert!(!new(), "known already");
+    assert_eq!(new(), none, "known already");
     vault.doubt(id_of(&y)).unwrap();
-    assert!(new(), "a Version doubted");
+    assert_eq!(new(), (false, vec![id_of(&y)]), "a Version doubted");
     vault.lost_for(n, &[id_of(&x)]).unwrap();
-    assert!(new(), "one kept lost");
+    assert_eq!(new(), (false, vec![id_of(&x)]), "one kept lost");
     vault.lost_for(n, &[id_of(&x)]).unwrap();
     vault.doubt(id_of(&x)).unwrap();
-    assert!(!new(), "known already");
+    assert_eq!(new(), none, "known already");
 
     std::fs::remove_file(pack_path(dir.path(), n)).unwrap();
     assert_eq!(reads(&vault), [false, false, true]);

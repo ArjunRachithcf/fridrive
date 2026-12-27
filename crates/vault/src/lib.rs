@@ -78,7 +78,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -513,7 +512,7 @@ pub struct Vault {
     /// See [`Vault::doubt`].
     doubted: Mutex<HashSet<[u8; 16]>>,
     /// See [`Vault::finds`].
-    finds: Arc<AtomicU64>,
+    finds: Arc<Finds>,
     /// Where `forget` dies, for crash tests.
     crash: Option<ForgetCrash>,
 }
@@ -795,6 +794,63 @@ impl Chunks {
 pub struct Checking {
     keys: FileKeys,
     ids: HashSet<[u8; 32]>,
+}
+
+/// What was newly found that may cost a Version its Copy in the Vault: an own
+/// pack found damaged, a Version kept lost for one ([`Vault::lost_for`]), or
+/// one doubted ([`Vault::doubt`]). Read without the Vault, so what was told
+/// from it before can be known to be old where the Vault cannot be waited for.
+#[derive(Debug, Default)]
+pub struct Finds(Mutex<Found>);
+
+#[derive(Debug, Default)]
+struct Found {
+    /// How often anything was.
+    count: u64,
+    /// `count` as the last pack was, and as each Version last was.
+    pack: u64,
+    versions: HashMap<[u8; 16], u64>,
+}
+
+/// What was found since [`Finds::count`] was told.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Since {
+    /// Whether a pack was: which Versions it costs, its chunks tell.
+    pub pack: bool,
+    /// The Versions that were by themselves, by the caller's ids.
+    pub versions: Vec<[u8; 16]>,
+}
+
+impl Finds {
+    /// How often anything was found.
+    pub fn count(&self) -> u64 {
+        lock(&self.0).count
+    }
+
+    /// What was once `count` was told.
+    pub fn since(&self, count: u64) -> Since {
+        let found = lock(&self.0);
+        Since {
+            pack: found.pack > count,
+            versions: (found.versions.iter())
+                .filter(|(_, at)| **at > count)
+                .map(|(version, _)| *version)
+                .collect(),
+        }
+    }
+
+    fn pack(&self) {
+        let mut found = lock(&self.0);
+        found.count += 1;
+        found.pack = found.count;
+    }
+
+    fn version(&self, version: [u8; 16]) {
+        let mut found = lock(&self.0);
+        found.count += 1;
+        let at = found.count;
+        found.versions.insert(version, at);
+    }
 }
 
 /// Where the chunks read from one own pack are in it, to tell which Versions
@@ -2544,21 +2600,15 @@ impl Vault {
                      AND EXISTS (SELECT 1 FROM chunks WHERE pack = ?1)",
             params![n, now_ms() as i64],
         )?;
-        self.found(kept);
+        if kept > 0 {
+            self.finds.pack();
+        }
         Ok(())
     }
 
-    /// How often anything new was found that may cost a Version its Copy
-    /// here: a pack found damaged, a Version kept lost for one
-    /// ([`Vault::lost_for`]), or one doubted ([`Vault::doubt`]). Read without
-    /// the Vault, so what was told from it before can be known to be old
-    /// where the Vault cannot be waited for.
-    pub fn finds(&self) -> Arc<AtomicU64> {
+    /// What is newly found that may cost a Version its Copy here.
+    pub fn finds(&self) -> Arc<Finds> {
         self.finds.clone()
-    }
-
-    fn found(&self, new: usize) {
-        self.finds.fetch_add(new as u64, Ordering::SeqCst);
     }
 
     /// Where the chunks read from own pack `n` are, to check many Versions
@@ -2722,22 +2772,24 @@ impl Vault {
     /// ([`Vault::whole_again`]).
     pub fn lost_for(&mut self, n: u32, versions: &[[u8; 16]]) -> Result<()> {
         let tx = self.index.transaction()?;
-        let mut kept = 0;
+        let mut kept = Vec::new();
         for v in versions {
-            kept += tx.execute(
+            let new = tx.execute(
                 "INSERT OR IGNORE INTO damage_lost (version, pack) VALUES (?1, ?2)",
                 params![v, n],
             )?;
+            kept.extend((new > 0).then_some(*v));
         }
         tx.commit()?;
-        self.found(kept);
+        kept.into_iter().for_each(|v| self.finds.version(v));
         Ok(())
     }
 
     /// Says a use of Version `id` held here failed, as a read or a put to
     /// a Store: kept for [`Vault::take_doubted`], until the Vault is opened
-    /// again, so the caller looks whether its Copy here is lost. Not kept while no pack is found damaged, or it is kept lost
-    /// for each one that is ([`Vault::lost_for`]): nothing new can be told.
+    /// again, so the caller looks whether its Copy here is lost. Not kept while
+    /// no pack is found damaged, or it is kept lost for each one that is
+    /// ([`Vault::lost_for`]): nothing new can be told.
     pub fn doubt(&self, id: [u8; 16]) -> Result<()> {
         let new: bool = self.index.query_row(
             "SELECT EXISTS (SELECT 1 FROM damaged
@@ -2749,7 +2801,7 @@ impl Vault {
         )?;
         if new {
             lock(&self.doubted).insert(id);
-            self.found(1);
+            self.finds.version(id);
         }
         Ok(())
     }

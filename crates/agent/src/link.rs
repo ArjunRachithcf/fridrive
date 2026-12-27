@@ -135,7 +135,7 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
 use crate::about::{About, Told};
-use crate::doubtful::Doubtful;
+use crate::doubtful::{Doubtful, TRIES};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
@@ -2190,13 +2190,16 @@ impl Serving {
             Ok(Err(e)) => return Err(lost(&e)),
             Err(_) => return Err(lost(&"it did not take the Library in time")),
         }
+        let mut tries = 0;
         let cost = loop {
+            tries += 1;
+            crate::wait_for_test("FRIDRIVE_TEST_APPROVED_WAIT_FILE").await;
             let approved = |view: &View| {
                 let mut facts = vec![Fact::DeviceApproved { device }];
                 let Some((old, doubtful)) = &replaced else {
                     return Ok((facts, Some(None)));
                 };
-                let Some(uncounted) = doubtful.uncounted(view)? else {
+                let Some(uncounted) = doubtful.uncounted(view, tries == TRIES)? else {
                     return Ok((Vec::new(), None));
                 };
                 // As the one approving saw it, removed already or not.
@@ -2211,7 +2214,7 @@ impl Serving {
             let made = self.catalog.decide(Origin::User, approved).await;
             match made.map_err(|e| e.to_string())?? {
                 Some(cost) => break cost,
-                // More was found damaged since it was read.
+                // Another pack was found damaged since it was read.
                 None => {
                     if let Some((_, doubtful)) = &mut replaced {
                         *doubtful = read().await?;

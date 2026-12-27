@@ -53,7 +53,7 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use doubtful::Uncounted;
+use doubtful::{TRIES, Uncounted};
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
@@ -2165,13 +2165,16 @@ impl Agent {
     /// Copies left without those this Device has cause to think are not there
     /// or not whole; and records the Facts it gives, in that very write, if
     /// `records`. What is damaged is read before the Library is held for it,
-    /// and again when more was found since. `work` runs with the Catalog held.
+    /// and again when another pack was found so since, `TRIES` times at most.
+    /// `work` runs with the Catalog held.
     async fn judged<T>(
         &self,
         records: bool,
         work: impl Fn(DeviceId, &View, &Uncounted) -> Result<(Vec<Fact>, T), RpcError>,
     ) -> Result<T, RpcError> {
+        let mut tries = 0;
         loop {
+            tries += 1;
             let reading = match self.library.lock().await.as_ref() {
                 Some(library) => library.doubtful(),
                 None => return Err(no_library()),
@@ -2180,7 +2183,8 @@ impl Agent {
             wait_for_test("FRIDRIVE_TEST_JUDGE_WAIT_FILE").await;
             let library = self.library.lock().await;
             let library = library.as_ref().ok_or_else(no_library)?;
-            let work = |view: &View| match doubtful.uncounted(view).map_err(internal)? {
+            let last = tries == TRIES;
+            let work = |view: &View| match doubtful.uncounted(view, last).map_err(internal)? {
                 Some(uncounted) => {
                     work(library.device, view, &uncounted).map(|(facts, done)| (facts, Some(done)))
                 }
@@ -4359,7 +4363,8 @@ fn too_many_calls() -> RpcError {
 
 /// For a test of when a call waits: while the file the environment
 /// variable `var` names exists, the call waits here, having made
-/// `<file>.waiting` to say so (debug builds only).
+/// `<file>.waiting` to say so; one that says `once` lets one call by, and is
+/// emptied (debug builds only).
 async fn wait_for_test(var: &str) {
     #[cfg(debug_assertions)]
     if let Some(file) = std::env::var_os(var) {
@@ -4370,6 +4375,10 @@ async fn wait_for_test(var: &str) {
             let _ = std::fs::write(waiting, b"");
         }
         while file.exists() {
+            if std::fs::read(&file).is_ok_and(|says| says == b"once") {
+                let _ = std::fs::write(&file, b"");
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }

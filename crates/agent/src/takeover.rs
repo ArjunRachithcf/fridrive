@@ -90,7 +90,8 @@ impl Pending {
 
     /// The Devices taken as lost at recovery that are still in the Library,
     /// `current` being its Devices, and have not approved this one with the
-    /// code: until it is typed back, whether one runs is not known.
+    /// code: whether one runs is not known, or, the code typed back, it is the
+    /// person's word that none does.
     pub fn unconfirmed(&self, current: &[DeviceId]) -> Vec<DeviceId> {
         let approved = self.approved();
         (self.lost().into_iter())

@@ -3478,8 +3478,9 @@ impl Catalog {
 
     /// What `at` makes of the Catalog, which changes under none of its reads.
     /// The Catalog is held meanwhile, as in `decide`: `at` takes no other
-    /// lock and waits for nothing, as whoever holds that lock may be waiting
-    /// for the Catalog.
+    /// lock but one held for a moment by who waits for nothing, and waits for
+    /// nothing but the read of a small file, as whoever holds a lock may be
+    /// waiting for the Catalog.
     pub fn look<T>(&self, at: impl FnOnce(&View) -> T) -> T {
         at(&View(&self.lock()))
     }

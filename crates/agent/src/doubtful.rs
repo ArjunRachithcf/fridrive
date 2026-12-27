@@ -4,33 +4,38 @@
 //! judged by what is left without them:
 //!
 //! - those in the Stores of a Device a recovery took as lost, its Vault too,
-//!   while the takeover waits for its code (ADR 0023): no running Device may
-//!   reach them. Not those in the Stores the takeover brings here, which this
-//!   Device read. When the takeover cannot be read, those in every other
-//!   Device's Stores;
+//!   until it approves this one or is removed (ADR 0023): no running Device
+//!   may reach them, and the code typed back is the person's word that none
+//!   does. Not those in the Stores the takeover brings here, which this Device
+//!   read. When the takeover cannot be read, those in every other Device's
+//!   Stores;
 //! - those in this Vault that do not read whole from a pack found damaged,
 //!   and are not recorded lost yet (ADR 0029).
 //!
 //! What is damaged is read before the write that records the step, as others
-//! wait for the Catalog then. More may be found damaged in between, so
-//! [`Doubtful::uncounted`] tells nothing in the write when anything was: it is
-//! read again first.
+//! wait for the Catalog then. More may be found damaged in between. A Version
+//! found so by itself is left out too in the write. Which Versions a pack found
+//! so costs is not known there, so [`Doubtful::uncounted`] tells nothing then:
+//! it is read again first, [`TRIES`] times at most, as packs may go on being
+//! found, and then no Copy in this Vault is counted on.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fridrive_catalog::{
     Catalog, ContentsIn, DeviceId, Devices, Placement, StoreId, StoreKind, StoreRecord, Stores,
     VersionId, View,
 };
-use fridrive_vault::Vault;
+use fridrive_vault::{Finds, Vault};
 
 use crate::takeover;
 
 /// How many Versions are read from the Catalog at a time.
 const AT_ONCE: u32 = 5_000;
+
+/// How often at most a step is judged; the last time tells in any case.
+pub(crate) const TRIES: u32 = 3;
 
 /// What this Device knew of damage in its Vault when it was read.
 #[derive(Debug)]
@@ -40,8 +45,8 @@ pub(crate) struct Doubtful {
     home: PathBuf,
     /// The Versions this Vault does not hold whole.
     damaged: HashSet<VersionId>,
-    /// `Vault::finds`, and what it was before `damaged` was read.
-    finds: (Arc<AtomicU64>, u64),
+    /// `Vault::finds`, and their count before `damaged` was read.
+    finds: (Arc<Finds>, u64),
 }
 
 impl Doubtful {
@@ -54,7 +59,7 @@ impl Doubtful {
         home: &Path,
     ) -> Result<Doubtful, String> {
         let finds = lock(vault).finds();
-        let before = finds.load(Ordering::SeqCst);
+        let before = finds.count();
         Ok(Doubtful {
             this,
             home: home.to_owned(),
@@ -76,15 +81,21 @@ impl Doubtful {
     }
 
     /// The Copies not to count on as the Catalog is in `view`. `None` once
-    /// more was found damaged since this was read: read it again.
-    pub(crate) fn uncounted(&self, view: &View) -> Result<Option<Uncounted<'_>>, String> {
+    /// another pack was found damaged since this was read: read it again; or,
+    /// if this is the `last` try, none in this Vault is one to count on.
+    pub(crate) fn uncounted(
+        &self,
+        view: &View,
+        last: bool,
+    ) -> Result<Option<Uncounted<'_>>, String> {
         let (finds, before) = &self.finds;
-        if finds.load(Ordering::SeqCst) != *before {
+        let since = finds.since(*before);
+        if since.pack && !last {
             return Ok(None);
         }
         let stores = view.read(Stores).map_err(|e| e.to_string())?;
-        let in_doubt: HashSet<StoreId> = match takeover::read(&self.home) {
-            Ok(Some(pending)) if !pending.typed => {
+        let mut in_doubt: HashSet<StoreId> = match takeover::read(&self.home) {
+            Ok(Some(pending)) => {
                 let current = view.read(Devices).map_err(|e| e.to_string())?;
                 let lost = pending.unconfirmed(&current);
                 let brought: Vec<StoreId> =
@@ -94,16 +105,21 @@ impl Doubtful {
                     .map(|s| s.store)
                     .collect()
             }
-            Ok(_) => HashSet::new(),
+            Ok(None) => HashSet::new(),
             Err(_) => (stores.iter())
                 .filter(|s| s.kind.device() != self.this)
                 .map(|s| s.store)
                 .collect(),
         };
+        let vault = vault_of(&stores, self.this);
+        if since.pack {
+            in_doubt.extend(vault);
+        }
         Ok(Some(Uncounted {
             in_doubt,
-            vault: vault_of(&stores, self.this),
+            vault,
             damaged: &self.damaged,
+            since: since.versions.into_iter().map(VersionId).collect(),
         }))
     }
 }
@@ -112,15 +128,18 @@ impl Doubtful {
 pub(crate) struct Uncounted<'a> {
     /// The Stores of which none counts.
     in_doubt: HashSet<StoreId>,
-    /// This Device's, in which those of `damaged` do not.
+    /// This Device's, in which those of `damaged` and `since` do not.
     vault: Option<StoreId>,
     damaged: &'a HashSet<VersionId>,
+    /// Those found so after `damaged` was read.
+    since: HashSet<VersionId>,
 }
 
 impl Uncounted<'_> {
     /// Takes these out of the Copies of `placement` that count.
     pub(crate) fn leave_out(&self, placement: &mut Placement) {
-        let damaged = self.damaged.contains(&placement.version);
+        let version = &placement.version;
+        let damaged = self.damaged.contains(version) || self.since.contains(version);
         (placement.stores)
             .retain(|s| !self.in_doubt.contains(s) && !(damaged && self.vault == Some(*s)));
     }
