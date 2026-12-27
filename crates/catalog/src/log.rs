@@ -568,8 +568,8 @@ pub(crate) fn frontier(db: &Connection) -> Result<Frontier> {
 /// told this log holds of the Devices `theirs` names, never more than it
 /// says: of its own ops, all; of every other Device's, those held before the
 /// first of `removals` was taken in, or, where more, those it `handed` over.
-/// Ops are never deleted, so their rowids say in what order they were taken
-/// in.
+/// Without `removals`, it is just what it says, so it learns nothing. Ops
+/// are never deleted, so their rowids say in what order they were taken in.
 pub(crate) fn frontier_for_removed(
     db: &Connection,
     asker: DeviceId,
@@ -577,6 +577,9 @@ pub(crate) fn frontier_for_removed(
     handed: &Frontier,
     theirs: &Frontier,
 ) -> Result<Frontier> {
+    if removals.is_empty() {
+        return Ok(theirs.clone());
+    }
     let mut first = i64::MAX;
     for (device, seq) in removals {
         let at: i64 = db.query_row(
@@ -625,7 +628,7 @@ pub(crate) fn handed_over(
         };
         let mut other_way = *n > held(db, device)?;
         for op in run {
-            if op.seq != *n + 1 {
+            if op.seq.checked_sub(1) != Some(*n) {
                 continue;
             }
             if !other_way {

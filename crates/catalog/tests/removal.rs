@@ -1311,4 +1311,11 @@ async fn a_removed_device_is_told_the_same_whichever_removal_counts() {
     send(d, a).await;
     assert!(a.catalog.read(Removed).unwrap().contains(&c.key.device()));
     assert_eq!(told(a, b), before);
+    // One not removed, as when its approval stopped counting: only what it
+    // says itself.
+    let mut said = a.catalog.frontier().unwrap().to_bytes();
+    for device in said[8..].chunks_mut(40) {
+        device[32..].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    assert_eq!(told(a, a).to_bytes(), said);
 }
