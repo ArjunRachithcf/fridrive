@@ -864,6 +864,17 @@ fn kept_check(kept: &Path, store: &str) -> u64 {
     checks[store]
 }
 
+/// `kept_check` in the file of an Agent new to the Store, once it wrote it: it
+/// does when it starts to put into the Store, before any check.
+async fn first_kept_check(kept: &Path, store: &str) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !kept.exists() {
+        assert!(Instant::now() < deadline, "no time of a check was kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    kept_check(kept, store)
+}
+
 #[tokio::test]
 async fn a_proton_check_that_could_not_list_counts_as_not_done() {
     let dirs = dirs();
@@ -6204,7 +6215,7 @@ impl Unread {
         let kept = self.home.join("checked-stores.json");
         let store = store_of(&self.home, true).to_string();
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut last = kept_check(&kept, &store);
+        let mut last = first_kept_check(&kept, &store).await;
         let mut done = 0;
         while done < n {
             assert!(Instant::now() < deadline, "only {done} checks count");
