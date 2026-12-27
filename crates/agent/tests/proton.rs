@@ -4488,9 +4488,16 @@ async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
             .unwrap()
             .len()
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        assert!(!holders(&dirs.home)[0].contains(&b_vault));
+    // Hearing that A's Copy is taken as lost too before A records it again, B
+    // records its own again meanwhile: it lets that go once A has.
+    let let_go = || !holders(&dirs.home)[0].contains(&b_vault);
+    let mut since = Instant::now();
+    let deadline = since + Duration::from_secs(60);
+    while since.elapsed() < Duration::from_secs(5) {
+        if !let_go() {
+            since = Instant::now();
+        }
+        assert!(Instant::now() < deadline, "B's Copy is the person's now");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(held(), 1, "held for S still");
@@ -4498,7 +4505,7 @@ async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
     drop(b);
     let _b = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_HOLD_MS", "1000")]).await;
     until("B's Vault forgets it", || held() == 0).await;
-    assert!(!holders(&dirs.home)[0].contains(&b_vault));
+    assert!(let_go());
 }
 
 /// B, whose disk is nearly full, holds two Versions it let go of for S, asleep.
