@@ -202,6 +202,49 @@ fn a_version_is_doubted_only_while_a_damaged_pack_may_newly_cost_it() {
     assert!(vault.take_doubted().is_empty(), "mended");
 }
 
+/// Told apart without the Vault: which Versions lean on a damaged pack, and
+/// that anything new was found.
+#[test]
+fn many_versions_are_checked_in_a_pack_without_the_vault() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path(), &LIBRARY_KEY).unwrap();
+    let (x, y, n, whole) = given_pack(&mut vault);
+    let key = vault.new_file_key().unwrap();
+    let z = written(&mut vault, &key, &noise(150_000, 9));
+    let finds = vault.finds();
+    let mut before = finds.load(Ordering::SeqCst);
+    let mut new = || {
+        let was = std::mem::replace(&mut before, finds.load(Ordering::SeqCst));
+        was != before
+    };
+    let reads = |vault: &Vault| {
+        let mut pack = vault.in_pack(n).unwrap();
+        [&x, &y, &z].map(|v| pack.reads_whole(v).unwrap())
+    };
+    assert_eq!(reads(&vault), [true, true, true]);
+
+    damage(dir.path(), n, 10);
+    assert_eq!(reads(&vault), [false, true, true]);
+    assert!(!new(), "nothing is kept of it");
+    assert!(read(&vault, &x).is_err());
+    assert!(new(), "a pack found damaged");
+    assert!(read(&vault, &x).is_err());
+    assert!(!new(), "known already");
+    vault.doubt(id_of(&y)).unwrap();
+    assert!(new(), "a Version doubted");
+    vault.lost_for(n, &[id_of(&x)]).unwrap();
+    assert!(new(), "one kept lost");
+    vault.lost_for(n, &[id_of(&x)]).unwrap();
+    vault.doubt(id_of(&x)).unwrap();
+    assert!(!new(), "known already");
+
+    std::fs::remove_file(pack_path(dir.path(), n)).unwrap();
+    assert_eq!(reads(&vault), [false, false, true]);
+    std::fs::write(pack_path(dir.path(), n), &whole).unwrap();
+    assert_eq!(reads(&vault), [true, true, true]);
+}
+
 #[test]
 fn a_read_that_fails_for_a_passing_reason_finds_nothing_damaged() {
     use std::os::unix::fs::PermissionsExt;

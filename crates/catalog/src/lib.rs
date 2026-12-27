@@ -952,6 +952,34 @@ impl sealed::Run for HeldIn {
     }
 }
 
+/// The content of each Version with a Copy that counts in `store`, by
+/// Version, `limit` at a time and none before `after`: read in parts, the
+/// Catalog is let go between them.
+pub struct ContentsIn {
+    pub store: StoreId,
+    pub after: Option<VersionId>,
+    pub limit: u32,
+}
+
+impl Query for ContentsIn {}
+
+impl sealed::Run for ContentsIn {
+    type Output = Vec<(VersionId, Vec<u8>)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, Vec<u8>)>> {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT versions.id, versions.content FROM versions
+             CROSS JOIN copies ON copies.version = versions.id AND copies.store = ?1
+             WHERE versions.id > ?2 AND copies.held = 1 AND copies.mapped = 1 AND {REACHED}
+             ORDER BY versions.id LIMIT ?3"
+        ))?;
+        let after = self.after.map_or(Vec::new(), |v| v.0.to_vec());
+        let rows = stmt.query_map(params![self.store.0.as_slice(), after, self.limit], |r| {
+            Ok((VersionId(r.get(0)?), r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// The Stores holding a Copy that counts of each Version of a File (see
 /// `Placement::stores`), a retired Store left out; a Version no Store
 /// holds is left out too. Of one File only, where `Placements` reads the
@@ -2355,6 +2383,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Wakes its listener after the Catalog changes, through `changes`. Writes
 /// made while the listener is busy wake it once, so it never falls behind:
 /// it re-reads what it needs each time it wakes.
+#[derive(Debug)]
 pub struct Changes(tokio::sync::watch::Receiver<()>);
 
 impl Changes {
@@ -2362,6 +2391,11 @@ impl Changes {
     /// Returns `false` once the Catalog is gone.
     pub async fn next(&mut self) -> bool {
         self.0.changed().await.is_ok()
+    }
+
+    /// Whether nothing was recorded since this was made or last woke.
+    pub fn none(&self) -> bool {
+        matches!(self.0.has_changed(), Ok(false))
     }
 }
 

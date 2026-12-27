@@ -293,10 +293,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileId, HeldIn, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
-    LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, RecordedBy,
-    Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions, View,
-    Waiting,
+    Catalog, Changes, DeviceId, Fact, FileId, HeldIn, Job, JobId, JobKind, JobProgress, Jobs,
+    KeptInVaults, LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements,
+    RecordedBy, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
+    View, Waiting,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_protocol::{Pinned, PinnedWhy};
@@ -309,7 +309,7 @@ use tokio::sync::{Notify, oneshot, watch};
 
 use crate::backoff::Retries;
 use crate::catalog_copies::CatalogCopies;
-use crate::doubtful::Doubtful;
+use crate::doubtful::{Doubtful, each_held};
 use crate::folders::Folders;
 use crate::forget::{self, ThisDevice};
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
@@ -557,7 +557,7 @@ pub fn start(
             reach_every,
             retiring: Retiring::from_env(),
             noticed_at: None,
-            only_copy: HashSet::new(),
+            only_copy: HashMap::new(),
             reached_at: None,
             waiting: None,
             failed: Vec::new(),
@@ -996,6 +996,38 @@ impl Shared {
         }
     }
 
+    /// Of how many Versions `store` holds the only Copy to count on
+    /// (`Doubtful`); with `retire`, `store` is retired if of none, in the
+    /// write that tells it.
+    fn only_copies(&self, store: StoreId, retire: bool) -> Result<u64, String> {
+        loop {
+            let doubtful = Doubtful::read(&self.catalog, &self.vault, self.device, &self.home)?;
+            let tell = |view: &View| {
+                let Some(uncounted) = doubtful.uncounted(view)? else {
+                    return Ok((Vec::new(), None));
+                };
+                let mut placements = view.read(Placements).map_err(|e| e.to_string())?;
+                (placements.iter_mut()).for_each(|p| uncounted.leave_out(p));
+                let only = only_copies(&placements, store);
+                let facts = match retire && only == 0 {
+                    true => vec![Fact::StoreRetired { store }],
+                    false => Vec::new(),
+                };
+                Ok::<_, String>((facts, Some(only)))
+            };
+            let told = match retire {
+                true => tokio::runtime::Handle::current()
+                    .block_on(self.catalog.decide(Origin::Automatic, tell))
+                    .map_err(|e| e.to_string())??,
+                false => self.catalog.look(tell)?.1,
+            };
+            // Else more was found damaged since it was read.
+            if let Some(only) = told {
+                return Ok(only);
+            }
+        }
+    }
+
     /// `version`, when this Vault holds every chunk of it, each read,
     /// decrypted and checked against its id, the chunk list against the
     /// Version's tag. The Vault is let go between chunks, so saves go on.
@@ -1371,8 +1403,9 @@ struct Mover {
     /// time their warning counts.
     noticed_at: Option<Instant>,
     /// Stores due to be retired that are kept, as they hold the only Copy
-    /// of a Version, so that is said once.
-    only_copy: HashSet<StoreId>,
+    /// of a Version, each with what that was told from: said once, and told
+    /// again only once that changed.
+    only_copy: HashMap<StoreId, ToldFrom>,
     /// When the disks were last asked whether they are usable; `None`
     /// until the first time.
     reached_at: Option<Instant>,
@@ -3345,37 +3378,35 @@ impl Mover {
                 }
                 Some(Due::Retire) => {}
             }
-            let doubtful =
-                Doubtful::of(&shared.catalog, &shared.vault, shared.device, &shared.home);
-            let doubtful = match doubtful {
-                Ok(doubtful) => doubtful,
+            let from = match ToldFrom::now(&shared) {
+                Ok(from) => from,
+                Err(e) => {
+                    eprintln!("fridrive-agent: cannot read the Vault's damaged packs: {e}");
+                    continue;
+                }
+            };
+            if (self.only_copy.get(&id)).is_some_and(|before| before.is_still(&from)) {
+                continue;
+            }
+            match shared.only_copies(id, false) {
+                Ok(0) => {}
+                Ok(only) => {
+                    health.holds_only(id, only);
+                    if self.only_copy.insert(id, from).is_none() {
+                        eprintln!(
+                            "fridrive-agent: alert: Store {id} is not retired on its own, as \
+                             it holds the only Copy of {only} Versions"
+                        );
+                    }
+                    continue;
+                }
                 Err(e) => {
                     eprintln!("fridrive-agent: cannot tell which Copies are there: {e}");
                     continue;
                 }
-            };
-            let only = |view: &View| {
-                let mut placements = view.read(Placements)?;
-                (placements.iter_mut()).for_each(|p| doubtful.leave_out(p));
-                Ok::<_, fridrive_catalog::Error>(only_copies(&placements, id))
-            };
-            let only_now = match shared.catalog.look(only) {
-                Ok(only) => only,
-                Err(e) => {
-                    eprintln!("fridrive-agent: cannot read the Copies: {e}");
-                    continue;
-                }
-            };
-            health.holds_only(id, only_now);
-            if only_now > 0 {
-                if self.only_copy.insert(id) {
-                    eprintln!(
-                        "fridrive-agent: alert: Store {id} is not retired on its own, as it \
-                         holds the only Copy of {only_now} Versions"
-                    );
-                }
-                continue;
             }
+            health.holds_only(id, 0);
+            self.only_copy.remove(&id);
             // Looked at once more, as a disk plugged in while the Agent
             // was stopped is not known to be back until it is. After the
             // only-Copy check, so a Store kept for that is not asked again
@@ -3390,21 +3421,12 @@ impl Mover {
                 Err(_) => {}
             }
             // Told again as it is written: reaching for it can take long, and
-            // another Device or Store may have been removed meanwhile.
-            let retire = |view: &View| {
-                let facts = match only(view)? {
-                    0 => vec![Fact::StoreRetired { store: id }],
-                    _ => Vec::new(),
-                };
-                let done = !facts.is_empty();
-                Ok((facts, done))
-            };
-            let recorded = tokio::runtime::Handle::current()
-                .block_on((shared.catalog).decide(Origin::Automatic, retire));
-            match recorded.and_then(|made| made) {
+            // meanwhile another Device or Store may have been removed, or a
+            // Copy here found damaged.
+            match shared.only_copies(id, true) {
                 // Said at the next look.
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(1..) => {}
+                Ok(0) => {
                     eprintln!(
                         "fridrive-agent: retired Store {id}, not reached since {since}; its \
                          Copies are made again elsewhere"
@@ -3418,26 +3440,41 @@ impl Mover {
     }
 }
 
+/// What it was told from that a Store holds the only Copy of a Version, so it
+/// is told again only once that changed.
+struct ToldFrom {
+    catalog: Changes,
+    damaged: Vec<fridrive_vault::Damaged>,
+    takeover: Result<Option<crate::takeover::Pending>, String>,
+}
+
+impl ToldFrom {
+    /// As it is now, before it is read for the telling.
+    fn now(shared: &Shared) -> Result<ToldFrom, String> {
+        Ok(ToldFrom {
+            catalog: shared.catalog.changes(),
+            damaged: (lock(&shared.vault).damaged()).map_err(|e| e.to_string())?,
+            takeover: crate::takeover::read(&shared.home),
+        })
+    }
+
+    /// Whether nothing changed until `now`. Damage nothing has found is not
+    /// known, and more found since would only keep the Store the more.
+    fn is_still(&self, now: &ToldFrom) -> bool {
+        self.catalog.none() && self.damaged == now.damaged && self.takeover == now.takeover
+    }
+}
+
 /// Every Version whose Copy counts in the Vault `store`, as the Catalog
 /// records it.
-pub(crate) fn held_in_vault(
+fn held_in_vault(
     catalog: &Catalog,
     store: StoreId,
 ) -> Result<Vec<(VersionId, fridrive_vault::Version)>, String> {
-    let placements = catalog.read(Placements).map_err(|e| e.to_string())?;
-    let mut by_file: HashMap<FileId, Vec<VersionId>> = HashMap::new();
-    for p in (placements.iter()).filter(|p| p.stores.contains(&store)) {
-        by_file.entry(p.file).or_default().push(p.version);
-    }
     let mut held = Vec::new();
-    for (file, ids) in by_file {
-        let versions = catalog.read(Versions(file)).map_err(|e| e.to_string())?;
-        for version in ids {
-            if let Ok(content) = vault_version(&versions, version) {
-                held.push((version, content));
-            }
-        }
-    }
+    each_held(catalog, store, |version, content| {
+        held.push((version, content))
+    })?;
     Ok(held)
 }
 

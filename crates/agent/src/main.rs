@@ -53,7 +53,7 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use doubtful::Doubtful;
+use doubtful::Uncounted;
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
@@ -1863,27 +1863,23 @@ impl Agent {
         // Why this Device's own takeover cannot be read, if so: the code may
         // still be a joining Device's, which needs none of it (#225).
         let mut unreadable = None;
-        let doubtful = match &seen {
-            Some(_) => self.doubtful().await?,
-            None => Doubtful::default(),
-        };
+        if seen.is_some() {
+            let asked_with = |a: &link::Asking| {
+                link::digits(&a.code) == link::digits(&code)
+                    && request.as_ref().is_none_or(|id| a.id == *id)
+            };
+            // One no longer asking is refused below.
+            if let Some(asking) = self.asking(asked_with).await? {
+                self.judged(false, |this, view, uncounted| {
+                    let cost = cost_of_joining(view, this, &asking, uncounted)?;
+                    at_most_as_seen(&seen, &cost)?;
+                    Ok((Vec::new(), ()))
+                })
+                .await?;
+            }
+        }
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
-            // One no longer asking is refused as that below.
-            Some(library)
-                if seen.is_some()
-                    && let Some(asking) =
-                        (library.links.asking_to_join().into_iter()).find(|a| {
-                            link::digits(&a.code) == link::digits(&code)
-                                && request.as_ref().is_none_or(|id| a.id == *id)
-                        })
-                    && let cost = (library.catalog).look(|view| {
-                        cost_of_joining(view, library.device, &asking, &doubtful)
-                    })?
-                    && at_most_as_seen(&seen, &cost).is_err() =>
-            {
-                return Err(changed_since());
-            }
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() && request.is_none() => {
@@ -2165,31 +2161,63 @@ impl Agent {
         })
     }
 
-    /// The Copies a step nothing undoes is judged without. Read before the
-    /// Library is held for the step, as it may read packs.
-    async fn doubtful(&self) -> Result<Doubtful, RpcError> {
-        let reading = match self.library.lock().await.as_ref() {
-            Some(library) => library.doubtful(),
-            None => return Err(no_library()),
-        };
-        reading.await.map_err(internal)
+    /// Has `work` judge a step nothing undoes, or say what one costs, by the
+    /// Copies left without those this Device has cause to think are not there
+    /// or not whole; and records the Facts it gives, in that very write, if
+    /// `records`. What is damaged is read before the Library is held for it,
+    /// and again when more was found since. `work` runs with the Catalog held.
+    async fn judged<T>(
+        &self,
+        records: bool,
+        work: impl Fn(DeviceId, &View, &Uncounted) -> Result<(Vec<Fact>, T), RpcError>,
+    ) -> Result<T, RpcError> {
+        loop {
+            let reading = match self.library.lock().await.as_ref() {
+                Some(library) => library.doubtful(),
+                None => return Err(no_library()),
+            };
+            let doubtful = reading.await.map_err(internal)?;
+            wait_for_test("FRIDRIVE_TEST_JUDGE_WAIT_FILE").await;
+            let library = self.library.lock().await;
+            let library = library.as_ref().ok_or_else(no_library)?;
+            let work = |view: &View| match doubtful.uncounted(view).map_err(internal)? {
+                Some(uncounted) => {
+                    work(library.device, view, &uncounted).map(|(facts, done)| (facts, Some(done)))
+                }
+                None => Ok((Vec::new(), None)),
+            };
+            let done = match records {
+                true => decide(&library.catalog, work).await?,
+                false => library.catalog.look(work)?.1,
+            };
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// The request to join that `is` picks, if it still waits.
+    async fn asking(
+        &self,
+        is: impl Fn(&link::Asking) -> bool,
+    ) -> Result<Option<link::Asking>, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        Ok((library.links.asking_to_join().into_iter()).find(is))
     }
 
     /// Removes the Device named by its key or the start of it, at least
     /// `REMOVAL_START` characters long, as nothing undoes it (#223).
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveDevice { device, seen } = parse(params)?;
-        let doubtful = self.doubtful().await?;
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let removed = decide(&library.catalog, |view| {
-            let removed = removable(view, library.device, &device)?;
-            let cost = cost_of_device(view, removed, &doubtful)?;
+        let remove = |this, view: &View, uncounted: &Uncounted| {
+            let removed = removable(view, this, &device)?;
+            let cost = cost_of_device(view, removed, uncounted)?;
             at_most_as_seen(&seen, &cost)?;
             let facts = library::removal(view, removed).map_err(internal)?;
             Ok((facts, removed))
-        })
-        .await?;
+        };
+        let removed = self.judged(true, remove).await?;
         to_value(DeviceRemoved {
             device: removed.to_string(),
         })
@@ -2223,12 +2251,9 @@ impl Agent {
             seen,
         } = parse(params)?;
         let folder = as_recorded(&named);
-        let doubtful = self.doubtful().await?;
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let removed = decide(&library.catalog, |view| {
+        let retire = |_, view: &View, uncounted: &Uncounted| {
             let (id, place, device) = removable_store(view, &named, &folder)?;
-            let cost = cost_of_store(view, id, &doubtful)?;
+            let cost = cost_of_store(view, id, uncounted)?;
             at_most_as_seen(&seen, &cost)?;
             if cost.versions_lost > 0 && !lost {
                 let versions_lost = cost.versions_lost;
@@ -2266,8 +2291,8 @@ impl Agent {
                 versions_lost: cost.versions_lost,
             };
             Ok((vec![Fact::StoreRetired { store: id }], removed))
-        })
-        .await?;
+        };
+        let removed = self.judged(true, retire).await?;
         to_value(removed)
     }
 
@@ -2279,36 +2304,36 @@ impl Agent {
             CostOf::Store(store) => as_recorded(store),
             _ => PathBuf::new(),
         };
-        let doubtful = self.doubtful().await?;
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let (catalog, this) = (&library.catalog, library.device);
-        let cost = match of {
-            CostOf::Device(device) => {
-                let of =
-                    |view: &View| cost_of_device(view, removable(view, this, &device)?, &doubtful);
-                catalog.look(of)
-            }
-            CostOf::Store(store) => {
-                let of = |view: &View| {
-                    let (id, ..) = removable_store(view, &store, &folder)?;
-                    cost_of_store(view, id, &doubtful)
-                };
-                catalog.look(of)
-            }
+        let asking = match &of {
             CostOf::Joining(request) => {
-                let asking = (library.links.asking_to_join().into_iter())
-                    .find(|a| a.id == request)
-                    .ok_or_else(|| {
-                        rpc_error(
-                            RpcError::NOT_FOUND,
-                            Reason::NoSuchJoinRequest,
-                            "no such request to join is waiting",
-                        )
-                    })?;
-                catalog.look(|view| cost_of_joining(view, this, &asking, &doubtful))
+                let asking = self.asking(|a| a.id == *request).await?;
+                Some(asking.ok_or_else(|| {
+                    rpc_error(
+                        RpcError::NOT_FOUND,
+                        Reason::NoSuchJoinRequest,
+                        "no such request to join is waiting",
+                    )
+                })?)
             }
-        }?;
+            _ => None,
+        };
+        let cost = |this, view: &View, uncounted: &Uncounted| {
+            let cost = match (&of, &asking) {
+                (CostOf::Device(device), _) => {
+                    cost_of_device(view, removable(view, this, device)?, uncounted)
+                }
+                (CostOf::Store(store), _) => {
+                    let (id, ..) = removable_store(view, store, &folder)?;
+                    cost_of_store(view, id, uncounted)
+                }
+                (CostOf::Joining(_), asking) => {
+                    let asking = asking.as_ref().expect("found above");
+                    cost_of_joining(view, this, asking, uncounted)
+                }
+            };
+            Ok((Vec::new(), cost?))
+        };
+        let cost = self.judged(false, cost).await?;
         to_value(cost)
     }
 
@@ -3388,8 +3413,8 @@ fn seen_as(step: &Costing, cost: &Cost) -> Result<String, RpcError> {
     ))
 }
 
-fn cost_of_device(view: &View, device: DeviceId, doubtful: &Doubtful) -> Result<Cost, RpcError> {
-    let mut cost = without_device(view, device, doubtful)?;
+fn cost_of_device(view: &View, device: DeviceId, uncounted: &Uncounted) -> Result<Cost, RpcError> {
+    let mut cost = without_device(view, device, uncounted)?;
     let step = Costing {
         removes_device: Some(device.to_string()),
         ..Costing::default()
@@ -3398,7 +3423,7 @@ fn cost_of_device(view: &View, device: DeviceId, doubtful: &Doubtful) -> Result<
     Ok(cost)
 }
 
-fn cost_of_store(view: &View, store: StoreId, doubtful: &Doubtful) -> Result<Cost, RpcError> {
+fn cost_of_store(view: &View, store: StoreId, uncounted: &Uncounted) -> Result<Cost, RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     // Those in a removed Device's Store count nowhere, but are lost with it
     // all the same.
@@ -3407,7 +3432,7 @@ fn cost_of_store(view: &View, store: StoreId, doubtful: &Doubtful) -> Result<Cos
         .map(|(version, _)| version)
         .collect();
     let this = |s: &StoreRecord| s.store == store;
-    let mut cost = without(view, &stores, this, this, &unreached, None, doubtful)?;
+    let mut cost = without(view, &stores, this, this, &unreached, None, uncounted)?;
     let step = Costing {
         removes_store: Some(store.to_string()),
         ..Costing::default()
@@ -3421,10 +3446,10 @@ fn cost_of_joining(
     view: &View,
     this: DeviceId,
     asking: &link::Asking,
-    doubtful: &Doubtful,
+    uncounted: &Uncounted,
 ) -> Result<Cost, RpcError> {
     let mut cost = match asking.replaces {
-        Some(old) => without_device(view, old, doubtful)?,
+        Some(old) => without_device(view, old, uncounted)?,
         None => Cost::default(),
     };
     let stores = view.read(Stores).map_err(internal)?;
@@ -3453,7 +3478,7 @@ fn joining_mark(
 pub(crate) fn without_device(
     view: &View,
     device: DeviceId,
-    doubtful: &Doubtful,
+    uncounted: &Uncounted,
 ) -> Result<Cost, RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     let its = |s: &StoreRecord| s.kind.device() == device;
@@ -3469,7 +3494,7 @@ pub(crate) fn without_device(
         its,
         &HashSet::new(),
         Some(device),
-        doubtful,
+        uncounted,
     )?;
     let others: Vec<StoreId> = (stores.iter())
         .filter(|s| its(s) && !is_vault(s))
@@ -3486,7 +3511,7 @@ pub(crate) fn without_device(
 /// or out of reach, when no Copy that counts is left without these Stores
 /// (`Placement::left_without`); and so is one that `device`, once removed, can
 /// tell no Copy of any more, as this Device did not hear of any yet. The Copies
-/// `doubtful` are none of those left (#390).
+/// `left_out` are none of those left (#390).
 fn without(
     view: &View,
     stores: &[StoreRecord],
@@ -3494,7 +3519,7 @@ fn without(
     gone: impl Fn(&StoreRecord) -> bool,
     unreached: &HashSet<VersionId>,
     device: Option<DeviceId>,
-    doubtful: &Doubtful,
+    left_out: &Uncounted,
 ) -> Result<Cost, RpcError> {
     let rule = view.read(LibraryRule).map_err(internal)?;
     let devices = view.read(Devices).map_err(internal)?;
@@ -3527,7 +3552,7 @@ fn without(
         };
         let copies = held_in(&uncounted);
         let spared = copies == 0 && !untold(&placement)?;
-        doubtful.leave_out(&mut placement);
+        left_out.leave_out(&mut placement);
         if is_short(&placement) {
             short_before.insert(placement.file);
         }

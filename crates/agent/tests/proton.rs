@@ -4224,6 +4224,58 @@ async fn a_device_removed_leaves_no_copy_in_a_vault_that_waits_for_the_code() {
     assert_eq!((cost.versions_lost, cost.versions_unreached), (0, 0));
 }
 
+/// Nor do Copies on a disk of the lost Device count, that no recovery was given
+/// and no running Device may reach. Told so, the person may retire the Store
+/// all the same (#390).
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_copy_on_a_lost_devices_disk() {
+    let dirs = dirs();
+    let a = start(&dirs.home, &dirs.cli).await;
+    let mut a_client = a.client().await;
+    a_client.init().await.unwrap();
+    a_client.confirm_phrase().await.unwrap();
+    a_client.add_store(&dirs.disk, true).await.unwrap();
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    let three = Rule {
+        min_copies: 3,
+        ..TWO_COPIES
+    };
+    a_holds_one_file(&dirs, &a, three).await;
+    let key: [u8; 32] = std::fs::read(dirs.home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&dirs.home)).await != [3] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(a);
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r_home = dirs.home.with_file_name("recovered");
+    let r = start(&r_home, &dirs.cli).await;
+    let mut client = r.client().await;
+    let from = [FOLDER.to_owned()];
+    let recovered = client.recover_from(&phrase, &[], &from).await.unwrap();
+    assert!(recovered.takeover.is_some());
+    let [proton, disk] = [true, false].map(|proton| store_of(&r_home, proton).to_string());
+
+    // The Store the takeover brings here is counted on for the disk; the disk
+    // is not for that Store.
+    let cost = client.cost(&CostOf::Store(disk)).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (1, 0));
+    let cost = client.cost(&CostOf::Store(proton)).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (1, 1));
+    let error = rpc_error(client.remove_store(FOLDER, false).await.unwrap_err());
+    assert_eq!(error.reason(), Reason::OnlyCopies);
+    let removed = client.remove_store(FOLDER, true).await.unwrap();
+    assert_eq!((removed.copies_lost, removed.versions_lost), (1, 1));
+}
+
 /// What a damaged takeover file is left as.
 const TORN: &[u8] = b"{\"code\":\"123";
 
@@ -5218,6 +5270,67 @@ async fn an_agent_stopped_during_the_last_look_before_retiring_a_store_does_not_
     every_version_has(&dirs.home, 2, 2).await;
 }
 
+/// Nor is one retired for a Copy here found damaged during that look (#390).
+#[tokio::test]
+async fn a_store_whose_other_copy_is_found_damaged_during_the_last_look_is_not_retired() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_REACH_MS", "100"),
+        ("FRIDRIVE_RETIRE_MS", "5000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "5000"),
+    ];
+    let agent = start_with(&dirs.home, &dirs.cli, &env).await;
+    let mut client = agent.client().await;
+    needing_proton(&mut client).await;
+    let given = given_to_proton(&mut client, &dirs, 1).await;
+    let slow = last_look_waits(&mut client, &dirs).await;
+    given.damaged(&mut client, &dirs).await;
+    last_look_fails(&dirs, slow);
+    status_until(&mut client, |s| {
+        assert_eq!(s.unreached, None, "retired: {:?}", s.alerts);
+        (s.alerts.iter())
+            .any(|a| a.kind == AlertKind::StoreUnreached && a.data.only_copies == Some(1))
+    })
+    .await;
+    let retired = catalog(&dirs.home).read(RetiredStores).unwrap();
+    assert!(retired.is_empty());
+}
+
+/// Puts Proton Drive out of reach, as a put finds, until it is about to be
+/// retired; then has the last look at it wait. Returns what holds it up.
+async fn last_look_waits(client: &mut Client, dirs: &Dirs) -> [&'static str; 3] {
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    let own = dirs.home.with_file_name("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("new.pdf"), b"new").unwrap();
+    client.add(&own).await.unwrap();
+    status_until(client, |s| {
+        s.alerts.iter().any(|a| a.kind == AlertKind::StoreRetiring)
+    })
+    .await;
+    let slow = ["hold", "hang", "hang-download"];
+    for held in slow {
+        std::fs::write(dirs.account.join(held), b"").unwrap();
+    }
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    let before = calls(dirs).len();
+    until("the last look", || {
+        (calls(dirs)[before..].iter())
+            .any(|c| c.starts_with("filesystem download") && c.contains("/fridrive-store "))
+    })
+    .await;
+    slow
+}
+
+/// Has the last look `slow` holds up fail after all.
+fn last_look_fails(dirs: &Dirs, slow: [&str; 3]) {
+    std::fs::write(dirs.account.join("fail-download"), b"fridrive-store").unwrap();
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    for held in slow {
+        std::fs::remove_file(dirs.account.join(held)).unwrap();
+    }
+}
+
 /// The last look before a Store is retired can take long: a Device removed
 /// meanwhile may leave it the only Copy, and then it stays (#390).
 #[tokio::test]
@@ -5241,38 +5354,12 @@ async fn a_store_left_the_only_copy_during_the_last_look_is_not_retired() {
     let a_id = this_device(&mut a.client().await).await;
     drop(a);
 
-    // Out of reach, as a put finds, until it is about to be retired; then the
-    // last look waits.
-    std::fs::write(dirs.account.join("offline"), b"").unwrap();
-    let own = dirs.home.with_file_name("own");
-    std::fs::create_dir(&own).unwrap();
-    std::fs::write(own.join("new.pdf"), b"new").unwrap();
-    client.add(&own).await.unwrap();
-    status_until(&mut client, |s| {
-        s.alerts.iter().any(|a| a.kind == AlertKind::StoreRetiring)
-    })
-    .await;
-    let slow = ["hold", "hang", "hang-download"];
-    for held in slow {
-        std::fs::write(dirs.account.join(held), b"").unwrap();
-    }
-    std::fs::remove_file(dirs.account.join("offline")).unwrap();
-    let before = calls(&dirs).len();
-    until("the last look", || {
-        (calls(&dirs)[before..].iter())
-            .any(|c| c.starts_with("filesystem download") && c.contains("/fridrive-store "))
-    })
-    .await;
+    let slow = last_look_waits(&mut client, &dirs).await;
     let cost = client.cost(&CostOf::Device(a_id.clone())).await.unwrap();
     assert_eq!((cost.copies, cost.versions_unreached), (1, 0));
     client.remove_device(&a_id).await.unwrap();
 
-    // It fails after all.
-    std::fs::write(dirs.account.join("fail-download"), b"fridrive-store").unwrap();
-    std::fs::write(dirs.account.join("offline"), b"").unwrap();
-    for held in slow {
-        std::fs::remove_file(dirs.account.join(held)).unwrap();
-    }
+    last_look_fails(&dirs, slow);
     status_until(&mut client, |s| {
         assert_eq!(s.unreached, None, "retired: {:?}", s.alerts);
         (s.alerts.iter())

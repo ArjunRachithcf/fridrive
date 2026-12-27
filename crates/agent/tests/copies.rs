@@ -1207,6 +1207,47 @@ async fn a_store_away_for_long_is_not_retired_on_its_own_for_a_damaged_copy() {
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(copies(&home), vec![2, 2, 2]);
+
+    // The Vault's pack reads whole after all: nothing keeps the Store any more,
+    // though not a change was recorded.
+    std::fs::write(&in_vault, &whole).unwrap();
+    copies_are(&home, &[1, 1, 1]).await;
+}
+
+/// Damage found once the Copies left were looked at, and before the Store is
+/// retired, is seen all the same (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_copy_found_damaged_just_before() {
+    let (_root, home, watched, disk) = dirs();
+    let held = home.with_file_name("held");
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
+    envs.push(("FRIDRIVE_TEST_JUDGE_WAIT_FILE", held.to_str().unwrap()));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    unplug(&disk);
+    std::fs::write(&held, b"").unwrap();
+    let mut other = agent.client().await;
+    let named = disk.to_str().unwrap().to_owned();
+    let retiring = tokio::spawn(async move { other.remove_store(&named, false).await });
+    let waiting = home.with_file_name("held.waiting");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !waiting.exists() {
+        assert!(Instant::now() < deadline, "never looked at the Copies left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    damage_under_every_version(&in_vault, &whole);
+    let out = home.with_file_name("out");
+    assert!(client.get(&contents[0].0, &out).await.is_err());
+    std::fs::remove_file(&held).unwrap();
+    match retiring.await.unwrap() {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.reason(), Reason::OnlyCopies),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(copies(&home), vec![2, 2, 2]);
 }
 
 /// Lets two of the three Versions of a pack that cannot be read go, and a
