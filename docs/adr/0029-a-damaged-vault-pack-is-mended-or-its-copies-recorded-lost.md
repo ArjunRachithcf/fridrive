@@ -47,6 +47,7 @@ A closed pack in this Device's Vault can be damaged on its disk: a bad sector, a
 - A copy in Proton Drive that is itself short, of a pack not left unmended, as while a disk is away for a week, is downloaded again after an hour, two, four and so on: about five more downloads in all than of one damaged at its length (#254).
 - Every damaged pack waiting to be mended, and what waits on a pack whole again, are looked up at each look at the disks: two queries of the index.
 - `AlertKind::VaultDamaged` and the new `AlertData` fields read as `other` and nothing to a client before them, so the protocol version did not change for them (ADR 0026).
+- Before a step nothing undoes, removing a Device or retiring a Store, the Versions this Vault holds are read again from its packs found damaged, and one that does not read whole, or cannot be told now, is none of the Copies left, though its loss is not recorded yet (#390). That costs one look at every held Version, only while a pack is found damaged. Damage nothing has found is not known there either.
 
 ## Considered Options
 

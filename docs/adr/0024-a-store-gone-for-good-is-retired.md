@@ -34,7 +34,7 @@ Why these numbers:
 
 What counts as unseen: the Store failing and not found there. A disk that is full or takes no writes still has its marker read, and a Store listed whole, such as a Proton Store that lists but takes no uploads (its quota full), is there too: each is seen and never retired on its own. A Proton Store that cannot be listed, a lapsed sign-in included, is unseen, as FriDrive cannot tell it from one gone. Only the Device that reaches a Store judges it: another Device cannot tell an unplugged disk from one gone, and a Store of a Device that is away waits for that Device (P4) or for the user.
 
-**A Store holding the only Copy of a Version is never retired on its own.** Its Alert says so and points to `fri store remove --lost`.
+**A Store holding the only Copy of a Version is never retired on its own.** Its Alert says so and points to `fri store remove --lost`. That is asked again in the write that retires it, as the last look at the Store can take long. For this and for `fri store remove`, a Copy this Device has cause to think is gone or damaged is not another Copy, though it still counts (#390): one in the Vault of a Device taken as lost while a takeover waits (ADR 0023), and one in this Vault that does not read whole from a pack found damaged (ADR 0029).
 
 ### A Store whose Device was removed is taken over (#127)
 

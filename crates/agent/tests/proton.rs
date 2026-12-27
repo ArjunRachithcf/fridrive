@@ -4174,6 +4174,56 @@ async fn a_recovered_device_releases_no_kept_copy_while_its_takeover_waits() {
     held_by(&r_home, &[proton]).await;
 }
 
+/// What the Copies left would be is told as if the code were typed back: the
+/// Vault of a Device taken as lost may be gone, so its Copy is no reason to
+/// give up the only one that is there for sure (#390).
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_copy_in_a_vault_that_waits_for_the_code() {
+    let dirs = dirs();
+    let (r, r_home, _, _) = recovered_from_lost_a(&dirs, TWO_COPIES).await;
+    let mut r_client = r.client().await;
+    let proton = store_of(&r_home, true);
+    assert_eq!(holders(&r_home)[0].len(), 2, "A's Vault still counts");
+    // Nor is it while nothing tells which Devices were taken as lost.
+    for torn in [false, true] {
+        if torn {
+            std::fs::write(r_home.join("takeover"), TORN).unwrap();
+        }
+        let of = CostOf::Store(proton.to_string());
+        let cost = r_client.cost(&of).await.unwrap();
+        assert_eq!((cost.copies, cost.versions_lost), (1, 1), "torn: {torn}");
+        let error = rpc_error(r_client.remove_store(FOLDER, false).await.unwrap_err());
+        assert_eq!(error.reason(), Reason::OnlyCopies);
+        assert!(holders(&r_home)[0].contains(&proton));
+    }
+}
+
+/// So it is for a Device removed, until the Device whose Vault holds the
+/// other Copy approves this one, and so shows that it runs (#390).
+#[tokio::test]
+async fn a_device_removed_leaves_no_copy_in_a_vault_that_waits_for_the_code() {
+    let dirs = dirs();
+    let (a, c, r_home, r, _) = recovered_while_two_run(&dirs).await;
+    let (mut c_client, mut r_client) = (c.client().await, r.client().await);
+    let a_id = this_device(&mut a.client().await).await;
+    let c_vault = vault_of(&r_home, &this_device(&mut c_client).await);
+    assert_eq!(sorted_holders(&r_home)[0].len(), 2);
+    assert!(holders(&r_home)[0].contains(&c_vault));
+    // A's Store holds the one Copy, C's Vault the other.
+    let of = CostOf::Device(a_id);
+    let cost = r_client.cost(&of).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (1, 0));
+    assert_eq!((cost.versions_unreached, cost.files_unreached), (1, 1));
+
+    let ticket = c_client.invite().await.unwrap().ticket;
+    let code = r_client.join(&ticket).await.unwrap().code;
+    c_client.approve(&code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    assert!(r_client.status().await.unwrap().takeover.is_some());
+    let cost = r_client.cost(&of).await.unwrap();
+    assert_eq!((cost.versions_lost, cost.versions_unreached), (0, 0));
+}
+
 /// What a damaged takeover file is left as.
 const TORN: &[u8] = b"{\"code\":\"123";
 
@@ -5166,6 +5216,71 @@ async fn an_agent_stopped_during_the_last_look_before_retiring_a_store_does_not_
     }
     let _agent = start(&dirs.home, &dirs.cli).await;
     every_version_has(&dirs.home, 2, 2).await;
+}
+
+/// The last look before a Store is retired can take long: a Device removed
+/// meanwhile may leave it the only Copy, and then it stays (#390).
+#[tokio::test]
+async fn a_store_left_the_only_copy_during_the_last_look_is_not_retired() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_REACH_MS", "100"),
+        ("FRIDRIVE_RETIRE_MS", "5000"),
+        ("FRIDRIVE_RETIRE_NOTICE_MS", "5000"),
+    ];
+    let (_, a, b) = two_devices(&dirs, &env).await;
+    let mut client = b.client().await;
+    client.add_proton_store(FOLDER).await.unwrap();
+    let rule = Rule {
+        min_copies: 2,
+        media: 1,
+        offsite: 1,
+    };
+    a_holds_one_file(&dirs, &a, rule).await;
+    every_version_has(&dirs.home, 1, 2).await;
+    let a_id = this_device(&mut a.client().await).await;
+    drop(a);
+
+    // Out of reach, as a put finds, until it is about to be retired; then the
+    // last look waits.
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    let own = dirs.home.with_file_name("own");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("new.pdf"), b"new").unwrap();
+    client.add(&own).await.unwrap();
+    status_until(&mut client, |s| {
+        s.alerts.iter().any(|a| a.kind == AlertKind::StoreRetiring)
+    })
+    .await;
+    let slow = ["hold", "hang", "hang-download"];
+    for held in slow {
+        std::fs::write(dirs.account.join(held), b"").unwrap();
+    }
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    let before = calls(&dirs).len();
+    until("the last look", || {
+        (calls(&dirs)[before..].iter())
+            .any(|c| c.starts_with("filesystem download") && c.contains("/fridrive-store "))
+    })
+    .await;
+    let cost = client.cost(&CostOf::Device(a_id.clone())).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (1, 0));
+    client.remove_device(&a_id).await.unwrap();
+
+    // It fails after all.
+    std::fs::write(dirs.account.join("fail-download"), b"fridrive-store").unwrap();
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    for held in slow {
+        std::fs::remove_file(dirs.account.join(held)).unwrap();
+    }
+    status_until(&mut client, |s| {
+        assert_eq!(s.unreached, None, "retired: {:?}", s.alerts);
+        (s.alerts.iter())
+            .any(|a| a.kind == AlertKind::StoreUnreached && a.data.only_copies == Some(1))
+    })
+    .await;
+    let retired = catalog(&dirs.home).read(RetiredStores).unwrap();
+    assert!(retired.is_empty());
 }
 
 #[tokio::test]

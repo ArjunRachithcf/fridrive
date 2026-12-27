@@ -9,9 +9,10 @@
 //! Unseen means failing and not found there: a disk that is full or takes
 //! no writes is still found, its marker read, and so is a Store listed
 //! whole, such as Proton Drive with no room left (`Health::store_seen`);
-//! neither is retired on its own. A Store holding the only Copy of a Version is
-//! not retired on its own either; `fri status` says so, and the user may
-//! retire it with `fri store remove --lost`.
+//! neither is retired on its own. A Store holding the only Copy of a
+//! Version, those `doubtful` not counted on, is not retired on its own
+//! either; `fri status` says so, and the user may retire it with
+//! `fri store remove --lost`.
 
 use std::time::Duration;
 

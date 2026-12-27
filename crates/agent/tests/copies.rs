@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use fridrive_catalog::{
     Catalog, Db, DeviceKey, Fact, LibraryId, Origin, Placements, SystemClock, VersionId, Versions,
 };
-use fridrive_protocol::{Alert, AlertKind, Client, Rule, socket_path};
+use fridrive_protocol::{
+    Alert, AlertKind, Client, ClientError, CostOf, Reason, Rule, StoreEntry, socket_path,
+};
 
 struct RunningAgent {
     child: Child,
@@ -1117,6 +1119,94 @@ async fn a_loss_for_an_unmended_pack_that_cannot_be_recorded_is_recorded_soon_af
 
     std::fs::remove_file(&failing).unwrap();
     copies_are(&home, &[1, 1, 2]).await;
+}
+
+/// Refused as the Store at `disk` holds the only Copy of `lost` Versions, and
+/// said so before.
+async fn only_copies_in(client: &mut Client, disk: &Path, lost: u64) {
+    let named = disk.to_str().unwrap();
+    let cost = client.cost(&CostOf::Store(named.into())).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_lost), (3, lost));
+    match client.remove_store(named, false).await {
+        Err(ClientError::Rpc(e)) => {
+            assert_eq!(e.reason(), Reason::OnlyCopies);
+            assert_eq!(e.data.unwrap().versions, Some(lost));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A Copy in this Vault known not to read whole, and not recorded lost yet, is
+/// no reason to give up the Store that holds the whole one (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_damaged_copy_not_recorded_lost_yet() {
+    let (_root, home, watched, disk) = dirs();
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    // The Copies in the Vault read whole: the disk may go.
+    let of = CostOf::Store(disk.to_str().unwrap().into());
+    assert_eq!(client.cost(&of).await.unwrap().versions_lost, 0);
+    // Away, so nothing mends the pack.
+    unplug(&disk);
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    let out = home.with_file_name("out");
+    assert!(client.get(&contents[0].0, &out).await.is_err());
+    assert_eq!(vault_damaged_alert(&mut client).await.data.lost, Some(2));
+    assert_eq!(copies(&home), vec![2, 2, 2]);
+    only_copies_in(&mut client, &disk, 2).await;
+    assert_eq!(copies(&home), vec![2, 2, 2]);
+}
+
+/// Nor is one in a pack found damaged that nothing read since it was damaged
+/// further, which would count for up to an hour more (#390).
+#[tokio::test]
+async fn a_store_is_not_retired_for_a_copy_in_a_damaged_pack_nothing_read_since() {
+    let (_root, home, watched, disk) = dirs();
+    let (agent, _, in_vault, whole) = an_unmended_pack(&home, &watched, &disk, &MENDING).await;
+    let mut client = agent.client().await;
+    only_copies_in(&mut client, &disk, 1).await;
+    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    only_copies_in(&mut client, &disk, 2).await;
+}
+
+/// Nor is a Store away for long retired on its own for one: the Alert says
+/// what it holds alone (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_store_away_for_long_is_not_retired_on_its_own_for_a_damaged_copy() {
+    let (_root, home, watched, disk) = dirs();
+    let mut envs = MENDING.to_vec();
+    envs.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", home.to_str().unwrap()));
+    envs.push(("FRIDRIVE_RETIRE_MS", "3000"));
+    envs.push(("FRIDRIVE_RETIRE_NOTICE_MS", "2000"));
+    let agent = start_with(&home, &envs).await;
+    let mut client = agent.client().await;
+    let (contents, in_vault, whole) =
+        three_versions_in_a_given_pack(&mut client, &home, &watched, &disk).await;
+    unplug(&disk);
+    damage_under_every_version(&in_vault, &whole);
+    let out = home.with_file_name("out");
+    assert!(client.get(&contents[0].0, &out).await.is_err());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = client.status().await.unwrap();
+        let there = |s: &fridrive_protocol::StoreStatus| matches!(&s.kind, StoreEntry::LocalDisk { path } if *path == disk);
+        assert!(status.stores.iter().any(there), "retired: {status:#?}");
+        let kept = (status.alerts.iter()).find(|a| a.kind == AlertKind::StoreUnreached);
+        if let Some(alert) = kept {
+            assert_eq!(alert.data.only_copies, Some(3));
+            break;
+        }
+        assert!(Instant::now() < deadline, "no Alert: {:?}", status.alerts);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(copies(&home), vec![2, 2, 2]);
 }
 
 /// Lets two of the three Versions of a pack that cannot be read go, and a

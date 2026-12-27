@@ -43,6 +43,7 @@ Two questions:
   - Adding a waiting Store's place (`fri store add --proton`) while its Device is current is refused, as for any current Device's Store (ADR 0022 P3), so it cannot get round the code.
   - Once that Device is removed (`fri devices remove`), adding the place takes the Store over at once (#127). The code is not needed then. A removal is a signed statement that the Device is gone for good: its Vault is counted lost and it stops once it sees the removal. That answers the question the code asks, for that Device.
 - **With releases (ADR 0022, #139).** While a takeover waits, the recovered Device releases no Copy kept in its Vault. The Rule there still counts Copies in Vaults that may be gone and in Stores no running Device may reach, and a release must not lean on them. If the takeover file cannot be read, nothing is released either. Releases resume once the takeover ends.
+- **With removals (#390).** While a takeover waits, what removing a Device or retiring a Store costs is counted as if the code were typed back: the Copies in the Vaults of the Devices taken as lost that have not approved are none of those left, though the Rule still counts them. So a Store whose only other Copies are there is refused as holding the only one, and is not retired on its own. A removal is not held back, as removing a lost Device is how a wait may end. Copies in the Proton Stores waiting are counted on: this Device read them there, and the code takes them over. If the takeover file cannot be read, no other Device's Vault is counted on.
 
 ## Considered Options
 

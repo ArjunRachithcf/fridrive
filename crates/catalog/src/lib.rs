@@ -2867,23 +2867,29 @@ impl Catalog {
         Ok(Receipt { facts: n })
     }
 
-    /// Records each of `versions` gone from the Vault `store`, as
+    /// Records each Version `still` gives gone from the Vault `store`, as
     /// `Fact::CopyLost`, only while its Copy there is still kept as a last
-    /// resort (`KeptInVaults`), checked in the same write: a Copy the
-    /// person got since (`Fact::CopyGot`) stays, whatever the plan to
-    /// release it was made from (ADR 0022).
-    pub async fn release(&self, store: StoreId, versions: &[VersionId]) -> Result<()> {
-        if versions.is_empty() {
-            return Ok(());
-        }
-        let writes = (versions.iter())
-            .map(|&version| Write::IfKept {
-                version,
-                store,
-                lost: true,
-            })
-            .collect();
-        self.write(writes).map(drop)
+    /// resort (`KeptInVaults`). Both are checked in the same write, `still`
+    /// reading the Catalog as it finds it: a Copy the person got since
+    /// (`Fact::CopyGot`) stays, and so does one needed again, as once a Device
+    /// or a Store was removed, whatever the plan to release it was made from
+    /// (ADR 0022, #390).
+    pub async fn release(
+        &self,
+        store: StoreId,
+        still: impl FnOnce(&View) -> Result<Vec<VersionId>>,
+    ) -> Result<()> {
+        let made = self.write_from(|view| {
+            let writes = (still(view)?.into_iter())
+                .map(|version| Write::IfKept {
+                    version,
+                    store,
+                    lost: true,
+                })
+                .collect();
+            Ok((writes, ()))
+        })?;
+        made.map(drop)
     }
 
     /// Records that the person got the Copy of `version` in the Vault

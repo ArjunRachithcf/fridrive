@@ -135,6 +135,7 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
 use crate::about::{About, Told};
+use crate::doubtful::{self, Doubtful};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
@@ -935,6 +936,7 @@ impl Links {
             library_key,
             shared,
             links: links.clone(),
+            home: home.to_owned(),
         };
         tokio::spawn(serving.run(endpoint));
         tokio::spawn(links.clone().keep_in_sync(woke));
@@ -1890,6 +1892,8 @@ struct Serving {
     library_key: [u8; 32],
     shared: Arc<Shared>,
     links: Links,
+    /// Where the Library is kept.
+    home: PathBuf,
 }
 
 impl Serving {
@@ -2176,13 +2180,21 @@ impl Serving {
             Ok(Err(e)) => return Err(lost(&e)),
             Err(_) => return Err(lost(&"it did not take the Library in time")),
         }
+        let doubtful = match replaces {
+            Some(_) => {
+                let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
+                let this = self.links.device();
+                doubtful::now(catalog, vault, this, self.home.clone()).await?
+            }
+            None => Doubtful::default(),
+        };
         let approved = |view: &View| {
             let mut facts = vec![Fact::DeviceApproved { device }];
             let Some(old) = replaces else {
                 return Ok((facts, None));
             };
             // As the one approving saw it, removed already or not.
-            let cost = crate::without_device(view, old).map_err(|e| e.message)?;
+            let cost = crate::without_device(view, old, &doubtful).map_err(|e| e.message)?;
             let removed = view.read(Removed).map_err(|e| e.to_string())?;
             if !removed.contains(&old) {
                 facts.extend(crate::library::removal(view, old)?);
