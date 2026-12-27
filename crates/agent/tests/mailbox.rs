@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fridrive_catalog::DeviceKey;
 use fridrive_protocol::{Client, FailingKind, HeldBack, Rule, Status, SyncStatus, socket_path};
 
 struct RunningAgent {
@@ -798,6 +799,22 @@ fn split(name: &str) -> (&str, &str) {
     (parts.next().unwrap(), parts.next().unwrap())
 }
 
+/// The tag of the Device in `home`, as letters to it and from it are named.
+fn tag_of(home: &Path) -> String {
+    let key = |name: &str| -> [u8; 32] {
+        (std::fs::read(home.join("keys").join(name)).unwrap())
+            .try_into()
+            .unwrap()
+    };
+    let device = DeviceKey::from_bytes(&key("device.key")).device();
+    let tags = blake3::derive_key("fridrive 2026 mailbox tag", &key("library.key"));
+    let tag = blake3::keyed_hash(&tags, &device.0);
+    tag.as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn in_sync_since(seen: &SyncStatus, ms: u64) -> bool {
     seen.failing.is_none() && seen.last_sync_ms.is_some_and(|last| last >= ms)
 }
@@ -856,9 +873,9 @@ async fn a_device_joining_writes_letters_only_to_the_device_it_joined_through() 
     );
 
     // A and C write each other letters, and B, which never reached C,
-    // writes C some: C is the one Device two others write to. C, still
-    // joining, writes to A alone, even once B has been unreached long
-    // enough to be written to.
+    // writes C some. C, still joining, writes to A alone, even once B has
+    // been unreached long enough to be written to. A and B may write to each
+    // other too, should a Link between them stall.
     let letters = || {
         let mut to_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (name, _) in s.letters() {
@@ -870,27 +887,21 @@ async fn a_device_joining_writes_letters_only_to_the_device_it_joined_through() 
         }
         to_of
     };
-    let written_by_two = |to_of: &BTreeMap<String, BTreeSet<String>>| {
-        let tags: BTreeSet<&String> = to_of.values().flatten().collect();
-        (tags.into_iter())
-            .filter(|tag| to_of.values().filter(|to| to.contains(*tag)).count() == 2)
-            .cloned()
-            .collect::<Vec<String>>()
-    };
+    let [a_tag, b_tag, c_tag] = [&s.a, &s.b, &s.c].map(|d| tag_of(&d.home));
     wait_until("A and B write to C, and C writes", async || {
         let to_of = letters();
-        matches!(&written_by_two(&to_of)[..], [c] if to_of.contains_key(c))
+        let writes_to_c = |from| to_of.get(from).is_some_and(|to| to.contains(&c_tag));
+        writes_to_c(&a_tag) && writes_to_c(&b_tag) && to_of.contains_key(&c_tag)
     })
     .await;
     tokio::time::sleep(Duration::from_secs(8)).await;
     let to_of = letters();
-    let [c_tag] = &written_by_two(&to_of)[..] else {
-        panic!("C wrote to B: {to_of:?}");
-    };
-    assert_eq!(to_of[c_tag].len(), 1, "C wrote to B: {to_of:?}");
+    assert_eq!(
+        to_of[&c_tag],
+        BTreeSet::from([a_tag]),
+        "C wrote to B: {to_of:?}"
+    );
     // Nor does C read B's letters meanwhile: they wait in the Store.
-    let a_tag = to_of[c_tag].first().unwrap();
-    let b_tag = (to_of.keys()).find(|t| *t != c_tag && *t != a_tag).unwrap();
     let in_store = s.in_store();
     for (name, _) in s.letters() {
         if split(&name) == (c_tag.as_str(), b_tag.as_str()) {
