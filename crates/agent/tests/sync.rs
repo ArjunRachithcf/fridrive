@@ -114,8 +114,10 @@ fn paths(files: &[FileEntry]) -> Vec<&Path> {
     files.iter().map(|f| f.path.as_path()).collect()
 }
 
+/// Waits until `done`, for a minute at most: an Agent gives up a Link that
+/// stands still after 30 seconds, then syncs again.
 async fn wait_until(what: &str, done: impl AsyncFnMut() -> bool) {
-    wait_within(Duration::from_secs(30), what, done).await;
+    wait_within(Duration::from_secs(60), what, done).await;
 }
 
 async fn wait_within(within: Duration, what: &str, mut done: impl AsyncFnMut() -> bool) {
