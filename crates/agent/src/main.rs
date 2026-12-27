@@ -61,6 +61,7 @@ use fridrive_catalog::{
     StoreRecord, Stores, Summary, Unreachable, Unreached, VersionId, Versions, View, Waiting,
 };
 use fridrive_planner::{Snapshot, holders_passed_over, released};
+use health::StoresHealth;
 use library::{Confirm, Library, phrase_check};
 use operations::{Calls, Op};
 
@@ -241,8 +242,10 @@ impl Agent {
             short_of_rule(library, of, pages::Take::Page(SHORT_LISTED), None)?;
         let short = short.items;
         let (health, takeover) = self.health(library).map_err(internal)?;
+        // Read once, so the Alerts and the Stores say the same (#401).
+        let doing = library.health.stores();
         let alerts = self
-            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)
+            .alerts(library, &stores, &doing, rule, unmeetable.as_ref(), now_ms)
             .map_err(internal)?;
         to_value(Status {
             alerts,
@@ -255,7 +258,7 @@ impl Agent {
             versions: summary.versions,
             health: health.health,
             syncs: syncs(library, devices),
-            stores: self.stores_now(library, stores, now_ms)?,
+            stores: self.stores_now(library, stores, &doing, now_ms)?,
             rule: rule.map(rule_of),
             unmeetable,
             rule_catching_up,
@@ -383,7 +386,7 @@ impl Agent {
         let library = library.as_ref().ok_or_else(no_library)?;
         let stores = library.catalog.read(Stores).map_err(internal)?;
         to_value(StoreList {
-            stores: self.stores_now(library, stores, now_ms())?,
+            stores: self.stores_now(library, stores, &library.health.stores(), now_ms())?,
             // Taken with the Library held, as `status` takes it.
             events_seq: self.events_seq.load(Ordering::SeqCst),
             events_run: self.events_run.clone(),
@@ -399,8 +402,16 @@ impl Agent {
         let rule = library.catalog.read(LibraryRule).map_err(internal)?;
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        let doing = library.health.stores();
         let alerts = self
-            .alerts(library, &stores, rule, unmeetable.as_ref(), now_ms())
+            .alerts(
+                library,
+                &stores,
+                &doing,
+                rule,
+                unmeetable.as_ref(),
+                now_ms(),
+            )
             .map_err(internal)?;
         to_value(AlertList {
             alerts,
@@ -476,6 +487,7 @@ impl Agent {
         &self,
         library: &Library,
         stores: Vec<StoreRecord>,
+        doing: &StoresHealth,
         now_ms: u64,
     ) -> Result<Vec<StoreStatus>, RpcError> {
         let stores = listed(library, stores).map_err(internal)?;
@@ -492,7 +504,7 @@ impl Agent {
             })
             .collect();
         let mut statuses = self
-            .store_statuses(library, stores, &jobs, now_ms, |s| {
+            .store_statuses(library, stores, doing, &jobs, now_ms, |s| {
                 own_disk(library, s, vault_disk.as_deref())
             })
             .map_err(internal)?;
@@ -511,6 +523,7 @@ impl Agent {
         &self,
         library: &Library,
         stores: &[StoreRecord],
+        doing: &StoresHealth,
         rule: Option<fridrive_catalog::Rule>,
         unmeetable: Option<&Unmeetable>,
         now_ms: u64,
@@ -519,7 +532,7 @@ impl Agent {
         let mut alerts: Vec<Alert> = (stores.iter())
             .filter(|s| s.kind.device() == library.device)
             .filter_map(|s| {
-                let failing = library.health.alert(s.store)?;
+                let failing = doing.alert(s.store)?;
                 let store = match &s.kind {
                     StoreKind::Vault { .. } => "this Device's Vault".to_owned(),
                     kind => store_name(kind),
@@ -545,7 +558,7 @@ impl Agent {
                 .filter(|s| s.kind.device() == library.device)
                 .filter(|s| !matches!(s.kind, StoreKind::Vault { .. }))
                 .filter_map(|s| {
-                    let (since_ms, why) = library.health.catalog_alert(s.store)?;
+                    let (since_ms, why) = doing.catalog_alert(s.store)?;
                     Some(Alert {
                         id: format!("catalog_copy_failing:{}", s.store),
                         kind: AlertKind::CatalogCopyFailing,
@@ -566,7 +579,7 @@ impl Agent {
             (stores.iter())
                 .filter(|s| s.kind.device() == library.device)
                 .filter_map(|s| {
-                    let unchecked = library.health.unchecked_alert(s.store)?;
+                    let unchecked = doing.unchecked_alert(s.store)?;
                     let copies = match unchecked.copies {
                         1 => "1 Copy".to_owned(),
                         n => format!("{n} Copies"),
@@ -593,7 +606,7 @@ impl Agent {
                     })
                 }),
         );
-        alerts.extend(retiring_alerts(library, stores, now_ms)?);
+        alerts.extend(retiring_alerts(library, stores, doing, now_ms)?);
         // Only this Device reads its own Vault.
         if let Some(damaged) = library.health.vault_damaged() {
             let mending = match damaged.unmended {
@@ -647,6 +660,7 @@ impl Agent {
         &self,
         library: &Library,
         stores: Vec<StoreRecord>,
+        doing: &StoresHealth,
         jobs: &[fridrive_catalog::Job],
         now_ms: u64,
         mut own_disk: impl FnMut(&StoreRecord) -> bool,
@@ -686,8 +700,8 @@ impl Agent {
                         .count() as u64,
                     last_copy_ms: last_copies.get(&s.store).copied(),
                     // Only this Device knows how its own Stores do.
-                    failing: here.then(|| library.health.store(s.store)).flatten(),
-                    unchecked: here.then(|| library.health.unchecked(s.store)).flatten(),
+                    failing: here.then(|| doing.store(s.store)).flatten(),
+                    unchecked: here.then(|| doing.unchecked(s.store)).flatten(),
                     media,
                     offsite,
                     own_disk,
@@ -1123,7 +1137,7 @@ impl Agent {
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
         let added = stores.into_iter().filter(|s| s.store == store).collect();
         let store = self
-            .stores_now(library, added, now_ms())?
+            .stores_now(library, added, &library.health.stores(), now_ms())?
             .pop()
             .ok_or_else(|| internal("the Store added is not recorded"))?;
         to_value(StoreAdded {
@@ -2536,10 +2550,10 @@ fn minted_by_another(
 fn retiring_alerts(
     library: &Library,
     stores: &[StoreRecord],
+    doing: &StoresHealth,
     now_ms: u64,
 ) -> Result<Vec<Alert>, fridrive_catalog::Error> {
     let retiring = retire::Retiring::from_env();
-    let health = &library.health;
     let shown = shown_time;
     let mut alerts = Vec::new();
     let mut placements = None;
@@ -2549,10 +2563,10 @@ fn retiring_alerts(
             StoreKind::LocalDisk { path, .. } => path.display().to_string(),
             StoreKind::Proton { folder, .. } => folder.clone(),
         };
-        let Some(since) = health.unseen_since(s.store) else {
+        let Some(since) = doing.unseen_since(s.store) else {
             continue;
         };
-        let retire_ms = match retiring.due(Some(since), health.noticed(s.store), now_ms) {
+        let retire_ms = match retiring.due(Some(since), doing.noticed(s.store), now_ms) {
             None => continue,
             Some(retire::Due::Warn { retire_ms }) => retire_ms,
             Some(retire::Due::Retire) => {
