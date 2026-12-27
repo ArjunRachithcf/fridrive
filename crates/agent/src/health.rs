@@ -165,6 +165,14 @@ struct Outage {
     /// that it is to be retired (see `retire`); `None` while it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     noticed_ms: Option<u64>,
+    /// Of how many Versions it held the only Copy, when it was last due to be
+    /// retired, so was not; 0 if none, or never due.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    only_copies: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl From<Outage> for Failing {
@@ -547,6 +555,16 @@ impl Health {
         })
     }
 
+    /// `store`, due to be retired, holds the only Copy of `versions`
+    /// Versions.
+    pub fn holds_only(&self, store: StoreId, versions: u64) {
+        self.change(|kept| {
+            if let Some(o) = kept.stores.get_mut(&store.to_string()) {
+                o.only_copies = versions;
+            }
+        })
+    }
+
     /// Forgets every Store but `stores`, as those retired.
     pub fn keep_stores(&self, stores: &[StoreId]) {
         let keep: Vec<String> = stores.iter().map(StoreId::to_string).collect();
@@ -661,6 +679,12 @@ impl StoresHealth {
     pub fn noticed(&self, store: StoreId) -> Option<u64> {
         self.kept.stores.get(&store.to_string())?.noticed_ms
     }
+
+    /// Of how many Versions `store` holds the only Copy, as the Mover found
+    /// when it was last due to be retired: 0 if none, or never due.
+    pub fn only_copies(&self, store: StoreId) -> u64 {
+        (self.kept.stores.get(&store.to_string())).map_or(0, |o| o.only_copies)
+    }
 }
 
 impl Inner {
@@ -743,6 +767,7 @@ fn failed(outage: &mut Option<Outage>, kind: FailingKind, why: &str) -> bool {
                 put: false,
                 seen_ms: None,
                 noticed_ms: None,
+                only_copies: 0,
             });
             true
         }

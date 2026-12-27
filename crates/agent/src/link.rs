@@ -135,6 +135,7 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use tokio::sync::{oneshot, watch};
 
 use crate::about::{About, Told};
+use crate::doubtful::{Doubtful, TRIES};
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
@@ -935,6 +936,7 @@ impl Links {
             library_key,
             shared,
             links: links.clone(),
+            home: home.to_owned(),
         };
         tokio::spawn(serving.run(endpoint));
         tokio::spawn(links.clone().keep_in_sync(woke));
@@ -1890,6 +1892,8 @@ struct Serving {
     library_key: [u8; 32],
     shared: Arc<Shared>,
     links: Links,
+    /// Where the Library is kept.
+    home: PathBuf,
 }
 
 impl Serving {
@@ -2166,6 +2170,16 @@ impl Serving {
                  have been sent the Library key; join again from it"
             )
         };
+        // Read before the joining Device is asked anything, as it can take a
+        // while and that one waits only so long.
+        let read = || {
+            let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
+            Doubtful::read_async(catalog, vault, self.links.device(), self.home.clone())
+        };
+        let mut replaced = match replaces {
+            Some(old) => Some((old, read().await?)),
+            None => None,
+        };
         write_paced(send, &self.library_key)
             .await
             .map_err(|e| lost(&e))?;
@@ -2176,22 +2190,38 @@ impl Serving {
             Ok(Err(e)) => return Err(lost(&e)),
             Err(_) => return Err(lost(&"it did not take the Library in time")),
         }
-        let approved = |view: &View| {
-            let mut facts = vec![Fact::DeviceApproved { device }];
-            let Some(old) = replaces else {
-                return Ok((facts, None));
+        let mut tries = 0;
+        let cost = loop {
+            tries += 1;
+            crate::wait_for_test("FRIDRIVE_TEST_APPROVED_WAIT_FILE").await;
+            let approved = |view: &View| {
+                let mut facts = vec![Fact::DeviceApproved { device }];
+                let Some((old, doubtful)) = &replaced else {
+                    return Ok((facts, Some(None)));
+                };
+                let Some(uncounted) = doubtful.uncounted(view, tries == TRIES)? else {
+                    return Ok((Vec::new(), None));
+                };
+                // As the one approving saw it, removed already or not.
+                let cost = crate::without_device(view, *old, &uncounted).map_err(|e| e.message)?;
+                let removed = view.read(Removed).map_err(|e| e.to_string())?;
+                if !removed.contains(old) {
+                    facts.extend(crate::library::removal(view, *old)?);
+                    facts.extend(crate::library::name_carried(view, *old, device)?);
+                }
+                Ok::<_, String>((facts, Some(Some(cost))))
             };
-            // As the one approving saw it, removed already or not.
-            let cost = crate::without_device(view, old).map_err(|e| e.message)?;
-            let removed = view.read(Removed).map_err(|e| e.to_string())?;
-            if !removed.contains(&old) {
-                facts.extend(crate::library::removal(view, old)?);
-                facts.extend(crate::library::name_carried(view, old, device)?);
+            let made = self.catalog.decide(Origin::User, approved).await;
+            match made.map_err(|e| e.to_string())?? {
+                Some(cost) => break cost,
+                // Another pack was found damaged since it was read.
+                None => {
+                    if let Some((_, doubtful)) = &mut replaced {
+                        *doubtful = read().await?;
+                    }
+                }
             }
-            Ok::<_, String>((facts, Some(cost)))
         };
-        let cost =
-            (self.catalog.decide(Origin::User, approved).await).map_err(|e| e.to_string())??;
         // The joining Device holds its Library already: one that never
         // hears this learns it was approved at its first sync instead.
         if write_paced(send, b"in").await.is_ok() {

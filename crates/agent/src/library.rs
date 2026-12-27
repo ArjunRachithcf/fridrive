@@ -53,6 +53,7 @@ use tokio::sync::watch;
 use fridrive_vault::Vault;
 
 use crate::backoff::Retries;
+use crate::doubtful::Doubtful;
 use crate::folders::Folders;
 use crate::health::Health;
 use crate::link::Links;
@@ -584,6 +585,13 @@ impl Library {
     /// while a Device it took as lost may still approve this one.
     pub fn pending_takeover(&self) -> Result<Option<Pending>, String> {
         takeover::read(&self.home)
+    }
+
+    /// Reads which Copies a step nothing undoes must not count on.
+    /// The Library need not be held while it is awaited.
+    pub fn doubtful(&self) -> impl Future<Output = Result<Doubtful, String>> + use<> {
+        let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
+        Doubtful::read_async(catalog, vault, self.device, self.home.clone())
     }
 
     /// The Stores this Device reaches, besides its Vault. A Device that
@@ -1132,11 +1140,8 @@ fn waiting_in(catalog: &Catalog, this: DeviceId, pending: &Pending) -> Result<Ta
 /// typed back. A Device removed since had its Vault counted lost then; one
 /// that joined since is not among them.
 fn unconfirmed(catalog: &Catalog, pending: &Pending) -> Result<Vec<DeviceId>, String> {
-    let approved = pending.approved();
     let current = catalog.read(Devices).map_err(|e| e.to_string())?;
-    Ok((pending.lost().into_iter())
-        .filter(|device| current.contains(device) && !approved.contains(device))
-        .collect())
+    Ok(pending.unconfirmed(&current))
 }
 
 /// The Store that is `device`'s Vault, whose id is `vault`.

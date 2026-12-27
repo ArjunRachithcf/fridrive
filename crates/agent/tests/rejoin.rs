@@ -13,8 +13,8 @@ use fridrive_catalog::{
     Origin, SystemClock,
 };
 use fridrive_protocol::{
-    Approve, Client, ClientError, CostOf, Health, JoinCode, Next, ProblemKind, Reason, RpcError,
-    Rule, Status, StopKind, socket_path,
+    Approve, Client, ClientError, Cost, CostOf, Health, JoinCode, Next, ProblemKind, Reason,
+    RpcError, Rule, Status, StopKind, StoreEntry, StoreStatus, socket_path,
 };
 use fridrive_store::{LocalDisk, catalog_copies};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets::Empty};
@@ -538,6 +538,206 @@ async fn an_approval_says_what_the_device_replaced_cost_in_the_end() {
     let cost = approving.await.unwrap().unwrap().cost.unwrap();
     assert!(cost.unmeetable);
     assert_ne!(cost.seen, shown.seen);
+}
+
+/// A, which holds Files in its Vault that B's disk holds too, and B, which
+/// asks to join in its own place (`asked_beside_whole_copies`).
+struct Beside {
+    _root: tempfile::TempDir,
+    /// While it is there, B waits once it took the Library.
+    held: PathBuf,
+    /// While it is there, A waits before it records B approved.
+    approving: PathBuf,
+    /// Each File with A's pack of it, its own.
+    files: Vec<(PathBuf, PathBuf)>,
+    a: RunningAgent,
+    _b: RunningAgent,
+    approve: Approve,
+    shown: Cost,
+}
+
+impl Beside {
+    /// Damages A's Copy of the File `n`, and has a read find it so.
+    async fn damaged(&self, n: usize) {
+        let (file, pack) = &self.files[n];
+        let mut bytes = std::fs::read(pack).unwrap();
+        bytes[100] ^= 0xff;
+        std::fs::write(pack, &bytes).unwrap();
+        let out = pack.with_file_name("out");
+        let mut client = self.a.client().await;
+        assert!(client.get(file, &out).await.is_err());
+    }
+}
+
+/// Letting B in takes its disk out of reach, and is shown to leave every
+/// Version A's Copy. A never records one lost.
+async fn asked_beside_whole_copies(files: u64) -> Beside {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [
+        a_home,
+        b_home,
+        backup,
+        disk,
+        stick,
+        watched,
+        held,
+        approving,
+    ] = [
+        "a",
+        "b",
+        "backup",
+        "disk",
+        "stick",
+        "watched",
+        "held",
+        "approving",
+    ]
+    .map(|name| real.join(name));
+    for dir in [&disk, &stick, &watched] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let copies = |min_copies| Rule {
+        min_copies,
+        media: 1,
+        offsite: 0,
+    };
+    let at_once = [("FRIDRIVE_PACK_WAIT_MS", "0"), ("FRIDRIVE_RETRY_MS", "200")];
+    drop(two_devices(&a_home, &b_home).await);
+    let mut env = at_once.to_vec();
+    env.push(("FRIDRIVE_TEST_LOSS_UNRECORDED", real.to_str().unwrap()));
+    let waits = approving.to_str().unwrap();
+    env.push(("FRIDRIVE_TEST_APPROVED_WAIT_FILE", waits));
+    let a = start_with(&a_home, &env).await;
+    let b = start_with(&b_home, &at_once).await;
+    let mut client = a.client().await;
+    // The stick only has A close its pack: damage found in the one being
+    // filled is not kept (ADR 0029).
+    let mut on_b = b.client().await;
+    on_b.add_store(&disk, true).await.unwrap();
+    let stick = client.add_store(&stick, true).await.unwrap().unwrap();
+    let stick = stick.store.id;
+    client.set_rule(copies(3)).await.unwrap();
+    wait_until("A knows B's disk", async || {
+        let on_disk = |s: &StoreStatus| matches!(s.kind, StoreEntry::LocalDisk { .. });
+        let stores = status(&a).await.stores;
+        stores.iter().filter(|s| on_disk(s)).count() == 2
+    })
+    .await;
+    client.add(&watched).await.unwrap();
+    let old = device_of(&b_home);
+    let mut saved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for i in 1..=files {
+        let file = watched.join(format!("{i}.pdf"));
+        std::fs::write(&file, format!("{i} in A's Vault").repeat(100)).unwrap();
+        for of in [CostOf::Store(stick.clone()), CostOf::Device(old.clone())] {
+            wait_until("it holds the File", async || {
+                client.cost(&of).await.unwrap().copies == i
+            })
+            .await;
+        }
+        let mut packs = std::fs::read_dir(a_home.join("vault/packs"))
+            .unwrap()
+            .map(|pack| pack.unwrap().path())
+            .filter(|pack| saved.iter().all(|(_, known)| known != pack));
+        let pack = packs.next().unwrap();
+        assert!(packs.next().is_none(), "one pack for one File");
+        saved.push((file, pack));
+    }
+    client.set_rule(copies(2)).await.unwrap();
+    client.remove_store(&stick, false).await.unwrap();
+    drop((on_b, b));
+    copy(&b_home, &backup);
+    let b = start_with(&b_home, &at_once).await;
+    b.client().await.set_rule(copies(1)).await.unwrap();
+    wait_until("A holds B's Rule", async || rule(&a).await == Some(1)).await;
+    drop(b);
+    restore_catalog(&backup, &b_home);
+    std::fs::write(&held, b"").unwrap();
+    let env = [("FRIDRIVE_TEST_TAKEN_WAIT_FILE", held.to_str().unwrap())];
+    let b = start_with(&b_home, &env).await;
+    wait_until("B stops", async || {
+        status(&b).await.health == Health::Stopped
+    })
+    .await;
+    let ticket = client.invite().await.unwrap().ticket;
+    let asked = b.client().await.join(&ticket).await.unwrap();
+    let asking = status(&a).await.joins_asked.remove(0).id;
+    let shown = client.cost(&CostOf::Joining(asking)).await.unwrap();
+    assert_eq!((shown.copies, shown.versions_unreached), (files, 0));
+    Beside {
+        _root: root,
+        held,
+        approving,
+        files: saved,
+        a,
+        _b: b,
+        approve: Approve {
+            code: asked.code,
+            replacing: Some(old),
+            seen: Some(shown.seen.clone()),
+            request: None,
+        },
+        shown,
+    }
+}
+
+/// Nor is one let in to another's place at a cost seen before this Device's
+/// own Copy, the only other, was found damaged (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_device_is_not_let_in_for_another_once_the_copy_here_is_found_damaged() {
+    let t = asked_beside_whole_copies(1).await;
+    t.damaged(0).await;
+    let mut client = t.a.client().await;
+    let Err(ClientError::Rpc(refused)) = client.approve_as(t.approve).await else {
+        panic!("let in at a cost nobody saw");
+    };
+    assert_eq!(refused.reason(), Reason::ChangedSince);
+    assert_eq!(status(&t.a).await.devices, 2);
+}
+
+/// Found so only while the one joining took the Library, it is in what the
+/// approval says it cost in the end (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn an_approval_says_the_copy_here_was_found_damaged_meanwhile() {
+    let t = asked_beside_whole_copies(1).await;
+    let (mut client, approve) = (t.a.client().await, t.approve.clone());
+    let approving = tokio::spawn(async move { client.approve_as(approve).await });
+    let taken = t.held.with_file_name("held.waiting");
+    wait_until("B took the Library", async || taken.exists()).await;
+    t.damaged(0).await;
+    std::fs::remove_file(&t.held).unwrap();
+    let cost = approving.await.unwrap().unwrap().cost.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (1, 1));
+    assert_ne!(cost.seen, t.shown.seen);
+}
+
+/// While pack after pack is found damaged, the one joining is let in all the
+/// same after a few tries, and no Copy here is counted on in what it cost
+/// (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_device_is_let_in_though_packs_go_on_being_found_damaged() {
+    let t = asked_beside_whole_copies(4).await;
+    std::fs::write(&t.approving, b"").unwrap();
+    let (mut client, approve) = (t.a.client().await, t.approve.clone());
+    let approving = tokio::spawn(async move { client.approve_as(approve).await });
+    let taken = t.held.with_file_name("held.waiting");
+    wait_until("B took the Library", async || taken.exists()).await;
+    std::fs::remove_file(&t.held).unwrap();
+    let waiting = t.approving.with_file_name("approving.waiting");
+    for n in 0..3 {
+        wait_until("A is about to record it", async || waiting.exists()).await;
+        std::fs::remove_file(&waiting).unwrap();
+        t.damaged(n).await;
+        std::fs::write(&t.approving, b"once").unwrap();
+    }
+    let approved = tokio::time::timeout(Duration::from_secs(30), approving).await;
+    let approved = approved.expect("let in after three tries").unwrap();
+    let cost = approved.unwrap().cost.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (4, 4));
 }
 
 #[tokio::test]

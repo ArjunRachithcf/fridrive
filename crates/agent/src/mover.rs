@@ -262,7 +262,8 @@
 //! Such a Copy is released once the Rule is met without it (`released`),
 //! as a Remove download (ADR 0017): the planning side records it gone from
 //! this Vault, and the File is a Placeholder here again. Only a Copy its
-//! Job recorded is released, never one `fri get` brought, nor one of a
+//! Job recorded is released, only while the Rule is still met without it
+//! as that is written, never one `fri get` brought, nor one of a
 //! File at home here, which a folder this Device watches held.
 //!
 //! # Giving the Vault's space back
@@ -292,9 +293,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fridrive_catalog::{
-    Catalog, DeviceId, Fact, FileId, HeldIn, Job, JobId, JobKind, JobProgress, Jobs, KeptInVaults,
-    LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements, RecordedBy,
-    Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions, Waiting,
+    Catalog, Changes, DeviceId, Fact, FileId, HeldIn, Job, JobId, JobKind, JobProgress, Jobs,
+    KeptInVaults, LastHeard, Lease, LibraryRule, LostByAnother, Origin, Placement, Placements,
+    RecordedBy, Removed, StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, Versions,
+    View, Waiting,
 };
 use fridrive_planner::{Move, Snapshot, counted, plan, released};
 use fridrive_protocol::{Pinned, PinnedWhy};
@@ -307,6 +309,7 @@ use tokio::sync::{Notify, oneshot, watch};
 
 use crate::backoff::Retries;
 use crate::catalog_copies::CatalogCopies;
+use crate::doubtful::{Doubtful, each_held};
 use crate::folders::Folders;
 use crate::forget::{self, ThisDevice};
 use crate::get::{Here, download_path, fetch_for_transit, keep_in_vault, room_for};
@@ -554,7 +557,7 @@ pub fn start(
             reach_every,
             retiring: Retiring::from_env(),
             noticed_at: None,
-            only_copy: HashSet::new(),
+            only_copy: HashMap::new(),
             reached_at: None,
             waiting: None,
             failed: Vec::new(),
@@ -993,6 +996,35 @@ impl Shared {
         }
     }
 
+    /// Of how many Versions `store` holds the only Copy to count on
+    /// (`Doubtful`); with `retire`, `store` is retired if of none, in the
+    /// write that tells it. `None`, with nothing done, when another pack was
+    /// found damaged meanwhile: told once more at the next look, as what packs
+    /// cost is recorded on this same thread.
+    fn only_copies(&self, store: StoreId, retire: bool) -> Result<Option<u64>, String> {
+        let doubtful = Doubtful::read(&self.catalog, &self.vault, self.device, &self.home)?;
+        let runtime = tokio::runtime::Handle::current();
+        runtime.block_on(crate::wait_for_test("FRIDRIVE_TEST_ONLY_COPIES_WAIT_FILE"));
+        let tell = |view: &View| {
+            let Some(uncounted) = doubtful.uncounted(view, false)? else {
+                return Ok((Vec::new(), None));
+            };
+            let mut placements = view.read(Placements).map_err(|e| e.to_string())?;
+            (placements.iter_mut()).for_each(|p| uncounted.leave_out(p));
+            let only = only_copies(&placements, store);
+            let facts = match retire && only == 0 {
+                true => vec![Fact::StoreRetired { store }],
+                false => Vec::new(),
+            };
+            Ok::<_, String>((facts, Some(only)))
+        };
+        match retire {
+            true => (runtime.block_on(self.catalog.decide(Origin::Automatic, tell)))
+                .map_err(|e| e.to_string())?,
+            false => self.catalog.look(tell).map(|(_, only)| only),
+        }
+    }
+
     /// `version`, when this Vault holds every chunk of it, each read,
     /// decrypted and checked against its id, the chunk list against the
     /// Version's tag. The Vault is let go between chunks, so saves go on.
@@ -1368,8 +1400,9 @@ struct Mover {
     /// time their warning counts.
     noticed_at: Option<Instant>,
     /// Stores due to be retired that are kept, as they hold the only Copy
-    /// of a Version, so that is said once.
-    only_copy: HashSet<StoreId>,
+    /// of a Version, each with what that was told from: said once, and told
+    /// again only once that changed.
+    only_copy: HashMap<StoreId, ToldFrom>,
     /// When the disks were last asked whether they are usable; `None`
     /// until the first time.
     reached_at: Option<Instant>,
@@ -2037,10 +2070,15 @@ impl Mover {
                 }
                 // Kept as a last resort and no longer needed: gone from
                 // this Vault, as a Remove download (ADR 0017), unless `fri
-                // get` made the Copy the person's since the snapshot.
-                catalog
-                    .release(self.shared.here.vault_store, released)
-                    .await
+                // get` made the Copy the person's since the snapshot, or a
+                // removal left the Rule in need of it.
+                if released.is_empty() {
+                    return Ok(());
+                }
+                crate::wait_for_test("FRIDRIVE_TEST_RELEASE_WAIT_FILE").await;
+                let device = self.shared.device;
+                let still = |view: &View| still_released(view, device, released);
+                (catalog.release(self.shared.here.vault_store, still)).await
             });
             match recorded {
                 Ok(()) => self.catalog_waited = None,
@@ -3189,7 +3227,7 @@ impl Mover {
     ) -> Result<Option<Told>, String> {
         let shared = &self.shared;
         if held.is_none() {
-            *held = Some(self.held_in_vault()?);
+            *held = Some(held_in_vault(&shared.catalog, shared.here.vault_store)?);
         }
         let held = held.as_ref().expect("read above");
         let mut extra: Vec<(VersionId, fridrive_vault::Version)> = Vec::new();
@@ -3227,27 +3265,6 @@ impl Mover {
             }
         }
         Ok(Some(Told { lost, again }))
-    }
-
-    /// Every Version whose Copy this Vault holds, as the Catalog records it.
-    fn held_in_vault(&self) -> Result<Vec<(VersionId, fridrive_vault::Version)>, String> {
-        let shared = &self.shared;
-        let vault_store = shared.here.vault_store;
-        let placements = shared.catalog.read(Placements).map_err(|e| e.to_string())?;
-        let mut by_file: HashMap<FileId, Vec<VersionId>> = HashMap::new();
-        for p in (placements.iter()).filter(|p| p.stores.contains(&vault_store)) {
-            by_file.entry(p.file).or_default().push(p.version);
-        }
-        let mut held = Vec::new();
-        for (file, ids) in by_file {
-            let versions = (shared.catalog.read(Versions(file))).map_err(|e| e.to_string())?;
-            for version in ids {
-                if let Ok(content) = vault_version(&versions, version) {
-                    held.push((version, content));
-                }
-            }
-        }
-        Ok(held)
     }
 
     /// Keeps `lost` in the Vault with damaged pack `n`, so they are
@@ -3358,22 +3375,36 @@ impl Mover {
                 }
                 Some(Due::Retire) => {}
             }
-            let only = match shared.catalog.read(Placements) {
-                Ok(placements) => only_copies(&placements, id),
+            let from = match ToldFrom::now(&shared) {
+                Ok(from) => from,
                 Err(e) => {
-                    eprintln!("fridrive-agent: cannot read the Copies: {e}");
+                    eprintln!("fridrive-agent: cannot read the Vault's damaged packs: {e}");
                     continue;
                 }
             };
-            if only > 0 {
-                if self.only_copy.insert(id) {
-                    eprintln!(
-                        "fridrive-agent: alert: Store {id} is not retired on its own, as it \
-                         holds the only Copy of {only} Versions"
-                    );
-                }
+            if (self.only_copy.get(&id)).is_some_and(|before| before.is_still(&from)) {
                 continue;
             }
+            match shared.only_copies(id, false) {
+                Ok(Some(0)) => {}
+                Ok(None) => continue,
+                Ok(Some(only)) => {
+                    health.holds_only(id, only);
+                    if self.only_copy.insert(id, from).is_none() {
+                        eprintln!(
+                            "fridrive-agent: alert: Store {id} is not retired on its own, as \
+                             it holds the only Copy of {only} Versions"
+                        );
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("fridrive-agent: cannot tell which Copies are there: {e}");
+                    continue;
+                }
+            }
+            health.holds_only(id, 0);
+            self.only_copy.remove(&id);
             // Looked at once more, as a disk plugged in while the Agent
             // was stopped is not known to be back until it is. After the
             // only-Copy check, so a Store kept for that is not asked again
@@ -3387,11 +3418,13 @@ impl Mover {
                 Err(fridrive_store::Error::Stopped) => continue,
                 Err(_) => {}
             }
-            let recorded = tokio::runtime::Handle::current().block_on(
-                (shared.catalog).record(Origin::Automatic, vec![Fact::StoreRetired { store: id }]),
-            );
-            match recorded {
-                Ok(_) => {
+            // Told again as it is written: reaching for it can take long, and
+            // meanwhile another Device or Store may have been removed, or a
+            // Copy here found damaged.
+            match shared.only_copies(id, true) {
+                // Said at the next look.
+                Ok(None | Some(1..)) => {}
+                Ok(Some(0)) => {
                     eprintln!(
                         "fridrive-agent: retired Store {id}, not reached since {since}; its \
                          Copies are made again elsewhere"
@@ -3403,6 +3436,70 @@ impl Mover {
         }
         retired
     }
+}
+
+/// What it was told from that a Store holds the only Copy of a Version, so it
+/// is told again only once that changed.
+struct ToldFrom {
+    catalog: Changes,
+    damaged: Vec<fridrive_vault::Damaged>,
+    takeover: Result<Option<crate::takeover::Pending>, String>,
+}
+
+impl ToldFrom {
+    /// As it is now, before it is read for the telling.
+    fn now(shared: &Shared) -> Result<ToldFrom, String> {
+        Ok(ToldFrom {
+            catalog: shared.catalog.changes(),
+            damaged: (lock(&shared.vault).damaged()).map_err(|e| e.to_string())?,
+            takeover: crate::takeover::read(&shared.home),
+        })
+    }
+
+    /// Whether nothing changed until `now`. Damage nothing has found is not
+    /// known, and more found since would only keep the Store the more.
+    fn is_still(&self, now: &ToldFrom) -> bool {
+        self.catalog.none() && self.damaged == now.damaged && self.takeover == now.takeover
+    }
+}
+
+/// Every Version whose Copy counts in the Vault `store`, as the Catalog
+/// records it.
+fn held_in_vault(
+    catalog: &Catalog,
+    store: StoreId,
+) -> Result<Vec<(VersionId, fridrive_vault::Version)>, String> {
+    let mut held = Vec::new();
+    each_held(catalog, store, |version, content| {
+        held.push((version, content))
+    })?;
+    Ok(held)
+}
+
+/// Those of `planned`, the Versions `device` planned to release, that it still
+/// may as the Catalog is in `view`: what was changed since the plan, as by a
+/// Device or a Store removed, may need the Copy again (#390).
+fn still_released(
+    view: &View,
+    device: DeviceId,
+    planned: &[VersionId],
+) -> fridrive_catalog::Result<Vec<VersionId>> {
+    let now = Snapshot {
+        device,
+        rule: view.read(LibraryRule)?,
+        stores: view.read(Stores)?,
+        placements: view.read(Placements)?,
+        unreachable: Vec::new(),
+        refused: HashSet::new(),
+        removed: view.read(Removed)?,
+        passed_over: Vec::new(),
+        stuck: HashSet::new(),
+        kept: view.read(KeptInVaults)?.into_iter().collect(),
+    };
+    let planned: HashSet<&VersionId> = planned.iter().collect();
+    let mut still = released(&now);
+    still.retain(|version| planned.contains(version));
+    Ok(still)
 }
 
 /// What a worker does next.

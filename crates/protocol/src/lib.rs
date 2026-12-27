@@ -821,7 +821,13 @@ pub struct Cost {
     pub copies: u64,
     /// How many Versions have no Copy left then, and of how many Files. A Copy
     /// counts here only if it counts already (`StoreStatus::copies_waiting`):
-    /// one that waits may be read by none once its Device is gone.
+    /// one that waits may be read by none once its Device is gone. Nor is one
+    /// counted on that the Device asked has cause to think is gone or damaged,
+    /// though it counts still: in its own Vault, one that does not read whole
+    /// from a damaged pack, or, while pack after pack is found damaged, any;
+    /// and those in a Store of `Takeover::devices` that the takeover does not
+    /// bring here, after its code is typed back too, until that Device approves
+    /// this one or is removed.
     pub versions_lost: u64,
     pub files_lost: u64,
     /// How many Versions have no Copy left that a Device reaches, and of how

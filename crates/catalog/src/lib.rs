@@ -952,6 +952,34 @@ impl sealed::Run for HeldIn {
     }
 }
 
+/// The content of each Version with a Copy that counts in `store`, by
+/// Version, `limit` at a time and none before `after`: read in parts, the
+/// Catalog is let go between them.
+pub struct ContentsIn {
+    pub store: StoreId,
+    pub after: Option<VersionId>,
+    pub limit: u32,
+}
+
+impl Query for ContentsIn {}
+
+impl sealed::Run for ContentsIn {
+    type Output = Vec<(VersionId, Vec<u8>)>;
+    fn run(&self, db: &Connection) -> Result<Vec<(VersionId, Vec<u8>)>> {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT versions.id, versions.content FROM versions
+             CROSS JOIN copies ON copies.version = versions.id AND copies.store = ?1
+             WHERE versions.id > ?2 AND copies.held = 1 AND copies.mapped = 1 AND {REACHED}
+             ORDER BY versions.id LIMIT ?3"
+        ))?;
+        let after = self.after.map_or(Vec::new(), |v| v.0.to_vec());
+        let rows = stmt.query_map(params![self.store.0.as_slice(), after, self.limit], |r| {
+            Ok((VersionId(r.get(0)?), r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 /// The Stores holding a Copy that counts of each Version of a File (see
 /// `Placement::stores`), a retired Store left out; a Version no Store
 /// holds is left out too. Of one File only, where `Placements` reads the
@@ -2355,6 +2383,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Wakes its listener after the Catalog changes, through `changes`. Writes
 /// made while the listener is busy wake it once, so it never falls behind:
 /// it re-reads what it needs each time it wakes.
+#[derive(Debug)]
 pub struct Changes(tokio::sync::watch::Receiver<()>);
 
 impl Changes {
@@ -2362,6 +2391,11 @@ impl Changes {
     /// Returns `false` once the Catalog is gone.
     pub async fn next(&mut self) -> bool {
         self.0.changed().await.is_ok()
+    }
+
+    /// Whether nothing was recorded since this was made or last woke.
+    pub fn none(&self) -> bool {
+        matches!(self.0.has_changed(), Ok(false))
     }
 }
 
@@ -2867,23 +2901,29 @@ impl Catalog {
         Ok(Receipt { facts: n })
     }
 
-    /// Records each of `versions` gone from the Vault `store`, as
+    /// Records each Version `still` gives gone from the Vault `store`, as
     /// `Fact::CopyLost`, only while its Copy there is still kept as a last
-    /// resort (`KeptInVaults`), checked in the same write: a Copy the
-    /// person got since (`Fact::CopyGot`) stays, whatever the plan to
-    /// release it was made from (ADR 0022).
-    pub async fn release(&self, store: StoreId, versions: &[VersionId]) -> Result<()> {
-        if versions.is_empty() {
-            return Ok(());
-        }
-        let writes = (versions.iter())
-            .map(|&version| Write::IfKept {
-                version,
-                store,
-                lost: true,
-            })
-            .collect();
-        self.write(writes).map(drop)
+    /// resort (`KeptInVaults`). Both are checked in the same write, `still`
+    /// reading the Catalog as it finds it: a Copy the person got since
+    /// (`Fact::CopyGot`) stays, and so does one needed again, as once a Device
+    /// or a Store was removed, whatever the plan to release it was made from
+    /// (ADR 0022, #390).
+    pub async fn release(
+        &self,
+        store: StoreId,
+        still: impl FnOnce(&View) -> Result<Vec<VersionId>>,
+    ) -> Result<()> {
+        let made = self.write_from(|view| {
+            let writes = (still(view)?.into_iter())
+                .map(|version| Write::IfKept {
+                    version,
+                    store,
+                    lost: true,
+                })
+                .collect();
+            Ok((writes, ()))
+        })?;
+        made.map(drop)
     }
 
     /// Records that the person got the Copy of `version` in the Vault
@@ -3438,8 +3478,9 @@ impl Catalog {
 
     /// What `at` makes of the Catalog, which changes under none of its reads.
     /// The Catalog is held meanwhile, as in `decide`: `at` takes no other
-    /// lock and waits for nothing, as whoever holds that lock may be waiting
-    /// for the Catalog.
+    /// lock but one held for a moment by who waits for nothing, and waits for
+    /// nothing but the read of a small file, as whoever holds a lock may be
+    /// waiting for the Catalog.
     pub fn look<T>(&self, at: impl FnOnce(&View) -> T) -> T {
         at(&View(&self.lock()))
     }

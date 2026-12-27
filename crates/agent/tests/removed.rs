@@ -40,6 +40,11 @@ impl RunningAgent {
 
 /// An Agent that syncs often and puts Copies and the Catalog's at once.
 async fn start(home: &Path) -> RunningAgent {
+    start_with(home, &[]).await
+}
+
+/// `start`, with more of the Agent's environment.
+async fn start_with(home: &Path, env: &[(&str, &str)]) -> RunningAgent {
     let agent = RunningAgent {
         child: Command::new(env!("CARGO_BIN_EXE_fridrive-agent"))
             .env("FRIDRIVE_HOME", home)
@@ -48,6 +53,7 @@ async fn start(home: &Path) -> RunningAgent {
             .env("FRIDRIVE_RETRY_MS", "200")
             .env("FRIDRIVE_PACK_WAIT_MS", "0")
             .env("FRIDRIVE_CATALOG_WAIT_MS", "0")
+            .envs(env.iter().copied())
             .spawn()
             .unwrap(),
         socket: socket_path(home),
@@ -670,4 +676,62 @@ async fn a_device_removed_still_restores_from_its_own_vault() {
     std::fs::remove_file(&file).unwrap();
     client.restore_version(&file, &version).await.unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"in A's Vault");
+}
+
+/// A's Vault keeps B's File as a last resort, and is about to let it go, as
+/// B's disk took a Copy, when A removes B: its Copy is the only one left in
+/// reach then, as was told, and stays (#390).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn a_copy_about_to_be_released_stays_when_a_removal_comes_first() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, b_home, watched, disk] = ["a", "b", "watched", "disk"].map(|n| real.join(n));
+    for dir in [&watched, &disk] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let hold = real.join("hold");
+    let env = [("FRIDRIVE_TEST_RELEASE_WAIT_FILE", hold.to_str().unwrap())];
+    let a = start_with(&a_home, &env).await;
+    let mut client = a.client().await;
+    client.init().await.unwrap();
+    client.confirm_phrase().await.unwrap();
+    client.set_rule(copies(2)).await.unwrap();
+    let (b, b_key) = joined(&b_home, &a).await;
+    let mut on_b = b.client().await;
+    let file = watched.join("tax.pdf");
+    std::fs::write(&file, b"B's, and kept in A's Vault").unwrap();
+    on_b.add(&watched).await.unwrap();
+    let mut held = async |n| {
+        wait_until("A counts the Copies", async || {
+            let history = client.versions(&file).await;
+            history.is_ok_and(|h| h.versions[0].stores.as_ref().is_some_and(|s| s.len() == n))
+        })
+        .await;
+    };
+    held(2).await;
+
+    // The Rule is met without A's Copy once B's disk holds one.
+    std::fs::write(&hold, b"").unwrap();
+    on_b.add_store(&disk, true).await.unwrap();
+    held(3).await;
+    let waiting = real.join("hold.waiting");
+    wait_until("A is about to release", async || waiting.exists()).await;
+    let of = CostOf::Device(b_key.clone());
+    let cost = client.cost(&of).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (2, 0));
+    let remove = RemoveDevice {
+        device: b_key,
+        seen: Some(cost.seen),
+    };
+    client.remove_device_as(remove).await.unwrap();
+    std::fs::remove_file(&hold).unwrap();
+
+    // Long enough for the release, and for rounds after it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let now = client.status().await.unwrap();
+    assert_eq!(now.unreached, None, "none was told of");
+    let history = client.versions(&file).await.unwrap();
+    assert_eq!(history.versions[0].stores.as_ref().unwrap().len(), 1);
+    client.get(&file, &real.join("got")).await.unwrap();
 }

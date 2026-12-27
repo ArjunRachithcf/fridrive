@@ -88,6 +88,17 @@ impl Pending {
         devices(&self.approved)
     }
 
+    /// The Devices taken as lost at recovery that are still in the Library,
+    /// `current` being its Devices, and have not approved this one with the
+    /// code: whether one runs is not known, or, the code typed back, it is the
+    /// person's word that none does.
+    pub fn unconfirmed(&self, current: &[DeviceId]) -> Vec<DeviceId> {
+        let approved = self.approved();
+        (self.lost().into_iter())
+            .filter(|device| current.contains(device) && !approved.contains(device))
+            .collect()
+    }
+
     /// Each Store by id, with its folder.
     pub fn stores(&self) -> Vec<(StoreId, String)> {
         (self.stores.iter())

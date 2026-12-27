@@ -31,6 +31,7 @@ mod about;
 mod backoff;
 mod catalog_copies;
 mod disk;
+mod doubtful;
 mod durable;
 mod events;
 mod exchange;
@@ -52,6 +53,7 @@ mod sign_in;
 mod takeover;
 mod wake;
 
+use doubtful::{TRIES, Uncounted};
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
@@ -606,7 +608,7 @@ impl Agent {
                     })
                 }),
         );
-        alerts.extend(retiring_alerts(library, stores, doing, now_ms)?);
+        alerts.extend(retiring_alerts(library.device, stores, doing, now_ms));
         // Only this Device reads its own Vault.
         if let Some(damaged) = library.health.vault_damaged() {
             let mending = match damaged.unmended {
@@ -1861,22 +1863,23 @@ impl Agent {
         // Why this Device's own takeover cannot be read, if so: the code may
         // still be a joining Device's, which needs none of it (#225).
         let mut unreadable = None;
+        if seen.is_some() {
+            let asked_with = |a: &link::Asking| {
+                link::digits(&a.code) == link::digits(&code)
+                    && request.as_ref().is_none_or(|id| a.id == *id)
+            };
+            // One no longer asking is refused below.
+            if let Some(asking) = self.asking(asked_with).await? {
+                self.judged(false, |this, view, uncounted| {
+                    let cost = cost_of_joining(view, this, &asking, uncounted)?;
+                    at_most_as_seen(&seen, &cost)?;
+                    Ok((Vec::new(), ()))
+                })
+                .await?;
+            }
+        }
         // Not held while the joining Device takes the Library.
         let links = match self.library.lock().await.as_ref() {
-            // One no longer asking is refused as that below.
-            Some(library)
-                if seen.is_some()
-                    && let Some(asking) =
-                        (library.links.asking_to_join().into_iter()).find(|a| {
-                            link::digits(&a.code) == link::digits(&code)
-                                && request.as_ref().is_none_or(|id| a.id == *id)
-                        })
-                    && let cost = (library.catalog)
-                        .look(|view| cost_of_joining(view, library.device, &asking))?
-                    && at_most_as_seen(&seen, &cost).is_err() =>
-            {
-                return Err(changed_since());
-            }
             // The code of this recovered Device's own takeover, typed back
             // here as no other Device runs to approve it (ADR 0023).
             Some(library) if replacing.is_none() && request.is_none() => {
@@ -2158,20 +2161,67 @@ impl Agent {
         })
     }
 
+    /// Has `work` judge a step nothing undoes, or say what one costs, by the
+    /// Copies left without those this Device has cause to think are not there
+    /// or not whole; and records the Facts it gives, in that very write, if
+    /// `records`. What is damaged is read before the Library is held for it,
+    /// and again when another pack was found so since, `TRIES` times at most.
+    /// `work` runs with the Catalog held.
+    async fn judged<T>(
+        &self,
+        records: bool,
+        work: impl Fn(DeviceId, &View, &Uncounted) -> Result<(Vec<Fact>, T), RpcError>,
+    ) -> Result<T, RpcError> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let reading = match self.library.lock().await.as_ref() {
+                Some(library) => library.doubtful(),
+                None => return Err(no_library()),
+            };
+            let doubtful = reading.await.map_err(internal)?;
+            wait_for_test("FRIDRIVE_TEST_JUDGE_WAIT_FILE").await;
+            let library = self.library.lock().await;
+            let library = library.as_ref().ok_or_else(no_library)?;
+            let last = tries == TRIES;
+            let work = |view: &View| match doubtful.uncounted(view, last).map_err(internal)? {
+                Some(uncounted) => {
+                    work(library.device, view, &uncounted).map(|(facts, done)| (facts, Some(done)))
+                }
+                None => Ok((Vec::new(), None)),
+            };
+            let done = match records {
+                true => decide(&library.catalog, work).await?,
+                false => library.catalog.look(work)?.1,
+            };
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// The request to join that `is` picks, if it still waits.
+    async fn asking(
+        &self,
+        is: impl Fn(&link::Asking) -> bool,
+    ) -> Result<Option<link::Asking>, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        Ok((library.links.asking_to_join().into_iter()).find(is))
+    }
+
     /// Removes the Device named by its key or the start of it, at least
     /// `REMOVAL_START` characters long, as nothing undoes it (#223).
     async fn remove_device(&self, params: Value) -> Result<Value, RpcError> {
         let RemoveDevice { device, seen } = parse(params)?;
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let removed = decide(&library.catalog, |view| {
-            let removed = removable(view, library.device, &device)?;
-            let cost = cost_of_device(view, removed)?;
+        let remove = |this, view: &View, uncounted: &Uncounted| {
+            let removed = removable(view, this, &device)?;
+            let cost = cost_of_device(view, removed, uncounted)?;
             at_most_as_seen(&seen, &cost)?;
             let facts = library::removal(view, removed).map_err(internal)?;
             Ok((facts, removed))
-        })
-        .await?;
+        };
+        let removed = self.judged(true, remove).await?;
         to_value(DeviceRemoved {
             device: removed.to_string(),
         })
@@ -2205,11 +2255,9 @@ impl Agent {
             seen,
         } = parse(params)?;
         let folder = as_recorded(&named);
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let removed = decide(&library.catalog, |view| {
+        let retire = |_, view: &View, uncounted: &Uncounted| {
             let (id, place, device) = removable_store(view, &named, &folder)?;
-            let cost = cost_of_store(view, id)?;
+            let cost = cost_of_store(view, id, uncounted)?;
             at_most_as_seen(&seen, &cost)?;
             if cost.versions_lost > 0 && !lost {
                 let versions_lost = cost.versions_lost;
@@ -2247,8 +2295,8 @@ impl Agent {
                 versions_lost: cost.versions_lost,
             };
             Ok((vec![Fact::StoreRetired { store: id }], removed))
-        })
-        .await?;
+        };
+        let removed = self.judged(true, retire).await?;
         to_value(removed)
     }
 
@@ -2260,29 +2308,36 @@ impl Agent {
             CostOf::Store(store) => as_recorded(store),
             _ => PathBuf::new(),
         };
-        let library = self.library.lock().await;
-        let library = library.as_ref().ok_or_else(no_library)?;
-        let (catalog, this) = (&library.catalog, library.device);
-        let cost = match of {
-            CostOf::Device(device) => {
-                catalog.look(|view| cost_of_device(view, removable(view, this, &device)?))
-            }
-            CostOf::Store(store) => {
-                catalog.look(|view| cost_of_store(view, removable_store(view, &store, &folder)?.0))
-            }
+        let asking = match &of {
             CostOf::Joining(request) => {
-                let asking = (library.links.asking_to_join().into_iter())
-                    .find(|a| a.id == request)
-                    .ok_or_else(|| {
-                        rpc_error(
-                            RpcError::NOT_FOUND,
-                            Reason::NoSuchJoinRequest,
-                            "no such request to join is waiting",
-                        )
-                    })?;
-                catalog.look(|view| cost_of_joining(view, this, &asking))
+                let asking = self.asking(|a| a.id == *request).await?;
+                Some(asking.ok_or_else(|| {
+                    rpc_error(
+                        RpcError::NOT_FOUND,
+                        Reason::NoSuchJoinRequest,
+                        "no such request to join is waiting",
+                    )
+                })?)
             }
-        }?;
+            _ => None,
+        };
+        let cost = |this, view: &View, uncounted: &Uncounted| {
+            let cost = match (&of, &asking) {
+                (CostOf::Device(device), _) => {
+                    cost_of_device(view, removable(view, this, device)?, uncounted)
+                }
+                (CostOf::Store(store), _) => {
+                    let (id, ..) = removable_store(view, store, &folder)?;
+                    cost_of_store(view, id, uncounted)
+                }
+                (CostOf::Joining(_), asking) => {
+                    let asking = asking.as_ref().expect("found above");
+                    cost_of_joining(view, this, asking, uncounted)
+                }
+            };
+            Ok((Vec::new(), cost?))
+        };
+        let cost = self.judged(false, cost).await?;
         to_value(cost)
     }
 
@@ -2548,16 +2603,15 @@ fn minted_by_another(
 /// is to be retired on a date, or kept as it holds the only Copy of some
 /// Version (see `retire`).
 fn retiring_alerts(
-    library: &Library,
+    this: DeviceId,
     stores: &[StoreRecord],
     doing: &StoresHealth,
     now_ms: u64,
-) -> Result<Vec<Alert>, fridrive_catalog::Error> {
+) -> Vec<Alert> {
     let retiring = retire::Retiring::from_env();
     let shown = shown_time;
     let mut alerts = Vec::new();
-    let mut placements = None;
-    for s in stores.iter().filter(|s| s.kind.device() == library.device) {
+    for s in stores.iter().filter(|s| s.kind.device() == this) {
         let name = match &s.kind {
             StoreKind::Vault { .. } => continue,
             StoreKind::LocalDisk { path, .. } => path.display().to_string(),
@@ -2570,11 +2624,7 @@ fn retiring_alerts(
             None => continue,
             Some(retire::Due::Warn { retire_ms }) => retire_ms,
             Some(retire::Due::Retire) => {
-                let placements = match &placements {
-                    Some(p) => p,
-                    None => placements.insert(library.catalog.read(Placements)?),
-                };
-                let only = retire::only_copies(placements, s.store);
+                let only = doing.only_copies(s.store);
                 // Retired at the Mover's next look: still warned of until
                 // then, so the Alert ends once it is retired, not before.
                 if only == 0 {
@@ -2624,7 +2674,7 @@ fn retiring_alerts(
         };
         alerts.push(alert);
     }
-    Ok(alerts)
+    alerts
 }
 
 /// No question waiting starts with `id`, or none does any more.
@@ -3367,8 +3417,8 @@ fn seen_as(step: &Costing, cost: &Cost) -> Result<String, RpcError> {
     ))
 }
 
-fn cost_of_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
-    let mut cost = without_device(view, device)?;
+fn cost_of_device(view: &View, device: DeviceId, uncounted: &Uncounted) -> Result<Cost, RpcError> {
+    let mut cost = without_device(view, device, uncounted)?;
     let step = Costing {
         removes_device: Some(device.to_string()),
         ..Costing::default()
@@ -3377,7 +3427,7 @@ fn cost_of_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
     Ok(cost)
 }
 
-fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
+fn cost_of_store(view: &View, store: StoreId, uncounted: &Uncounted) -> Result<Cost, RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     // Those in a removed Device's Store count nowhere, but are lost with it
     // all the same.
@@ -3386,7 +3436,7 @@ fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
         .map(|(version, _)| version)
         .collect();
     let this = |s: &StoreRecord| s.store == store;
-    let mut cost = without(view, &stores, this, this, &unreached, None)?;
+    let mut cost = without(view, &stores, this, this, &unreached, None, uncounted)?;
     let step = Costing {
         removes_store: Some(store.to_string()),
         ..Costing::default()
@@ -3396,9 +3446,14 @@ fn cost_of_store(view: &View, store: StoreId) -> Result<Cost, RpcError> {
 }
 
 /// What approving the request `asking` costs, on the Device `this`.
-fn cost_of_joining(view: &View, this: DeviceId, asking: &link::Asking) -> Result<Cost, RpcError> {
+fn cost_of_joining(
+    view: &View,
+    this: DeviceId,
+    asking: &link::Asking,
+    uncounted: &Uncounted,
+) -> Result<Cost, RpcError> {
     let mut cost = match asking.replaces {
-        Some(old) => without_device(view, old)?,
+        Some(old) => without_device(view, old, uncounted)?,
         None => Cost::default(),
     };
     let stores = view.read(Stores).map_err(internal)?;
@@ -3424,7 +3479,11 @@ fn joining_mark(
 }
 
 /// What removing `device` costs, unmarked.
-pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcError> {
+pub(crate) fn without_device(
+    view: &View,
+    device: DeviceId,
+    uncounted: &Uncounted,
+) -> Result<Cost, RpcError> {
     let stores = view.read(Stores).map_err(internal)?;
     let its = |s: &StoreRecord| s.kind.device() == device;
     let is_vault = |s: &StoreRecord| matches!(s.kind, StoreKind::Vault { .. });
@@ -3432,7 +3491,15 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
     // until another Device adds them, and those that wait there are read by
     // none then. Once removed, none count already.
     let lost = |s: &StoreRecord| its(s) && is_vault(s);
-    let mut cost = without(view, &stores, lost, its, &HashSet::new(), Some(device))?;
+    let mut cost = without(
+        view,
+        &stores,
+        lost,
+        its,
+        &HashSet::new(),
+        Some(device),
+        uncounted,
+    )?;
     let others: Vec<StoreId> = (stores.iter())
         .filter(|s| its(s) && !is_vault(s))
         .map(|s| s.store)
@@ -3447,7 +3514,8 @@ pub(crate) fn without_device(view: &View, device: DeviceId) -> Result<Cost, RpcE
 /// in one of these that count nowhere already (`Unreached`). A Version is lost,
 /// or out of reach, when no Copy that counts is left without these Stores
 /// (`Placement::left_without`); and so is one that `device`, once removed, can
-/// tell no Copy of any more, as this Device did not hear of any yet.
+/// tell no Copy of any more, as this Device did not hear of any yet. The Copies
+/// `left_out` are none of those left (#390).
 fn without(
     view: &View,
     stores: &[StoreRecord],
@@ -3455,6 +3523,7 @@ fn without(
     gone: impl Fn(&StoreRecord) -> bool,
     unreached: &HashSet<VersionId>,
     device: Option<DeviceId>,
+    left_out: &Uncounted,
 ) -> Result<Cost, RpcError> {
     let rule = view.read(LibraryRule).map_err(internal)?;
     let devices = view.read(Devices).map_err(internal)?;
@@ -3478,9 +3547,6 @@ fn without(
     for mut placement in view.read(Placements).map_err(internal)? {
         let is_short =
             |p: &fridrive_catalog::Placement| rule.is_some_and(|rule| rule.missing(p, stores) > 0);
-        if is_short(&placement) {
-            short_before.insert(placement.file);
-        }
         let unreached = unreached.contains(&placement.version);
         let held_in = |of: &[StoreId]| {
             (placement.stores.iter().chain(&placement.unmapped))
@@ -3489,7 +3555,12 @@ fn without(
                 + usize::from(unreached)
         };
         let copies = held_in(&uncounted);
-        if copies == 0 && !untold(&placement)? {
+        let spared = copies == 0 && !untold(&placement)?;
+        left_out.leave_out(&mut placement);
+        if is_short(&placement) {
+            short_before.insert(placement.file);
+        }
+        if spared {
             continue;
         }
         cost.copies += copies as u64;
@@ -4292,7 +4363,8 @@ fn too_many_calls() -> RpcError {
 
 /// For a test of when a call waits: while the file the environment
 /// variable `var` names exists, the call waits here, having made
-/// `<file>.waiting` to say so (debug builds only).
+/// `<file>.waiting` to say so; one that says `once` lets one call by, and is
+/// emptied (debug builds only).
 async fn wait_for_test(var: &str) {
     #[cfg(debug_assertions)]
     if let Some(file) = std::env::var_os(var) {
@@ -4303,6 +4375,10 @@ async fn wait_for_test(var: &str) {
             let _ = std::fs::write(waiting, b"");
         }
         while file.exists() {
+            if std::fs::read(&file).is_ok_and(|says| says == b"once") {
+                let _ = std::fs::write(&file, b"");
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }

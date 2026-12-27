@@ -511,6 +511,8 @@ pub struct Vault {
     reading: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     /// See [`Vault::doubt`].
     doubted: Mutex<HashSet<[u8; 16]>>,
+    /// See [`Vault::finds`].
+    finds: Arc<Finds>,
     /// Where `forget` dies, for crash tests.
     crash: Option<ForgetCrash>,
 }
@@ -794,6 +796,110 @@ pub struct Checking {
     ids: HashSet<[u8; 32]>,
 }
 
+/// What was newly found that may cost a Version its Copy in the Vault: an own
+/// pack found damaged, a Version kept lost for one ([`Vault::lost_for`]), or
+/// one doubted ([`Vault::doubt`]). Read without the Vault, so what was told
+/// from it before can be known to be old where the Vault cannot be waited for.
+#[derive(Debug, Default)]
+pub struct Finds(Mutex<Found>);
+
+#[derive(Debug, Default)]
+struct Found {
+    /// How often anything was.
+    count: u64,
+    /// `count` as the last pack was, and as each Version last was.
+    pack: u64,
+    versions: HashMap<[u8; 16], u64>,
+}
+
+/// What was found since [`Finds::count`] was told.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Since {
+    /// Whether a pack was: which Versions it costs, its chunks tell.
+    pub pack: bool,
+    /// The Versions that were by themselves, by the caller's ids.
+    pub versions: Vec<[u8; 16]>,
+}
+
+impl Finds {
+    /// How often anything was found.
+    pub fn count(&self) -> u64 {
+        lock(&self.0).count
+    }
+
+    /// What was once `count` was told.
+    pub fn since(&self, count: u64) -> Since {
+        let found = lock(&self.0);
+        Since {
+            pack: found.pack > count,
+            versions: (found.versions.iter())
+                .filter(|(_, at)| **at > count)
+                .map(|(version, _)| *version)
+                .collect(),
+        }
+    }
+
+    fn pack(&self) {
+        let mut found = lock(&self.0);
+        found.count += 1;
+        found.pack = found.count;
+    }
+
+    fn version(&self, version: [u8; 16]) {
+        let mut found = lock(&self.0);
+        found.count += 1;
+        let at = found.count;
+        found.versions.insert(version, at);
+    }
+}
+
+/// Where the chunks read from one own pack are in it, to tell which Versions
+/// read whole from it without the Vault: made by [`Vault::in_pack`].
+pub struct InPack {
+    path: PathBuf,
+    places: HashMap<[u8; 32], (i64, i64)>,
+    wrap: XChaCha20Poly1305,
+    /// Opened for the first chunk checked.
+    file: Option<File>,
+}
+
+impl InPack {
+    /// Whether every chunk of `version` that was in the pack decrypts from
+    /// its file, as [`Vault::reads_whole_in`] checks it, `true` too of one
+    /// with none there. Damage it finds is not kept. One whose chunk list
+    /// was altered says nothing of the pack, so it reads whole here. A read
+    /// that fails for a passing reason fails.
+    pub fn reads_whole(&mut self, version: &Version) -> Result<bool> {
+        let mut here = (version.chunks.iter())
+            .filter_map(|id| Some((id, *self.places.get(id)?)))
+            .peekable();
+        if here.peek().is_none() {
+            return Ok(true);
+        }
+        let Ok(keys) = checked_keys(&self.wrap, version) else {
+            return Ok(true);
+        };
+        for (id, (offset, size)) in here {
+            let (true, Ok(at)) = ((0..=MAX_STORED).contains(&size), u64::try_from(offset)) else {
+                return Ok(false);
+            };
+            let mut blob = vec![0; size as usize];
+            let read = match &self.file {
+                Some(file) => file.read_exact_at(&mut blob, at),
+                None => File::open(&self.path)
+                    .and_then(|file| self.file.insert(file).read_exact_at(&mut blob, at)),
+            };
+            match read {
+                Ok(()) if opens(&keys, &blob, id, 0, size) => {}
+                Ok(()) => return Ok(false),
+                Err(e) if is_damage(&e) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The subkeys of one File's content key.
 struct FileKeys {
     id: [u8; 32],
@@ -1005,6 +1111,7 @@ impl Vault {
             uncounted: HashMap::new(),
             reading: Arc::new(Mutex::new(HashMap::new())),
             doubted: Mutex::new(HashSet::new()),
+            finds: Arc::default(),
             crash: None,
             wrap: XChaCha20Poly1305::new(&Key::from(blake3::derive_key(WRAP_CONTEXT, library_key))),
             tail,
@@ -1349,11 +1456,7 @@ impl Vault {
 
     /// The keys of `version`'s File, once its chunk list is checked.
     fn checked_keys(&self, version: &Version) -> Result<FileKeys> {
-        let keys = self.file_keys(&version.key)?;
-        if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
-            return Err(Error("this Version has been altered".into()));
-        }
-        Ok(keys)
+        checked_keys(&self.wrap, version)
     }
 
     /// One stored chunk, decrypted and checked against its id.
@@ -2491,13 +2594,37 @@ impl Vault {
     }
 
     fn keep_damaged(&self, n: u32) -> Result<()> {
-        self.index.execute(
+        let kept = self.index.execute(
             "INSERT OR IGNORE INTO damaged (pack, since_ms)
                  SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM transit WHERE pack = ?1)
                      AND EXISTS (SELECT 1 FROM chunks WHERE pack = ?1)",
             params![n, now_ms() as i64],
         )?;
+        if kept > 0 {
+            self.finds.pack();
+        }
         Ok(())
+    }
+
+    /// What is newly found that may cost a Version its Copy here.
+    pub fn finds(&self) -> Arc<Finds> {
+        self.finds.clone()
+    }
+
+    /// Where the chunks read from own pack `n` are, to check many Versions
+    /// in it without holding the Vault. A pack forgotten since holds none.
+    pub fn in_pack(&self, n: u32) -> Result<InPack> {
+        let mut stmt =
+            (self.index).prepare_cached("SELECT id, offset, len FROM chunks WHERE pack = ?1")?;
+        let places = stmt
+            .query_map([n], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(InPack {
+            path: self.pack_path(n),
+            places,
+            wrap: self.wrap.clone(),
+            file: None,
+        })
     }
 
     /// The own packs found damaged (#201), as `pack`, a read, a check or
@@ -2645,20 +2772,24 @@ impl Vault {
     /// ([`Vault::whole_again`]).
     pub fn lost_for(&mut self, n: u32, versions: &[[u8; 16]]) -> Result<()> {
         let tx = self.index.transaction()?;
+        let mut kept = Vec::new();
         for v in versions {
-            tx.execute(
+            let new = tx.execute(
                 "INSERT OR IGNORE INTO damage_lost (version, pack) VALUES (?1, ?2)",
                 params![v, n],
             )?;
+            kept.extend((new > 0).then_some(*v));
         }
         tx.commit()?;
+        kept.into_iter().for_each(|v| self.finds.version(v));
         Ok(())
     }
 
     /// Says a use of Version `id` held here failed, as a read or a put to
     /// a Store: kept for [`Vault::take_doubted`], until the Vault is opened
-    /// again, so the caller looks whether its Copy here is lost. Not kept while no pack is found damaged, or it is kept lost
-    /// for each one that is ([`Vault::lost_for`]): nothing new can be told.
+    /// again, so the caller looks whether its Copy here is lost. Not kept while
+    /// no pack is found damaged, or it is kept lost for each one that is
+    /// ([`Vault::lost_for`]): nothing new can be told.
     pub fn doubt(&self, id: [u8; 16]) -> Result<()> {
         let new: bool = self.index.query_row(
             "SELECT EXISTS (SELECT 1 FROM damaged
@@ -2670,6 +2801,7 @@ impl Vault {
         )?;
         if new {
             lock(&self.doubted).insert(id);
+            self.finds.version(id);
         }
         Ok(())
     }
@@ -3661,6 +3793,15 @@ fn mark_closed(index: &Connection, packs: &[u32]) -> Result<()> {
         index.execute("INSERT OR IGNORE INTO mapped (pack) VALUES (?1)", [n])?;
     }
     Ok(())
+}
+
+/// `Vault::checked_keys`, given the key that wraps the File keys.
+fn checked_keys(wrap: &XChaCha20Poly1305, version: &Version) -> Result<FileKeys> {
+    let keys = file_keys(wrap, &version.key)?;
+    if list_tag(&keys.list, &version.chunks, version.len) != blake3::Hash::from(version.tag) {
+        return Err(Error("this Version has been altered".into()));
+    }
+    Ok(keys)
 }
 
 /// The subkeys of the File key wrapped in `key`.
