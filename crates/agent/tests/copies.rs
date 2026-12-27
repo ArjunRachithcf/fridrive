@@ -1064,6 +1064,15 @@ fn flipped(bytes: &[u8], offsets: &[usize]) -> Vec<u8> {
     bytes
 }
 
+/// Puts `bytes` in place of `pack` at once. The Agent looks at a damaged pack
+/// again on its own; half written, it would cost Versions the damage does not
+/// reach.
+fn put_in_place(pack: &Path, bytes: &[u8]) {
+    let aside = pack.parent().unwrap().with_file_name("damaged");
+    std::fs::write(&aside, bytes).unwrap();
+    std::fs::rename(&aside, pack).unwrap();
+}
+
 /// Waits until the Alert says an unmended pack costs `lost` Copies.
 async fn vault_alert_is(client: &mut Client, lost: u64) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1362,7 +1371,7 @@ async fn a_cost_leaves_out_a_version_found_damaged_meanwhile_at_the_first_try() 
         assert!(Instant::now() < deadline, "never looked at the Copies left");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    std::fs::write(&in_vault, flipped(&whole, &[10, 150_000])).unwrap();
+    put_in_place(&in_vault, &flipped(&whole, &[10, 150_000]));
     for (file, _) in &contents[..2] {
         assert!(client.get(file, &out).await.is_err());
     }
@@ -1579,10 +1588,7 @@ async fn an_unmended_pack_unreadable_for_a_passing_reason_costs_no_more_copies()
 
     // Readable again, and one of the two damaged: only that one is lost,
     // told by the look still waiting, with no other read of it.
-    // Put in place at once: a look at it half written would lose every Copy.
-    let aside = home.with_file_name("damaged");
-    std::fs::write(&aside, flipped(&whole, &[10, 150_000])).unwrap();
-    std::fs::rename(&aside, &in_vault).unwrap();
+    put_in_place(&in_vault, &flipped(&whole, &[10, 150_000]));
     copies_are(&home, &[1, 1, 2]).await;
     client.get(&contents[2].0, &out).await.unwrap();
 }
