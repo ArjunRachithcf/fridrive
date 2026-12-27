@@ -64,8 +64,10 @@ async fn start(home: &Path) -> RunningAgent {
     agent
 }
 
+/// Waits until `done`, for a minute at most: an Agent gives up a Link that
+/// stands still after 30 seconds, then syncs again.
 async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done().await {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;

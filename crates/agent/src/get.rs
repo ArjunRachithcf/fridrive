@@ -334,17 +334,24 @@ pub async fn get(
 
 /// For a test of a Job's worker keeping the Copy while `get` runs: while
 /// the file `FRIDRIVE_TEST_GET_WAIT_FILE` names exists, `get` waits once it
-/// has read where the Version is, having made `<to>.waiting` to say so
-/// (debug builds only).
+/// has read where the Version is. `<to>.waiting` is there as long as it does,
+/// and goes when it is let go or stopped (debug builds only).
 async fn wait_for_test(to: &Path) {
     #[cfg(debug_assertions)]
     if let Some(file) = std::env::var_os("FRIDRIVE_TEST_GET_WAIT_FILE") {
+        struct Waiting(PathBuf);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let file = PathBuf::from(file);
-        if file.exists() {
+        let _waiting = file.exists().then(|| {
             let mut waiting = to.as_os_str().to_owned();
             waiting.push(".waiting");
-            let _ = std::fs::write(waiting, b"");
-        }
+            let _ = std::fs::write(&waiting, b"");
+            Waiting(waiting.into())
+        });
         while file.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
