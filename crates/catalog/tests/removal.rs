@@ -1126,15 +1126,17 @@ async fn a_removed_device_shows_a_catalog_rolled_back_what_it_lost() {
     drop(a);
     std::fs::copy(&now, &backup).unwrap();
     let a = open(&now);
+    // More than one: the newest change both say they hold is always sent.
+    add_file(&a).await;
     add_file(&a).await;
     send(&a, &b).await;
     drop(a);
-    // Restored, A hears that C removed B, which alone holds the File.
+    // Restored, A hears that C removed B, which alone holds the Files.
     let a = open(&backup);
     remove(&c, &b).await;
     send(&c, &a).await;
     assert_eq!(a.catalog.stopped().unwrap(), None);
     hand_over(&b, &a).await;
     assert_eq!(a.catalog.stopped().unwrap(), Some(Stopped::RolledBack));
-    assert_eq!(files_of(&a), 1);
+    assert_eq!(files_of(&a), 2);
 }
