@@ -2387,13 +2387,8 @@ fn next_step(alert: &Alert, status: &Status) -> String {
              again in its folder"
                 .into()
         }
-        (AlertKind::NoCopy, _) => {
-            let mut lists = ". `fri files --unreached` lists them".to_owned();
-            if alert.data.left_behind > Some(0) {
-                lists.push_str("; the Stores below say how to add one whose Device was removed");
-            }
-            lists
-        }
+        // What lists them, and the Store to add, is said there.
+        (AlertKind::NoCopy, _) => "; see `No Copy` below".into(),
         (AlertKind::StoreUnreached, Some(store)) => {
             format!(": `fri store remove --lost {store}`")
         }

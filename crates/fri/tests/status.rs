@@ -1537,41 +1537,32 @@ fn a_store_whose_device_was_removed_is_said_with_what_to_do() {
     }
 }
 
-/// The Alert that Files have no Copy left goes with what lists them, and with
-/// where to add the Store that still holds some, if one does; and `fri
-/// versions` tells such a Version from one that nothing holds.
+/// The Alert that Files have no Copy left leads to the lines below it that say
+/// what lists them, which it does not say again; and `fri versions` tells such a
+/// Version from one that nothing holds.
 #[test]
 fn files_with_no_copy_left_are_an_alert_with_what_lists_them() {
     use serde_json::json;
-    let status = |left_behind: u64| {
-        let home = tempfile::tempdir().unwrap();
-        let alert = json!({
-            "id": "no_copy", "kind": "no_copy", "since_ms": 1_766_000_000_000_u64,
-            "what": "3 Files have no Copy left that a Device reaches", "why": "WHY",
-            "data": {"files": 3, "left_behind": left_behind},
-        });
-        fake_agent(home.path(), json!({"health": "ok", "alerts": [alert]}));
-        text(fri(home.path(), &["status"]).stdout)
-    };
-    let alert = |shown: &str| {
-        let line = shown.lines().find(|l| l.starts_with("Alert: ")).unwrap();
-        line.to_owned()
-    };
-    let gone = alert(&status(0));
-    assert!(
-        gone.starts_with(
-            "Alert:    3 Files have no Copy left that a Device reaches since 2025-12-"
-        ),
-        "{gone}"
-    );
-    assert!(
-        gone.ends_with(": WHY. `fri files --unreached` lists them"),
-        "{gone}"
-    );
-    let held = alert(&status(2));
-    let said = ": WHY. `fri files --unreached` lists them; the Stores below say how to add one \
-                whose Device was removed";
-    assert!(held.ends_with(said), "{held}");
+    let home = tempfile::tempdir().unwrap();
+    let alert = json!({
+        "id": "no_copy", "kind": "no_copy", "since_ms": 1_766_000_000_000_u64,
+        "what": "3 Files have no Copy left that a Device reaches", "why": "WHY",
+        "data": {"files": 3, "left_behind": 2},
+    });
+    let unreached = json!({
+        "versions": 3, "files": 3, "waiting": 0, "newest": 3,
+        "stores": [{"store": "a1", "versions": 2}], "gone": 1, "newest_gone": 1,
+    });
+    let fields = json!({"health": "ok", "alerts": [alert], "unreached": unreached});
+    fake_agent(home.path(), fields);
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    let mut lines = shown.lines().skip_while(|l| !l.starts_with("Alert: "));
+    let alert = lines.next().unwrap();
+    let said = "Alert:    3 Files have no Copy left that a Device reaches since 2025-12-";
+    assert!(alert.starts_with(said), "{alert}");
+    assert!(alert.ends_with(": WHY; see `No Copy` below"), "{alert}");
+    assert!(lines.next().unwrap().starts_with("No Copy:  "), "{shown}");
+    assert_eq!(shown.matches("fri files --unreached").count(), 1, "{shown}");
 
     let home = tempfile::tempdir().unwrap();
     let version = |n: u64, unreached| {
