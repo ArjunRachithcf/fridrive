@@ -4339,6 +4339,77 @@ async fn a_lost_devices_disk_counts_again_once_it_approves_after_the_code() {
     assert_eq!((removed.copies_lost, removed.versions_lost), (1, 0));
 }
 
+/// Nor does a Copy kept here as a last resort go for one on that disk, until the
+/// lost Device, running after all, approves this one (#406).
+#[tokio::test]
+async fn a_kept_copy_is_not_released_for_one_on_a_lost_devices_disk_after_the_code() {
+    let dirs = dirs();
+    let r = recovered_beside_a_lost_disk(&dirs, &[]).await;
+    let mut client = r.agent.client().await;
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    // No Store can take the fourth, so R's Vault keeps it.
+    client.set_rule(rule(4)).await.unwrap();
+    every_version_has(&r.home, 1, 4).await;
+    r.typed_back().await;
+    client.remove_store(FOLDER, false).await.unwrap();
+    let r_vault = vault_of(&r.home, &this_device(&mut client).await);
+    let lost_disk = store_of(&r.home, false);
+    held_by(&r.home, &[lost_disk, r_vault]).await;
+
+    client.set_rule(rule(1)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    held_by(&r.home, &[lost_disk, r_vault]).await;
+
+    let a = start(&dirs.home, &dirs.cli).await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    client.join_finish().await.unwrap();
+    until("R's Copy is released", || {
+        !holders(&r.home)[0].contains(&r_vault)
+    })
+    .await;
+}
+
+/// B runs, and syncs with R through A's approval, but has not approved R
+/// itself: R's Vault keeps its last-resort Copy rather than count on B's, and
+/// lets it go once B approves R too (#406).
+#[tokio::test]
+async fn a_copy_kept_for_a_device_that_runs_but_has_not_approved_goes_once_it_does() {
+    let dirs = dirs();
+    let t = typed_back_while_two_run(&dirs).await;
+    a_approves_r(&t).await;
+    let (mut b_client, mut r_client) = (t.b.client().await, t.r.client().await);
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    let vault = vault_of(&t.r_home, &t.r_id);
+    let b_vault = vault_of(&t.r_home, &this_device(&mut b_client).await);
+    r_client.set_rule(rule(4)).await.unwrap();
+    every_version_has(&t.r_home, 1, 4).await;
+    r_client.remove_store(FOLDER, false).await.unwrap();
+    r_client.set_rule(rule(1)).await.unwrap();
+    // A's Vault lets its Copy go for B's; R's does not.
+    for home in [&t.a_home, &dirs.home, &t.r_home] {
+        held_by(home, &[b_vault, vault]).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    held_by(&t.r_home, &[b_vault, vault]).await;
+
+    let ticket = b_client.invite().await.unwrap().ticket;
+    assert!(r_client.join(&ticket).await.unwrap().recovered);
+    b_client.approve(&t.takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    for home in [&t.a_home, &dirs.home, &t.r_home] {
+        held_by(home, &[b_vault]).await;
+    }
+}
+
 /// Nor is one retired for it on its own once the code is typed back, which is
 /// when this Device reaches it. Once the lost Device is removed, and its disk
 /// added here, it is (#390).

@@ -40,6 +40,7 @@ mod forget;
 mod get;
 mod health;
 mod joins;
+mod let_go;
 mod library;
 mod link;
 mod mailbox;
@@ -3658,6 +3659,7 @@ fn rule_effect(
         passed_over: Vec::new(),
         stuck: HashSet::new(),
         kept: kept.into_iter().collect(),
+        doubted: HashSet::new(),
         stores,
     };
     let mut let_go = Vec::new();

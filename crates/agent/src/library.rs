@@ -591,7 +591,8 @@ impl Library {
     /// The Library need not be held while it is awaited.
     pub fn doubtful(&self) -> impl Future<Output = Result<Doubtful, String>> + use<> {
         let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
-        Doubtful::read_async(catalog, vault, self.device, self.home.clone())
+        let health = self.health.clone();
+        Doubtful::read_async(catalog, vault, self.device, self.home.clone(), health)
     }
 
     /// The Stores this Device reaches, besides its Vault. A Device that

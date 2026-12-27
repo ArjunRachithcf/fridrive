@@ -2174,7 +2174,8 @@ impl Serving {
         // while and that one waits only so long.
         let read = || {
             let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
-            Doubtful::read_async(catalog, vault, self.links.device(), self.home.clone())
+            let (home, health) = (self.home.clone(), self.links.health.clone());
+            Doubtful::read_async(catalog, vault, self.links.device(), home, health)
         };
         let mut replaced = match replaces {
             Some(old) => Some((old, read().await?)),

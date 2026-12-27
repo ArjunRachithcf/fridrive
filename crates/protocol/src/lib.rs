@@ -827,7 +827,8 @@ pub struct Cost {
     /// from a damaged pack, or, while pack after pack is found damaged, any;
     /// and those in a Store of `Takeover::devices` that the takeover does not
     /// bring here, after its code is typed back too, until that Device approves
-    /// this one or is removed.
+    /// this one or is removed; and one a Vault keeps as a last resort while its
+    /// Device was not heard of for 15 days.
     pub versions_lost: u64,
     pub files_lost: u64,
     /// How many Versions have no Copy left that a Device reaches, and of how

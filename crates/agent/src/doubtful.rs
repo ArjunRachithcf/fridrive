@@ -10,7 +10,10 @@
 //!   read. When the takeover cannot be read, those in every other Device's
 //!   Stores;
 //! - those in this Vault that do not read whole from a pack found damaged,
-//!   and are not recorded lost yet (ADR 0029).
+//!   and are not recorded lost yet (ADR 0029);
+//! - those another Device's Vault keeps only as a last resort, when nothing it
+//!   did for half of `let_go::hold` is known here: it may have released them,
+//!   and may hold them no longer by the time it hears of the step (#406).
 //!
 //! What is damaged is read before the write that records the step, as others
 //! wait for the Catalog then. More may be found damaged in between. A Version
@@ -19,16 +22,17 @@
 //! it is read again first, [`TRIES`] times at most, as packs may go on being
 //! found, and then no Copy in this Vault is counted on.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fridrive_catalog::{
-    Catalog, ContentsIn, DeviceId, Devices, Placement, StoreId, StoreKind, StoreRecord, Stores,
-    VersionId, View,
+    Catalog, ContentsIn, DeviceId, Devices, KeptInVaults, LastHeard, Placement, StoreId, StoreKind,
+    StoreRecord, Stores, VersionId, View,
 };
 use fridrive_vault::{Finds, Vault};
 
+use crate::health::Health;
 use crate::takeover;
 
 /// How many Versions are read from the Catalog at a time.
@@ -47,6 +51,8 @@ pub(crate) struct Doubtful {
     damaged: HashSet<VersionId>,
     /// `Vault::finds`, and their count before `damaged` was read.
     finds: (Arc<Finds>, u64),
+    /// When each Device was last synced with, if it was.
+    synced: BTreeMap<DeviceId, u64>,
 }
 
 impl Doubtful {
@@ -57,6 +63,7 @@ impl Doubtful {
         vault: &Mutex<Vault>,
         this: DeviceId,
         home: &Path,
+        health: &Health,
     ) -> Result<Doubtful, String> {
         let finds = lock(vault).finds();
         let before = finds.count();
@@ -65,6 +72,7 @@ impl Doubtful {
             home: home.to_owned(),
             damaged: not_whole(catalog, vault, this)?,
             finds: (finds, before),
+            synced: synced(catalog, health)?,
         })
     }
 
@@ -74,10 +82,10 @@ impl Doubtful {
         vault: Arc<Mutex<Vault>>,
         this: DeviceId,
         home: PathBuf,
+        health: Arc<Health>,
     ) -> Result<Doubtful, String> {
-        tokio::task::spawn_blocking(move || Doubtful::read(&catalog, &vault, this, &home))
-            .await
-            .map_err(|e| e.to_string())?
+        let read = move || Doubtful::read(&catalog, &vault, this, &home, &health);
+        (tokio::task::spawn_blocking(read).await).map_err(|e| e.to_string())?
     }
 
     /// The Copies not to count on as the Catalog is in `view`. `None` once
@@ -94,23 +102,18 @@ impl Doubtful {
             return Ok(None);
         }
         let stores = view.read(Stores).map_err(|e| e.to_string())?;
-        let mut in_doubt: HashSet<StoreId> = match takeover::read(&self.home) {
-            Ok(Some(pending)) => {
-                let current = view.read(Devices).map_err(|e| e.to_string())?;
-                let lost = pending.unconfirmed(&current);
-                let brought: Vec<StoreId> =
-                    (pending.stores().into_iter().map(|(store, _)| store)).collect();
-                (stores.iter())
-                    .filter(|s| lost.contains(&s.kind.device()) && !brought.contains(&s.store))
-                    .map(|s| s.store)
-                    .collect()
-            }
-            Ok(None) => HashSet::new(),
-            Err(_) => (stores.iter())
-                .filter(|s| s.kind.device() != self.this)
-                .map(|s| s.store)
-                .collect(),
-        };
+        let current = view.read(Devices).map_err(|e| e.to_string())?;
+        let mut in_doubt = lost_stores(&self.home, self.this, &stores, &current);
+        let last_heard = view.read(LastHeard).map_err(|e| e.to_string())?;
+        let silent = silent(&self.synced, self.this, &last_heard);
+        let mut maybe_released = HashSet::new();
+        if !silent.is_empty() {
+            let vaults: Vec<StoreId> = (silent.iter())
+                .filter_map(|device| vault_of(&stores, *device))
+                .collect();
+            maybe_released.extend(view.read(KeptInVaults).map_err(|e| e.to_string())?);
+            maybe_released.retain(|(_, vault)| vaults.contains(vault));
+        }
         let vault = vault_of(&stores, self.this);
         if since.pack {
             in_doubt.extend(vault);
@@ -120,6 +123,7 @@ impl Doubtful {
             vault,
             damaged: &self.damaged,
             since: since.versions.into_iter().map(VersionId).collect(),
+            maybe_released,
         }))
     }
 }
@@ -133,6 +137,8 @@ pub(crate) struct Uncounted<'a> {
     damaged: &'a HashSet<VersionId>,
     /// Those found so after `damaged` was read.
     since: HashSet<VersionId>,
+    /// Kept as a last resort in the Vaults of Devices not heard of for long.
+    maybe_released: HashSet<(VersionId, StoreId)>,
 }
 
 impl Uncounted<'_> {
@@ -142,7 +148,63 @@ impl Uncounted<'_> {
         let damaged = self.damaged.contains(version) || self.since.contains(version);
         (placement.stores)
             .retain(|s| !self.in_doubt.contains(s) && !(damaged && self.vault == Some(*s)));
+        (placement.stores).retain(|s| !self.maybe_released.contains(&(*version, *s)));
     }
+}
+
+/// The `stores` of the Devices a recovery took as lost, but those the takeover
+/// in `home` brings here, while each is one of `current`, the Library's
+/// Devices, and has not approved this one; every other Device's when the
+/// takeover cannot be read.
+pub(crate) fn lost_stores(
+    home: &Path,
+    this: DeviceId,
+    stores: &[StoreRecord],
+    current: &[DeviceId],
+) -> HashSet<StoreId> {
+    let of = |lost: &dyn Fn(&StoreRecord) -> bool| {
+        (stores.iter().filter(|s| lost(s)).map(|s| s.store)).collect()
+    };
+    match takeover::read(home) {
+        Ok(Some(pending)) => {
+            let lost = pending.unconfirmed(current);
+            let brought: Vec<StoreId> =
+                (pending.stores().into_iter().map(|(store, _)| store)).collect();
+            of(&|s| lost.contains(&s.kind.device()) && !brought.contains(&s.store))
+        }
+        Ok(None) => HashSet::new(),
+        Err(_) => of(&|s| s.kind.device() != this),
+    }
+}
+
+/// The other Devices of which nothing is known since half of `let_go::hold`
+/// ago: neither a sync with one went through since, nor is a change of its
+/// held, `synced` and `last_heard` being when it was last synced with, and when the Catalog last heard of each. What one
+/// released before that is known here, so what it released since it holds
+/// whole for as long again at least.
+pub(crate) fn silent(
+    synced: &BTreeMap<DeviceId, u64>,
+    this: DeviceId,
+    last_heard: &BTreeMap<DeviceId, u64>,
+) -> BTreeSet<DeviceId> {
+    let half = crate::let_go::hold().as_millis() as u64 / 2;
+    let since = crate::now_ms().saturating_sub(half);
+    (last_heard.iter())
+        .filter(|(device, _)| **device != this)
+        .filter(|(device, heard)| synced.get(device).max(Some(heard)) < Some(&since))
+        .map(|(device, _)| *device)
+        .collect()
+}
+
+/// When each Device in the Library was last synced with, if it was.
+pub(crate) fn synced(
+    catalog: &Catalog,
+    health: &Health,
+) -> Result<BTreeMap<DeviceId, u64>, String> {
+    let devices = catalog.read(Devices).map_err(|e| e.to_string())?;
+    Ok((devices.into_iter())
+        .filter_map(|device| Some((device, health.device(device).0?)))
+        .collect())
 }
 
 fn vault_of(stores: &[StoreRecord], device: DeviceId) -> Option<StoreId> {

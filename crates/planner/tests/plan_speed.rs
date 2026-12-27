@@ -49,6 +49,7 @@ fn library(versions: usize) -> Snapshot {
         passed_over: Vec::new(),
         stuck: HashSet::new(),
         kept: HashSet::new(),
+        doubted: HashSet::new(),
     }
 }
 
