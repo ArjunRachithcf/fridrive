@@ -53,6 +53,14 @@ const CATALOG_ALERT_AFTER: Duration = Duration::from_secs(60 * 60);
 
 pub struct Health(Arc<Inner>);
 
+/// How the Stores did at one moment, for an answer that says it in more than
+/// one place: a check or a put ending meanwhile changes none of it (#401).
+pub struct StoresHealth {
+    kept: Kept,
+    alert_after: Duration,
+    catalog_alert_after: Duration,
+}
+
 struct Inner {
     path: PathBuf,
     kept: Mutex<Kept>,
@@ -286,20 +294,13 @@ impl Health {
         (link.last_sync_ms, link.failing.map(Failing::from))
     }
 
-    /// Since when this Device cannot use `store`, or check it, if it cannot,
-    /// and when it is tried next, if that is still to come. While both fail,
-    /// what fails for the whole Store is said, since the first of them.
-    pub fn store(&self, store: StoreId) -> Option<Failing> {
-        let id = store.to_string();
-        let (used, checked) = {
-            let kept = self.lock();
-            (kept.stores.get(&id).cloned(), kept.checks.get(&id).cloned())
-        };
-        let since_ms = (used.iter().chain(&checked)).map(|o| o.since_ms).min()?;
-        let mut failing = Failing::from(used.or(checked)?);
-        failing.since_ms = since_ms;
-        failing.retry_ms = failing.retry_ms.filter(|&ms| ms > now_ms());
-        Some(failing)
+    /// How the Stores do now, all read at one moment.
+    pub fn stores(&self) -> StoresHealth {
+        StoresHealth {
+            kept: self.lock().clone(),
+            alert_after: self.0.alert_after,
+            catalog_alert_after: self.0.catalog_alert_after,
+        }
     }
 
     /// The Copy Jobs of `jobs` stuck now, by Version and Store, open
@@ -331,14 +332,6 @@ impl Health {
             }
         }
         (stuck, next)
-    }
-
-    /// Since when this Device cannot use `store`, when that is over
-    /// `ALERT_AFTER` ago: an Alert.
-    pub fn alert(&self, store: StoreId) -> Option<Failing> {
-        let after = self.0.alert_after.as_millis() as u64;
-        self.store(store)
-            .filter(|f| now_ms().saturating_sub(f.since_ms) >= after)
     }
 
     /// `store`, which is there, refused a Catalog Copy, for `why`. Returns
@@ -375,15 +368,6 @@ impl Health {
     /// would not count (#197).
     pub fn catalog_refusing(&self, store: StoreId) -> bool {
         (self.lock().catalogs.get(&store.to_string())).is_some_and(|r| r.times >= 2)
-    }
-
-    /// Since when `store`, which is there, has refused Catalog Copies, and
-    /// why, when that is over `CATALOG_ALERT_AFTER` ago: an Alert.
-    pub fn catalog_alert(&self, store: StoreId) -> Option<(u64, String)> {
-        let after = self.0.catalog_alert_after.as_millis() as u64;
-        let refused = self.lock().catalogs.get(&store.to_string()).cloned()?;
-        (now_ms().saturating_sub(refused.since_ms) >= after)
-            .then_some((refused.since_ms, refused.why))
     }
 
     /// A check of `store`, which is there, could not be done, for `why`, and
@@ -426,19 +410,6 @@ impl Health {
             kept.unchecked.insert(id, unchecked);
             news
         })
-    }
-
-    /// The Copies in `store` that no check can tell now.
-    pub fn unchecked(&self, store: StoreId) -> Option<Unchecked> {
-        self.lock().unchecked.get(&store.to_string()).cloned()
-    }
-
-    /// Those of `unchecked`, when that is over `CATALOG_ALERT_AFTER` ago: an
-    /// Alert.
-    pub fn unchecked_alert(&self, store: StoreId) -> Option<Unchecked> {
-        let after = self.0.catalog_alert_after.as_millis() as u64;
-        self.unchecked(store)
-            .filter(|u| now_ms().saturating_sub(u.since_ms) >= after)
     }
 
     /// Whether `device` is passed over when choosing which Device fetches a
@@ -563,21 +534,6 @@ impl Health {
         })
     }
 
-    /// Since when this Device has not reached `store`, while it fails: since
-    /// it began failing, or since it was last found there all the same
-    /// (`store_seen`). `None` while it does not fail.
-    pub fn unseen_since(&self, store: StoreId) -> Option<u64> {
-        let kept = self.lock();
-        let o = kept.stores.get(&store.to_string())?;
-        Some(o.since_ms.max(o.seen_ms.unwrap_or(0)))
-    }
-
-    /// For how long, counted while the Agent ran, `fri status` has warned
-    /// that `store` is to be retired, if it does.
-    pub fn noticed(&self, store: StoreId) -> Option<u64> {
-        self.lock().stores.get(&store.to_string())?.noticed_ms
-    }
-
     /// `fri status` warns that `store`, which is failing, is to be
     /// retired, and has for `ran` more of the Agent's running time. Returns
     /// for how long it has warned in all, and whether the warning is news.
@@ -644,6 +600,66 @@ impl Health {
             }
         }
         result
+    }
+}
+
+impl StoresHealth {
+    /// Since when this Device cannot use `store`, or check it, if it cannot,
+    /// and when it is tried next, if that is still to come. While both fail,
+    /// what fails for the whole Store is said, since the first of them.
+    pub fn store(&self, store: StoreId) -> Option<Failing> {
+        let id = store.to_string();
+        let used = self.kept.stores.get(&id).cloned();
+        let checked = self.kept.checks.get(&id).cloned();
+        let since_ms = (used.iter().chain(&checked)).map(|o| o.since_ms).min()?;
+        let mut failing = Failing::from(used.or(checked)?);
+        failing.since_ms = since_ms;
+        failing.retry_ms = failing.retry_ms.filter(|&ms| ms > now_ms());
+        Some(failing)
+    }
+
+    /// Since when this Device cannot use `store`, when that is over
+    /// `ALERT_AFTER` ago: an Alert.
+    pub fn alert(&self, store: StoreId) -> Option<Failing> {
+        let after = self.alert_after.as_millis() as u64;
+        self.store(store)
+            .filter(|f| now_ms().saturating_sub(f.since_ms) >= after)
+    }
+
+    /// Since when `store`, which is there, has refused Catalog Copies, and
+    /// why, when that is over `CATALOG_ALERT_AFTER` ago: an Alert.
+    pub fn catalog_alert(&self, store: StoreId) -> Option<(u64, String)> {
+        let after = self.catalog_alert_after.as_millis() as u64;
+        let refused = self.kept.catalogs.get(&store.to_string()).cloned()?;
+        (now_ms().saturating_sub(refused.since_ms) >= after)
+            .then_some((refused.since_ms, refused.why))
+    }
+
+    /// The Copies in `store` that no check can tell now.
+    pub fn unchecked(&self, store: StoreId) -> Option<Unchecked> {
+        self.kept.unchecked.get(&store.to_string()).cloned()
+    }
+
+    /// Those of `unchecked`, when that is over `CATALOG_ALERT_AFTER` ago: an
+    /// Alert.
+    pub fn unchecked_alert(&self, store: StoreId) -> Option<Unchecked> {
+        let after = self.catalog_alert_after.as_millis() as u64;
+        self.unchecked(store)
+            .filter(|u| now_ms().saturating_sub(u.since_ms) >= after)
+    }
+
+    /// Since when this Device has not reached `store`, while it fails: since
+    /// it began failing, or since it was last found there all the same
+    /// (`store_seen`). `None` while it does not fail.
+    pub fn unseen_since(&self, store: StoreId) -> Option<u64> {
+        let o = self.kept.stores.get(&store.to_string())?;
+        Some(o.since_ms.max(o.seen_ms.unwrap_or(0)))
+    }
+
+    /// For how long, counted while the Agent ran, `fri status` has warned
+    /// that `store` is to be retired, if it does.
+    pub fn noticed(&self, store: StoreId) -> Option<u64> {
+        self.kept.stores.get(&store.to_string())?.noticed_ms
     }
 }
 
@@ -755,12 +771,12 @@ mod tests {
         assert!(health.store_failed(store, &fridrive_store::Error::Failed("not there".into())));
         assert!(health.store_failed(store, &fridrive_store::Error::Failed("disk full".into())));
         assert!(!health.store_cleared(store, "not there"));
-        assert_eq!(health.store(store).unwrap().why, "disk full");
+        assert_eq!(health.stores().store(store).unwrap().why, "disk full");
 
         // What failed for that reason is cleared, and the file says so.
         assert!(health.store_cleared(store, "disk full"));
-        assert_eq!(health.store(store), None);
-        assert_eq!(Health::open(path).store(store), None);
+        assert_eq!(health.stores().store(store), None);
+        assert_eq!(Health::open(path).stores().store(store), None);
     }
 
     #[test]
@@ -776,17 +792,20 @@ mod tests {
         )
         .unwrap();
         let health = Health::open(path.clone());
-        assert_eq!(health.store(store).unwrap().kind, FailingKind::Other);
+        assert_eq!(
+            health.stores().store(store).unwrap().kind,
+            FailingKind::Other
+        );
 
         let again = fridrive_store::Error::Unusable(fridrive_store::Unusable::NotThere, why.into());
         assert!(
             !health.store_failed(store, &again),
             "the same failure is no news"
         );
-        let failing = health.store(store).unwrap();
+        let failing = health.stores().store(store).unwrap();
         assert_eq!((failing.kind, failing.since_ms), (FailingKind::NotThere, 1));
         assert_eq!(
-            Health::open(path).store(store).unwrap().kind,
+            Health::open(path).stores().store(store).unwrap().kind,
             FailingKind::NotThere
         );
     }
@@ -811,7 +830,7 @@ mod tests {
         // left.
         health.put_forgotten(store);
         assert!(!health.put_failing(store));
-        assert_eq!(health.store(store).unwrap().why, "not there");
+        assert_eq!(health.stores().store(store).unwrap().why, "not there");
         health.store_put_failed(store);
         assert!(health.store_reached(store));
         assert!(!Health::open(path).put_failing(store));
@@ -830,14 +849,14 @@ mod tests {
         .unwrap();
         let health = Health::open(path);
         assert!(!health.check_failed(store, "no answer", now_ms() + 60_000));
-        assert!(health.store(store).unwrap().retry_ms.is_some());
+        assert!(health.stores().store(store).unwrap().retry_ms.is_some());
 
         // A put that fails is what is said, with no later beginning; used
         // again, the Store still cannot be checked.
         let full = fridrive_store::Error::Unusable(fridrive_store::Unusable::Full, "full".into());
         assert!(health.store_failed(store, &full));
         let failing = |kind| {
-            let failing = health.store(store).unwrap();
+            let failing = health.stores().store(store).unwrap();
             assert_eq!((failing.kind, failing.since_ms), (kind, 1));
         };
         failing(FailingKind::Full);
@@ -845,7 +864,7 @@ mod tests {
         failing(FailingKind::Unchecked);
 
         assert!(health.check_went_through(store));
-        assert_eq!(health.store(store), None);
+        assert_eq!(health.stores().store(store), None);
     }
 
     #[test]
@@ -860,21 +879,28 @@ mod tests {
         )
         .unwrap();
         let health = Health::open(path.clone());
-        assert_eq!(health.unchecked_alert(store).unwrap().since_ms, 1);
+        assert_eq!(health.stores().unchecked_alert(store).unwrap().since_ms, 1);
         // Fewer, and for another reason: still the same.
         assert!(!health.left_unchecked(store, Some((2, "half put".into()))));
-        let left = Health::open(path.clone()).unchecked_alert(store).unwrap();
+        let left = Health::open(path.clone())
+            .stores()
+            .unchecked_alert(store)
+            .unwrap();
         assert_eq!((left.since_ms, left.copies), (1, 2));
         assert_eq!(left.why, "half put");
         // The Store itself is used as ever.
-        assert_eq!(health.store(store), None);
+        assert_eq!(health.stores().store(store), None);
 
+        let before = health.stores();
         health.left_unchecked(store, None);
-        assert_eq!(Health::open(path).unchecked(store), None);
+        // One answer goes by one moment, whatever a check finds meanwhile.
+        assert_eq!(before.unchecked(store), before.unchecked_alert(store));
+        assert_eq!(before.unchecked(store), Some(left));
+        assert_eq!(Health::open(path).stores().unchecked(store), None);
         // Anew, it is no Alert at once.
         assert!(health.left_unchecked(store, Some((1, "damaged".into()))));
-        assert_eq!(health.unchecked(store).unwrap().copies, 1);
-        assert_eq!(health.unchecked_alert(store), None);
+        assert_eq!(health.stores().unchecked(store).unwrap().copies, 1);
+        assert_eq!(health.stores().unchecked_alert(store), None);
     }
 
     #[test]

@@ -220,7 +220,8 @@ fn look(
     let questions = library.catalog.read(ReviewQueue)?.len() as u64;
     let now_ms = now_ms();
     let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
-    let alerts = agent.alerts(library, &stores, rule, unmeetable.as_ref(), now_ms)?;
+    let doing = library.health.stores();
+    let alerts = agent.alerts(library, &stores, &doing, rule, unmeetable.as_ref(), now_ms)?;
     let rule = RuleNow {
         rule: rule.map(rule_of),
         unmeetable,
@@ -239,7 +240,7 @@ fn look(
         .found
         .retain(|store, _| stores.iter().any(|s| s.store == *store));
     let own_disk = |s: &fridrive_catalog::StoreRecord| {
-        let failing = library.health.store(s.store).map(|f| f.since_ms);
+        let failing = doing.store(s.store).map(|f| f.since_ms);
         match own_disks.found.get(&s.store) {
             Some(&(was, own)) if was == failing => own,
             _ => {
@@ -252,7 +253,7 @@ fn look(
     let stores = crate::listed(library, stores)?;
     Ok(Now {
         alerts,
-        stores: agent.store_statuses(library, stores, &jobs, now_ms, own_disk)?,
+        stores: agent.store_statuses(library, stores, &doing, &jobs, now_ms, own_disk)?,
         syncs: syncs(library, devices),
         devices: device_entries(library)?,
         questions,
