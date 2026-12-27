@@ -520,8 +520,8 @@ pub(crate) struct NoRoom {
 
 /// How many bytes the disk holding `downloads` has, and how many are free.
 fn disk_of(downloads: &Path) -> std::io::Result<(u64, u64)> {
-    // A disk of this many bytes with nothing else on it but the home, for
-    // tests.
+    // A disk of this many bytes with nothing on it but the Vault and what is
+    // downloaded, for tests.
     if let Some(total) = crate::link::for_tests("FRIDRIVE_TEST_DISK_BYTES") {
         fn used(path: &Path) -> u64 {
             let Ok(entries) = std::fs::read_dir(path) else {
@@ -530,7 +530,7 @@ fn disk_of(downloads: &Path) -> std::io::Result<(u64, u64)> {
             entries.flatten().map(|e| used(&e.path())).sum()
         }
         let total = total as u64;
-        let used = downloads.parent().map_or(0, used);
+        let used = used(&downloads.with_file_name("vault")) + used(downloads);
         return Ok((total, total.saturating_sub(used)));
     }
     let disk = rustix::fs::statvfs(downloads)?;

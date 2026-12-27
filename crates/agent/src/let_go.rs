@@ -1372,4 +1372,18 @@ mod tests {
         library.forget_for(1, Some(room(lacking, 2))).await;
         assert_eq!(gave(&library), [true, false, true, false]);
     }
+
+    /// A Version whose Copy was never recorded here, as one whose Job ended
+    /// while it downloaded, was counted on by none: nothing holds it.
+    #[tokio::test]
+    async fn a_version_never_recorded_here_waits_for_no_device() {
+        let mut library = Library::new(HOLD).await;
+        library.save(0, &[]).await;
+        library.sync(1, 0).await;
+        let version = library.now(1).placements[0].version;
+        library.restarts(1);
+        library.devs[1].let_go.insert(version);
+        assert!(!library.forget(1).await);
+        assert!(library.devs[1].let_go.is_empty());
+    }
 }

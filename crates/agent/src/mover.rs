@@ -886,9 +886,11 @@ struct Shared {
     /// Bytes of the Vault's disk kept aside for Versions being fetched
     /// into transit packs, by every worker.
     reserved: Mutex<u64>,
-    /// The Version a worker last had no room to pass through into its Store,
-    /// which what is held of Versions let go may make (`Mover::room`).
-    room_wanted: Mutex<Option<(VersionId, StoreId)>>,
+    /// The Version, with its size, a worker last had no room to pass through
+    /// into its Store, which what is held of Versions let go may make
+    /// (`Mover::room`). Only locked with `reserved` held, so one that found
+    /// room since asks for none.
+    room_wanted: Mutex<Option<(VersionId, StoreId, u64)>>,
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
@@ -2562,9 +2564,9 @@ impl Mover {
     /// one asked for it since the last look: asked once each time it fails.
     fn room(&self) -> Option<Room> {
         let shared = &self.shared;
-        let (version, store) = lock(&shared.room_wanted).take()?;
-        let size = shared.catalog.read(VersionById(version)).ok()??.size;
-        let short = room_for(&shared.here, size, *lock(&shared.reserved)).err()?;
+        let reserved = lock(&shared.reserved);
+        let (version, store, size) = lock(&shared.room_wanted).take()?;
+        let short = room_for(&shared.here, size, *reserved).err()?;
         Some(Room {
             version,
             store,
@@ -4452,16 +4454,19 @@ impl Worker {
         let kept = size.saturating_mul(2);
         {
             let mut reserved = lock(&shared.reserved);
-            if let Err(short) = room_for(&shared.here, size, *reserved) {
-                drop(reserved);
+            let found = room_for(&shared.here, size, *reserved);
+            let mut wanted = lock(&shared.room_wanted);
+            if let Err(short) = found {
                 // What is held of Versions let go may make it by the next try
                 // (`Mover::room`, #406).
-                *lock(&shared.room_wanted) = Some((version, self.store));
+                *wanted = Some((version, self.store, size));
+                drop((wanted, reserved));
                 if !lock(&shared.let_go).is_empty() {
                     shared.replan.notify_one();
                 }
                 return Err(Fetched::Failed(short.why));
             }
+            *wanted = wanted.filter(|w| *w != (version, self.store, size));
             *reserved += kept;
         }
         let download = download_path(&shared.here).map_err(|e| failed(&e));

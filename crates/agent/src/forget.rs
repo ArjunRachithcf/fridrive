@@ -1434,6 +1434,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_version_lost_by_another_devices_word_while_the_catalog_is_read_is_kept() {
+        assert!(lost_by_another_meanwhile(true).await);
+    }
+
+    /// Taken as lost by another before this Device let it go, it is let go all
+    /// the same, once that is heard of (#406).
+    #[tokio::test]
+    async fn a_version_another_device_took_as_lost_before_it_was_let_go_is_forgotten() {
+        assert!(!lost_by_another_meanwhile(false).await);
+    }
+
+    /// Whether the Vault keeps a Version let go that another Device's word says
+    /// is lost, heard of once the Catalog was read: from before it was let go,
+    /// or, held here `again` meanwhile, from after.
+    async fn lost_by_another_meanwhile(again: bool) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let world = World::new(dir.path()).await;
         let file = world.file("/a").await;
@@ -1441,8 +1455,8 @@ mod tests {
         let (v1, written) = world.save(file, &key, &noise(3_000_000, 6)).await;
         lock(&world.vault).close().unwrap();
         // Another Device, as a recovered one taking this one's Stores
-        // over, records it lost first, unknown here until the Catalog
-        // has been read: then its word is the last that changed it.
+        // over, records it lost, unknown here until the Catalog has been
+        // read.
         let other_key = DeviceKey::from_bytes(&[8; 32]);
         let them = other_key.device();
         let other = Catalog::open(
@@ -1463,20 +1477,33 @@ mod tests {
         (other.merge(world.catalog.ops_after(&Default::default()).unwrap()))
             .await
             .unwrap();
-        (other.record(
-            Origin::User,
-            vec![Fact::CopyLost {
+        let taken_as_lost = async || {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            (other.merge(world.catalog.ops_after(&Default::default()).unwrap()))
+                .await
+                .unwrap();
+            let facts = vec![Fact::CopyLost {
                 version: v1,
                 store: world.store,
-            }],
-        ))
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+            }];
+            other.record(Origin::User, facts).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        if !again {
+            taken_as_lost().await;
+        }
         world.release(v1).await;
         let Waiting::Read(read) = read(&world.here(), &HashSet::from([v1])).unwrap() else {
             panic!("nothing to forget")
         };
+        if again {
+            let facts = vec![Fact::CopyAdded {
+                version: v1,
+                store: world.store,
+            }];
+            world.record(facts).await;
+            taken_as_lost().await;
+        }
         world
             .record(vec![Fact::DeviceApproved { device: them }])
             .await;
@@ -1487,9 +1514,10 @@ mod tests {
         .unwrap();
         let forgotten = finish(&world.here(), *read).unwrap().unwrap();
 
-        assert_eq!(world.reads(&written), Some(noise(3_000_000, 6)));
-        assert_eq!(forgotten.forgot.freed, 0);
-        assert!(forgotten.done.is_empty());
+        let kept = world.reads(&written) == Some(noise(3_000_000, 6));
+        assert_eq!(forgotten.forgot.freed == 0, kept);
+        assert_eq!(forgotten.done.is_empty(), kept);
+        kept
     }
 
     #[tokio::test]

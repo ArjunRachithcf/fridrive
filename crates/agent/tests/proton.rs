@@ -4488,11 +4488,12 @@ async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
 }
 
 /// B, whose disk is nearly full, holds two Versions it let go of for S, asleep.
-/// One gives way to a File of A's that needs the room to pass through B into
-/// Proton Drive; the other stays (#406).
+/// They give way to a File of A's that needs the room to pass through B into
+/// Proton Drive (#406): one, or both where they share a pack, as the Vault
+/// gives a pack back only once half of it is let go (ADR 0025).
 #[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
 #[tokio::test]
-async fn held_versions_give_way_to_one_that_passes_through_as_far_as_it_needs() {
+async fn held_versions_give_way_to_one_that_passes_through() {
     const MB: usize = 1_000_000;
     let dirs = dirs();
     let disk = [("FRIDRIVE_TEST_DISK_BYTES", "40000000")];
@@ -4526,7 +4527,8 @@ async fn held_versions_give_way_to_one_that_passes_through_as_far_as_it_needs() 
 
     std::fs::write(dirs.watched.join("three.bin"), noise(14 * MB + MB / 2, 10)).unwrap();
     every_version_has(&dirs.home, 3, 2).await;
-    assert_eq!((held(), in_b()), (1, 0));
+    assert!(held() < 2);
+    assert_eq!(in_b(), 0);
 }
 
 /// Nor is one retired for it on its own once the code is typed back, which is
