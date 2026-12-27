@@ -1085,6 +1085,12 @@ async fn a_device_removed_while_it_syncs_is_not_told_the_newest_changes() {
     let root = tempfile::tempdir().unwrap();
     let [a_home, b_home] = ["a", "b"].map(|name| root.path().join(name));
     let (a, b) = two_devices(&a_home, &b_home).await;
+    // Its first change, its approval of A, which A shows it with the removal.
+    let of_b = key_of(&b_home).device();
+    wait_until("A holds B's approval of it", async || {
+        held_of(&open(&a_home).frontier().unwrap(), of_b) > 0
+    })
+    .await;
     drop(b);
     let held = open(&b_home).frontier().unwrap();
     let b = thief(&b_home).await;

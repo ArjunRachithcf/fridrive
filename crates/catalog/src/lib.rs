@@ -3153,20 +3153,30 @@ impl Catalog {
             let handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());
             handed.get(&device).cloned().unwrap_or_default()
         };
-        standing::frontier_for_removed(&self.lock(), device, &handed, theirs)
+        let db = self.lock();
+        let removals = standing::removals_of(&db, device)?;
+        log::frontier_for_removed(&db, device, &removals, &handed, theirs)
     }
 
     /// `merge` for changes that `device`, listed as removed, sent once it
     /// was told `frontier_for_removed`: what it handed over is noted, so it
     /// is told so next and goes on from there. Kept until this Catalog is
-    /// closed; then it hands them over again, from the first.
+    /// closed; then it hands them over again, from the first. Only Devices
+    /// this Catalog holds changes of are noted, whatever a batch names, and
+    /// nothing of a Device no removal names: it was told what it said, which
+    /// shows nothing handed over.
     pub async fn merge_from_removed(
         &self,
         device: DeviceId,
         batch: OpBatch,
     ) -> Result<MergeReport> {
-        let sent = batch.clone();
+        let mut sent = batch.clone();
         let report = self.merge(batch).await?;
+        if standing::removals_of(&self.lock(), device)?.is_empty() {
+            return Ok(report);
+        }
+        let held = self.frontier()?;
+        sent.0.retain(|op| held.names(op.device()));
         let told = self.frontier_for_removed(device, &Frontier::default().with(&sent))?;
         let now = log::handed_over(&self.lock(), self.library, &told, sent.0)?;
         let mut handed = self.handed.lock().unwrap_or_else(|p| p.into_inner());

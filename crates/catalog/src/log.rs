@@ -276,6 +276,11 @@ impl Frontier {
         Frontier(held)
     }
 
+    /// Whether a Catalog holding this Frontier holds any op of `device`.
+    pub(crate) fn names(&self, device: DeviceId) -> bool {
+        self.0.contains_key(&device)
+    }
+
     /// Whether a Catalog holding this Frontier holds every op `other` names.
     pub fn includes(&self, other: &Frontier) -> bool {
         (other.0.iter()).all(|(device, n)| self.0.get(device).copied().unwrap_or(0) >= *n)

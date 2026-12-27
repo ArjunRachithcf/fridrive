@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 
-use crate::log::{self, Body, Frontier, OpBatch, Position, SignedOp};
+use crate::log::{self, Body, OpBatch, Position, SignedOp};
 use crate::{DeviceId, Fact, LibraryId, Result};
 
 /// The ops a partial index keeps apart: approvals (kind 0) and removals
@@ -127,21 +127,13 @@ pub(crate) fn removal_of(db: &Connection, device: DeviceId) -> Result<OpBatch> {
     Ok(OpBatch(ops))
 }
 
-/// What `device`, removed, that says it holds `theirs` and `handed` over so
-/// much, is told is held here (`Catalog::frontier_for_removed`). Every
-/// removal of it is looked at, counting or not, so that the first stays the
-/// same whatever comes later.
-pub(crate) fn frontier_for_removed(
-    db: &Connection,
-    device: DeviceId,
-    handed: &Frontier,
-    theirs: &Frontier,
-) -> Result<Frontier> {
-    let removals: Vec<(DeviceId, u64)> = (grants(db)?.iter())
+/// Every removal of `device`, counting or not, by its Device and number: so
+/// the first taken in stays the same whatever comes later.
+pub(crate) fn removals_of(db: &Connection, device: DeviceId) -> Result<Vec<(DeviceId, u64)>> {
+    Ok((grants(db)?.iter())
         .filter(|g| matches!(g.what, What::Removes { device: d, .. } if d == device))
         .map(|g| (g.by, g.seq))
-        .collect();
-    log::frontier_for_removed(db, device, &removals, handed, theirs)
+        .collect())
 }
 
 /// Whether `ops`, which need not follow on from the log, show together with

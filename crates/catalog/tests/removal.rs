@@ -1319,3 +1319,47 @@ async fn a_removed_device_is_told_the_same_whichever_removal_counts() {
     }
     assert_eq!(told(a, a).to_bytes(), said);
 }
+
+/// A Device the one asked never heard of, let in by the one removed: all it
+/// did arrives, over several batches too.
+#[tokio::test]
+async fn a_removed_device_hands_over_what_a_device_not_heard_of_did() {
+    let devices = library(2).await;
+    let (a, b, d) = (&devices[0], &devices[1], device(4));
+    let approve = |of: &Device| {
+        vec![Fact::DeviceApproved {
+            device: of.key.device(),
+        }]
+    };
+    b.catalog.record(Origin::User, approve(&d)).await.unwrap();
+    d.catalog.record(Origin::User, approve(b)).await.unwrap();
+    for _ in 0..60 {
+        add_file(&d).await;
+    }
+    send(&d, b).await;
+    remove(a, b).await;
+    assert!(!hand_over_in(b, a, 2).await);
+    assert!(hand_over_in(b, a, 12).await);
+}
+
+/// What a Device sent while no removal named it is not taken as handed over:
+/// it was told just what it said, and removed later it still hands over all.
+#[tokio::test]
+async fn nothing_is_noted_of_a_device_before_a_removal_names_it() {
+    let devices = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    send(c, a).await;
+    for _ in 0..20 {
+        add_file(c).await;
+    }
+    send(c, b).await;
+    hand_over(b, a).await;
+    assert!(
+        !a.catalog
+            .frontier()
+            .unwrap()
+            .includes(&b.catalog.frontier().unwrap())
+    );
+    remove(a, b).await;
+    assert!(hand_over_in(b, a, 12).await);
+}
