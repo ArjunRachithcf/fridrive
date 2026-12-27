@@ -11,6 +11,7 @@ impl Catalog {
     async fn claim(&self, store: StoreId, pick: impl Fn(&Job) -> bool, lease: Duration) -> Result<Option<Lease>>; // ADR 0006
     async fn renew(&self, held: &mut Lease, lease: Duration) -> Result<bool>;   // false: another Device holds it now
     async fn finish(&self, lease: Lease, results: Vec<Fact>) -> Result<bool>; // results and the Job's end, one write
+    async fn finish_held(&self, lease: Lease, results: Vec<Fact>) -> Result<bool>; // the same, but nothing once the Job is no longer held: for a last resort in a Vault
     async fn undo(&self, action: ActionId) -> Result<UndoReport>;
     fn frontier(&self) -> Result<Frontier>;               // what this Catalog holds, sent to a peer
     fn ops_after(&self, theirs: &Frontier) -> Result<OpBatch>;
