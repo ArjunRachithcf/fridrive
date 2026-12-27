@@ -17,7 +17,7 @@ mod rewind;
 mod standing;
 
 pub use log::{Frontier, Heads, HeldBack, LastSent, MergeReport, OpBatch, Reason, SignedOp};
-pub use reach::{OutOfReach, OutOfReachOf, Unreachable};
+pub use reach::{OutOfReach, OutOfReachOf, Unreachable, WithoutCopy};
 
 use standing::Standing;
 

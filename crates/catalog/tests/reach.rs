@@ -7,6 +7,7 @@ use std::sync::Arc;
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Fact, FileId, FilesFrom, LibraryId, Origin, OutOfReach,
     OutOfReachOf, Placements, StoreId, StoreKind, SystemClock, Unreachable, VersionId, Waiting,
+    WithoutCopy,
 };
 
 struct Device {
@@ -97,6 +98,14 @@ impl Device {
 
     fn out(&self) -> Unreachable {
         self.catalog.read(OutOfReach).unwrap()
+    }
+
+    /// How many Files have no Copy left of their newest Version, and how
+    /// many of them one in a Store left behind.
+    fn without_copy(&self) -> (u64, u64) {
+        let out = self.out();
+        assert_eq!(self.catalog.read(WithoutCopy).unwrap(), out.newest > 0);
+        (out.newest, out.newest - out.newest_gone)
     }
 
     /// How many Versions have no Copy that counts left without `stores`.
@@ -266,6 +275,35 @@ async fn a_version_whose_copy_is_yet_to_be_told_of_is_not_out_of_reach() {
     assert_eq!(a.out().versions, [version, untold].into());
 }
 
+/// A File is without a Copy by its newest Version alone, and not while it is
+/// in the Trash or a Copy only waits; one whose Copy a removed Device's disk
+/// holds is told apart.
+#[tokio::test]
+async fn files_whose_newest_version_has_no_copy_left_are_counted() {
+    let (a, b) = two(Db::Memory).await;
+    let (_, waits) = a.add(&[a.vault, a.disk]).await;
+    a.lose(waits).await;
+    let (older, first) = a.add(&[a.vault]).await;
+    a.lose(first).await;
+    assert_eq!(a.without_copy(), (1, 0), "the one Version it has is lost");
+    a.save(older, &[a.vault]).await;
+    assert_eq!(a.without_copy(), (0, 0), "it has a newer one");
+
+    let (lost, version) = a.add(&[a.vault]).await;
+    a.lose(version).await;
+    b.add(&[b.vault, b.disk]).await;
+    b.map().await;
+    b.tell(&a).await;
+    assert_eq!(a.without_copy(), (1, 0));
+    a.record(vec![Fact::DeviceRemoved { device: b.id }]).await;
+    assert_eq!(a.without_copy(), (2, 1));
+
+    a.record(vec![Fact::FileTrashed { file: lost }]).await;
+    assert_eq!(a.without_copy(), (1, 1));
+    a.record(reached(&a, b.disk)).await;
+    assert_eq!(a.without_copy(), (0, 0));
+}
+
 /// Many are looked for in another way than a few.
 #[tokio::test]
 async fn many_out_of_reach_are_told_as_a_few_are() {
@@ -419,6 +457,11 @@ async fn benchmark_what_is_out_of_reach_in_a_large_library() {
                     start,
                     1,
                 );
+            }
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                a.catalog.read(WithoutCopy).unwrap();
+                time("  whether a File has no Copy", start, 1);
             }
             let start = std::time::Instant::now();
             a.catalog.read(Placements).unwrap();
