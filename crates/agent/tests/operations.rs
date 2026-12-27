@@ -91,13 +91,28 @@ fn get_params(dirs: &Dirs, to: &Path) -> Value {
     json!({"file": dirs.watched.join("tax.pdf"), "to": to})
 }
 
-/// Waits until the held `get` to `to` has got as far as the hold.
-async fn held(to: &Path) {
+/// What is there while the `get` to `to` waits at the hold.
+fn waiting(to: &Path) -> PathBuf {
     let mut waiting = to.as_os_str().to_owned();
     waiting.push(".waiting");
+    waiting.into()
+}
+
+/// Waits until the held `get` to `to` has got as far as the hold.
+async fn held(to: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !Path::new(&waiting).exists() {
+    while !waiting(to).exists() {
         assert!(Instant::now() < deadline, "the get never got to the hold");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until the held `get` to `to` was stopped, with the hold still there:
+/// let go before the Agent saw its connection close, it could go on to write.
+async fn stopped(to: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while waiting(to).exists() {
+        assert!(Instant::now() < deadline, "the get was never stopped");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -109,12 +124,11 @@ fn rpc(error: ClientError) -> RpcError {
     }
 }
 
-/// What is in `dir` but what the hold leaves (`*.waiting`).
+/// What is in `dir`.
 fn left_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.ends_with(".waiting"))
         .collect();
     names.sort();
     names
@@ -285,6 +299,7 @@ async fn closing_the_connection_cancels_its_operations() {
     held(&to).await;
     get.abort();
     let _ = get.await;
+    stopped(&to).await;
 
     std::fs::remove_file(&dirs.hold).unwrap();
     let again = dirs.out.join("again.pdf");
@@ -441,6 +456,9 @@ async fn a_call_past_the_most_a_connection_runs_is_refused_and_cancel_still_answ
 
     // So is the close: every held `get` stops, and writes nothing.
     drop(raw);
+    for n in 1..=64 {
+        stopped(&dirs.out.join(format!("{n}.pdf"))).await;
+    }
     std::fs::remove_file(&dirs.hold).unwrap();
     let again = dirs.out.join("again.pdf");
     let mut client = agent.client().await;
