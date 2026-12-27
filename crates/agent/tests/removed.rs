@@ -630,9 +630,17 @@ async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
     // Another File that B's Vault alone holds.
     let [a_home, b_home] = ["a", "b"].map(|n| real.join(n));
     let on_b = catalog(&b_home);
-    let (version, mut facts) = a_file(&real.join("rent.pdf"));
+    let (first, mut facts) = a_file(&real.join("rent.pdf"));
     let store = vault_of(&on_b, &b_home);
-    facts.push(Fact::CopyAdded { version, store });
+    // In two Versions, which are one File.
+    let mut newer = facts[1].clone();
+    let Fact::VersionAdded { version, .. } = &mut newer else {
+        unreachable!("the File, then its Version");
+    };
+    *version = VersionId::new();
+    let copies = [first, *version].map(|version| Fact::CopyAdded { version, store });
+    facts.push(newer);
+    facts.extend(copies);
     on_b.record(Origin::User, facts).await.unwrap();
     drop(on_b);
     give(&b_home, &a_home).await;
@@ -642,7 +650,8 @@ async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
     let mut client = a.client().await;
     client.remove_device(&b_key).await.unwrap();
     let now = client.status().await.unwrap();
-    assert_eq!(now.unreached.as_ref().unwrap().newest, 2);
+    let out = now.unreached.as_ref().unwrap();
+    assert_eq!((out.newest, out.versions, out.gone), (2, 3, 2));
     assert_eq!(no_copy(&now), None);
     drop((client, a));
 
@@ -703,6 +712,62 @@ async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
     assert_eq!(raised.id, "no_copy");
     assert_eq!(raised.since_ms, no_copy(&now).unwrap().since_ms);
     assert_eq!(no_copy(&a.status().await), Some(&raised));
+}
+
+/// Once every File has a Copy or is in the Trash, the wait and `since_ms` of
+/// the next one to lose its last start anew.
+#[tokio::test]
+async fn a_file_that_loses_its_copy_later_is_timed_anew() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a_home, b_home, _) = two_stopped(&real).await;
+    let store = vault_of(&catalog(&b_home), &b_home);
+    // B, stopped, records a File whose only Copy is lost; which one it is.
+    let lost = async |name: &str| {
+        let (version, mut facts) = a_file(&real.join(name));
+        let Fact::FileAdded { file, .. } = facts[0] else {
+            unreachable!("the File comes first");
+        };
+        facts.push(Fact::CopyAdded { version, store });
+        facts.push(Fact::CopyLost { version, store });
+        let on_b = catalog(&b_home);
+        on_b.record(Origin::User, facts).await.unwrap();
+        file
+    };
+    let file = lost("tax.pdf").await;
+    give(&b_home, &a_home).await;
+    let a = start_with(&a_home, &[("FRIDRIVE_NO_COPY_MS", "200")]).await;
+    wait_until("the first is an Alert", async || {
+        no_copy(&a.status().await).is_some()
+    })
+    .await;
+    let first = no_copy(&a.status().await).unwrap().since_ms;
+
+    let on_b = catalog(&b_home);
+    let trashed = vec![Fact::FileTrashed { file }];
+    on_b.record(Origin::User, trashed).await.unwrap();
+    drop(on_b);
+    let b = start(&b_home).await;
+    wait_until("the Alert ends", async || {
+        no_copy(&a.status().await).is_none()
+    })
+    .await;
+    drop(b);
+    let between = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let between = between.unwrap().as_millis() as u64;
+    lost("rent.pdf").await;
+    let _b = start(&b_home).await;
+    wait_until("the second is an Alert", async || {
+        no_copy(&a.status().await).is_some()
+    })
+    .await;
+    let now = a.status().await;
+    let alert = no_copy(&now).unwrap();
+    assert_eq!(alert.data, no_copy_of(1, 0));
+    assert!(
+        first < between && alert.since_ms >= between,
+        "timed since {first}, over at {between}: {alert:?}"
+    );
 }
 
 /// While a Device takes the Catalog in after joining, what it has so far is

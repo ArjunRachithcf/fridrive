@@ -1811,9 +1811,10 @@ pub enum AlertKind {
     CopiesUnchecked,
     /// `AlertData::files` Files, those in the Trash left out, have no Copy
     /// left of their newest Version that a Device of the Library reaches
-    /// (`Unreached::newest`), and had none for ten minutes while this Agent
-    /// ran. One Alert however many they are; `ListFiles::unreached` lists
-    /// them.
+    /// (`Unreached::newest`). One Alert however many they are, raised once
+    /// there have been such Files for ten minutes on end while this Agent ran,
+    /// not each of them for that long: `Alert::since_ms` is when it saw the
+    /// first. `ListFiles::unreached` lists them.
     NoCopy,
     /// A kind this client does not know, from a newer Agent.
     #[default]

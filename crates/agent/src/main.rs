@@ -238,6 +238,8 @@ impl Agent {
         let now_ms = now_ms();
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        // Read once, so the Alerts go by what the reply says, and before what is
+        // out of reach, which is then as new as this.
         let rule_catching_up = rule_catching_up(library);
         // The first of the Files short, as `short_files` gives its first
         // page, against the Rule and Stores read above.
@@ -259,10 +261,13 @@ impl Agent {
         let alerts = self
             .alerts(
                 library,
-                &stores,
-                &doing,
-                rule.zip(unmeetable.as_ref()),
-                Some(&out),
+                AlertsOf {
+                    stores: &stores,
+                    doing: &doing,
+                    unmet: rule.zip(unmeetable.as_ref()),
+                    out: Some(&out),
+                    catching_up: rule_catching_up,
+                },
                 now_ms,
             )
             .map_err(internal)?;
@@ -425,10 +430,13 @@ impl Agent {
         let alerts = self
             .alerts(
                 library,
-                &stores,
-                &doing,
-                rule.zip(unmeetable.as_ref()),
-                None,
+                AlertsOf {
+                    stores: &stores,
+                    doing: &doing,
+                    unmet: rule.zip(unmeetable.as_ref()),
+                    out: None,
+                    catching_up: rule_catching_up(library),
+                },
                 now_ms(),
             )
             .map_err(internal)?;
@@ -537,17 +545,20 @@ impl Agent {
     /// refusing its Catalog Copy, holding Copies that cannot be checked, or
     /// unreached for long, its Vault damaged
     /// and not mended, Files with no Copy left, and the Rule when the Stores
-    /// cannot meet it, given as `unmet` with what they lack. `out` is what is
-    /// out of reach, if the caller has read it.
+    /// cannot meet it.
     fn alerts(
         &self,
         library: &Library,
-        stores: &[StoreRecord],
-        doing: &StoresHealth,
-        unmet: Option<(fridrive_catalog::Rule, &Unmeetable)>,
-        out: Option<&Unreachable>,
+        of: AlertsOf<'_>,
         now_ms: u64,
     ) -> Result<Vec<Alert>, fridrive_catalog::Error> {
+        let AlertsOf {
+            stores,
+            doing,
+            unmet,
+            out,
+            catching_up,
+        } = of;
         // Only this Device knows how its own Stores do.
         let mut alerts: Vec<Alert> = (stores.iter())
             .filter(|s| s.kind.device() == library.device)
@@ -657,7 +668,7 @@ impl Agent {
             Some(out) => out.newest > 0,
             None => library.catalog.read(WithoutCopy)?,
         };
-        if let Some(since_ms) = self.no_copy_for_long(library, any, now_ms)? {
+        if let Some(since_ms) = self.no_copy_for_long(library, any, catching_up, now_ms)? {
             // Counted only now, as that takes long where all is lost.
             alerts.extend(match out {
                 Some(out) => no_copy(out, since_ms),
@@ -689,16 +700,17 @@ impl Agent {
     /// Since when Files have had no Copy left of their newest Version, once
     /// that is `NO_COPY_AFTER` on end; `any` says whether some have none now.
     /// It is timed from call to call, so this is called after every change
-    /// (`events::publish`). Never while this Device catches up after joining,
+    /// (`events::publish`). Never while this Device is `catching_up` after joining,
     /// as the Copies of what it has may be yet to come, nor once it stopped:
     /// then it hears of no Copy made since, and what to do is to join again.
     fn no_copy_for_long(
         &self,
         library: &Library,
         any: bool,
+        catching_up: bool,
         now_ms: u64,
     ) -> Result<Option<u64>, fridrive_catalog::Error> {
-        let any = any && !rule_catching_up(library) && library.catalog.stopped()?.is_none();
+        let any = any && !catching_up && library.catalog.stopped()?.is_none();
         let mut since = self.no_copy_since.lock().expect("never poisoned");
         if !any {
             *since = None;
@@ -2922,6 +2934,18 @@ fn short_of_rule(
             .map(|&(_, s)| s)
     };
     files_short_of(catalog, of, waited, asleep, take, after)
+}
+
+/// What `Agent::alerts` goes by, as its caller read it.
+struct AlertsOf<'a> {
+    stores: &'a [StoreRecord],
+    doing: &'a StoresHealth,
+    /// The Rule, when the Stores cannot meet it, and what they lack.
+    unmet: Option<(fridrive_catalog::Rule, &'a Unmeetable)>,
+    /// What is out of reach, if it was read.
+    out: Option<&'a Unreachable>,
+    /// `rule_catching_up`, read before `out`.
+    catching_up: bool,
 }
 
 /// What `files_short_of` measures Files against: the Rule, every Store,
