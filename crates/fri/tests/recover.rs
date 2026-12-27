@@ -97,11 +97,10 @@ fn the_phrase_as_init_showed_it_recovers_the_library_and_a_wrong_one_changes_not
             .success()
     );
     let deadline = Instant::now() + Duration::from_secs(30);
+    // Put whole: until then its name ends in `.partial`.
     while !std::fs::read_dir(&disk).unwrap().any(|e| {
-        e.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("catalog-")
+        let name = e.unwrap().file_name().into_string().unwrap();
+        name.starts_with("catalog-") && name.ends_with(".pack")
     }) {
         assert!(Instant::now() < deadline, "no Catalog Copy in the Store");
         std::thread::sleep(Duration::from_millis(50));

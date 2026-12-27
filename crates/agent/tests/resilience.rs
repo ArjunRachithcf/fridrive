@@ -561,12 +561,7 @@ async fn a_failed_catalog_copy_shows_the_disk_failing_at_once() {
     std::fs::write(d.watched.join("tax.pdf"), b"first").unwrap();
     client.add(&d.watched).await.unwrap();
     wait_until("the Catalog has a Copy on the disk", async || {
-        std::fs::read_dir(&d.disk).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("catalog-")
-        })
+        !catalog_copies_in(&d.disk).is_empty()
     })
     .await;
 
@@ -614,12 +609,12 @@ async fn a_disk_unplugged_while_nothing_is_written_is_shown_failing() {
     .await;
 }
 
-/// The names of the Catalog Copies' parts in the folder `disk`.
+/// The names of the Catalog Copies' parts in the folder `disk`, put whole.
 fn catalog_copies_in(disk: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(disk)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("catalog-"))
+        .filter(|name| name.starts_with("catalog-") && name.ends_with(".pack"))
         .collect();
     names.sort();
     names
