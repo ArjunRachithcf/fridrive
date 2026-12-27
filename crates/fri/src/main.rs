@@ -2024,8 +2024,10 @@ fn render_versions(file: &FileVersions) -> String {
         if i + 1 == file.versions.len() {
             out.push_str("  (newest)");
         }
-        if version.unreached.is_some() {
-            out.push_str("  (no Device reaches a Copy)");
+        match &version.unreached {
+            None => {}
+            Some(held) if held.is_empty() => out.push_str("  (no Copy left)"),
+            Some(_) => out.push_str("  (no Device reaches a Copy)"),
         }
         out.push('\n');
     }
@@ -2384,6 +2386,13 @@ fn next_step(alert: &Alert, status: &Status) -> String {
              Drive's trash. If you still have a file that `fri rules` lists as short, save it \
              again in its folder"
                 .into()
+        }
+        (AlertKind::NoCopy, _) => {
+            let mut lists = ". `fri files --unreached` lists them".to_owned();
+            if alert.data.left_behind > Some(0) {
+                lists.push_str("; the Stores below say how to add one whose Device was removed");
+            }
+            lists
         }
         (AlertKind::StoreUnreached, Some(store)) => {
             format!(": `fri store remove --lost {store}`")

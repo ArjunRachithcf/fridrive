@@ -1537,6 +1537,61 @@ fn a_store_whose_device_was_removed_is_said_with_what_to_do() {
     }
 }
 
+/// The Alert that Files have no Copy left goes with what lists them, and with
+/// where to add the Store that still holds some, if one does; and `fri
+/// versions` tells such a Version from one that nothing holds.
+#[test]
+fn files_with_no_copy_left_are_an_alert_with_what_lists_them() {
+    use serde_json::json;
+    let status = |left_behind: u64| {
+        let home = tempfile::tempdir().unwrap();
+        let alert = json!({
+            "id": "no_copy", "kind": "no_copy", "since_ms": 1_766_000_000_000_u64,
+            "what": "3 Files have no Copy left that a Device reaches", "why": "WHY",
+            "data": {"files": 3, "left_behind": left_behind},
+        });
+        fake_agent(home.path(), json!({"health": "ok", "alerts": [alert]}));
+        text(fri(home.path(), &["status"]).stdout)
+    };
+    let alert = |shown: &str| {
+        let line = shown.lines().find(|l| l.starts_with("Alert: ")).unwrap();
+        line.to_owned()
+    };
+    let gone = alert(&status(0));
+    assert!(
+        gone.starts_with(
+            "Alert:    3 Files have no Copy left that a Device reaches since 2025-12-"
+        ),
+        "{gone}"
+    );
+    assert!(
+        gone.ends_with(": WHY. `fri files --unreached` lists them"),
+        "{gone}"
+    );
+    let held = alert(&status(2));
+    let said = ": WHY. `fri files --unreached` lists them; the Stores below say how to add one \
+                whose Device was removed";
+    assert!(held.ends_with(said), "{held}");
+
+    let home = tempfile::tempdir().unwrap();
+    let version = |n: u64, unreached| {
+        json!({"id": n.to_string(), "recorded_ms": n, "size": 1, "path": "/w/tax.pdf",
+               "stores": [], "unreached": unreached})
+    };
+    fake_agent_answering(
+        home.path(),
+        json!({}),
+        json!({"versions": [{"result": {
+            "id": "f", "path": "/w/tax.pdf",
+            "versions": [version(1, json!(["a1"])), version(2, json!([]))],
+        }}]}),
+    );
+    let shown = text(fri(home.path(), &["versions", "/w/tax.pdf"]).stdout);
+    let lines: Vec<&str> = shown.lines().skip(1).collect();
+    assert!(lines[0].ends_with("1 bytes  (no Device reaches a Copy)"));
+    assert!(lines[1].ends_with("1 bytes  (newest)  (no Copy left)"));
+}
+
 /// Versions no Device reaches a Copy of are never said to wait, nor the Rule to
 /// be met whole, and only what helps is said to.
 #[test]
