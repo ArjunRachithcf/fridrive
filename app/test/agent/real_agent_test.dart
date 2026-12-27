@@ -53,6 +53,7 @@ class RealAgent {
         'PATH': '/usr/bin:/bin',
         'FRIDRIVE_LINKS': 'direct',
         'FRIDRIVE_PROTON_CLI': proton.path,
+        'FRIDRIVE_NO_COPY_MS': '200',
       },
     );
     process.stdout.drain<void>();
@@ -597,9 +598,16 @@ void main() {
     final file = (await listed()).single;
     expect((file.newestUnreached, file.unreached), (true, 1));
     expect((await link.versions(file.id)).versions.single.unreached, isEmpty);
+    Alert? alert(Live live) =>
+        live.status.alerts.where((a) => a.kind == AlertKind.noCopy).firstOrNull;
+    final raised = alert(await until<Live>(link, (s) => alert(s) != null))!;
+    expect((raised.files, raised.leftBehind), (1, 0));
 
     await here.call('add', {'folder': folder});
-    await until<Live>(link, (s) => s.status.unreached == null);
+    await until<Live>(
+      link,
+      (s) => s.status.unreached == null && alert(s) == null,
+    );
     expect(await listed(), isEmpty);
   });
 

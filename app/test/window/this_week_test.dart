@@ -307,8 +307,23 @@ void main() {
     expect(find.text('in part out of reach'), findsOne);
     expect(find.text('Nothing to do'), findsOne);
 
-    agent.value = library4({'unreached': out({})});
+    // With its Alert it is still one thing to do.
+    agent.value = library4({
+      'unreached': out({}),
+      'alerts': [
+        {
+          'id': 'no_copy',
+          'kind': 'no_copy',
+          'what': 'x',
+          'why': 'x',
+          'since_ms': 1,
+          'data': {'files': 6, 'left_behind': 0},
+        },
+      ],
+    });
     await tester.pumpAndSettle();
+    expect(find.text('1 thing to do'), findsOne);
+    expect(find.text('6 files are out of reach'), findsOne);
     await tester.tap(find.text('Show under Files'));
     await tester.pumpAndSettle();
     expect(find.text('Out of reach 6'), findsOne);

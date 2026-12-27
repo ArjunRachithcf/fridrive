@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
     Catalog, Db, DeviceId, DeviceKey, Fact, FileId, LibraryId, Origin, Placements, StoreId,
-    StoreKind, SystemClock, VersionId, Waiting,
+    StoreKind, Stores, SystemClock, VersionId, Waiting,
 };
 use fridrive_protocol::{
-    Client, ClientError, Cost, CostOf, FileEntry, Health, HeldThere, ListFiles, Next, Reason,
-    RemoveDevice, Rule, Status, StoreEntry, StoreStatus, Unreached, socket_path,
+    Alert, AlertData, AlertKind, Client, ClientError, Cost, CostOf, Event, FileEntry, Health,
+    HeldThere, ListFiles, Next, Reason, RemoveDevice, Rule, Status, StoreEntry, StoreStatus,
+    Unreached, socket_path,
 };
 
 struct RunningAgent {
@@ -149,6 +150,31 @@ async fn listed_out_of_reach(client: &mut Client) -> Vec<FileEntry> {
         ..ListFiles::default()
     };
     client.files_page(asked).await.unwrap().files
+}
+
+/// The Alert that Files have no Copy left, if there is one.
+fn no_copy(status: &Status) -> Option<&Alert> {
+    (status.alerts.iter()).find(|a| a.kind == AlertKind::NoCopy)
+}
+
+/// Those numbers of that Alert.
+fn no_copy_of(files: u64, left_behind: u64) -> AlertData {
+    AlertData {
+        files: Some(files),
+        left_behind: Some(left_behind),
+        ..AlertData::default()
+    }
+}
+
+/// The Vault of the Device whose Catalog this is.
+fn vault_of(catalog: &Catalog, home: &Path) -> StoreId {
+    let key = std::fs::read(home.join("keys/device.key")).unwrap();
+    let of = DeviceKey::from_bytes(&key.try_into().unwrap()).device();
+    let stores = catalog.read(Stores).unwrap();
+    (stores.iter())
+        .find(|s| matches!(s.kind, StoreKind::Vault { device, .. } if device == of))
+        .unwrap()
+        .store
 }
 
 /// B's newest File reached only C when A removes B: on both its Copy in
@@ -592,6 +618,143 @@ async fn a_rules_effect_counts_a_removed_devices_disk_only_once_it_is_added_agai
     assert_eq!((short(1).await, short(2).await), ((0, 0), (1, 1)));
 }
 
+/// Files that B alone held are an Alert on A once B is removed and some time
+/// went by, timed whether a client asks or not. It tells those apart that B's
+/// disk holds, and changes as A adds the disk.
+#[tokio::test]
+async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let (a, b_key, _, disk) = a_file_on_bs_disk(&real).await;
+    drop(a);
+    // Another File that B's Vault alone holds.
+    let [a_home, b_home] = ["a", "b"].map(|n| real.join(n));
+    let on_b = catalog(&b_home);
+    let (version, mut facts) = a_file(&real.join("rent.pdf"));
+    let store = vault_of(&on_b, &b_home);
+    facts.push(Fact::CopyAdded { version, store });
+    on_b.record(Origin::User, facts).await.unwrap();
+    drop(on_b);
+    give(&b_home, &a_home).await;
+
+    // Nothing is said before the ten minutes are over.
+    let a = start(&a_home).await;
+    let mut client = a.client().await;
+    client.remove_device(&b_key).await.unwrap();
+    let now = client.status().await.unwrap();
+    assert_eq!(now.unreached.as_ref().unwrap().newest, 2);
+    assert_eq!(no_copy(&now), None);
+    drop((client, a));
+
+    // Timed from when the Agent saw them, before any client asked: how long
+    // it takes to look is not known, so it is given longer each time.
+    let soon = [("FRIDRIVE_NO_COPY_MS", "200")];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut unasked = Duration::from_millis(500);
+    let (a, now) = loop {
+        let a = start_with(&a_home, &soon).await;
+        tokio::time::sleep(unasked).await;
+        let asked = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let asked_ms = asked.unwrap().as_millis() as u64;
+        wait_until("it is an Alert", async || {
+            no_copy(&a.status().await).is_some()
+        })
+        .await;
+        let now = a.status().await;
+        if no_copy(&now).unwrap().since_ms < asked_ms {
+            break (a, now);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed only once a client asked: {now:#?}"
+        );
+        unasked *= 2;
+    };
+    let alert = no_copy(&now).unwrap();
+    assert_eq!((alert.id.as_str(), &alert.store), ("no_copy", &None));
+    assert_eq!(alert.data, no_copy_of(2, 1));
+    assert_eq!(
+        alert.what,
+        "2 Files have no Copy left that a Device reaches"
+    );
+    assert_eq!(
+        alert.why,
+        "a Store whose Device was removed still holds a Copy of the newest Version of 1 of them, \
+         which counts again once a Device adds that Store; no Store holds a Copy of the newest \
+         Version of 1 of them that can still be read, so FriDrive cannot give it back. A file \
+         you still have is kept again once it is saved again at the same path in a watched folder"
+    );
+
+    let mut events = a.client().await;
+    events.subscribe().await.unwrap();
+    let mut client = a.client().await;
+    assert_eq!(client.alerts().await.unwrap().alerts, now.alerts);
+    client.add_store(&disk, true).await.unwrap();
+    let raised = async {
+        loop {
+            match events.next_event().await.unwrap() {
+                Event::AlertRaised { alert } if alert.data == no_copy_of(1, 0) => break alert,
+                _ => {}
+            }
+        }
+    };
+    let raised = tokio::time::timeout(Duration::from_secs(60), raised).await;
+    let raised = raised.expect("never told that one File has a Copy again");
+    assert_eq!(raised.id, "no_copy");
+    assert_eq!(raised.since_ms, no_copy(&now).unwrap().since_ms);
+    assert_eq!(no_copy(&a.status().await), Some(&raised));
+}
+
+/// While a Device takes the Catalog in after joining, what it has so far is
+/// no reason to say that a File has no Copy.
+#[tokio::test]
+async fn no_file_is_said_to_have_no_copy_while_a_device_catches_up() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let [a_home, c_home] = ["a", "c"].map(|n| real.join(n));
+    drop(library(&a_home, copies(1)).await);
+    let on_a = catalog(&a_home);
+    let store = vault_of(&on_a, &a_home);
+    // The first File has lost its Copy; hundreds come after it.
+    let (version, mut facts) = a_file(&real.join("tax.pdf"));
+    facts.push(Fact::CopyAdded { version, store });
+    facts.push(Fact::CopyLost { version, store });
+    on_a.record(Origin::User, facts).await.unwrap();
+    for n in 0..500 {
+        let (version, mut facts) = a_file(&real.join(format!("{n}.txt")));
+        facts.push(Fact::CopyAdded { version, store });
+        on_a.record(Origin::User, facts).await.unwrap();
+    }
+    drop(on_a);
+
+    // Small rounds, so that it takes many.
+    let small = [
+        ("FRIDRIVE_SYNC_BATCH_BYTES", "16000"),
+        ("FRIDRIVE_TEST_ROUND_MS", "100"),
+        ("FRIDRIVE_NO_COPY_MS", "0"),
+    ];
+    let a = start_with(&a_home, &small).await;
+    let c = start_with(&c_home, &small).await;
+    let (mut client, mut asked) = (c.client().await, a.client().await);
+    let ticket = asked.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap().code;
+    asked.approve(&code, None).await.unwrap();
+    client.join_finish().await.unwrap();
+    let mut held_back = false;
+    wait_until("it is level, and says so", async || {
+        let now = client.status().await.unwrap();
+        if now.rule_catching_up {
+            assert_eq!(no_copy(&now), None);
+            held_back |= now.unreached.is_some();
+        }
+        no_copy(&now).is_some()
+    })
+    .await;
+    assert!(held_back, "the File never came before the rest");
+    let now = client.status().await.unwrap();
+    assert_eq!(no_copy(&now).unwrap().data, no_copy_of(1, 0));
+}
+
 /// Retiring a removed Device's disk still warns of the Versions whose only
 /// Copy it holds, though that Copy does not count.
 #[tokio::test]
@@ -635,7 +798,7 @@ async fn a_removed_devices_disk_with_an_only_copy_is_retired_only_as_lost() {
 }
 
 /// A Device removed still restores what its own Vault holds, though that
-/// counts for nothing.
+/// counts for nothing, and so raises no Alert that it cannot.
 #[tokio::test]
 async fn a_device_removed_still_restores_from_its_own_vault() {
     let root = tempfile::tempdir().unwrap();
@@ -662,8 +825,11 @@ async fn a_device_removed_still_restores_from_its_own_vault() {
     removal.await.unwrap();
     give(&b_home, &a_home).await;
 
-    let a = start(&a_home).await;
-    assert_eq!(a.status().await.health, Health::Stopped);
+    let a = start_with(&a_home, &[("FRIDRIVE_NO_COPY_MS", "0")]).await;
+    let now = a.status().await;
+    assert_eq!(now.health, Health::Stopped);
+    assert_eq!(now.unreached.as_ref().unwrap().newest, 1);
+    assert_eq!(no_copy(&now), None);
     let mut client = a.client().await;
     // Getting it would record the person's word, which it no longer can: that
     // is what it says, and not that nothing holds the Version.

@@ -226,7 +226,7 @@ String capital(String text) => text[0].toUpperCase() + text.substring(1);
 /// 6. questions, which nothing waits on.
 ///
 /// Files short of the Rule are not here: they have a list of their own. What is
-/// out of reach is, with what is lost.
+/// out of reach is, with what is lost, at once and not only with its Alert.
 List<Notice> notices(Live live, DateTime now) {
   final status = live.status;
   final names = Names(live);
@@ -241,7 +241,8 @@ List<Notice> notices(Live live, DateTime now) {
     ...problems.where((n) => n.tone == Tone.trouble),
     ?outOfReach(status, names),
     for (final alert in _gravest(status.alerts))
-      _alert(alert, status, names, now),
+      if (alert.kind != AlertKind.noCopy || !_newestOutOfReach(status))
+        _alert(alert, status, names, now),
     for (final sync in status.syncs)
       if (sync.heldBack case final why?) _heldBack(sync.device, why, names),
     if (status.takeover case final takeover?) _takeover(takeover, names),
@@ -279,6 +280,19 @@ List<Notice> notices(Live live, DateTime now) {
   ];
 }
 
+/// Whether [outOfReach] says what the Alert of it does, with the places too.
+bool _newestOutOfReach(Status status) =>
+    !status.ruleCatchingUp && (status.unreached?.newest ?? 0) > 0;
+
+String _outOfReach(int count) =>
+    '${counted(count, 'file')} ${count == 1 ? 'is' : 'are'} out of reach';
+
+String _notByItself(int count) {
+  final them = count == 1 ? 'it' : 'them';
+  return 'No device of your library reaches a copy of $them any more, so '
+      'FriDrive cannot copy $them again by itself.';
+}
+
 /// What no Device reaches a Copy of, with what brings it back. None where that
 /// is Versions in the Trash or older ones that no place holds any more: nothing can be done, and
 /// the Files have their newest.
@@ -296,16 +310,13 @@ Notice? outOfReach(Status status, Names names) {
   return Notice(
     Tone.trouble,
     newest > 0
-        ? '${counted(newest, 'file')} ${newest == 1 ? 'is' : 'are'} out of '
-              'reach'
+        ? _outOfReach(newest)
         : newestTrashed > 0
         ? '${counted(newestTrashed, 'file')} in the Trash '
               '${newestTrashed == 1 ? 'is' : 'are'} out of reach'
         : 'Older versions of ${counted(files, 'file')} are out of reach',
     [
-      'No device of your library reaches a copy of '
-          '${newest == 1 ? 'it' : 'them'} any more, so FriDrive cannot copy '
-          '${newest == 1 ? 'it' : 'them'} again by itself.',
+      _notByItself(newest),
       if (places.isNotEmpty)
         '${counted(held, 'saved version')} ${held == 1 ? 'is' : 'are'} still on '
             '${[for (final store in places) names.shortStore(store)].join(' and ')}. '
@@ -429,6 +440,7 @@ bool _away(AlertKind kind) => switch (kind) {
 /// a Store cannot be used.
 List<Alert> _gravest(List<Alert> alerts) {
   const order = [
+    AlertKind.noCopy,
     AlertKind.vaultDamaged,
     AlertKind.storeUnreached,
     AlertKind.storeRetiring,
@@ -652,6 +664,17 @@ Notice _alert(
       place,
       since,
     ),
+    AlertKind.noCopy => (
+      _outOfReach(alert.files ?? 0),
+      [
+        _notByItself(alert.files ?? 0),
+        if (alert.leftBehind > 0)
+          'A place whose device was removed still holds a copy of '
+              '${counted(alert.leftBehind, 'file')}. Under Places you see how '
+              'to add it again.',
+        if (alert.leftBehind < (alert.files ?? 0)) saveAgain,
+      ],
+    ),
     AlertKind.ruleUnmeetable => (
       'Your files need more places for their copies',
       [
@@ -667,11 +690,12 @@ Notice _alert(
     Tone.trouble,
     title,
     details,
-    at: alert.kind == AlertKind.ruleUnmeetable
-        ? Section.rules
-        : store != null
-        ? Section.places
-        : null,
+    at: switch (alert.kind) {
+      AlertKind.ruleUnmeetable => Section.rules,
+      AlertKind.noCopy when alert.leftBehind > 0 => Section.places,
+      AlertKind.noCopy => Section.files,
+      _ => store == null ? null : Section.places,
+    },
     place: store == null ? null : names.place(store),
   );
 }
