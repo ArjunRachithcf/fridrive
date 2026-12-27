@@ -2567,7 +2567,8 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
 /// Waits until the one Version is held by the first Vault and the second
 /// Proton Store, and by nothing else. On a busy computer that Store may
 /// take longer than the 3 seconds that count as a day here: the next Vault
-/// then keeps a Copy too, and lets it go again, with its space.
+/// then keeps a Copy too, and lets it go again. B never hears of that, so
+/// the space comes back only with a short `FRIDRIVE_HOLD_MS`.
 async fn held_by_a_and_the_second_proton_store(c_home: &Path) {
     let stores = catalog(c_home).read(Stores).unwrap();
     let a_vault = (stores.iter()).find(|s| matches!(s.kind, StoreKind::Vault { .. }));
@@ -2582,7 +2583,7 @@ async fn held_by_a_and_the_second_proton_store(c_home: &Path) {
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
-    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let alert = [("FRIDRIVE_ALERT_MS", "3000"), ("FRIDRIVE_HOLD_MS", "1000")];
     let a_home = dirs.home.with_file_name("a");
     let a = start_with(&a_home, &dirs.cli, &alert).await;
     let mut a_client = a.client().await;
@@ -2661,7 +2662,7 @@ async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_he
  {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
-    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let alert = [("FRIDRIVE_ALERT_MS", "3000"), ("FRIDRIVE_HOLD_MS", "1000")];
     let a_home = dirs.home.with_file_name("a");
     let a = start_with(&a_home, &dirs.cli, &alert).await;
     let mut a_client = a.client().await;
