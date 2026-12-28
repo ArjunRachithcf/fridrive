@@ -4678,6 +4678,13 @@ fn on_disk(dirs: &Dirs) -> usize {
     held.iter().filter(|held| held.contains(&disk)).count()
 }
 
+/// Whether an upload of a pack of Versions waited, as `hold` has it.
+fn pack_waits(dirs: &Dirs) -> bool {
+    let held = std::fs::read_to_string(dirs.account.join("held")).unwrap_or_default();
+    held.lines()
+        .any(|name| !name.starts_with("catalog-") && name.ends_with(".pack"))
+}
+
 /// Two Files of A's: both Stores have room for the first at once, but the disk
 /// has none for the second while the first is here for Proton Drive, unless what
 /// is held gives way.
@@ -4697,10 +4704,9 @@ async fn held_versions_give_way_beside_what_a_failed_put_left() {
     let env = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
     let s = holds_beside_two_stores(&dirs, &env).await;
     dirs.hold();
-    let before = uploads(&dirs).len();
     save(&dirs, false);
     until("the first is on the disk", || on_disk(&dirs) == 2).await;
-    until("and being put", || uploads(&dirs).len() > before).await;
+    until("and being put", || pack_waits(&dirs)).await;
     save(&dirs, true);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!((on_disk(&dirs), held(&dirs)), (2, 1), "one is on its way");
@@ -4726,8 +4732,7 @@ async fn held_versions_stay_while_what_a_failed_put_left_is_put_again() {
     until("a put failed", || uploads(&dirs).len() > before + 1).await;
     dirs.hold();
     std::fs::remove_file(dirs.account.join("full")).unwrap();
-    let failed = uploads(&dirs).len();
-    until("it is put again", || uploads(&dirs).len() > failed).await;
+    until("it is put again", || pack_waits(&dirs)).await;
     save(&dirs, true);
     until("B knows of the second", || copies(&dirs.home).len() == 3).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
