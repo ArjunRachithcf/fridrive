@@ -809,7 +809,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
             // the Store, as the Job keeping it in a Vault records it
             // (`KeptInVaults`); `fri get` holds no Job. A Copy in a Store
             // that is not a Vault waits for its Catalog Copy there
-            // (`CopiesMapped`, #197).
+            // (`CopiesMapped`, #197). Of a Copy in a Vault lost already, the
+            // word of the Vault's own Device stands, whichever came first by
+            // the clock: only it knows it let the Copy go (`LostByAnother`,
+            // #406).
             execute(
                 db,
                 "INSERT INTO copies (version, store, recorded_ms, held, kept, recorded_by, mapped)
@@ -820,7 +823,10 @@ pub(crate) fn apply(db: &Connection, body: &Body, at_ms: u64, by: DeviceId) -> R
                  SET held = excluded.held, recorded_ms = excluded.recorded_ms,
                      kept = excluded.kept, recorded_by = excluded.recorded_by,
                      mapped = excluded.mapped
-                 WHERE held != excluded.held",
+                 WHERE held != excluded.held
+                     OR (held = 0 AND recorded_by IS NOT excluded.recorded_by
+                         AND excluded.recorded_by = (SELECT device FROM stores
+                             WHERE id = ?2 AND kind = ?6))",
                 params![
                     version.0.as_slice(),
                     store.0.as_slice(),

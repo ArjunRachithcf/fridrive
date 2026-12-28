@@ -111,6 +111,11 @@ enum Founding {
 }
 
 impl Library {
+    /// Where the Library is kept.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {
@@ -155,7 +160,7 @@ impl Library {
             .unwrap_or_else(StoreId::new);
         let vault = Arc::new(Mutex::new(vault));
         let stop = watch::Sender::new(false);
-        let health = Arc::new(Health::open(home.join("health.json")));
+        let health = Arc::new(Health::open(home.join(HEALTH)));
         health.set_old_chunk_wait(old_chunk_wait);
         let woke = wake::start();
         let links = Links::start(
@@ -591,7 +596,8 @@ impl Library {
     /// The Library need not be held while it is awaited.
     pub fn doubtful(&self) -> impl Future<Output = Result<Doubtful, String>> + use<> {
         let (catalog, vault) = (self.catalog.clone(), self.vault.clone());
-        Doubtful::read_async(catalog, vault, self.device, self.home.clone())
+        let links = self.links.clone();
+        Doubtful::read_async(catalog, vault, self.device, self.home.clone(), links)
     }
 
     /// The Stores this Device reaches, besides its Vault. A Device that
@@ -746,7 +752,7 @@ pub enum Confirm<'a> {
 /// The Facts counting the Copies in the Vaults of the Devices `lost` lost:
 /// those Vaults went with their Devices, so a Version kept only there
 /// shows as short.
-fn lost_vaults(catalog: &Catalog, lost: &[DeviceId]) -> Result<Vec<Fact>, String> {
+pub(crate) fn lost_vaults(catalog: &Catalog, lost: &[DeviceId]) -> Result<Vec<Fact>, String> {
     let known = catalog.read(Stores).map_err(|e| e.to_string())?;
     let vaults: Vec<StoreId> = (known.iter())
         .filter(|s| matches!(s.kind, StoreKind::Vault { device, .. } if lost.contains(&device)))
@@ -766,6 +772,8 @@ fn lost_vaults(catalog: &Catalog, lost: &[DeviceId]) -> Result<Vec<Fact>, String
     Ok(facts)
 }
 
+/// Where how the syncs and Stores do is kept, in the home (`health`).
+const HEALTH: &str = "health.json";
 const PHRASE_SHOWN: &str = "phrase-shown";
 /// Marks a Library joined whose Device heard it was approved.
 const APPROVED: &str = "approved";
@@ -904,9 +912,11 @@ pub fn put_back(home: &Path, aside: &Path) -> Result<(), String> {
 }
 
 /// What `put_aside` moves: the Catalog, with what SQLite may have left
-/// beside it, and the keys. The Vault and the watched folders stay, for
-/// the new Device.
-const AWAY: [&str; 6] = [
+/// beside it, the keys, and how the syncs of the old Device went, as the new
+/// one had none (`Health::never_synced`). The Vault and the watched folders
+/// stay, for the new Device.
+const AWAY: [&str; 7] = [
+    HEALTH,
     "library.sqlite",
     "library.sqlite-wal",
     "library.sqlite-shm",

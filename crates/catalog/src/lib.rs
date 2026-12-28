@@ -563,6 +563,11 @@ impl View<'_> {
     pub fn read<Q: Query>(&self, q: Q) -> Result<<Q as sealed::Run>::Output> {
         sealed::Run::run(&q, self.0)
     }
+
+    /// `Catalog::holds_heads`, as it stands.
+    pub fn holds_heads(&self, heads: &Heads) -> Result<bool> {
+        log::holds(self.0, heads)
+    }
 }
 
 mod sealed {
@@ -949,6 +954,36 @@ impl sealed::Run for HeldIn {
             }
         }
         Ok(held)
+    }
+}
+
+/// Which of `versions` have a Copy recorded lost in `store`, and when, by the
+/// clock changes are ordered by, in ms since the Unix epoch.
+pub struct LostIn {
+    pub store: StoreId,
+    pub versions: Vec<VersionId>,
+}
+
+impl Query for LostIn {}
+
+impl sealed::Run for LostIn {
+    type Output = HashMap<VersionId, u64>;
+    fn run(&self, db: &Connection) -> Result<HashMap<VersionId, u64>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT recorded_ms FROM copies WHERE version = ?1 AND store = ?2 AND held = 0",
+        )?;
+        let mut lost = HashMap::new();
+        for v in &self.versions {
+            let at: Option<i64> = stmt
+                .query_row(params![v.0.as_slice(), self.store.0.as_slice()], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(at) = at {
+                lost.insert(*v, at.max(0) as u64);
+            }
+        }
+        Ok(lost)
     }
 }
 
@@ -2088,7 +2123,9 @@ impl sealed::Run for KeptInVaults {
 /// The Versions whose Copy in `store` is lost by the word of a Device other
 /// than `device`, the last to say: for a Vault and its own Device, a loss
 /// it did not record, as a recovered Device that took it as lost does
-/// (ADR 0023). Only the Vault's own Device can tell what its Vault holds.
+/// (ADR 0023). Only the Vault's own Device can tell what its Vault holds, so
+/// what it recorded lost itself, as it let it go, is none of them, even if
+/// another took it as lost before (#406).
 pub struct LostByAnother {
     pub store: StoreId,
     pub device: DeviceId,

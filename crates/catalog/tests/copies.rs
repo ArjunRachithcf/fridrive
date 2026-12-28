@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     AllVersions, Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, HeldIn, LastCopies,
-    LibraryId, LibraryRule, LostByAnother, Origin, Placement, Placements, RecordedBy, Rule,
+    LibraryId, LibraryRule, LostByAnother, LostIn, Origin, Placement, Placements, RecordedBy, Rule,
     StoreId, StoreKind, StoreRecord, Stores, VersionById, VersionId, VersionIds, Waiting,
 };
 
@@ -819,6 +819,57 @@ async fn a_vault_copy_another_device_recorded_lost_is_told_apart_until_recorded_
     .await
     .unwrap();
     assert!(lost_by_another(&catalog, own).is_empty());
+}
+
+/// The Vault's own Device let its Copy go before it heard that another had
+/// taken it as lost, first by the clock: the loss is its own, from when it let
+/// go, whichever Catalog hears of which first (#406).
+#[tokio::test]
+async fn a_copy_its_own_device_let_go_is_lost_by_its_word_though_another_took_it_as_lost_before() {
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let open = |n| {
+        let key = DeviceKey::from_bytes(&[n; 32]);
+        Catalog::open(Db::Memory, LIBRARY, key, clock.clone()).unwrap()
+    };
+    let (vault, other) = (open(7), open(8));
+    let [own, them] = [7, 8].map(|n| DeviceKey::from_bytes(&[n; 32]).device());
+    let store = StoreId::new();
+    let kind = StoreKind::Vault {
+        device: own,
+        vault: [3; 16],
+    };
+    let facts = vec![
+        Fact::DeviceApproved { device: them },
+        Fact::StoreAdded { store, kind },
+    ];
+    record(&vault, facts).await.unwrap();
+    let (_, version) = file_with_a_version(&vault, "/home/me/a.txt").await;
+    record(&vault, vec![Fact::CopyAdded { version, store }])
+        .await
+        .unwrap();
+    let approved = vec![Fact::DeviceApproved { device: own }];
+    record(&other, approved).await.unwrap();
+    let hear = async |to: &Catalog, from: &Catalog| {
+        let all = from.ops_after(&Default::default()).unwrap();
+        to.merge(all).await.unwrap();
+    };
+    hear(&other, &vault).await;
+
+    let lost = Fact::CopyLost { version, store };
+    clock.0.store(2_000, Ordering::SeqCst);
+    record(&other, vec![lost.clone()]).await.unwrap();
+    clock.0.store(5_000, Ordering::SeqCst);
+    record(&vault, vec![lost]).await.unwrap();
+    hear(&vault, &other).await;
+    hear(&other, &vault).await;
+    for catalog in [&vault, &other] {
+        let device = own;
+        let by_another = catalog.read(LostByAnother { store, device }).unwrap();
+        assert!(by_another.is_empty());
+        let versions = vec![version];
+        let since = catalog.read(LostIn { store, versions }).unwrap();
+        assert_eq!(since[&version], 5_000);
+    }
 }
 
 #[tokio::test]
