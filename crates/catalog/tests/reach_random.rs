@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fridrive_catalog::{
     Answer, Catalog, Clock, Db, DeviceKey, Fact, FileId, LibraryId, OpBatch, Origin, OutOfReach,
-    OutOfReachOf, Placements, StoreId, StoreKind, Stores, VersionId, Waiting,
+    OutOfReachOf, Placements, StoreId, StoreKind, Stores, VersionId, Waiting, WithoutCopy,
 };
 
 const LIBRARY: LibraryId = LibraryId([3; 16]);
@@ -119,6 +119,8 @@ fn check(dev: &Dev, what: &str) {
     };
     let counts = (out.newest, out.newest_trashed);
     assert_eq!(counts, (newest(0), newest(1)), "newest after {what}");
+    let without = dev.c().read(WithoutCopy).unwrap();
+    assert_eq!(without, out.newest > 0, "WithoutCopy after {what}");
     let files: BTreeSet<Vec<u8>> = table.iter().map(|r| r.1.clone()).collect();
     assert_eq!(out.files.len(), files.len(), "files after {what}");
 }

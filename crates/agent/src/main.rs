@@ -61,11 +61,17 @@ use fridrive_catalog::{
     LastCopies, LastHeard, LibraryRule, Origin, OutOfReach, OutOfReachOf, Outlook, OutlookOf,
     Place, Placements, Question, Removed, RetiredStores, ReviewQueue, StoreId, StoreKind,
     StoreRecord, Stores, Summary, Unreachable, Unreached, VersionId, Versions, View, Waiting,
+    WithoutCopy,
 };
 use fridrive_planner::{Snapshot, holders_passed_over, released};
 use health::StoresHealth;
 use library::{Confirm, Library, phrase_check};
 use operations::{Calls, Op};
+
+/// How long Files must have had no Copy left of their newest Version before
+/// that is an Alert: a Version and its first Copy can come in two syncs.
+/// `FRIDRIVE_NO_COPY_MS` overrides it.
+const NO_COPY_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 struct Agent {
     home: PathBuf,
@@ -77,6 +83,10 @@ struct Agent {
     /// Since when, as far as this Agent has seen, the Library's Stores
     /// cannot meet its Rule: one Alert while it lasts (ADR 0022, P5).
     unmeetable_since: std::sync::Mutex<Option<u64>>,
+    /// Since when, as far as this Agent has seen, Files have no Copy left of
+    /// their newest Version (`Agent::no_copy_for_long`), in milliseconds since
+    /// the Unix epoch, and by the clock that no one sets.
+    no_copy_since: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
     /// Every client that subscribed hears these (`events`, ADR 0026).
     events: tokio::sync::broadcast::Sender<Pushed>,
     /// The `Pushed::seq` of the last event sent; changed only with
@@ -228,6 +238,8 @@ impl Agent {
         let now_ms = now_ms();
         let current = current_stores(&stores, &devices);
         let unmeetable = rule.and_then(|rule| unmeetable(rule, &current));
+        // Read once, so the Alerts go by what the reply says, and before what is
+        // out of reach, which is then as new as this.
         let rule_catching_up = rule_catching_up(library);
         // The first of the Files short, as `short_files` gives its first
         // page, against the Rule and Stores read above.
@@ -247,7 +259,17 @@ impl Agent {
         // Read once, so the Alerts and the Stores say the same (#401).
         let doing = library.health.stores();
         let alerts = self
-            .alerts(library, &stores, &doing, rule, unmeetable.as_ref(), now_ms)
+            .alerts(
+                library,
+                AlertsOf {
+                    stores: &stores,
+                    doing: &doing,
+                    unmet: rule.zip(unmeetable.as_ref()),
+                    out: Some(&out),
+                    catching_up: rule_catching_up,
+                },
+                now_ms,
+            )
             .map_err(internal)?;
         to_value(Status {
             alerts,
@@ -408,10 +430,13 @@ impl Agent {
         let alerts = self
             .alerts(
                 library,
-                &stores,
-                &doing,
-                rule,
-                unmeetable.as_ref(),
+                AlertsOf {
+                    stores: &stores,
+                    doing: &doing,
+                    unmet: rule.zip(unmeetable.as_ref()),
+                    out: None,
+                    catching_up: rule_catching_up(library),
+                },
                 now_ms(),
             )
             .map_err(internal)?;
@@ -519,17 +544,21 @@ impl Agent {
     /// The Alerts, the most pressing first: this Device's Stores failing,
     /// refusing its Catalog Copy, holding Copies that cannot be checked, or
     /// unreached for long, its Vault damaged
-    /// and not mended, and the Rule when the Stores cannot
-    /// meet it, whose `unmeetable` is given.
+    /// and not mended, Files with no Copy left, and the Rule when the Stores
+    /// cannot meet it.
     fn alerts(
         &self,
         library: &Library,
-        stores: &[StoreRecord],
-        doing: &StoresHealth,
-        rule: Option<fridrive_catalog::Rule>,
-        unmeetable: Option<&Unmeetable>,
+        of: AlertsOf<'_>,
         now_ms: u64,
     ) -> Result<Vec<Alert>, fridrive_catalog::Error> {
+        let AlertsOf {
+            stores,
+            doing,
+            unmet,
+            out,
+            catching_up,
+        } = of;
         // Only this Device knows how its own Stores do.
         let mut alerts: Vec<Alert> = (stores.iter())
             .filter(|s| s.kind.device() == library.device)
@@ -635,9 +664,20 @@ impl Agent {
                 },
             });
         }
+        let any = match out {
+            Some(out) => out.newest > 0,
+            None => library.catalog.read(WithoutCopy)?,
+        };
+        if let Some(since_ms) = self.no_copy_for_long(library, any, catching_up, now_ms)? {
+            // Counted only now, as that takes long where all is lost.
+            alerts.extend(match out {
+                Some(out) => no_copy(out, since_ms),
+                None => no_copy(&library.catalog.read(OutOfReach)?, since_ms),
+            });
+        }
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
-        match (rule, unmeetable) {
-            (Some(rule), Some(have)) => alerts.push(Alert {
+        match unmet {
+            Some((rule, have)) => alerts.push(Alert {
                 id: "rule_unmeetable".into(),
                 kind: AlertKind::RuleUnmeetable,
                 what: "The Library's Stores cannot meet the Rule".into(),
@@ -650,11 +690,35 @@ impl Agent {
                     ..AlertData::default()
                 },
             }),
-            _ => *since = None,
+            None => *since = None,
         }
         drop(since);
         alerts.sort_by_key(|a| a.since_ms);
         Ok(alerts)
+    }
+
+    /// Since when Files have had no Copy left of their newest Version, once
+    /// that is `NO_COPY_AFTER` on end; `any` says whether some have none now.
+    /// It is timed from call to call, so this is called after every change
+    /// (`events::publish`). Never while this Device is `catching_up` after joining,
+    /// as the Copies of what it has may be yet to come, nor once it stopped:
+    /// then it hears of no Copy made since, and what to do is to join again.
+    fn no_copy_for_long(
+        &self,
+        library: &Library,
+        any: bool,
+        catching_up: bool,
+        now_ms: u64,
+    ) -> Result<Option<u64>, fridrive_catalog::Error> {
+        let any = any && !catching_up && library.catalog.stopped()?.is_none();
+        let mut since = self.no_copy_since.lock().expect("never poisoned");
+        if !any {
+            *since = None;
+            return Ok(None);
+        }
+        let (since_ms, began) = *since.get_or_insert((now_ms, std::time::Instant::now()));
+        let after = mover::ms_from_env("FRIDRIVE_NO_COPY_MS", NO_COPY_AFTER);
+        Ok((began.elapsed() >= after).then_some(since_ms))
     }
 
     /// Each of `stores`, those `listed` gives, and how it is doing.
@@ -2776,6 +2840,51 @@ fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> Rpc
     }
 }
 
+/// The Alert that Files have had no Copy left of their newest Version since
+/// `since_ms`, unless none of those `out` of reach is one.
+fn no_copy(out: &Unreachable, since_ms: u64) -> Option<Alert> {
+    let (files, gone) = (out.newest, out.newest_gone);
+    let left_behind = files - gone;
+    let newest_of = |n: u64| match (n == files, n) {
+        (true, 1) => "its newest Version".to_owned(),
+        (true, _) => "their newest Versions".to_owned(),
+        (false, n) => format!("the newest Version of {n} of them"),
+    };
+    let mut why = Vec::new();
+    if left_behind > 0 {
+        why.push(format!(
+            "a Store whose Device was removed still holds a Copy of {}, which counts again once \
+             a Device adds that Store",
+            newest_of(left_behind)
+        ));
+    }
+    if gone > 0 {
+        why.push(format!(
+            "no Store holds a Copy of {} that can still be read, so FriDrive cannot give {} \
+             back. A file you still have is kept again once it is saved again at the same path \
+             in a watched folder",
+            newest_of(gone),
+            if gone == 1 { "it" } else { "them" },
+        ));
+    }
+    (files > 0).then(|| Alert {
+        id: "no_copy".into(),
+        kind: AlertKind::NoCopy,
+        what: match files {
+            1 => "1 File has no Copy left that a Device reaches".into(),
+            n => format!("{n} Files have no Copy left that a Device reaches"),
+        },
+        since_ms,
+        why: why.join("; "),
+        store: None,
+        data: AlertData {
+            files: Some(files),
+            left_behind: Some(left_behind),
+            ..AlertData::default()
+        },
+    })
+}
+
 /// What is out of reach, and where every Version is if there is a `rule` to
 /// measure it by, at one moment.
 fn out_and_placements(
@@ -2825,6 +2934,18 @@ fn short_of_rule(
             .map(|&(_, s)| s)
     };
     files_short_of(catalog, of, waited, asleep, take, after)
+}
+
+/// What `Agent::alerts` goes by, as its caller read it.
+struct AlertsOf<'a> {
+    stores: &'a [StoreRecord],
+    doing: &'a StoresHealth,
+    /// The Rule, when the Stores cannot meet it, and what they lack.
+    unmet: Option<(fridrive_catalog::Rule, &'a Unmeetable)>,
+    /// What is out of reach, if it was read.
+    out: Option<&'a Unreachable>,
+    /// `rule_catching_up`, read before `out`.
+    catching_up: bool,
 }
 
 /// What `files_short_of` measures Files against: the Rule, every Store,
@@ -4249,6 +4370,7 @@ async fn listen(home: PathBuf) -> Result<(), String> {
         library: Arc::new(tokio::sync::Mutex::new(library)),
         joining: tokio::sync::Mutex::new(None),
         unmeetable_since: std::sync::Mutex::new(None),
+        no_copy_since: std::sync::Mutex::new(None),
         events: tokio::sync::broadcast::Sender::new(events::KEPT),
         events_seq: AtomicU64::new(0),
         events_run: run_id()?,
