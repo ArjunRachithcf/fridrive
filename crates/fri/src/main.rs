@@ -1299,6 +1299,12 @@ fn render_unwatched(unwatched: &Unwatched) -> String {
              Versions and Copies; changes to {them} are no longer recorded. \
              `fri add {folder}` watches it again.\n"
         ),
+        Some(within) if unwatched.missing => format!(
+            "No longer watching {folder} on its own. It is missing; its {files} {stay} in the \
+             Library with {their} Versions and Copies. Once it is back it is part of {}, which \
+             is still watched.\n",
+            within.display()
+        ),
         Some(within) => format!(
             "No longer watching {folder} on its own. It is in {}, which is still watched, so \
              changes to its {files} are still recorded.\n",

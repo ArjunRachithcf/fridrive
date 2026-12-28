@@ -132,6 +132,18 @@ fn fri_folders_lists_the_watched_folders_and_fri_unwatch_takes_one_out() {
         )
     );
     said(&["add", inner_]);
+    let away = root.join("away");
+    std::fs::rename(&inner, &away).unwrap();
+    assert_eq!(
+        said(&["unwatch", inner_]),
+        format!(
+            "No longer watching {inner_} on its own. It is missing; its 1 File stays in the \
+             Library with its Versions and Copies. Once it is back it is part of {two_}, which \
+             is still watched.\n"
+        )
+    );
+    std::fs::rename(&away, &inner).unwrap();
+    said(&["add", inner_]);
     assert_eq!(
         said(&["unwatch", two_]),
         format!(
