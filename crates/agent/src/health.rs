@@ -9,9 +9,10 @@
 //! which a put of Copies failed), a Device's
 //! by the next sync this Device asks for and gets.
 //!
-//! Which Devices' changes this Catalog holds back, and why, is kept for
+//! Which Devices' changes this Catalog holds back, and why, is shown for
 //! the run only (`Health::merged`), as the next sync or letter that
-//! brings them says it again.
+//! brings them says it again. That it holds some back is kept in the file
+//! until it takes them in (`Health::lacks_changes_of`).
 //!
 //! A Store failing for over `ALERT_AFTER` (a day) is an Alert: `fri status`
 //! shows it apart, as Copies that should go there have not for that long.
@@ -22,9 +23,9 @@
 //! (`Health::left_unchecked`), which do not count either (#360).
 //!
 //! The file is written, off the async threads, when a failure starts,
-//! changes or ends, or its next try is set; a sync going through alone
-//! writes it at most once every `SYNCS_KEPT_EVERY`, so a busy Library does
-//! not write it at every sync.
+//! changes or ends, or its next try is set, and at the first sync with a
+//! Device; another sync going through alone writes it at most once every
+//! `SYNCS_KEPT_EVERY`, so a busy Library does not write it at every sync.
 //! A stop loses at most that much of when the last syncs were.
 
 use std::collections::BTreeMap;
@@ -138,6 +139,9 @@ struct Link {
     last_sync_ms: Option<u64>,
     #[serde(default)]
     failing: Option<Outage>,
+    /// Whether changes of it were held back here, and none taken in since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held_back: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -287,10 +291,43 @@ impl Health {
             };
             kept.insert(held.device, reason);
         }
-        if *kept != before {
-            drop(kept);
+        let now = kept.clone();
+        drop(kept);
+        if now != before {
             self.0.changed.send_replace(());
         }
+        // Those of an earlier run too.
+        let lacks = |device: &DeviceId| now.contains_key(device);
+        let told: Vec<&DeviceId> = (report.taken_from.iter())
+            .chain(now.keys())
+            .filter(|device| self.lacks_changes_of(**device) != lacks(device))
+            .collect();
+        if !told.is_empty() {
+            self.change(|kept| {
+                for device in told {
+                    let link = kept.devices.entry(device.to_string()).or_default();
+                    link.held_back = lacks(device);
+                }
+            });
+        }
+    }
+
+    /// This Catalog holds every change `device` does.
+    pub fn holds_changes_of(&self, device: DeviceId) {
+        self.merged(&MergeReport {
+            added: 0,
+            rewound: 0,
+            held_back: Vec::new(),
+            forged: 0,
+            taken_from: [device].into(),
+        });
+    }
+
+    /// Whether `device` made changes that this Catalog was given and does not
+    /// hold, as it held them back, in this run or an earlier one: a sync with
+    /// it tells nothing of those, though it ends level.
+    pub fn lacks_changes_of(&self, device: DeviceId) -> bool {
+        (self.lock().devices.get(&device.to_string())).is_some_and(|link| link.held_back)
     }
 
     /// When this Device last synced with `device`, and since when it cannot
@@ -300,6 +337,12 @@ impl Health {
         let link = kept.devices.get(&device.to_string()).cloned();
         let link = link.unwrap_or_default();
         (link.last_sync_ms, link.failing.map(Failing::from))
+    }
+
+    /// Whether no sync with any Device ended level yet, this Device having
+    /// joined or been recovered not long ago, or made the Library.
+    pub fn never_synced(&self) -> bool {
+        (self.lock().devices.values()).all(|link| link.last_sync_ms.is_none())
     }
 
     /// How the Stores do now, all read at one moment.
@@ -700,11 +743,15 @@ impl Inner {
 }
 
 impl Kept {
-    /// Whether `other` holds the same failures, whatever its sync times.
+    /// Whether `other` holds the same failures, whatever its sync times, but
+    /// for a Device's first.
     fn same_failures(&self, other: &Kept) -> bool {
         let failures = |kept: &Kept| {
             let devices: Vec<_> = (kept.devices.iter())
-                .filter_map(|(d, link)| Some((d.clone(), link.failing.clone()?)))
+                .map(|(d, link)| {
+                    let synced = link.last_sync_ms.is_some();
+                    (d.clone(), synced, link.failing.clone(), link.held_back)
+                })
                 .collect();
             // What is seen and noticed of a Store is kept with the sync
             // times, as it changes at every look while a Store fails.
@@ -948,5 +995,44 @@ mod tests {
         assert!(!health.passed_over(device, Some(now_ms() - 1_000)));
         health.synced(device, false);
         assert!(!health.passed_over(device, Some(now_ms() - 2 * day)));
+    }
+
+    /// Shown for the run only, but known at the next too, until its changes are
+    /// taken in.
+    #[test]
+    fn that_changes_of_a_device_are_held_back_outlasts_the_run() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let device = DeviceId([9; 32]);
+        let report = |held_back: Vec<Reason>, taken: &[DeviceId]| MergeReport {
+            added: 0,
+            rewound: 0,
+            held_back: (held_back.into_iter())
+                .map(|reason| fridrive_catalog::HeldBack { device, reason })
+                .collect(),
+            forged: 0,
+            taken_from: taken.iter().copied().collect(),
+        };
+        let health = Health::open(path.clone());
+        health.synced(device, false);
+        health.merged(&report(vec![Reason::NotApproved], &[]));
+        assert!(!health.lacks_changes_of(device));
+        health.merged(&report(vec![Reason::Ahead], &[device]));
+        assert!(health.lacks_changes_of(device));
+
+        let health = Health::open(path.clone());
+        assert_eq!(health.held_back(device), None);
+        assert!(health.lacks_changes_of(device));
+        // A sync that brings none of them says nothing of them.
+        health.synced(device, false);
+        health.merged(&report(vec![], &[DeviceId([8; 32])]));
+        assert!(health.lacks_changes_of(device));
+        health.merged(&report(vec![], &[device]));
+        assert!(!health.lacks_changes_of(device));
+        assert!(!Health::open(path).lacks_changes_of(device));
+        health.merged(&report(vec![Reason::Unreadable], &[]));
+        health.holds_changes_of(device);
+        assert!(!health.lacks_changes_of(device));
+        assert_eq!(health.held_back(device), None);
     }
 }

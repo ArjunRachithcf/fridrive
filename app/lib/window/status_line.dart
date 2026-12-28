@@ -279,8 +279,8 @@ List<String> _copies(Status status) => [
     'Choose under Rules how many copies each file should have.',
   if (status.unreached case final unreached? when !status.ruleCatchingUp)
     if (unreached.newest > 0)
-      'No device of your library reaches a copy of '
-          '${unreached.newest == 1 ? 'it' : 'them'} any more.'
+      'No device of your library is known to reach a copy of '
+          '${unreached.newest == 1 ? 'it' : 'them'}.'
     else
       '${counted(unreached.versions, unreached.newestTrashed > 0 ? 'version' : 'older version')} of '
           '${counted(unreached.files, 'file')} '
@@ -290,8 +290,8 @@ List<String> _copies(Status status) => [
             1 => ', one of them the newest of a file in the Trash',
             final n => ', ${grouped(n)} of them the newest of files in the Trash',
           }}'
-          '${unreached.gone == unreached.versions ? ': no place holds a copy '
-                    'that can still be read' : ''}.',
+          '${unreached.gone == unreached.versions ? ': no place is known to '
+                    'hold a copy that can still be read' : ''}.',
   if (_keepsNotAll(status)) 'Some changes are not kept now.',
 ];
 

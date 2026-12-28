@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use fridrive_catalog::{
     DeviceId, FileId, Media, Placement, Rule, StoreId, StoreKind, StoreRecord, VersionId,
 };
-use fridrive_planner::{Move, Snapshot, counted, holders_passed_over, plan, released, settled};
+use fridrive_planner::{
+    Move, Snapshot, counted, holders_passed_over, needed_again, plan, released, settled,
+};
 
 const ME: DeviceId = DeviceId([1; 32]);
 const OTHER: DeviceId = DeviceId([2; 32]);
@@ -56,6 +58,8 @@ fn snapshot(min_copies: u32, stores: &[&StoreRecord], placements: &[Placement]) 
         passed_over: Vec::new(),
         stuck: HashSet::new(),
         kept: HashSet::new(),
+        doubted: HashSet::new(),
+        silent: HashSet::new(),
     }
 }
 
@@ -373,6 +377,8 @@ fn every_move_planned_lessens_a_short_part_as_the_mover_checks_it() {
                     passed_over: Vec::new(),
                     stuck: HashSet::new(),
                     kept: HashSet::new(),
+                    doubted: HashSet::new(),
+                    silent: HashSet::new(),
                 };
                 let moves = plan(&snapshot);
                 for m in &moves {
@@ -904,6 +910,8 @@ fn every_fetch_move_lessens_a_short_part_as_the_mover_checks_it() {
                         passed_over: Vec::new(),
                         stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                         kept: HashSet::new(),
+                        doubted: HashSet::new(),
+                        silent: HashSet::new(),
                     };
                     let moves = plan(&snapshot);
                     let why =
@@ -1195,6 +1203,8 @@ fn a_vault_copy_is_kept_only_when_no_store_can_take_one_by_every_devices_plan() 
                     passed_over: Vec::new(),
                     stuck: stuck.iter().map(|&s| (placement.version, s)).collect(),
                     kept: HashSet::new(),
+                    doubted: HashSet::new(),
+                    silent: HashSet::new(),
                 };
                 let moves: Vec<Move> = [A, B, C]
                     .into_iter()
@@ -1456,6 +1466,8 @@ impl World {
             passed_over: Vec::new(),
             stuck: HashSet::new(),
             kept: self.kept.clone(),
+            doubted: HashSet::new(),
+            silent: HashSet::new(),
         }
     }
 
@@ -1622,6 +1634,61 @@ fn a_copy_only_a_removed_device_reaches_frees_no_kept_copy() {
     assert_eq!(released(&snapshot), vec![held.version]);
     snapshot.removed = vec![B];
     assert_eq!(released(&snapshot), vec![]);
+}
+
+#[test]
+fn a_copy_in_a_doubted_store_frees_no_kept_copy_but_is_planned_by() {
+    // B was taken as lost by a recovery (#406).
+    let (a_vault, b_vault, c_vault, b_disk) = (vault(A), vault(B), vault(C), disk(B, "/b"));
+    let c_disk = disk(C, "/c");
+    let stores = [&a_vault, &b_vault, &c_vault, &b_disk, &c_disk];
+    let held = held_by(&[&a_vault, &b_disk, &c_vault]);
+    let mut snapshot = kept(
+        seen_from(C, ruled(2, 1, 0, &stores, &held)),
+        &[(&held, &c_vault)],
+    );
+    snapshot.doubted = HashSet::from([b_disk.store]);
+    assert_eq!(released(&snapshot), vec![]);
+    assert_eq!(plan(&snapshot), vec![]);
+    snapshot.doubted = HashSet::new();
+    assert_eq!(released(&snapshot), vec![held.version]);
+}
+
+/// A Copy let go is needed again just when it would not be let go: so neither
+/// undoes the other, whatever changed in between (#406).
+#[test]
+fn a_copy_let_go_is_needed_again_exactly_when_it_would_not_be_released() {
+    let (a_vault, b_vault, c_vault) = (vault(A), vault(B), vault(C));
+    let pool = [disk(A, "/a"), proton(A), disk(B, "/b"), proton(C)];
+    let (mut again, mut gone) = (0, 0);
+    for others in subsets(&pool) {
+        for (n, m, k) in [(1, 1, 0), (2, 1, 0), (2, 2, 1), (3, 1, 0), (3, 2, 2)] {
+            for (removed, c_kept) in [(vec![], false), (vec![A], true), (vec![B], true)] {
+                let mut stores = vec![&a_vault, &b_vault, &c_vault];
+                stores.extend(&others);
+                let mut holding = vec![&a_vault, &b_vault, &c_vault];
+                holding.extend(&others);
+                let held = held_by(&holding);
+                let mut kept_in = vec![(&held, &b_vault)];
+                if c_kept {
+                    kept_in.push((&held, &c_vault));
+                }
+                let mut now = kept(seen_from(B, ruled(n, m, k, &stores, &held)), &kept_in);
+                now.removed = removed;
+                let released = released(&now);
+                assert_eq!(needed_again(&now, &HashSet::from([held.version])), vec![]);
+
+                now.placements[0].stores.retain(|s| *s != b_vault.store);
+                now.kept.remove(&(held.version, b_vault.store));
+                assert_eq!(needed_again(&now, &HashSet::new()), vec![]);
+                let needed = needed_again(&now, &HashSet::from([held.version]));
+                assert_ne!(released.is_empty(), needed.is_empty(), "{n} {m} {k}");
+                again += needed.len();
+                gone += released.len();
+            }
+        }
+    }
+    assert!(again > 0 && gone > 0);
 }
 
 /// A Copy in a removed Device's disk is in no `Placement`, so it is made

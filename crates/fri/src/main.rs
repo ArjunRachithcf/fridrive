@@ -2031,7 +2031,7 @@ fn render_versions(file: &FileVersions) -> String {
         }
         match &version.unreached {
             None => {}
-            Some(held) if held.is_empty() => out.push_str("  (no Copy left)"),
+            Some(held) if held.is_empty() => out.push_str("  (no Copy known)"),
             Some(_) => out.push_str("  (no Device reaches a Copy)"),
         }
         out.push('\n');
@@ -2574,8 +2574,8 @@ fn render_unreached(out: &mut String, unreached: &Unreached) {
         newest => format!("{newest} among them, the others older"),
     };
     out.push_str(&format!(
-        "No Copy:  no Device reaches a Copy of {} of {} ({of});\n  \
-         FriDrive cannot make their Copies again by itself; `fri files --unreached` lists them\n",
+        "No Copy:  no Device is known to reach a Copy of {} of {} ({of});\n  \
+         none is made again until one does; `fri files --unreached` lists them\n",
         versions(unreached.versions),
         files(unreached.files)
     ));
@@ -2591,7 +2591,8 @@ fn render_unreached(out: &mut String, unreached: &Unreached) {
     }
     if unreached.gone > 0 {
         out.push_str(&format!(
-            "  {}: no Store holds a Copy that can still be read",
+            "  {}: no Store is known to hold a Copy that can still be read; a Device that has \
+             not synced since may, and it counts again once that syncs",
             versions(unreached.gone)
         ));
         if unreached.newest_gone > 0 {

@@ -1474,8 +1474,8 @@ async fn a_pack_that_stays_unreadable_keeps_only_its_own_versions_let_go_and_is_
 }
 
 /// Has the Device of `home`, its Agent stopped, let go in its Vault of
-/// every Version but that of the File named `kept`: listed in
-/// `let-go.json`, then recorded gone, as a release does.
+/// every Version but that of the File named `kept`, under a Rule their other
+/// Copies meet: listed in `let-go.json`, then recorded gone, as a release does.
 async fn let_go_but(home: &Path, kept: &str) -> Vec<VersionId> {
     let key = std::fs::read(home.join("keys/device.key")).unwrap();
     let catalog = Catalog::open(
@@ -1501,12 +1501,17 @@ async fn let_go_but(home: &Path, kept: &str) -> Vec<VersionId> {
         .collect();
     let ids: Vec<[u8; 16]> = let_go.iter().map(|v| v.0).collect();
     std::fs::write(home.join("let-go.json"), serde_json::to_vec(&ids).unwrap()).unwrap();
-    let gone = (let_go.iter())
-        .map(|&version| Fact::CopyLost {
-            version,
-            store: vault,
-        })
-        .collect();
+    let one = Fact::RuleSet {
+        min_copies: 1,
+        media: 1,
+        offsite: 0,
+    };
+    let gone = (let_go.iter().map(|&version| Fact::CopyLost {
+        version,
+        store: vault,
+    }))
+    .chain([one])
+    .collect();
     catalog.record(Origin::Automatic, gone).await.unwrap();
     let_go
 }

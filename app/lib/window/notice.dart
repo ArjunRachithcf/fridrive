@@ -319,8 +319,8 @@ String _outOfReach(int count) =>
 
 String _notByItself(int count) {
   final them = count == 1 ? 'it' : 'them';
-  return 'No device of your library reaches a copy of $them any more, so '
-      'FriDrive cannot copy $them again by itself.';
+  return 'No device of your library is known to reach a copy of $them, so '
+      'FriDrive cannot copy $them now.';
 }
 
 /// What no Device reaches a Copy of, with what brings it back. None where that
@@ -352,8 +352,9 @@ Notice? outOfReach(Status status, Names names) {
             '${[for (final store in places) names.shortStore(store)].join(' and ')}. '
             '${places.map(addAgain).join(' ')}',
       if (newestGone > 0)
-        '${places.isEmpty ? 'No place holds a copy' : 'No place holds a copy '
-                  'of ${counted(newestGone, 'file')}'} that can still be read. $saveAgain',
+        '${places.isEmpty ? 'No place is known to hold a copy' : 'No place is '
+                      'known to hold a copy of ${counted(newestGone, 'file')}'} that '
+            'can still be read. $mayStillHold $saveAgain',
     ],
     at: places.isEmpty ? Section.files : Section.places,
     place: places.firstOrNull?.id,
@@ -367,6 +368,11 @@ String addAgain(StoreStatus store) => switch (store.kind) {
         'Drive under Places.',
   _ => 'Connect it to a device of your library, and add it there under Places.',
 };
+
+/// A Device may hold whole still what it let go of (ADR 0022, #406).
+const mayStillHold =
+    'A device that has been off or away since may still have one: start '
+    'FriDrive there, and it counts again.';
 
 const saveAgain =
     'If you still have such a file, save it again under its name in the folder '
@@ -702,7 +708,7 @@ Notice _alert(
           'A place whose device was removed still holds a copy of '
               '${counted(alert.leftBehind, 'file')}. Under Places you see how '
               'to add it again.',
-        if (alert.leftBehind < (alert.files ?? 0)) saveAgain,
+        if (alert.leftBehind < (alert.files ?? 0)) '$mayStillHold $saveAgain',
       ],
     ),
     AlertKind.ruleUnmeetable => (

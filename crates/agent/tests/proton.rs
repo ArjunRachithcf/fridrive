@@ -2567,7 +2567,8 @@ async fn a_vault_keeps_the_copies_it_can_while_the_holder_of_another_stays_out_o
 /// Waits until the one Version is held by the first Vault and the second
 /// Proton Store, and by nothing else. On a busy computer that Store may
 /// take longer than the 3 seconds that count as a day here: the next Vault
-/// then keeps a Copy too, and lets it go again, with its space.
+/// then keeps a Copy too, and lets it go again. B never hears of that, so
+/// the space comes back only with a short `FRIDRIVE_HOLD_MS`.
 async fn held_by_a_and_the_second_proton_store(c_home: &Path) {
     let stores = catalog(c_home).read(Stores).unwrap();
     let a_vault = (stores.iter()).find(|s| matches!(s.kind, StoreKind::Vault { .. }));
@@ -2582,7 +2583,7 @@ async fn held_by_a_and_the_second_proton_store(c_home: &Path) {
 async fn a_device_ranked_first_that_stays_away_is_passed_over_once_its_time_is_up() {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
-    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let alert = [("FRIDRIVE_ALERT_MS", "3000"), ("FRIDRIVE_HOLD_MS", "1000")];
     let a_home = dirs.home.with_file_name("a");
     let a = start_with(&a_home, &dirs.cli, &alert).await;
     let mut a_client = a.client().await;
@@ -2661,7 +2662,7 @@ async fn a_device_ranked_first_that_goes_away_is_passed_over_by_one_that_only_he
  {
     let dirs = dirs();
     // Away for over 3 seconds counts as away for a day.
-    let alert = [("FRIDRIVE_ALERT_MS", "3000")];
+    let alert = [("FRIDRIVE_ALERT_MS", "3000"), ("FRIDRIVE_HOLD_MS", "1000")];
     let a_home = dirs.home.with_file_name("a");
     let a = start_with(&a_home, &dirs.cli, &alert).await;
     let mut a_client = a.client().await;
@@ -4350,6 +4351,323 @@ async fn a_lost_devices_disk_counts_again_once_it_approves_after_the_code() {
     assert_eq!(r.cost().await, (1, 0));
     let removed = client.remove_store(FOLDER, false).await.unwrap();
     assert_eq!((removed.copies_lost, removed.versions_lost), (1, 0));
+}
+
+/// Nor does a Copy kept here as a last resort go for one on that disk, until the
+/// lost Device, running after all, approves this one (#406).
+#[tokio::test]
+async fn a_kept_copy_is_not_released_for_one_on_a_lost_devices_disk_after_the_code() {
+    let dirs = dirs();
+    let r = recovered_beside_a_lost_disk(&dirs, &[]).await;
+    let mut client = r.agent.client().await;
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    // No Store can take the fourth, so R's Vault keeps it.
+    client.set_rule(rule(4)).await.unwrap();
+    every_version_has(&r.home, 1, 4).await;
+    r.typed_back().await;
+    client.remove_store(FOLDER, false).await.unwrap();
+    let r_vault = vault_of(&r.home, &this_device(&mut client).await);
+    let lost_disk = store_of(&r.home, false);
+    held_by(&r.home, &[lost_disk, r_vault]).await;
+
+    client.set_rule(rule(1)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    held_by(&r.home, &[lost_disk, r_vault]).await;
+
+    let a = start(&dirs.home, &dirs.cli).await;
+    let mut a_client = a.client().await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    let code = client.join(&ticket).await.unwrap().code;
+    a_client.approve(&code, None).await.unwrap();
+    client.join_finish().await.unwrap();
+    until("R's Copy is released", || {
+        !holders(&r.home)[0].contains(&r_vault)
+    })
+    .await;
+}
+
+/// B runs, and syncs with R through A's approval, but has not approved R
+/// itself: R's Vault keeps its last-resort Copy rather than count on B's, and
+/// lets it go once B approves R too (#406).
+#[tokio::test]
+async fn a_copy_kept_for_a_device_that_runs_but_has_not_approved_goes_once_it_does() {
+    let dirs = dirs();
+    let t = typed_back_while_two_run(&dirs).await;
+    a_approves_r(&t).await;
+    let (mut b_client, mut r_client) = (t.b.client().await, t.r.client().await);
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    let vault = vault_of(&t.r_home, &t.r_id);
+    let b_vault = vault_of(&t.r_home, &this_device(&mut b_client).await);
+    r_client.set_rule(rule(4)).await.unwrap();
+    every_version_has(&t.r_home, 1, 4).await;
+    r_client.remove_store(FOLDER, false).await.unwrap();
+    r_client.set_rule(rule(1)).await.unwrap();
+    // A's Vault lets its Copy go for B's; R's does not.
+    for home in [&t.a_home, &dirs.home, &t.r_home] {
+        held_by(home, &[b_vault, vault]).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    held_by(&t.r_home, &[b_vault, vault]).await;
+
+    let ticket = b_client.invite().await.unwrap().ticket;
+    assert!(r_client.join(&ticket).await.unwrap().recovered);
+    b_client.approve(&t.takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    for home in [&t.a_home, &dirs.home, &t.r_home] {
+        held_by(home, &[b_vault]).await;
+    }
+}
+
+/// B lets go of a Copy it kept as a last resort, and holds it for S, asleep,
+/// not having heard that R, recovered, took its Vault as lost before. Once it
+/// hears, the Copy is let go still, not the person's, and B's Vault forgets it
+/// in the end (#406).
+#[tokio::test]
+async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
+    let dirs = dirs();
+    let (a_home, a, b) = two_devices(&dirs, &[]).await;
+    let mut a_client = a.client().await;
+    let s = join(&dirs, &a, &dirs.home.with_file_name("s"), 3).await;
+    status_until(&mut b.client().await, |s| s.devices == 3).await;
+    drop(s);
+    a_client.add_proton_store(FOLDER).await.unwrap();
+    let rule = |min_copies| Rule {
+        min_copies,
+        ..TWO_COPIES
+    };
+    a_client.set_rule(rule(3)).await.unwrap();
+    std::fs::write(dirs.watched.join("tax.pdf"), noise(50_000, 8)).unwrap();
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&a_home, 1, 3).await;
+    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
+    assert!(holders(&a_home)[0].contains(&b_vault));
+    let key: [u8; 32] = std::fs::read(a_home.join("keys/library.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while copies_in(&dirs.proton(), &key, library_id(&a_home)).await != [3] {
+        assert!(Instant::now() < deadline, "A's Catalog Copy never came");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let phrase: Vec<String> = bip39::Mnemonic::from_entropy(&key)
+        .unwrap()
+        .words()
+        .map(str::to_owned)
+        .collect();
+    let r_home = dirs.home.with_file_name("recovered");
+    let r = start(&r_home, &dirs.cli).await;
+    let mut r_client = r.client().await;
+    let takeover = (r_client.recover_from(&phrase, &[], &[FOLDER.to_owned()]))
+        .await
+        .unwrap()
+        .takeover
+        .unwrap();
+    let typed = r_client.approve(&takeover.code, None).await.unwrap();
+    assert!(typed.confirmed);
+
+    a_client.set_rule(rule(2)).await.unwrap();
+    until("B lets its Copy go", || {
+        !holders(&dirs.home)[0].contains(&b_vault)
+    })
+    .await;
+    let ticket = a_client.invite().await.unwrap().ticket;
+    assert!(r_client.join(&ticket).await.unwrap().recovered);
+    a_client.approve(&takeover.code, None).await.unwrap();
+    r_client.join_finish().await.unwrap();
+    status_until(&mut b.client().await, |s| s.devices == 4).await;
+    let held = || {
+        let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
+        serde_json::from_slice::<Vec<[u8; 16]>>(&list)
+            .unwrap()
+            .len()
+    };
+    // Hearing that A's Copy is taken as lost too before A records it again, B
+    // records its own again meanwhile: it lets that go once A has.
+    let let_go = || !holders(&dirs.home)[0].contains(&b_vault);
+    let mut since = Instant::now();
+    let deadline = since + Duration::from_secs(60);
+    while since.elapsed() < Duration::from_secs(5) {
+        if !let_go() {
+            since = Instant::now();
+        }
+        assert!(Instant::now() < deadline, "B's Copy is the person's now");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(held(), 1, "held for S still");
+
+    drop(b);
+    let _b = start_with(&dirs.home, &dirs.cli, &[("FRIDRIVE_HOLD_MS", "1000")]).await;
+    until("B's Vault forgets it", || held() == 0).await;
+    assert!(let_go());
+}
+
+/// B, whose disk, as large as `disk` says, is nearly full, holds the Versions
+/// it let go of for S, asleep.
+struct HoldsForS {
+    a_home: PathBuf,
+    a: RunningAgent,
+    b: RunningAgent,
+    b_vault: StoreId,
+}
+
+const MB: usize = 1_000_000;
+
+/// A Library whose Rule asks for two Copies, in which A saved a File of each of
+/// `sizes`. B's Vault kept a Copy of each, and let it go once `stores` gave B
+/// its Stores; S does not hear of that.
+async fn holds_for_s(
+    dirs: &Dirs,
+    env: &[(&str, &str)],
+    sizes: &[usize],
+    stores: impl AsyncFnOnce(&mut Client),
+) -> HoldsForS {
+    let (a_home, a, b) = two_devices(dirs, env).await;
+    let mut a_client = a.client().await;
+    let s = join(dirs, &a, &dirs.home.with_file_name("s"), 3).await;
+    status_until(&mut b.client().await, |s| s.devices == 3).await;
+    drop(s);
+    a_client.set_rule(TWO_COPIES).await.unwrap();
+    for (n, size) in sizes.iter().enumerate() {
+        std::fs::write(
+            dirs.watched.join(format!("{n}.bin")),
+            noise(*size, 80 + n as u64),
+        )
+        .unwrap();
+    }
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, sizes.len(), 2).await;
+    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
+    let holding = HoldsForS {
+        a_home,
+        a,
+        b,
+        b_vault,
+    };
+    assert_eq!(holding.in_b(dirs), sizes.len());
+    stores(&mut holding.b.client().await).await;
+    until("B lets them go", || holding.in_b(dirs) == 0).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(held(dirs), sizes.len(), "held for S");
+    holding
+}
+
+impl HoldsForS {
+    /// How many Copies count in B's Vault.
+    fn in_b(&self, dirs: &Dirs) -> usize {
+        let held = holders(&dirs.home);
+        (held.iter())
+            .filter(|held| held.contains(&self.b_vault))
+            .count()
+    }
+}
+
+/// How many Versions B let go of and its Vault has not forgotten.
+fn held(dirs: &Dirs) -> usize {
+    let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
+    serde_json::from_slice::<Vec<[u8; 16]>>(&list)
+        .unwrap()
+        .len()
+}
+
+/// They give way to a File of A's that needs the room to pass through B into
+/// Proton Drive (#406): one, or both where they share a pack, as the Vault
+/// gives a pack back only once half of it is let go (ADR 0025).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_give_way_to_one_that_passes_through() {
+    let dirs = dirs();
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_for_s(&dirs, &disk, &[MB, MB], async |b| {
+        b.add_proton_store(FOLDER).await.unwrap();
+    })
+    .await;
+    std::fs::write(dirs.watched.join("new.bin"), noise(3 * MB + 5 * MB / 8, 10)).unwrap();
+    every_version_has(&dirs.home, 3, 2).await;
+    assert!(held(&dirs) < 2);
+    assert_eq!(s.in_b(&dirs), 0);
+}
+
+/// They do not to one of a backlog that finds no room only as another is on its
+/// way to Proton Drive: that one gives its room back once it is there (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_stay_where_a_backlog_fits_one_after_the_other() {
+    let dirs = dirs();
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_for_s(&dirs, &disk, &[3 * MB / 2], async |b| {
+        b.add_proton_store(FOLDER).await.unwrap();
+    })
+    .await;
+    // Saved while B is off, so it finds both to do at once.
+    let HoldsForS {
+        a_home, a: _a, b, ..
+    } = s;
+    drop(b);
+    dirs.hold();
+    for n in 0..2 {
+        let new = noise(5 * MB / 2 + MB / 10, 20 + n);
+        std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
+    }
+    until("A holds them", || copies(&a_home).len() == 3).await;
+    let _b = start_with(&dirs.home, &dirs.cli, &disk).await;
+    until("one waits to be put", || {
+        !packs(&dirs.home.join("vault/transit")).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(held(&dirs), 1, "while one is on its way");
+    dirs.release();
+    every_version_has(&dirs.home, 3, 2).await;
+    assert_eq!(held(&dirs), 1, "each fitted in turn");
+}
+
+/// But the room does not wait for ever for what never gets there (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_TEST_DISK_BYTES", "10000000"),
+        ("FRIDRIVE_ROOM_WAIT_MS", "3000"),
+    ];
+    let s = holds_for_s(&dirs, &env, &[3 * MB / 2], async |b| {
+        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
+        b.add_proton_store(FOLDER).await.unwrap();
+        let rule = Rule {
+            min_copies: 3,
+            media: 1,
+            offsite: 1,
+        };
+        b.set_rule(rule).await.unwrap();
+    })
+    .await;
+    dirs.hold();
+    let on_disk = || {
+        let disk = store_of(&dirs.home, false);
+        let held = holders(&dirs.home);
+        held.iter().filter(|held| held.contains(&disk)).count()
+    };
+    for n in 0..2 {
+        let new = noise(5 * MB / 2 + MB / 10, 20 + n);
+        std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
+        until("it is on the disk", || on_disk() == 2 + n as usize).await;
+        // Gone from the Vault again, on its way to Proton Drive all the while.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        until("one waits to be put", || {
+            !packs(&dirs.home.join("vault/transit")).is_empty()
+        })
+        .await;
+    }
+    assert_eq!(held(&dirs), 0);
+    dirs.release();
+    every_version_has(&s.a_home, 3, 3).await;
 }
 
 /// Nor is one retired for it on its own once the code is typed back, which is

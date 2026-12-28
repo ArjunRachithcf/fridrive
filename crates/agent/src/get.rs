@@ -493,29 +493,59 @@ const KEEP_FREE_PERCENT: u64 = 10;
 /// never fills its disk for another Device's Versions. The download and its
 /// transit pack each take `size` while it passes through; `waiting` bytes
 /// are kept aside already for other Versions being fetched.
-pub(crate) fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), String> {
+pub(crate) fn room_for(here: &Here, size: u64, waiting: u64) -> Result<(), NoRoom> {
     let keep = std::env::var("FRIDRIVE_KEEP_FREE_PERCENT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(KEEP_FREE_PERCENT)
         .min(100);
-    let disk = rustix::fs::statvfs(&here.downloads)
-        .map_err(|e| format!("cannot tell how much room the Vault's disk has: {e}"))?;
-    let block = disk.f_frsize.max(1);
-    let (total, free) = (
-        disk.f_blocks.saturating_mul(block),
-        disk.f_bavail.saturating_mul(block),
-    );
+    let (total, free) = disk_of(&here.downloads).map_err(|e| NoRoom {
+        short: 0,
+        why: format!("cannot tell how much room the Vault's disk has: {e}"),
+    })?;
     let needed = (size.saturating_mul(2))
         .saturating_add(waiting)
         .saturating_add(total / 100 * keep);
     if free < needed {
-        return Err(format!(
-            "the Vault's disk would keep less than {keep}% free; it is not filled with \
-             Versions other Devices hold"
-        ));
+        return Err(NoRoom {
+            short: needed - free,
+            why: format!(
+                "the Vault's disk would keep less than {keep}% free; it is not filled with \
+                 Versions other Devices hold"
+            ),
+        });
     }
     Ok(())
+}
+
+/// Why there is no room for a download.
+pub(crate) struct NoRoom {
+    /// How many bytes less than there must be are free; 0 when not known.
+    pub short: u64,
+    pub why: String,
+}
+
+/// How many bytes the disk holding `downloads` has, and how many are free.
+fn disk_of(downloads: &Path) -> std::io::Result<(u64, u64)> {
+    // A disk of this many bytes with nothing on it but the Vault and what is
+    // downloaded, for tests.
+    if let Some(total) = crate::link::for_tests("FRIDRIVE_TEST_DISK_BYTES") {
+        fn used(path: &Path) -> u64 {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return std::fs::symlink_metadata(path).map_or(0, |m| m.len());
+            };
+            entries.flatten().map(|e| used(&e.path())).sum()
+        }
+        let total = total as u64;
+        let used = used(&downloads.with_file_name("vault")) + used(downloads);
+        return Ok((total, total.saturating_sub(used)));
+    }
+    let disk = rustix::fs::statvfs(downloads)?;
+    let block = disk.f_frsize.max(1);
+    Ok((
+        disk.f_blocks.saturating_mul(block),
+        disk.f_bavail.saturating_mul(block),
+    ))
 }
 
 /// Downloads `placement`'s Version, which the Vault stores as `stored`,

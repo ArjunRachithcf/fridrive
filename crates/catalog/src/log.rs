@@ -347,6 +347,12 @@ impl Heads {
         Ok(Heads(heads))
     }
 
+    /// Whether a Catalog whose newest changes these are holds every change
+    /// `other` names, by number.
+    pub fn include(&self, other: &Heads) -> bool {
+        (other.0.iter()).all(|(d, (seq, _))| self.0.get(d).is_some_and(|(held, _)| held >= seq))
+    }
+
     /// These, of `devices` only.
     pub fn of(&self, devices: &[DeviceId]) -> Heads {
         let mut heads = self.0.clone();
