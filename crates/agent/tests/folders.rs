@@ -2069,7 +2069,10 @@ async fn watched(agent: &RunningAgent) -> Vec<(PathBuf, u64, u64, bool)> {
 }
 
 /// Saves a new file in `folder`, which is watched, and waits until it is
-/// recorded: all that happened before is looked at by then.
+/// recorded and the look that found it is over: the files of one look are
+/// recorded one after the other. On Linux all that happened before is looked at
+/// by then. The Mac tells of two folders in no fixed order, so a test waits for
+/// each change it needs, and only one that must see nothing leans on this.
 async fn settle(agent: &RunningAgent, folder: &Path, name: &str) {
     let path = folder.join(name);
     std::fs::write(&path, name).unwrap();
@@ -2078,11 +2081,35 @@ async fn settle(agent: &RunningAgent, folder: &Path, name: &str) {
         assert!(Instant::now() < deadline, "{name} is never recorded");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Answered by the thread that looks, once it is done, changing nothing.
+    let never = agent
+        .client()
+        .await
+        .remove_folder(&folder.join("never"))
+        .await;
+    assert_eq!(refused(never), Reason::NoSuchFolder);
 }
 
 /// How many Versions the File at `path` has.
 async fn versions(agent: &RunningAgent, path: &Path) -> usize {
     (agent.client().await.versions(path).await.unwrap().versions).len()
+}
+
+/// Waits until an edit gave the File at `path` its Version number `count`.
+async fn wait_for_edit(agent: &RunningAgent, path: &Path, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = versions(agent, path).await;
+        if now == count {
+            return;
+        }
+        assert!(
+            now < count && Instant::now() < deadline,
+            "the edit of {} is never recorded: it has {now} Versions, not {count}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn refused<T: std::fmt::Debug>(result: Result<T, ClientError>) -> Reason {
@@ -2271,7 +2298,7 @@ async fn of_two_folders_one_in_the_other_the_one_left_goes_on() {
     let said = unwatch(&agent, &inner).await;
     assert_eq!((said.files, said.within), (2, Some(outer.clone())));
     std::fs::write(inner.join("sub/b.txt"), "b, edited").unwrap();
-    agent.wait_for(3, 4).await;
+    wait_for_edit(&agent, &inner.join("sub/b.txt"), 2).await;
     std::fs::remove_file(inner.join("gone.txt")).unwrap();
     wait_for_trash(&agent, &outer, &["inner/gone.txt"]).await;
 
@@ -2292,6 +2319,7 @@ async fn of_two_folders_one_in_the_other_the_one_left_goes_on() {
     std::fs::remove_file(outer.join("a.txt")).unwrap();
     std::fs::write(outer.join("unseen.txt"), "unseen").unwrap();
     std::fs::write(inner.join("sub/b.txt"), "b, edited again").unwrap();
+    wait_for_edit(&agent, &inner.join("sub/b.txt"), 3).await;
     settle(&agent, &inner, "c.txt").await;
     let kept = [
         outer.join("a.txt"),
@@ -2299,7 +2327,6 @@ async fn of_two_folders_one_in_the_other_the_one_left_goes_on() {
         inner.join("sub/b.txt"),
     ];
     assert_eq!(agent.paths(false).await, kept);
-    assert_eq!(versions(&agent, &inner.join("sub/b.txt")).await, 3);
 
     // Nor does what is left go to the Trash with the outer one back.
     agent.client().await.add(&outer).await.unwrap();
@@ -2387,6 +2414,9 @@ async fn a_missing_folder_is_un_watched_by_its_path_and_keeps_its_files() {
     std::fs::rename(&away, &inner).unwrap();
     settle(&agent, &inner, "c.txt").await;
     assert_eq!(agent.status().await.versions, 4);
+    // Looked at, so that its deletion says something again.
+    std::fs::write(inner.join("b.txt"), "b, edited").unwrap();
+    wait_for_edit(&agent, &inner.join("b.txt"), 2).await;
     std::fs::remove_file(inner.join("b.txt")).unwrap();
     wait_for_trash(&agent, &outer, &["inner/b.txt"]).await;
     let after = ids(&agent).await;
@@ -2428,7 +2458,7 @@ async fn a_folder_another_disk_took_the_place_of_is_looked_at_once_un_watched() 
 
     let said = unwatch(&agent, &inner).await;
     assert_eq!((said.missing, said.within), (false, Some(outer.clone())));
-    agent.wait_for(3, 4).await;
+    wait_for_edit(&agent, &inner.join("sub/a.txt"), 2).await;
     // Watched from then on, and no longer marked: a deletion is one.
     settle(&agent, &inner.join("sub"), "new.txt").await;
     std::fs::remove_file(inner.join("b.txt")).unwrap();
@@ -2558,7 +2588,9 @@ async fn a_file_moved_out_of_a_folder_no_longer_watched_keeps_its_identity() {
     std::fs::rename(first.join("a.txt"), second.join("a.txt")).unwrap();
     std::fs::write(first.join("b.txt"), "b, edited unseen").unwrap();
     std::fs::rename(first.join("b.txt"), second.join("b.txt")).unwrap();
-    agent.wait_for(3, 3).await;
+    let root = first.parent().unwrap();
+    let there = ["second/a.txt", "second/b.txt", "watched/b.txt"];
+    wait_for_paths(&agent, root, &there).await;
     let after = ids(&agent).await;
     assert_eq!(after[&second.join("a.txt")], before[&first.join("a.txt")]);
     assert_eq!(after[&first.join("b.txt")], before[&first.join("b.txt")]);
