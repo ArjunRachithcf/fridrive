@@ -2872,7 +2872,7 @@ async fn a_folder_accepted_in_a_missing_one_is_watched() {
         .await;
     settle(&agent, &other, "a.txt").await;
     settle(&agent, &inner, "a.txt").await;
-    assert_eq!(missing().await, [outer.clone()]);
+    assert_eq!(missing().await, std::slice::from_ref(&outer));
     if kept_out {
         let problems = agent.status().await.problems.join("\n");
         assert!(problems.contains("cannot list"), "{problems}");
