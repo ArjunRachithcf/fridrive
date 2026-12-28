@@ -117,6 +117,32 @@ void main() {
     expect(find.textContaining('within some minutes'), findsNothing);
   });
 
+  testWidgets('thousands of problems are counted, and the first shown', (
+    tester,
+  ) async {
+    await tester.show(
+      library4({
+        'health': 'incomplete',
+        'why_incomplete': [
+          for (var n = 0; n < 50; n++)
+            {'kind': 'cannot_record', 'path': '/w/$n', 'what': 'x'},
+        ],
+        'problems_total': 6000,
+      }),
+      reduceMotion: true,
+      size: const Size(1280, 9000),
+    );
+    expect(find.text('6,000 things to do'), findsOne);
+    expect(find.textContaining('cannot be kept'), findsExactly(50));
+    expect(
+      find.text(
+        'and 5,950 more. Type “fri status --problems” in a terminal to see '
+        'them all.',
+      ),
+      findsOne,
+    );
+  });
+
   testWidgets('each thing to do leads to where it is done', (tester) async {
     final agent = await tester.show(
       library4({'questions': 2}),

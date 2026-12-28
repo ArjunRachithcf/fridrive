@@ -1183,6 +1183,7 @@ class Status {
       stores = _list(_json, 'stores', StoreStatus.fromJson),
       syncs = _list(_json, 'syncs', SyncStatus.fromJson),
       problems = _list(_json, 'why_incomplete', Problem.fromJson),
+      problemsTotal = _json['problems_total'] as int? ?? 0,
       stopped = _json['stopped'] as String?,
       stop = switch (_json['why_stopped']) {
         null => null,
@@ -1227,8 +1228,10 @@ class Status {
   /// Every other Device.
   final List<SyncStatus> syncs;
 
-  /// With [Health.incomplete], what is wrong.
+  /// With [Health.incomplete], the first of what is wrong, and how much there
+  /// is in all.
   final List<Problem> problems;
+  final int problemsTotal;
 
   /// With [Health.stopped], why this Device stopped writing: in English, and
   /// as its kind with the step to take.
@@ -1326,6 +1329,7 @@ class Status {
         for (final key in const [
           'health',
           'why_incomplete',
+          'problems_total',
           'stopped',
           'why_stopped',
         ])

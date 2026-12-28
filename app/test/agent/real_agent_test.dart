@@ -177,6 +177,32 @@ void main() {
     },
   );
 
+  test('of thousands of problems the first are told, and how many', () async {
+    final agent = await started();
+    final watched = Directory('${agent.folder.path}/watched')..createSync();
+    for (var n = 0; n < 6000; n++) {
+      File('${watched.path}/$n').writeAsStringSync('$n');
+    }
+    Process.runSync('chmod', ['-R', 'a-r', '${watched.path}/']);
+    Process.runSync('chmod', ['u+r', watched.path]);
+    try {
+      File('${watched.path}/0').readAsStringSync();
+      return; // As root, which reads everything.
+    } on FileSystemException {
+      // As it should be.
+    }
+    final other = await connect(agent);
+    await other.call('init');
+    final link = AgentLink(agent.socket);
+    addTearDown(link.dispose);
+    await expectLater(
+      other.call('add', {'folder': watched.resolveSymbolicLinksSync()}),
+      throwsA(isA<Refused>()),
+    );
+    final live = await until<Live>(link, (s) => s.status.problemsTotal == 6000);
+    expect(live.status.problems, hasLength(50));
+  });
+
   test('a file is found, its versions restored and copied, and it is put back '
       'from the Trash', () async {
     final agent = await started();
