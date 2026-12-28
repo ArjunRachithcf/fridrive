@@ -1316,6 +1316,88 @@ fn status_says_a_devices_changes_are_held_back_until_they_are_taken_in() {
     assert!(rule.contains("at least 3 Copies"), "{rule}");
 }
 
+/// The Agent's own 6,000 are in `crates/agent/tests/folders.rs`.
+#[test]
+fn fri_status_shows_the_first_problems_and_problems_lists_every_one() {
+    use serde_json::json;
+    let problem = |n: usize| {
+        let path = format!("/w/{n:04}");
+        json!({"kind": "cannot_record", "path": path, "what": format!("cannot record {path}")})
+    };
+    let pages: Vec<_> = (0..6)
+        .map(|page| {
+            let problems: Vec<_> = (page * 1000..(page + 1) * 1000).map(problem).collect();
+            let next = (page < 5).then(|| page.to_string());
+            json!({"result": {"problems": problems, "next": next}})
+        })
+        .collect();
+    let home = tempfile::tempdir().unwrap();
+    fake_agent_answering(
+        home.path(),
+        json!({
+            "health": "incomplete",
+            "why_incomplete": (0..50).map(problem).collect::<Vec<_>>(),
+            "problems_total": 6000,
+        }),
+        json!({"problems": pages}),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        shown.contains(
+            "  cannot record /w/0004\n  \
+             and 5995 more; `fri status --problems` lists them all\n"
+        ),
+        "{shown}"
+    );
+    let shown = text(fri(home.path(), &["status", "--problems"]).stdout);
+    let expected: String = (0..6000)
+        .map(|n| format!("cannot record /w/{n:04}\n"))
+        .collect();
+    assert!(shown == expected, "{} lines", shown.lines().count());
+
+    let out = fri(home.path(), &["status", "--problem"]);
+    assert_eq!(out.status.code(), Some(2), "no such flag");
+}
+
+/// With very long paths the Agent lists fewer than `fri status` would show.
+#[test]
+fn fri_status_counts_the_problems_it_does_not_show_from_what_it_was_given() {
+    let home = tempfile::tempdir().unwrap();
+    let problem = |path| serde_json::json!({"kind": "cannot_list", "path": path, "what": path});
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "incomplete",
+            "why_incomplete": [problem("/w/a"), problem("/w/b")],
+            "problems_total": 60,
+        }),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(shown.contains("  /w/b\n  and 58 more;"), "{shown}");
+}
+
+/// An Agent from before `problems` lists them all in `status`.
+#[test]
+fn fri_status_problems_says_each_on_one_line_also_with_an_agent_before_the_call() {
+    let home = tempfile::tempdir().unwrap();
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "incomplete",
+            "why_incomplete": [
+                {"kind": "takeover_unreadable", "path": "/h/takeover.json", "what": "x"},
+                {"kind": "folder_missing", "path": "/w", "what": "x"},
+            ],
+        }),
+    );
+    let shown = text(fri(home.path(), &["status", "--problems"]).stdout);
+    let [takeover, missing] = shown.lines().collect::<Vec<_>>()[..] else {
+        panic!("{shown}");
+    };
+    assert!(takeover.contains("cannot be read") && takeover.contains(" 4. Only then"));
+    assert!(missing.starts_with("/w is missing"), "{missing}");
+}
+
 /// Said by an Agent only on a recovered Device another one refuses, which
 /// `crates/agent/tests/proton.rs` covers.
 #[test]

@@ -135,7 +135,7 @@ StatusLine _live(Live live, DateTime now) {
     case Health.ok || Health.incomplete:
   }
   final all = notices(live, now);
-  int count(Tone tone) => all.where((n) => n.tone == tone).length;
+  int count(Tone tone) => things(all.where((n) => n.tone == tone));
   final troubles = count(Tone.trouble);
   final waiting = count(Tone.waiting);
   final (short, tone) = switch (status) {

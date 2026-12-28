@@ -313,6 +313,9 @@ pub mod method {
     /// The Alerts, as `status` lists them (`AlertList`); `NO_LIBRARY` on
     /// a Device with no Library yet.
     pub const ALERTS: &str = "alerts";
+    /// Everything wrong on this Device, of which `status` lists the first;
+    /// paged (`ProblemsPage`); `NO_LIBRARY` on a Device with no Library yet.
+    pub const PROBLEMS: &str = "problems";
     /// Every File short of the Rule; paged (`ShortFilesPage`);
     /// `NO_LIBRARY` on a Device with no Library yet.
     pub const SHORT_FILES: &str = "short_files";
@@ -392,10 +395,14 @@ pub enum Event {
     DeviceGone { device: String },
     /// `Status::health` changed, or what is wrong, all as `status` says it:
     /// a watched folder went missing or came back, or this Device stopped.
+    /// One more problem past the first `PROBLEMS_LISTED` changes only
+    /// `problems_total`; one in place of another there changes nothing here.
     HealthChanged {
         health: Health,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         why_incomplete: Vec<Problem>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        problems_total: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stopped: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2385,13 +2392,20 @@ pub struct Status {
     /// recorded, by design; `skipped` lists them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: u64,
-    /// With `Health::Incomplete`, what is wrong, one line each, in
-    /// English, for a client that does not know `why_incomplete`.
+    /// With `Health::Incomplete`, the first of what is wrong, one line each,
+    /// in English, for a client that does not know `why_incomplete`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
-    /// `problems` as data, in the same order.
+    /// `problems` as data, in the same order: at most `PROBLEMS_LISTED`, and
+    /// fewer where their paths are very long. What another Device says of
+    /// this one comes first, then what is wrong in the watched folders, by
+    /// path, and last the files that only keep changing, by path: where all
+    /// of these are such, so are those left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub why_incomplete: Vec<Problem>,
+    /// How many problems there are in all; `problems`, the call, lists them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub problems_total: u64,
     /// With `Health::Stopped`, why this Device stopped writing and what to
     /// do, in English, for a client that does not know `why_stopped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2473,6 +2487,40 @@ pub struct HeldThere {
     pub store: String,
     /// A Version can be in several.
     pub versions: u64,
+}
+
+/// The most problems `status` and `Event::HealthChanged` list; the
+/// `problems` call lists them all.
+pub const PROBLEMS_LISTED: usize = 50;
+
+/// Parameters of the `problems` call, always read a page at a time as
+/// `ListFiles` says: with no `after`, or no params, the first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemsPage {
+    /// The `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Result of the `problems` call: a page of everything wrong on this Device,
+/// as `Status::why_incomplete` lists the first of it and in the same order.
+/// How much there is, is `Status::problems_total`. `Event::HealthChanged`
+/// tells only of the first and of how many there are, so a client showing
+/// the rest also reads it again now and then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemList {
+    pub problems: Vec<Problem>,
+    /// Where the next page starts, when more follow (`ListFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// As `Status::events_seq`.
+    #[serde(default)]
+    pub events_seq: u64,
+    /// As `Status::events_run`.
+    #[serde(default)]
+    pub events_run: String,
 }
 
 /// Something added that is not fully watched, or another thing wrong on
@@ -3268,6 +3316,10 @@ pub enum Reason {
     WatcherStopped,
     /// The Library changed while the call ran (`INTERNAL`).
     LibraryChanged,
+    /// The reply, or how an operation ended, does not fit in one line
+    /// (`MAX_LINE`), so this error takes its place: a fault in FriDrive
+    /// (`INTERNAL`). What was asked may be done.
+    ReplyTooLong,
     /// Something failed inside the Agent, as said in words (`INTERNAL`).
     Internal,
 
@@ -4163,6 +4215,35 @@ impl Client {
     /// `METHOD_NOT_FOUND`; `status` lists them there.
     pub async fn alerts(&mut self) -> Result<AlertList, ClientError> {
         self.call(method::ALERTS, Value::Null).await
+    }
+
+    /// Everything wrong on this Device, read page by page. An Agent from
+    /// before this call refuses it with `METHOD_NOT_FOUND`; `status` lists
+    /// all of it there.
+    pub async fn problems(&mut self) -> Result<Vec<Problem>, ClientError> {
+        let mut asked = ProblemsPage {
+            after: None,
+            limit: Some(PAGE_MOST),
+        };
+        let mut all = Vec::new();
+        loop {
+            let mut page = self.problems_page(asked.clone()).await?;
+            all.append(&mut page.problems);
+            let Some(after) = page.next else {
+                return Ok(all);
+            };
+            same_page(&asked.after, &after)?;
+            asked.after = Some(after);
+        }
+    }
+
+    /// One page of what is wrong on this Device.
+    pub async fn problems_page(&mut self, page: ProblemsPage) -> Result<ProblemList, ClientError> {
+        self.call(
+            method::PROBLEMS,
+            serde_json::to_value(page).expect("serialises"),
+        )
+        .await
     }
 
     /// Every File short of the Rule, read page by page, each once;

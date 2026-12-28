@@ -109,12 +109,15 @@ void main() {
       'why_incomplete': [
         {'kind': 'something_new', 'what': 'odd'},
       ],
+      'problems_total': 6000,
     });
     expect(status.health, Health.incomplete);
     expect(status.problems.single.kind, ProblemKind.other);
+    expect(status.problemsTotal, 6000);
     take('health_changed', {'health': 'ok'});
     expect(status.health, Health.ok);
     expect(status.problems, isEmpty);
+    expect(status.problemsTotal, 0);
 
     final same = status;
     take('something_new', {});

@@ -348,6 +348,30 @@ void main() {
     }
   });
 
+  test('more problems than listed are counted, and said last of them', () {
+    Json status(String kind, {Json more = const {}}) => {
+      'health': 'incomplete',
+      'why_incomplete': [
+        for (var n = 0; n < 50; n++)
+          {'kind': kind, 'path': '/w/$n', 'what': 'ENGLISH'},
+      ],
+      'problems_total': 6000,
+      ...more,
+    };
+    const rest =
+        'and 5,950 more. Type “fri status --problems” in a terminal to see '
+        'them all.';
+    final questions = {'questions': 1};
+    final wrong = status('cannot_record', more: questions);
+    expect(short(wrong), (Tone.trouble, '6,000 problems'));
+    expect(said(wrong)[49].title, 'The file /w/49 cannot be kept');
+    expect(words(said(wrong)[50]), rest);
+    expect(said(wrong)[51].tone, Tone.asks);
+    final settles = status('keeps_changing', more: questions);
+    expect(short(settles), (Tone.waiting, '6,000 things waiting'));
+    expect(words(said(settles)[50]), rest);
+  });
+
   test('a device asleep is no reason to worry', () {
     final status = {
       'files': 3,

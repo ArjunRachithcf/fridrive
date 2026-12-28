@@ -4,9 +4,10 @@
 
 use fridrive_protocol::{
     Cost, CostOf, DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health,
-    HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind, Reason,
-    Recovered, RemoveStore, Restore, Restored, RpcError, Rule, SetRule, ShortFile, Skipped,
-    SkippedKind, Status, StopKind, StoreEntry, StoreRemoved, SyncStatus, VersionsOf, Watched,
+    HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind,
+    ProblemList, ProblemsPage, Reason, Recovered, RemoveStore, Restore, Restored, RpcError, Rule,
+    SetRule, ShortFile, Skipped, SkippedKind, Status, StopKind, StoreEntry, StoreRemoved,
+    SyncStatus, VersionsOf, Watched, method,
 };
 use serde_json::json;
 
@@ -96,6 +97,62 @@ fn a_status_with_a_store_kind_media_need_or_health_a_client_does_not_know_still_
     }))
     .unwrap();
     assert_eq!(removed.store, StoreEntry::Other);
+}
+
+/// A list of problems cut, with how many there are, and the call that reads
+/// the rest.
+#[test]
+fn problems_are_counted_beside_the_first_and_read_by_the_page() {
+    let mut said = json!({
+        "protocol": 19, "devices": 1, "files": 0, "versions": 0, "health": "incomplete",
+        "events_seq": 0, "events_run": "", "trashed": 0,
+        "why_incomplete": [{"kind": "cannot_record", "path": "/w/a", "what": "x"}],
+        "problems_total": 6000,
+    });
+    let status: Status = serde_json::from_value(said.clone()).unwrap();
+    assert_eq!(status.problems_total, 6000);
+    assert_eq!(serde_json::to_value(&status).unwrap(), said);
+    said.as_object_mut().unwrap().remove("problems_total");
+    let status: Status = serde_json::from_value(said.clone()).unwrap();
+    assert_eq!(status.problems_total, 0, "none from an Agent before it");
+    assert_eq!(serde_json::to_value(&status).unwrap(), said);
+
+    let said = json!({
+        "event": "health_changed", "health": "incomplete",
+        "why_incomplete": [{"kind": "cannot_list", "path": "/w", "what": "x"}],
+        "problems_total": 51,
+    });
+    let event: Event = serde_json::from_value(said.clone()).unwrap();
+    assert!(matches!(
+        event,
+        Event::HealthChanged {
+            problems_total: 51,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(&event).unwrap(), said);
+
+    assert_eq!(method::PROBLEMS, "problems");
+    let asked = ProblemsPage {
+        after: Some("00".into()),
+        limit: Some(2),
+    };
+    assert_eq!(
+        serde_json::to_value(&asked).unwrap(),
+        json!({"after": "00", "limit": 2})
+    );
+    let page: ProblemList = serde_json::from_value(json!({
+        "problems": [{"kind": "cannot_record", "path": "/w/a", "what": "x"}], "next": "01",
+    }))
+    .unwrap();
+    assert_eq!(page.problems[0].kind, ProblemKind::CannotRecord);
+    assert_eq!(page.next.as_deref(), Some("01"));
+
+    let error = RpcError::new(RpcError::INTERNAL, "too long").because(Reason::ReplyTooLong);
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["data"]["reason"],
+        "reply_too_long"
+    );
 }
 
 #[test]

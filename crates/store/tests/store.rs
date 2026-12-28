@@ -683,6 +683,21 @@ fn a_missing_proton_cli_is_said_so() {
     assert!(err.contains("is it installed"), "{err}");
 }
 
+#[test]
+fn a_proton_cli_that_says_a_lot_as_it_fails_is_quoted_only_so_far() {
+    use std::os::unix::fs::PermissionsExt;
+    let (account, mut cli) = proton_account(true);
+    cli.program = account.path().join("wordy");
+    let wordy =
+        "#!/bin/bash\necho Error: it broke >&2\nhead -c 2000000 /dev/zero | tr '\\0' x\nexit 1\n";
+    std::fs::write(&cli.program, wordy).unwrap();
+    std::fs::set_permissions(&cli.program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = ProtonDrive::open(cli, PROTON_FOLDER, ID);
+    let err = store.list().unwrap_err().to_string();
+    assert!(err.contains("Error: it broke; xxx"), "{err}");
+    assert!(err.len() < 3000, "{} bytes", err.len());
+}
+
 /// Waits until the fake CLI ran `n` calls starting with `what`.
 fn called(account: &tempfile::TempDir, what: &str, n: usize) {
     let deadline = Instant::now() + Duration::from_secs(60);

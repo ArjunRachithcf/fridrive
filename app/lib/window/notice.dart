@@ -23,7 +23,14 @@ enum Tone {
 }
 
 class Notice {
-  const Notice(this.tone, this.title, this.details, {this.at, this.place});
+  const Notice(
+    this.tone,
+    this.title,
+    this.details, {
+    this.at,
+    this.place,
+    this.stands = 1,
+  });
 
   final Tone tone;
   final String title;
@@ -36,7 +43,14 @@ class Notice {
 
   /// Which one, where that is a place, by its `Place.id`.
   final String? place;
+
+  /// How many things it stands for.
+  final int stands;
 }
+
+/// How many things [notices] say.
+int things(Iterable<Notice> notices) =>
+    notices.fold(0, (sum, notice) => sum + notice.stands);
 
 /// [count] of [one], as `1 file` or `1,204 files`.
 String counted(int count, String one) =>
@@ -236,6 +250,22 @@ List<Notice> notices(Live live, DateTime now) {
       for (final problem in status.problems)
         if (problem.kind == kind) _problem(problem, names),
   ];
+  // `status` lists only the first of them, those that only keep changing after
+  // all others: with only such listed, the rest are too.
+  final more = status.problemsTotal - status.problems.length;
+  if (more > 0) {
+    problems.add(
+      Notice(
+        problems.any((n) => n.tone == Tone.trouble)
+            ? Tone.trouble
+            : Tone.waiting,
+        'and ${grouped(more)} more. Type “fri status --problems” in a terminal '
+        'to see them all.',
+        const [],
+        stands: more,
+      ),
+    );
+  }
   return [
     for (final asking in asks) _join(asking, names, several: asks.length > 1),
     ...problems.where((n) => n.tone == Tone.trouble),

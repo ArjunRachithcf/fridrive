@@ -419,7 +419,7 @@ class _What extends StatelessWidget {
     final status = live.status;
     final notices = line.notices;
     // What only waits settles by itself.
-    final count = notices.where((n) => n.tone != Tone.waiting).length;
+    final count = things(notices.where((n) => n.tone != Tone.waiting));
     // Said once above when no copying could change it.
     final waits = status.filesShort > 0 && status.unmeetable == null;
     return Column(

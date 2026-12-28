@@ -177,6 +177,37 @@ void main() {
     },
   );
 
+  test('of thousands of problems the first are told, and how many', () async {
+    if ('${Process.runSync('id', ['-u']).stdout}'.trim() == '0') {
+      return markTestSkipped('root reads every file');
+    }
+    final agent = await started();
+    final watched = Directory('${agent.folder.path}/watched')..createSync();
+    for (var n = 0; n < 6000; n++) {
+      File('${watched.path}/$n').writeAsStringSync('$n');
+    }
+    // The files alone: the folder is still to be listed.
+    final made = Process.runSync('find', [
+      ...[watched.path, '-type', 'f'],
+      ...['-exec', 'chmod', 'a-r', '{}', '+'],
+    ]);
+    expect(made.exitCode, 0, reason: '${made.stderr}');
+    expect(
+      () => File('${watched.path}/0').readAsStringSync(),
+      throwsA(isA<FileSystemException>()),
+    );
+    final other = await connect(agent);
+    await other.call('init');
+    final link = AgentLink(agent.socket);
+    addTearDown(link.dispose);
+    await expectLater(
+      other.call('add', {'folder': watched.resolveSymbolicLinksSync()}),
+      throwsA(isA<Refused>()),
+    );
+    final live = await until<Live>(link, (s) => s.status.problemsTotal == 6000);
+    expect(live.status.problems, hasLength(50));
+  });
+
   test('a file is found, its versions restored and copied, and it is put back '
       'from the Trash', () async {
     final agent = await started();
