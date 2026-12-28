@@ -96,6 +96,10 @@ commands:
                  with each other one, when each Store last had a Copy put
                  in it, what cannot be reached, and which Files have fewer
                  Copies than the Rule asks for
+  status --problems
+                 list everything that is wrong on this Device, such as each
+                 file it cannot read, one per line; `status` shows the first
+                 few
   store add [--same-disk] <folder>
                  keep encrypted Copies in a folder, such as one on an
                  external drive; --same-disk accepts a folder on the disk
@@ -217,7 +221,8 @@ fn main() {
             Ok(())
         }
         Some("init") => runtime.block_on(init()),
-        Some("status") => runtime.block_on(status()),
+        Some("status") if args.len() == 1 => runtime.block_on(status()),
+        Some("status") if args[1..] == ["--problems"] => runtime.block_on(problems()),
         Some("invite") if args.len() == 1 => runtime.block_on(invite()),
         Some("join") if args.len() == 2 => runtime.block_on(join(&args[1])),
         Some("approve") if args.len() == 2 => runtime.block_on(approve(&args[1], None)),
@@ -2362,6 +2367,29 @@ async fn status() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Everything wrong on this Device, one line each.
+async fn problems() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let problems = match agent.problems().await {
+        // An Agent from before `problems` lists them all in `status`.
+        Err(ClientError::Rpc(e)) if e.code == RpcError::METHOD_NOT_FOUND => {
+            agent.status().await?.why_incomplete
+        }
+        problems => problems?,
+    };
+    if problems.is_empty() {
+        println!("No problems to list; `fri status` shows how this Device is.");
+    }
+    for problem in &problems {
+        let lines = render_problem(problem);
+        println!(
+            "{}",
+            lines.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+        );
+    }
+    Ok(())
+}
+
 /// The `fri` command that deals with `alert`, worded here, as the Agent
 /// names none (ADR 0026).
 fn next_step(alert: &Alert, status: &Status) -> String {
@@ -2440,8 +2468,14 @@ fn render(status: &Status) -> String {
     for problem in problems.iter().take(SHOWN) {
         out.push_str(&format!("  {problem}\n"));
     }
-    if problems.len() > SHOWN {
-        out.push_str(&format!("  and {} more\n", problems.len() - SHOWN));
+    // An Agent from before `problems_total` lists them all.
+    let more = (status.problems_total as usize)
+        .max(problems.len())
+        .saturating_sub(SHOWN);
+    if more > 0 {
+        out.push_str(&format!(
+            "  and {more} more; `fri status --problems` lists them all\n"
+        ));
     }
     match (&status.why_stopped, &status.stopped) {
         (Some(stop), Some(said)) => out.push_str(&format!("  {}\n", render_stop(stop, said))),
