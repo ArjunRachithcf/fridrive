@@ -2072,8 +2072,12 @@ impl Source {
         if std::fs::canonicalize(dir).is_ok_and(|real| real != dir) {
             return;
         }
-        // One stream watches every folder, and is made anew without `dir`. If
-        // that fails it is gone, and the next to be watched makes it again.
+        // One stream watches every folder, and is made anew without `dir`. The
+        // new one starts from the last event the old one gave, which not every
+        // volume keeps the later ones of; so every folder left is looked at
+        // once, which finds what changed in between.
+        let _ = self.events.send(Msg::Rescan);
+        // If that fails it is gone, and the next to be watched makes it again.
         if let Err(e) = watcher.unwatch(dir)
             && !matches!(e.kind, notify::ErrorKind::WatchNotFound)
         {
