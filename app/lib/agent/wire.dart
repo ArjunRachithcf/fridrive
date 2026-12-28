@@ -183,6 +183,7 @@ enum Reason {
   wrongProtocol,
   watcherStopped,
   libraryChanged,
+  replyTooLong,
   internal,
   other,
 }

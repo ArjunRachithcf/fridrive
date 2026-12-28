@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fridrive_protocol::{Event, Notification, Pushed, Reason, RpcError, Step};
+use fridrive_protocol::{Event, Pushed, Reason, RpcError, Step};
 use tokio::sync::{Notify, mpsc};
+
+use crate::events;
 
 /// Whether a call is to stop, and whether it is past stopping.
 #[derive(Default)]
@@ -223,39 +225,24 @@ impl Op {
 }
 
 /// An event as a line for one connection, unnumbered. An operation's end
-/// that cannot be written ends it `INTERNAL` instead, as its client waits
-/// for it; any other such event is dropped.
+/// that cannot be sent ends it with why instead, as its client waits for it;
+/// any other such event is dropped.
 pub fn line(event: Event) -> Vec<u8> {
     let operation = match &event {
         Event::OperationEnded { operation, .. } => Some(operation.clone()),
         _ => None,
     };
-    let written = serde_json::to_vec(&Notification::pushed(Pushed { seq: 0, event }));
-    let mut line = match (written, operation) {
-        (Ok(line), _) => line,
-        (Err(e), Some(operation)) => {
-            let error = RpcError::new(
-                RpcError::INTERNAL,
-                format!("how the operation ended cannot be written: {e}"),
-            )
-            .because(Reason::Internal);
-            let ended = Event::OperationEnded {
+    let line = |event| events::line(Pushed { seq: 0, event });
+    line(event)
+        .or_else(|why| match operation {
+            Some(operation) => line(Event::OperationEnded {
                 operation,
                 result: None,
-                error: Some(error),
-            };
-            match serde_json::to_vec(&Notification::pushed(Pushed {
-                seq: 0,
-                event: ended,
-            })) {
-                Ok(line) => line,
-                Err(_) => return Vec::new(),
-            }
-        }
-        (Err(_), None) => return Vec::new(),
-    };
-    line.push(b'\n');
-    line
+                error: Some(why),
+            }),
+            None => Err(why),
+        })
+        .unwrap_or_default()
 }
 
 /// The calls one connection is running.
@@ -337,6 +324,8 @@ impl Calls {
 
 #[cfg(test)]
 mod tests {
+    use fridrive_protocol::{MAX_LINE, Notification};
+
     use super::*;
 
     #[test]
@@ -401,6 +390,31 @@ mod tests {
         assert_eq!(gate.until(never).await, Err(Stopped));
         assert_eq!(gate.until(async { 7 }).await, Err(Stopped));
         assert_eq!(Gate::new().until(async { 7 }).await, Ok(7));
+    }
+
+    #[test]
+    fn an_end_too_long_to_send_ends_the_operation_with_why() {
+        let long = "x".repeat(MAX_LINE);
+        let ended = line(Event::OperationEnded {
+            operation: "7".into(),
+            result: Some(long.clone().into()),
+            error: None,
+        });
+        assert!(ended.len() < 1000);
+        let ended: Notification = serde_json::from_slice(&ended).unwrap();
+        let Event::OperationEnded {
+            operation,
+            result: None,
+            error: Some(error),
+        } = ended.params.event
+        else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(operation, "7");
+        assert_eq!(error.reason(), Reason::ReplyTooLong);
+
+        let other = line(Event::DeviceGone { device: long });
+        assert!(other.is_empty(), "any other is not sent");
     }
 
     #[test]

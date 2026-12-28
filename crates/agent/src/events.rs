@@ -16,23 +16,23 @@
 //! connection that subscribed has its own `forward` task, which writes the
 //! events to it as JSON-RPC notifications.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores, WithoutCopy};
 use fridrive_protocol::{
-    Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, Notification, Pushed, Rule,
-    StoreStatus, SyncStatus, Unmeetable,
+    Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, MAX_LINE, Notification, Pushed,
+    RpcError, Rule, StoreStatus, SyncStatus, Unmeetable,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
 use crate::{
-    Agent, AlertsOf, HealthNow, current_stores, device_entries, joins_asked, now_ms, own_disk,
-    rule_catching_up, rule_of, syncs, unmeetable, vault_disk,
+    Agent, AlertsOf, HealthNow, current_stores, device_entries, internal, joins_asked, now_ms,
+    own_disk, rule_catching_up, rule_of, syncs, too_long, unmeetable, vault_disk,
 };
 
 /// How many events wait for the slowest client; one further behind is
@@ -418,6 +418,25 @@ fn tell_joins_out(send: &impl Fn(Event), told: &mut Told, now: Vec<JoinOut>) {
     told.joins_out = now;
 }
 
+/// The line that pushes `pushed`, or why it cannot be sent: one longer than a
+/// client reads (`MAX_LINE`) would end its connection.
+pub fn line(pushed: Pushed) -> Result<Vec<u8>, RpcError> {
+    let mut line = serde_json::to_vec(&Notification::pushed(pushed))
+        .map_err(|e| internal(format!("the event cannot be written: {e}")))?;
+    if line.len() > MAX_LINE {
+        /// The kinds the log named, each once.
+        static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let event: serde_json::Value = serde_json::from_slice(&line).unwrap_or_default();
+        let kind = event["params"]["event"].as_str().unwrap_or_default();
+        if (SAID.lock().unwrap_or_else(|e| e.into_inner())).insert(kind.to_owned()) {
+            eprintln!("fridrive-agent: an event was too long to send: {kind}");
+        }
+        return Err(too_long(line.len()));
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Writes the events `heard` to one client's connection, through `out`,
 /// until it closes.
 pub async fn forward(
@@ -434,10 +453,9 @@ pub async fn forward(
             Err(RecvError::Closed) => return,
         };
         // One that cannot be written is dropped; `status` still says it.
-        let Ok(mut line) = serde_json::to_vec(&Notification::pushed(pushed)) else {
+        let Ok(line) = line(pushed) else {
             continue;
         };
-        line.push(b'\n');
         if out.send(line).await.is_err() {
             return;
         }

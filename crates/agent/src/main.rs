@@ -14,13 +14,14 @@ use fridrive_protocol::{
     AnswerQuestion, Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DAYS_MOST,
     DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileEntry, FileList, FileVersions,
     GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode,
-    LetGo, Line, ListFiles, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST, PROTOCOL_VERSION,
-    Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse,
-    RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule,
-    RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
-    ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StopKind, StoreAdded,
-    StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
-    VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
+    LetGo, Line, ListFiles, MAX_LINE, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST,
+    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover,
+    Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review,
+    ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
+    SetRule, ShortFile, ShortFiles, ShortFilesPage, Skipped, SkippedPage, Space, Status, Step,
+    Stop, StopKind, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus,
+    TakenStore, Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home,
+    method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -4633,8 +4634,9 @@ async fn serve(agent: Arc<Agent>, stream: UnixStream) {
     let _ = writer.await;
 }
 
-/// The line for `reply`; what it held is wiped, as `init`'s holds the
-/// Recovery phrase. The writer wipes the line once written.
+/// The line for `reply`, or for an error with its id where that would be
+/// longer than a client reads (`MAX_LINE`); what it held is wiped, as `init`'s
+/// holds the Recovery phrase. The writer wipes the line once written.
 fn reply_line(mut reply: Response) -> Vec<u8> {
     let mut line = serde_json::to_vec(&reply).unwrap_or_else(|e| {
         let error = internal(format!("the reply cannot be written: {e}"));
@@ -4644,8 +4646,34 @@ fn reply_line(mut reply: Response) -> Vec<u8> {
     if let Some(result) = reply.result.as_mut() {
         fridrive_protocol::wipe(result);
     }
+    if line.len() > MAX_LINE {
+        let error = too_long(line.len());
+        zeroize::Zeroize::zeroize(&mut line);
+        let error = Response::err(reply.id, error);
+        line = serde_json::to_vec(&error).unwrap_or_default();
+        // The id itself is as long as that.
+        if line.len() > MAX_LINE {
+            let error = Response {
+                id: Value::Null,
+                ..error
+            };
+            line = serde_json::to_vec(&error).unwrap_or_default();
+        }
+    }
     line.push(b'\n');
     line
+}
+
+/// The error in place of a reply whose line, of `bytes`, no client would read.
+fn too_long(bytes: usize) -> RpcError {
+    rpc_error(
+        RpcError::INTERNAL,
+        Reason::ReplyTooLong,
+        format!(
+            "the reply is too long to send ({bytes} bytes); this is a fault in FriDrive, \
+             please report it"
+        ),
+    )
 }
 
 /// Runs one call on a task of its own. A call that panics is answered
@@ -4850,4 +4878,37 @@ impl<'de> serde::de::Visitor<'de> for KeysOnce {
 /// Every error the Agent sends names its reason (ADR 0026).
 fn rpc_error(code: i64, reason: Reason, message: impl Into<String>) -> RpcError {
     RpcError::new(code, message).because(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a fault makes a reply that long, so no call can show it.
+    #[test]
+    fn a_reply_too_long_to_send_becomes_an_error_with_its_id() {
+        let long = Value::String("x".repeat(MAX_LINE));
+        let refused = |reply| {
+            let line = reply_line(reply);
+            assert!(line.len() < 1000);
+            assert_eq!(line.last(), Some(&b'\n'));
+            let reply: Response = serde_json::from_slice(&line).unwrap();
+            let error = reply.error.unwrap();
+            assert_eq!(error.code, RpcError::INTERNAL);
+            assert_eq!(error.reason(), Reason::ReplyTooLong);
+            assert!(error.message.contains("too long to send"), "{error:?}");
+            assert!(reply.result.is_none());
+            reply.id
+        };
+        assert_eq!(refused(Response::ok(7.into(), long.clone())), 7);
+        assert_eq!(refused(Response::ok(long, Value::Null)), Value::Null);
+
+        // The longest a client still reads goes as it is.
+        let empty = reply_line(Response::ok(7.into(), "".into())).len() - 1;
+        let fits = Value::String("x".repeat(MAX_LINE - empty));
+        let line = reply_line(Response::ok(7.into(), fits.clone()));
+        assert_eq!(line.len(), MAX_LINE + 1);
+        let reply: Response = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply.result, Some(fits));
+    }
 }

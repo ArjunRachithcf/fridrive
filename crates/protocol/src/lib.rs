@@ -3268,6 +3268,10 @@ pub enum Reason {
     WatcherStopped,
     /// The Library changed while the call ran (`INTERNAL`).
     LibraryChanged,
+    /// The reply, or how an operation ended, does not fit in one line
+    /// (`MAX_LINE`), so this error takes its place: a fault in FriDrive
+    /// (`INTERNAL`). What was asked may be done.
+    ReplyTooLong,
     /// Something failed inside the Agent, as said in words (`INTERNAL`).
     Internal,
 
