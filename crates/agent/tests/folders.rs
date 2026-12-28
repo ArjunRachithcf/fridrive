@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Event, Health, ListFiles, MAX_LINE, PROBLEMS_LISTED, Problem, ProblemKind,
+    Client, ClientError, Event, Health, ListFiles, PROBLEMS_LISTED, Problem, ProblemKind,
     ProblemsPage, Reason, RpcError, SkippedKind, SkippedPage, Status, Unwatched, socket_path,
 };
 
@@ -1915,7 +1915,10 @@ async fn status_answers_with_problems_at_the_longest_paths() {
     assert_eq!(status.problems_total, FILES as u64);
     assert!((1..PROBLEMS_LISTED).contains(&status.why_incomplete.len()));
     let bytes = serde_json::to_vec(&status).unwrap().len();
-    assert!(bytes < MAX_LINE / 2, "{bytes} bytes leave too little room");
+    assert!(
+        bytes < fridrive_protocol::MAX_LINE / 2,
+        "{bytes} bytes leave too little room"
+    );
     let all = agent.client().await.problems().await.unwrap();
     assert_eq!(all.len(), FILES);
 }
