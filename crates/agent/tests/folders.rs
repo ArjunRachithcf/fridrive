@@ -2856,7 +2856,12 @@ async fn a_folder_accepted_in_a_missing_one_is_watched() {
         let list = watched(&agent).await.into_iter();
         list.filter(|w| w.3).map(|w| w.0).collect::<Vec<_>>()
     };
-    assert_eq!(missing().await, [outer.clone(), inner.clone()]);
+    // Said once the first look found them so.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while missing().await != [outer.clone(), inner.clone()] {
+        assert!(Instant::now() < deadline, "never missing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let kept_out = agent.client().await.add(&inner).await.is_err();
     // SAFETY: it only says who runs this.
     assert!(kept_out || unsafe { libc::geteuid() } == 0);
